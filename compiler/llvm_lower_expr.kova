@@ -2,6 +2,7 @@
 package kova_stage1
 
 import runtime_abi
+import llvm_lower_atomic
 import std.fmt.{fmt_u64}
 import std.collections.{Vec}
 import std.text.{replace_all, parse_i64}
@@ -507,13 +508,50 @@ fn lil_call_runtime(b: LilBody, name: String, at: i64) -> Result[LilValue, Strin
     return Ok(lil_void())
 }
 
+fn lil_thread_local_address(b: LilBody, f: LilFunction) -> Result[LilValue, String] {
+    let m = b.module
+    let global = lil_tls_global(f)
+    if m.options.target.kind != 1 { return Ok(LilValue { ty: f.ty, ir: global }) }
+    let intrinsic = "llvm.threadlocal.address.p0"
+    try lil_declare(m, intrinsic, "ptr", "ptr", "")
+    let address = lil_value(b, f.ty, "call ptr @" + intrinsic + "(ptr " + global + ")")
+    if f.tls_destructor != "-" {
+        let destructor = m.symbols.get(f.tls_destructor) ?? { return Err("unknown thread-local destructor") }
+        try lil_declare(m, "keel_tls_register", "void", "ptr, ptr", "")
+        lil_instruction(b, "call void @keel_tls_register(ptr " + address.ir + ", ptr " + lil_symbol(destructor.symbol) + ")")
+    }
+    return Ok(address)
+}
+
 fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, String] {
+    return lil_direct_call_into(b, at, musttail, "")
+}
+
+fn lil_direct_call_into(b: LilBody, at: i64, musttail: bool, dps_dest: String) -> Result[LilValue, String] {
     let m = b.module
     let name = try lil_word(m, at, 0)
     let f = m.symbols.get(name) ?? { return lil_call_runtime(b, name, at) }
+    if f.tls_destructor != "" { return lil_thread_local_address(b, f) }
+    if str_starts_with(name, "$scoped_mut.address.") {
+        let operand = try lil_required(m, at, 1)
+        if str_starts_with(name, "$scoped_mut.address.ref.") {
+            let reference = try lil_expr(b, operand)
+            if reference.ty != "ref:" + lil_inner(f.ty) { return Err("scoped mutable receiver address type mismatch") }
+            return Ok(LilValue { ty: f.ty, ir: reference.ir })
+        }
+        let place = try lil_place(b, operand)
+        if f.ty != "ptr_mut:" + place.ty { return Err("scoped mutable callback address type mismatch") }
+        return Ok(LilValue { ty: f.ty, ir: place.ptr })
+    }
     if f.foreign { return lil_foreign_call(b, f, name, at, musttail) }
     let arguments = Vec[String].new()
     defer arguments.destroy()
+    let mut dps_slot = LilPlace { ty: f.ty, ptr: dps_dest, alignment: if f.dps_sret { lil_alignment(m, f.ty) } else { 1 } }
+    if f.dps_sret {
+        if dps_slot.ptr == "" { dps_slot = try lil_alloca(b, f.ty) }
+        arguments.push("ptr noalias nocapture writeonly sret(" + (try lil_type(m, f.ty)) +
+                       ") align " + i64_text(dps_slot.alignment) + " " + dps_slot.ptr)
+    }
     let mut p = lil_arg(m, f.header, 2)
     let mut a = lil_arg(m, at, 1)
     let end = lil_next(m, at)
@@ -554,6 +592,12 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
         a = lil_next(m, a)
     }
     if a >= 0 && a < end { return Err("too many arguments to " + name) }
+    if f.dps_sret {
+        let call = "call void " + lil_symbol(f.symbol) + "(" + lil_join(arguments, ", ") + ")"
+        lil_instruction(b, call)
+        if dps_dest != "" { return Ok(lil_void()) }
+        return lil_load(b, dps_slot)
+    }
     let ty = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
     let call = (if musttail { "musttail " } else { "" }) + "call " + ty + " " + lil_symbol(f.symbol) +
                "(" + lil_join(arguments, ", ") + ")"
@@ -661,10 +705,6 @@ fn lil_logic(b: LilBody, at: i64, op: String, a: LilValue) -> Result[LilValue, S
 fn lil_unary(b: LilBody, at: i64) -> Result[LilValue, String] {
     let op = try lil_word(b.module, at, 0)
     if op == "*" { return lil_load(b, try lil_place(b, at)) }
-    if op == "&" || op == "&mut" {
-        let slot = try lil_place(b, try lil_required(b.module, at, 1))
-        return Ok(LilValue { ty: (if op == "&mut" { "ptr_mut:" } else { "ptr:" }) + slot.ty, ir: slot.ptr })
-    }
     let value = try lil_operand(b, at, 1)
     if op == "!" && value.ty == "bool" { return Ok(lil_value(b, "bool", "xor i1 " + value.ir + ", true")) }
     if op == "~" && lil_integer_bits(b.module, value.ty) > 0 {
@@ -675,6 +715,46 @@ fn lil_unary(b: LilBody, at: i64) -> Result[LilValue, String] {
         return lil_arithmetic(b, "-", LilValue { ty: value.ty, ir: "0" }, value)
     }
     return Err("invalid unary operator " + op)
+}
+
+fn lil_is_side_effect_free_kir(m: LilLowerer, node: i64) -> bool {
+    if node < 0 || node >= m.nodes.len() { return false }
+    if !m.nodes.index_get(node).form { return true }
+    let h = lil_head(m, node)
+    if h == "var" || h == "int" || h == "scalar" || h == "float" || h == "bool" || h == "str" || h == "sizeof" {
+        return true
+    }
+    if h == "field" {
+        return lil_is_side_effect_free_kir(m, lil_arg(m, node, 0))
+    }
+    return false
+}
+
+fn lil_try_project_struct_field(b: LilBody, struct_node: i64, wanted: String) -> Result[Option[LilValue], String] {
+    let m = b.module
+    let ty = "struct:" + (try lil_word(m, struct_node, 0))
+    let mut i = struct_node + 3
+    let end = lil_next(m, struct_node)
+    let mut all_others_pure = true
+    let mut target_expr = -1
+    let mut target_ty = ""
+    while i < end {
+        let key = lil_text(m, i)
+        if str_len(key) < 2 || str_at(key, str_len(key) - 1) != 61 || i + 1 >= end { return Ok(None) }
+        let fname = lil_slice(key, 0, str_len(key) - 1)
+        let val_node = i + 1
+        if fname == wanted {
+            let f = try lil_field(b, ty, fname, -1)
+            target_expr = val_node
+            target_ty = f.ty
+        } else if !lil_is_side_effect_free_kir(m, val_node) {
+            all_others_pure = false
+        }
+        i = lil_next(m, val_node)
+    }
+    if target_expr < 0 || !all_others_pure { return Ok(None) }
+    let raw = try lil_expr(b, target_expr)
+    return Ok(Some(try lil_coerce(b, raw, target_ty)))
 }
 
 fn lil_callable_result(ty: String) -> Result[String, String] {
@@ -775,19 +855,33 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         return lil_arithmetic(b, op, a, c)
     }
     if head == "cast" { return lil_cast(b, try lil_operand(b, at, 1), try lil_type_arg(m, at, 0)) }
+    if head == "bitcast" {
+        let ty = try lil_type_arg(m, at, 0)
+        let value = try lil_operand(b, at, 1)
+        return Ok(lil_value(b, ty, "bitcast " + (try lil_typed(m, value)) + " to " + (try lil_type(m, ty))))
+    }
     if head == "sizeof" {
         let ty = try lil_type(m, try lil_type_arg(m, at, 0))
         if ty == "void" { return Err("sizeof requires a value type") }
         return Ok(LilValue { ty: "i64", ir: "ptrtoint (ptr getelementptr (" + ty + ", ptr null, i32 1) to i64)" })
     }
     if head == "call" { return lil_direct_call(b, at, false) }
-    if head == "struct" || head == "struct_spread" { return lil_struct_literal(b, at, head == "struct_spread") }
+    if head == "ATOMIC" { return lil_atomic(b, at) }
+    if head == "struct" || head == "struct_view" || head == "struct_spread" {
+        return lil_struct_literal(b, at, head == "struct_spread")
+    }
     if head == "enum" { return lil_enum_literal(b, at) }
     if head == "field" {
         let operand = try lil_required(m, at, 0)
+        if lil_scoped_place(m, operand) { return lil_load(b, try lil_place(b, at)) }
         let source = lil_head(m, operand)
         if m.options.optimized && m.options.target.kind == 1 && (source == "new" || source == "NEW") {
             return lil_modal_field(b, at, operand)
+        }
+        if source == "struct" {
+            if let Some(projected) = try lil_try_project_struct_field(b, operand, try lil_word(m, at, 1)) {
+                return Ok(projected)
+            }
         }
         let base = try lil_expr(b, operand)
         let ref = str_starts_with(base.ty, "ref:")
@@ -809,11 +903,13 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         let kind = try lil_word(m, at, 0)
         let ty = try lil_type_arg(m, at, 1)
         let payload = if lil_arg(m, at, 2) >= 0 { try lil_operand(b, at, 2) } else { lil_void() }
+        let hook = if kind == "err" { lil_arg(m, at, 3) } else { -1 }
+        if hook >= 0 && !lil_dead(b) { let _recorded = try lil_expr(b, hook) }
         return lil_wrap(b, ty, kind, payload)
     }
     if head == "ifexpr" { return lil_if_expr(b, at) }
     if head == "match_expr" || head == "match" { return lil_match_expr(b, at) }
-    if head == "make_dyn" || head == "dyn_call" { return lil_dyn(b, at, head) }
+    if head == "make_dyn" || head == "dyn_call" || head == "dyn_call_nosuspend" { return lil_dyn(b, at, head) }
     if head == "SLICE_LITERAL" { return lil_slice_literal(b, at) }
     if head == "SLICE_SUB" || head == "slice_sub" || head == "SLICE_RANGE" ||
        head == "STRING_SUB" || head == "ARRAY_SUB" { return lil_slice_range(b, at, head) }
@@ -844,7 +940,7 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "SLICE_BYTE" || head == "slice_byte" || head == "SLICE_INDEX" || head == "slice_index" {
         return lil_load(b, try lil_slice_access(b, at))
     }
-    if head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE" {
+    if head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_LOAD_VERIFIED" || head == "PTR_LOAD_VERIFIED_INVARIANT" || head == "PTR_STORE" || head == "PTR_STORE_VERIFIED" {
         return lil_raw_memory(b, at, head)
     }
     if head == "NEW" || head == "new" || head == "NEW_IN" || head == "new_in" {
@@ -866,7 +962,7 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         if lil_arg(m, at, 2) < 0 { return Ok(closure) }
         return lil_insert(b, closure, try lil_operand(b, at, 2), "1")
     }
-    if head == "INVOKE" { return lil_invoke(b, at) }
+    if head == "INVOKE" || head == "INVOKE_NOSUSPEND" { return lil_invoke(b, at) }
     if head == "ASSERT" {
         let ok = try lil_operand(b, at, 0)
         let fail = lil_label(b)
@@ -880,15 +976,24 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         lil_block(b, next)
         return Ok(lil_void())
     }
-    if head == "ctx_get" {
+    if head == "ctx_get" || head == "evidence_get" {
         let id = try lil_context_id(m, try lil_word(m, at, 0))
         let ty = try lil_type_arg(m, at, 1)
-        try lil_declare(m, "keel_ctx_get", "ptr", "i64", " nounwind willreturn memory(read)")
-        let pointer = lil_value(b, "ptr:" + ty, "call ptr @keel_ctx_get(i64 " + id + ")")
+        let option = "opt:" + ty
+        let compiler_evidence = head == "evidence_get"
+        let wasm = m.options.target.kind != 1
+        if wasm {
+            let slot = parse_i64(id) ?? 0
+            let valid = if compiler_evidence { lil_compiler_evidence_site(slot) } else { lil_manager_context_slot(slot) }
+            if !valid { return Ok(LilValue { ty: option, ir: "zeroinitializer" }) }
+        }
+        let reader = if wasm { "keel_scope_get" }
+            else if compiler_evidence { "keel_evidence_compiler_get" } else { "keel_evidence_manager_get" }
+        try lil_declare(m, reader, "ptr", "i64", " nounwind willreturn memory(read)")
+        let pointer = lil_value(b, "ptr:" + ty, "call ptr @" + reader + "(i64 " + id + ")")
         let found = lil_value(b, "bool", "icmp ne ptr " + pointer.ir + ", null")
         let yes = lil_label(b)
         let join = lil_label(b)
-        let option = "opt:" + ty
         let slot = try lil_alloca(b, option)
         try lil_store(b, slot, LilValue { ty: option, ir: "zeroinitializer" })
         try lil_branch(b, found, yes, join)

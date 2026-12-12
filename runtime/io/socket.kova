@@ -1,0 +1,202 @@
+// Loopback socket operations. Blocking behavior is supplied by the reactor.
+// Native stack-backed scratch storage uses the runtime sync stack-address ABI.
+package rt.sync.io_socket
+
+import rt.mem.allocation.{free}
+import rt.io.reactor_native.{default_reactor, reactor_wait_fd, reactor_close_fd}
+
+@no_suspend
+extern "C" fn kova_pal_socket_open(datagram: bool) -> i64
+@no_suspend
+extern "C" fn kova_pal_socket_bind(fd: i64, port: i64, listener: bool) -> bool
+@no_suspend
+extern "C" fn kova_pal_socket_port(fd: i64) -> i64
+@no_suspend
+extern "C" fn kova_pal_socket_connect(fd: i64, port: i64) -> i64
+@no_suspend
+extern "C" fn kova_pal_socket_connected(fd: i64) -> bool
+@no_suspend
+extern "C" fn kova_pal_socket_accept(fd: i64) -> i64
+@no_suspend
+extern "C" fn kova_pal_socket_send(fd: i64, data: usize, size: i32, port: i64) -> i64
+@no_suspend
+extern "C" fn kova_pal_socket_recv(fd: i64, data: usize, size: i32, peek: bool, datagram: bool) -> i64
+@no_suspend
+extern "C" fn kova_pal_socket_readable(fd: i64) -> usize
+@no_suspend
+extern "C" fn kova_pal_socket_close(fd: i64) -> i32
+
+extern "C" fn keel_cap_require(capability: u64) -> bool
+extern "C" fn keel_net_egress_check(host: String, port: i64) -> bool
+extern "C" fn keel_cancel_current() -> usize
+extern "C" fn keel_rt_alloc_cstr(size: usize) -> usize
+extern "C" fn keel_mem_has_scoped_arena() -> bool
+extern "C" fn kova_core_empty_cstr() -> usize
+extern "C" fn strlen(data: usize) -> usize
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn memcpy(dest: usize, source: usize, size: usize) -> usize
+extern "C" fn memset(dest: usize, value: i32, size: usize) -> usize
+
+const READ: u32 = 1
+const WRITE: u32 = 2
+const NET_LISTEN: u64 = 8
+const SOCKET_CHUNK: i64 = 2147483647
+const TCP_READ_LIMIT: i64 = 16777216
+const UDP_PAYLOAD_LIMIT: i64 = 65507
+
+fn empty_string() -> usize {
+    return unsafe { kova_core_empty_cstr() }
+}
+
+fn wait(fd: i64, events: u32) -> bool {
+    return unsafe { reactor_wait_fd(default_reactor(), fd, events, keel_cancel_current(), 0) == 0 }
+}
+
+fn retry(fd: i64, events: u32, result: i64) -> bool {
+    return result == -2 || (result == -3 && wait(fd, events))
+}
+
+fn open(datagram: bool) -> i64 {
+    unsafe {
+        if default_reactor() == 0 { return -1 }
+        return kova_pal_socket_open(datagram)
+    }
+}
+
+pub fn socket_close(fd: i64) {
+    if fd < 0 { return }
+    unsafe {
+        let reactor = default_reactor()
+        if reactor != 0 {
+            let _ = reactor_close_fd(reactor, fd)
+        } else {
+            let _ = kova_pal_socket_close(fd)
+        }
+    }
+}
+
+pub fn bind_loopback(port: i64, listener: bool) -> i64 {
+    unsafe {
+        if !keel_cap_require(NET_LISTEN) { return -1 }
+        let fd = open(!listener)
+        if fd < 0 { return -1 }
+        if kova_pal_socket_bind(fd, port, listener) { return fd }
+        let _ = kova_pal_socket_close(fd)
+    }
+    return -1
+}
+
+pub fn local_port(fd: i64) -> i64 {
+    if fd < 0 { return -1 }
+    return unsafe { kova_pal_socket_port(fd) }
+}
+
+pub fn connect_loopback(port: i64) -> i64 {
+    unsafe {
+        if port <= 0 || !keel_net_egress_check("127.0.0.1", port) { return -1 }
+        let fd = open(false)
+        if fd < 0 { return -1 }
+        let status = kova_pal_socket_connect(fd, port)
+        if status == 0 || (status == -3 && wait(fd, WRITE) && kova_pal_socket_connected(fd)) { return fd }
+        socket_close(fd)
+    }
+    return -1
+}
+
+pub fn tcp_accept(fd: i64) -> i64 {
+    if fd < 0 { return -1 }
+    while true {
+        let accepted = unsafe { kova_pal_socket_accept(fd) }
+        if accepted >= 0 { return accepted }
+        if !retry(fd, READ, accepted) { return -1 }
+    }
+}
+
+fn send(fd: i64, data: usize, length: i32, port: i64) -> i64 {
+    while true {
+        let count = unsafe { kova_pal_socket_send(fd, data, length, port) }
+        if count >= 0 { return count }
+        if !retry(fd, WRITE, count) { return -1 }
+    }
+}
+
+pub fn tcp_send(fd: i64, data: usize, length: i64) -> i64 {
+    if fd < 0 || length < 0 || (data == 0 && length > 0) { return -1 }
+    let mut sent: i64 = 0
+    while sent < length {
+        let mut chunk = length - sent
+        if chunk > SOCKET_CHUNK { chunk = SOCKET_CHUNK }
+        let count = send(fd, data + builtin.lossy_to[usize](sent), chunk as i32, 0)
+        if count <= 0 { return -1 }
+        sent += count
+    }
+    return sent
+}
+
+pub fn tcp_send_string(fd: i64, text: usize) -> i64 {
+    if text == 0 { return -1 }
+    return tcp_send(fd, text, unsafe { strlen(text) as i64 })
+}
+
+fn receive(fd: i64, data: usize, length: i32, peek: bool, datagram: bool) -> i64 {
+    while true {
+        let count = unsafe { kova_pal_socket_recv(fd, data, length, peek, datagram) }
+        if count >= 0 { return count }
+        if !retry(fd, READ, count) { return -1 }
+    }
+}
+
+pub fn tcp_recv(fd: i64, data: usize, length: i64, peek: bool) -> i64 {
+    if fd < 0 || length < 0 || (data == 0 && length > 0) { return -1 }
+    if length == 0 { return 0 }
+    let count = if length > SOCKET_CHUNK { SOCKET_CHUNK } else { length }
+    return receive(fd, data, count as i32, peek, false)
+}
+
+pub fn tcp_recv_string(fd: i64, max_bytes: i64) -> usize {
+    if fd < 0 || max_bytes <= 0 { return empty_string() }
+    let mut first: u8 = 0
+    let probe = unsafe { builtin.addr(builtin.stack_addr(first)) }
+    if receive(fd, probe, 1, true, false) <= 0 { return empty_string() }
+    unsafe {
+        let bound = if max_bytes > TCP_READ_LIMIT { TCP_READ_LIMIT } else { max_bytes }
+        let readable = kova_pal_socket_readable(fd)
+        let capacity = if readable > bound as usize { bound as usize } else { readable }
+        let out = keel_rt_alloc_cstr(capacity)
+        if out == 0 { return 0 }
+        let count = receive(fd, out, capacity as i32, false, false)
+        if count <= 0 {
+            if !keel_mem_has_scoped_arena() { free(out) }
+            return empty_string()
+        }
+        let _ = memset(out + count as usize, 0, 1)
+        return out
+    }
+}
+
+pub fn udp_send(fd: i64, port: i64, data: usize, length: i64) -> i64 {
+    if fd < 0 || port <= 0 || data == 0 || length < 0 || length > UDP_PAYLOAD_LIMIT { return -1 }
+    if !unsafe { keel_net_egress_check("127.0.0.1", port) } { return -1 }
+    return send(fd, data, length as i32, port)
+}
+
+pub fn udp_recv(fd: i64, max_bytes: i64) -> usize {
+    if fd < 0 || max_bytes <= 0 { return empty_string() }
+    let length = if max_bytes > UDP_PAYLOAD_LIMIT { UDP_PAYLOAD_LIMIT } else { max_bytes }
+    let mut scratch: [2048]u8 = [0; 2048]
+    let local = unsafe { builtin.addr(builtin.stack_addr(scratch)) }
+    let heap = length > 2048
+    unsafe {
+        let data = if heap { malloc(length as usize) } else { local }
+        if data == 0 { return empty_string() }
+        let count = receive(fd, data, length as i32, false, true)
+        let out = if count > 0 { keel_rt_alloc_cstr(count as usize) } else { 0 }
+        if out != 0 {
+            let _ = memcpy(out, data, count as usize)
+            let _ = memset(out + count as usize, 0, 1)
+        }
+        if heap { free(data) }
+        if out != 0 { return out }
+        return empty_string()
+    }
+}

@@ -1,5 +1,4 @@
-/* Included by rt_obs_stub.c: keep the standalone archive C-only and avoid a
- * dependency on the scheduler's TLS API, which cannot authenticate clients. */
+/* OpenSSL and Winsock bindings for the native observation transport. */
 #include "transport.h"
 #include "platform.h"
 
@@ -268,24 +267,21 @@ fail:
     return -1;
 }
 
-static bool obs_tls_wait(obs_ssl_t *ssl, obs_socket_t fd, int result, uint64_t end) {
+static bool obs_tls_wait(obs_ssl_t *ssl, uintptr_t fd, int result, uint64_t end) {
     int error = obs_tls.SSL_get_error(ssl, result);
-    return (error == 2 || error == 3) && obs_socket_wait(fd, error == 2 ? POLLIN : POLLOUT, end);
+    return (error == 2 || error == 3) && obs_socket_wait((obs_socket_t)fd, error == 2 ? POLLIN : POLLOUT, end);
 }
-static bool obs_tls_transfer(obs_ssl_t *ssl, obs_socket_t fd, void *data, size_t size,
-                             bool writing, uint64_t end) {
-    while (size && obs_transport_now() < end) {
-        size_t count = 0;
-        obs_tls.ERR_clear_error();
-        int result = writing ? obs_tls.SSL_write_ex(ssl, data, size, &count) :
-                               obs_tls.SSL_read_ex(ssl, data, size, &count);
-        if (result == 1) {
-            if (!count || count > size) return false;
-            data = (unsigned char *)data + count;
-            size -= count;
-        } else if (!obs_tls_wait(ssl, fd, result, end)) return false;
-    }
-    return size == 0;
+static int obs_tls_step(obs_ssl_t *ssl, uint32_t shutdown) {
+    obs_tls.ERR_clear_error();
+    return shutdown ? obs_tls.SSL_shutdown(ssl) : obs_tls.SSL_accept(ssl);
+}
+static int64_t obs_tls_transfer(obs_ssl_t *ssl, intptr_t data, size_t size, bool writing) {
+    size_t count = 0;
+    obs_tls.ERR_clear_error();
+    int status = writing ? obs_tls.SSL_write_ex(ssl, (const void *)data, size, &count) :
+                           obs_tls.SSL_read_ex(ssl, (void *)data, size, &count);
+    /* Encode the failure status below the range of valid byte counts. */
+    return status == 1 ? (int64_t)count : (int64_t)status - 1;
 }
 static bool obs_tls_peer(obs_ssl_t *ssl, const char *expected) {
     if (obs_tls.SSL_get_verify_result(ssl) != 0) return false;
@@ -307,6 +303,17 @@ static bool obs_tls_peer(obs_ssl_t *ssl, const char *expected) {
     return matches;
 }
 
+typedef struct {
+    uint64_t (*now)(void);
+    int (*step)(obs_ssl_t *, uint32_t);
+    bool (*peer)(obs_ssl_t *, const char *);
+    int64_t (*transfer)(obs_ssl_t *, intptr_t, size_t, bool);
+    bool (*wait)(obs_ssl_t *, uintptr_t, int, uint64_t);
+} obs_tls_ops_t;
+
+int keel_obs_wire_tls_serve(keel_obs_stub_t *stub, obs_frame_t *frame, const obs_tls_ops_t *ops,
+                           obs_ssl_t *ssl, uintptr_t fd, const char *peer_cn, uint64_t end);
+
 /* Consumes one accepted socket; shared with the native socket-pair test. */
 static int obs_windows_serve_peer(keel_obs_stub_t *stub, struct obs_windows_transport *transport,
                                  obs_socket_t fd) {
@@ -321,34 +328,9 @@ static int obs_windows_serve_peer(keel_obs_stub_t *stub, struct obs_windows_tran
     obs_tls.BIO_set_data(bio, &state);
     obs_tls.BIO_set_init(bio, 1);
     obs_tls.SSL_set_bio(ssl, bio, bio);
-    for (;;) {
-        if (obs_transport_now() >= end) goto done;
-        obs_tls.ERR_clear_error();
-        int status = obs_tls.SSL_accept(ssl);
-        if (status == 1) break;
-        if (!obs_tls_wait(ssl, fd, status, end)) goto done;
-    }
-    if (!obs_tls_peer(ssl, transport->peer_cn)) goto done;
+    static const obs_tls_ops_t ops = {obs_transport_now, obs_tls_step, obs_tls_peer, obs_tls_transfer, obs_tls_wait};
     obs_frame_t frame;
-    keel_obs_wire_hdr_t *hdr = &frame.hdr;
-    if (!obs_tls_transfer(ssl, fd, hdr, sizeof(*hdr), false, end) ||
-        !obs_wire_version_valid(hdr) || !obs_request_fields_valid(hdr) ||
-        hdr->payload_len > sizeof(frame.body) ||
-        !obs_tls_transfer(ssl, fd, &frame.body, hdr->payload_len, false, end) ||
-        hdr->crc32 != keel_obs_wire_crc32(hdr, &frame.body)) goto done;
-    const size_t reply_size = obs_reply(stub, &frame, true);
-    if (!obs_tls_transfer(ssl, fd, &frame, reply_size, true, end)) goto done;
-    /* Complete both close_notify phases within the same connection budget.
-     * Closing immediately after the first phase races the peer's TLS shutdown. */
-    while (obs_transport_now() < end) {
-        obs_tls.ERR_clear_error();
-        int status = obs_tls.SSL_shutdown(ssl);
-        if (status == 1) {
-            result = 0;
-            break;
-        }
-        if (status < 0 && !obs_tls_wait(ssl, fd, status, end)) break;
-    }
+    result = keel_obs_wire_tls_serve(stub, &frame, &ops, ssl, (uintptr_t)fd, transport->peer_cn, end);
 done:
     if (ssl) obs_tls.SSL_free(ssl);
     obs_socket_close(fd);

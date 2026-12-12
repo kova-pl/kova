@@ -1,0 +1,188 @@
+package kova_stage1
+
+import driver_check
+import driver_tool_inputs
+import runtime_abi
+import lint.model
+import lint.autofix
+import lint.registry
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.{find_byte_offset}
+
+fn driver_lint_visible(finding: DriverLintFinding, options: DriverLintOptions) -> bool {
+    if finding.stale { return options.show_acked || options.ai_hints || options.strict_ai }
+    return options.show_acked || finding.ack_status == "unacked"
+}
+fn driver_lint_unacked(report: DriverLintRun) -> i64 {
+    let mut count = 0; for warning in report.warnings { if !warning.stale && warning.ack_status == "unacked" { count += 1 } }; return count
+}
+fn driver_lint_ack_args(finding: DriverLintFinding, options: DriverLintOptions) -> Vec[String] {
+    let args = Vec[String].new(); args.push("kova"); args.push("lint")
+    if finding.stale { args.push("--update-baseline") }
+    else { args.push(finding.diagnostic.file); args.push("--ack"); args.push(finding.finding_id); args.push("--reason"); args.push("<why this is safe>") }
+    if options.baseline != "" { args.push("--baseline=" + options.baseline) }
+    if options.preset != "" { args.push("--preset=" + options.preset) }
+    if options.strict_ai { args.push("--strict-ai") }
+    else if options.ai_hints { args.push("--ai-hints") }
+    if options.perf_hints || driver_lint_perf_rule(finding.diagnostic.rule) { args.push("--perf-hints") }
+    return args
+}
+fn driver_lint_shell_join(args: Vec[String]) -> String {
+    let mut output = ""
+    for arg in args {
+        if output != "" { output = output + " " }; output = output + "'"; let mut i = 0
+        while i < str_len(arg) { let c = str_at(arg, i); i += 1
+            output = output + (if c == 39 { "'\\''" } else { str_slice(arg, i - 1, i) })
+        }; output = output + "'"
+    }; return output
+}
+fn driver_lint_diagnostic_json(item: DriverToolDiagnostic) -> String {
+    let mut builder = JsonBuilder.create(); defer builder.close(); builder.begin_object()
+    builder.field_str("code", item.code); builder.field_str("severity", item.severity); builder.field_str("message", item.message)
+    builder.field_str("hint", item.hint); builder.field_str("file", item.file); builder.field_i64("offset", item.offset); builder.field_i64("length", item.length)
+    builder.field_i64("line", item.line); builder.field_i64("col", item.col); builder.field_i64("end_line", item.end_line); builder.field_i64("end_col", item.end_col)
+    builder.end_object(); return builder.finish()
+}
+fn driver_lint_warning_json(finding: DriverLintFinding, options: DriverLintOptions) -> String {
+    let item = finding.diagnostic
+    let mut builder = JsonBuilder.create(); defer builder.close(); builder.begin_object()
+    builder.field_str("rule", item.rule); builder.field_str("code", item.code); builder.field_str("severity", item.severity)
+    builder.field_bool("denied", finding.denied)
+    builder.field_str("message", item.message); builder.field_str("file", item.file); builder.field_i64("offset", item.offset); builder.field_i64("length", item.length)
+    builder.field_i64("line", item.line); builder.field_i64("col", item.col); builder.field_i64("end_line", item.end_line); builder.field_i64("end_col", item.end_col)
+    builder.field_bool("fixable", driver_lint_fixable(item)); builder.field_str("fix_title", item.fix_title)
+    builder.field_i64("fix_start", item.fix_start); builder.field_i64("fix_end", item.fix_end); builder.field_str("fix_replacement", item.fix_replacement)
+    builder.field_str("ast_subject_key", finding.ast_subject_key); builder.field_i64("ordinal", finding.ordinal)
+    builder.field_str("finding_id", finding.finding_id); builder.field_str("symbol", finding.symbol); builder.field_str("category", finding.category)
+    builder.field_str("ack_status", finding.ack_status); builder.field_str("ack_reason", finding.ack_reason); builder.field_str("ai_hint", finding.ai_hint)
+    builder.field_str("suggested_annotation", finding.suggested_annotation)
+    let args = driver_lint_ack_args(finding, options); defer args.destroy(); builder.field_str("ack_command", driver_lint_shell_join(args))
+    builder.begin_field_array("ack_argv"); for arg in args { builder.elem_str(arg) }; builder.end_array()
+    builder.end_object(); return builder.finish()
+}
+
+pub fn driver_lint_json(report: DriverLintRun, options: DriverLintOptions) -> String {
+    let mut count = 0; for warning in report.warnings { if driver_lint_visible(warning, options) { count += 1 } }
+    let mut builder = JsonBuilder.create(); defer builder.close(); builder.begin_object()
+    builder.field_i64("schema_version", 1); builder.field_str("command", "lint"); builder.field_i64("checked", report.files.len())
+    builder.field_i64("error_count", report.errors.len()); builder.field_i64("warning_count", count); builder.field_i64("acked_count", report.acked_count)
+    builder.field_i64("stale_baseline_count", report.stale_baseline_count); builder.field_str("baseline_path", report.baseline_path)
+    builder.field_i64("applied_fixes", report.applied_fixes); builder.field_bool("clean", report.errors.is_empty() && driver_lint_unacked(report) == 0)
+    builder.begin_field_array("targets"); for file in report.files { builder.begin_object(); builder.field_str("path", file); builder.end_object() }; builder.end_array()
+    builder.begin_field_array("errors"); for error in report.errors { builder.elem_raw(driver_lint_diagnostic_json(error)) }; builder.end_array()
+    builder.begin_field_array("warnings"); for warning in report.warnings { if driver_lint_visible(warning, options) { builder.elem_raw(driver_lint_warning_json(warning, options)) } }; builder.end_array()
+    builder.end_object(); return builder.finish() + "\n"
+}
+
+pub fn driver_lint_text_report(report: DriverLintRun, options: DriverLintOptions) -> String {
+    let mut output = ""; let mut visible = 0
+    for error in report.errors { output = output + driver_check_display_path(error.file) + ":" + i64_text(error.line) + ":" + i64_text(error.col) + ": error[" + error.code + "]: " + error.message + "\n" }
+    for warning in report.warnings {
+        if !driver_lint_visible(warning, options) { continue }; visible += 1; let item = warning.diagnostic
+        output = output + driver_check_display_path(item.file) + ":" + i64_text(item.line) + ":" + i64_text(item.col) + (if warning.denied && warning.ack_status == "unacked" { ": error[" } else { ": warning[" }) + item.code + "] " + item.rule + ": " + item.message
+        if warning.ack_status != "unacked" {
+            output = output + (if warning.ack_status == "acked_inline" { " [acked: inline]" } else { " [acked: baseline]" })
+            if warning.stale { output = output + " (stale)" }; if warning.ack_reason != "" { output = output + " reason: " + warning.ack_reason }
+        }
+        if driver_lint_fixable(item) { output = output + " [fixable: " + item.fix_title + "]" }
+        if options.ai_hints && driver_lint_perf_rule(item.rule) { output = output + " [hint: " + warning.ai_hint + "]" }
+        if (options.deny_warnings || warning.denied) && warning.ack_status == "unacked" {
+            let args = driver_lint_ack_args(warning, options); output = output + " [ack: " + driver_lint_shell_join(args) + "]"; args.destroy()
+        }
+        output = output + "\n"
+    }
+    output = output + "lint: checked " + i64_text(report.files.len()) + " target(s), " + i64_text(report.errors.len()) + " error(s), " + i64_text(visible) + " warning(s), " + i64_text(report.acked_count) + " acknowledged"
+    if report.stale_baseline_count > 0 { output = output + ", " + i64_text(report.stale_baseline_count) + " stale baseline entr" + (if report.stale_baseline_count == 1 { "y" } else { "ies" }) }
+    if options.fix { output = output + f"; applied {report.applied_fixes} fix(es)" }
+    return output + "\n"
+}
+
+fn driver_lint_agent_clip(text: String, limit: i64) -> String {
+    if str_len(text) <= limit { return text }
+    let mut end = limit
+    while end > 0 && (str_at(text, end) & 192) == 128 { end -= 1 }
+    return str_slice(text, 0, end) + "…"
+}
+
+fn driver_lint_agent_item(item: DriverToolDiagnostic, path: String, id: String, denied: bool) -> String {
+    let mut builder = JsonBuilder.create(); defer builder.close()
+    builder.begin_object()
+    builder.field_str("code", item.code)
+    builder.field_i64("line", item.line)
+    if driver_lint_perf_rule(item.rule) {
+        // Keep the byte count visible while fitting related performance sites on a page.
+        let start = find_byte_offset(item.message, " copies ", 0) ?? -1
+        let end = find_byte_offset(item.message, " bytes", 0) ?? -1
+        let message = if start >= 0 && end > start { str_slice(item.message, start + 8, end + 6) } else { item.message }
+        builder.field_str("message", driver_lint_agent_clip(message, 46))
+        builder.field_str("ai_hint", "Use ref where possible.")
+    } else {
+        builder.field_str("file", driver_lint_agent_clip(path, 52))
+        builder.field_i64("col", item.col)
+        builder.field_str("message", driver_lint_agent_clip(item.message, 76))
+        if id != "" { builder.field_str("id", id) }
+        if denied || item.severity == "error" { builder.field_str("severity", "error") }
+    }
+    builder.end_object()
+    return builder.finish()
+}
+
+pub fn driver_lint_agent(report: DriverLintRun, options: DriverLintOptions) -> String {
+    let items = Vec[String].new(); defer items.destroy()
+    for error in report.errors { items.push(driver_lint_agent_item(error, error.file, "", true)) }
+    for warning in report.warnings {
+        if driver_lint_visible(warning, options) && driver_lint_perf_rule(warning.diagnostic.rule) {
+            items.push(driver_lint_agent_item(warning.diagnostic, warning.relative_file, warning.finding_id, warning.denied))
+        }
+    }
+    for warning in report.warnings {
+        if driver_lint_visible(warning, options) && !driver_lint_perf_rule(warning.diagnostic.rule) {
+            items.push(driver_lint_agent_item(warning.diagnostic, warning.relative_file, warning.finding_id, warning.denied))
+        }
+    }
+    let mut page = 1
+    let mut used = 0
+    let mut next = false
+    let mut body = ""
+    for item in items {
+        let bytes = str_len(item) + (if used == 0 { 0 } else { 1 })
+        // Leave room for the JSON envelope, including the largest page number.
+        if used + bytes > 924 {
+            if page == options.page { next = true; break }
+            page += 1
+            used = 0
+        }
+        if page == options.page { body = body + (if used > 0 { "," } else { "" }) + item }
+        used += str_len(item) + (if used == 0 { 0 } else { 1 })
+    }
+    return "{\"page\":" + i64_text(options.page) + ",\"more\":" + (if next { "true" } else { "false" }) +
+        ",\"warnings\":[" + body + "]}\n"
+}
+
+fn lint_snapshot_json(items: Vec[DriverToolDiagnostic]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    for item in items {
+        json.begin_object()
+        json.field_str("rule", item.rule)
+        json.field_str("code", item.code)
+        json.field_str("severity", item.severity)
+        json.field_str("message", item.message)
+        json.field_str("file", item.file)
+        json.field_i64("offset", item.offset)
+        json.field_i64("length", item.length)
+        json.field_i64("line", item.line)
+        json.field_i64("col", item.col)
+        json.field_i64("end_line", item.end_line)
+        json.field_i64("end_col", item.end_col)
+        json.field_str("fix_title", item.fix_title)
+        json.field_i64("fix_start", item.fix_start)
+        json.field_i64("fix_end", item.fix_end)
+        json.field_str("fix_replacement", item.fix_replacement)
+        json.end_object()
+    }
+    json.end_array()
+    return json.finish()
+}

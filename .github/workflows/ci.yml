@@ -73,6 +73,9 @@ jobs:
           python3 -B scripts/audit_stage1_boundaries.py
           python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py
 
+      - name: Enforce Core Std architecture boundaries
+        run: python3 -B scripts/audit_std_core_boundaries.py
+
       - name: Test CI routing and std core boundaries
         shell: bash
         run: |
@@ -96,7 +99,7 @@ jobs:
 
       - name: Install prebuilt Kova
         id: setup-kova
-        uses: kova-pl/setup-kova@main
+        uses: kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5
         continue-on-error: true
         with:
           version: ${{ steps.stage0.outputs.version }}
@@ -161,13 +164,13 @@ jobs:
           disk_free_kib=$(df -k --output=avail / | awk 'NR == 2 {print $1}')
           if [[ "$swap_total" -lt 12582912 ]] && ! grep -q "^${swapfile}[[:space:]]" /proc/swaps; then
             sudo rm -f "$swapfile"
-            swap_size=16G
-            swap_mib=16384
+            swap_size=12G
+            swap_mib=12288
             if [[ "$disk_free_kib" -lt 20971520 ]]; then
-              # Keep 4 GiB free for the rest of the job.
-              swap_mib=$((disk_free_kib / 1024 - 4096))
+              # Keep 8 GiB free for the rest of the job.
+              swap_mib=$((disk_free_kib / 1024 - 8192))
               swap_size="${swap_mib}M"
-              echo "::warning::Less than 20 GiB free on /. Reducing or skipping supplemental swap to leave 4 GiB free."
+              echo "::warning::Less than 20 GiB free on /. Reducing or skipping supplemental swap to leave 8 GiB free."
             fi
             if [[ "$swap_mib" -gt 0 ]]; then
               sudo fallocate -l "$swap_size" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count="$swap_mib"
@@ -192,6 +195,8 @@ jobs:
       - &linux-tools
         name: Install Ubuntu build dependencies
         run: |
+          # The hosted image's third-party Microsoft feed is not needed here.
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++ ccache zstd
 
@@ -345,7 +350,7 @@ jobs:
         name: Install prebuilt Kova
         id: setup-kova
         if: steps.restore-stage1-exe.outputs.hit != 'true' && steps.restore-stage1-objects.outputs.hit != 'true'
-        uses: kova-pl/setup-kova@main
+        uses: kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5
         continue-on-error: true
         with:
           version: ${{ steps.cache-keys.outputs.stage0_version }}
@@ -773,6 +778,21 @@ jobs:
           KEEL_SOURCE_ROOT: ${{ github.workspace }}
         run: *prebuilt-smoke-command
 
+      - name: Run b8 and b12 benchmark smoke gates
+        if: inputs.warm_only != true
+        run: |
+          for suite in b8_c10k_io b12_err_obs_overhead; do
+            out_dir="$RUNNER_TEMP/$suite-smoke"
+            log="$RUNNER_TEMP/$suite-smoke.log"
+            if ! python3 "benchmarks/$suite/run.py" --kova "$BUILD_DIR/kova" --smoke \
+                --out-dir "$out_dir" >"$log" 2>&1; then
+              tail -n 80 "$log"
+              exit 1
+            fi
+            test -s "$out_dir/results.json"
+            test -s "$out_dir/results.md"
+          done
+
       - name: Configure isolated test compiler cache
         id: test-cas
         if: inputs.warm_only != true && github.event_name != 'push'
@@ -783,7 +803,7 @@ jobs:
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$cache_dir" >> "$GITHUB_ENV"
 
-      - name: Test the public Stage-1 compiler and native libraries
+      - name: Test Stage-1, external std imports, and native libraries
         if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -838,6 +858,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/fetch_toolchain_sdk.py --target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64" --github-env
 
+      - name: Install static CRT OpenSSL
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --classic openssl:x64-windows-static "--x-install-root=$env:VCPKG_INSTALLED_DIR"
+
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
         with:
@@ -886,6 +911,7 @@ jobs:
             "-DKEEL_PREBUILT_LLVM_BRIDGE_IMPLIB=$env:BRIDGE_IMPLIB" `
             "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
             "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
+            "-DOPENSSL_ROOT_DIR=$env:VCPKG_INSTALLED_DIR/x64-windows-static" `
             "-DVCPKG_TARGET_TRIPLET=x64-windows-static" -DVCPKG_MANIFEST_MODE=OFF `
             -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON `
             "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
@@ -933,6 +959,7 @@ jobs:
         shell: bash
     steps:
       - *checkout
+      - *linux-swap
       - *linux-tools
       - *setup-host-clang
       - *fetch-linux-sdk
@@ -968,6 +995,10 @@ jobs:
           mkdir -p "$KEEL_GLOBAL_CACHE_DIR"
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_JOB" == linux-x64-tests ]]; then
+            mkdir -p "$RUNNER_TEMP/tmp"
+            printf 'TMPDIR=%s\n' "$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+          fi
 
       - &restore-build-cas
         name: Restore the build's compiler CAS
@@ -977,13 +1008,15 @@ jobs:
           key: ${{ needs[env.BUILD_JOB].outputs.cas-key }}
           restore-keys: ${{ needs[env.BUILD_JOB].outputs.cas-prefix }}
 
-      - name: Test the public Stage-1 compiler and native libraries
+      - name: Test Stage-1, external std imports, and native libraries
         env:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ strategy.job-total }}
         run: |
           python3 scripts/run_ctest_shard.py --preset "${BUILD_DIR##*/}" \
-            --shard "$SHARD" --count "$SHARD_COUNT" --jobs 4
+            --shard "$SHARD" --count "$SHARD_COUNT" --jobs 1
+
+      - *linux-oom-diagnostics
 
   linux-x64-extras:
     needs: [ci-escalation, linux-x64-build]
@@ -1201,7 +1234,7 @@ jobs:
       - *unpack-tests
       - *configure-test-cas
       - *restore-build-cas
-      - name: Test the public Stage-1 compiler and native libraries
+      - name: Test Stage-1, external std imports, and native libraries
         env:
           SHARD: ${{ matrix.shard }}
         run: |

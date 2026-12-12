@@ -1,0 +1,62 @@
+package rt.mem.perf_counters
+
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
+import rt.mem.arena_layout.{store}
+
+extern "C" fn keel_perf_storage() -> usize
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_cold_err_live_count() -> i64
+
+// Event indices and snapshot fields follow KEEL_PERF_EVENT_TOTALS.
+const EVENTS: usize = 13
+const WORD: usize = 8
+const ENABLED: usize = EVENTS * WORD
+const FRAME_PEAK: usize = ENABLED + WORD
+const ALLOC_BASE: usize = FRAME_PEAK + WORD
+
+@export("keel_perf_count")
+fn count(event: u32, amount: u64) {
+    let storage = unsafe { keel_perf_storage() }
+    if atomic_load_u64(storage + ENABLED, .Relaxed) != 0 {
+        let _ = atomic_fetch_add_u64(storage + event as usize * WORD, amount)
+    }
+}
+
+@export("keel_perf_record_frame_size")
+fn frame_peak(bytes: usize) {
+    let storage = unsafe { keel_perf_storage() }
+    if atomic_load_u64(storage + ENABLED, .Relaxed) == 0 { return }
+    let slot = storage + FRAME_PEAK
+    while true {
+        let peak = atomic_load_u64(slot, .Relaxed)
+        if bytes as u64 <= peak || atomic_cmpxchg_u64_raw(slot, peak, bytes as u64, 0) { return }
+    }
+}
+
+@export("keel_perf_counters_reset")
+fn reset() {
+    let storage = unsafe { keel_perf_storage() }
+    for event in 0..(EVENTS as i64) {
+        atomic_store_u64(storage + event as usize * WORD, 0, .Relaxed)
+    }
+    atomic_store_u64(storage + FRAME_PEAK, 0, .Relaxed)
+    atomic_store_u64(storage + ALLOC_BASE, builtin.lossy_to[u64](unsafe { keel_rt_audit_alloc_total() }), .Relaxed)
+    atomic_store_u64(storage + ENABLED, 1, .Relaxed)
+}
+
+@export("keel_perf_counters_snapshot")
+fn snapshot(out: usize) {
+    let storage = unsafe { keel_perf_storage() }
+    for event in 0..(EVENTS as i64) {
+        let offset = event as usize * WORD
+        store[u64](out + offset, atomic_load_u64(storage + offset, .Relaxed))
+    }
+    let allocs = builtin.lossy_to[u64](unsafe { keel_rt_audit_alloc_total() })
+    store[u64](out + EVENTS * WORD, allocs.wrapping_sub(atomic_load_u64(storage + ALLOC_BASE, .Relaxed)))
+    store[u64](out + (EVENTS + 1) * WORD, atomic_load_u64(storage + FRAME_PEAK, .Relaxed))
+    store[i64](out + (EVENTS + 2) * WORD, unsafe { keel_cold_err_live_count() })
+    store[i64](out + (EVENTS + 3) * WORD, unsafe { keel_rt_audit_live_bytes() })
+    store[i64](out + (EVENTS + 4) * WORD, unsafe { keel_rt_audit_live_handles() })
+}

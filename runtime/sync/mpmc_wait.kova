@@ -1,54 +1,49 @@
 // Channel arbitration over the native carrier's intrusive registration nodes.
 package rt.sync.mpmc_wait
 
-import rt.atomic.{atomic_load_u64}
-import rt.sync.mpmc.{mpmc_ring, mpmc_closed, mpmc_ring_count, mpmc_publish, mpmc_apply}
+import rt.sync.carrier_queue.{queue_push, WaitNodeLinks, registration}
+import rt.sync.blocking.{Transfer, Waiter, WaitApply, WaitRetire, WaitRegister, WAITER_KIND,
+                         empty_waiter, initialize_waiter, bind_node, wait_blocking, wait_limits,
+                         keel_task_is_canceled, keel_wait_op_try_complete}
+import rt.sync.waiters.{Wake, deliver_wakes, retire, claim_waiter, waiter_limits, register_ready,
+                        sync_interrupted, try_commit, op_lock, op_unlock, op_limits, has_cancel,
+                        is_interrupted_locked, keel_wait_op_outcome, keel_wait_op_claim_locked,
+                        read, write, empty_wake, WAIT_CLOSED, WAIT_CANCELED, NO_ARM,
+                        WAITER_OWNER, WAITER_DATA, WAITER_NODE, WAITER_ARM, WAITER_HINT, WAITER_RETIRE,
+                        waiter_op}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.sync.storage.{cancel_registry}
+import rt.atomic.{atomic_load_u64, kova_atomic_fetch_add_u64_seq_cst}
+import rt.sync.mpmc.{mpmc_ring, mpmc_closed, mpmc_ring_count, mpmc_publish, mpmc_apply, mpmc_claim_direct, mpmc_close_locked, channel_source,
+                    kova_channel_hint, kova_channel_queue, kova_channel_reservation,
+                    kova_channel_reserved_peer, kova_channel_wait_order,
+                    kova_channel_lock, kova_channel_unlock}
 
 const PENDING: i32 = 0
 const READY: i32 = 1
-const RECV_HINT: usize = 256
-const SEND_HINT: usize = 320
-const RECV_QUEUE: usize = 328
-const SEND_QUEUE: usize = 352
 const HALF_SEQUENCE: u64 = 9223372036854775807
 
 @repr(.c)
-struct Transfer { send: bool, reserve: bool, value: i64, out: usize, order: u64 }
+struct ChannelArm { waiter: Waiter, transfer: Transfer }
 
-@repr(.c)
-struct Wake { target: usize, ops: usize }
+extern "C" fn calloc(count: usize, size: usize) -> usize
+extern "C" fn free(address: usize)
 
-extern "C" fn keel_sync_channel_lock(ch: usize)
-extern "C" fn keel_sync_channel_unlock(ch: usize)
-extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
-extern "C" fn keel_sync_channel_hint(waiter: usize, send: bool)
-extern "C" fn keel_sync_deliver_wakes(wakes: usize, count: usize)
-extern "C" fn keel_sync_retire_waiter(waiter: usize)
-extern "C" fn keel_sync_claim_waiter(waiter: usize, wake: usize) -> bool
-extern "C" fn keel_sync_waiter_limits(waiter: usize) -> usize
-extern "C" fn keel_sync_register_ready(waiter: usize, queue: usize, wake: usize) -> bool
-extern "C" fn keel_sync_channel_pair(waiter: usize, peer: usize, limits: usize,
-                                     wakes: usize, out: usize, value: i64) -> bool
-extern "C" fn keel_sync_channel_direct_commit(ch: usize, waiter: usize, value: i64, wake: usize) -> i32
-extern "C" fn keel_sync_interrupted(limits: usize, winner: usize) -> i32
-extern "C" fn keel_sync_try_commit(waiter: usize, limits: usize, winner: usize) -> i32
-extern "C" fn keel_carrier_wait_queue_push(queue: usize, node: usize)
+fn node_for(waiter: usize) -> usize { return read[usize](waiter + WAITER_NODE) }
+fn owner_of(waiter: usize) -> usize { return read[usize](waiter + WAITER_OWNER) }
+fn data_of(waiter: usize) -> usize { return read[usize](waiter + WAITER_DATA) }
+fn arm_of(waiter: usize) -> usize { return read[usize](waiter + WAITER_ARM) }
+fn waiter_for(node: usize) -> usize { return registration(node).owner }
+fn word(address: usize, index: i64) -> usize { return read[usize](address + (index as usize) * 8) }
 
-fn word(address: usize, index: i64) -> usize {
-    return unsafe { ptr_load[usize](builtin.lossy_to[i64](address), index) }
-}
+fn peer_reservation(ch: usize) -> usize { return unsafe { *kova_channel_reserved_peer(ch) } }
+fn wake_at(wakes: usize, index: usize) -> usize { return wakes + index * (sizeof[Wake]() as usize) }
 
-fn node_for(waiter: usize) -> usize { return word(waiter, 0) }
-fn owner_of(waiter: usize) -> usize { return word(waiter, 9) }
-fn data_of(waiter: usize) -> usize { return word(waiter, 11) }
-fn arm_of(waiter: usize) -> usize { return word(waiter, 12) }
-fn wait_op(waiter: usize) -> usize { return word(node_for(waiter), 3) }
-fn waiter_for(node: usize) -> usize { return word(node, 5) }
-fn peer_reservation(ch: usize) -> usize { return word(ch, 6) }
-fn wake_at(wakes: usize, index: usize) -> usize { return wakes + (index << 4) }
+fn transfer(waiter: usize) -> Transfer { return read[Transfer](data_of(waiter)) }
 
-fn transfer(waiter: usize) -> Transfer {
-    return unsafe { *ptr.from_addr[*const Transfer](data_of(waiter)) }
+fn kova_channel_register_hint(waiter: usize, hint: usize) {
+    write[usize](waiter + WAITER_HINT, hint)
+    kova_atomic_fetch_add_u64_seq_cst(hint, 1)
 }
 
 fn head_waiter(queue: usize) -> usize {
@@ -60,7 +55,63 @@ fn set_channel_winner(winner: usize, waiter: usize) {
     unsafe { ptr_store[usize](builtin.lossy_to[i64](winner), 0, arm_of(waiter)) }
 }
 
-// The source gate keeps both queue nodes live until the native carrier
+// Address ordering keeps opposite select arms from deadlocking across channels.
+fn claim_pair(waiter: usize, peer: usize, limits: usize, wakes: usize, out: usize, value: i64) -> bool {
+    let actor = waiter_op(waiter)
+    let other = waiter_op(peer)
+    if actor == other { return false }
+    let peer_limits = op_limits(other)
+    let check_cancel = has_cancel(limits) || has_cancel(peer_limits)
+    let gate = if check_cancel { unsafe { (*cancel_registry()).gate } } else { unsafe { ptr.from_addr[*mut void](0) } }
+    if check_cancel { unsafe { keel_os_mutex_lock(gate) } }
+    let interrupted = is_interrupted_locked(limits) || is_interrupted_locked(peer_limits)
+    if check_cancel { unsafe { keel_os_mutex_unlock(gate) } }
+    if interrupted { return false }
+
+    let actor_first = actor != 0 && actor < other
+    let first = if actor_first { actor } else { other }
+    let second = if actor_first { other } else { actor }
+    op_lock(first)
+    if second != 0 { op_lock(second) }
+    let stale = unsafe { keel_wait_op_outcome(other) } != PENDING
+    let matched = !stale && (actor == 0 || unsafe { keel_wait_op_outcome(actor) } == PENDING)
+    if matched {
+        if out != 0 { write[i64](out, value) }
+        let actor_wake = if actor == 0 { empty_wake() }
+            else { unsafe { keel_wait_op_claim_locked(actor, READY, arm_of(waiter), 0) } }
+        write[Wake](wakes, actor_wake)
+        write[Wake](wake_at(wakes, 1), unsafe { keel_wait_op_claim_locked(other, READY, arm_of(peer), 0) })
+    }
+    if second != 0 { op_unlock(second) }
+    op_unlock(first)
+    if stale || matched { retire(peer) }
+    return matched
+}
+
+fn direct_commit(ch: usize, waiter: usize, value: i64, wake: usize) -> i32 {
+    let op = waiter_op(waiter)
+    if sync_interrupted(op_limits(op), 0) != PENDING { return -1 }
+    op_lock(op)
+    if unsafe { keel_wait_op_outcome(op) } != PENDING {
+        op_unlock(op)
+        retire(waiter)
+        return -1
+    }
+    let direct = mpmc_claim_direct(ch, value)
+    if direct == 2 {
+        let out = transfer(waiter).out
+        if out != 0 { write[i64](out, value) }
+        write[Wake](wake, unsafe { keel_wait_op_claim_locked(op, READY, arm_of(waiter), 0) })
+    }
+    op_unlock(op)
+    if direct == 2 {
+        if read[Wake](wake).target == 0 { return 0 }
+        retire(waiter)
+    }
+    return direct
+}
+
+// The source gate keeps both queue nodes live until arbitration
 // commits or rejects their operation pair.
 fn rendezvous(waiter: usize, limits: usize, wakes: usize) -> bool {
     let ch = owner_of(waiter)
@@ -69,17 +120,17 @@ fn rendezvous(waiter: usize, limits: usize, wakes: usize) -> bool {
     let actor = transfer(waiter)
     if actor.reserve || (ring.permits && mpmc_ring_count(ch) != 0) { return false }
     let reserved = peer_reservation(ch)
-    if !actor.send && reserved != 0 && wait_op(waiter) == reserved { return false }
-    let queue = ch + (if actor.send { RECV_QUEUE } else { SEND_QUEUE })
+    if !actor.send && reserved != 0 && waiter_op(waiter) == reserved { return false }
+    let queue = kova_channel_queue(ch, !actor.send)
     let mut node = word(queue, 0)
     while node != 0 {
         let peer = waiter_for(node)
         node = word(node, 1)
         let other = transfer(peer)
-        if wait_op(peer) == reserved || other.reserve { continue }
+        if waiter_op(peer) == reserved || other.reserve { continue }
         let destination = if actor.send { other.out } else { actor.out }
         let value = if actor.send { actor.value } else { other.value }
-        if unsafe { keel_sync_channel_pair(waiter, peer, limits, wakes, destination, value) } { return true }
+        if claim_pair(waiter, peer, limits, wakes, destination, value) { return true }
     }
     return false
 }
@@ -93,15 +144,15 @@ pub fn mpmc_pump(ch: usize, wakes: usize) {
             let mut count: usize = 0
             let mut blocked: u32 = 0
             while count < 15 {
-                let recv = if (blocked & 1) == 0 { head_waiter(ch + RECV_QUEUE) } else { 0 }
-                let send = if (blocked & 2) == 0 { head_waiter(ch + SEND_QUEUE) } else { 0 }
+                let recv = if (blocked & 1) == 0 { head_waiter(kova_channel_queue(ch, false)) } else { 0 }
+                let send = if (blocked & 2) == 0 { head_waiter(kova_channel_queue(ch, true)) } else { 0 }
                 if recv == 0 && send == 0 { break }
                 let receive = send == 0 || (recv != 0 && transfer(send).order.wrapping_sub(transfer(recv).order) <= HALF_SEQUENCE)
                 let waiter = if receive { recv } else { send }
                 let wake = wake_at(wakes, count)
                 if !receive && ring.permits && ring.capacity == 0 &&
-                    rendezvous(waiter, keel_sync_waiter_limits(waiter), wake) {
-                    keel_sync_retire_waiter(waiter)
+                    rendezvous(waiter, waiter_limits(waiter), wake) {
+                    retire(waiter)
                     let second = wake_at(wakes, count + 1)
                     if word(wake, 0) != 0 { count += 1 }
                     if word(second, 0) != 0 {
@@ -113,16 +164,16 @@ pub fn mpmc_pump(ch: usize, wakes: usize) {
                     continue
                 }
                 let mask: u32 = if receive { 1 } else { 2 }
-                if !keel_sync_claim_waiter(waiter, wake) { blocked |= mask }
+                if !claim_waiter(waiter, wake) { blocked |= mask }
                 if word(wake, 0) != 0 {
                     count += 1
                     blocked &= mask
                 }
             }
-            keel_sync_channel_unlock(ch)
-            keel_sync_deliver_wakes(wakes, count)
+            kova_channel_unlock(ch)
+            deliver_wakes(wakes, count)
             if count < 15 { return }
-            keel_sync_channel_lock(ch)
+            kova_channel_lock(ch)
         }
     }
 }
@@ -131,27 +182,27 @@ pub fn mpmc_pump(ch: usize, wakes: usize) {
 // waiter's hint add. Either the probe sees the slot or the transfer sees
 // the waiter and drains its queue.
 pub fn mpmc_notify(ch: usize, sent: bool) {
-    let hint = ch + (if sent { RECV_HINT } else { SEND_HINT })
+    let hint = kova_channel_hint(ch, !sent)
     if atomic_load_u64(hint, .SeqCst) == 0 { return }
-    unsafe { keel_sync_channel_lock(ch); keel_sync_channel_pump_unlock(ch) }
+    unsafe { kova_channel_lock(ch); channel_pump_unlock(ch) }
 }
 
 fn try_direct(ch: usize, value: i64, wake: usize) -> bool {
-    if atomic_load_u64(ch + RECV_HINT, .Relaxed) == 0 { return false }
+    if atomic_load_u64(kova_channel_hint(ch, false), .Relaxed) == 0 { return false }
     unsafe {
-        keel_sync_channel_lock(ch)
-        let mut node = word(ch + RECV_QUEUE, 0)
+        kova_channel_lock(ch)
+        let mut node = word(kova_channel_queue(ch, false), 0)
         while node != 0 {
             let waiter = waiter_for(node)
             node = word(node, 1)
-            let direct = keel_sync_channel_direct_commit(ch, waiter, value, wake)
+            let direct = direct_commit(ch, waiter, value, wake)
             if direct < 0 { continue }
             if direct == 0 { break }
-            keel_sync_channel_unlock(ch)
-            if direct == 2 { keel_sync_deliver_wakes(wake, 1) }
+            kova_channel_unlock(ch)
+            if direct == 2 { deliver_wakes(wake, 1) }
             return true
         }
-        keel_sync_channel_unlock(ch)
+        kova_channel_unlock(ch)
         return mpmc_publish(ch, value, false)
     }
 }
@@ -162,7 +213,7 @@ pub fn mpmc_probe(waiter: usize, limits: usize, winner: usize, probe_op: usize, 
     let actor = transfer(waiter)
     unsafe {
         if ring.capacity != 0 && !ring.permits {
-            let interruption = keel_sync_interrupted(limits, winner)
+            let interruption = sync_interrupted(limits, winner)
             if interruption != PENDING { return interruption }
             let outcome = if actor.send && try_direct(ch, actor.value, wakes) { READY }
                 else { mpmc_apply(ch, actor.send, actor.reserve, actor.value, actor.out, 0) }
@@ -170,17 +221,17 @@ pub fn mpmc_probe(waiter: usize, limits: usize, winner: usize, probe_op: usize, 
             if outcome == READY { mpmc_notify(ch, actor.send) }
             return outcome
         }
-        keel_sync_channel_lock(ch)
+        kova_channel_lock(ch)
         let reserved = probe_op != 0 && !actor.send && probe_op == peer_reservation(ch)
         if ring.capacity == 0 && !reserved && rendezvous(waiter, limits, wakes) {
-            keel_sync_channel_unlock(ch)
-            keel_sync_deliver_wakes(wake_at(wakes, 1), 1)
+            kova_channel_unlock(ch)
+            deliver_wakes(wake_at(wakes, 1), 1)
             set_channel_winner(winner, waiter)
             return READY
         }
-        let outcome = keel_sync_try_commit(waiter, limits, winner)
-        if ring.permits && outcome == READY { keel_sync_channel_pump_unlock(ch) }
-        else { keel_sync_channel_unlock(ch) }
+        let outcome = try_commit(waiter, limits, winner)
+        if ring.permits && outcome == READY { channel_pump_unlock(ch) }
+        else { kova_channel_unlock(ch) }
         return outcome
     }
 }
@@ -189,46 +240,180 @@ pub fn mpmc_register(waiter: usize, wakes: usize) {
     let ch = owner_of(waiter)
     let ring = mpmc_ring(ch)
     let send = transfer(waiter).send
-    let queue = ch + (if send { SEND_QUEUE } else { RECV_QUEUE })
+    let queue = kova_channel_queue(ch, send)
     unsafe {
-        keel_sync_channel_lock(ch)
-        let order = ptr_load[u64](builtin.lossy_to[i64](ch), 7)
-        ptr_store[u64](builtin.lossy_to[i64](ch), 7, order.wrapping_add(1))
-        ptr_store[u64](builtin.lossy_to[i64](data_of(waiter)), 3, order)
+        kova_channel_lock(ch)
+        let order_cell = kova_channel_wait_order(ch)
+        let order = *order_cell
+        *order_cell = order.wrapping_add(1)
+        let transfer_order = ptr.from_addr[*mut u64](data_of(waiter) + 24)
+        *transfer_order = order
         if ring.permits && ring.capacity != 0 {
-            keel_carrier_wait_queue_push(queue, node_for(waiter))
-            keel_sync_channel_pump_unlock(ch)
+            queue_push(queue, node_for(waiter))
+            channel_pump_unlock(ch)
             return
         }
         if ring.capacity != 0 {
-            keel_sync_channel_hint(waiter, send)
-        } else if rendezvous(waiter, keel_sync_waiter_limits(waiter), wakes) {
-            keel_sync_retire_waiter(waiter)
-            keel_sync_channel_unlock(ch)
-            keel_sync_deliver_wakes(wakes, 2)
+            kova_channel_register_hint(waiter, kova_channel_hint(ch, send))
+        } else if rendezvous(waiter, waiter_limits(waiter), wakes) {
+            retire(waiter)
+            kova_channel_unlock(ch)
+            deliver_wakes(wakes, 2)
             return
         }
-        let ready = keel_sync_register_ready(waiter, queue, wakes)
-        if ring.permits || (ring.capacity != 0 && ready) { keel_sync_channel_pump_unlock(ch) }
-        else { keel_sync_channel_unlock(ch) }
-        if ready { keel_sync_deliver_wakes(wakes, 1) }
+        let ready = register_ready(waiter, queue, wakes)
+        if ring.permits || (ring.capacity != 0 && ready) { channel_pump_unlock(ch) }
+        else { kova_channel_unlock(ch) }
+        if ready { deliver_wakes(wakes, 1) }
     }
 }
 
-extern "C" fn keel_sync_channel_permit_fault()
+extern "C" fn keel_rt_fatal_trap(message: String)
 
 pub fn mpmc_finish_permit(ch: usize, send: bool, value: i64) {
     unsafe {
-        keel_sync_channel_lock(ch)
-        let address = builtin.lossy_to[i64](ch)
-        let reserved = ptr_load[u64](address, 5)
-        ptr_store[u64](address, 5, reserved.wrapping_sub(1))
-        ptr_store[usize](address, 6, 0)
+        kova_channel_lock(ch)
+        let reserved = kova_channel_reservation(ch)
+        *reserved = (*reserved).wrapping_sub(1)
+        let peer = kova_channel_reserved_peer(ch)
+        *peer = 0
         if send && !mpmc_publish(ch, value, true) {
-            keel_sync_channel_unlock(ch)
-            keel_sync_channel_permit_fault()
+            kova_channel_unlock(ch)
+            keel_rt_fatal_trap("channel send permit lost its reserved capacity")
             return
         }
-        keel_sync_channel_pump_unlock(ch)
+        channel_pump_unlock(ch)
+    }
+}
+
+fn channel_pump_unlock(ch: usize) {
+    let mut wakes: [16]Wake = [empty_wake(); 16]
+    mpmc_pump(ch, unsafe { builtin.addr(builtin.stack_addr(wakes)) })
+}
+
+pub fn mpmc_close(ch: usize) {
+    mpmc_close_locked(ch)
+    channel_pump_unlock(ch)
+}
+
+pub fn channel_transfer(value: i64, out: usize, send: bool, reserve: bool) -> Transfer {
+    return Transfer { send: send, reserve: reserve, value: value, out: out, order: 0,
+        out_value: 0, deferred_out: 0 }
+}
+
+fn apply_channel(waiter: usize) -> i32 {
+    let ch = owner_of(waiter)
+    let request = transfer(waiter)
+    let receiver = if request.reserve { head_waiter(kova_channel_queue(ch, false)) } else { 0 }
+    return mpmc_apply(ch, request.send, request.reserve, request.value, request.out,
+        if receiver != 0 { waiter_op(receiver) } else { 0 })
+}
+
+fn retire_channel(waiter: usize) {
+    let ch = owner_of(waiter)
+    if peer_reservation(ch) == waiter_op(waiter) {
+        let reserved = kova_channel_reserved_peer(ch)
+        unsafe { *reserved = 0 }
+    }
+}
+
+pub fn setup_channel_waiter(waiter: usize, ch: usize, data: usize, arm: usize) {
+    let apply: WaitApply = |arg: usize| { return apply_channel(arg) }
+    initialize_waiter(waiter, channel_source(ch), ch, apply, data, arm)
+    write[u16](waiter + WAITER_KIND, 6)
+    let ring = mpmc_ring(ch)
+    if ring.permits && ring.capacity == 0 {
+        let hook: WaitRetire = |arg: usize| { retire_channel(arg) }
+        write[WaitRetire](waiter + WAITER_RETIRE, hook)
+    }
+}
+
+pub fn probe_channel(waiter: usize, limits: usize, arm: usize, op: usize) -> i32 {
+    let mut wakes: [2]Wake = [empty_wake(); 2]
+    return mpmc_probe(waiter, limits, arm, op, unsafe { builtin.addr(builtin.stack_addr(wakes)) })
+}
+
+pub fn register_channel(waiter: usize) {
+    let mut wakes: [2]Wake = [empty_wake(); 2]
+    mpmc_register(waiter, unsafe { builtin.addr(builtin.stack_addr(wakes)) })
+}
+
+pub fn try_channel(ch: usize, value: i64, out: usize, send: bool) -> i32 {
+    let mut data = channel_transfer(value, out, send, false)
+    let mut storage = empty_waiter()
+    let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
+    setup_channel_waiter(waiter, ch, unsafe { builtin.addr(builtin.stack_addr(data)) }, NO_ARM)
+    let mut arm = NO_ARM
+    return probe_channel(waiter, 0, unsafe { builtin.addr(builtin.stack_addr(arm)) }, 0)
+}
+
+pub fn wait_channel(ch: usize, value: i64, out: usize, send: bool, reserve: bool, cancel: usize, deadline: i64) -> i32 {
+    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+    let mut data = channel_transfer(value, out, send, reserve)
+    let data_addr = unsafe { builtin.addr(builtin.stack_addr(data)) }
+    let mut storage = empty_waiter()
+    let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
+    setup_channel_waiter(waiter, ch, data_addr, NO_ARM)
+    let mut limits = wait_limits(cancel, deadline)
+    let mut arm = NO_ARM
+    let outcome = probe_channel(waiter, unsafe { builtin.addr(builtin.stack_addr(limits)) },
+        unsafe { builtin.addr(builtin.stack_addr(arm)) }, 0)
+    if outcome != PENDING { return outcome }
+    let register: WaitRegister = |arg: usize| { register_channel(arg) }
+    return wait_blocking(waiter, limits, register, false, data_addr)
+}
+
+fn set_arm_status(status: usize, value: i32) {
+    if status != 0 { write[i32](status, value) }
+}
+
+pub fn arm_channel(ch: usize, value: i64, out: usize, send: bool, op: usize, node: usize, status: usize) -> bool {
+    if ch == 0 || op == 0 || node == 0 {
+        set_arm_status(status, WAIT_CLOSED)
+        return true
+    }
+    let mut data = channel_transfer(value, out, send, false)
+    let mut storage = empty_waiter()
+    let probe = unsafe { builtin.addr(builtin.stack_addr(storage)) }
+    setup_channel_waiter(probe, ch, unsafe { builtin.addr(builtin.stack_addr(data)) }, NO_ARM)
+    let mut arm = NO_ARM
+    let immediate = probe_channel(probe, 0, unsafe { builtin.addr(builtin.stack_addr(arm)) }, op)
+    if immediate != PENDING {
+        set_arm_status(status, immediate)
+        return true
+    }
+    let waiter = unsafe { calloc(1, sizeof[ChannelArm]() as usize) }
+    if waiter == 0 {
+        set_arm_status(status, WAIT_CLOSED)
+        return true
+    }
+    let delivery = waiter + (sizeof[Waiter]() as usize)
+    write[Transfer](delivery, data)
+    setup_channel_waiter(waiter, ch, delivery, NO_ARM)
+    write[usize](waiter + WAITER_NODE, node)
+    let hook: WaitRetire = |arg: usize| {
+        retire_channel(arg)
+        let external = node_for(arg)
+        write[usize](external + 40, 0)
+        unsafe { free(arg) }
+    }
+    write[WaitRetire](waiter + WAITER_RETIRE, hook)
+    write[WaitNodeLinks](node, WaitNodeLinks { prev: 0, next: 0, queue: 0 })
+    bind_node(waiter, op)
+    set_arm_status(status, PENDING)
+    register_channel(waiter)
+    return false
+}
+
+@export("keel_mpmc_chan_wait_op_cancel_recv")
+pub fn cancel_channel(ch: usize, op: usize, node: usize) {
+    if ch == 0 || node == 0 { return }
+    kova_channel_lock(ch)
+    let queue = read[WaitNodeLinks](node).queue
+    let queued = queue == kova_channel_queue(ch, false) || queue == kova_channel_queue(ch, true)
+    if queued { retire(waiter_for(node)) }
+    kova_channel_unlock(ch)
+    if queued && op != 0 {
+        let _completed = unsafe { keel_wait_op_try_complete(op, WAIT_CANCELED, NO_ARM, 0) }
     }
 }

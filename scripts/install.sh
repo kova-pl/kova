@@ -339,6 +339,17 @@ fi
 [ -f "$package/lib/libkeel_rt.a" ] && [ ! -L "$package/lib/libkeel_rt.a" ] ||
     fail "archive does not contain lib/libkeel_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
+for required in \
+    core/obs/event_ring.kova \
+    core/obs/events.kova \
+    core/obs/incident_sink.kova \
+    core/obs/ledger.kova \
+    core/obs/log_anchor.kova \
+    core/obs/log_export.kova
+do
+    [ -f "$package/$required" ] && [ ! -L "$package/$required" ] ||
+        fail "archive does not contain $required"
+done
 
 real_directory() {
     [ -d "$1" ] && [ ! -L "$1" ]
@@ -407,7 +418,7 @@ trap 'exit 1' HUP INT TERM
 transaction=$(mktemp -d "$prefix/.kova-install.XXXXXX")
 mkdir -- "$transaction/new" "$transaction/journal"
 
-for directory in bin lib include std x; do
+for directory in bin lib include core std x index; do
     source="$package/$directory"
     [ -d "$source" ] || continue
     [ ! -L "$source" ] || fail "archive contains a symlink in place of $directory/"
@@ -420,7 +431,7 @@ for directory in bin lib include std x; do
     esac
 done
 
-for directory in bin lib include std x; do
+for directory in bin lib include core std x index; do
     staged="$transaction/new/$directory"
     [ -d "$staged" ] || continue
     destination="$prefix/$directory"

@@ -90,7 +90,7 @@ class TestD4SubBlobCdcAndKview(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov918_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/chunk_kview.kova", pkg_dir / "chunk_kview.kova")
+            (pkg_dir / "chunk_kview.kova").symlink_to(REPO_ROOT / "compiler/dev_cache/chunk_kview.kova")
             test_dst = pkg_dir / "test_subblob_cdc_kview.kova"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_subblob_cdc_kview.kova", test_dst)
             proc = subprocess.run(

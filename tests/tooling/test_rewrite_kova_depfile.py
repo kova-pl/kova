@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -45,8 +47,11 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         staged_inputs += [
             staged / "compiler" / "loader.kova",
             staged / "compiler" / "diagnostics" / "diagnostic_playbook.kova",
-            staged / "runtime" / "mem.kova",
+            staged / "runtime" / "sync" / "wait_core_exports.kova",
             staged / "std" / "mem" / "mem.kova",
+            ROOT / "runtime" / "sync" / "wait_core_exports.kova",
+            ROOT / "std" / "mem" / "mem.kova",
+            ROOT / "core" / "obs" / "task_context.kova",
         ]
         inputs = " ".join(self.subject.escape_path(path) for path in staged_inputs)
         depfile.write_text(f"{output}: {inputs}\n", encoding="utf-8")
@@ -67,8 +72,9 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         for expected in (
             "compiler/loader.kova",
             "compiler/diagnostics/diagnostic_playbook.kova",
-            "runtime/mem.kova",
+            "runtime/sync/wait_core_exports.kova",
             "std/mem/mem.kova",
+            "core/obs/task_context.kova",
         ):
             target = Path(ROOT / expected).resolve()
             self.assertTrue(target.is_file(), target)
@@ -81,11 +87,35 @@ class RewriteKovaDepfileTests(unittest.TestCase):
             target = Path(re.sub(r"\\(.)", r"\1", prerequisite))
             self.assertTrue(target.is_file(), target)
 
+    def test_checkout_imports_stage_only_entries_and_preserve_local_fixtures(self):
+        staged = self.work / "sources"
+        # Re-staging must remove stale copies from an earlier full distribution.
+        (staged / "std").mkdir(parents=True)
+        subprocess.run(
+            [sys.executable, "-B", HARNESS, "--checkout-imports", staged, *FIXTURES],
+            check=True, capture_output=True, text=True, timeout=300,
+        )
+        sources = staged / "compiler"
+        self.assertEqual(list(staged.iterdir()), [sources])
+        self.assertEqual({path.name for path in sources.iterdir()},
+                         {"kova_s1.kova", *(fixture.name for fixture in FIXTURES)})
+        compiler = (sources / "kova_s1.kova").read_text(encoding="utf-8")
+        self.assertNotIn("\nfn main() -> i64 {", compiler)
+        self.assertIn("import stage1.kova_s1_frontend\n", compiler)
+        self.assertIn("import stage1.build_cas\n", compiler)
+        self.assertIn("import rt.sync.wait_core_exports\n", compiler)
+        harness = (sources / FIXTURES[0].name).read_text(encoding="utf-8")
+        self.assertIn("import kova_s1\n", harness)
+        self.assertIn("import cgu_codegen_probe\n", harness)
+        self.assertIn("import stage1.opt.input_discovery_index.{InputFileStamp}", harness)
+        self.assertIn("import std.collections.{HashMap, Vec}", harness)
+        self.assertIn("\nfn main() -> i64 {", (ROOT / "compiler/kova_s1.kova").read_text(encoding="utf-8"))
+
     def test_harness_and_cmake_stage_the_compiler_tree(self):
         harness = HARNESS.read_text(encoding="utf-8")
         cmake = CMAKE.read_text(encoding="utf-8")
         self.assertIn('shutil.copytree(ROOT / "compiler", root / "compiler")', harness)
-        self.assertIn('for tree in ("std", "runtime", "x")', harness)
+        self.assertIn('for tree in ("std", "runtime", "x", "core")', harness)
         self.assertIn('sources = root / "compiler"', harness)
         self.assertIn(
             '"${_keel_stage1_test_sources}/compiler/${_keel_stage1_harness_name}"',

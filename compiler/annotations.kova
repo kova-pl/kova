@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_platform
+import kinds
 
 import runtime_abi
 import state
@@ -9,6 +10,27 @@ import scalar_literals
 import process
 import annotation_effects
 import annotation_schema
+
+// Closed inventory for application source. Target metadata also describes
+// annotations used by the bundled implementation and the compiler itself.
+const PUBLIC_ANNOTATIONS: [18]String = [
+    "allow", "annotation", "cfg", "deny", "deprecated", "derive", "expect", "export",
+    "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
+    "repr", "test", "unique",
+]
+
+fn runtime_primitive_package(pkg: String) -> bool {
+    return pkg == "runtime" || pkg == "std.internal" ||
+        str_starts_with(pkg, "runtime.") || str_starts_with(pkg, "std.internal.")
+}
+
+fn internal_annotation(name: String) -> bool {
+    if annotation_targets(name) == "" && !discovery_annotation(name) { return false }
+    for public_name in PUBLIC_ANNOTATIONS {
+        if name == public_name { return false }
+    }
+    return true
+}
 
 // Each annotated subject is indexed by its first token after the prefix.
 // An annotation retains the name position and the half-open argument span.
@@ -33,7 +55,16 @@ fn find_annotation(st: CompilerState, records: i64, name: String) -> i64 {
 }
 
 fn annotation_named(st: CompilerState, subject: i64, name: String) -> i64 {
-    return find_annotation(st, annotations_at(st, subject), name)
+    let records = annotations_at(st, subject)
+    let entry = find_annotation(st, records, name)
+    // Layout consumers use the same records for source and imported metadata.
+    // Keep the original @repr span in the prefix for source diagnostics.
+    if name == "repr" && ivec_len(entry) > 4 { return ivec_get(entry, 5) }
+    if name == "align" && entry == 0 {
+        let repr = find_annotation(st, records, "repr")
+        if ivec_len(repr) > 4 { return ivec_get(repr, 4) }
+    }
+    return entry
 }
 
 fn declaration_target(st: CompilerState) -> String {
@@ -44,20 +75,31 @@ fn declaration_target(st: CompilerState) -> String {
 }
 
 fn annotation_targets(name: String) -> String {
+    if name == "internal" { return "|fn|struct|enum|trait|type|const|" }
+    if name == "thread_local" { return "|let|const|" }
+    if name == "doc" || name == "no_sanitize" { return "|fn|" }
+    if name == "qualified_imports" { return "|package|" }
     if str_eq(name, "cfg") || str_eq(name, "preview") {
         return "|package|fn|struct|enum|trait|impl|field|variant|type|const|let|test|"
     }
-    if str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") {
+    if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
         return "|package|fn|struct|enum|trait|impl|stmt|return|type|const|let|test|"
     }
-    if str_eq(name, "repr") { return "|struct|enum|" }
+    if str_eq(name, "repr") { return "|struct|enum|field|" }
     if str_eq(name, "align") { return "|struct|enum|field|" }
     if str_eq(name, "inline") || str_eq(name, "cold") || str_eq(name, "hot") ||
         str_eq(name, "export") || str_eq(name, "domain_entry") { return "|fn|" }
-    if str_eq(name, "effects_of") { return "|fn|" }
+    if str_eq(name, "effects_of") || str_eq(name, "io") { return "|fn|" }
     if str_eq(name, "pure") || str_eq(name, "no_alloc") || str_eq(name, "no_suspend") { return "|fn|fn_type|" }
-    if str_eq(name, "view") { return "|struct|" }
-    if str_eq(name, "annotation") || str_eq(name, "invariant") { return "|struct|" }
+    if str_eq(name, "view") { return "|fn|struct|" }
+    if str_eq(name, "max_copy_bytes") || str_eq(name, "trusted") { return "|fn|" }
+    if str_eq(name, "composition_root") { return "|struct|fn|" }
+    if name == "aspect" { return "|fn|" }
+    if str_eq(name, "requires") || str_eq(name, "ensures") || str_eq(name, "modifies") { return "|fn|" }
+    if str_eq(name, "loop_invariant") || str_eq(name, "decreases") { return "|stmt|fn|" }
+    if str_eq(name, "sync_lock_guard") { return "|struct|" }
+    if str_eq(name, "annotation") { return "|struct|" }
+    if str_eq(name, "invariant") { return "|struct|fn|stmt|" }
     if str_eq(name, "unique") || str_eq(name, "derive") { return "|struct|enum|" }
     if str_eq(name, "must_use") { return "|fn|struct|enum|" }
     if str_eq(name, "deprecated") { return "|fn|struct|enum|trait|field|variant|type|const|" }
@@ -84,9 +126,14 @@ fn annotation_has_target(targets: String, target: String) -> bool {
     return false
 }
 
+fn hir_contract_annotation(name: String) -> bool {
+    return name == "requires" || name == "ensures" || name == "invariant" || name == "loop_invariant"
+}
+
 fn annotation_repeatable(name: String) -> bool {
     return str_eq(name, "cfg") || str_eq(name, "preview") || str_eq(name, "invariant") || str_eq(name, "derive") ||
-        str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") ||
+        str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") ||
+        str_eq(name, "requires") || str_eq(name, "ensures") || str_eq(name, "loop_invariant") ||
         str_eq(name, "wire_tombstone")
 }
 
@@ -98,6 +145,9 @@ fn annotation_flag(name: String) -> i64 {
     if str_eq(name, "no_suspend") { return 128 }
     if str_eq(name, "domain_entry") { return 256 }
     if str_eq(name, "cache_invariant") { return DECL_CACHE_INVARIANT }
+    if str_eq(name, "sync_lock_guard") { return DECL_SYNC_LOCK_GUARD }
+    if str_eq(name, "io") { return DECL_IO }
+    if name == "internal" { return DECL_INTERNAL }
     return 0
 }
 
@@ -117,6 +167,65 @@ fn annotation_arg(st: CompilerState, entry: i64, name: String) -> i64 {
         i += 1
     }
     return -1
+}
+
+fn test_todo_reason(st: CompilerState, entry: i64) -> String {
+    if entry == 0 { return "" }
+    let todo = annotation_argument_named(st, annotation_arguments(st, entry), "todo")
+    return if annotation_string_argument(st, todo) { token_text(st, ivec_get(todo, 1)) } else { "" }
+}
+
+fn validate_todo_argument(st: CompilerState, entry: i64, target: String) {
+    let name = annotation_name(entry)
+    if name == "todo" {
+        report_error_at(st, ivec_get(entry, 0), "E0801", "`@todo` is not supported. Use `std.todo(...)` in production or `@test(..., todo: \"reason\")` for a test")
+        return
+    }
+    if (target != "fn" && name != "test") || ivec_get(entry, 1) + 1 >= ivec_get(entry, 2) { return }
+    let args = annotation_arguments(st, entry)
+    let mut seen = false
+    let mut i = 0
+    while i < ivec_len(args) {
+        let arg = ivec_get(args, i)
+        let label = ivec_get(arg, 0)
+        if label >= 0 && token_text(st, label) == "todo" {
+            if name != "test" {
+                report_error_at(st, label, "E0803", "`todo:` is only supported on `@test` functions")
+            } else if seen {
+                report_error_at(st, label, "E0803", "duplicate `todo:` in `@test`")
+            } else if !annotation_string_argument(st, arg) || annotation_blank(token_text(st, ivec_get(arg, 1))) {
+                report_error_at(st, label, "E0803", "`@test` requires a non-empty quoted `todo:` reason")
+            }
+            seen = true
+        }
+        i += 1
+    }
+}
+
+fn max_copy_bytes_budget(st: CompilerState, entry: i64) -> i64 {
+    if entry == 0 { return -1 }
+    let mut pos = ivec_get(entry, 1)
+    let mut end = ivec_get(entry, 2)
+    if end > pos && ivec_get(st.tok_kinds, end - 1) == 44 { end -= 1 }
+    let separator = ivec_get(st.tok_kinds, pos + 1)
+    if end - pos == 3 && (token_text(st, pos) == "bytes" || token_text(st, pos) == "limit") &&
+        (separator == 58 || separator == 61) {
+        pos += 2
+    }
+    if pos + 1 != end || ivec_get(st.tok_kinds, pos) != 2 { return -1 }
+    let raw = token_text(st, pos)
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < str_len(raw) {
+        let ch = str_at(raw, i)
+        if ch == 95 { i += 1; continue }
+        if ch < 48 || ch > 57 { return -1 }
+        let digit = ch - 48
+        if acc > (9223372036854775807 - digit) / 10 { return -1 }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    return acc
 }
 
 fn annotation_mode(st: CompilerState, entry: i64) -> String {
@@ -170,6 +279,9 @@ fn cfg_matches(st: CompilerState, entry: i64) -> bool {
             active = active && str_eq(value, svec_get(st.target_config, 0))
         } else if str_eq(key, "target_arch") && kind == 3 {
             active = active && str_eq(value, svec_get(st.target_config, 1))
+        } else if str_eq(key, "target_family") && kind == 3 && (value == "native" || value == "wasm") {
+            let wasm = str_starts_with(svec_get(st.target_config, 1), "wasm")
+            active = active && (wasm == (value == "wasm"))
         } else if str_eq(key, "pointer_width") && kind == 2 {
             active = active && str_eq(value, svec_get(st.target_config, 2))
         } else {
@@ -240,7 +352,26 @@ fn read_annotation(st: CompilerState) -> i64 {
     let names: i64 = svec_new()
     let _name: i64 = svec_push(names, name)
     let _names: i64 = ivec_push(entry, names)
-    if has_args { advance(st) }
+    if has_args {
+        advance(st)
+        if !hir_contract_annotation(name) && name != "aspect" && !metadata_declaration(st, pos) {
+            let args = annotation_arguments(st, entry)
+            if name == "repr" { record_repr_alignment(st, entry, args) }
+            let mut i = 0
+            while i < ivec_len(args) {
+                let label_pos = ivec_get(ivec_get(args, i), 0)
+                if label_pos >= 0 {
+                    let label = token_text(st, label_pos)
+                    if name == "export" && (label == "symbol" || label == "name") {
+                        report_syntax_migration(st, label_pos, "export")
+                    } else if ivec_get(st.tok_kinds, label_pos + 1) == TOK_EQ {
+                        report_syntax_migration(st, label_pos + 1, "annotation_equals")
+                    }
+                }
+                i += 1
+            }
+        }
+    }
     return entry
 }
 
@@ -285,6 +416,8 @@ fn annotation_conflict(st: CompilerState, records: i64, index: i64, name: String
         if (!annotation_repeatable(name) && str_eq(name, other)) ||
             (str_eq(name, "cold") && str_eq(other, "hot")) ||
             (str_eq(name, "hot") && str_eq(other, "cold")) ||
+            (str_eq(name, "io") && str_eq(other, "pure")) ||
+            (str_eq(name, "pure") && str_eq(other, "io")) ||
             (str_eq(name, "likely") && str_eq(other, "unlikely")) ||
             (str_eq(name, "unlikely") && str_eq(other, "likely")) {
             return true
@@ -294,27 +427,74 @@ fn annotation_conflict(st: CompilerState, records: i64, index: i64, name: String
     return false
 }
 
+fn layout_annotation_record(pos: i64, arg: i64, name: String) -> i64 {
+    let record = ivec_new()
+    let _pos = ivec_push(record, pos)
+    let _start = ivec_push(record, ivec_get(arg, 1))
+    let _end = ivec_push(record, ivec_get(arg, 2))
+    let names = svec_new()
+    let _name = svec_push(names, name)
+    let _names = ivec_push(record, names)
+    return record
+}
+
+fn valid_layout_alignment(st: CompilerState, start: i64, end: i64) -> bool {
+    if start + 1 != end || ivec_get(st.tok_kinds, start) != TOK_INT { return false }
+    let alignment = annotation_small_integer(st, start)
+    return alignment >= 1 && alignment <= 4096 && (alignment & (alignment - 1)) == 0
+}
+
+fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
+    let alignment = annotation_argument_named(st, args, "align")
+    let count = ivec_len(args)
+    if alignment == 0 || count > 2 { return }
+    let mut representation: i64 = 0
+    if count == 2 {
+        let other = if ivec_get(args, 0) == alignment { ivec_get(args, 1) } else { ivec_get(args, 0) }
+        if ivec_get(other, 0) >= 0 || annotation_mode(st, other) != "c" { return }
+        representation = layout_annotation_record(ivec_get(entry, 0), other, "repr")
+    }
+    // The declaration index retains the first read of a prefix. Store the
+    // layout records during that read, including in the declaration scan.
+    let _align = ivec_push(entry, layout_annotation_record(ivec_get(alignment, 0), alignment, "align"))
+    let _repr = ivec_push(entry, representation)
+}
+
+fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 {
+    let pos = ivec_get(entry, 0)
+    let mode = annotation_mode(st, entry)
+    if target == "struct" {
+        if mode == "c" { return 1 }
+        if mode == "packed" || mode == "transparent" { return 0 }
+    } else if target == "enum" &&
+        (mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32") {
+        return 0
+    }
+
+    if ivec_len(entry) > 4 {
+        let representation = ivec_get(entry, 5)
+        if target == "struct" || (target == "field" && representation == 0) {
+            let align = ivec_get(entry, 4)
+            let start = ivec_get(align, 1)
+            if ivec_get(st.tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
+                return if representation == 0 { 0 } else { 1 }
+            }
+            report_error_at(st, start, "E0815", "alignment must be a power of two in 1..4096")
+            return 0
+        }
+    }
+    report_error_at(st, pos, "E0815", "invalid representation for " + target)
+    return 0
+}
+
 fn annotation_layout(st: CompilerState, entry: i64, name: String, target: String) -> i64 {
     let pos: i64 = ivec_get(entry, 0)
     if str_eq(name, "repr") {
-        let mode: String = annotation_mode(st, entry)
-        if str_eq(target, "struct") {
-            if str_eq(mode, "c") { return 1 }
-            if str_eq(mode, "packed") || str_eq(mode, "transparent") { return 0 }
-        } else if str_eq(target, "enum") {
-            if str_eq(mode, "c") || str_eq(mode, "u8") || str_eq(mode, "u16") ||
-                str_eq(mode, "u32") || str_eq(mode, "u64") || str_eq(mode, "i32") { return 0 }
-        }
-        report_error_at(st, pos, "E0815", "invalid representation for " + target)
+        return annotation_repr_layout(st, entry, target)
     } else if str_eq(name, "align") {
-        let arg: i64 = ivec_get(entry, 1)
-        if arg + 1 == ivec_get(entry, 2) && ivec_get(st.tok_kinds, arg) == 2 {
-            let n: i64 = annotation_small_integer(st, arg)
-            let mut power: i64 = 1
-            while power < n && power < 4096 { power = power * 2 }
-            if n == power { return 0 }
+        if !valid_layout_alignment(st, ivec_get(entry, 1), ivec_get(entry, 2)) {
+            report_error_at(st, pos, "E0816", "alignment must be a power of two in 1..4096")
         }
-        report_error_at(st, pos, "E0816", "alignment must be a power of two in 1..4096")
     } else if str_eq(name, "inline") && ivec_get(entry, 1) != ivec_get(entry, 2) {
         let mode: String = annotation_mode(st, entry)
         if !str_eq(mode, "hint") && !str_eq(mode, "always") && !str_eq(mode, "never") {
@@ -390,7 +570,11 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
-        if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
+        validate_todo_argument(st, entry, target)
+        if name == "thread_local" && (!runtime_primitive_package(package_name(st, subject)) ||
+            has_decl_flag(flags, 16)) {
+            report_error_at(st, pos, "E0928", "`@thread_local` is private to runtime and std.internal")
+        } else if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
             str_eq(annotation_import_package(st, name, pos), "") {
             report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
         }
@@ -428,11 +612,13 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
         if str_eq(name, "context_value") {
-            report_error_at(st, pos, "E0702", "`@context_value` is retired; use `Key[T]`")
+            report_error_at(st, pos, "E0702", "`@context_value` is retired; pass a capability explicitly")
         } else if str_eq(name, "value") {
             report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
         } else if str_eq(name, "may_suspend") {
             report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
+        } else if name == "any_bit_pattern" {
+            report_error_at(st, pos, "E0946", "`@any_bit_pattern` is retired; use `@repr(.c)` and `@derive(BitwiseCopy, AnyBitPattern, NoPadding)` for padding-free binary layouts")
         } else if str_eq(targets, "") {
             // Qualified markers in metadata describe a declaration already
             // checked by its producer. Its schema need not be imported here.
@@ -440,17 +626,24 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
             if read_state_cell(st.annotation_name_pass) == 0 && !metadata_marker {
                 validate_schema_application(st, records, i, subject, target, "")
             }
+        } else if name == "no_sanitize" && (!runtime_primitive_package(package_name(st, subject)) ||
+                   find_annotation(st, records, "no_suspend") == 0) {
+            report_error_at(st, pos, "E0922", "`@no_sanitize` requires a runtime or std.internal `@no_suspend` function")
         } else if annotation_conflict(st, records, i, name) {
             report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" + name + "`")
         } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
             report_error_at(st, pos, "E0809", "preview feature is not enabled")
         } else {
-            if str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") {
+            if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
                 validate_annotation_policy(st, records, entry, name)
             } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
                 validate_policy_arguments(st, entry, name)
+            } else if name == "doc" && annotation_mode(st, entry) != "hidden" {
+                report_error_at(st, pos, "E0803", "`@doc` requires the argument hidden")
             } else if str_eq(name, "export") {
                 validate_export_arguments(st, entry)
+            } else if str_eq(name, "max_copy_bytes") && max_copy_bytes_budget(st, entry) < 0 {
+                report_error_at(st, pos, "E0803", "`@max_copy_bytes` requires one non-negative decimal integer that fits in i64")
             } else if str_eq(name, "json") {
                 validate_wire_annotation(st, entry, target)
             } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {
@@ -572,6 +765,9 @@ fn configure_annotation_target_triple(st: CompilerState, triple: String) {
     let _arch: i64 = svec_push(st.target_config, if arch == "arm64" { "aarch64" } else { arch })
     let _width: i64 = svec_push(st.target_config, i64_text(target_pointer_width(arch)))
     let _triple: i64 = svec_push(st.target_config, triple)
+    if !str_starts_with(arch, "wasm") && unsafe { keel_env_get("KEEL_ERR_BREADCRUMBS") } != "0" {
+        write_state_cell(st.err_site_recording, 1)
+    }
 }
 
 fn target_pointer_width(arch: String) -> i64 {
@@ -669,5 +865,5 @@ fn validate_package_annotations(st: CompilerState) {
 
 fn annotation_no_arguments(name: String) -> bool {
     return annotation_flag(name) != 0 || str_eq(name, "hot") || str_eq(name, "cold") ||
-        str_eq(name, "must_tail") || str_eq(name, "sensitive")
+        str_eq(name, "must_tail") || str_eq(name, "sensitive") || name == "qualified_imports" || name == "no_sanitize"
 }

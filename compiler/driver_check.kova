@@ -8,7 +8,7 @@ import driver_cli
 import runtime_abi
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
-import std.workspace.{workspace_manifest_destroy}
+import std.sys.workspace.{workspace_manifest_destroy}
 import std.text.{ends_with, split_vec}
 
 
@@ -60,31 +60,31 @@ fn driver_walk_sources(fs: i64, root: String, relative: String, files: Vec[Strin
     let mut i = 0
     while i < names.len() { let name = names.index_get(i); i += 1
         if name == "" { continue }
-        let path = path_join(relative, name)
+        let path = host_path_join(relative, name)
         if unsafe { keel_fs_os_is_dir(fs, path) } != 0 {
             if !driver_excluded_directory(name) { driver_walk_sources(fs, root, path, files) }
         } else if name != "mod.kova" && driver_source_file(name) && unsafe { keel_fs_os_is_file(fs, path) } != 0 {
-            let canonical = canonical_file(path_join(root, path))
+            let canonical = canonical_file(host_path_join(root, path))
             if canonical != "" { driver_unique_push(files, canonical) }
         }
     }
 }
 
 fn driver_project_directory(path: String) -> bool {
-    return hpb_manifest_file(path) != "" || hpb_is_file(path_join(path, "kova.work"))
+    return hpb_manifest_file(path) != "" || hpb_is_file(host_path_join(path, "kova.work"))
 }
 
 pub fn driver_find_project_root(start: String) -> String {
-    let mut path = unsafe { keel_path_realpath(start) }
+    let mut path = hps_real(start)
     if path == "" {
-        let cwd = unsafe { keel_path_realpath(".") }
+        let cwd = hps_real(".")
         if cwd == "" { return "" }
         path = driver_graph_path(cwd, start)
     }
-    if canonical_file(path) != "" { path = path_dirname(path) }
+    if canonical_file(path) != "" { path = host_path_dirname(path) }
     while path != "" {
         if driver_project_directory(path) { return path }
-        let parent = path_dirname(path)
+        let parent = host_path_dirname(path)
         if parent == path { break }; path = parent
     }
     return ""
@@ -92,8 +92,8 @@ pub fn driver_find_project_root(start: String) -> String {
 
 pub fn driver_check_is_collection(input: String) -> bool {
     if input == "..." || ends_with(input, "/...") { return true }
-    let absolute = unsafe { keel_path_realpath(input) }
-    if absolute == "" || (unsafe { keel_file_exists(path_join(absolute, ".")) }) == 0 { return false }
+    let absolute = hps_real(input)
+    if absolute == "" || (unsafe { keel_file_exists(host_path_join(absolute, ".")) }) == 0 { return false }
     return !driver_project_directory(absolute)
 }
 
@@ -105,15 +105,15 @@ fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, St
     else if ends_with(input, "/...") { base = str_slice(input, 0, str_len(input) - 4); recursive = true
         if base == "" { base = "." }
     }
-    let full = unsafe { keel_path_realpath(base) }
+    let full = hps_real(base)
     if full != "" {
-        let parent = path_dirname(full)
+        let parent = host_path_dirname(full)
         // read_dir requires a named child, not the capability root (".").
         if parent == full { return Err("cannot enumerate filesystem root with the current directory ABI") }
         let fs = unsafe { keel_fs_os_open(parent) }
         if fs != 0 {
             defer { unsafe { keel_fs_os_destroy(fs) } }
-            let name = path_basename(full)
+            let name = host_path_basename(full)
             if unsafe { keel_fs_os_is_dir(fs, name) } != 0 {
                 driver_walk_sources(fs, parent, name, files); return Ok(void)
             }
@@ -300,8 +300,8 @@ fn driver_module_cycle(modules: Vec[DriverModule], done: Vec[bool]) -> String {
 fn driver_graph_path(root: String, path: String) -> String {
     let path = hps_path(path)
     if root == "" { return path }
-    let joined = if str_starts_with(path, "/") || has_drive_root(path) { path } else { path_join(root, path) }
-    let canonical = unsafe { keel_path_realpath(joined) }
+    let joined = if str_starts_with(path, "/") || has_drive_root(path) { path } else { host_path_join(root, path) }
+    let canonical = hps_real(joined)
     if canonical != "" { return canonical }
     // Diagnostics and lazy dependencies may name files that do not exist yet.
     // Normalize their dot segments too, so aliases do not invent graph nodes.
@@ -329,6 +329,7 @@ fn driver_graph_path(root: String, path: String) -> String {
 pub struct DriverCheckDiagnostic {
     code: String, severity: String, message: String, hint: String, file: String,
     offset: i64, length: i64, line: i64, col: i64, end_line: i64, end_col: i64,
+    trace: String = "",
 }
 pub struct DriverCheckOutcome {
     target: String, passed: bool, diagnostics: Vec[DriverCheckDiagnostic], lints: Vec[String],
@@ -363,9 +364,10 @@ fn driver_check_read_diagnostic(cursor: JsonCursor, target: String) -> Result[Dr
         else if field == "col" { item.col = try cursor.read_i64() }
         else if field == "end_line" { item.end_line = try cursor.read_i64() }
         else if field == "end_col" { item.end_col = try cursor.read_i64() }
+        else if field == "trace" { item.trace = try cursor.read_string() }
         else { try cursor.skip_value() }
     }
-    item.file = if item.file == "" { target } else { driver_graph_path(path_dirname(target), item.file) }
+    item.file = if item.file == "" { target } else { driver_graph_path(host_path_dirname(target), item.file) }
     return Ok(item)
 }
 // Lint fix payloads are frontend-owned JSON. Preserve all fields while resolving
@@ -376,7 +378,7 @@ fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, 
     while true { let Some(field) = (try cursor.next_object_field()) else { break }
         if field == "file" {
             let path = try cursor.read_string(); has_file = true
-            file = if path == "" { target } else { driver_graph_path(path_dirname(target), path) }
+            file = if path == "" { target } else { driver_graph_path(host_path_dirname(target), path) }
             json.field_str("file", file)
         } else { json.field_raw(field, try cursor.read_raw_value()) }
     }
@@ -448,7 +450,7 @@ fn driver_check_passed(report: DriverCheckReport) -> i64 {
     let mut passed = 0; for outcome in report.outcomes { if outcome.passed { passed += 1 } }; return passed
 }
 fn driver_check_display_path(path: String) -> String {
-    let cwd = unsafe { keel_path_realpath(".") }
+    let cwd = hps_real(".")
     let prefix = if cwd == "/" { "/" } else { cwd + "/" }
     return if cwd != "" && str_starts_with(path, prefix) { str_slice(path, str_len(prefix), str_len(path)) } else { path }
 }
@@ -479,7 +481,9 @@ pub fn driver_check_json(report: DriverCheckReport) -> String {
             json.field_str("message", item.message); json.field_str("hint", item.hint); json.field_str("file", item.file)
             json.field_i64("offset", item.offset); json.field_i64("length", item.length)
             json.field_i64("line", item.line); json.field_i64("col", item.col)
-            json.field_i64("end_line", item.end_line); json.field_i64("end_col", item.end_col); json.end_object()
+            json.field_i64("end_line", item.end_line); json.field_i64("end_col", item.end_col)
+            if item.trace != "" { json.field_str("trace", item.trace) }
+            json.end_object()
         }
         json.end_array(); json.begin_field_array("lints")
         for lint in outcome.lints { json.elem_raw(lint) }; json.end_array(); json.end_object()
@@ -506,7 +510,7 @@ fn driver_watch_add(files: Vec[DriverWatchFile], path: String) -> bool {
 fn driver_watch_analyze(path: String, analyze: fn(String) -> Result[String, String],
     watched: Vec[DriverWatchFile], dependencies: Vec[DriverWatchDependency]) -> Result[String, String] {
     let snapshot = try analyze(path)
-    let graph = driver_collect_module_graph(snapshot, path_dirname(path)) catch { return Ok(snapshot) }
+    let graph = driver_collect_module_graph(snapshot, host_path_dirname(path)) catch { return Ok(snapshot) }
     defer driver_graph_destroy(graph)
     for module in graph.modules {
         driver_watch_dependency(path, module.path, watched, dependencies)
@@ -537,8 +541,8 @@ fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Vec
         } else if ends_with(input, "/...") {
             driver_unique_push(roots, str_slice(input, 0, str_len(input) - 4))
         } else {
-            let absolute = unsafe { keel_path_realpath(input) }
-            driver_unique_push(roots, if canonical_file(absolute) == "" { absolute } else { path_dirname(absolute) })
+            let absolute = hps_real(input)
+            driver_unique_push(roots, if canonical_file(absolute) == "" { absolute } else { host_path_dirname(absolute) })
         }
     }
 }
@@ -559,7 +563,7 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
         selected.push(target)
     }
     if sources.project_root != "" {
-        let _added = driver_watch_add(watched, path_join(sources.project_root, hpb_manifest_file(sources.project_root)))
+        let _added = driver_watch_add(watched, host_path_join(sources.project_root, hpb_manifest_file(sources.project_root)))
     }
     if let Ok(neighbors) = driver_discover_sources(roots) {
         for path in neighbors.files { let _added = driver_watch_add(watched, path) }

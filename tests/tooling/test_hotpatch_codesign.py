@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -23,6 +24,7 @@ import time
 
 MAC_ARM64 = platform.system() == "Darwin" and platform.machine() == "arm64"
 MAGIC = b"KLHP"
+QUERY_SYMBOLS = 1
 STAGE_IMAGE = 5
 COMMIT_IMAGE = 6
 TRANSACTION = 0x0123_4567_89AB_CDEF
@@ -181,20 +183,36 @@ def recv_exact(connection: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
-def recv_frame(connection: socket.socket, expected_op: int) -> bytes:
+def recv_frame_header(connection: socket.socket) -> tuple[int, int]:
     magic, op, reserved, size = struct.unpack("<4sHHI", recv_exact(connection, 12))
-    assert (magic, op, reserved) == (MAGIC, expected_op, 0)
+    assert (magic, reserved) == (MAGIC, 0)
+    return op, size
+
+
+def recv_frame(connection: socket.socket, expected_op: int) -> bytes:
+    op, size = recv_frame_header(connection)
+    assert op == expected_op
     assert 0 < size <= 64 * 1024 * 1024
     return recv_exact(connection, size)
 
 
 def listen_once(listener: socket.socket, peer: Path, response: str) -> bytes:
     listener.settimeout(8)
-    connection, _ = listener.accept()
-    with connection, tempfile.TemporaryDirectory(dir=peer.parent) as stage_dir:
+    with ExitStack() as stack, tempfile.TemporaryDirectory(dir=peer.parent) as stage_dir:
+        connection = stack.enter_context(listener.accept()[0])
         connection.settimeout(4)
         opened = time.monotonic()
-        incoming = recv_frame(connection, STAGE_IMAGE)
+        op, size = recv_frame_header(connection)
+        if op == QUERY_SYMBOLS:
+            assert size == 0
+            # An image-only peer closes the object protocol probe.
+            connection.close()
+            connection = stack.enter_context(listener.accept()[0])
+            connection.settimeout(4)
+            opened = time.monotonic()
+            op, size = recv_frame_header(connection)
+        assert op == STAGE_IMAGE and 0 < size <= 64 * 1024 * 1024
+        incoming = recv_exact(connection, size)
         staged = Path(stage_dir) / peer.name
         staged.write_bytes(incoming)
         staged.chmod(0o755)

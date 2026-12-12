@@ -1,11 +1,11 @@
 package kova_stage1
-// Standalone: copy compiler/build_{fetch,options,dag,cas}.kova, runtime_abi.kova
-// and this harness to a private directory, then check/run with this repo's std.
+// Stage with stage_stage1_test_harness.py and build this file with --self-link.
+import kova_s1
 import build_fetch
 import build_options
 import build_dag
 import build_cas
-import std.process.{Cmd}
+import std.process.{Cmd, env_or}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
@@ -52,7 +52,6 @@ fn test_fetch_unc_cache_path() {
     let native = fetch_must(fetch_filesystem_path("\\\\server\\share\\cache", "windows"))
     assert_msg(native == cache, "native UNC separators normalize to slashes")
     assert_msg(fetch_must(fetch_filesystem_path(root + "/cache/..", "windows")) == root, "UNC share is a root")
-    assert_msg(fetch_cache_root(root) == root, "cache ancestor resolution stops at the share")
     fetch_bad(fetch_filesystem_path(root + "/../cache", "windows"), "escapes")
     fetch_bad(fetch_filesystem_path("//server", "windows"), "invalid UNC path")
     assert_msg(fetch_must(fetch_filesystem_path("//server/share/cache", "linux")) == "/server/share/cache", "POSIX normalization")
@@ -80,10 +79,11 @@ fn test_fetch_digest(root: String) {
 fn main() -> i64 {
     let arena = ArenaMgr.create(67108864); defer arena.destroy()
     with (mem: arena) {
+        let old_kova = fetch_test_env("KOVA_CACHE_DIR", ""); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_kova) }
         let old_local = fetch_test_env("KEEL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_CACHE_DIR", old_local) }
         let old_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", old_global) }
         let old_opt = fetch_test_env("KEEL_GLOBAL_CACHE", ""); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE", old_opt) }
-        let root = unsafe { keel_make_temp_dir("keel-fetch-test.") }; assert_msg(root != "", "private fixture directory")
+        let root = host_root_path(unsafe { keel_make_temp_dir("keel-fetch-test.") }); assert_msg(root != "", "private fixture directory")
         let old_git_count = fetch_test_env("GIT_CONFIG_COUNT", "1")
         defer { let _old = fetch_test_env("GIT_CONFIG_COUNT", old_git_count) }
         let old_git_key = fetch_test_env("GIT_CONFIG_KEY_0", "url.file://" + root + "/repo.insteadOf")
@@ -98,6 +98,7 @@ fn main() -> i64 {
         fetch_fixture_dir(fs, "digest")
         test_fetch_validation(); test_fetch_unc_cache_path(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
         test_fetch_paths(root, fs); test_fetch_symlinks(root, fs); test_fetch_git(root, fs); test_fetch_cache_git(root, fs)
+        test_fetch_cache_parent_resolution(root, fs)
     }
     println("build fetch conformance PASS"); return 0
 }
@@ -152,7 +153,7 @@ fn test_fetch_locks(root: String, fs: BuildCacheFs) {
     fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+file://relative", ""))), "local")
     fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://user@host/lib", "0123456789012345678901234567890123456789"))), "Git")
     fetch_bad(parse_fetch_lock(fetch_test_lock("{\"name\":\"lib\",\"vers\":\"1.2.3\",\"url\":\"path:lib\",\"hash\":\"invalid\"}")), "invalid BLAKE3 hash in kova.lock")
-    let extra = build_text_slice(local, 0, local.len - 1)
+    let extra = build_text_slice(local, 0, local.len() - 1)
     fetch_bad(parse_fetch_lock(fetch_test_lock(extra + ",\"fingerprint\":\"invalid\"}")), "invalid fingerprint")
     fetch_bad(parse_fetch_lock(fetch_test_lock(extra + ",\"fingerprint\":\"18446744073709551616\"}")), "invalid fingerprint")
     fetch_bad(parse_fetch_lock(fetch_test_lock(extra + ",\"fingerprint\":0}")), "empty fingerprint")
@@ -362,9 +363,9 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     args.push("-c"); args.push("commit.gpgsign=false"); args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("symlink"); fetch_fixture_command("git", args)
     fetch_fixture_git(repo, "tag", "v3")
     fetch_write(fs, "gitapp/mod.kova", fetch_fixture_git_manifest(fetch_fixture_git_revision(repo, "v3"), updated_hash))
-    let cache_parent = cache_state.cache; let mut split = cache_parent.len - 1
+    let cache_parent = cache_state.cache; let mut split = cache_parent.len() - 1
     while split > 0 && build_text_at(cache_parent, split) != 47 { split -= 1 }
-    let parent = build_text_slice(cache_parent, 0, split); let leaf = build_text_slice(cache_parent, split + 1, cache_parent.len)
+    let parent = build_text_slice(cache_parent, 0, split); let leaf = build_text_slice(cache_parent, split + 1, cache_parent.len())
     let parent_handle = unsafe { keel_fs_os_open(parent) }; defer { unsafe { keel_fs_os_destroy(parent_handle) } }
     let before_failure = unsafe { keel_fs_os_read_dir(parent_handle, leaf) }
     fetch_bad(fetch_dependencies(app, FetchOptions { update: true, offline: false }), "symbolic link")
@@ -387,28 +388,52 @@ fn fetch_test_cache_root(root: String, prior: FetchLock, host_os: String, expect
 }
 fn test_fetch_cache_roots(root: String) {
     let old_home = fetch_test_env("HOME", root + "/home"); defer { let _old = fetch_test_env("HOME", old_home) }
-    let old_xdg = fetch_test_env("XDG_CACHE_HOME", root + "/xdg"); defer { let _old = fetch_test_env("XDG_CACHE_HOME", old_xdg) }
     let old_tmp = fetch_test_env("TMPDIR", root + "/temp"); defer { let _old = fetch_test_env("TMPDIR", old_tmp) }
-    let old_appdata = fetch_test_env("LOCALAPPDATA", root + "/appdata"); defer { let _old = fetch_test_env("LOCALAPPDATA", old_appdata) }
+    let old_profile = fetch_test_env("USERPROFILE", root + "/profile"); defer { let _old = fetch_test_env("USERPROFILE", old_profile) }
     let old_opt = fetch_test_env("KEEL_GLOBAL_CACHE", "1"); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE", old_opt) }
+    let old_kova = fetch_test_env("KOVA_CACHE_DIR", ""); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_kova) }
+    let old_keel = fetch_test_env("KEEL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_CACHE_DIR", old_keel) }
+    let old_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", old_global) }
     let empty = FetchLock { entries: Vec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty)
-    fetch_test_cache_root(root, empty, "linux", root + "/xdg/keel", true)
-    fetch_test_cache_root(root, empty, "macos", root + "/home/.cache/keel", true)
-    fetch_test_cache_root(root, empty, "windows", root + "/appdata/keel/cache", true)
-    let _xdg = fetch_test_env("XDG_CACHE_HOME", "")
-    fetch_test_cache_root(root, empty, "linux", root + "/home/.cache/keel", true)
-    let _home = fetch_test_env("HOME", ""); let _appdata = fetch_test_env("LOCALAPPDATA", "")
-    fetch_test_cache_root(root, empty, "linux", root + "/temp/keel-cache", true)
-    fetch_test_cache_root(root, empty, "windows", root + "/temp/keel-cache", true)
-    let old_local = fetch_test_env("KEEL_CACHE_DIR", "local"); defer { let _old = fetch_test_env("KEEL_CACHE_DIR", old_local) }
-    fetch_test_cache_root(root, empty, "linux", root + "/local", false)
-    let old_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", "explicit"); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", old_global) }
-    fetch_test_cache_root(root, empty, "linux", root + "/explicit", true)
-    let _global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", ""); let _local = fetch_test_env("KEEL_CACHE_DIR", "")
+    for os in ["linux", "macos", "windows"] {
+        fetch_test_cache_root(root, empty, os, root + "/home/.cache/kova", true)
+    }
+    let _home = fetch_test_env("HOME", "")
+    fetch_test_cache_root(root, empty, "windows", root + "/profile/.cache/kova", true)
+    fetch_test_cache_root(root, empty, "linux", root + "/temp/kova-cache", true)
+    let _global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", root + "/legacy")
+    fetch_test_cache_root(root, empty, "linux", root + "/legacy", true)
+    let _keel = fetch_test_env("KEEL_CACHE_DIR", root + "/keel")
+    fetch_test_cache_root(root, empty, "linux", root + "/keel", true)
+    let _kova = fetch_test_env("KOVA_CACHE_DIR", root + "/kova")
+    fetch_test_cache_root(root, empty, "linux", root + "/kova", true)
+    let _clear_kova = fetch_test_env("KOVA_CACHE_DIR", "")
+    let _clear_keel = fetch_test_env("KEEL_CACHE_DIR", "")
+    let _clear_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", "")
     let _opt = fetch_test_env("KEEL_GLOBAL_CACHE", "false")
     fetch_test_cache_root(root, empty, "linux", root + "/.kova-cache", false)
     let _zero = fetch_test_env("KEEL_GLOBAL_CACHE", "0")
     fetch_test_cache_root(root, empty, "linux", root + "/.kova-cache", false)
+}
+
+fn test_fetch_cache_parent_resolution(root: String, fs: BuildCacheFs) {
+    fetch_fixture_dir(fs, "cache-parent-resolution/child")
+    let base = root + "/cache-parent-resolution"
+    let args = Vec[String].new(); defer args.destroy()
+    args.push("-s"); args.push(base + "/child"); args.push(base + "/ancestor")
+    fetch_fixture_command("ln", args)
+    args.clear(); args.push("-s"); args.push(base + "/missing"); args.push(base + "/cache")
+    fetch_fixture_command("ln", args)
+    defer {
+        let _ancestor = unsafe { keel_remove_file(base + "/ancestor") }
+        let _cache = unsafe { keel_remove_file(base + "/cache") }
+        fs.remove("cache-parent-resolution/child") catch {}
+        fs.remove("cache-parent-resolution") catch {}
+    }
+    let configured = base + "/ancestor/../cache"
+    fetch_bad(build_cache_root_path(configured + "/."), "symbolic link")
+    assert_eq(unsafe { keel_remove_file(base + "/cache") }, 0)
+    assert_msg(fetch_must(build_cache_root_path(configured)) == base + "/cache", "cache leaf follows the OS-resolved parent")
 }
 fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
@@ -417,20 +442,21 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     fetch_fixture_dir(fs, "cache-parent/existing")
     let args = Vec[String].new(); defer args.destroy(); args.push("-s"); args.push("cache-parent"); args.push(root + "/cache-link")
     fetch_fixture_command("ln", args)
-    let old_local = fetch_test_env("KEEL_CACHE_DIR", root + "/cache-link/existing"); defer { let _old = fetch_test_env("KEEL_CACHE_DIR", old_local) }
+    let old_local = fetch_test_env("KOVA_CACHE_DIR", root + "/cache-link/existing"); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_local) }
     let app = root + "/cacheapp"; let online = FetchOptions { update: false, offline: false }; let offline = FetchOptions { update: false, offline: true }
     fetch_ok(fetch_dependencies(app, online)); fetch_ok(fetch_dependencies(app, offline))
     let existing = fetch_must(load_dependency_sources(app)); defer loaded_dependency_sources_destroy(existing)
     assert_msg(build_text_starts(existing.sources.index_get(0).root, root + "/cache-parent/existing/"), "canonical existing cache parent")
-    let _missing = fetch_test_env("KEEL_CACHE_DIR", root + "/cache-link/new/nested/cache")
+    let _missing = fetch_test_env("KOVA_CACHE_DIR", root + "/cache-link/new/nested/cache")
     fetch_bad(fetch_dependencies(app, offline), "missing from cache")
     fetch_ok(fetch_dependencies(app, online)); fetch_ok(fetch_dependencies(app, offline))
     let created = fetch_must(load_dependency_sources(app)); defer loaded_dependency_sources_destroy(created)
     assert_msg(build_text_starts(created.sources.index_get(0).root, root + "/cache-parent/new/nested/cache/"), "canonical missing cache ancestors")
     args.clear(); args.push("-s"); args.push("existing"); args.push(root + "/cache-parent/entry-link"); fetch_fixture_command("ln", args)
-    let _entry = fetch_test_env("KEEL_CACHE_DIR", root + "/cache-link/entry-link")
+    let _entry = fetch_test_env("KOVA_CACHE_DIR", root + "/cache-link/entry-link")
     fetch_bad(fetch_dependencies(app, offline), "symbolic link"); fetch_bad(fetch_dependencies(app, online), "symbolic link")
     assert_eq(unsafe { keel_remove_file(root + "/cache-parent/entry-link") }, 0)
+    let _kova = fetch_test_env("KOVA_CACHE_DIR", "")
     let _local = fetch_test_env("KEEL_CACHE_DIR", "")
     let old_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", root + "/cache-link/shared"); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", old_global) }
     fetch_ok(fetch_dependencies(app, online))
@@ -466,6 +492,6 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     defer { let _restored = unsafe { keel_fs_os_rename(handle, "repo-away", "repo") } }
     fetch_ok(fetch_dependencies(app, offline))
     let opted = fetch_must(load_dependency_sources(app)); defer loaded_dependency_sources_destroy(opted)
-    let expected = if fetch_host_os() == "linux" { root + "/cache-parent/xdg/keel/p/" } else { root + "/cache-parent/home/.cache/keel/p/" }
+    let expected = root + "/cache-parent/home/.cache/kova/p/"
     assert_msg(build_text_starts(opted.sources.index_get(0).root, expected), "offline opt-in uses platform cache root without remote")
 }

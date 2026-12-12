@@ -1,0 +1,189 @@
+import rt.obs.event_ring.{ProducerRingHeader, init_producer_ring_header}
+import rt.obs.events.{RtSemanticEvent, PrivacyClass, SemanticEventOp, SemanticEventFamily, make_semantic_event}
+import rt.obs.ledger.{OwnerResourceLedger, account_retain_alloc, init_owner_ledger, verify_ledger_soundness}
+import std.collections.{
+    CollectionErrorKind, CollectionObserver, CollectionResourceOp, HashMap,
+    PriorityQueue, SlotMap, Vec,
+}
+import std.collections.btree.{BTreeMap}
+import std.collections.inline_vec.array_vec.{ArrayVec}
+import std.collections.inline_vec.small_vec.{SmallVec}
+import std.collections.ring_buf.{RingBuf}
+import std.collections.resource.semantic.{CollectionEventSite, bind_collection_observer, collection_resource_op_code}
+
+extern "C" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
+
+fn fixture_site() -> CollectionEventSite {
+    return CollectionEventSite {
+        build_id: [7; 32], code_epoch_id: 9, site_id: 42, worker_id: 3, subject_id: 101, subject_gen: 2,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn reserved_pushes(ring: RingBuf[i64], vector: Vec[i64], observer: CollectionObserver) {
+    assert_msg(ring.push_observed(11, observer).is_ok(), "first ring push")
+    assert_msg(vector.push_reserved_observed(11, observer).is_ok(), "reserved vector push")
+    assert_msg(ring.push_observed(22, observer).is_err(), "ring full")
+    assert_msg(vector.push_reserved_observed(22, observer).is_err(), "vector full")
+}
+
+@no_alloc
+@no_suspend
+fn check_event(event: RtSemanticEvent, operation: CollectionResourceOp, sequence: u64) {
+    assert_msg(event.flags == collection_resource_op_code(operation), "wrong collection operation")
+    assert_msg(event.seq == sequence, "sequence")
+    assert_msg(event.site_id == 42 && event.code_epoch_id == 9 && event.worker_id == 3, "build and site join")
+    assert_msg(event.peer_or_owner_id == 10 && event.subject_id == 101 && event.subject_gen == 2, "owner and subject")
+    assert_msg(event.privacy_code == 0, "metadata only")
+}
+
+fn main() {
+    let mut ledger: []mut OwnerResourceLedger = [account_retain_alloc(init_owner_ledger(10, 2, 20, 0), 768, 1024, 0)]
+    let mut header: []mut ProducerRingHeader = [init_producer_ring_header(3, 32, 4096, 4096)]
+    let empty = make_semantic_event(0, 0, 0, 0, SemanticEventFamily.ResourceOwnership,
+        SemanticEventOp.ResourceBindOwner, PrivacyClass.SafeMetadata, 0, 0, 0, 0, 0)
+    let slots: []mut RtSemanticEvent = [
+        empty, empty, empty, empty, empty, empty, empty, empty,
+        empty, empty, empty, empty, empty, empty, empty, empty,
+        empty, empty, empty, empty, empty, empty, empty, empty,
+        empty, empty, empty, empty, empty, empty, empty, empty,
+    ]
+    let disabled = CollectionObserver.disabled()
+    let site = fixture_site()
+    let observer = bind_collection_observer(ledger, header, slots, site, 1048576)
+    let vector = Vec[i64].with_capacity(1)
+    let ring = RingBuf[i64].with_capacity(1)
+    reserved_pushes(ring, vector, disabled)
+    assert_msg(header[0].write_seq == 0 && ledger[0].last_accounted_ns == 0, "zero sink must do no work")
+    ring.clear()
+    vector.clear()
+    unsafe { keel_rt_audit_oom_arm(0) }
+    reserved_pushes(ring, vector, observer)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    check_event(slots[0], CollectionResourceOp.CapacityRejected, 1)
+    check_event(slots[1], CollectionResourceOp.CapacityRejected, 2)
+
+    let limited = bind_collection_observer(ledger, header, slots, site, 8)
+    match vector.try_push_observed(55, limited) {
+        Err(rejected) => {
+            assert_eq(rejected.value, 55)
+            assert_msg(match rejected.kind { CollectionErrorKind.BudgetExceeded => true, _ => false }, "budget rejection")
+        },
+        Ok(_) => { assert_msg(false, "growth would exceed budget") },
+    }
+    assert_eq(vector.len(), 1)
+    assert_eq(vector.capacity(), 1)
+    check_event(slots[2], CollectionResourceOp.BudgetRejected, 3)
+    assert_msg(vector.try_push_observed(55, observer).is_ok(), "vector growth")
+    check_event(slots[3], CollectionResourceOp.Grow, 4)
+    let growth_ticks = slots[3].metric_or_bytes
+    assert_msg(ledger[0].total_pause_ns == growth_ticks, "growth latency attributed once")
+    for index in 0..256 { assert_eq(vector.get(index % 2) ?? 0, if index % 2 == 0 { 11 } else { 55 }) }
+    assert_msg(header[0].write_seq == 4, "read path does no observation")
+    let _popped = vector.pop()
+    let compact = vector.shrink_to_fit_observed(observer)
+    check_event(slots[4], CollectionResourceOp.Compact, 5)
+    let compact = compact.shrink_to_fit_observed(observer)
+    assert_msg(header[0].write_seq == 5, "already compact")
+    compact.destroy()
+    ring.destroy()
+
+    let map = HashMap[i64, i64].with_capacity(8)
+    for i in 0..8 { assert_msg(map.upsert_observed(i, i, observer).is_ok(), "no growth yet") }
+    assert_msg(header[0].write_seq == 5, "reserved map inserts")
+    assert_msg(map.upsert_observed(8, 8, observer).is_ok(), "dense map storage grows")
+    check_event(slots[5], CollectionResourceOp.Grow, 6)
+    for i in 9..12 { assert_msg(map.upsert_observed(i, i, observer).is_ok(), "no rehash yet") }
+    assert_msg(map.upsert_observed(12, 12, observer).is_ok(), "map rehash")
+    check_event(slots[6], CollectionResourceOp.Rehash, 7)
+    assert_eq(map.get(12) ?? -1, 12)
+    assert_msg(map.rehash_observed(observer).is_ok(), "explicit rehash")
+    check_event(slots[7], CollectionResourceOp.Rehash, 8)
+    map.destroy()
+
+    let mut array = ArrayVec[i64, 0].create([])
+    assert_msg(array.push_observed(42, observer).is_err(), "inline capacity")
+    check_event(slots[8], CollectionResourceOp.CapacityRejected, 9)
+    let mut small = SmallVec[i64, 1].create([None; 1])
+    assert_msg(small.try_push_observed(21, observer).is_ok(), "inline push")
+    assert_msg(header[0].write_seq == 9, "inline hot path")
+    assert_msg(small.try_push_observed(28, observer).is_ok(), "spill")
+    check_event(slots[9], CollectionResourceOp.Spill, 10)
+    let _small_pop = small.pop()
+    small.shrink_to_fit_observed(observer)
+    check_event(slots[10], CollectionResourceOp.Compact, 11)
+    small.destroy()
+
+    let handles = SlotMap[i64].with_capacity(1)
+    let stale = handles.insert(23)
+    assert_eq(handles.remove(stale) ?? 0, 23)
+    let live = handles.insert(24)
+    assert_eq(handles.get_observed(live, observer) ?? 0, 24)
+    assert_msg(header[0].write_seq == 11, "live handle read")
+    assert_msg(handles.get_observed(stale, observer).is_none(), "stale handle")
+    check_event(slots[11], CollectionResourceOp.StaleHandleRejected, 12)
+    assert_msg(handles.insert_observed(25, observer).is_ok(), "slotmap backing grows")
+    for i in 12..15 {
+        check_event(slots[i], CollectionResourceOp.Grow, builtin.lossy_to[u64](i + 1))
+    }
+    handles.destroy()
+
+    let queue = PriorityQueue[i64].with_capacity(1)
+    assert_msg(queue.push_observed(2, 50, observer).is_ok(), "reserved priority queue")
+    assert_msg(header[0].write_seq == 15, "reserved queue insert")
+    assert_msg(queue.push_observed(1, 51, observer).is_ok(), "queue backing grows")
+    for i in 15..18 {
+        check_event(slots[i], CollectionResourceOp.Grow, builtin.lossy_to[u64](i + 1))
+    }
+    queue.destroy()
+
+    let mut tree = BTreeMap[i64, i64].create()
+    for i in 0..7 { assert_msg(tree.insert_observed(i, i, observer).is_ok(), "insert without split") }
+    assert_msg(header[0].write_seq == 18, "BTree root has room")
+    assert_msg(tree.insert_observed(7, 7, observer).is_ok(), "split needs backing")
+    check_event(slots[18], CollectionResourceOp.Grow, 19)
+    assert_eq(tree.get(7) ?? -1, 7)
+    tree.destroy()
+
+    let empty_vector = Vec[i64].create()
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let failed = empty_vector.try_push_observed(42, observer)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    match failed {
+        Err(rejected) => {
+            assert_eq(rejected.value, 42)
+            assert_msg(match rejected.kind { CollectionErrorKind.AllocationFailed => true, _ => false }, "allocation rejection")
+        },
+        Ok(_) => { assert_msg(false, "injected allocation failure") },
+    }
+    assert_eq(empty_vector.len(), 0)
+    assert_eq(empty_vector.capacity(), 0)
+    check_event(slots[19], CollectionResourceOp.AllocationRejected, 20)
+    assert_msg(empty_vector.try_push_observed(42, observer).is_ok(), "growth retry")
+    check_event(slots[20], CollectionResourceOp.Grow, 21)
+    empty_vector.destroy()
+
+    let reused_map = HashMap[i64, i64].with_capacity(24)
+    assert_eq(reused_map.bucket_capacity(), 64)
+    let _ = reused_map.insert(99, 99)
+    reused_map.reset()
+    assert_eq(reused_map.len(), 0)
+    assert_eq(reused_map.bucket_capacity(), 8)
+    assert_eq(reused_map.resource_stats().backing_units, 64)
+    for i in 0..7 { assert_msg(reused_map.upsert_observed(i, i, limited).is_ok(), "reuse existing backing within budget") }
+    check_event(slots[21], CollectionResourceOp.Rehash, 22)
+    assert_eq(reused_map.get(6) ?? -1, 6)
+    reused_map.destroy()
+
+    let mut total_reported: u64 = 0
+    for i in 0..22 { total_reported += slots[i].metric_or_bytes }
+    assert_msg(ledger[0].total_pause_ns == total_reported, "one charge per measured cold path")
+    assert_msg(ledger[0].requested_bytes == 768 && ledger[0].committed_bytes == 1024 &&
+        ledger[0].retained_bytes_current == 1024, "allocator bytes never double billed")
+    assert_msg(verify_ledger_soundness(ledger[0]), "owner ledger invariants")
+}

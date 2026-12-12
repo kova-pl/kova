@@ -1,0 +1,608 @@
+//! KOV-1323 conformance: production application primitives.
+//!
+//! Each section exercises observable conservation and truthful reporting at the
+//! stdlib/runtime boundary:
+//!   1. ByteBoundedChannel quota conservation through reserve, send, drain,
+//!      cancel, close, and a producer/consumer stress exchange.
+//!   2. PermitPool permit conservation across acquire, timeout, release, and
+//!      wait-until wake paths.
+//!   3. ForeignMemLease writes `external_registered_bytes` into the runtime
+//!      owner ledger and reports only the remaining unattributed RSS gap.
+//!   4. ProgressProvider trips a monotonic stall-streak circuit breaker and
+//!      emits an admitted incident record through the pre-reserved sink.
+//!   5. Narrow capability wrappers are layout-transparent, share one retry
+//!      budget across fan-out, and cap N:1 span links.
+
+package tests.conformance.std_prod_primitives
+
+import rt.obs.incident_sink.{init_pre_reserved_incident_sink}
+import rt.obs.ledger.{OwnerResourceLedger, can_reclaim_canceled_region, init_owner_ledger}
+import std.sys.foreign_lease.{ForeignMemoryLedger, SUB_BUCKET_DATA, SUB_BUCKET_FFI_ARROW}
+
+import std.diag.progress.{PROGRESS_INCIDENT_STALLED, ProgressIncident, ProgressProvider}
+import std.obs.narrow_cap.{BoundedSpanLinks4, CausalContext, ConnCap, NarrowCap, RetryBudget, TxCap}
+import std.sync.byte_channel.{
+    ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL,
+}
+import std.sync.permit_pool.{HOLD_REASON_PERMIT_EXHAUSTED, PermitErr, PermitPool}
+import std.sync.{Mutex}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+
+fn verify_byte_quota_conservation() -> bool {
+    let mut channel = ByteBoundedChannel[i64].create(64)
+    defer channel.destroy()
+
+    let first = channel.try_reserve_bytes(32) catch { return false }
+    let used = channel.try_send_reserved(first, 7) catch { return false }
+    if used != 32 {
+        return false
+    }
+    let value = channel.try_recv() catch { return false }
+    if value != 7 {
+        return false
+    }
+
+    let canceled = channel.try_reserve_bytes(16) catch { return false }
+    let reserved = channel.release_reservation(canceled) catch { return false }
+    if reserved != 0 {
+        return false
+    }
+
+    let held = channel.try_reserve_bytes(64) catch { return false }
+    let high = channel.try_send_reserved(held, 8) catch { return false }
+    let exhausted = match channel.try_reserve_bytes(1) {
+        Ok(_) => false,
+        Err(error) => match error {
+            ByteChanErr.OverByteQuota(code) => code == HOLD_REASON_BYTE_QUOTA_FULL,
+            _ => false,
+        },
+    }
+    let full = channel.snapshot()
+    if !exhausted || full.used_bytes != 64 || full.reserved_bytes != 0 {
+        return false
+    }
+    if high != 64 || full.high_water_bytes != 64 {
+        return false
+    }
+
+    channel.close()
+    let closed = channel.try_recv() catch { return false }
+    if closed != 8 {
+        return false
+    }
+    let drained = match channel.try_recv() {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+    if !drained {
+        return false
+    }
+    let terminal = match channel.try_recv() {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+    let drained_state = channel.snapshot()
+    return terminal && drained_state.used_bytes == 0 &&
+        drained_state.reserved_bytes == 0 && drained_state.live_reservations == 0 &&
+        drained_state.closed
+}
+
+fn verify_byte_reservation_owner_and_shutdown() {
+    let channel = ByteBoundedChannel[i64].create(32)
+    defer channel.destroy()
+    let foreign = ByteBoundedChannel[i64].create(32)
+    defer foreign.destroy()
+    let first = channel.try_reserve_bytes(16) catch { assert(false); return }
+    let second = channel.try_reserve_bytes(16) catch { assert(false); return }
+    let other = foreign.try_reserve_bytes(16) catch { assert(false); return }
+    match channel.send(other, 1) {
+        Err(ByteChanErr.InvalidReservation) => {},
+        _ => assert(false),
+    }
+    assert_eq(foreign.snapshot().reserved_bytes, 0)
+    let _ = channel.release_reservation(first) catch { assert(false); return }
+    assert_eq(channel.snapshot().reserved_bytes, 16)
+
+    let remaining = channel.try_reserve_bytes(16) catch { assert(false); return }
+    match channel.reserve_until(1, monotonic_now_ns() + 20000000) {
+        Err(ByteChanErr.QuotaTimedOut(reason)) => assert_eq(reason, HOLD_REASON_BYTE_QUOTA_FULL),
+        _ => assert(false),
+    }
+    channel.close()
+    match channel.send(second, 2) {
+        Err(ByteChanErr.Closed) => {},
+        _ => assert(false),
+    }
+    let _ = channel.release_reservation(remaining) catch { assert(false); return }
+    assert_eq(channel.snapshot().reserved_bytes, 0)
+    assert_eq(channel.snapshot().live_reservations, 0)
+}
+
+struct ByteTestEnvelope {
+    index: i64,
+    checksum: i64,
+}
+
+@test("KOV-1323 byte quota tracks reservation identity, timed backpressure, and shutdown")
+fn test_byte_reservation_owner_and_shutdown() {
+    verify_byte_reservation_owner_and_shutdown()
+}
+
+@test("KOV-1323 byte quota conserves charges in a concurrent FIFO exchange")
+fn test_byte_concurrent_fifo() {
+    let channel = ByteBoundedChannel[ByteTestEnvelope].create(16)
+    defer channel.destroy()
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut index: i64 = 0
+        while index < 256 {
+            let ticket = channel.reserve_until(1, deadline) catch { assert(false); return }
+            channel.send(ticket, ByteTestEnvelope { index: index, checksum: index * 3 }) catch { assert(false); return }
+            index += 1
+        }
+        channel.close()
+    }) catch { assert(false) }
+    scope.spawn(move || {
+        let mut index: i64 = 0
+        while index < 256 {
+            let value = channel.recv_until(deadline) catch { assert(false); return }
+            assert_eq(value.index, index)
+            assert_eq(value.checksum, index * 3)
+            index += 1
+        }
+        match channel.recv_until(deadline) {
+            Err(ByteChanErr.Closed) => {},
+            _ => assert(false),
+        }
+    }) catch { assert(false) }
+    assert(scope.join().is_ok())
+    let snapshot = channel.snapshot()
+    assert_eq(snapshot.used_bytes, 0)
+    assert_eq(snapshot.reserved_bytes, 0)
+    assert_eq(snapshot.live_reservations, 0)
+    assert(snapshot.closed && snapshot.high_water_bytes <= 16)
+}
+
+fn verify_permit_conservation_and_timeout() {
+    let pool = PermitPool.create(17, 2)
+    defer pool.destroy()
+    let first = pool.try_acquire(2)
+    let lease = first catch { assert(false); return }
+    let exhausted = pool.try_acquire(1)
+    match exhausted {
+        Err(PermitErr.Exhausted(code)) => assert_eq(code, HOLD_REASON_PERMIT_EXHAUSTED),
+        _ => assert(false),
+    }
+    let timed = pool.acquire_until(1, monotonic_now_ns() + 1000000)
+    match timed {
+        Err(PermitErr.TimedOut) => {},
+        _ => assert(false),
+    }
+    assert_eq(pool.snapshot().available_permits, 0)
+    let released_at = lease.acquired_mono_ns + 1000001
+    let returned = pool.release(lease, released_at)
+    assert_eq(returned catch { assert(false); return }, 2)
+    let snapshot = pool.snapshot()
+    assert_eq(snapshot.available_permits, 2)
+    assert_eq(snapshot.live_leases, 0)
+    assert_eq(snapshot.rejected, 1)
+    assert_eq(snapshot.timed_out, 1)
+    assert_eq(snapshot.hold_buckets[1], 1)
+}
+
+fn verify_permit_concurrent_release() {
+    let pool = PermitPool.create(18, 4)
+    defer pool.destroy()
+    let manager = TaskMgr.isolated(4, 64)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    let held = pool.try_acquire(4)
+    let initial = held catch { assert(false); return }
+    let mut index: i64 = 0
+    while index < 32 {
+        scope.spawn(move || {
+            let acquired = pool.acquire_until(1, deadline)
+            let lease = acquired catch { assert(false); return }
+            let acquired_at = lease.acquired_mono_ns
+            let result = pool.release(lease, acquired_at)
+            let _ = result catch { assert(false); return }
+        }) catch { assert(false) }
+        index += 1
+    }
+    // Admission may race the release, including publication before a waiter parks.
+    let released_at = initial.acquired_mono_ns + 1800000000001
+    let returned = pool.release(initial, released_at)
+    let _ = returned catch { assert(false); return }
+    assert(scope.join().is_ok())
+    let snapshot = pool.snapshot()
+    assert_eq(snapshot.available_permits, 4)
+    assert_eq(snapshot.live_leases, 0)
+    assert_eq(snapshot.hold_buckets[0], 32)
+    assert_eq(snapshot.hold_buckets[7], 1)
+}
+
+@test("KOV-1323 byte quota conservation under reserve, drain, cancel, and close")
+fn test_byte_quota_conservation() {
+    assert_msg(verify_byte_quota_conservation(), "byte quota conservation failed")
+}
+
+@test("KOV-1323 permit conservation, timeout, and bounded hold buckets")
+fn test_permit_conservation_timeout_and_buckets() {
+    verify_permit_conservation_and_timeout()
+}
+
+@test("KOV-1323 concurrent permit release accounting")
+fn test_permit_concurrent_release() {
+    verify_permit_concurrent_release()
+}
+
+
+@test("KOV-1323 foreign registrations balance the owner ledger and RSS gap")
+fn test_foreign_memory_ledger() {
+    let mut owner = init_owner_ledger(19, 2, 57, 0)
+    owner.committed_bytes = 2048
+    owner.quiescent_verified = 1
+    let ledger = ForeignMemoryLedger.from_runtime(owner)
+    defer ledger.destroy()
+    let (with_data, data) = ledger.register_foreign(128, 10)
+    let (with_arrow, arrow) = with_data.register_foreign_sub_bucket(768, 11, SUB_BUCKET_FFI_ARROW)
+    assert_eq(with_arrow.external_registered_bytes, 896)
+    assert_eq(with_arrow.sub_bucket_bytes(SUB_BUCKET_DATA), 128)
+    assert_eq(with_arrow.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 768)
+    assert_eq(with_arrow.unattributed_offheap_gap(4096), 1152)
+    assert_eq(with_arrow.unattributed_offheap_gap(1024), 0)
+    assert_eq(with_arrow.unattributed_offheap_gap(-9223372036854775807 - 1), 0)
+    assert_eq(with_arrow.runtime_ledger().external_borrows_active, 2)
+    assert(!can_reclaim_canceled_region(with_arrow.runtime_ledger()))
+    let other_owner = ForeignMemoryLedger.from_runtime(init_owner_ledger(19, 3, 57, 0))
+    defer other_owner.destroy()
+    assert(!arrow.belongs_to(other_owner))
+    assert_eq(other_owner.release_foreign(arrow).external_registered_bytes, 0)
+    assert_eq(ledger.snapshot().external_registered_bytes, 896)
+
+    let remaining = with_arrow.release_foreign(arrow)
+    assert_eq(remaining.external_registered_bytes, 128)
+    assert_eq(remaining.runtime_ledger().external_borrows_active, 1)
+    let replayed = with_arrow.release_foreign(arrow)
+    assert_eq(replayed.external_registered_bytes, 128)
+    let settled = replayed.release_foreign(data)
+    assert_eq(settled.external_registered_bytes, 0)
+    assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_DATA), 0)
+    assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 0)
+    assert_eq(settled.unattributed_offheap_gap(4096), 2048)
+    assert(can_reclaim_canceled_region(settled.runtime_ledger()))
+}
+
+@test("KOV-1323 runtime owner generations share the live foreign borrow count")
+fn test_foreign_runtime_owner_count() {
+    let mut owner = init_owner_ledger(23, 5, 57, 0)
+    owner.quiescent_verified = 1
+    let first = ForeignMemoryLedger.from_runtime(owner)
+    defer first.destroy()
+    let second = ForeignMemoryLedger.from_runtime(owner)
+    defer second.destroy()
+    let mut different_generation = init_owner_ledger(23, 6, 57, 0)
+    different_generation.quiescent_verified = 1
+    assert(can_reclaim_canceled_region(second.runtime_ledger()))
+
+    let (_, first_lease) = first.register_foreign(128, 10)
+    let observed = second.runtime_ledger()
+    assert_eq(observed.external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(observed))
+    assert(!can_reclaim_canceled_region(owner))
+    assert(can_reclaim_canceled_region(different_generation))
+    let from_observed = ForeignMemoryLedger.from_runtime(observed)
+    defer from_observed.destroy()
+    assert_eq(from_observed.runtime_ledger().external_borrows_active, 1)
+
+    let (_, second_lease) = second.register_foreign(64, 11)
+    assert_eq(first.runtime_ledger().external_borrows_active, 2)
+    let _ = first.release_foreign(first_lease)
+    assert_eq(first.runtime_ledger().external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(first.runtime_ledger()))
+    let _ = second.release_foreign(second_lease)
+    assert_eq(first.runtime_ledger().external_borrows_active, 0)
+    assert_eq(from_observed.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(observed))
+    assert(can_reclaim_canceled_region(second.runtime_ledger()))
+    assert(can_reclaim_canceled_region(owner))
+}
+
+@test("KOV-1323 inline foreign accounting preserves the no-allocation owner view")
+fn test_inline_foreign_memory_ledger() {
+    let original = OwnerResourceLedger.create(21)
+    let (registered, lease) = original.register_foreign(128, 10)
+    assert_eq(registered.runtime_ledger().external_borrows_active, 1)
+    assert_eq(registered.unattributed_offheap_gap(140), 12)
+    let settled = registered.release_foreign(lease)
+    assert_eq(settled.runtime_ledger().external_borrows_active, 0)
+    assert_eq(settled.unattributed_offheap_gap(140), 140)
+}
+
+@test("KOV-1323 inline foreign claims reject replays with identical live entries")
+fn test_inline_foreign_claim_replay() {
+    let ledger = OwnerResourceLedger.create(21)
+    let (first_live, first) = ledger.register_foreign(128, 10)
+    let (both_live, second) = first_live.register_foreign(128, 10)
+    let replayed = both_live.release_foreign(first).release_foreign(first)
+    assert_eq(replayed.runtime_ledger().external_borrows_active, 1)
+    assert_eq(replayed.external_registered_bytes, 128)
+    assert_eq(replayed.sub_bucket_bytes(SUB_BUCKET_DATA), 128)
+
+    let (reused_slot, third) = replayed.register_foreign(128, 10)
+    let replayed_again = reused_slot.release_foreign(first)
+    assert_eq(replayed_again.runtime_ledger().external_borrows_active, 2)
+    let settled = replayed_again.release_foreign(second).release_foreign(third)
+    assert_eq(settled.runtime_ledger().external_borrows_active, 0)
+    assert_eq(settled.external_registered_bytes, 0)
+}
+
+@test("signed monotonic progress age crosses zero")
+fn test_progress_signed_elapsed() {
+    let mut provider = ProgressProvider.new(2)
+    let sink = init_pre_reserved_incident_sink(0, 0, 0, false, false)
+    let (snapshot, report) = provider.observe_with_sink(0, 1, -1, 1, sink, false)
+    assert_eq(snapshot.oldest_active_age_ns, 2)
+}
+
+@test("KOV-1323 monotonic progress trips and admits one incident per stall")
+fn test_progress_stall_incident() {
+    let mut provider = ProgressProvider.new(2)
+    let record_bytes = builtin.lossy_to[u64](sizeof[ProgressIncident]())
+    let sink = init_pre_reserved_incident_sink(0, record_bytes, record_bytes * 2, false, false)
+    let (progress, first) = provider.observe_with_sink(8, 3, 100, 120, sink, false)
+    assert(!progress.circuit_tripped && first.record == None)
+    assert_eq(progress.oldest_active_age_ns, 20)
+    let (waiting, second) = provider.observe_with_sink(7, 3, 100, 130, first.sink, false)
+    assert_eq(waiting.stall_streak, 1)
+    let (blocked, incident) = provider.observe_with_sink(8, 3, 100, 125, second.sink, false)
+    assert(blocked.tripped_now)
+    let Some(record) = incident.record else { assert(false); return }
+    assert_eq(record.reason, PROGRESS_INCIDENT_STALLED)
+    assert_eq(record.observed_mono_ns, 130)
+    assert_eq(record.last_completed_seq, 8)
+    assert_eq(record.oldest_active_age_ns, 30)
+    assert_eq(record.pending_work, 3)
+    assert_eq(record.stall_streak, 2)
+    assert_eq(incident.sink.hourly_bytes_used, record_bytes)
+
+    let (stable, quiet) = provider.observe_with_sink(8, 3, 100, 150, incident.sink, false)
+    assert(stable.circuit_tripped && !stable.tripped_now && quiet.record == None)
+    let (empty, idle_report) = provider.observe_with_sink(0, 0, 100, 160, quiet.sink, false)
+    assert(!empty.circuit_tripped)
+    assert_eq(provider.last_completed_seq, 8)
+    assert_eq(empty.oldest_active_age_ns, 0)
+    let (started_again, idle_sink) = provider.observe_with_sink(7, 2, 160, 170, idle_report.sink, false)
+    assert_eq(started_again.stall_streak, 1)
+    let (second_trip, dropped) = provider.observe_with_sink(7, 2, 160, 180, idle_sink.sink, true)
+    assert(second_trip.tripped_now && dropped.record == None)
+    assert_eq(dropped.sink.dropped_io_backpressure, 1)
+    assert_eq(dropped.sink.hourly_bytes_used, record_bytes)
+}
+
+@test("KOV-1323 narrow capabilities preserve layout and batch links stay bounded")
+fn test_narrow_cap_and_span_links() {
+    let conn = ConnCap { conn_id: 10 }
+    let tx = TxCap { tx_id: 20 }
+    let narrow = NarrowCap[ConnCap].from_handle(conn)
+    assert_eq(sizeof[ConnCap](), sizeof[u64]())
+    assert_eq(sizeof[TxCap](), sizeof[u64]())
+    assert_eq(sizeof[NarrowCap[ConnCap]](), sizeof[ConnCap]())
+    assert_eq(alignof[NarrowCap[ConnCap]](), alignof[ConnCap]())
+    assert_eq(narrow.handle().conn_id, 10)
+    assert_eq(tx.tx_id, 20)
+
+    let budget = RetryBudget.create(1)
+    defer budget.destroy()
+    let root = CausalContext.root(7, 10, budget)
+    let local = root.branch(20)
+    let rpc = local.rpc_context()
+    let remote = CausalContext.from_rpc(rpc, 30, budget)
+    assert_eq(remote.trace_id, 7)
+    assert_eq(remote.parent_span_id, 20)
+    let links = BoundedSpanLinks4.empty().link(root.span_link()).link(local.span_link())
+        .link(remote.span_link()).link_parent(40).link_parent(50).link_parent(60)
+    assert_eq(links.count, 4)
+    assert_eq(links.parent_traces[2], 7)
+    assert_eq(links.parent_spans[0], 10)
+    assert_eq(links.parent_spans[2], 30)
+    assert_eq(links.parent_spans[3], 40)
+    assert_eq(links.overflowed, 2)
+    let Some(retry) = remote.prepare_rpc_retry() else { assert(false); return }
+    assert_eq(retry.parent_span_id, 30)
+    assert(local.prepare_rpc_retry() == None)
+}
+
+@test("KOV-1323 task branches debit one retry budget across fan-out")
+fn test_retry_budget_fanout() {
+    let budget = RetryBudget.create(257)
+    defer budget.destroy()
+    let root = CausalContext.root(71, 1, budget)
+    let manager = TaskMgr.isolated(4, 32)
+    defer manager.destroy()
+    let successes = Mutex[i64].create(0)
+    defer successes.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let mut index: u64 = 0
+    while index < 16 {
+        let child = root.branch(index + 2)
+        scope.spawn(move || {
+            let mut attempt = 0
+            let mut admitted: i64 = 0
+            while attempt < 64 {
+                if let Some(rpc) = child.prepare_rpc_retry() {
+                    assert_eq(rpc.trace_id, 71)
+                    assert_eq(rpc.parent_span_id, child.span_id)
+                    admitted += 1
+                }
+                attempt += 1
+            }
+            let _ = successes.update(|count| { return count + admitted })
+        }) catch { assert(false) }
+        index += 1
+    }
+    assert(scope.join().is_ok())
+    let settled = budget.snapshot()
+    assert_eq(settled.remaining, 0)
+    assert_eq(settled.spent, 257)
+    assert_eq(successes.get(), 257)
+    assert(root.prepare_rpc_retry() == None)
+}
+
+@test("KOV-1323 cancellation releases a queued byte-quota wait")
+fn test_byte_cancel_wait() {
+    let channel = ByteBoundedChannel[i64].create(1)
+    defer channel.destroy()
+    channel.try_send(1, 42) catch { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        match channel.reserve(1) {
+            Err(ByteChanErr.QuotaCanceled(reason)) => assert_eq(reason, HOLD_REASON_BYTE_QUOTA_FULL),
+            _ => assert(false),
+        }
+    }) catch { assert(false); return }
+    manager.spawn(move || { scope.cancel() }) catch { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert(scope.join() == Err(SpawnErr.ShuttingDown))
+    assert_eq(channel.snapshot().reserved_bytes, 0)
+    assert_eq(channel.try_recv() catch { assert(false); return }, 42)
+    let reservation = channel.reserve(1) catch { assert(false); return }
+    assert_eq(reservation.hold_reason, 0)
+    let _ = channel.release_reservation(reservation) catch { assert(false); return }
+    assert_eq(channel.snapshot().reserved_bytes, 0)
+}
+
+@test("KOV-1323 byte reservations grant the queue head before smaller requests")
+fn test_byte_reservation_fifo() {
+    let channel = ByteBoundedChannel[i64].create(10)
+    defer channel.destroy()
+    channel.try_send(1, 1) catch { assert(false); return }
+    channel.try_send(9, 9) catch { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    manager.spawn(move || {
+        let big = channel.reserve_until(10, deadline) catch { assert(false); return }
+        assert_eq(big.hold_reason, HOLD_REASON_BYTE_QUOTA_FULL)
+        assert_eq(channel.snapshot().reserved_bytes, 10)
+        let _ = channel.release_reservation(big) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        let small = channel.reserve_until(1, deadline) catch { assert(false); return }
+        assert_eq(small.issued_seq, 4)
+        let _ = channel.release_reservation(small) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        assert_eq(channel.try_recv() catch { assert(false); return }, 1)
+        assert_eq(channel.snapshot().reserved_bytes, 0)
+        assert(match channel.try_reserve_bytes(1) {
+            Err(ByteChanErr.OverByteQuota(reason)) => reason == HOLD_REASON_BYTE_QUOTA_FULL,
+            _ => false,
+        })
+        assert_eq(channel.try_recv() catch { assert(false); return }, 9)
+        assert_eq(channel.snapshot().reserved_bytes, 10)
+    }) catch { assert(false); return }
+    assert(manager.join(deadline))
+    assert_eq(channel.snapshot().live_reservations, 0)
+}
+
+@test("KOV-1323 retiring the byte reservation queue head grants its successor")
+fn test_byte_reservation_head_retirement() {
+    verify_byte_reservation_head_retirement(true)
+    verify_byte_reservation_head_retirement(false)
+}
+
+fn verify_byte_reservation_head_retirement(cancel_head: bool) {
+    let channel = ByteBoundedChannel[i64].create(10)
+    defer channel.destroy()
+    channel.try_send(1, 1) catch { assert(false); return }
+    channel.try_send(9, 9) catch { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    scope.spawn(move || {
+        let head_deadline = if cancel_head { deadline } else { monotonic_now_ns() + 50000000 }
+        match channel.reserve_until(10, head_deadline) {
+            Err(ByteChanErr.QuotaCanceled(reason)) => assert(cancel_head && reason == HOLD_REASON_BYTE_QUOTA_FULL),
+            Err(ByteChanErr.QuotaTimedOut(reason)) => assert(!cancel_head && reason == HOLD_REASON_BYTE_QUOTA_FULL),
+            _ => assert(false),
+        }
+        assert_eq(channel.snapshot().reserved_bytes, 1)
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        let small = channel.reserve_until(1, deadline) catch { assert(false); return }
+        assert_eq(channel.snapshot().used_bytes, 9)
+        let _ = channel.release_reservation(small) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        assert_eq(channel.try_recv() catch { assert(false); return }, 1)
+        assert_eq(channel.snapshot().reserved_bytes, 0)
+        if cancel_head { scope.cancel() }
+    }) catch { assert(false); return }
+    assert(manager.join(deadline))
+    assert(scope.join() == if cancel_head { Err(SpawnErr.ShuttingDown) } else { Ok(void) })
+    assert_eq(channel.snapshot().live_reservations, 0)
+}
+
+@test("KOV-1323 permit publication before a waiter parks and shutdown conserve credits")
+fn test_permit_wake_before_park_and_shutdown() {
+    let pool = PermitPool.create(19, 2)
+    defer pool.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let held = pool.try_acquire(2)
+    let initial = held catch { assert(false); return }
+
+    scope.spawn(move || {
+        let acquired = pool.acquire(2)
+        let lease = acquired catch { assert(false); return }
+        let acquired_at = lease.acquired_mono_ns
+        let returned = pool.release(lease, acquired_at)
+        let _ = returned catch { assert(false); return }
+    }) catch { assert(false); return }
+    let returned = pool.release(initial, 0)
+    let _ = returned catch { assert(false); return }
+    assert_eq(manager.completed(), 0)
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert(scope.join().is_ok())
+    assert_eq(pool.snapshot().available_permits, 2)
+
+    let held_again = pool.try_acquire(2)
+    let initial_again = held_again catch { assert(false); return }
+    let canceled_scope = TaskScope.create(manager, 0)
+    defer canceled_scope.destroy()
+    canceled_scope.spawn(move || {
+        let acquired = pool.acquire(1)
+        assert(match acquired { Err(PermitErr.Canceled) => true, _ => false })
+    }) catch { assert(false); return }
+    manager.spawn(move || { canceled_scope.cancel() }) catch { assert(false); return }
+    manager.spawn(move || {
+        let acquired = pool.acquire(1)
+        assert(match acquired { Err(PermitErr.Closed) => true, _ => false })
+    }) catch { assert(false); return }
+    manager.spawn(move || { pool.close() }) catch { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert(canceled_scope.join() == Err(SpawnErr.ShuttingDown))
+    assert_eq(pool.snapshot().canceled, 1)
+    let final_release = pool.release(initial_again, 0)
+    let _ = final_release catch { assert(false); return }
+    let snapshot = pool.snapshot()
+    assert(snapshot.closed)
+    assert_eq(snapshot.available_permits, 2)
+    assert_eq(snapshot.live_leases, 0)
+}

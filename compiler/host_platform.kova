@@ -5,11 +5,14 @@ import host_directory
 import driver_stdio
 import build_cas
 import build_dag
+import build_options
+import host_test_runner.{TestTodoCase, host_test_run_todos}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{split_vec, replace_all}
 
 extern "C" fn calloc(count: i64, width: i64) -> i64
+@no_suspend
 extern "C" fn free(ptr: i64)
 extern "C" fn keel_buf_data_address(buffer: i64) -> i64
 extern "C" fn fopen(path: String, mode: String) -> i64
@@ -17,6 +20,8 @@ extern "C" fn fclose(file: i64) -> i32
 extern "C" fn fputs(text: String, file: i64) -> i32
 extern "C" fn keel_rt_host_environ() -> i64
 extern "C" fn keel_rt_host_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_spawn_quiet(path: String, cwd: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_spawn_background(path: String, argv: i64, envp: i64) -> i64
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
 
@@ -36,6 +41,15 @@ fn hps_path(path: String) -> String {
     return if host_os() == "windows" { replace_all(path, "\\", "/") } else { path }
 }
 
+fn hps_has_nul(text: String) -> bool {
+    let mut i = 0
+    while i < text.len() {
+        if build_text_at(text, i) == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
 fn hps_real(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
 
 fn hps_absolute_path(path: String) -> bool {
@@ -46,7 +60,7 @@ fn hps_absolute_path(path: String) -> bool {
 fn hps_absolute(path: String) -> String {
     let path = hps_path(path)
     if hps_absolute_path(path) { return path }
-    return path_join(hps_real("."), path)
+    return host_path_join(hps_real("."), path)
 }
 
 // Resolve symlinks in the existing prefix of a path. Overlay entries and
@@ -59,15 +73,15 @@ fn hps_canonical(path: String) -> String {
     while true {
         let resolved = hps_real(parent)
         if resolved != "" { parent = resolved; break }
-        let next = path_dirname(parent)
+        let next = host_path_dirname(parent)
         if next == parent { break }
-        tail.push(path_basename(parent))
+        tail.push(host_path_basename(parent))
         parent = next
     }
     while !tail.is_empty() {
         let part = tail.pop() ?? { "" }
-        if part == ".." { parent = path_dirname(parent) }
-        else if part != "." && part != "" { parent = path_join(parent, part) }
+        if part == ".." { parent = host_path_dirname(parent) }
+        else if part != "." && part != "" { parent = host_path_join(parent, part) }
     }
     return parent
 }
@@ -77,14 +91,14 @@ fn hps_create_directory(path: String) -> bool {
     let path = hps_canonical(path)
     let existing = unsafe { keel_fs_os_open(path) }
     if existing != 0 { unsafe { keel_fs_os_destroy(existing) }; return true }
-    let mut ancestor = path_dirname(path)
+    let mut ancestor = host_path_dirname(path)
     while ancestor != path {
         let fs = unsafe { keel_fs_os_open(ancestor) }
         if fs != 0 {
             defer { unsafe { keel_fs_os_destroy(fs) } }
             return unsafe { keel_fs_os_mkdir_all(fs, path_relative(ancestor, path)) } == 0
         }
-        let next = path_dirname(ancestor)
+        let next = host_path_dirname(ancestor)
         if next == ancestor { break }
         ancestor = next
     }
@@ -92,7 +106,7 @@ fn hps_create_directory(path: String) -> bool {
 }
 
 pub fn host_create_output_directory(path: String) -> i64 {
-    if path == "" || !hps_create_directory(path_dirname(hps_path(path))) {
+    if path == "" || !hps_create_directory(host_path_dirname(hps_path(path))) {
         let _written = stage1_stderr("error: cannot create output directory for `" + path + "`\n")
         return 1
     }
@@ -101,9 +115,9 @@ pub fn host_create_output_directory(path: String) -> i64 {
 
 fn hps_atomic_write(path: String, contents: String) -> bool {
     let path = hps_absolute(path)
-    if !hps_create_directory(path_dirname(path)) { return false }
-    let parent = hps_canonical(path_dirname(path))
-    driver_tool_write(path_join(parent, path_basename(path)), contents) catch { return false }
+    if !hps_create_directory(host_path_dirname(path)) { return false }
+    let parent = hps_canonical(host_path_dirname(path))
+    driver_tool_write(host_path_join(parent, host_path_basename(path)), contents) catch { return false }
     return true
 }
 
@@ -112,7 +126,7 @@ fn hps_unsigned(text: String) -> Option[u64] {
     let limit: u64 = 18446744073709551615
     let mut value: u64 = 0
     let mut i = 0
-    while i < text.len {
+    while i < text.len() {
         let byte = build_text_at(text, i)
         if byte < 48 || byte > 57 { return None }
         let digit = builtin.to[u64](builtin.lossy_to[u8](byte - 48))
@@ -205,6 +219,10 @@ fn hps_windows_argument(text: String) -> String {
 }
 
 fn hps_run(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment]) -> i64 {
+    return hps_start(path, cwd, args, env, false, false)
+}
+
+fn hps_start(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
     if path == "" || hps_has_nul(path) || hps_has_nul(cwd) { return -1 }
     let program = hps_absolute(path)
     let storage = Vec[i64].new()
@@ -229,7 +247,11 @@ fn hps_run(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment
     let envp = hps_child_env(env, storage)
     if envp == 0 { return -1 }
     defer { unsafe { free(envp) } }
-    return unsafe { keel_rt_host_spawn(program, cwd, argv, envp) }
+    return unsafe {
+        if background { keel_rt_host_spawn_background(program, argv, envp) }
+        else if quiet { keel_rt_host_spawn_quiet(program, cwd, argv, envp) }
+        else { keel_rt_host_spawn(program, cwd, argv, envp) }
+    }
 }
 
 fn hps_argv(start: i64) -> Vec[String] {
@@ -260,9 +282,9 @@ pub fn host_run_inherited(path: String, args_start: i64, cwd: String) -> i64 {
 fn hps_record_test_image(path: String) {
     let capture = unsafe { keel_env_get("KEEL_TEST_CAPTURE_IDS") }
     if capture == "" { return }
-    let fs = BuildCacheFs.open(path_dirname(path)) catch { return }
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
     defer fs.destroy()
-    let bytes = fs.read_bytes(path_basename(path), 536870912) catch { return }
+    let bytes = fs.read_bytes(host_path_basename(path), 536870912) catch { return }
     defer bytes.destroy()
     let entry = "blake3:" + build_blake3_bytes(bytes) + "\n"
     let file = unsafe { fopen(capture, "ab") }
@@ -271,7 +293,8 @@ fn hps_record_test_image(path: String) {
     let _closed = unsafe { fclose(file) }
 }
 
-pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64 {
+pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: i64, track_alloc: String,
+    quarantine: i64, todos: Option[Vec[TestTodoCase]]) -> i64 {
     let env = Vec[HpsEnvironment].new()
     defer env.destroy()
     if sim != 0 { env.push(HpsEnvironment { name: "KEEL_SIM_ENABLED", value: "1" }) }
@@ -283,16 +306,24 @@ pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: 
     hps_record_test_image(executable)
     let args = Vec[String].new()
     defer args.destroy()
-    return hps_program_status(executable, hps_run(executable, cwd, args, env))
+    let green = hps_program_status(executable, hps_run(executable, cwd, args, env))
+    if let Some(cases) = todos {
+        return host_test_run_todos(cases, |selector: String| {
+            args.clear()
+            args.push(selector)
+            return hps_start(executable, cwd, args, env, false, true)
+        }, green, stage1_stdout, stage1_stderr)
+    }
+    return green
 }
 
 fn hps_executable(path: String) -> String {
     let real = hps_real(path)
     if real == "" || unsafe { keel_rt_host_executable_access(real) } != 0 { return "" }
-    let fs = unsafe { keel_fs_os_open(path_dirname(real)) }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(real)) }
     if fs == 0 { return "" }
     defer { unsafe { keel_fs_os_destroy(fs) } }
-    return if unsafe { keel_fs_os_is_file(fs, path_basename(real)) } != 0 { real } else { "" }
+    return if unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0 { real } else { "" }
 }
 
 fn hps_search_dirs(list: String, tools: bool) -> Vec[String] {
@@ -303,12 +334,12 @@ fn hps_search_dirs(list: String, tools: bool) -> Vec[String] {
 
 fn hps_compiler_path(compiler: String) -> String {
     if compiler == "" { return "" }
-    if str_len(path_basename(compiler)) < str_len(compiler) { return hps_canonical(compiler) }
+    if str_len(host_path_basename(compiler)) < str_len(compiler) { return hps_canonical(compiler) }
     let dirs = hps_search_dirs(unsafe { keel_env_get("PATH") }, false)
     defer dirs.destroy()
     for dir in dirs {
         let from = if dir == "" { "." } else { dir }
-        let found = hps_executable(path_join(from, compiler))
+        let found = hps_executable(host_path_join(from, compiler))
         if found != "" { return found }
     }
     return hps_canonical(compiler)
@@ -325,42 +356,32 @@ fn hps_safe_tool(tool: String) -> bool {
     return i > 0
 }
 
-fn hps_tool_in(directory: String, tool: String) -> String {
+fn hps_tool_in(directory: String, name: String) -> String {
     let directory = if directory == "" { "." } else { directory }
     let suffix = host_executable_suffix()
-    for prefix in ["kova-", "keel-"] {
-        let candidate = path_join(directory, prefix + tool)
-        let found = hps_executable(candidate + suffix)
-        if found != "" { return found }
-        if suffix != "" {
-            let bare = hps_executable(candidate)
-            if bare != "" { return bare }
-        }
-    }
-    return ""
+    let candidate = host_path_join(directory, name)
+    let found = hps_executable(candidate + suffix)
+    return if found == "" && suffix != "" { hps_executable(candidate) } else { found }
 }
 
 pub fn host_find_external_tool(tool: String, compiler: String) -> String {
     if !hps_safe_tool(tool) { return "" }
-    // Preserve installed sibling precedence over environment directories.
+    // Preserve directory precedence within each executable prefix.
     let path = hps_compiler_path(compiler)
-    if path != "" {
-        let found = hps_tool_in(path_dirname(path), tool)
-        if found != "" { return found }
-    }
-    for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH"] {
-        let dirs = hps_search_dirs(unsafe { keel_env_get(key) }, true)
-        defer dirs.destroy()
-        for dir in dirs {
-            let found = hps_tool_in(dir, tool)
+    for prefix in ["kova-", "keel-"] {
+        let name = prefix + tool
+        if path != "" {
+            let found = hps_tool_in(host_path_dirname(path), name)
             if found != "" { return found }
         }
-    }
-    let dirs = hps_search_dirs(unsafe { keel_env_get("PATH") }, false)
-    defer dirs.destroy()
-    for dir in dirs {
-        let found = hps_tool_in(dir, tool)
-        if found != "" { return found }
+        for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH", "PATH"] {
+            let dirs = hps_search_dirs(unsafe { keel_env_get(key) }, key != "PATH")
+            defer dirs.destroy()
+            for dir in dirs {
+                let found = hps_tool_in(dir, name)
+                if found != "" { return found }
+            }
+        }
     }
     return ""
 }
@@ -373,10 +394,7 @@ pub fn host_dispatch_external_tool(tool: String, compiler: String, argv: Vec[Str
     }
     let executable = host_find_external_tool(tool, compiler)
     if executable == "" {
-        let name = "keel-" + tool
-        let _written = stage1_stderr("kova: unknown subcommand '" + tool +
-            "' (external tool '" + name + "' not found beside kova or in PATH; install '" + name +
-            "' to enable 'kova " + tool + "')\n")
+        let _written = stage1_stderr(driver_missing_external_tool(tool))
         return 127
     }
     let env = Vec[HpsEnvironment].new()
@@ -455,30 +473,30 @@ pub fn host_watch_close(watcher: i64) {
 pub fn host_file_stamp(path: String) -> i64 { return unsafe { keel_rt_host_file_stamp(path) } }
 
 fn hps_regular(path: String) -> bool {
-    let fs = unsafe { keel_fs_os_open(path_dirname(path)) }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
     if fs == 0 { return false }
     defer { unsafe { keel_fs_os_destroy(fs) } }
-    return unsafe { keel_fs_os_is_file(fs, path_basename(path)) } != 0
+    return unsafe { keel_fs_os_is_file(fs, host_path_basename(path)) } != 0
 }
 
 // OsFs exposes an error sentinel separately from the returned String. Empty
 // source is valid and must never be mistaken for a failed read.
 pub fn driver_tool_read(path: String) -> Result[String, String] {
-    let fs = unsafe { keel_fs_os_open(path_dirname(path)) }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
     if fs == 0 { return Err("cannot open parent of `" + path + "`") }
     defer { unsafe { keel_fs_os_destroy(fs) } }
-    let text = unsafe { keel_fs_os_read_string(fs, path_basename(path), 9223372036854775807) }
+    let text = unsafe { keel_fs_os_read_string(fs, host_path_basename(path), 9223372036854775807) }
     if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read `" + path + "`") }
     return Ok(text)
 }
 
 pub fn driver_tool_write(path: String, text: String) -> Result[void, String] {
-    let fs = unsafe { keel_fs_os_open(path_dirname(path)) }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
     if fs == 0 { return Err("cannot open parent of `" + path + "`") }
     defer { unsafe { keel_fs_os_destroy(fs) } }
     // Match native fmt: publish by rename, replacing the inode on changes.
     // The formatter skips identical content, so a clean run preserves it.
-    if unsafe { keel_fs_os_write_atomic(fs, path_basename(path), text) } != 0 {
+    if unsafe { keel_fs_os_write_atomic(fs, host_path_basename(path), text) } != 0 {
         return Err("cannot replace `" + path + "`")
     }
     return Ok(void)

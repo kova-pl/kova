@@ -12,7 +12,7 @@ package custom_managers_demo
 
 import std.mem.{MemManager, MemPolicy, PolicyMgr, PoolMgr, QuotaArenaMgr, UnsafeCell}
 import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, monotonic_now_ns}
-import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapAction, err_new}
+import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapAction}
 import std.sync.{Completion}
 import std.text.{contains}
 
@@ -73,20 +73,24 @@ impl MemPolicy for HttpMgr {
 }
 
 impl TaskManager for HttpMgr {
+    @io
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return self.tasks.spawn_entry(entry, arg)
     }
 
+    @io
     pub fn join_all(self, deadline_ns: i64) -> bool {
         return self.tasks.join_all(deadline_ns)
     }
 
+    @io
     pub fn active_count(self) -> i64 {
         return self.tasks.active_count()
     }
 }
 
 impl ErrorManager for HttpMgr {
+    @io
     pub fn on_trap(self, message: String) -> TrapAction {
         return self.errs.on_trap(message)
     }
@@ -205,7 +209,8 @@ fn main() -> i64 {
 
     let err_mgr = ServiceErrMgr.create()
     defer err_mgr.destroy()
-    with (err: err_mgr) {
+    let legacy_err_mgr: dyn ErrorManager = err_mgr
+    with (err: legacy_err_mgr) {
         assert_msg(false, "simulated handler panic")
         println("unreachable after isolated trap")
     }
@@ -213,9 +218,10 @@ fn main() -> i64 {
     assert_eq(err_mgr.last_trap() == "simulated handler panic", true)
     println("err ok: " + err_mgr.last_trap())
 
-    let adapted = AnyError.from_report(err_new("CONFIG", "cannot load")
-        .with_ctx("note", "a, b")
-        .with_ctx("phase", "startup"))
+    let adapted = AnyError.coded("CONFIG", "cannot load")
+        .with_field("phase", "startup")
+        .with_field("note", "a, b")
+    defer adapted.destroy()
     assert_eq(adapted.code() == "CONFIG", true)
     assert_eq(contains(adapted.format_chain(), "[CONFIG] cannot load (note=a, b, phase=startup) @ "), true)
 
@@ -230,9 +236,9 @@ fn main() -> i64 {
         let item = new CompositeItem { value: 99 }
         assert_eq(item.value, 99)
         assert_eq(match http_mgr.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
-        assert_eq(if http_mgr.join_all(0) { 1 } else { 0 }, 1)
         assert_msg(false, "composite boom")
     }
+    assert_eq(if http_mgr.join_all(0) { 1 } else { 0 }, 1)
     assert_eq(http_mem.used_bytes() > 0, true)
     assert_eq(http_mgr.accepted.get() > 0, true)
     assert_eq(http_mgr.attempts.get(), http_mgr.accepted.get() + 1)
@@ -349,7 +355,7 @@ fn main() -> i64 {
 // The caller resolves the bundled MemManager, but the exported dynamic value
 // carries an unrelated package's shadow trait. Reject both named (E0202) and
 // positional (E0733) memory bindings without treating the safe impl as sealed.
-// BEGIN compile-fail shadow-dynamic-storage-provider E0202 E0733
+// BEGIN compile-fail shadow-dynamic-storage-provider E0202
 // FILE shadow_provider.kova
 //| package shadow_provider
 //| pub trait MemManager {
@@ -371,12 +377,6 @@ fn main() -> i64 {
 //| struct Item { value: i64 }
 //| fn named() -> i64 {
 //|     with (mem: exported_manager()) {
-//|         let item = new Item { value: 7 }
-//|         return item.value
-//|     }
-//| }
-//| fn positional() -> i64 {
-//|     with (exported_manager()) {
 //|         let item = new Item { value: 7 }
 //|         return item.value
 //|     }

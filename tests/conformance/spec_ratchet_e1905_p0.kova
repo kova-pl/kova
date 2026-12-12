@@ -1,0 +1,95 @@
+//! FV-T3. A monotone walk over sorted targets returns the closest index.
+package spec_ratchet_e1905_p0
+
+const MIN_I64: i64 = -9223372036854775807 - 1
+const MAX_I64: i64 = 9223372036854775807
+
+@pure
+fn target_distance(a: i64, b: i64) -> u64 {
+    // Map signed order onto unsigned order before subtracting. The distance
+    // between i64.MIN and i64.MAX is exactly representable as u64.MAX.
+    let sign_bit: u64 = 9223372036854775808
+    let first = builtin.lossy_to[u64](a) ^ sign_bit
+    let second = builtin.lossy_to[u64](b) ^ sign_bit
+    return if first < second { second - first } else { first - second }
+}
+
+@pure
+fn spec_nondecreasing(values: []i64) -> bool {
+    for i in 1..values.len() {
+        if values[i] < values[i - 1] { return false }
+    }
+    return true
+}
+
+@pure
+fn monotone_target_walk(values: []i64, target: i64) -> Option[i64] {
+    assert(spec_nondecreasing(values))
+    if values.len() == 0 {
+        assert(spec_monotone_target_walk(values, target, None))
+        return None
+    }
+    let mut best = 0
+    let mut distance = target_distance(values[best], target)
+    for i in 1..values.len() {
+        let next = target_distance(values[i], target)
+        if next < distance {
+            best = i
+            distance = next
+        }
+        if values[i] >= target { break }
+    }
+    let result = Some(best)
+    assert(spec_monotone_target_walk(values, target, result))
+    return result
+}
+
+// The oracle states the full ordering for every candidate. Closest wins,
+// followed by the lower signed value and then the earliest equal index.
+@pure
+fn spec_monotone_target_walk(values: []i64, target: i64, choice: Option[i64]) -> bool {
+    let Some(index) = choice else { return values.len() == 0 }
+    if index < 0 || index >= values.len() { return false }
+    let value = values[index]
+    let distance = target_distance(value, target)
+    for i in 0..values.len() {
+        let other = values[i]
+        let next = target_distance(other, target)
+        if next < distance { return false }
+        if next == distance && (other < value || (other == value && i < index)) { return false }
+    }
+    return true
+}
+
+@test("FV-T3 orders distance, signed value, then source index")
+fn complete_tie_break() {
+    let values: []i64 = [-2, -2, 2, 2, 5]
+    let chosen = monotone_target_walk(values, 0)
+    assert(chosen == Some(0))
+    assert(!spec_monotone_target_walk(values, 0, Some(1)))
+    assert(!spec_monotone_target_walk(values, 0, Some(2)))
+    assert(spec_monotone_target_walk(values, 0, chosen))
+    assert(monotone_target_walk(values, 2) == Some(2))
+    assert(monotone_target_walk(values, 4) == Some(4))
+}
+
+@test("FV-T3 legacy tie-break", todo: "The legacy last-duplicate choice violates the stable first-index contract")
+fn legacy_tie_break_contract() {
+    let values: []i64 = [-2, -2, 2]
+    assert_msg(spec_monotone_target_walk(values, 0, Some(1)), "the legacy walk chose the last duplicate")
+}
+
+@test("FV-T3 handles i64.MIN and the full signed span")
+fn minimum_boundary() {
+    let values: []i64 = [MIN_I64, MIN_I64, -1, 0, MAX_I64]
+    assert(target_distance(MIN_I64, 0) == 9223372036854775808)
+    assert(target_distance(MIN_I64, MAX_I64) == 18446744073709551615)
+    let least = monotone_target_walk(values, MIN_I64)
+    assert(least == Some(0))
+    assert(spec_monotone_target_walk(values, MIN_I64, least))
+    let greatest = monotone_target_walk(values, MAX_I64)
+    assert(greatest == Some(4))
+    assert(spec_monotone_target_walk(values, MAX_I64, greatest))
+    let empty: []i64 = []
+    assert(spec_monotone_target_walk(empty, MIN_I64, monotone_target_walk(empty, MIN_I64)))
+}

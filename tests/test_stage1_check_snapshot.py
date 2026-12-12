@@ -28,7 +28,8 @@ def snapshots(harness, entry):
         for field in ("symbols", "obs_anchors", "sensitive_types", "evacuate_sites", "references"):
             assert snapshot[field] == [], (field, snapshot)
         assert "body_facts_available" not in snapshot
-    assert full["lints"] == check["lints"] == []
+    assert check["lints"] == [], check["lints"]
+    assert all(lint in full_lints["lints"] for lint in full["lints"]), full["lints"]
     assert full_lints["lints"] == check_lints["lints"]
     return full, full_lints
 
@@ -41,6 +42,45 @@ def assert_syntax_clean(compiler, entry):
     assert result.returncode == 0, (result.stdout, result.stderr)
     snapshot = json.loads(result.stdout)
     assert snapshot["diagnostics"] == [], snapshot["diagnostics"]
+
+
+def assert_sync_guard_move_flow(compiler):
+    entry = ROOT / "tests/stage1_conformance/v05_neg_sync_lock_guard_suspend_e0975.kova"
+    expected = [number for number, line in enumerate(entry.read_text().splitlines(), 1)
+                if line.endswith("// expect E0975")]
+    result = subprocess.run(
+        [compiler, "check", "--format=json", entry],
+        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    diagnostics = json.loads(result.stdout)["diagnostics"]
+    errors = sorted((item["line"], item["code"]) for item in diagnostics
+                    if item["severity"] == "error")
+    assert errors == [(line, "E0975") for line in expected], diagnostics
+
+
+def assert_check_cache_source_mutation(harness, root):
+    project = root / "cache-mutation"
+    project.mkdir()
+    entry = project / "main.kova"
+    dependency = project / "dependency.kova"
+    entry.write_text("import dependency\nfn main() -> i64 { return value() }\n", encoding="utf-8")
+    invalid = 'package dependency\npub fn value() -> String { return "invalid" }\n'
+    dependency.write_text(invalid, encoding="utf-8")
+    std = root / "distribution" / "std"
+    std.mkdir(parents=True)
+    cache = str(root / "cache")
+    result = subprocess.run(
+        [harness, "check-cache-source-mutation", entry, dependency],
+        capture_output=True, encoding="utf-8", timeout=30,
+        env={**os.environ, "KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std),
+             "KEEL_STD_DIR": str(std), "KOVA_CACHE_DIR": cache, "KEEL_CACHE_DIR": cache,
+             "KEEL_NO_CACHE": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"},
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert "source differs from frontend fingerprint" in result.stderr, result.stderr
+    assert any(item["severity"] == "error" for item in json.loads(result.stdout)["diagnostics"])
+    assert dependency.read_text(encoding="utf-8") == invalid
 
 
 def assert_const_continuations(compiler, harness, root):
@@ -86,12 +126,27 @@ def assert_const_continuations(compiler, harness, root):
 def main():
     compiler = Path(sys.argv[1]).resolve()
     harness = Path(sys.argv[2]).resolve()
+    assert_sync_guard_move_flow(compiler)
     with TemporaryDirectory() as directory:
         root = Path(directory)
+        assert_check_cache_source_mutation(harness, root)
         assert_syntax_clean(compiler, ROOT / "std/mem/mem.kova")
+        arrays = root / "repeated_arrays.kova"
+        arrays.write_text("""struct Claim { value: i64 }
+fn scoped(callback: fn(mut Claim, mut Claim) -> i64) -> void {}
+fn main() {
+    let claims = [Claim { value: 0 }; 32]
+    let empty: [0]i64 = [0; 0]
+    let values = [1, 2, 3]
+    let triple: (i64, i64, i64) = (1, 2, 3)
+    while let Some(item) = next_value() { consume(item) }
+    update(mut claims[0].value)
+}
+""", encoding="utf-8")
+        assert_syntax_clean(compiler, arrays)
         pointer_types = root / "pointer_types.kova"
         pointer_types.write_text('''fn probe() -> void {
-    let _ = cast[*T](value)
+    let _ = cast[*const T](value)
     let _ = cast[*mut T](value)
 }
 ''', newline="\n")

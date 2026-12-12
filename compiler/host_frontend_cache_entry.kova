@@ -13,6 +13,7 @@ import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
 import opt.kbm3_layout.{FrozenImage, ImageReadMode}
 import llvm_kir_parse.{lkp_hash_shard}
+import llvm_kir_types.{KirGeneratedToken, kir_generated_tokens}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
 import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_comptime_file, shm_comptime_file_payload}
 import std.bytes.{Bytes}
@@ -151,7 +152,7 @@ fn hfc_render_entry(key: String, digest: String, entry: HfcEntry) -> String {
 
 fn hfc_entry_key(environment: String, files: Vec[HfcFile]) -> String {
     let material = build_buf_new()
-    build_buf_push_str(material, "keel.frontend.entry.v2\n" + environment + "\n")
+    build_buf_push_str(material, "keel.frontend.entry.v3\n" + environment + "\n")
     hfc_hash_files(material, files)
     return host_frontend_digest(build_buf_as_str(material))
 }
@@ -175,10 +176,9 @@ fn hfc_write_snapshot(fs: BuildCacheFs, area: String, extension: String, kind: S
     defer data.destroy()
     let digest = hfc_binary_digest(data)
     let path = hfc_blob(area, digest, extension)
-    try fs.mkdir_all(hfc_dirname(path))
     let old = fs.read_bytes(path, data.len()) catch { build_bytes() }
     defer old.destroy()
-    if !old.eq(data) { try fs.write_bytes_atomic(path, data) }
+    if !old.eq(data) { try fs.publish_cache_file(path, data) }
     return Ok(digest)
 }
 
@@ -200,8 +200,7 @@ fn hfc_package_index(entry: HfcEntry, file: String) -> i64 {
 fn hfc_publish_check(fs: BuildCacheFs, slot: String, report: String) -> Result[void, String] {
     let digest = try hfc_write_snapshot(fs, "check-reports", ".kchk", StateSnapshotKind.CheckReport,
         report, HFC_MANIFEST_LIMIT)
-    try fs.mkdir_all(hfc_dirname(slot))
-    return fs.write_atomic(slot, digest)
+    return build_publish_cache_text_limit(fs, slot, digest, 64)
 }
 
 struct HfcKirSegment { name: String, start: i64, end: i64, }
@@ -222,7 +221,7 @@ fn hfc_destroy_kir(kir: HfcKir) {
 
 fn hfc_kir_name(line: String, start: i64) -> String {
     let mut end = start
-    while end < line.len && build_str_at(line, end) != 32 && build_str_at(line, end) != 9 { end += 1 }
+    while end < line.len() && build_str_at(line, end) != 32 && build_str_at(line, end) != 9 { end += 1 }
     return build_str_slice(line, start, end)
 }
 
@@ -238,7 +237,7 @@ fn hfc_parse_kir(text: String) -> Result[HfcKir, String] {
 
     for i in 0..lines.len() {
         let line = lines.index_get(i)
-        if ends_with(line, "\r") { lines.set(i, build_str_slice(line, 0, line.len - 1)) }
+        if ends_with(line, "\r") { lines.set(i, build_str_slice(line, 0, line.len() - 1)) }
     }
     let mut i = 0
     while i < lines.len() {
@@ -264,39 +263,19 @@ fn hfc_parse_kir(text: String) -> Result[HfcKir, String] {
     return Ok(kir)
 }
 
-struct HfcToken { start: i64, end: i64, text: String, }
-
-fn hfc_generated_tokens(line: String, prefix: String, result: Vec[HfcToken]) {
-    if !contains(line, prefix) { return }
-    let mut i = 0
-    let mut quoted = false
-    while i < line.len {
-        let ch = build_str_at(line, i)
-        if quoted && ch == 92 { i += 2; continue }
-        if ch == 34 { quoted = !quoted }
-        if quoted || ch != 36 || build_str_slice(line, i, i + prefix.len) != prefix { i += 1; continue }
-        let start = i
-        i += prefix.len
-        while build_json_digit(build_str_at(line, i)) { i += 1 }
-        if i > start + prefix.len {
-            result.push(HfcToken { start: start, end: i, text: build_str_slice(line, start, i) })
-        }
-    }
-}
-
 fn hfc_collect_tokens(kir: HfcKir, segment: HfcKirSegment, prefix: String,
-                      names: Vec[String], seen: HashSet[String], tokens: Vec[HfcToken]) {
+                      names: Vec[String], seen: HashSet[String], tokens: Vec[KirGeneratedToken]) {
     for i in segment.start..segment.end {
         tokens.clear()
-        hfc_generated_tokens(kir.lines.index_get(i), prefix, tokens)
+        kir_generated_tokens(kir.lines.index_get(i), prefix, tokens)
         for token in tokens { if seen.insert(token.text) { names.push(token.text) } }
     }
 }
 
-fn hfc_replace_tokens(line: String, prefix: String, mapping: HashMap[String, String], tokens: Vec[HfcToken]) -> String {
+fn hfc_replace_tokens(line: String, prefix: String, mapping: HashMap[String, String], tokens: Vec[KirGeneratedToken]) -> String {
     if mapping.is_empty() { return line }
     tokens.clear()
-    hfc_generated_tokens(line, prefix, tokens)
+    kir_generated_tokens(line, prefix, tokens)
     if tokens.len() == 0 { return line }
     let out = build_buf_new()
     let mut copied = 0
@@ -305,7 +284,7 @@ fn hfc_replace_tokens(line: String, prefix: String, mapping: HashMap[String, Str
         build_buf_push_str(out, mapping.get(token.text) ?? token.text)
         copied = token.end
     }
-    build_buf_push_str(out, build_str_slice(line, copied, line.len))
+    build_buf_push_str(out, build_str_slice(line, copied, line.len()))
     return build_buf_as_str(out)
 }
 
@@ -316,8 +295,8 @@ fn hfc_extern_matches(extern_line: String, definition: String) -> bool {
     let mut start = 3
     let mut operand = 0
     let mut valid = true
-    for i in 3..(definition.len + 1) {
-        let ch = if i == definition.len { 32 } else { build_str_at(definition, i) }
+    for i in 3..(definition.len() + 1) {
+        let ch = if i == definition.len() { 32 } else { build_str_at(definition, i) }
         if ch == 40 || ch == 91 { depth += 1 }
         if ch == 41 || ch == 93 { depth -= 1 }
         if ch != 32 || depth != 0 { continue }
@@ -325,7 +304,7 @@ fn hfc_extern_matches(extern_line: String, definition: String) -> bool {
         let mut word = text
         if operand >= 2 {
             let Some(colon) = find_byte_offset(text, ":", 0) else { valid = false; break }
-            word = build_str_slice(text, colon + 1, text.len)
+            word = build_str_slice(text, colon + 1, text.len())
         }
         build_buf_push_byte(signature, 32)
         build_buf_push_str(signature, word)
@@ -336,7 +315,7 @@ fn hfc_extern_matches(extern_line: String, definition: String) -> bool {
     return valid && expected == extern_line
 }
 
-fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Vec[HfcToken], unused: HashSet[String]) -> Result[void, String] {
+fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Vec[KirGeneratedToken], unused: HashSet[String]) -> Result[void, String] {
     for block in base.segments {
         if unused.len() == 0 { break }
         if block.name != "" && hfc_strings_have(package.functions, block.name) { continue }
@@ -364,7 +343,7 @@ fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Ve
     for segment in fresh.segments {
         for i in segment.start..segment.end {
             tokens.clear()
-            hfc_generated_tokens(fresh.lines.index_get(i), "$trap.", tokens)
+            kir_generated_tokens(fresh.lines.index_get(i), "$trap.", tokens)
             if tokens.len() != 0 { return Err("patch mode cannot remap generated trap helpers") }
         }
         let header = fresh.lines.index_get(segment.start)
@@ -393,18 +372,22 @@ fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Ve
         if base.lines.index_get(original.start) != header && !unused.contains(segment.name) {
             return Err("signature drift for " + segment.name)
         }
+        let origin = base.lines.index_get(original.start + 1)
+        if starts_with(origin, "; cgu-source ") && origin != fresh.lines.index_get(segment.start + 1) {
+            return Err("CGU origin or shared body changed for " + segment.name)
+        }
     }
     return Ok(void)
 }
 
 fn hfc_old_closures(base: HfcKir, entry: HfcEntry, package: HfcPackage,
-                    names: Vec[String], tokens: Vec[HfcToken]) -> Result[void, String] {
+                    selected: HashSet[String], tokens: Vec[KirGeneratedToken]) -> Result[void, String] {
     let owners = HashMap[String, String].new()
-    let selected = HashSet[String].with_capacity(8)
+    let names = Vec[String].new()
     let others = HashSet[String].with_capacity(8)
     let other_names = Vec[String].new()
     defer owners.destroy()
-    defer selected.destroy()
+    defer names.destroy()
     defer others.destroy()
     defer other_names.destroy()
     for pkg in entry.packages {
@@ -423,13 +406,10 @@ fn hfc_old_closures(base: HfcKir, entry: HfcEntry, package: HfcPackage,
     for name in names {
         if others.contains(name) { return Err("closure " + name + " is shared across packages") }
     }
-    names.sort_by(|a: String, b: String| {
-        return a.len < b.len || (a.len == b.len && build_less(a, b))
-    })
     return Ok(void)
 }
 
-fn hfc_follow_closures(kir: HfcKir, names: Vec[String], seen: HashSet[String], tokens: Vec[HfcToken]) -> Result[void, String] {
+fn hfc_follow_closures(kir: HfcKir, names: Vec[String], seen: HashSet[String], tokens: Vec[KirGeneratedToken]) -> Result[void, String] {
     let mut i = 0
     while i < names.len() {
         let name = names.index_get(i)
@@ -441,7 +421,7 @@ fn hfc_follow_closures(kir: HfcKir, names: Vec[String], seen: HashSet[String], t
 }
 
 fn hfc_append_replacement(out: i64, base: HfcKir, old: HfcKirSegment, fresh: HfcKir, replacement: HfcKirSegment,
-                          closure_map: HashMap[String, String], tokens: Vec[HfcToken]) {
+                          tokens: Vec[KirGeneratedToken]) {
     let old_temps = Vec[String].new()
     let new_temps = Vec[String].new()
     let seen = HashSet[String].with_capacity(8)
@@ -459,32 +439,30 @@ fn hfc_append_replacement(out: i64, base: HfcKir, old: HfcKirSegment, fresh: Hfc
         }
     }
     for i in replacement.start..replacement.end {
-        let closures = hfc_replace_tokens(fresh.lines.index_get(i), "$closure.", closure_map, tokens)
-        build_buf_push_str(out, hfc_replace_tokens(closures, "$tmp.", temp_map, tokens))
+        build_buf_push_str(out, hfc_replace_tokens(fresh.lines.index_get(i), "$tmp.", temp_map, tokens))
         build_buf_push_byte(out, 10)
     }
 }
 
-fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: HashSet[String]) -> Result[String, String] {
+fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: HashSet[String],
+              contract: String) -> Result[String, String] {
     let base = try hfc_parse_kir(entry.kir)
     defer hfc_destroy_kir(base)
     let fresh = try hfc_parse_kir(text)
     defer hfc_destroy_kir(fresh)
-    let tokens = Vec[HfcToken].new()
+    let tokens = Vec[KirGeneratedToken].new()
     defer tokens.destroy()
     try hfc_check_splice(base, fresh, package, tokens, unused)
 
-    let old_closures = Vec[String].new()
+    let old_closures = HashSet[String].with_capacity(8)
     let new_closures = Vec[String].new()
     let changed = HashSet[String].with_capacity(package.functions.len())
     let seen = HashSet[String].with_capacity(8)
-    let closure_map = HashMap[String, String].new()
     let replacements = HashMap[String, i64].new()
     defer old_closures.destroy()
     defer new_closures.destroy()
     defer changed.destroy()
     defer seen.destroy()
-    defer closure_map.destroy()
     defer replacements.destroy()
     for name in package.functions {
         let _changed = changed.insert(name)
@@ -500,19 +478,25 @@ fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: HashSe
     if old_closures.len() != new_closures.len() {
         return Err("changed package closure count differs from cached KIR")
     }
-    for i in 0..new_closures.len() {
-        let old = old_closures.index_get(i)
-        let name = new_closures.index_get(i)
-        let _mapped = closure_map.insert(name, old)
-        let _replace = replacements.insert(old, fresh.blocks.index_get(name))
+    for name in new_closures {
+        let index = fresh.blocks.index_get(name)
+        let segment = fresh.segments.index_get(index)
+        if !old_closures.contains(name) || !starts_with(fresh.lines.index_get(segment.start + 1), "; cgu-source ") {
+            return Err("changed package closure identity differs from cached KIR")
+        }
+        let _replace = replacements.insert(name, index)
     }
     let out = build_buf_new()
+    let contract_prefix = "; cgu-contract " + kir_comment_quote(package.name) + " "
     for segment in base.segments {
         if let Some(index) = replacements.get(segment.name) {
-            hfc_append_replacement(out, base, segment, fresh, fresh.segments.index_get(index), closure_map, tokens)
+            hfc_append_replacement(out, base, segment, fresh, fresh.segments.index_get(index), tokens)
         } else {
             for i in segment.start..segment.end {
-                build_buf_push_str(out, base.lines.index_get(i))
+                let line = base.lines.index_get(i)
+                build_buf_push_str(out, if contract != "" && starts_with(line, contract_prefix) {
+                    contract_prefix + contract
+                } else { line })
                 build_buf_push_byte(out, 10)
             }
         }

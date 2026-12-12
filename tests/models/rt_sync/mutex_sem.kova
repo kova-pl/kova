@@ -1,0 +1,415 @@
+//! Pure-Kovar fast/slow-path `RtMutex` (with starvation-bounded direct handoff, `poison` state,
+//! and cancel-safe unlock forwarding) and FIFO-fair counting `RtSemaphore` (KOV-741).
+//!
+//! Strictly Layer-1 `rt.sync.mutex_sem` with `@no_alloc @no_suspend` and zero `std.*` / `stage1.*` imports.
+
+package tests.models.rt_sync.mutex_sem
+
+import tests.models.rt_sync.wait_queue.{
+    CancelWaiterOutcome, EnqueueWaiterOutcome, GrantWaiterOutcome, WaitTicket, WaiterQueue4,
+    init_waiter_queue_4, wq_cancel_or_claim_waiter, wq_enqueue_waiter, wq_grant_head_waiter,
+    wq_peek_head_required_permits,
+}
+
+@repr(.u8)
+pub enum MutexAcquireStatus {
+    AcquiredClean,
+    AcquiredPoisoned,
+    EnqueuedContended,
+    WaitQueueFull,
+    SelfReentrantDeadlock,
+}
+
+@repr(.c)
+pub struct RtMutex {
+    pub mutex_id: u64,
+    pub holder_task_id: u64,
+    pub fast_acquires: u64,
+    pub contended_acquires: u64,
+    pub waiters: WaiterQueue4,
+    pub locked: u8,
+    pub poisoned: u8,
+    pub reserved_u16: u16,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct MutexAcquireOutcome {
+    pub mutex: RtMutex,
+    pub ticket: WaitTicket,
+    pub status_code: u8,
+    pub fast_path_taken: bool,
+}
+
+@repr(.c)
+pub struct MutexUnlockOutcome {
+    pub mutex: RtMutex,
+    pub handed_off_to_waiter: bool,
+    pub woken_task_id: u64,
+}
+
+@repr(.u8)
+pub enum SemAcquireStatus {
+    AcquiredImmediate,
+    EnqueuedWaiting,
+    ExceedsMaxPermits,
+    WaitQueueFull,
+}
+
+@repr(.c)
+pub struct RtSemaphore {
+    pub sem_id: u64,
+    pub available_permits: u64,
+    pub max_permits: u64,
+    pub waiters: WaiterQueue4,
+}
+
+@repr(.c)
+pub struct SemAcquireOutcome {
+    pub sem: RtSemaphore,
+    pub ticket: WaitTicket,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct SemReleaseOutcome {
+    pub sem: RtSemaphore,
+    pub woken_waiter_count: u32,
+    pub first_woken_task_id: u64,
+    pub last_woken_task_id: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn mutex_status_code(s: MutexAcquireStatus) -> u8 {
+    return match s {
+        MutexAcquireStatus.AcquiredClean => builtin.lossy_to[u8](0),
+        MutexAcquireStatus.AcquiredPoisoned => builtin.lossy_to[u8](1),
+        MutexAcquireStatus.EnqueuedContended => builtin.lossy_to[u8](2),
+        MutexAcquireStatus.WaitQueueFull => builtin.lossy_to[u8](3),
+        MutexAcquireStatus.SelfReentrantDeadlock => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sem_status_code(s: SemAcquireStatus) -> u8 {
+    return match s {
+        SemAcquireStatus.AcquiredImmediate => builtin.lossy_to[u8](0),
+        SemAcquireStatus.EnqueuedWaiting => builtin.lossy_to[u8](1),
+        SemAcquireStatus.ExceedsMaxPermits => builtin.lossy_to[u8](2),
+        SemAcquireStatus.WaitQueueFull => builtin.lossy_to[u8](3),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_rt_mutex(mutex_id: u64) -> RtMutex {
+    return RtMutex {
+        mutex_id: mutex_id,
+        holder_task_id: builtin.lossy_to[u64](0),
+        fast_acquires: builtin.lossy_to[u64](0),
+        contended_acquires: builtin.lossy_to[u64](0),
+        waiters: init_waiter_queue_4(),
+        locked: builtin.lossy_to[u8](0),
+        poisoned: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+// Fast-path uncontended acquire (`locked == 0 && live_pending_count == 0`) takes 0 slow-path work;
+// contended path enqueues into `waiters` for direct FIFO handoff.
+@pure
+@no_alloc
+@no_suspend
+pub fn mutex_lock_or_enqueue(
+    m: RtMutex,
+    task_id: u64,
+    task_epoch: u64,
+) -> MutexAcquireOutcome {
+    let empty_ticket = WaitTicket {
+        slot_index: builtin.lossy_to[u32](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+        wait_epoch: builtin.lossy_to[u64](0),
+    }
+    if m.locked == (builtin.lossy_to[u8](0)) && m.waiters.live_pending_count == (builtin.lossy_to[u32](0)) {
+        let mut next = m
+        next.locked = builtin.lossy_to[u8](1)
+        next.holder_task_id = task_id
+        next.fast_acquires = next.fast_acquires + (builtin.lossy_to[u64](1))
+        let st = if next.poisoned != (builtin.lossy_to[u8](0)) {
+            MutexAcquireStatus.AcquiredPoisoned
+        } else {
+            MutexAcquireStatus.AcquiredClean
+        }
+        return MutexAcquireOutcome {
+            mutex: next,
+            ticket: empty_ticket,
+            status_code: mutex_status_code(st),
+            fast_path_taken: true,
+        }
+    }
+
+    // R-Holder slow-path-only O(1) self-reentrancy deadlock trap (0 fast-path branch tax).
+    if m.holder_task_id != (builtin.lossy_to[u64](0)) && m.holder_task_id == task_id {
+        return MutexAcquireOutcome {
+            mutex: m,
+            ticket: empty_ticket,
+            status_code: mutex_status_code(MutexAcquireStatus.SelfReentrantDeadlock),
+            fast_path_taken: false,
+        }
+    }
+
+    let enq: EnqueueWaiterOutcome = wq_enqueue_waiter(
+        m.waiters,
+        task_id,
+        task_epoch,
+        builtin.lossy_to[u32](1),
+        builtin.lossy_to[u64](0),
+    )
+    if !enq.admitted {
+        return MutexAcquireOutcome {
+            mutex: m,
+            ticket: empty_ticket,
+            status_code: mutex_status_code(MutexAcquireStatus.WaitQueueFull),
+            fast_path_taken: false,
+        }
+    }
+    let mut next = m
+    next.waiters = enq.queue
+    next.contended_acquires = next.contended_acquires + (builtin.lossy_to[u64](1))
+    return MutexAcquireOutcome {
+        mutex: next,
+        ticket: enq.ticket,
+        status_code: mutex_status_code(MutexAcquireStatus.EnqueuedContended),
+        fast_path_taken: false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn mutex_trip_poison_on_abort(m: RtMutex) -> RtMutex {
+    let mut next = m
+    next.poisoned = builtin.lossy_to[u8](1)
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn mutex_recover_poison_commit(m: RtMutex) -> RtMutex {
+    let mut next = m
+    next.poisoned = builtin.lossy_to[u8](0)
+    return next
+}
+
+// Unlocks `RtMutex`: if a live waiter exists, hands ownership directly (`locked` remains 1,
+// `holder_task_id = woken_task_id`). `defer_claim_for_cancel_race` models an async wake in transit
+// so concurrent `mutex_cancel_waiter_or_forward` can be deterministically verified!
+@pure
+@no_alloc
+@no_suspend
+pub fn mutex_unlock_and_handoff(
+    m: RtMutex,
+    defer_claim_for_cancel_race: bool,
+) -> MutexUnlockOutcome {
+    let grant: GrantWaiterOutcome = wq_grant_head_waiter(
+        m.waiters,
+        builtin.lossy_to[u64](1),
+        m.mutex_id,
+        defer_claim_for_cancel_race,
+    )
+    let mut next = m
+    next.waiters = grant.queue
+    if grant.found_live_waiter {
+        next.locked = builtin.lossy_to[u8](1)
+        next.holder_task_id = grant.woken_task_id
+        return MutexUnlockOutcome {
+            mutex: next,
+            handed_off_to_waiter: true,
+            woken_task_id: grant.woken_task_id,
+        }
+    }
+    next.locked = builtin.lossy_to[u8](0)
+    next.holder_task_id = builtin.lossy_to[u64](0)
+    return MutexUnlockOutcome {
+        mutex: next,
+        handed_off_to_waiter: false,
+        woken_task_id: builtin.lossy_to[u64](0),
+    }
+}
+
+// Cancel-safe waiter abort on `RtMutex`: if `mutex_unlock_and_handoff` had ALREADY handed the lock
+// to this waiter (`already_granted == true`), automatically forwards the lock to the next live waiter
+// (or unlocks cleanly if none remain) — zero lost lock / zero deadlock!
+@pure
+@no_alloc
+@no_suspend
+pub fn mutex_cancel_waiter_or_forward(
+    m: RtMutex,
+    ticket: WaitTicket,
+    is_timeout: bool,
+) -> MutexUnlockOutcome {
+    let cancel_res: CancelWaiterOutcome = wq_cancel_or_claim_waiter(m.waiters, ticket, is_timeout)
+    let mut next = m
+    next.waiters = cancel_res.queue
+    if cancel_res.already_granted {
+        return mutex_unlock_and_handoff(next, false)
+    }
+    return MutexUnlockOutcome {
+        mutex: next,
+        handed_off_to_waiter: false,
+        woken_task_id: builtin.lossy_to[u64](0),
+    }
+}
+
+// --- FIFO-Fair Counting Semaphore (`RtSemaphore`) ---
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_rt_semaphore(sem_id: u64, initial_permits: u64, max_permits: u64) -> RtSemaphore {
+    return RtSemaphore {
+        sem_id: sem_id,
+        available_permits: initial_permits,
+        max_permits: max_permits,
+        waiters: init_waiter_queue_4(),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sem_acquire_or_enqueue(
+    sem: RtSemaphore,
+    task_id: u64,
+    task_epoch: u64,
+    permits: u32,
+) -> SemAcquireOutcome {
+    let empty_ticket = WaitTicket {
+        slot_index: builtin.lossy_to[u32](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+        wait_epoch: builtin.lossy_to[u64](0),
+    }
+    if permits == (builtin.lossy_to[u32](0)) || (permits as u64) > sem.max_permits {
+        return SemAcquireOutcome {
+            sem: sem,
+            ticket: empty_ticket,
+            status_code: sem_status_code(SemAcquireStatus.ExceedsMaxPermits),
+        }
+    }
+    // Strict FIFO fairness: do NOT barge ahead of queued waiters!
+    if sem.waiters.live_pending_count == (builtin.lossy_to[u32](0)) && (permits as u64) <= sem.available_permits {
+        let mut next = sem
+        next.available_permits = next.available_permits - (permits as u64)
+        return SemAcquireOutcome {
+            sem: next,
+            ticket: empty_ticket,
+            status_code: sem_status_code(SemAcquireStatus.AcquiredImmediate),
+        }
+    }
+
+    let enq = wq_enqueue_waiter(sem.waiters, task_id, task_epoch, permits, builtin.lossy_to[u64](0))
+    if !enq.admitted {
+        return SemAcquireOutcome {
+            sem: sem,
+            ticket: empty_ticket,
+            status_code: sem_status_code(SemAcquireStatus.WaitQueueFull),
+        }
+    }
+    let mut next = sem
+    next.waiters = enq.queue
+    return SemAcquireOutcome {
+        sem: next,
+        ticket: enq.ticket,
+        status_code: sem_status_code(SemAcquireStatus.EnqueuedWaiting),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sem_release_and_handoff(
+    sem: RtSemaphore,
+    add_permits: u32,
+    defer_claim_for_cancel_race: bool,
+) -> SemReleaseOutcome {
+    let mut next = sem
+    let sum = next.available_permits + (add_permits as u64)
+    next.available_permits = if sum > next.max_permits { next.max_permits } else { sum }
+
+    let mut woken_count: u32 = builtin.lossy_to[u32](0)
+    let mut first_id: u64 = builtin.lossy_to[u64](0)
+    let mut last_id: u64 = builtin.lossy_to[u64](0)
+
+    let mut step: u32 = builtin.lossy_to[u32](0)
+    while step < (builtin.lossy_to[u32](4)) && next.waiters.live_pending_count > (builtin.lossy_to[u32](0)) {
+        let head_need = wq_peek_head_required_permits(next.waiters)
+        if head_need == (builtin.lossy_to[u32](0)) || (head_need as u64) > next.available_permits {
+            return SemReleaseOutcome {
+                sem: next,
+                woken_waiter_count: woken_count,
+                first_woken_task_id: first_id,
+                last_woken_task_id: last_id,
+            }
+        }
+        let g = wq_grant_head_waiter(
+            next.waiters,
+            next.available_permits,
+            next.sem_id,
+            defer_claim_for_cancel_race,
+        )
+        if !g.found_live_waiter {
+            return SemReleaseOutcome {
+                sem: next,
+                woken_waiter_count: woken_count,
+                first_woken_task_id: first_id,
+                last_woken_task_id: last_id,
+            }
+        }
+        next.waiters = g.queue
+        next.available_permits = next.available_permits - (g.granted_permits as u64)
+        if woken_count == (builtin.lossy_to[u32](0)) {
+            first_id = g.woken_task_id
+        }
+        last_id = g.woken_task_id
+        woken_count = woken_count + (builtin.lossy_to[u32](1))
+        step = step + (builtin.lossy_to[u32](1))
+    }
+
+    return SemReleaseOutcome {
+        sem: next,
+        woken_waiter_count: woken_count,
+        first_woken_task_id: first_id,
+        last_woken_task_id: last_id,
+    }
+}
+
+// Cancel-safe waiter abort on `RtSemaphore`: if permits were already granted to this waiter
+// concurrently with cancellation, returns those exact `granted_permits` back via `sem_release_and_handoff`!
+@pure
+@no_alloc
+@no_suspend
+pub fn sem_cancel_waiter_or_forward(
+    sem: RtSemaphore,
+    ticket: WaitTicket,
+    is_timeout: bool,
+) -> SemReleaseOutcome {
+    let cancel_res = wq_cancel_or_claim_waiter(sem.waiters, ticket, is_timeout)
+    let mut next = sem
+    next.waiters = cancel_res.queue
+    if cancel_res.already_granted && cancel_res.granted_permits > (builtin.lossy_to[u32](0)) {
+        return sem_release_and_handoff(next, cancel_res.granted_permits, false)
+    }
+    return SemReleaseOutcome {
+        sem: next,
+        woken_waiter_count: builtin.lossy_to[u32](0),
+        first_woken_task_id: builtin.lossy_to[u64](0),
+        last_woken_task_id: builtin.lossy_to[u64](0),
+    }
+}

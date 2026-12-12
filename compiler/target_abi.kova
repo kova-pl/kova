@@ -3,7 +3,7 @@ package kova_stage1
 import runtime_abi
 import std.collections.{Vec}
 import std.internal.rt.{keel_buf_free}
-import std.text.{contains, split_vec}
+import std.text.{contains, ends_with}
 
 // Source-level C interfaces and their LLVM signatures.
 
@@ -119,28 +119,56 @@ fn lil_foreign_value(b: LilBody, f: LilFunction, value: LilValue, ty: String) ->
     return lil_cast(b, value, ty)
 }
 
-fn lil_wasm_math_call(b: LilBody, name: String, ty: String, args: String, count: i64) -> Result[Option[LilValue], String] {
-    let suffix = if ty == "f32" { "f32" } else { "f64" }
+fn lil_float_math_base(name: String, ty: String) -> String {
+    if ty == "f64" { return name }
+    if ty == "f32" && ends_with(name, "f") { return lil_slice(name, 0, str_len(name) - 1) }
+    return ""
+}
+
+fn lil_float_math_arity(base: String) -> i64 {
+    if base == "sqrt" || base == "fabs" || base == "floor" || base == "ceil" ||
+        base == "trunc" || base == "round" || base == "roundeven" || base == "rint" || base == "nearbyint" {
+        return 1
+    }
+    if base == "copysign" || base == "fmin" || base == "fmax" || base == "fminimum" || base == "fmaximum" {
+        return 2
+    }
+    if base == "fma" { return 3 }
+    return 0
+}
+
+// Only private std.math declarations lower to intrinsics.
+fn lil_math_call(b: LilBody, name: String, ty: String, args: String, count: i64) -> Result[Option[LilValue], String] {
+    if !str_starts_with(name, "keel_math_") { return Ok(None) }
     let scalar = try lil_type(b.module, ty)
-    let base = if ty == "f32" { lil_slice(name, 0, str_len(name) - 1) } else { name }
-    let unary = base == "sqrt" || base == "fabs" || base == "floor" || base == "ceil" ||
-        base == "trunc" || base == "roundeven" || base == "rint" || base == "nearbyint"
-    let binary = base == "copysign" || base == "fmin" || base == "fmax" ||
-        base == "fminimum" || base == "fmaximum"
-    if (count != 1 || !unary) && (count != 2 || !binary) { return Ok(None) }
-    let intrinsic = if base == "fmin" || base == "fminimum" { "minimum" }
-        else if base == "fmax" || base == "fmaximum" { "maximum" }
+    if count == 1 && (ty == "u32" || ty == "u64") {
+        let suffix = if ty == "u32" { "32" } else { "64" }
+        let operation = lil_slice(name, 10, str_len(name) - 2)
+        if name != "keel_math_" + operation + suffix { return Ok(None) }
+        let zero_defined = operation == "ctlz" || operation == "cttz"
+        if !zero_defined && operation != "ctpop" && operation != "bitreverse" && operation != "bswap" {
+            return Ok(None)
+        }
+        let symbol = "llvm." + operation + "." + scalar
+        let flag_type = if zero_defined { ", i1" } else { "" }
+        let flag = if zero_defined { ", i1 false" } else { "" }
+        try lil_declare(b.module, symbol, scalar, scalar + flag_type, "")
+        return Ok(Some(lil_value(b, ty, "call " + scalar + " " + lil_symbol(symbol) + "(" + args + flag + ")")))
+    }
+    let operation = lil_slice(name, 10, str_len(name))
+    let base = lil_float_math_base(operation, ty)
+    let arity = lil_float_math_arity(base)
+    if arity == 0 || arity != count { return Ok(None) }
+    let intrinsic = if base == "fminimum" { "minimum" }
+        else if base == "fmaximum" { "maximum" }
+        else if base == "fmin" { "minnum" }
+        else if base == "fmax" { "maxnum" }
         else if base == "rint" || base == "nearbyint" { "roundeven" } else { base }
-    let symbol = "llvm." + intrinsic + "." + suffix
-    try lil_declare(b.module, symbol, scalar, if unary { scalar } else { scalar + ", " + scalar }, "")
-    let result = lil_value(b, ty, "call " + scalar + " " + lil_symbol(symbol) + "(" + args + ")")
-    if base != "fmin" && base != "fmax" { return Ok(Some(result)) }
-    let parts = split_vec(args, ", ")
-    defer parts.destroy()
-    let left = LilValue { ty: ty, ir: lil_tail(parts.index_get(0), str_len(scalar) + 1) }
-    let right = LilValue { ty: ty, ir: lil_tail(parts.index_get(1), str_len(scalar) + 1) }
-    let number = try lil_select(b, try lil_compare(b, "uno", left, left), right, result)
-    return Ok(Some(try lil_select(b, try lil_compare(b, "uno", right, right), left, number)))
+    let symbol = "llvm." + intrinsic + "." + ty
+    let pair = scalar + ", " + scalar
+    let signature = if arity == 1 { scalar } else if arity == 2 { pair } else { pair + ", " + scalar }
+    try lil_declare(b.module, symbol, scalar, signature, "")
+    return Ok(Some(lil_value(b, ty, "call " + scalar + " " + lil_symbol(symbol) + "(" + args + ")")))
 }
 
 fn lil_c_vararg(b: LilBody, v: LilValue) -> Result[LilValue, String] {
@@ -495,8 +523,11 @@ fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] 
     defer pieces.destroy()
     let ty = lil_foreign_type(m, f, -1, f.ty)
     let abi = try lil_c_abi(m, ty, true, regs, pieces)
-    return lil_declare(m, lil_foreign_symbol(m, f), lil_c_ret_ext(abi) + lil_c_ret_type(abi, pieces),
-                       try lil_foreign_signature(m, f, ty, abi, regs, true), f.attrs)
+    let symbol = lil_foreign_symbol(m, f)
+    // The native or Wasm linker resolves public C math symbols, including user definitions.
+    let attrs = if lil_float_math_arity(lil_float_math_base(symbol, ty)) > 0 { f.attrs + " nobuiltin" } else { f.attrs }
+    return lil_declare(m, symbol, lil_c_ret_ext(abi) + lil_c_ret_type(abi, pieces),
+                       try lil_foreign_signature(m, f, ty, abi, regs, true), attrs)
 }
 
 fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
@@ -604,8 +635,8 @@ fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail:
 
     let symbol = lil_foreign_symbol(m, f)
     let args = lil_join(arguments, ", ")
-    if m.options.target.kind != 1 && f.wasm_math && lil_float(returned) {
-        if let Some(value) = try lil_wasm_math_call(b, symbol, returned, args, arguments.len()) { return Ok(value) }
+    if f.wasm_math {
+        if let Some(value) = try lil_math_call(b, symbol, returned, args, arguments.len()) { return Ok(value) }
     }
     let ret = lil_c_ret_type(abi_ret, ret_parts)
     let call = (if musttail { "musttail " } else { "" }) + "call " + lil_c_ret_ext(abi_ret) + ret +
@@ -675,6 +706,12 @@ fn lil_export_ret(b: LilBody, value: LilValue, ret: String, abi: LilAbiArg, piec
     return Ok(void)
 }
 
+// Native ABI archives can dispatch C++ callbacks. Keep unwind metadata on
+// both the public wrapper and its reachable Kova frames.
+fn lil_native_unwind_attrs(m: LilLowerer) -> String {
+    return if m.options.target.kind == 1 && m.options.export_only { " uwtable" } else { " nounwind" }
+}
+
 fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     if f.borrowed { return Err("borrowed receiver cannot be exported as a C function") }
     let signature = Vec[String].new()
@@ -719,10 +756,13 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     let call = "call " + (try lil_type(m, f.ty)) + " " + lil_symbol(f.symbol) + "(" + lil_join(args, ", ") + ")"
     let value = if f.ty == "void" { lil_instruction(b, call); lil_void() } else { lil_value(b, f.ty, call) }
     try lil_export_ret(b, value, ret, abi_ret, ret_parts)
-    let attrs = if m.options.target.kind != 1 { " \"wasm-export-name\"=" + lil_quote(f.export_name) } else { "" }
+    let attrs = if m.options.target.kind != 1 && m.options.freestanding_archive == "" {
+        " \"wasm-export-name\"=" + lil_quote(f.export_name)
+    } else { "" }
+    let visibility = if m.options.freestanding_archive == "standalone" { "hidden " } else { "" }
     let dll = if !m.options.export_only && contains(m.options.target.triple, "windows") { "dllexport " } else { "" }
-    lil_line(m.functions, "define " + dll + lil_c_ret_ext(abi_ret) + ret + " " + lil_symbol(f.export_name) +
-             "(" + lil_join(signature, ", ") + ") nounwind" + attrs + " {")
+    lil_line(m.functions, "define " + visibility + dll + lil_c_ret_ext(abi_ret) + ret + " " + lil_symbol(f.export_name) +
+             "(" + lil_join(signature, ", ") + ")" + lil_native_unwind_attrs(m) + attrs + " {")
     lil_line(m.functions, "entry:")
     buf_push_str(m.functions, buf_as_str(allocas))
     buf_push_str(m.functions, buf_as_str(out))

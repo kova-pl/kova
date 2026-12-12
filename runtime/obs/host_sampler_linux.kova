@@ -1,0 +1,161 @@
+//! KOV-1315, R-Spin (KOV-1315-ext) & R-Frag (KOV-1315-ext):
+//! Pure-Kova zero-`std` Linux cgroup v2 / PSI, 128B-isolated single-writer Carrier spin/skew
+//! Watchdog classifier (`HIGH_EMPTY_SPIN`, `CARRIER_LOAD_SKEW`), and low-frequency background
+//! allocator fragmentation reconciler (`allocator_active_bytes` vs `allocator_resident_bytes`).
+//! Obeys E0925 (strictly no `std.*` imports).
+
+package rt.obs.host_sampler_linux
+
+pub const WD_IDLE: i32 = 0
+pub const WD_RUNNING: i32 = 1
+pub const WD_STALLED_OVER_5MS: i32 = 2
+pub const WD_HOST_PREEMPTED: i32 = 3
+pub const WD_SAMPLER_STALLED: i32 = 4
+pub const WD_UNAVAILABLE: i32 = 5
+pub const WD_HIGH_EMPTY_SPIN: i32 = 6
+pub const WD_CARRIER_LOAD_SKEW: i32 = 7
+
+@repr(.c)
+pub struct WorkerHeartbeatScalar {
+    pub running_since_mono_ns: u64,
+    pub last_site_id: u32,
+    pub in_systemstack: u32,
+    pub async_site_0: u32,
+    pub async_site_1: u32,
+    pub async_site_2: u32,
+    pub async_site_3: u32,
+    pub active: u32,
+}
+
+// R-Spin (KOV-1315-ext): 128-byte (2 x 64B cache lines) CarrierHeartbeatSlot defeating x86
+// adjacent-cache-line prefetcher false sharing. Updated exclusively by the owning Carrier
+// via single-writer plain increment + Relaxed store (never `lock xaddq`).
+@repr(.c)
+@align(128)
+pub struct CarrierHeartbeatSlot128 {
+    pub running_since_mono_ns: u64,
+    pub tasks_polled_total: u64,
+    pub io_poll_zero_timeout_total: u64,
+    pub io_poll_empty_wake_total: u64,
+    pub last_site_id: u32,
+    pub in_systemstack: u32,
+    pub async_site_0: u32,
+    pub async_site_1: u32,
+    pub async_site_2: u32,
+    pub async_site_3: u32,
+    pub active: u32,
+    pub carrier_id: u32,
+    pub pad_line0_a: u64,
+    pub pad_line0_b: u64,
+    pub pad_line1_0: u64,
+    pub pad_line1_1: u64,
+    pub pad_line1_2: u64,
+    pub pad_line1_3: u64,
+    pub pad_line1_4: u64,
+    pub pad_line1_5: u64,
+}
+
+@repr(.c)
+pub struct LinuxHostPressureWindow {
+    pub cgroup_cpu_quota_us: i64,
+    pub cgroup_cpu_period_us: i64,
+    pub cgroup_mem_max_bytes: i64,
+    pub psi_cpu_some_bps: u32,
+    pub psi_io_full_bps: u32,
+    pub ru_nivcsw_delta: u64,
+    pub ru_majflt_delta: u64,
+    pub ru_minflt_delta: u64,
+    pub available: bool,
+}
+
+// R-Frag (KOV-1315-ext): Low-frequency (250ms-1s) background reconciliation of per-thread
+// local allocator ledgers (`0` fast-path global locks or CAS).
+@repr(.c)
+pub struct AllocatorFragSample {
+    pub allocator_active_bytes: u64,
+    pub allocator_resident_bytes: u64,
+    pub fragmentation_bytes: u64,
+    pub fragmentation_ratio_bps: u32,
+    pub is_retained_page_frag: bool,
+}
+
+@no_alloc
+@no_suspend
+pub fn classify_worker_stall(hb: WorkerHeartbeatScalar, now_mono_ns: u64,
+                             last_sampler_ns: u64, host: LinuxHostPressureWindow) -> i32 {
+    if now_mono_ns > last_sampler_ns && (now_mono_ns - last_sampler_ns) > 50000000 {
+        return WD_SAMPLER_STALLED
+    }
+    if hb.active == 0 {
+        return WD_IDLE
+    }
+    if hb.running_since_mono_ns > 0 && now_mono_ns > hb.running_since_mono_ns &&
+        (now_mono_ns - hb.running_since_mono_ns) >= 5000000 {
+        if host.available && host.psi_cpu_some_bps >= 2500 {
+            return WD_HOST_PREEMPTED
+        }
+        return WD_STALLED_OVER_5MS
+    }
+    return WD_RUNNING
+}
+
+// R-Spin Watchdog delta classifier: catches `< 5ms` sub-threshold empty-poll livelocks
+// (`epoll_wait(0)` / `HIGH_EMPTY_SPIN`) and LIFO single-core saturation (`CARRIER_LOAD_SKEW`).
+@no_alloc
+@no_suspend
+pub fn classify_carrier_spin_and_skew(
+    tasks_polled_delta: u64,
+    zero_timeout_poll_delta: u64,
+    empty_wake_delta: u64,
+    peer_median_tasks_delta: u64,
+    active_carrier_count: u32,
+) -> i32 {
+    let empty_polls = zero_timeout_poll_delta + empty_wake_delta
+    if empty_polls >= 64 && (tasks_polled_delta == 0 || empty_polls >= tasks_polled_delta * 16) {
+        return WD_HIGH_EMPTY_SPIN
+    }
+    if active_carrier_count >= 2 && tasks_polled_delta >= 256 {
+        let baseline = if peer_median_tasks_delta > 0 { peer_median_tasks_delta } else { 1 }
+        if tasks_polled_delta >= baseline * 4 {
+            return WD_CARRIER_LOAD_SKEW
+        }
+    }
+    return WD_RUNNING
+}
+
+// R-Frag low-frequency summary: separates true live-object leak from allocator retained pages.
+@no_alloc
+@no_suspend
+pub fn reconcile_allocator_fragmentation(
+    allocator_active_bytes: u64,
+    allocator_resident_bytes: u64,
+) -> AllocatorFragSample {
+    let frag = if allocator_resident_bytes > allocator_active_bytes {
+        allocator_resident_bytes - allocator_active_bytes
+    } else {
+        0
+    }
+    let ratio_bps: u32 = if allocator_resident_bytes > 0 {
+        builtin.lossy_to[u32]((frag * 10000) / allocator_resident_bytes)
+    } else {
+        0
+    }
+    // >= 30% retained gap with bounded active bytes indicates allocator page retention fragmentation.
+    let is_frag = ratio_bps >= 3000 && frag >= 1048576
+    return AllocatorFragSample {
+        allocator_active_bytes: allocator_active_bytes,
+        allocator_resident_bytes: allocator_resident_bytes,
+        fragmentation_bytes: frag,
+        fragmentation_ratio_bps: ratio_bps,
+        is_retained_page_frag: is_frag,
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn cgroup_quota_ratio_bps(quota_us: i64, period_us: i64) -> i64 {
+    if quota_us <= 0 || period_us <= 0 {
+        return -1
+    }
+    return (quota_us * 10000) / period_us
+}

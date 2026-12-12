@@ -2,6 +2,8 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import http.server
+import threading
 import io
 import json
 from pathlib import Path
@@ -125,6 +127,63 @@ def make_fixture():
         error_samples(),
         http_samples(),
     )
+
+
+class MissingToolchainTests(unittest.TestCase):
+    def test_python_loadgen_without_go(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if b"000000" in body:
+                    status, response = 400, b"invalid order"
+                else:
+                    order = json.loads(body)
+                    response = json.dumps({"id": order["id"], "sku": order["sku"],
+                                           "total": order["qty"] * order["unit"]},
+                                          separators=(",", ":")).encode()
+                    status = 201
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = run.run_loadgen(None, server.server_port, 64, dict(PATH="/nonexistent"))
+            self.assertEqual(result["requests"], 64)
+            self.assertEqual(result["new_connections"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_missing_go_skips_baseline_and_reports_remaining_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            def which(name, path=None):
+                return None if str(name) == "go" else "/available/tool"
+            with patch.object(run.shutil, "which", side_effect=which), patch.object(run, "command") as command:
+                binaries = run.build_error_programs(Path("/kova"), work, {"PATH": "/test"})
+            self.assertNotIn("go", binaries)
+            self.assertIn("keel-o3", binaries)
+            self.assertFalse(any(call.args[0][0] == "go" for call in command.call_args_list))
+            config = configuration()
+            config["error_profiles"] = list(binaries)
+            samples = [sample for sample in error_samples() if sample["profile"] in binaries]
+            report = run.make_report(provenance(), config, samples, http_samples())
+            run.publish_reports(report, work)
+            run.verify_sync(work)
+            self.assertTrue((work / "results.json").stat().st_size)
+            self.assertTrue((work / "results.md").stat().st_size)
+            self.assertNotIn("go", report["metrics"]["error_hot_path"]["0"])
 
 
 class CliTests(unittest.TestCase):

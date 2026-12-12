@@ -1,0 +1,334 @@
+//! Pure-Kovar `watch-next` control-plane adapter wiring `KOV-390` session state machine to
+//! `rt.obs.{pred_vm, capture_ring, lease_kernel}` and `KOV-396` extension registry (KOV-397).
+//!
+//! Enforces:
+//!   1. Pre-submission plan costing & manifest precheck (rejecting unknown sites, sensitive fields,
+//!      minimal profile, arbitrary function probes, or invalid >32-insn predicates before arming).
+//!   2. Native `G1` (`max_hits` immediate disarm), `G2` (`wire_remaining_attempts_known = true`),
+//!      `G3` (`retirement_pending` quiescent physical page reclaim), and `breaker-open` degradation.
+//!   3. Strict separation of `observed_evidence_json` vs `diagnosis_hypothesis_note` (capturing one
+//!      sample never claims root-cause proof).
+
+package tests.models.rt_obs_capture_adapter
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+import rt.obs.capture_ring.{
+    WorkerCaptureShard, charge_shard_attempt_and_record, init_worker_capture_shard,
+}
+import rt.obs.lease_kernel.{
+    LeaseKernelState, claim_watch_next_hit, init_lease_kernel, record_probe_eval_cost,
+    try_retire_and_reclaim_pages,
+}
+import tests.models.rt_obs_pred_vm.{
+    PredVerifyStatus, ScalarPredProgram4, eval_scalar_pred_program4, validate_scalar_pred_program4,
+}
+import stage1.diagnostics.obs_readonly_router.{ExtensionPluginDescriptor}
+import stage1.obs_capture_session.{
+    CaptureSessionController, CaptureSessionLimits, OpenSessionPlan, PollSessionResult,
+    begin_arming, close_or_cancel_session, complete_in_flight_writers, confirm_worker_armed,
+    finalize_arming_window, on_candidate_event, open_capture_session, poll_session_envelope,
+    session_state_name,
+}
+import stage1.obs_runtime_contract.{BuildProfile, ResultStatus}
+
+pub struct ManifestScalarSiteSpec {
+    pub site_id: i64,
+    pub site_name: String,
+    pub scalar0_field: String,
+    pub scalar1_field: String,
+    pub contains_sensitive_field: bool,
+}
+
+pub struct WatchNextPrecheckReceipt {
+    pub accepted: bool,
+    pub status: ResultStatus,
+    pub reject_code: String,
+    pub estimated_work_units: i64,
+    pub estimated_pool_bytes: i64,
+}
+
+pub struct WatchNextRuntimeBundle {
+    pub controller: CaptureSessionController,
+    pub kernel: LeaseKernelState,
+    pub shard0: WorkerCaptureShard,
+    pub predicate: ScalarPredProgram4,
+}
+
+impl WatchNextRuntimeBundle {
+    pub fn destroy(self) -> void {
+        self.controller.destroy()
+    }
+}
+
+pub struct WatchNextExportEnvelope {
+    pub status: ResultStatus,
+    pub breaker_degraded: bool,
+    pub remaining_attempt_units: u64,
+    pub oldest_readable_seq: u64,
+    pub empty_disambiguation: String,
+    pub observed_evidence_json: String,
+    pub diagnosis_hypothesis_note: String,
+}
+
+pub fn make_watch_next_plugin_descriptor(profile: BuildProfile) -> ExtensionPluginDescriptor {
+    let is_prod = match profile {
+        BuildProfile.Production => true,
+        BuildProfile.Minimal => false,
+    }
+    return ExtensionPluginDescriptor {
+        plugin_id: "kovar.obs.watch_next.scalar.v1",
+        owner_issue: "KOV-397",
+        enabled: is_prod,
+        summary: "Bounded manifest-declared scalar watch-next capture (G1-G3 closed in pure Kovar)",
+    }
+}
+
+fn find_manifest_site(
+    manifest: Vec[ManifestScalarSiteSpec],
+    site_id: i64,
+) -> Option[ManifestScalarSiteSpec] {
+    let mut i = 0
+    while i < manifest.len() {
+        let s = manifest.index_get(i)
+        if s.site_id == site_id {
+            return Some(s)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn precheck_watch_next_plan(
+    profile: BuildProfile,
+    manifest: Vec[ManifestScalarSiteSpec],
+    plan: OpenSessionPlan,
+    requested_field: String,
+    pred: ScalarPredProgram4,
+    declared_pred_insns: u8,
+    limits: CaptureSessionLimits,
+) -> WatchNextPrecheckReceipt {
+    match profile {
+        BuildProfile.Minimal => {
+            return WatchNextPrecheckReceipt {
+                accepted: false,
+                status: ResultStatus.Unsupported,
+                reject_code: "WATCH_NEXT_UNSUPPORTED_IN_MINIMAL_PROFILE",
+                estimated_work_units: 0,
+                estimated_pool_bytes: 0,
+            }
+        }
+        BuildProfile.Production => {}
+    }
+
+    let site = find_manifest_site(manifest, plan.site_id) ?? {
+        return WatchNextPrecheckReceipt {
+            accepted: false,
+            status: ResultStatus.Unsupported,
+            reject_code: "SITE_NOT_IN_SCALAR_MANIFEST",
+            estimated_work_units: 0,
+            estimated_pool_bytes: 0,
+        }
+    }
+
+    if site.contains_sensitive_field {
+        return WatchNextPrecheckReceipt {
+            accepted: false,
+            status: ResultStatus.Denied,
+            reject_code: "SENSITIVE_SITE_FORBIDDEN",
+            estimated_work_units: 0,
+            estimated_pool_bytes: 0,
+        }
+    }
+
+    if byte_len(requested_field) > 0 &&
+    requested_field != site.scalar0_field &&
+    requested_field != site.scalar1_field {
+        return WatchNextPrecheckReceipt {
+            accepted: false,
+            status: ResultStatus.Unsupported,
+            reject_code: "FIELD_NOT_AVAILABLE_AT_SCALAR_SITE",
+            estimated_work_units: 0,
+            estimated_pool_bytes: 0,
+        }
+    }
+
+    match validate_scalar_pred_program4(pred, declared_pred_insns) {
+        PredVerifyStatus.Valid => {}
+        PredVerifyStatus.ForbiddenPointerOrGetterOp => {
+            return WatchNextPrecheckReceipt {
+                accepted: false,
+                status: ResultStatus.Denied,
+                reject_code: "FORBIDDEN_POINTER_OR_GETTER_IN_PREDICATE",
+                estimated_work_units: 0,
+                estimated_pool_bytes: 0,
+            }
+        }
+        _ => {
+            return WatchNextPrecheckReceipt {
+                accepted: false,
+                status: ResultStatus.Unsupported,
+                reject_code: "INVALID_OR_OVERSIZED_SCALAR_PREDICATE",
+                estimated_work_units: 0,
+                estimated_pool_bytes: 0,
+            }
+        }
+    }
+
+    if plan.worker_count <= 0 ||
+    plan.worker_count > limits.max_workers ||
+    plan.attempt_budget <= 0 ||
+    plan.attempt_budget > limits.max_attempt_units ||
+    plan.ttl_ns <= 0 ||
+    plan.ttl_ns > limits.max_ttl_ns {
+        return WatchNextPrecheckReceipt {
+            accepted: false,
+            status: ResultStatus.Denied,
+            reject_code: "PLAN_EXCEEDS_ADMISSION_BUDGET",
+            estimated_work_units: 0,
+            estimated_pool_bytes: 0,
+        }
+    }
+
+    let est_units = plan.attempt_budget * (builtin.lossy_to[i64](declared_pred_insns))
+    let est_bytes = plan.worker_count * 4096
+    return WatchNextPrecheckReceipt {
+        accepted: true,
+        status: ResultStatus.Ok,
+        reject_code: "",
+        estimated_work_units: est_units,
+        estimated_pool_bytes: est_bytes,
+    }
+}
+
+pub fn open_and_arm_watch_next_bundle(
+    prev_opt: Option[CaptureSessionController],
+    plan: OpenSessionPlan,
+    pred: ScalarPredProgram4,
+    now_ns: i64,
+    max_eval_ns_budget: u64,
+    limits: CaptureSessionLimits,
+) -> WatchNextRuntimeBundle {
+    let mut ctrl = open_capture_session(prev_opt, plan, now_ns, limits)
+    // Native pure-Kovar G2 closure: wire exports exact remaining attempts!
+    ctrl.wire_remaining_attempts_known = true
+    if session_state_name(ctrl.state) == "Validated" {
+        ctrl = begin_arming(ctrl)
+        let mut w = 0
+        while w < ctrl.worker_count {
+            ctrl = confirm_worker_armed(ctrl, w)
+            w += 1
+        }
+        ctrl = finalize_arming_window(ctrl)
+    }
+    let kernel = init_lease_kernel(
+        builtin.lossy_to[u64](ctrl.session_generation),
+        builtin.lossy_to[u32](ctrl.site_id),
+        builtin.lossy_to[u64](ctrl.max_hits),
+        builtin.lossy_to[u64](ctrl.reserved_pool_bytes),
+        max_eval_ns_budget,
+    )
+    let shard0 = init_worker_capture_shard(builtin.truncate[u32](0), builtin.truncate[u32](16), builtin.lossy_to[u64](ctrl.attempt_budget))
+    return WatchNextRuntimeBundle {
+        controller: ctrl,
+        kernel: kernel,
+        shard0: shard0,
+        predicate: pred,
+    }
+}
+
+pub fn step_watch_next_candidate(
+    mut rt: WatchNextRuntimeBundle,
+    worker_id: i64,
+    writer_gen: i64,
+    now_ns: i64,
+    scalar0: i64,
+    scalar1: i64,
+    eval_cost_ns: u64,
+    keep_writer_in_flight: bool,
+) -> WatchNextRuntimeBundle {
+    if writer_gen != rt.controller.session_generation ||
+        now_ns >= rt.controller.expires_at_ns ||
+        session_state_name(rt.controller.state) != "Armed" ||
+        worker_id < 0 || worker_id >= rt.controller.worker_count ||
+        !rt.controller.worker_armed.index_get(worker_id) ||
+        rt.controller.attempts_charged >= rt.controller.attempt_budget {
+        rt.controller = on_candidate_event(
+            rt.controller, worker_id, writer_gen, now_ns, false, 64, scalar0, scalar1, false,
+        )
+        return rt
+    }
+    rt.kernel = record_probe_eval_cost(rt.kernel, eval_cost_ns)
+    if rt.kernel.breaker_open != (builtin.lossy_to[u8](0)) {
+        rt.controller = close_or_cancel_session(rt.controller, true, false)
+        return rt
+    }
+
+    let eval_res = eval_scalar_pred_program4(rt.predicate, scalar0, scalar1)
+    let matched = eval_res.valid && eval_res.matched
+    let previous_records = rt.controller.records.len()
+    let site_id = rt.controller.site_id
+    rt.controller = on_candidate_event(
+        rt.controller,
+        worker_id,
+        writer_gen,
+        now_ns,
+        matched,
+        64,
+        scalar0,
+        scalar1,
+        keep_writer_in_flight,
+    )
+    let recorded = rt.controller.records.len() > previous_records
+    if recorded {
+        rt.kernel = claim_watch_next_hit(
+            rt.kernel, builtin.lossy_to[u32](site_id), builtin.lossy_to[u64](writer_gen), keep_writer_in_flight,
+        ).kernel
+    }
+    rt.shard0 = charge_shard_attempt_and_record(rt.shard0, matched, recorded).shard
+    return rt
+}
+
+pub fn poll_watch_next_export(mut rt: WatchNextRuntimeBundle) -> WatchNextExportEnvelope {
+    let breaker = rt.kernel.breaker_open != (builtin.truncate[u8](0))
+    let rem = rt.shard0.remaining_attempt_units
+    let oldest = rt.shard0.oldest_readable_seq
+    let polled: PollSessionResult = poll_session_envelope(rt.controller)
+    let st = if breaker { ResultStatus.Partial } else { polled.status }
+    let disambig = if breaker {
+        "breaker_open_overhead_degraded"
+    } else {
+        polled.empty_disambiguation
+    }
+    let env_json = polled.envelope_json
+    polled.session.destroy()
+
+    // Explicit separation between observed sample evidence and non-authoritative hypothesis column.
+    return WatchNextExportEnvelope {
+        status: st,
+        breaker_degraded: breaker,
+        remaining_attempt_units: rem,
+        oldest_readable_seq: oldest,
+        empty_disambiguation: disambig,
+        observed_evidence_json: env_json,
+        diagnosis_hypothesis_note: "observed_sample_only:root_cause_not_proven_by_single_hit",
+    }
+}
+
+pub fn retire_watch_next_bundle_quiescent(
+    mut rt: WatchNextRuntimeBundle,
+    writers_finished: bool,
+    pinned_readers: u32,
+) -> WatchNextRuntimeBundle {
+    rt.controller = close_or_cancel_session(rt.controller, false, false)
+    if writers_finished {
+        rt.controller = complete_in_flight_writers(rt.controller)
+    }
+    rt.kernel = try_retire_and_reclaim_pages(
+        rt.kernel,
+        builtin.lossy_to[u32](rt.controller.in_flight_writers),
+        pinned_readers,
+    )
+    return rt
+}

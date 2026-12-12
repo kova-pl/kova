@@ -115,7 +115,15 @@ run_private_fixture tests/dwu/045/constructor_rollback.kova '
     /^package / { next }
     {
         replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "0 as i64")
-        gsub(/__alloc_state[(]/, "track_state_alloc(")
+        sub(/fn create[(][)] -> (SpinGate|AdmissionProbe)/, "fn create(counter: i64) -> " (index($0, "SpinGate") ? "SpinGate" : "AdmissionProbe"))
+        sub(/fn create[(]initial: T[)]/, "fn create(initial: T, counter: i64)")
+        sub(/SpinGate[.]create[(][)]/, "SpinGate.create(counter)")
+        sub(/AdmissionProbe[.]create[(][)]/, "AdmissionProbe.create(counter)")
+        if ($0 ~ /__alloc_state[(]sizeof\[(GateWords|AdmissionProbe|SelectCompletionArm|RwLockState)\]/) {
+            sub(/__alloc_state[(]/, "track_state_alloc(counter, ")
+        } else {
+            gsub(/__alloc_state[(]/, "track_state_alloc(0, ")
+        }
         gsub(/__free_state[(]/, "track_state_free(")
         print
     }

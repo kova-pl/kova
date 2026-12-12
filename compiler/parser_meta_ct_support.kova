@@ -25,9 +25,22 @@ fn snapshot_reference_location_key(file: String, offset: i64) -> String {
     return file + "\n" + i64_text(offset)
 }
 
+fn record_tidy_call(st: CompilerState, pos: i64, declaration: i64) {
+    let calls = read_state_cell(st.tidy_call_sites)
+    if calls == 0 || declaration < 0 || token_package(st, pos) != 0 ||
+        same_package(st, 0, token_package(st, declaration)) { return }
+    let prior = ivec_get(st.tok_kinds, pos - 1)
+    let next = ivec_get(st.tok_kinds, pos + 1)
+    if prior == TOK_DOT || prior == TOK_COLON_COLON || next == TOK_DOT || next == TOK_COLON_COLON ||
+        ivec_get(st.tok_kinds, pos) != TOK_IDENT || token_text(st, declaration - 1) != "fn" { return }
+    let _site = ivec_push(calls, pos)
+    let _declaration = ivec_push(calls, declaration)
+}
+
 fn record_reference(st: CompilerState, use_pos: i64, name: String, target_pos: i64,
                     target_name: String, target_kind: String, ty: i64) {
     if use_pos < 0 { return }
+    if target_kind == "fn" { record_tidy_call(st, use_pos, target_pos) }
     // JSON diagnostics also verify the resolved recovery variant for E1902.
     if read_state_cell(st.structured_output) == 0 &&
         (read_state_cell(st.json_diagnostics) == 0 || !str_eq(target_kind, "variant") ||
@@ -100,12 +113,12 @@ fn record_type_reference_span(st: CompilerState, start: i64, end: i64) {
     }
 }
 
-fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, field_ty: i64) -> String {
+fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String) -> String {
     let id: i64 = lookup_var(st, field)
     if id < 0 {
         report_error_at(st, pos, "E0202", "cannot use field shorthand `" + field +
             "` without a variable named `" + field + "`; write `" + field + ": value` instead")
-        set_last_ty(st, field_ty)
+        set_last_ty(st, -1)
         return "(int 0)"
     }
     record_closure_capture(st, id)
@@ -161,7 +174,7 @@ fn collect_shadowed_builtins(table: i64, names: i64) {
     let mut i = 0
     while i < svec_len(table) {
         let name = svec_get(table, i)
-        if (has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze")) &&
+        if (has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze") || str_eq(name, "bind")) &&
             find_member_name(names, name) < 0 {
             let _name = svec_push(names, name)
         }
@@ -214,6 +227,14 @@ fn effect_branch(parts: i64, index: i64) -> String {
     return "(block" + body + " (expr " + tail + "))"
 }
 
+fn top_level_function_name(st: CompilerState, pos: i64, flags: i64) -> String {
+    let name = token_text(st, pos)
+    let module = token_package(st, pos)
+    if !qualified_package(st, module) || is_extern_c(flags) ||
+        (name == "main" && same_package(st, 0, module)) { return name }
+    return package_declaration_name(st, pos)
+}
+
 // Register every signature before checking bodies so forward calls work
 // across files. Generic declarations record source offsets for later substitution.
 fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) -> bool {
@@ -230,8 +251,13 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
         }
     } else if owner >= 0 {
         name = method_name(st, owner, name)
+    } else if qualified_package(st, token_package(st, name_pos)) {
+        check_package_import_shadow(st, name_pos)
+        name = top_level_function_name(st, name_pos, flags)
     } else if !is_extern_c(flags) && str_eq(package_name(st, name_pos), "std.io") && str_eq(name, "eprintln") {
         name = std_io_eprintln_name()
+    } else if !is_extern_c(flags) && package_name(st, name_pos) == "std.task" && name == "is_canceled" {
+        name = lazy_import_call_name("std.task", name)
     } else if !is_extern_c(flags) && !has_decl_flag(flags, 16) &&
         str_eq(package_name(st, name_pos), "std.fmt") {
         name = std_fmt_private_name(name)
@@ -248,7 +274,19 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
         }
         return collect_function_template(st, name_pos, name, parameters, owner, -1, 0, flags)
     }
-    let signature: i64 = read_signature(st, external, owner)
+    let source = if !external && owner == -1 && has_decl_flag(flags, 1024) {
+        comptime_function_source(st, name)
+    } else { -1 }
+    let cached = source >= 0 && ivec_get(source, 0) == name_pos && ivec_get(source, 2) != 0
+    let signature = if cached {
+        set_pos(st, ivec_get(source, 3))
+        ivec_get(source, 2)
+    } else if source >= 0 {
+        if !comptime_enter_declaration(st, name_pos, name_pos) { return false }
+        let result = read_signature(st, external, owner)
+        comptime_leave_declaration(st)
+        result
+    } else { read_signature(st, external, owner) }
     if signature == 0 {
         return false
     }
@@ -301,7 +339,12 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     let type_positions: i64 = ivec_new()
     let type_ends: i64 = ivec_new()
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
-        let moved: bool = consume_kw(st, "move")
+        let old_own = at_kw(st, "own") && peek_kind_at(st, 1) == TOK_IDENT
+        if old_own {
+            report_syntax_migration(st, cur_pos(st), "own")
+            advance(st)
+        }
+        let moved: bool = old_own || consume_kw(st, "move")
         let is_mut: i64 = parse_mutability(st)
         let pos: i64 = cur_pos(st)
         if !expect_kind(st, 1, "a parameter name") {
@@ -352,8 +395,13 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
         if !arrow {
             report_error_at(st, return_pos, "E0701", "insert `->` before the explicit return type")
         }
-        ret_ty = parse_type(st)
-        record_type_reference_span(st, return_pos, cur_pos(st))
+        if !external && owner == -1 && at_kw(st, "ComptimeClosure") &&
+            token_text(st, name_pos - 2) == "comptime" {
+            advance(st)
+        } else {
+            ret_ty = parse_type(st)
+            record_type_reference_span(st, return_pos, cur_pos(st))
+        }
     }
     let return_end: i64 = cur_pos(st)
     let mut start: i64 = -1
@@ -445,8 +493,9 @@ fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[Generic
     return end
 }
 
-// Skip a let initializer without exposing its binding to expressions within it.
-fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], binding: i64, end: i64) -> i64 {
+// Return the initializer start and binding activation without exposing the
+// binding to expressions within its initializer.
+fn parameter_local_initializer(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], binding: i64, end: i64) -> (i64, i64) {
     let mut depth = 0
     let mut initializer = -1
     let mut bodies = 0
@@ -477,7 +526,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
                 if kind == 59 || kind == 125 || (kind == TOK_IDENT &&
                     (name == "return" || name == "break" || name == "continue" ||
                      (name == "let" && head != "if" && head != "while"))) {
-                    return i
+                    return (initializer, i)
                 }
                 if kind == 123 && !parameter_brace_literal(st, signature, locals, i, initializer) {
                     let unary_prefix = previous == 33 || previous == 45 || previous == 126 ||
@@ -488,7 +537,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
                     else if !unary_prefix && previous != 61 && previous != 124 && previous != 16 &&
                         head != "unsafe" && head != "comptime" && head != "loop" &&
                         ivec_get(st.tok_kinds, i - 2) != TOK_CATCH &&
-                        binary_precedence(previous) == 0 { return i }
+                        binary_precedence(previous) == 0 { return (initializer, i) }
                 }
                 // A new statement follows a completed operand. Keep expression
                 // continuations, conditional heads and else branches together.
@@ -504,7 +553,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
                     head == "try" || head == "await" || head == "spawn")
                 if complete && !continues && !prefix &&
                     (kind == TOK_IDENT || token_line(st, i) != token_line(st, i - 1)) {
-                    return i
+                    return (initializer, i)
                 }
             }
         }
@@ -512,7 +561,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
         if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
         i += 1
     }
-    return end
+    return (initializer, end)
 }
 
 // Canonicalize a resolved type-parameter separator for the legacy generic
@@ -532,7 +581,8 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
         let mut local = 0
         while local < ivec_len(local_starts) {
             if ivec_get(local_starts, local) == i {
-                locals.push(GenericBodyBinding { pos: ivec_get(local_starts, local + 1), type_pos: -1, depth: depth })
+                locals.push(GenericBodyBinding { pos: ivec_get(local_starts, local + 1), type_pos: -1, depth: depth,
+                    callable: GenericCallable.Unknown })
             }
             local += 2
         }
@@ -541,7 +591,8 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
             let mut j = 0
             while j < ivec_len(conditional_bodies) {
                 if ivec_get(conditional_bodies, j) == i {
-                    locals.push(GenericBodyBinding { pos: ivec_get(conditional_bodies, j + 1), type_pos: -1, depth: depth })
+                    locals.push(GenericBodyBinding { pos: ivec_get(conditional_bodies, j + 1), type_pos: -1, depth: depth,
+                        callable: GenericCallable.Unknown })
                 }
                 j += 2
             }
@@ -560,7 +611,8 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
                 let _binding = ivec_push(conditional_bodies, binding)
             } else {
                 // parse_let introduces the value only after its initializer.
-                let _start = ivec_push(local_starts, parameter_local_end(st, signature, locals, binding, end))
+                let (_, activation) = parameter_local_initializer(st, signature, locals, binding, end)
+                let _start = ivec_push(local_starts, activation)
                 let _binding = ivec_push(local_starts, binding)
             }
         }
@@ -613,12 +665,16 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
     if signature == 0 {
         return false
     }
+    if comptime_closure_signature(st, signature) {
+        report_error_at(st, name_pos, "E0812", "ComptimeClosure factories require a concrete signature")
+        return false
+    }
     if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
         report_error_at(st, name_pos, "E0200", "duplicate function definition `" + name + "`")
         return false
     }
     normalize_parameter_access(st, parameters, signature, cur_pos(st))
-    ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, name_pos, signature) + 1)
+    ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, name_pos, signature))
     let template: i64 = ivec_new()
     let _name: i64 = ivec_push(template, name_pos)
     let _params: i64 = ivec_push(template, parameters)
@@ -630,16 +686,29 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
     let _flags: i64 = ivec_push(template, flags)
     let _scope: i64 = ivec_push(template, read_state_cell(st.policy_scope))
     let _end = ivec_push(template, cur_pos(st))
+    let _effect = ivec_push(template, 0)
     let _register_name: i64 = svec_push(st.fn_template_names, name)
     let _entry: i64 = ivec_push(st.fn_templates, template)
     return true
 }
 
 fn register_signature(st: CompilerState, name_pos: i64, name: String, signature: i64, parameters: i64, args: i64, depth: i64, flags: i64) -> i64 {
+    if comptime_closure_signature(st, signature) &&
+        (!has_decl_flag(flags, 32) || has_decl_flag(flags, DECL_IO) || has_decl_flag(flags, DECL_EFFECTS_OF)) {
+        report_error_at(st, name_pos, "E0812", "ComptimeClosure factories require a stateless @pure comptime function")
+    }
     check_error_manager_decide(st, read_state_cell(st.active_trait), name_pos, flags)
     let effect_param = declared_effect_parameter(st, name_pos, signature)
-    ivec_set(signature, SIGNATURE_EFFECT_PARAM, effect_param + 1)
+    ivec_set(signature, SIGNATURE_EFFECT_PARAM, effect_param)
     let param_types: i64 = ivec_get(signature, 0)
+    let param_positions: i64 = ivec_get(signature, 1)
+    let fn_subj: i64 = function_subject(st, name_pos)
+    let mut cpi: i64 = 0
+    while cpi < ivec_len(param_types) {
+        let ppos: i64 = if cpi < ivec_len(param_positions) { ivec_get(param_positions, cpi) } else { name_pos }
+        check_composition_root_leak(st, ppos, name, fn_subj, ivec_get(param_types, cpi))
+        cpi += 1
+    }
     let start: i64 = ivec_get(signature, 7)
     if str_eq(name, "main") && (start < 0 || ivec_len(param_types) != 0) {
         report_error_at(st, name_pos, "E0202", "`main` must be defined with no parameters")

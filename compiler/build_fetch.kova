@@ -1,18 +1,20 @@
 package kova_stage1
 
-import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry, ManifestNode,
+import std.sys.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry, ManifestNode,
     ManifestReader, manifest_reader, manifest_reader_destroy, manifest_pos, manifest_at,
     manifest_advance, manifest_skip, manifest_take, manifest_expect, manifest_word, manifest_string,
     manifest_node, manifest_value, manifest_require, manifest_text, manifest_version, manifest_magnitude,
     manifest_uint, manifest_scalar, manifest_fingerprint_valid, manifest_lower_hex, manifest_hash,
-    manifest_http, build_manifest_destroy, manifest_package, manifest_end, parse_manifest, BuildOptionValue}
-import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative}
+    manifest_http, build_manifest_destroy, manifest_package, manifest_end, manifest_package_path_valid,
+    parse_manifest, BuildOptionValue}
+import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, host_path_dirname, host_path_basename, host_path_join, path_relative, path_unc_share_end}
 import build_options
 import build_dag
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import build_cas
-import std.process.{Cmd, env_or}
-import std.text.{find_byte_offset, replace_all}
+import std.process.{Cmd}
+import std.text.{replace_all, to_lower}
 import std.internal.rt
 
 // Only filesystem and process primitives cross the runtime boundary. Validation, framing,
@@ -43,14 +45,54 @@ pub struct FetchGitSource { group: String, alias: String, url: String, selector:
 pub struct FetchManifest { manifest: BuildManifest, git_sources: Vec[FetchGitSource], }
 pub struct DependencySource {
     root: String, alias: String, package: String, manifest: BuildManifest,
+    importer: String, requester: String = "",
 }
 
 fn fetch_clean(text: String) -> bool {
     let mut i = 0
-    while i < text.len { let c = build_text_at(text, i); if c < 32 || c == 127 { return false }; i += 1 }
+    while i < text.len() { let c = build_text_at(text, i); if c < 32 || c == 127 { return false }; i += 1 }
     return text != ""
 }
-pub fn fetch_commit_id(text: String) -> bool { return text.len == 40 && manifest_lower_hex(text) }
+fn fetch_native_archive(path: String) -> bool {
+    return build_text_ends(path, ".a") || build_text_ends(path, ".lib")
+}
+fn fetch_native_input(path: String) -> bool {
+    return fetch_native_archive(path) || build_text_ends(path, ".o") || build_text_ends(path, ".obj")
+}
+fn fetch_check_native_header(bytes: Bytes, path: String) -> Result[void, String] {
+    let magic = "!<thin>\n"
+    for i in 0..magic.len() {
+        if (bytes.at(i) ?? 0) != builtin.lossy_to[u8](build_text_at(magic, i)) { return Ok(void) }
+    }
+    // Thin archives refer to member files outside their own hashed contents.
+    return Err("thin archives are not supported as native inputs: " + path)
+}
+
+fn fetch_native_library_key(name: String) -> Result[String, String] {
+    let os = fetch_host_os()
+    let framework = build_text_starts(name, "framework:") || build_text_ends(name, ".framework")
+    let mut library = if build_text_starts(name, "framework:") { build_text_slice(name, 10, name.len()) }
+        else if framework { build_text_slice(name, 0, name.len() - 10) }
+        else if os != "windows" && build_text_starts(name, "-l") { build_text_slice(name, 2, name.len()) }
+        else { name }
+    if os == "windows" && !framework {
+        library = to_lower(library)
+        if build_text_ends(library, ".lib") { library = build_text_slice(library, 0, library.len() - 4) }
+    }
+    if library == "" || build_text_starts(library, "-") { return Err("invalid native library " + name) }
+    for i in 0..library.len() {
+        let c = build_text_at(library, i)
+        if !script_letter(c) && !script_digit(c) && c != 45 && c != 43 && c != 46 {
+            return Err("invalid native library " + name)
+        }
+    }
+    if framework {
+        if os != "macos" { return Err("Apple framework requires a macOS target: " + name) }
+        return Ok("framework:" + library)
+    }
+    return Ok(library)
+}
+pub fn fetch_commit_id(text: String) -> bool { return text.len() == 40 && manifest_lower_hex(text) }
 // Normalize before opening a capability. Parent components are permitted for
 // local workspace siblings, but may never climb above the filesystem root.
 pub fn fetch_normal_path(path: String) -> Result[String, String] {
@@ -58,8 +100,8 @@ pub fn fetch_normal_path(path: String) -> Result[String, String] {
         return Err("invalid dependency path") }
     let absolute = build_text_starts(path, "/"); let parts = Vec[String].new(); defer parts.destroy()
     let mut start = 0; let mut i = 0
-    while i <= path.len {
-        if i == path.len || build_text_at(path, i) == 47 {
+    while i <= path.len() {
+        if i == path.len() || build_text_at(path, i) == 47 {
             let part = build_text_slice(path, start, i)
             if part == ".." {
                 if parts.len() > 0 && parts.index_get(parts.len() - 1) != ".." { let _part = parts.pop() }
@@ -75,38 +117,27 @@ pub fn fetch_normal_path(path: String) -> Result[String, String] {
 pub fn fetch_within(root: String, path: String) -> bool {
     return path == root || build_text_starts(path, if build_text_ends(root, "/") { root } else { root + "/" })
 }
-fn fetch_unc_share_end(path: String) -> i64 {
-    if !build_text_starts(path, "//") { return -1 }
-    let Some(separator) = find_byte_offset(path, "/", 2) else { return -1 }
-    let end = find_byte_offset(path, "/", separator + 1) ?? { path.len }
-    let server = build_text_slice(path, 2, separator)
-    let share = build_text_slice(path, separator + 1, end)
-    if server == "" || server == "." || server == ".." || server == "?" ||
-        share == "" || share == "." || share == ".." { return -1 }
-    return end
-}
-
 // Native drive and UNC share prefixes belong to the filesystem root.
 // Manifest and local lockfile paths still use fetch_normal_path.
 fn fetch_filesystem_path(path: String, host_os: String) -> Result[String, String] {
     if host_os != "windows" { return fetch_normal_path(path) }
     let native = replace_all(path, "\\", "/")
     if has_drive_root(native) {
-        return Ok(build_text_slice(native, 0, 2) + (try fetch_normal_path(build_text_slice(native, 2, native.len))))
+        return Ok(build_text_slice(native, 0, 2) + (try fetch_normal_path(build_text_slice(native, 2, native.len()))))
     }
     if build_text_starts(native, "//") {
-        let end = fetch_unc_share_end(native)
+        let end = path_unc_share_end(native)
         if end < 0 || !fetch_clean(native) || build_text_contains(native, ":") { return Err("invalid UNC path") }
         let root = build_text_slice(native, 0, end)
-        if end == native.len { return Ok(root) }
-        let suffix = try fetch_normal_path(build_text_slice(native, end, native.len))
+        if end == native.len() { return Ok(root) }
+        let suffix = try fetch_normal_path(build_text_slice(native, end, native.len()))
         return Ok(if suffix == "/" { root } else { root + suffix })
     }
     return fetch_normal_path(native)
 }
 fn fetch_join(root: String, path: String, host_os: String) -> Result[String, String] {
     let absolute = build_text_starts(path, "/") || (host_os == "windows" && has_drive_root(path))
-    return fetch_filesystem_path(if absolute { path } else { path_join(root, path) }, host_os)
+    return fetch_filesystem_path(if absolute { path } else { host_path_join(root, path) }, host_os)
 }
 fn fetch_realpath(path: String) -> String {
     return unsafe { keel_rt_host_realpath(path) }
@@ -122,17 +153,17 @@ fn fetch_package_root(root: String) -> Result[String, String] {
 }
 pub fn fetch_git_location(source: String, declaring: String) -> Result[String, String] {
     let mut url = source
-    if build_text_starts(url, "git+") { url = build_text_slice(url, 4, url.len) }
+    if build_text_starts(url, "git+") { url = build_text_slice(url, 4, url.len()) }
     if !fetch_clean(url) { return Err("empty or invalid Git source") }
     if build_text_starts(url, "https://") {
         if !manifest_http(url, true) || build_text_contains(url, "?") { return Err("Git source requires credential-free HTTPS") }
         return Ok("git+" + url)
     }
     if build_text_starts(url, "file://") {
-        url = build_text_slice(url, 7, url.len)
+        url = build_text_slice(url, 7, url.len())
         if !build_text_starts(url, "/") { return Err("file:// Git source requires an absolute path") }
         if fetch_host_os() == "windows" {
-            let drive = build_text_slice(url, 1, url.len)
+            let drive = build_text_slice(url, 1, url.len())
             if has_drive_root(drive) { return Ok("git+file:///" + (try fetch_filesystem_path(drive, "windows"))) }
         }
     }
@@ -144,7 +175,7 @@ pub fn fetch_git_location(source: String, declaring: String) -> Result[String, S
 pub fn fetch_git_ref(selector: String, ref: String) -> Result[String, String] {
     if selector == "" { return Ok("HEAD") }
     if selector == "rev" {
-        if ref.len < 7 || ref.len > 40 || !manifest_lower_hex(ref) { return Err("Git rev must be a hexadecimal commit ID") }
+        if ref.len() < 7 || ref.len() > 40 || !manifest_lower_hex(ref) { return Err("Git rev must be a hexadecimal commit ID") }
         return Ok(ref)
     }
     if selector != "tag" && selector != "branch" { return Err("invalid Git selector") }
@@ -152,8 +183,8 @@ pub fn fetch_git_ref(selector: String, ref: String) -> Result[String, String] {
     if !fetch_clean(ref) || build_text_starts(ref, "/") || build_text_ends(ref, "/") || build_text_ends(ref, ".") ||
         build_text_contains(ref, "..") || build_text_contains(ref, "@{") || build_text_contains(ref, "//") { return Err("invalid Git ref") }
     let mut i = 0; let mut start = 0
-    while i <= ref.len {
-        if i == ref.len || build_text_at(ref, i) == 47 {
+    while i <= ref.len() {
+        if i == ref.len() || build_text_at(ref, i) == 47 {
             let part = build_text_slice(ref, start, i)
             if build_text_starts(part, ".") || build_text_ends(part, ".lock") { return Err("invalid Git ref") }; start = i + 1
         } else if build_text_contains(" ~^:?*[\\", build_text_slice(ref, i, i + 1)) { return Err("invalid Git ref") }
@@ -168,21 +199,22 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
     // than treating the legacy enumerator's empty result as an empty subtree.
     let directory = BuildCacheFs.open(if dir == "." { root } else { root + "/" + dir }) catch { return Err("cannot read dependency directory: " + dir) }; directory.destroy()
     let names = unsafe { keel_fs_os_read_dir(handle, if dir == "." { leaf } else { leaf + "/" + dir }) }; let mut start = 0; let mut i = 0; let mut previous = ""
-    while i < names.len {
+    while i < names.len() {
         if build_text_at(names, i) == 10 {
             let name = build_text_slice(names, start, i); start = i + 1
             if !fetch_clean(name) || build_text_contains(name, "/") || name == "." || name == ".." ||
                 (previous != "" && !build_less(previous, name)) { return Err("invalid dependency entry") }; previous = name
             if git || (name != ".git" && name != "kova-out" && name != ".kova-cache") {
                 let path = if dir == "." { name } else { dir + "/" + name }
-                let full = path_join(root, path)
+                let full = host_path_join(root, path)
                 if fetch_realpath(full) != full { return Err("symbolic link in dependency tree: " + path) }
                 if fs.is_dir(path) { try fetch_collect(root, fs, handle, leaf, path, git, files, depth + 1) }
                 else if !fs.is_file(path) { return Err("non-regular dependency entry: " + path) }
-                else if git || name == "mod.kova" || build_text_ends(name, ".kova") { files.push(path) }
+                else if git || name == "mod.kova" || build_text_ends(name, ".kova") ||
+                    fetch_native_input(path) || path == "native/singletons" { files.push(path) }
             } else {
                 let path = if dir == "." { name } else { dir + "/" + name }
-                if fetch_realpath(path_join(root, path)) == "" { return Err("invalid excluded dependency entry") }
+                if fetch_realpath(host_path_join(root, path)) == "" { return Err("invalid excluded dependency entry") }
             }
         }; i += 1
     }
@@ -194,7 +226,7 @@ pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
 
 fn fetch_package_digest(root: String, git: bool) -> Result[String, String] {
     let real = try fetch_package_root(root); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
-    let parent = path_dirname(real); let leaf = path_basename(real)
+    let parent = host_path_dirname(real); let leaf = host_path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate dependency tree") }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(real, fs, handle, leaf, ".", git, files, 0)
@@ -215,10 +247,12 @@ fn fetch_package_digest(root: String, git: bool) -> Result[String, String] {
     build_append_text(framed, if git { "keel.package.tree.v1" } else { "keel.fetch.path.v1" }); i = 0
     while i < files.len() { let path = files.index_get(i)
         let contents = fs.read_bytes(path, 1073741824) catch { return Err("cannot read dependency file: " + path) }
-        let size = contents.len(); let len = path.len
+        defer contents.destroy()
+        if fetch_native_input(path) { try fetch_check_native_header(contents, path) }
+        let size = contents.len(); let len = path.len()
         build_append_text(framed, f"{len}:" + path + f"{size}:")
-        framed.append_bytes(contents) catch { contents.destroy(); return Err("dependency digest exceeds memory") }
-        contents.destroy(); i += 1
+        framed.append_bytes(contents) catch { return Err("dependency digest exceeds memory") }
+        i += 1
     }
     return Ok("blake3-" + build_blake3_bytes(framed))
 }
@@ -327,7 +361,7 @@ pub fn fetch_lock_destroy(lock: FetchLock) {
 }
 fn fetch_version_part(version: String, part: i64) -> i64 {
     let mut p = 0; let mut value = 0; let mut i = 0
-    while i < version.len { let c = build_text_at(version, i)
+    while i < version.len() { let c = build_text_at(version, i)
         if c == 46 { if p == part { return value }; p += 1; value = 0 } else { value = value * 10 + c - 48 }; i += 1 }
     return value
 }
@@ -346,29 +380,29 @@ fn fetch_version_matches(required: String, version: String) -> bool {
 fn fetch_lock_source(value: FetchLockEntry) -> Result[FetchLockEntry, String] {
     let mut entry = value
     if build_text_starts(entry.url, "path:") {
-        let path = build_text_slice(entry.url, 5, entry.url.len); let _path = try fetch_normal_path(path)
+        let path = build_text_slice(entry.url, 5, entry.url.len()); let _path = try fetch_normal_path(path)
         if build_text_starts(path, "/") || entry.git_revision != "" { return Err("invalid local source in kova.lock") }
     } else if build_text_starts(entry.url, "git+file://") {
-        let path = build_text_slice(entry.url, 11, entry.url.len)
+        let path = build_text_slice(entry.url, 11, entry.url.len())
         if !build_text_starts(path, "/") || !fetch_commit_id(entry.git_revision) { return Err("invalid local Git source in kova.lock") }
-        let drive = build_text_slice(path, 1, path.len)
+        let drive = build_text_slice(path, 1, path.len())
         let host_os = fetch_host_os()
         let _path = try fetch_filesystem_path(if host_os == "windows" && has_drive_root(drive) { drive } else { path }, host_os)
     } else {
         if build_text_starts(entry.url, "git+") { let mut i = 0
-            while i < entry.url.len && build_text_at(entry.url, i) != 35 { i += 1 }
-            if i < entry.url.len { let revision = build_text_slice(entry.url, i + 1, entry.url.len)
+            while i < entry.url.len() && build_text_at(entry.url, i) != 35 { i += 1 }
+            if i < entry.url.len() { let revision = build_text_slice(entry.url, i + 1, entry.url.len())
                 if entry.git_revision != "" && entry.git_revision != revision { return Err("Git URL and revision disagree") }
                 entry.git_revision = revision; entry.url = build_text_slice(entry.url, 0, i)
             }
         } else if entry.git_revision != "" { entry.url = "git+" + entry.url }
         if build_text_starts(entry.url, "git+") {
-            let url = build_text_slice(entry.url, 4, entry.url.len)
+            let url = build_text_slice(entry.url, 4, entry.url.len())
             if !manifest_http(url, true) || build_text_contains(url, "?") ||
-                (entry.git_revision.len != 40 && entry.git_revision.len != 64) || !manifest_lower_hex(entry.git_revision) { return Err("invalid Git source in kova.lock") }
+                (entry.git_revision.len() != 40 && entry.git_revision.len() != 64) || !manifest_lower_hex(entry.git_revision) { return Err("invalid Git source in kova.lock") }
         } else if build_text_starts(entry.url, "sparse+") {
             if !build_text_ends(entry.url, "/") || build_text_contains(entry.url, "?") ||
-                !manifest_http(build_text_slice(entry.url, 7, entry.url.len), true) { return Err("invalid sparse registry URL") }
+                !manifest_http(build_text_slice(entry.url, 7, entry.url.len()), true) { return Err("invalid sparse registry URL") }
         } else if !manifest_http(entry.url, false) { return Err("invalid source in kova.lock") }
     }
     return Ok(entry)
@@ -427,7 +461,7 @@ fn fetch_decode_entry(r: ManifestReader, id: i64) -> Result[FetchLockEntry, Stri
             }
         } else { return Err("unknown lock package field `" + key + "`") }; i += 1
     }
-    if !build_name_valid(entry.name) || !version || entry.hash == "" { return Err("package requires a valid name, version and BLAKE3 hash") }
+    if !manifest_package_path_valid(entry.name) || !version || entry.hash == "" { return Err("package requires a valid name, version and BLAKE3 hash") }
     if entry.fingerprint != 0 && !manifest_fingerprint_valid(entry.name, entry.fingerprint) { return Err("invalid package fingerprint") }
     entry = try fetch_lock_source(entry); fetch_sort_text(entry.capabilities); success = true; return Ok(entry)
 }
@@ -470,7 +504,7 @@ fn fetch_option_json(value: BuildOptionValue) -> String {
 fn fetch_options_json(options: Vec[ManifestOption]) -> String {
     let fields = Vec[String].new(); defer fields.destroy(); let mut i = 0
     while i < options.len() { let option = options.index_get(i); fields.push(build_quote(option.name) + ":" + fetch_option_json(option.value)); i += 1 }
-    fetch_sort_text(fields); let array = build_json_list(fields); return "{" + build_text_slice(array, 1, array.len - 1) + "}"
+    fetch_sort_text(fields); let array = build_json_list(fields); return "{" + build_text_slice(array, 1, array.len() - 1) + "}"
 }
 fn fetch_entry_less(a: FetchLockEntry, b: FetchLockEntry) -> bool {
     if a.name != b.name { return build_less(a.name, b.name) }; if a.fingerprint != b.fingerprint { return a.fingerprint < b.fingerprint }
@@ -521,9 +555,9 @@ fn fetch_read_text(fs: BuildCacheFs, path: String, limit: i64) -> Result[String,
     return Ok(build_buf_as_str(out))
 }
 pub fn read_fetch_lock(path: String) -> Result[FetchLock, String] {
-    let mut slash = path.len - 1; while slash >= 0 && build_text_at(path, slash) != 47 { slash -= 1 }
+    let mut slash = path.len() - 1; while slash >= 0 && build_text_at(path, slash) != 47 { slash -= 1 }
     let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { build_text_slice(path, 0, slash) }
-    let leaf = build_text_slice(path, slash + 1, path.len); let fs = BuildCacheFs.open(parent) catch { return Err("cannot open lock directory") }; defer fs.destroy()
+    let leaf = build_text_slice(path, slash + 1, path.len()); let fs = BuildCacheFs.open(parent) catch { return Err("cannot open lock directory") }; defer fs.destroy()
     if !fs.is_file(leaf) { return Err(leaf + " must be a regular file") }
     let text = try fetch_read_text(fs, leaf, 16777216); return parse_fetch_lock(text)
 }
@@ -556,32 +590,22 @@ fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[
     return fetch_state_for_os(root, options, prior, fetch_host_os())
 }
 fn fetch_host_os() -> String { return unsafe { keel_rt_host_os() } }
-// Resolve existing ancestors, including platform aliases such as /tmp on macOS,
-// without following a link at the cache entry itself. Missing suffixes stay lexical.
-fn fetch_cache_ancestor(path: String) -> String {
-    let real = fetch_realpath(path)
-    if real != "" { return real }
-    return fetch_cache_root(path)
-}
-fn fetch_cache_root(path: String) -> String {
-    if build_text_ends(path, "/") || fetch_unc_share_end(path) == path.len { return path }
-    return path_join(fetch_cache_ancestor(path_dirname(path)), path_basename(path))
-}
 fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, host_os: String) -> Result[FetchState, String] {
-    let local = env_or("KEEL_CACHE_DIR", ""); let explicit = env_or("KEEL_GLOBAL_CACHE_DIR", ""); let opt = env_or("KEEL_GLOBAL_CACHE", "")
-    let global = explicit != "" || (local == "" && opt != "" && opt != "0" && opt != "false")
-    let cache = if global { build_cas_global_root("", host_os) }
-        else if local != "" { local } else { ".kova-cache" }
-    let native_cache = if host_os == "windows" { replace_all(cache, "\\", "/") } else { cache }
-    return Ok(FetchState { root: root, cache: fetch_cache_root(try fetch_join(root, native_cache, host_os)), global: global, options: options, prior: prior,
+    let configured_opt = unsafe { keel_env_get("KOVA_GLOBAL_CACHE") }
+    let opt = if configured_opt != "" { configured_opt } else { unsafe { keel_env_get("KEEL_GLOBAL_CACHE") } }
+    let global = build_cas_has_explicit_root() || (opt != "" && opt != "0" && opt != "false")
+    let cache = if global {
+        let selected = build_cas_resolve_root("", host_os)
+        if selected.error != "" { return Err(selected.error) }
+        selected.path
+    } else { try build_cache_root_path(host_path_join(root, ".kova-cache")) }
+    return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
         result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(), visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
-    let actual = fetch_realpath(path)
-    if actual != "" && actual != path { return Err("Git cache path contains a symbolic link: " + path) }
     let opened = BuildCacheFs.open(path) catch {
-        if build_text_ends(path, "/") || fetch_unc_share_end(path) == path.len { return Err("cannot open Git cache root") }
-        let parent = path_dirname(path); let leaf = path_basename(path)
+        if build_text_ends(path, "/") || path_unc_share_end(path) == path.len() { return Err("cannot open Git cache root") }
+        let parent = host_path_dirname(path); let leaf = host_path_basename(path)
         let fs = try fetch_open_directory(parent); defer fs.destroy()
         fs.mkdir_all(leaf) catch { return Err("cannot create Git cache") }
         let created = BuildCacheFs.open(path) catch { return Err("cannot open Git cache") }; return Ok(created)
@@ -609,7 +633,7 @@ fn fetch_git(args: Vec[String]) -> Result[String, String] {
 fn fetch_remove_tree(root: String, fs: BuildCacheFs, handle: i64, path: String, depth: i64) {
     if depth > 128 { return }
     if fs.is_dir(path) { let names = unsafe { keel_fs_os_read_dir(handle, path) }; let mut start = 0; let mut i = 0
-        while i < names.len { if build_text_at(names, i) == 10 {
+        while i < names.len() { if build_text_at(names, i) == 10 {
             let name = build_text_slice(names, start, i); start = i + 1
             if fetch_clean(name) && !build_text_contains(name, "/") && name != "." && name != ".." { fetch_remove_tree(root, fs, handle, path + "/" + name, depth + 1) }
         }; i += 1 }
@@ -620,8 +644,8 @@ fn fetch_remove_tree(root: String, fs: BuildCacheFs, handle: i64, path: String, 
     fs.remove(path) catch { let _removed = unsafe { keel_remove_file(root + "/" + path) } }
 }
 fn fetch_cache_path(state: FetchState, dep: ManifestDependency, hash: String, revision: String) -> String {
-    if state.global { let hex = build_text_slice(hash, 7, hash.len); return "p/" + build_text_slice(hex, 0, 2) + "/" + hex }
-    return dep.package + "-" + build_text_slice(revision, 0, 12)
+    if state.global { let hex = build_text_slice(hash, 7, hash.len()); return "p/" + build_text_slice(hex, 0, 2) + "/" + hex }
+    return replace_all(dep.package, "/", "-") + "-" + build_text_slice(revision, 0, 12)
 }
 struct FetchCheckout { root: String, revision: String, hash: String, }
 extern "C" fn keel_rt_host_seal_file(path: String) -> i32
@@ -629,7 +653,7 @@ extern "C" fn keel_rt_host_seal_file(path: String) -> i32
 fn fetch_seal_file(path: String) -> bool { return unsafe { keel_rt_host_seal_file(path) } == 0 }
 fn fetch_seal_package(root: String) -> Result[void, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open package to seal") }; defer fs.destroy()
-    let parent = path_dirname(root); let leaf = path_basename(root)
+    let parent = host_path_dirname(root); let leaf = host_path_basename(root)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate package to seal") }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(root, fs, handle, leaf, ".", true, files, 0)
@@ -652,16 +676,16 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
     }, None => {} }
     if state.options.offline { return Err("offline Git dependency is missing from cache: " + dep.package) }
     let fs = try fetch_open_directory(state.cache); defer fs.destroy()
-    if fetch_realpath(state.cache) != state.cache { return Err("Git cache path contains a symbolic link") }
+    let _cache = try build_cache_validate_leaf(state.cache)
     let staging = fs.temp_dir() catch { return Err("cannot create fetch staging directory") }
     let handle = unsafe { keel_fs_os_open(state.cache) }; defer { unsafe { keel_fs_os_destroy(handle) } }
     defer fetch_remove_tree(state.cache, fs, handle, staging, 0)
     let checkout = state.cache + "/" + staging + "/checkout"
     let remote = if build_text_starts(url, "git+file://") {
-        let path = build_text_slice(url, 11, url.len)
-        let drive = build_text_slice(path, 1, path.len)
+        let path = build_text_slice(url, 11, url.len())
+        let drive = build_text_slice(path, 1, path.len())
         if fetch_host_os() == "windows" && has_drive_root(drive) { drive } else { path }
-    } else { build_text_slice(url, 4, url.len) }
+    } else { build_text_slice(url, 4, url.len()) }
     let args = Vec[String].new(); defer args.destroy()
     args.push("clone"); args.push("--quiet"); args.push("--no-checkout"); args.push("--no-local"); args.push("--template="); args.push("--"); args.push(remote); args.push(checkout)
     let _clone = try fetch_git(args); args.clear()
@@ -679,7 +703,7 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
         defer tree.destroy()
         try fetch_read_text(tree, ".git/HEAD", 128)
     }
-    let mut end = raw.len
+    let mut end = raw.len()
     while end > 0 && (build_text_at(raw, end - 1) == 10 || build_text_at(raw, end - 1) == 13) { end -= 1 }
     let head = build_text_slice(raw, 0, end)
     if !fetch_commit_id(head) { return Err("Git did not resolve a commit") }
@@ -690,7 +714,7 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
     let real = try fetch_package_root(checkout); let hash = try fetch_package_digest(real, true)
     match pin { Some(entry) => { if hash != entry.hash { return Err("Git digest mismatch for " + dep.package) } }, None => {} }
     let target = fetch_cache_path(state, dep, hash, head)
-    if state.global { let hex = build_text_slice(hash, 7, hash.len); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
+    if state.global { let hex = build_text_slice(hash, 7, hash.len()); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
         try fetch_seal_package(real) }
     if unsafe { keel_fs_os_rename(handle, staging + "/checkout", target) } != 0 {
         let destination = state.cache + "/" + target
@@ -720,7 +744,38 @@ fn fetch_options_copy(options: Vec[ManifestOption]) -> Vec[ManifestOption] {
     let out = Vec[ManifestOption].new(); let mut i = 0
     while i < options.len() { out.push(options.index_get(i)); i += 1 }; return out
 }
-fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep: ManifestDependency, selections: Vec[FetchGitSource], group: String) -> Result[String, String] {
+fn fetch_version_conflict(package: String, first: String, first_requester: String,
+    second: String, second_requester: String) -> String {
+    return "conflicting dependency selections for " + package + ": " +
+        first + " requested by " + first_requester + " and " + second + " requested by " + second_requester
+}
+
+fn fetch_native_conflict(kind: String, name: String, left: String, right: String) -> String {
+    let first = if build_less(left, right) { left } else { right }
+    let second = if first == left { right } else { left }
+    return "native pre-link conflict: " + kind + " `" + name + "` claimed by packages `" + first + "` and `" + second + "`"
+}
+
+fn fetch_claim_native_library(links: Vec[ManifestEntry], library: String, owner: String) -> Result[void, String] {
+    if library == "" { return Ok(void) }
+    let key = try fetch_native_library_key(library)
+    for prior in links {
+        if prior.name != key { continue }
+        if prior.value != owner { return Err(fetch_native_conflict("links_native singleton", key, prior.value, owner)) }
+        return Ok(void)
+    }
+    links.push(ManifestEntry { name: key, value: owner })
+    return Ok(void)
+}
+
+fn fetch_requester(manifest: BuildManifest, dep: ManifestDependency) -> String {
+    let requested = if dep.version == "" { dep.alias } else { dep.alias + "@" + dep.version }
+    return manifest.name + "@" + manifest.version + " (" + requested + ")"
+}
+
+fn fetch_resolve_one(state: FetchState, declaring: String, domain: BuildManifest, importer: BuildManifest,
+    git_root: String, dep: ManifestDependency, selections: Vec[FetchGitSource], group: String) -> Result[String, String] {
+    let requester = fetch_requester(importer, dep)
     let mut entry = fetch_lock_entry_new(); let mut owned = true; defer { if owned { fetch_lock_entry_destroy(entry) } }
     entry.name = dep.package; entry.lazy = dep.lazy; let empty_options = entry.options; empty_options.destroy(); entry.options = fetch_options_copy(dep.options)
     let mut source = ""; let mut nested_git = git_root; let mut pin: Option[FetchLockEntry] = None
@@ -759,46 +814,63 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     }
     let package = parsed.manifest; let nested_sources = parsed.git_sources
     defer nested_sources.destroy(); let mut package_owned = true; defer { if package_owned { build_manifest_destroy(package) } }
-    if package.name != dep.package || (dep.fingerprint != 0 && package.fingerprint != dep.fingerprint) || !fetch_version_matches(dep.version, package.version) {
+    if package.name != dep.package || (dep.fingerprint != 0 && package.fingerprint != dep.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias) }
-    entry.version = package.version; entry.fingerprint = package.fingerprint; entry.links_native = package.links_native
+    let compatible = fetch_version_matches(dep.version, package.version)
+    let version = if compatible { package.version } else { dep.version }
     let mut i = 0
+    while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }
+    if package.name == domain.name {
+        return Err(if domain.version != version {
+            fetch_version_conflict(package.name, domain.version, domain.name + " (project root)", version, requester)
+        } else { "conflicting dependency selections for " + package.name })
+    }
+    entry.version = package.version; entry.fingerprint = package.fingerprint; entry.links_native = package.links_native
+    i = 0
     while i < package.capabilities.len() { entry.capabilities.push(package.capabilities.index_get(i)); i += 1 }
     match pin { Some(locked) => {
         if entry.git_revision != "" && (entry.version != locked.version || entry.fingerprint != locked.fingerprint) { return Err("Git package identity differs from lockfile pin") }
     }, None => {} }
     i = 0; let mut selected = -1
     while i < state.result.entries.len() { let prior = state.result.entries.index_get(i)
-        if prior.name == entry.name && fetch_family(prior.version) == fetch_family(entry.version) {
+        if prior.name == entry.name {
+            if prior.version != version {
+                for original in state.sources {
+                    if original.package == prior.name {
+                        return Err(fetch_version_conflict(entry.name, prior.version, original.requester, version, requester))
+                    }
+                }
+            }
             if state.selected.index_get(i) != source || prior.hash != entry.hash || fetch_options_json(prior.options) != fetch_options_json(entry.options) {
                 return Err("conflicting dependency selections for " + entry.name) }; selected = i
         }; i += 1
     }
-    i = 0
-    while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }
-    state.sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package }); package_owned = false
+    if !compatible { return Err("package identity or version mismatch for " + dep.alias) }
+    state.sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package,
+        importer: importer.name, requester: requester }); package_owned = false
     if selected < 0 {
         let index = state.result.entries.len(); state.result.entries.push(entry); state.selected.push(source); owned = false
-        let dependencies = try fetch_visit(state, source, package, nested_sources, nested_git)
+        let dependencies = try fetch_visit_in_domain(state, source, package, nested_sources, nested_git, domain)
         let mut resolved = state.result.entries.index_get(index); let old = resolved.dependencies; old.destroy(); resolved.dependencies = dependencies; state.result.entries.set(index, resolved)
     }
     return Ok(package.version)
 }
 fn fetch_visit(state: FetchState, root: String, manifest: BuildManifest, sources: Vec[FetchGitSource], git_root: String) -> Result[Vec[ManifestEntry], String] {
+    return fetch_visit_in_domain(state, root, manifest, sources, git_root, manifest)
+}
+fn fetch_visit_in_domain(state: FetchState, root: String, manifest: BuildManifest, sources: Vec[FetchGitSource],
+    git_root: String, domain: BuildManifest) -> Result[Vec[ManifestEntry], String] {
     if state.visiting.len() > 128 { return Err("dependency graph nesting limit") }
     let deps = Vec[ManifestEntry].new(); let mut success = false; defer { if !success { deps.destroy() } }
     state.visiting.push(root); defer { let _root = state.visiting.pop() }
     // A native library may have only one package identity in the closure.
-    if manifest.links_native != "" { let fingerprint = manifest.fingerprint; let identity = manifest.name + "@" + manifest.version + f"#{fingerprint}"; let mut i = 0
-        while i < state.links.len() { let owner = state.links.index_get(i)
-            if owner.name == manifest.links_native && owner.value != identity { return Err("duplicate links_native owner: " + manifest.links_native) }; i += 1 }
-        state.links.push(ManifestEntry { name: manifest.links_native, value: identity })
-    }
+    try fetch_claim_native_library(state.links, manifest.links_native, manifest.name)
     let mut group = 0
     while group < 3 {
         let items = if group == 0 { manifest.deps } else if group == 1 { manifest.build_deps } else { manifest.dev_deps }
         let label = if group == 0 { "deps" } else if group == 1 { "build_deps" } else { "dev_deps" }; let mut i = 0
-        while i < items.len() { let dep = items.index_get(i); let version = try fetch_resolve_one(state, root, git_root, dep, sources, label)
+        while i < items.len() { let dep = items.index_get(i)
+            let version = try fetch_resolve_one(state, root, domain, manifest, git_root, dep, sources, label)
             let mut found = false; let mut j = 0
             while j < deps.len() { let prior = deps.index_get(j)
                 if prior.name == dep.alias { if prior.value != version { return Err("conflicting dependency alias " + dep.alias) }; found = true }; j += 1 }
@@ -814,11 +886,11 @@ fn fetch_project(project: String) -> Result[String, String] {
 // The legacy exists/is_file queries reject symlinks and report false. Inspect
 // the parent entry names as well so a dangling lock/cache link is not "missing".
 fn fetch_path_exists(path: String) -> bool {
-    let parent = path_dirname(path); let leaf = path_basename(path)
-    let grandparent = path_dirname(parent); let directory = path_basename(parent)
+    let parent = host_path_dirname(path); let leaf = host_path_basename(path)
+    let grandparent = host_path_dirname(parent); let directory = host_path_basename(parent)
     let handle = unsafe { keel_fs_os_open(grandparent) }; if handle == 0 { return false }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let names = unsafe { keel_fs_os_read_dir(handle, directory) }; let mut start = 0; let mut i = 0
-    while i < names.len { if build_text_at(names, i) == 10 { if build_text_slice(names, start, i) == leaf { return true }; start = i + 1 }; i += 1 }
+    while i < names.len() { if build_text_at(names, i) == 10 { if build_text_slice(names, start, i) == leaf { return true }; start = i + 1 }; i += 1 }
     return false
 }
 fn fetch_prior(root: String) -> Result[FetchLock, String] {

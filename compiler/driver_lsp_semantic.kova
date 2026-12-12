@@ -33,26 +33,35 @@ import std.json.{JsonCursor}
 import std.text.{byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
 fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
-    return lsp_project_source(path, 0, documents)
+    let (source, _document_path) = lsp_project_source(path, 0, documents)
+    return source
 }
 
-fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -> String {
+// Return the document path alongside text supplied by an editor buffer.
+fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -> (String, String) {
     for document in documents {
-        if lsp_path_for(document.uri) == path { return document.text }
+        if lsp_path_for(document.uri) == path { return (document.text, path) }
     }
     if project != 0 {
-        let mounted = unsafe { host_source_path(project, path) }
+        let mounted = unsafe { host_source_path(project, path, "") }
         if mounted != "" {
             let backing = host_mounted_source(project, mounted)
             if backing != "" {
                 for document in documents {
-                    if lsp_path_for(document.uri) == backing { return document.text }
+                    if lsp_path_for(document.uri) == backing { return (document.text, backing) }
                 }
             }
-            return unsafe { host_source_text(project, mounted) }
+            return (unsafe { host_source_text(project, mounted) }, "")
         }
     }
-    return driver_tool_read(path) catch { "" }
+    return (driver_tool_read(path) catch { "" }, "")
+}
+
+fn lsp_document_matches_disk(path: String, source: String) -> bool {
+    let canonical = host_canonical_source(path)
+    if canonical == "" { return false }
+    let disk = driver_tool_read(canonical) catch { return false }
+    return str_eq(disk, source)
 }
 
 // Use the same candidate order as resolve_relative_import. The compiler
@@ -60,14 +69,17 @@ fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -
 // are resolved here before reading the filesystem.
 fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: String, first: String, name: String,
     relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
+    if first == "rt" || bundled_core_import(name) {
+        return resolve_module_import(st, project, dir, root, first, name, relative, leaf, false)
+    }
     let x_package = first == "x" && name != first
     let project_root = if project == 0 { "" } else { host_project_root(project) }
     let extensions = [".kova", ".bmeta"]
     if x_package && project != 0 && host_project_x_dependency(project) != 0 {
-        let source = path_join(path_join(project_root, "src"), relative)
+        let source = host_path_join(host_path_join(project_root, "src"), relative)
         for extension in extensions {
-            for candidate in [source + extension, path_join(source, leaf + extension)] {
-                let path = lsp_semantic_candidate(candidate, project, documents)
+            for candidate in [source + extension, host_path_join(source, leaf + extension)] {
+                let path = lsp_semantic_candidate(candidate, project, dir, documents)
                 if path != "" { return path }
             }
         }
@@ -75,7 +87,7 @@ fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: Stri
     for extension in extensions {
         let flat = relative + extension
         let nested = relative + "/" + leaf + extension
-        if first == "std" || first == "rt" || x_package {
+        if first == "std" || x_package {
             let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, if x_package { project_root } else { "" })
             if resolved != "" { return resolved }
             continue
@@ -85,16 +97,16 @@ fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: Stri
             if resolved != "" { return resolved }
         }
         let compiler = stage1_import_root(dir, root)
-        for candidate in [path_join(dir, flat), path_join(compiler, flat), path_join(root, flat),
-            path_join(root, leaf + extension), path_join(dir, nested), path_join(root, nested)] {
-            let path = lsp_semantic_candidate(candidate, project, documents)
+        for candidate in [host_path_join(dir, flat), host_path_join(compiler, flat), host_path_join(root, flat),
+            host_path_join(root, leaf + extension), host_path_join(dir, nested), host_path_join(root, nested)] {
+            let path = lsp_semantic_candidate(candidate, project, dir, documents)
             if path != "" { return path }
         }
         if project_root != "" {
-            let source = path_join(project_root, "src")
-            for candidate in [path_join(source, flat), path_join(source, nested),
-                path_join(host_project_cache_dir(project), flat)] {
-                let path = lsp_semantic_candidate(candidate, project, documents)
+            let source = host_path_join(project_root, "src")
+            for candidate in [host_path_join(source, flat), host_path_join(source, nested),
+                host_path_join(host_project_cache_dir(project), flat)] {
+                let path = lsp_semantic_candidate(candidate, project, dir, documents)
                 if path != "" { return path }
             }
         }
@@ -110,10 +122,10 @@ fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: Stri
     return ""
 }
 
-fn lsp_semantic_candidate(candidate: String, project: i64, documents: Vec[LspDocument]) -> String {
+fn lsp_semantic_candidate(candidate: String, project: i64, importer_dir: String, documents: Vec[LspDocument]) -> String {
     let path = lsp_normalized(candidate)
     if lsp_source_exists(path, documents) { return path }
-    if project != 0 { return unsafe { host_source_path(project, path) } }
+    if project != 0 { return unsafe { host_source_path(project, path, importer_dir) } }
     return ""
 }
 
@@ -128,8 +140,11 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     let _mark = ivec_push(loaded, 0)
     let start = ivec_len(st.tok_kinds)
     let display = file
-    let mut source = lsp_project_source(file, project, documents)
-    if source_has_extension(file, ".bmeta") {
+    let (text, document_path) = lsp_project_source(file, project, documents)
+    let overlay = document_path != "" && !lsp_document_matches_disk(document_path, text)
+    let mut source = text
+    let metadata = source_has_extension(file, ".bmeta")
+    if metadata {
         source = bmeta_module_source(st, source, display, logical_name, "")
         if source == "" { return false }
     }
@@ -137,9 +152,10 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
         source = eprintln_prelude_source(st, source, display, false)
         if source == "" { return false }
     }
-    let origin = unsafe { host_source_origin(0, file) }
+    let origin = if overlay { 0 } else { unsafe { host_source_origin(project, file) } }
     let snapshot = snapshot_source(st, display, source, logical_name, origin)
-    lex_source(st, source, display)
+    let distribution_source = !overlay && origin != 1 && distribution_annotation_source(file)
+    lex_module_source(st, source, display, None, metadata || distribution_source)
     if error_count(st) != 0 {
         return false
     }
@@ -174,76 +190,33 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
+    if distribution_source {
+        let _source = ivec_push(st.distribution_source_modules, module)
+    }
+    // A clean document keeps the same canonical provenance as a disk read.
+    let trusted = !overlay && origin != 1 && internal_source_file(file)
+    let _trusted = ivec_push(st.internal_source_modules, if trusted { 1 } else { 0 })
+    if attributes >= 0 && annotation_named(st, attributes, "qualified_imports") != 0 {
+        sym_index_insert(st.qualified_packages, package_name, module)
+    }
+    if !overlay && origin != 1 && distribution_effect_module(file, package_name, id == 0) {
+        let _effects = ivec_push(st.bundled_effect_modules, module)
+    }
     if origin == 2 && (str_starts_with(package_name, "std.") || str_starts_with(package_name, "x.")) {
         let _bundled = ivec_push(st.bundled_layout_modules, module)
     }
     if snapshot != 0 { svec_set(ivec_get(snapshot, 0), 1, package_name) }
 
-    let dir = path_dirname(file)
+    let dir = host_path_dirname(file)
     while at_kw(st, "import") {
-        let import_pos = cur_pos(st)
-        advance(st)
-        let first = peek_text(st)
-        if !expect_kind(st, TOK_IDENT, "a module name after import") {
-            return false
-        }
-        let mut name = first
-        let mut relative = first
-        let mut leaf = first
-        while consume_kind(st, TOK_DOT) {
-            if consume_kind(st, TOK_LBRACE) {
-                while peek_kind(st) != TOK_RBRACE {
-                    let item = peek_text(st)
-                    if !expect_kind(st, TOK_IDENT, "an imported item") {
-                        return false
-                    }
-                    if consume_kw(st, "as") {
-                        let alias = peek_text(st)
-                        if !expect_kind(st, TOK_IDENT, "an imported item alias") { return false }
-                        if str_eq(name, "std.err") && str_eq(item, "isolate") {
-                            let _name = svec_push(st.isolate_alias_names, alias)
-                            let _module = ivec_push(st.isolate_alias_modules, token_package(st, import_pos))
-                        }
-                    } else if !str_eq(annotation_targets(item), "") {
-                        let _name = svec_push(st.annotation_import_names, item)
-                        let _package = svec_push(st.annotation_import_packages, name)
-                        let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
-                    }
-                    if !consume_kind(st, TOK_COMMA) {
-                        break
-                    }
-                }
-                if !expect_kind(st, TOK_RBRACE, "`}` after imported items") {
-                    return false
-                }
-                break
-            }
-            leaf = peek_text(st)
-            if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
-                return false
-            }
-            name = name + "." + leaf
-            relative = relative + "/" + leaf
-        }
-        let mut alias = ""
-        if consume_kw(st, "as") {
-            if !expect_kind(st, TOK_IDENT, "an import alias") {
-                return false
-            }
-            alias = token_text(st, cur_pos(st) - 1)
-        }
-        let import_end = cur_pos(st)
-        skip_semis(st)
-        if snapshot != 0 {
-            let _import = svec_push(ivec_get(snapshot, 1), name)
-            let _start = ivec_push(ivec_get(snapshot, 3), import_pos)
-            let _end = ivec_push(ivec_get(snapshot, 3), import_end)
-            let _alias = svec_push(ivec_get(snapshot, 5), alias)
-            let _resolved = svec_push(ivec_get(snapshot, 4), "")
-        }
+        let Some(spec) = read_source_import(st, snapshot) else { return false }
+        let import_pos = spec.position
+        let name = spec.name
         let next = cur_pos(st)
 
-        let resolved = lsp_semantic_resolve(st, project, root, dir, first, name, relative, leaf, documents)
+        if !check_internal_module_import(st, import_pos, name) { return false }
+        let resolved = lsp_semantic_resolve(st, project, root, dir, spec.first, name, spec.relative, spec.leaf, documents)
+        let mut imported: i64 = -1
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -260,14 +233,16 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
                 report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
                 return false
             }
+            imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
         }
+        if !bind_source_import(st, spec, resolved, imported) { return false }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
         }
     }
 
     let _start = ivec_push(starts, cur_pos(st))
-    ivec_set(loaded, id, 1)
+    ivec_set(loaded, id, module + 2)
     return true
 }
 
@@ -306,14 +281,16 @@ struct LspSemantic {
 }
 
 fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
-    let st = st_new(false)
+    return lsp_semantic_open_with_perf_lint(path, documents, false)
+}
+
+fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], perf_hints: bool) -> LspSemantic {
+    let st = hir_lint_enable(st_new(false))
     write_state_cell(st.structured_output, 1)
     write_state_cell(st.json_diagnostics, 1)
     write_state_cell(st.snapshot_schema, 2)
-    write_state_cell(st.emit_lints, 1)
+    if perf_hints { write_state_cell(st.perf_lint_sites, ivec_new()) }
     configure_annotation_target(st)
-    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
-    defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     let starts = ivec_new()
     let loader = ivec_new()
     let _paths = ivec_push(loader, svec_new())
@@ -322,18 +299,18 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
     let _index = ivec_push(loader, sym_index_new())
     let project = host_open_analysis_project(path, driver_find_project_root(path), "") catch { 0 }
     let _project = ivec_push(loader, project)
-    let root = path_dirname(path)
-    let leaf = path_basename(path)
+    let root = host_path_dirname(path)
+    let leaf = host_path_basename(path)
     let name = source_module_name(leaf)
     if lsp_semantic_load(st, loader, root, path, name, documents, false) {
         if lsp_semantic_implicit_modules(st, loader, root, documents) && error_count(st) == 0 {
-            let _kir = compile_program_to_kir(st, starts, 0, true)
+            let _kir = compile_program_to_kir(st, starts, 0, true, None)
         }
     }
 
     let symbols = Vec[LspSymbol].new()
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: sym_index_new() }
-    let items = JsonCursor.create(snapshot_symbols(st, anchors, svec_new()))
+    let items = JsonCursor.create(snapshot_symbols(st, anchors, svec_new(), false))
     if items.expect_array_start().is_ok() {
         while items.next_array_elem() catch { false } {
             let item = items.read_raw_value() catch { break }
@@ -404,7 +381,6 @@ fn lsp_semantic_destroy(semantic: LspSemantic) {
     let imports = st.lazy_imports; imports.destroy()
     let sites = st.analysis_sites; sites.destroy()
     let forms = st.snapshot_body_forms; forms.destroy()
-    let slots = st.context_slots; slots.destroy()
     let edges = st.suspend_edges; edges.destroy()
     let suspend = st.suspend_sites; suspend.destroy()
 }
@@ -461,7 +437,7 @@ fn lsp_target_symbol(semantic: LspSemantic, hit: LspReference) -> Option[LspSymb
 }
 
 fn lsp_disk_source(path: String) -> bool {
-    return unsafe { keel_file_exists(path) } != 0 && unsafe { keel_file_exists(path_join(path, ".")) } == 0
+    return unsafe { keel_file_exists(path) } != 0 && unsafe { keel_file_exists(host_path_join(path, ".")) } == 0
 }
 
 fn lsp_source_exists(path: String, documents: Vec[LspDocument]) -> bool {
@@ -958,11 +934,91 @@ fn lsp_token_type(kind: String, method: bool) -> i64 {
     return 8
 }
 
+fn lsp_semantic_advance(source: String, start: i64, end: i64, line: i64, character: i64) -> (i64, i64) {
+    let mut at = start
+    let mut row = line
+    let mut column = character
+    while at < end {
+        let ch = byte_at(source, at)
+        if ch == 10 {
+            row += 1
+            column = 0
+            at += 1
+        } else {
+            let width = lsp_utf8_width(ch)
+            column += if width == 4 { 2 } else { 1 }
+            at += if width < end - at { width } else { end - at }
+        }
+    }
+    return (row, column)
+}
+
+struct LspTokenInterval { start: i64, end: i64, priority: i64 }
+
+fn lsp_token_heap_push(heap: Vec[LspTokenInterval], item: LspTokenInterval) {
+    heap.push(item)
+    let mut index = heap.len() - 1
+    while index > 0 {
+        let parent = (index - 1) / 2
+        let previous = heap.index_get(parent)
+        if previous.priority <= item.priority { break }
+        let _moved = heap.set(index, previous)
+        index = parent
+    }
+    let _placed = heap.set(index, item)
+}
+
+fn lsp_token_heap_pop(heap: Vec[LspTokenInterval]) {
+    let Some(last) = heap.pop() else { return }
+    if heap.len() == 0 { return }
+    let mut index = 0
+    while 2 * index + 1 < heap.len() {
+        let mut child = 2 * index + 1
+        if child + 1 < heap.len() && heap.index_get(child + 1).priority < heap.index_get(child).priority {
+            child += 1
+        }
+        let next = heap.index_get(child)
+        if last.priority <= next.priority { break }
+        let _moved = heap.set(index, next)
+        index = child
+    }
+    let _placed = heap.set(index, last)
+}
+
+fn lsp_token_symbol_key(path: String, offset: i64) -> String {
+    return i64_text(byte_len(path)) + ":" + path + ":" + i64_text(offset)
+}
+
 fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> String {
     let pieces = fmt_scan(source).pieces
     let output = svec_new()
+    let intervals = Vec[LspTokenInterval].new(); defer intervals.destroy()
+    let heap = Vec[LspTokenInterval].new(); defer heap.destroy()
+    let targets = HashMap[String, i64].new(); defer targets.destroy()
+    let references = semantic.references.len()
+    for i in 0..references {
+        let reference = semantic.references.index_get(i)
+        if reference.file == path && reference.length > 0 {
+            intervals.push(LspTokenInterval { start: reference.offset, end: reference.offset + reference.length, priority: i })
+        }
+    }
+    for i in 0..semantic.symbols.len() {
+        let symbol = semantic.symbols.index_get(i)
+        if symbol.file == path && symbol.length > 0 {
+            intervals.push(LspTokenInterval { start: symbol.offset, end: symbol.offset + symbol.length, priority: references + i })
+        }
+        if symbol.kind != "impl" {
+            let key = lsp_token_symbol_key(symbol.file, symbol.offset)
+            if !targets.contains(key) { let _previous = targets.insert(key, i) }
+        }
+    }
+    intervals.sort_by(|left: LspTokenInterval, right: LspTokenInterval| { return left.start < right.start })
+    let mut next_interval = 0
     let mut line = 0
     let mut character = 0
+    let mut cursor = 0
+    let mut cursor_line = 0
+    let mut cursor_character = 0
     for i in 0..ivec_len(pieces.kinds) {
         let kind = ivec_get(pieces.kinds, i)
         let offset = ivec_get(pieces.offsets, i)
@@ -970,9 +1026,18 @@ fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> S
         let mut token = -1
         let mut flags = 0
         if kind == TOK_IDENT {
-            if let Some(hit) = lsp_occurrence(semantic, path, offset) {
+            while next_interval < intervals.len() && intervals.index_get(next_interval).start <= offset {
+                lsp_token_heap_push(heap, intervals.index_get(next_interval))
+                next_interval += 1
+            }
+            while heap.len() > 0 && heap.index_get(0).end <= offset { lsp_token_heap_pop(heap) }
+            if heap.len() > 0 {
+                let priority = heap.index_get(0).priority
+                let hit = if priority < references { semantic.references.index_get(priority) }
+                    else { lsp_target_reference(semantic.symbols.index_get(priority - references)) }
                 if hit.offset == offset {
-                    if let Some(symbol) = lsp_target_symbol(semantic, hit) {
+                    if let Some(index) = targets.get(lsp_token_symbol_key(hit.target_file, hit.target_offset)) {
+                        let symbol = semantic.symbols.index_get(index)
                         token = lsp_token_type(symbol.kind, symbol.owner != "")
                         if symbol.file == path && symbol.offset == offset { flags = 1 }
                     } else { token = lsp_token_type(hit.target_kind, false) }
@@ -986,8 +1051,11 @@ fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> S
         else if kind >= TOK_KW_PACKAGE { token = 10 }
         else if fmt_is_operator(kind) { token = 14 }
         if token < 0 || width < 1 { continue }
-        let pos = lsp_position(source, offset)
-        let finish = lsp_position(source, offset + width)
+        let (start_line, start_character) = lsp_semantic_advance(source, cursor, offset, cursor_line, cursor_character)
+        let pos = LspPosition { line: start_line, character: start_character }
+        let (end_line, end_character) = lsp_semantic_advance(source, offset, offset + width, start_line, start_character)
+        let finish = LspPosition { line: end_line, character: end_character }
+        cursor = offset + width; cursor_line = end_line; cursor_character = end_character
         let size = if finish.line == pos.line { finish.character - pos.character }
             else { lsp_utf16_units(source, offset, lsp_first_line_length(source, offset, width)) }
         if size == 0 { continue }

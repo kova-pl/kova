@@ -1,13 +1,11 @@
 package app.order
 
 import std.mem
+import std.obs.trace.{trace_id}
 
-pub struct RequestTrace {
-    pub trace_id: String,
+pub struct OrderService {
     pub tenant_id: u64,
 }
-
-const REQUEST: Key[RequestTrace] = Key[RequestTrace] {}
 
 pub enum OrderErr {
     NotFound(u64),
@@ -41,13 +39,13 @@ fn validate_order(price: i64) -> Result[i64, OrderErr] {
     return Ok(price)
 }
 
-pub fn handle_order(id: u64) -> Result[i64, OrderErr | DbErr] {
+@io
+pub fn handle_order(service: OrderService, id: u64) -> Result[i64, OrderErr | DbErr] {
     let arena = ArenaMgr.create(64 * 1024)
     defer arena.destroy()
 
-    return with (mem: arena, REQUEST: RequestTrace { trace_id: "req-1", tenant_id: 7 }) {
-        let trace = context.get(REQUEST) ?? (RequestTrace { trace_id: "anon", tenant_id: 0 })
-        assert_eq(trace.tenant_id.bitcast[i64](), 7)
+    return with (mem: arena) {
+        assert_eq(service.tenant_id.bitcast[i64](), 7)
         let raw = fetch_order(id) catch e {
             return Err(e)
         }
@@ -60,23 +58,27 @@ pub fn handle_order(id: u64) -> Result[i64, OrderErr | DbErr] {
 }
 
 fn main() -> i64 {
-    assert_eq(handle_order(21) catch { -1 }, 42)
-    let missing = handle_order(404) catch error {
+    let service = OrderService { tenant_id: 7 }
+    let trace = trace_id()
+    assert_eq(trace.with("00000000000000000000000000000001", || {
+        assert_msg(trace.get_or("") == "00000000000000000000000000000001", "request trace visible")
+        handle_order(service, 21) catch { -1 }
+    }), 42)
+    let missing = handle_order(service, 404) catch error {
         match error {
             OrderErr.NotFound(id) => id.bitcast[i64](),
             _ => -1,
         }
     }
     assert_eq(missing, 404)
-    let timeout = handle_order(504) catch error {
+    let timeout = handle_order(service, 504) catch error {
         match error {
             DbErr.Timeout => 504,
             _ => -1,
         }
     }
     assert_eq(timeout, 504)
-    let outside = context.get(REQUEST) ?? (RequestTrace { trace_id: "none", tenant_id: 0 })
-    assert_eq(outside.tenant_id.bitcast[i64](), 0)
+    assert_msg(trace.get().is_none(), "request trace restored")
     println("order service PASS")
     return 0
 }

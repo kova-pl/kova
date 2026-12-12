@@ -75,9 +75,10 @@ CLEANUP_SOURCE = """\
 struct Resource { id: i64 }
 impl Resource { fn destroy(self) { print_i64(self.id) } }
 fn release(consume: bool) -> Result[void, i64] {
-    using let resource = Resource { id: 1 }
+    let resource = Resource { id: 1 }
+    defer resource.destroy()
     errdefer print_i64(2)
-    if consume { resource.destroy(); return Err(3) }
+    if consume { return Err(3) }
     return Ok(void)
 }
 fn normal() { errdefer print_i64(9) }
@@ -385,11 +386,10 @@ class CguCodegenTests(unittest.TestCase):
         self.assertRegex(llvm, r'alloca (?:\{ ptr, ptr, ptr, i32, i32 \}|%"struct\.\$stack\.words\.5")')
         for marker in (
             "call void @keel_cleanup_push",
-            "call void @keel_cleanup_disarm",
             "call void @keel_cleanup_unwind_to",
         ):
             self.assertIn(marker, llvm)
-        self.assertRegex(llvm, r"call (?:zeroext )?i1 @keel_task_is_canceled\(")
+        self.assertRegex(llvm, r"call (?:zeroext )?i1 @keel_task_is_cancelled\(")
         thunks = re.findall(r'^define void @"[^"]*\.cleanup\.[^"]+"\([^\n]*\) #(\d+)',
                             llvm, flags=re.MULTILINE)
         self.assertTrue(thunks, "expected cleanup thunks")
@@ -516,7 +516,12 @@ fn main() -> i64 { return 0 }
         _, cold, _ = self.build(located_kir(base), "located-base", mode="debug")
         self.all_misses(cold, 2)
         _, relocated, _ = self.build(located_kir(moved), "located-relocated", mode="debug")
-        self.all_hits(relocated, cold["cgu_total"])
+        # Raw external paths have distinct /keel-ext/<digest> debug identities.
+        # Only the CGU carrying those locations must miss; the location-free
+        # entry remains reusable. Repeating the same identity is a full hit.
+        self.one_miss(relocated, cold["cgu_total"])
+        _, repeated, _ = self.build(located_kir(moved), "located-repeated", mode="debug")
+        self.all_hits(repeated, cold["cgu_total"])
         _, shifted, _ = self.build(located_kir(base, shift_line=True), "located-shifted", mode="debug")
         self.one_miss(shifted, cold["cgu_total"])
 
@@ -627,12 +632,12 @@ CTX_SLOT other "widget-fp" "widget.slot"
         changed_exe, changed, _ = self.build(mutated, "mutated")
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
-        if sys.platform == "win32":
-            # Worker startup contributes to the Windows codegen time.
+        if sys.platform == "win32" or os.environ.get("GITHUB_ACTIONS") == "true":
+            # Worker startup and shared runner contention affect wall time.
+            # A one-shard edit must still beat a cold build of this fixture.
             self.assertLess(changed["llvm_codegen_us"], cold["llvm_codegen_us"], (changed, cold))
         else:
-            limit_us = 300_000 if os.environ.get("GITHUB_ACTIONS") == "true" else 180_000
-            self.assertLessEqual(changed["llvm_codegen_us"], limit_us, changed)
+            self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
         changed_run = self.run_binary(changed_exe)
         self.assertEqual(changed_run, self.run_binary(changed_single))
         self.assertNotEqual(changed_run[1], single_run[1])
@@ -642,11 +647,11 @@ CTX_SLOT other "widget-fp" "widget.slot"
         self.assertGreaterEqual(stats["cgu_total"], 2, stats)
         if sys.platform == "darwin":
             symbols = self.command("nm", "-gU", library).stdout.decode()
-            self.assertNotIn("_main", symbols)
+            self.assertNotIn("_main", {line.split()[-1] for line in symbols.splitlines() if line.split()})
             self.assertNotIn("_keel_fn_", symbols)
         elif sys.platform != "win32":
             symbols = self.command("nm", "-D", "--defined-only", library).stdout.decode()
-            self.assertNotIn("main", symbols)
+            self.assertNotIn("main", {line.split()[-1] for line in symbols.splitlines() if line.split()})
             self.assertNotIn("keel_fn_", symbols)
 
     def test_default_debug_cache(self):

@@ -140,15 +140,15 @@ int objc_value(void) { return (int)[@"Keel" length]; }
 #include <string>
 extern "C" int objcxx_value(void) { return (int)[@"Keel" length] + (int)std::string("c++").size(); }
 """)
-    objc_declarations = 'extern "c" fn objc_value() -> i32\nextern "c" fn objcxx_value() -> i32\n' if apple else ""
+    objc_declarations = 'extern "C" fn objc_value() -> i32\nextern "C" fn objcxx_value() -> i32\n' if apple else ""
     objc_values = " + objc_value() + objcxx_value()" if apple else ""
     write(root / "src/main.kova", f"""
 package project
-extern "c" fn native_value() -> i32
-extern "c" fn cpp_value() -> i32
-extern "c" fn cc_value() -> i32
-extern "c" fn generated() -> i32
-extern "c" fn zlibVersion() -> i64
+extern "C" fn native_value() -> i32
+extern "C" fn cpp_value() -> i32
+extern "C" fn cc_value() -> i32
+extern "C" fn generated() -> i32
+extern "C" fn zlibVersion() -> i64
 {objc_declarations}
 fn main() -> i64 {{
     let version = unsafe {{ zlibVersion() }}
@@ -172,13 +172,16 @@ fn main() -> i64 {{
 
 
 def test_imported_native_package(work, env):
+    # A native-only change must relink even on a whole-program frontend hit.
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
     root = work / "consumer"
     root.mkdir()
     run([compiler, "init", root], work, env)
     package = work / "x/wave_native"
     write(package / "wave_native.kova", """
 package x.wave_native
-extern "c" fn wave_native_value() -> i32
+extern "C" fn wave_native_value() -> i32
+@io
 pub fn value() -> i32 { return unsafe { wave_native_value() } }
 """)
     native = package / "native/impl.c"
@@ -223,7 +226,7 @@ pub fn build(mut b: Build) -> void {
     write(root / "glue/library.c", "int packaged_value(void) { return 19; }\n")
     write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
     custom_test_source = """
-extern "c" fn native_test_value() -> i32
+extern "C" fn native_test_value() -> i32
 @test("native source on test artifact")
 fn native_source_on_test_artifact() -> void {
     assert_eq(unsafe { native_test_value() } as i64, 23)
@@ -259,7 +262,7 @@ from pathlib import Path
 import sys
 with Path("invocations.txt").open("a") as invocations:
     invocations.write("generate\\n")
-Path(sys.argv[1]).write_text(\'''extern "c" fn generated_value() -> i32
+Path(sys.argv[1]).write_text(\'''extern "C" fn generated_value() -> i32
 fn main() -> i64 { return unsafe { generated_value() } as i64 }
 \''')
 Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
@@ -311,7 +314,7 @@ pub fn build(mut b: Build) -> void {{
 }}
 """)
     write(root / "tools/generator.kova", """
-extern "c" fn tool_value() -> i32
+extern "C" fn tool_value() -> i32
 fn main() -> i64 { return unsafe { tool_value() } as i64 }
 """)
     write(root / "tools/value.c", "int tool_value(void) { return GENERATED_VALUE; }\n")
@@ -351,7 +354,7 @@ pub fn build(mut b: Build) -> void {
 int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; }}
 """)
     shared_test_source = """
-extern "c" fn test_value() -> i32
+extern "C" fn test_value() -> i32
 @test("shared test root")
 fn shared_test_root() -> void {
     assert_eq(unsafe { test_value() } as i64, 0)
@@ -382,7 +385,7 @@ pub fn build(mut b: Build) -> void {
 int test_value(void) { return 23; }
 """)
     explicit_test_source = """
-extern "c" fn test_value() -> i32
+extern "C" fn test_value() -> i32
 @test("explicit native input")
 fn explicit_native_input() -> void {
     assert_eq(unsafe { test_value() } as i64, 23)
@@ -475,13 +478,15 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert timings["kir_deserialize_us"] == 0, (timings, trace)
 
     entries = list((Path(env["KEEL_CACHE_DIR"]) / "frontend-v1/entries").glob("*/*.json"))
-    entry = json.loads(max(entries, key=lambda path: path.stat().st_mtime_ns).read_text())
+    record = max(entries, key=lambda path: path.stat().st_mtime_ns).read_bytes()
+    entry = json.loads(record.split(b"\n", 1)[1] if record.startswith(b"keel.cache.v2\t") else record)
     assert entry["format"] == "keel.frontend.v2", entry
     assert any(pkg["name"] == "incremental" for pkg in entry["packages"]), entry
     digest = entry["kir"]
     snapshot = Path(env["KEEL_CACHE_DIR"]) / f"frontend-v1/kir/{digest[:2]}/{digest}.kbir"
     original = snapshot.read_bytes()
     assert original.startswith(b"KBIR\x02\x01\0\0"), original[:16]
+    snapshot.chmod(0o600)
     snapshot.write_bytes(original[:11])
     timings, trace = build(mirror, 16)
     assert timings["frontend_whole_hits"] == 0, (timings, trace)
@@ -491,6 +496,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     metadata = next(pkg["bmeta"] for pkg in entry["packages"] if pkg["name"] == "middle")
     projection = Path(env["KEEL_CACHE_DIR"]) / f"cas/{metadata[:2]}/{metadata}"
     original = projection.read_bytes()
+    projection.chmod(0o600)
     projection.write_bytes(original[:-1])
     mirror_leaf = mirror / leaf.relative_to(root)
     write(mirror_leaf, mirror_leaf.read_text().replace("return 5", "return 6", 1))
@@ -593,6 +599,69 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert retried == reference, (retried, reference)
 
 
+def test_check_without_text_kir(work, env):
+    source = work / "check-without-text-kir" / "main.kova"
+    write(source, "package check_kir\npub fn main() -> i64 { return 0 }\n")
+    env = {**env, "KEEL_FRONTEND_CACHE": "0"}
+    command = [compiler, "check", source, "--timings", "--format=json"]
+
+    checked = run(command, work, env)
+    timings = json.loads(checked.stdout.splitlines()[-1])
+    assert timings["kir_materialization_skipped"] is True, timings
+
+    kir = work / "checked.kir"
+    with_kir = [f"--emit-kir={kir}"]
+    materialized = run([*command, *with_kir], work, env)
+    timings = json.loads(materialized.stdout.splitlines()[-1])
+    assert timings["kir_materialization_skipped"] is False, timings
+    assert kir.read_text().startswith("KIR 2\n")
+
+    # Direct PIR builds also avoid text KIR unless the caller requests it.
+    program = work / "check-kir-program"
+    build = [compiler, "build", source, "--timings", "--format=json", "-o", program]
+    for flags, skipped in (([], True), (with_kir, False)):
+        built = run([*build, *flags], work, env)
+        timings = json.loads(built.stdout.splitlines()[-1])
+        assert timings["kir_materialization_skipped"] is skipped, timings
+        run([program], work, env)
+
+    metadata = [compiler, "check", source, "--emit-bmeta"]
+    assert run(metadata, work, env).stdout == run([*metadata, *with_kir], work, env).stdout
+
+    analysis = work / "check-analysis.json"
+    export = [compiler, "check", source, f"--emit-analysis={analysis}"]
+    run(export, work, env)
+    skipped = analysis.read_bytes()
+    run([*export, *with_kir], work, env)
+    assert analysis.read_bytes() == skipped
+
+    sema = [compiler, "check", source, "--emit-sema-json"]
+    snapshot = run(sema, work, env).stdout
+    assert json.loads(snapshot)["body_facts_available"] is True, snapshot
+    assert run([*sema, *with_kir], work, env).stdout == snapshot
+
+
+def test_check_diagnostic_parity(work, env):
+    tests = Path(__file__).resolve().parent
+    fixtures = {
+        "stage1_conformance/neg_sema_type.kova": "E0202",
+        "stage1_conformance/core_i5_neg_move_defer.kova": "E0208",
+        "stage1_conformance/core_i6_neg_no_alloc.kova": "E0219",
+        "conformance/effect_bc03_callback_negative.kova": "E0238",
+        "stage1_conformance/v05_neg_bind_unique_target_e0935.kova": "E0920",
+        "stage1_conformance/core_i5_neg_view_escape.kova": "E0920",
+        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.kova": "E0995",
+    }
+    env = {**env, "KEEL_FRONTEND_CACHE": "0"}
+    for fixture, code in fixtures.items():
+        command = [compiler, "check", tests / fixture, "--json"]
+        checked = run(command, work, env, expect=1)
+        materialized = run([*command, f"--emit-kir={work / 'negative.kir'}"], work, env, expect=1)
+        assert (checked.stdout, checked.stderr) == (materialized.stdout, materialized.stderr), fixture
+        diagnostics = json.loads(checked.stdout)["diagnostics"]
+        assert any(item["severity"] == "error" and item["code"] == code for item in diagnostics), diagnostics
+
+
 def test_check_snapshot_cache(work, env):
     root = work / "check-snapshot"
     source = root / "main.kova"
@@ -608,7 +677,9 @@ def test_check_snapshot_cache(work, env):
     report, = (cache / "frontend-v1/check-reports").glob("*/*.kchk")
     original = report.read_bytes()
     assert original.startswith(b"KCHK\x01\x01\0\0"), original[:16]
-    report.write_bytes(original[:-1])
+    truncated = report.with_suffix(".truncated")
+    truncated.write_bytes(original[:-1])
+    truncated.replace(report)
     recovered = run(command, work, env)
     assert "invalid frontend check snapshot; rechecking" in recovered.stderr, recovered.stderr
     assert recovered.stdout == cold.stdout
@@ -631,8 +702,137 @@ fn main() -> i64 { return legacy() }
         assert "warning[deprecated]" in warned.stderr, warned.stderr
         assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
 
+    cold = run([*command, "--json"], work, env)
+    assert [item["code"] for item in json.loads(cold.stdout)["diagnostics"]] == ["deprecated"]
+    warm = run([*command, "--json"], work, env)
+    assert warm.stdout == cold.stdout, (cold.stdout, warm.stdout)
+    assert "frontend check snapshot hit" in warm.stderr, warm.stderr
+
+    timed = run([*command, "--format=json", "--timings"], work, env)
+    diagnostic, timing = timed.stdout.splitlines()
+    assert diagnostic + "\n" == cold.stdout, timed.stdout
+    timing = json.loads(timing)
+    assert timing["check_cache_hits"] == 1, timing
+    assert timing["kir_materialization_skipped"] is True, timing
+    assert timing["load_lex_us"] == timing["sema_emit_kir_us"] == 0, timing
+
+    write(source, source.read_text().replace("return legacy()", 'return "invalid"'))
+    broken = run([*command, "--json", "--timings"], work, env, expect=1)
+    reference = run([*command, "--json"], work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
+    diagnostic, timing = broken.stdout.splitlines()
+    assert diagnostic + "\n" == reference.stdout, broken.stdout
+    assert json.loads(timing)["check_cache_hits"] == 0, timing
+
+
+def test_check_metadata_cache_key(work, env):
+    producer = work / "metadata-producer" / "dependency.kova"
+    consumer = work / "metadata-consumer" / "main.kova"
+    dependency = consumer.with_name("dependency.bmeta")
+    write(producer, "package dependency\npub fn value() -> i64 { return 1 }\n")
+    write(consumer, "package consumer\nimport dependency\nfn main() -> i64 { return value() }\n")
+    env = {**env, "KEEL_CACHE_DIR": str(work / "metadata-cache")}
+    metadata = [compiler, "check", producer, "--emit-bmeta"]
+    write(dependency, run(metadata, work, env).stdout)
+
+    checked = [compiler, "check", consumer, "--format=json", "--timings"]
+    assert json.loads(run(checked, work, env).stdout.splitlines()[-1])["check_cache_hits"] == 0
+    assert json.loads(run(checked, work, env).stdout.splitlines()[-1])["check_cache_hits"] == 1
+
+    write(producer, 'package dependency\npub fn value() -> String { return "other" }\n')
+    write(dependency, run(metadata, work, env).stdout)
+    diagnostic, timing = map(json.loads, run(checked, work, env, expect=1).stdout.splitlines())
+    assert diagnostic["error_count"] > 0, diagnostic
+    assert timing["check_cache_hits"] == 0, timing
+
+
+def test_check_bmeta_companion_mutation(work, env):
+    harness = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2
+               else compiler.parent / "stage1-test-harness" / "stage1-tests")
+    assert harness.is_file(), f"build kova_stage1_test_harness before running this suite: {harness}"
+    root = work / "bmeta-companion"
+    producer = root / "producer" / "dependency.kova"
+    consumer = root / "consumer" / "main.kova"
+    dependency = consumer.with_name("dependency.bmeta")
+    write(producer, """package dependency
+const FACTOR = 7
+comptime fn scale(value: i64) -> i64 { return value * FACTOR }
+comptime fn helper(value: i64) -> i64 { return scale(value) }
+pub comptime fn answer(value: i64) -> i64 { return helper(value) }
+""")
+    write(consumer, """package consumer
+import dependency
+fn main() -> i64 { return comptime dependency.answer(6) }
+""")
+    cache = work / "bmeta-companion-cache"
+    env = {**env, "KEEL_CACHE_DIR": str(cache), "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled"}
+    dependency.parent.mkdir(parents=True, exist_ok=True)
+    with dependency.open("w", encoding="utf-8") as output:
+        emitted = subprocess.run([str(compiler), "check", str(producer), "--emit-bmeta"],
+                                 cwd=work, env=env, text=True, stdout=output,
+                                 stderr=subprocess.PIPE, timeout=90)
+    assert emitted.returncode == 0, emitted.stderr
+    companion = dependency.with_suffix(".comptime")
+    assert companion.is_file(), companion
+
+    std = root / "std"
+    std.mkdir(parents=True, exist_ok=True)
+    harness_env = {**env, "KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std),
+                   "KEEL_STD_DIR": str(std), "KOVA_CACHE_DIR": str(cache),
+                   "KEEL_NO_CACHE": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"}
+    checked = run([harness, "check-cache-bmeta-mutation", consumer, companion], work, harness_env)
+    assert "source differs from frontend fingerprint" in checked.stderr, checked.stderr
+    assert json.loads(checked.stdout)["diagnostics"] == [], checked.stdout
+
+
+def test_check_runtime_cache_key(work, env):
+    distribution = work / "distribution"
+    dependency = distribution / "runtime" / "cache_test.kova"
+    source = work / "runtime-consumer" / "main.kova"
+    (distribution / "std").mkdir(parents=True)
+    write(dependency, "package rt.cache_test\npub fn value() -> i64 { return 1 }\n")
+    write(source, "import rt.cache_test\nfn main() -> i64 { return value() }\n")
+    env = {**env, "KEEL_INSTALLED_ROOT": str(distribution), "KEEL_CACHE_DIR": str(work / "runtime-cache")}
+
+    command = [compiler, "check", source, "--json", "--timings"]
+    cold, cold_timing = run(command, work, env).stdout.splitlines()
+    warm, warm_timing = run(command, work, env).stdout.splitlines()
+    assert warm == cold
+    assert json.loads(cold_timing)["check_cache_hits"] == 0
+    assert json.loads(warm_timing)["check_cache_hits"] == 1
+
+    write(dependency, 'package rt.cache_test\npub fn value() -> String { return "changed" }\n')
+    diagnostic, timing = map(json.loads, run(command, work, env, expect=1).stdout.splitlines())
+    assert diagnostic["error_count"] > 0, diagnostic
+    assert timing["check_cache_hits"] == 0, timing
+
+
+def test_check_distribution_shadow_cache_key(work, env):
+    distribution = work / "shadow-distribution"
+    source = work / "shadow-consumer" / "main.kova"
+    (distribution / "std").mkdir(parents=True)
+    write(source, "import stage1.cache_test\nfn main() -> i64 { return value() }\n")
+    write(source.parent / "stage1/cache_test.kova",
+          "package stage1.cache_test\npub fn value() -> i64 { return 1 }\n")
+    env = {**env, "KEEL_INSTALLED_ROOT": str(distribution), "KEEL_CACHE_DIR": str(work / "shadow-cache")}
+    command = [compiler, "check", source, "--json", "--timings"]
+
+    cold, cold_timing = run(command, work, env).stdout.splitlines()
+    warm, warm_timing = run(command, work, env).stdout.splitlines()
+    assert warm == cold
+    assert json.loads(cold_timing)["check_cache_hits"] == 0
+    assert json.loads(warm_timing)["check_cache_hits"] == 1
+
+    for directory in ("compiler", "stage1"):
+        shadow = distribution / directory / "cache_test.kova"
+        write(shadow, 'package stage1.cache_test\npub fn value() -> String { return "shadow" }\n')
+        diagnostic, timing = map(json.loads, run(command, work, env, expect=1).stdout.splitlines())
+        assert diagnostic["error_count"] > 0, diagnostic
+        assert timing["check_cache_hits"] == 0, timing
+        shadow.unlink()
+
 
 def test_scc_package_planning(work, env):
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
     root = work / "scc-planning"
     write(root / "mod.kova", 'Mod { name: "scc_planning", }\n')
     write(root / "src/main.kova", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
@@ -673,7 +873,10 @@ def test_live_json_field_table(work, env):
 
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
-    env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
+    env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1",
+           "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled"}
+    env.pop("KEEL_GLOBAL_CACHE_DIR", None)
+    env.pop("KOVA_CACHE_DIR", None)
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
@@ -685,6 +888,12 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_incremental_package_cache(work, env)
     test_package_patch_builtin_shadowing(work, env)
     test_package_patch_json_diagnostics(work, env)
+    test_check_without_text_kir(work, env)
+    test_check_diagnostic_parity(work, env)
     test_check_snapshot_cache(work, env)
+    test_check_metadata_cache_key(work, env)
+    test_check_bmeta_companion_mutation(work, env)
+    test_check_runtime_cache_key(work, env)
+    test_check_distribution_shadow_cache_key(work, env)
     test_scc_package_planning(work, env)
     test_live_json_field_table(work, env)

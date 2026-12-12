@@ -55,11 +55,11 @@ def exercise(compiler: Path, root: Path) -> None:
     manifest = workspace / "mod.kova"
     manifest.write_text(MANIFEST, encoding="utf-8")
     (sources / "main.kova").write_text(
-        'package warm_noop\nimport leaf\npub fn main() -> i64 { message(); return 0 }\n',
+        'package warm_noop\nimport leaf\n@io\npub fn main() -> i64 { message(); return 0 }\n',
         encoding="utf-8",
     )
     source = leaf / "leaf.kova"
-    source.write_text('package leaf\npub fn message() { println("one") }\n', encoding="utf-8")
+    source.write_text('package leaf\n@io\npub fn message() { println("one") }\n', encoding="utf-8")
     output = workspace / ("program.exe" if os.name == "nt" else "program")
     cache = root / "cache"
     env = dict(
@@ -75,11 +75,16 @@ def exercise(compiler: Path, root: Path) -> None:
         KEEL_CGU_COUNT="",
         KEEL_NO_CACHE="0",
         KEEL_NOOP_FASTPATH="1",
+        KEEL_VERIFY_MIDEND="0",
         KEEL_BENCH_BUILD="0",
         KEEL_BENCH_COUNTERS_OUT="",
         KEEL_CRASH_OUT="",
         KEEL_DEBUG_FRONTEND="1",
+        KOVA_CACHE_GC_INTERVAL_SECONDS="3600",
     )
+    # Finish initial cache maintenance before comparing filesystem snapshots.
+    cache.mkdir()
+    checked_run([compiler, "cache", "gc"], cwd=workspace, env=env)
 
     last_stderr = ""
 
@@ -180,6 +185,8 @@ def exercise(compiler: Path, root: Path) -> None:
         "wall_ns": timing["total_wall_us"] * 1000,
     }, timing
 
+    # Refresh the original memo if the other timing invocation changed the output stamp.
+    build()
     hit(build())
     executable = output.read_bytes()
     stat = output.stat()
@@ -196,6 +203,7 @@ def exercise(compiler: Path, root: Path) -> None:
              if blob.stat().st_size == len(executable) and blob.read_bytes() == executable]
     assert blobs, "linked executable was not published to the CAS"
     for blob in blobs:
+        blob.chmod(0o600)
         blob.write_bytes(b"corrupt")
     output.unlink()
     miss(build())
@@ -205,6 +213,7 @@ def exercise(compiler: Path, root: Path) -> None:
     bundles = list(cache.glob("cas/std-kbm3-*.kbm3"))
     assert bundles, "stdlib input bundle was not created"
     for bundle in bundles:
+        bundle.chmod(0o600)
         bundle.write_bytes(b"corrupt")
     miss(build())
     hit(build())
@@ -218,7 +227,7 @@ def exercise(compiler: Path, root: Path) -> None:
         checked_run([cc, "-c", native, "-o", native_object])
         (sources / "main.kova").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
-            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            '@io\npub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
         )
         # One linker argument per option, as in the regular driver.
@@ -238,7 +247,7 @@ def exercise(compiler: Path, root: Path) -> None:
         library = root / "marker.lib"
         (sources / "main.kova").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
-            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            '@io\npub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
         )
 

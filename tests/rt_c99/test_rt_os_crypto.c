@@ -2,7 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_os_crypto.h"
 
 #include <signal.h>
@@ -338,6 +340,45 @@ static bool test_hkdf(void) {
                       "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
 }
 
+static bool test_hkdf_max_output(void) {
+    const uint8_t prk[KEEL_SHA256_SIZE] = {0};
+    // With the previous digest and counter, this info gives 56 input bytes
+    // and exercises SHA-256's extra padding block on rounds 2 through 255.
+    static const uint8_t info[] = "HKDF compatibility test";
+    uint8_t output[KEEL_HKDF_SHA256_MAX], final_block[KEEL_SHA256_SIZE];
+    return decode_hex("a2f497cf9297c4d44601dc9caf5f89d1b6dbda615fede0dbeb17c59f5cb3b4f7",
+                      final_block, sizeof(final_block)) &&
+           require(keel_crypto_hkdf_sha256_expand(prk, sizeof(prk), info, sizeof(info) - 1,
+                                                 output, sizeof(output)) == 0 &&
+                   memcmp(output + sizeof(output) - sizeof(final_block), final_block, sizeof(final_block)) == 0,
+                   "HKDF maximum output reaches counter 255");
+}
+
+static bool test_hs256(void) {
+    static const char secret[] = "keel-fixture-secret-0123456789-abcdef";
+    static const char token[] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                                "eyJzdWIiOiJrZWVsIiwiZXhwIjoyMDAsIm5iZiI6MTAwfQ."
+                                "lggKG9f8k9Xt4YIwacWeTpcdvJ6enrxc-wifkkAoIb4";
+    const int64_t token_len = sizeof(token) - 1;
+    const int64_t signature_len = 43;
+    const int64_t input_len = token_len - signature_len - 1;
+    int64_t out = keel_bytes_create_owned(signature_len);
+    if (!require(out != 0, "allocate HS256 signature buffer")) return false;
+    bool signed_ok = keel_crypto_jwt_signature(token, input_len, secret, sizeof(secret) - 1, out) == 0 &&
+                     keel_bytes_len(out) == signature_len &&
+                     memcmp(keel_bytes_data(out), token + input_len + 1, signature_len) == 0;
+    keel_bytes_destroy(out);
+
+    char altered[sizeof(token)];
+    memcpy(altered, token, sizeof(token));
+    altered[token_len - 1] = 'A';
+    return require(signed_ok, "HS256 compatibility signature matches the known token") &&
+           require(keel_crypto_jwt_verify_signature(token, token_len, input_len, secret, sizeof(secret) - 1) == 0,
+                   "HS256 compatibility verifies the known token") &&
+           require(keel_crypto_jwt_verify_signature(altered, token_len, input_len, secret, sizeof(secret) - 1)
+                       == KEEL_CRYPTO_AUTH, "HS256 compatibility rejects a tampered signature");
+}
+
 static bool test_aead(void) {
     // RFC 8439 section 2.8.2.
     static const char plain_hex[] =
@@ -382,7 +423,31 @@ static bool test_aead(void) {
                    "authenticate empty payload and AAD");
 }
 
+static bool test_host_os(void) {
+    const char* path = keel_rt_host_executable();
+    const char* resolved = keel_rt_host_realpath(path);
+    if (!require(*path && *resolved && keel_rt_host_file_size(resolved) > 0,
+                 "resolve the running executable")) return false;
+
+    int64_t view[2] = {17, 29};
+    if (!require(keel_rt_host_frozen_read(resolved, 0, 1, view) == -4 &&
+                 view[0] == 17 && view[1] == 29, "failed frozen read preserves its view"))
+        return false;
+
+    const int64_t bytes = keel_rt_host_file_size(resolved);
+    const int32_t mode = keel_rt_host_frozen_read(resolved, bytes, 1, view);
+    if (!require(mode >= 0 && view[0] != 0 && view[1] == bytes, "read executable snapshot"))
+        return false;
+    keel_rt_host_frozen_release(view[0], view[1], mode);
+
+    const char* const args[] = {resolved, "--host-return-status", NULL};
+    return require(keel_rt_host_spawn_quiet(resolved, "", (uintptr_t)args, keel_rt_host_environ()) == 99,
+                   "quiet spawn returns the child exit status");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) return child_command(argc, argv);
-    return test_signals() && test_process(argv[0]) && test_random() && test_hkdf() && test_aead() ? 0 : 1;
+    bool passed = test_signals() && test_process(argv[0]) && test_host_os() && test_random() && test_hkdf() &&
+                  test_hkdf_max_output() && test_hs256() && test_aead();
+    return passed ? 0 : 1;
 }

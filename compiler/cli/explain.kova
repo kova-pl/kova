@@ -1,0 +1,151 @@
+//! C-Explain (KOV-1317-ext): `kova explain <symbol>` offline L2 `bmeta` white-box cost bill.
+//! Zero runtime overhead: directly reads L2 `bmeta` private implementation summary to explain
+//! stackless coroutine frame bytes, Top-5 cross-suspend live variables, suspend-point `SiteID`s,
+//! and `> 256B` MVS implicit value copies (with blocking alias/bind attribution).
+
+package kova_stage1.cli
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+
+pub const MVS_IMPLICIT_COPY_WARN_BYTES: i64 = 256
+pub const EXPLAIN_TOP_CROSS_SUSPEND_VARS: i64 = 5
+
+pub struct CrossSuspendVarFact {
+    pub var_name: String,
+    pub type_name: String,
+    pub size_bytes: i64,
+    pub crossed_suspend_count: i64,
+}
+
+pub struct SuspendPointSiteFact {
+    pub site_id: u32,
+    pub callee_symbol: String,
+    pub source_line: i64,
+}
+
+pub struct MvsCopyFact {
+    pub site_id: u32,
+    pub value_expr: String,
+    pub type_name: String,
+    pub size_bytes: i64,
+    pub lowering_tier: String,
+    pub blocking_alias_edge: String,
+}
+
+pub struct FnL2BmetaExplainRecord {
+    pub symbol: String,
+    pub l2_digest: String,
+    pub is_stackless: bool,
+    pub stackful_fallback_reason: String,
+    pub stackless_frame_bytes: i64,
+    pub cross_suspend_vars: Vec[CrossSuspendVarFact],
+    pub suspend_sites: Vec[SuspendPointSiteFact],
+    pub mvs_copies: Vec[MvsCopyFact],
+}
+
+pub struct ExplainReport {
+    pub symbol: String,
+    pub carrier_kind: String,
+    pub stackless_frame_bytes: i64,
+    pub top5_cross_suspend_vars: Vec[CrossSuspendVarFact],
+    pub suspend_site_ids: Vec[u32],
+    pub large_mvs_implicit_copies: Vec[MvsCopyFact],
+}
+
+pub fn build_explain_report_from_l2_bmeta(rec: FnL2BmetaExplainRecord) -> ExplainReport {
+    // 1. Select Top-5 cross-suspend variables ordered by descending byte footprint.
+    let top_vars = Vec[CrossSuspendVarFact].new()
+    let used = Vec[bool].new()
+    defer used.destroy()
+    let mut i: i64 = 0
+    while i < rec.cross_suspend_vars.len() {
+        used.push(false)
+        i += 1
+    }
+    let mut picked: i64 = 0
+    while picked < EXPLAIN_TOP_CROSS_SUSPEND_VARS && picked < rec.cross_suspend_vars.len() {
+        let mut best: i64 = -1
+        let mut j: i64 = 0
+        while j < rec.cross_suspend_vars.len() {
+            if !used.index_get(j) {
+                if best < 0 || rec.cross_suspend_vars.index_get(j).size_bytes > rec.cross_suspend_vars.index_get(best).size_bytes {
+                    best = j
+                }
+            }
+            j += 1
+        }
+        if best < 0 { break }
+        used.set(best, true)
+        top_vars.push(rec.cross_suspend_vars.index_get(best))
+        picked += 1
+    }
+
+    // 2. Collect suspend-point SiteIDs.
+    let sites = Vec[u32].new()
+    let mut s: i64 = 0
+    while s < rec.suspend_sites.len() {
+        sites.push(rec.suspend_sites.index_get(s).site_id)
+        s += 1
+    }
+
+    // 3. Filter > 256B unelided MVS implicit value copies (`BaselineCopy`).
+    let large_copies = Vec[MvsCopyFact].new()
+    let mut c: i64 = 0
+    while c < rec.mvs_copies.len() {
+        let cp = rec.mvs_copies.index_get(c)
+        if cp.size_bytes > MVS_IMPLICIT_COPY_WARN_BYTES && cp.lowering_tier == "BaselineCopy" {
+            large_copies.push(cp)
+        }
+        c += 1
+    }
+
+    let carrier = if rec.is_stackless { "stackless" } else if rec.stackful_fallback_reason != "" {
+        "stackful_fallback:" + rec.stackful_fallback_reason
+    } else { "stackful_fallback" }
+    return ExplainReport {
+        symbol: rec.symbol,
+        carrier_kind: carrier,
+        stackless_frame_bytes: if rec.is_stackless { rec.stackless_frame_bytes } else { 0 },
+        top5_cross_suspend_vars: top_vars,
+        suspend_site_ids: sites,
+        large_mvs_implicit_copies: large_copies,
+    }
+}
+
+pub fn format_explain_report_json(rep: ExplainReport) -> String {
+    let ExplainReport { symbol, carrier_kind, stackless_frame_bytes, top5_cross_suspend_vars,
+        suspend_site_ids, large_mvs_implicit_copies } = move rep
+    defer { top5_cross_suspend_vars.destroy(); suspend_site_ids.destroy(); large_mvs_implicit_copies.destroy() }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.explain.v1")
+    json.field_str("symbol", symbol)
+    json.field_str("carrier", carrier_kind)
+    json.field_i64("stackless_frame_bytes", stackless_frame_bytes)
+    json.begin_field_array("top5_cross_suspend_vars")
+    for v in top5_cross_suspend_vars {
+        json.begin_object()
+        json.field_str("name", v.var_name)
+        json.field_str("type", v.type_name)
+        json.field_i64("bytes", v.size_bytes)
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_array("suspend_site_ids")
+    for site in suspend_site_ids { json.elem_i64(builtin.to[i64](site)) }
+    json.end_array()
+    json.begin_field_array("mvs_implicit_copies_over_256b")
+    for copy in large_mvs_implicit_copies {
+        json.begin_object()
+        json.field_i64("site_id", builtin.to[i64](copy.site_id))
+        json.field_str("type", copy.type_name)
+        json.field_i64("bytes", copy.size_bytes)
+        json.field_str("blocked_by", copy.blocking_alias_edge)
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}

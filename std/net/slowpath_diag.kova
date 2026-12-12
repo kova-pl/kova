@@ -1,0 +1,93 @@
+//! S-NetSlow (KOV-1323-ext): Error-slowpath-only TCP diagnostic capture (`getsockopt(SOL_TCP, TCP_INFO)`)
+//! correlated with `conn_idle_ms` and `reuse_count`.
+//! Fast-path invariant: normal `send`/`recv` execute 0 extra syscalls (0.0% throughput delta).
+//! Slow-path only (~1-2 us on timeout / unexpected EOF / `ECONNRESET` / `EADDRNOTAVAIL`) disambiguates:
+//!   - Keep-Alive reuse colliding with peer's delayed `FIN` (Istio `503 UC` class),
+//!   - Local ephemeral source-port exhaustion (`EADDRNOTAVAIL`),
+//!   - True remote packet loss / RTO retransmission timeout.
+
+package std.net
+
+pub const NET_DIAG_TRIGGER_CONNECT_TIMEOUT: u32 = 1
+pub const NET_DIAG_TRIGGER_UNEXPECTED_EOF: u32 = 2
+pub const NET_DIAG_TRIGGER_ECONNRESET: u32 = 3
+pub const NET_DIAG_TRIGGER_EADDRNOTAVAIL: u32 = 4
+pub const NET_DIAG_TRIGGER_IO_TIMEOUT: u32 = 5
+
+pub const NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE: u32 = 10
+pub const NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED: u32 = 11
+pub const NET_DIAG_CLASS_REMOTE_LOSS_OR_RTO: u32 = 12
+pub const NET_DIAG_CLASS_IDLE_HALF_OPEN_TIMEOUT: u32 = 13
+pub const NET_DIAG_CLASS_OTHER_SOCKET_ERR: u32 = 14
+
+@repr(.c)
+pub struct TcpSlowpathInfo {
+    pub trigger_kind: u32,
+    pub os_errno: i32,
+    pub conn_idle_ms: u64,
+    pub reuse_count: u64,
+    pub tcp_state: u32,
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    pub snd_cwnd: u32,
+    pub total_retrans: u32,
+    pub lost_packets: u32,
+    pub local_port: u32,
+    pub classification: u32,
+}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_net_read_tcp_slowpath_info(
+    fd: i64,
+    trigger_kind: u32,
+    os_errno: i32,
+    conn_idle_ms: u64,
+    reuse_count: u64,
+) -> TcpSlowpathInfo
+
+@no_alloc
+@no_suspend
+pub fn classify_tcp_slowpath_evidence(info: TcpSlowpathInfo) -> u32 {
+    // 1. Ephemeral source-port exhaustion (`EADDRNOTAVAIL` == 99 on Linux).
+    if info.trigger_kind == NET_DIAG_TRIGGER_EADDRNOTAVAIL || info.os_errno == 99 {
+        return NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED
+    }
+    // 2. Reused Keep-Alive connection hitting immediate EOF / ECONNRESET with 0 retransmissions -> peer delayed FIN race (Istio 503 UC).
+    if info.reuse_count > 0 &&
+        (info.trigger_kind == NET_DIAG_TRIGGER_UNEXPECTED_EOF ||
+         info.trigger_kind == NET_DIAG_TRIGGER_ECONNRESET ||
+         info.os_errno == 104) &&
+        info.total_retrans == 0 {
+        return NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE
+    }
+    // 3. True network packet loss / RTO retransmission stall.
+    if info.total_retrans > 0 || info.lost_packets > 0 {
+        return NET_DIAG_CLASS_REMOTE_LOSS_OR_RTO
+    }
+    // 4. Long-idle half-open timeout (NAT / stateful firewall silent drop).
+    if info.conn_idle_ms > 0 &&
+        (info.trigger_kind == NET_DIAG_TRIGGER_CONNECT_TIMEOUT ||
+         info.trigger_kind == NET_DIAG_TRIGGER_IO_TIMEOUT) {
+        return NET_DIAG_CLASS_IDLE_HALF_OPEN_TIMEOUT
+    }
+    return NET_DIAG_CLASS_OTHER_SOCKET_ERR
+}
+
+// Invoked strictly on the error slow path (never on successful `send`/`recv`).
+@cold
+@no_alloc
+@no_suspend
+pub fn capture_tcp_slowpath_diag(
+    fd: i64,
+    trigger_kind: u32,
+    os_errno: i32,
+    conn_idle_ms: u64,
+    reuse_count: u64,
+) -> TcpSlowpathInfo {
+    let mut info = unsafe {
+        keel_net_read_tcp_slowpath_info(fd, trigger_kind, os_errno, conn_idle_ms, reuse_count)
+    }
+    info.classification = classify_tcp_slowpath_evidence(info)
+    return info
+}

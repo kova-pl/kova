@@ -8,9 +8,10 @@ writer progress without giving up concurrent readers.
 import std.sync.rwlock.{RwLock}
 
 let lock = RwLock[i64].create(0)
+defer lock.destroy()
 let writer = try lock.write()
-using let guard = move writer
-guard.set(42)
+defer writer.destroy()
+writer.set(42)
 ```
 
 ## Admission and fairness
@@ -45,12 +46,13 @@ access into shared access.
 ## Linear guards
 
 `ReadGuard`, `WriteGuard`, and `UpgradableReadGuard` are `@unique`. They cannot
-be copied; transfer them with `move`. Release each guard exactly once with
-`destroy`/`release`, or bind it with `using` for lexical cleanup:
+be copied. Transfer them with `move` and call `destroy` or `release` once.
+Use `defer` for cleanup at scope exit.
 
 ```keel
 {
-    using let guard = try lock.read()
+    let guard = try lock.read()
+    defer guard.destroy()
     assert_eq(guard.get(), 42)
 }
 ```

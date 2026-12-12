@@ -1,0 +1,373 @@
+//! Structural inspection of Z3 proof transcripts.
+//! Accepts an unsat-prefixed transcript with a balanced proof expression,
+//! recognized rule markers, and a `false` marker. Records a rule census and
+//! digest of the proof expression. Independent replay would also need to
+//! validate each inference and bind the asserted premises to the original goal.
+
+package kova_verify
+
+import std.fmt.{fmt_i64}
+import json_ast.{
+    fnv1a_64_hex, str_byte, str_contains, str_has_prefix, str_sub, str_trim,
+}
+
+pub struct SolverProofTranscript {
+    pub parsed: bool,
+    pub reason: String,
+    pub step_count: i64,
+    pub asserted_count: i64,
+    pub cert_digest: String,
+}
+
+fn match_at(s: String, pos: i64, needle: String) -> bool {
+    if pos + needle.len() > s.len() { return false }
+    let mut j = 0
+    while j < needle.len() {
+        if str_byte(s, pos + j) != str_byte(needle, j) { return false }
+        j += 1
+    }
+    return true
+}
+
+fn find_substr_index(haystack: String, needle: String) -> i64 {
+    if needle.len() == 0 || needle.len() > haystack.len() { return -1 }
+    let limit = haystack.len() - needle.len()
+    let mut i = 0
+    while i <= limit {
+        if match_at(haystack, i, needle) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn is_ws(b: i64) -> bool {
+    return b == 32 || b == 10 || b == 13 || b == 9
+}
+
+fn skip_ws(s: String, mut pos: i64) -> i64 {
+    while pos < s.len() && is_ws(str_byte(s, pos)) {
+        pos += 1
+    }
+    return pos
+}
+
+fn read_head_symbol(s: String, open_paren_pos: i64) -> String {
+    let start = skip_ws(s, open_paren_pos + 1)
+    let mut cur = start
+    while cur < s.len() {
+        let b = str_byte(s, cur)
+        if is_ws(b) || b == 40 || b == 41 {
+            break
+        }
+        cur += 1
+    }
+    return str_sub(s, start, cur)
+}
+
+fn is_recognized_proof_rule(sym: String) -> bool {
+    if sym == "asserted" || sym == "mp" || sym == "mp~" || sym == "unit-resolution" || sym == "hyper-resolve" {
+        return true
+    }
+    if sym == "rewrite" || sym == "rewrite*" || sym == "monotonicity" || sym == "trans" || sym == "trans*" || sym == "symm" || sym == "refl" {
+        return true
+    }
+    if sym == "and-elim" || sym == "not-or-elim" || sym == "iff-true" || sym == "iff-false" || sym == "iff~" || sym == "commutativity" {
+        return true
+    }
+    if sym == "def-axiom" || sym == "intro-def" || sym == "apply-def" || sym == "def-intro" || sym == "hypothesis" {
+        return true
+    }
+    if sym == "lemma" || sym == "th-lemma" || sym == "quant-inst" || sym == "quant-intro" || sym == "sk" || sym == "bind" {
+        return true
+    }
+    if sym == "nnf-pos" || sym == "nnf-neg" || sym == "pull-quant" || sym == "push-quant" || sym == "elim-unused" || sym == "der" || sym == "distribute" {
+        return true
+    }
+    return false
+}
+
+fn is_forbidden_hole_rule(sym: String) -> bool {
+    return sym == "sorry" || sym == "admit" || sym == "trust" || sym == "error"
+}
+
+fn verify_root_derivation_head(s: String, proof_pos: i64, end_pos: i64) -> Result[void, String] {
+    let mut p = skip_ws(s, proof_pos + 6)
+    if p >= end_pos || str_byte(s, p) != 40 {
+        return Err("root (proof ...) body must start with a derivation application")
+    }
+    let head = read_head_symbol(s, p)
+    if is_forbidden_hole_rule(head) {
+        return Err("root derivation uses forbidden hole rule: " + head)
+    }
+    if head == "let" {
+        let b_open = skip_ws(s, p + 4)
+        if b_open >= end_pos || str_byte(s, b_open) != 40 {
+            return Err("malformed (let ...) bindings in proof DAG")
+        }
+        let first_bind = skip_ws(s, b_open + 1)
+        if first_bind >= end_pos || str_byte(s, first_bind) != 40 {
+            return Err("empty (let ()) bindings in proof DAG")
+        }
+        let sym_start = skip_ws(s, first_bind + 1)
+        let mut sym_end = sym_start
+        while sym_end < end_pos && !is_ws(str_byte(s, sym_end)) && str_byte(s, sym_end) != 40 && str_byte(s, sym_end) != 41 {
+            sym_end += 1
+        }
+        let bind_sym = str_sub(s, sym_start, sym_end)
+        let is_term_let = bind_sym.len() > 0 && (str_byte(bind_sym, 0) == 36 || str_byte(bind_sym, 0) == 63)
+        let rhs_pos = skip_ws(s, sym_end)
+        if rhs_pos < end_pos && str_byte(s, rhs_pos) == 40 {
+            let rhs_head = read_head_symbol(s, rhs_pos)
+            if is_forbidden_hole_rule(rhs_head) {
+                return Err("let-bound proof node uses forbidden hole rule: " + rhs_head)
+            }
+            if !is_term_let && rhs_head != "let" && !is_recognized_proof_rule(rhs_head) {
+                return Err("unrecognized inference rule in proof DAG binding: " + rhs_head)
+            }
+        }
+        return Ok(void)
+    }
+    if !is_recognized_proof_rule(head) {
+        return Err("unrecognized root inference rule: " + head)
+    }
+    return Ok(void)
+}
+
+fn hex_u64_fixed16(mut v: u64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    let mut k = 0
+    while k < 16 {
+        let nib = builtin.bitcast[i64](v & 15)
+        out = str_sub(digits, nib, nib + 1) + out
+        v = v >> 4
+        k += 1
+    }
+    return out
+}
+
+/// Checks the shape of a Z3 `(check-sat)\n(get-proof)` stdout transcript.
+pub fn parse_z3_proof_transcript(raw_output: String) -> SolverProofTranscript {
+    let trimmed = str_trim(raw_output)
+    if trimmed.len() == 0 {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "empty solver proof output",
+            step_count: 0,
+            asserted_count: 0,
+            cert_digest: "",
+        }
+    }
+    if !str_has_prefix(trimmed, "unsat") {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "proof output does not begin with unsat",
+            step_count: 0,
+            asserted_count: 0,
+            cert_digest: "",
+        }
+    }
+    let proof_pos = find_substr_index(trimmed, "(proof")
+    if proof_pos < 0 {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "missing (proof ...) S-expression root",
+            step_count: 0,
+            asserted_count: 0,
+            cert_digest: "",
+        }
+    }
+    let header = str_sub(trimmed, 0, proof_pos)
+    if str_contains(header, "(error") || str_contains(header, "sorry") || str_contains(header, "admit") || str_contains(header, "trust") {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "proof header contains error or unproven hole (sorry/admit/trust)",
+            step_count: 0,
+            asserted_count: 0,
+            cert_digest: "",
+        }
+    }
+
+    // Single-pass O(N) parenthesis balance + inference-rule census + full-DAG rolling 64-bit FNV-1a digest
+    let mut fnv_hash: u64 = 14695981039346656037
+    let fnv_prime: u64 = 1099511628211
+    let mut depth: i64 = 0
+    let mut in_str = false
+    let mut in_bar = false
+    let mut end_pos: i64 = -1
+    let mut asserted_cnt: i64 = 0
+    let mut let_cnt: i64 = 0
+    let mut steps: i64 = 0
+    let mut saw_false_close = false
+    let mut i = proof_pos
+    while i < trimmed.len() {
+        let b = str_byte(trimmed, i)
+        fnv_hash = (fnv_hash ^ builtin.bitcast[u64](b)).wrapping_mul(fnv_prime)
+        if in_str {
+            if b == 92 && i + 1 < trimmed.len() {
+                let b2 = str_byte(trimmed, i + 1)
+                fnv_hash = (fnv_hash ^ builtin.bitcast[u64](b2)).wrapping_mul(fnv_prime)
+                i += 2
+                continue
+            }
+            if b == 34 { in_str = false }
+        } else if in_bar {
+            if b == 124 { in_bar = false }
+        } else {
+            if b == 34 {
+                in_str = true
+            } else if b == 124 {
+                in_bar = true
+            } else if b == 40 {
+                depth += 1
+                if i + 2 < trimmed.len() {
+                    let nb = str_byte(trimmed, i + 1)
+                    if nb == 97 {
+                        if match_at(trimmed, i, "(asserted ") {
+                            asserted_cnt += 1
+                            steps += 1
+                        } else if match_at(trimmed, i, "(and-elim ") || match_at(trimmed, i, "(apply-def ") {
+                            steps += 1
+                        } else if match_at(trimmed, i, "(admit") {
+                            return SolverProofTranscript {
+                                parsed: false,
+                                reason: "proof DAG contains unproven (admit)",
+                                step_count: steps,
+                                asserted_count: asserted_cnt,
+                                cert_digest: "",
+                            }
+                        }
+                    } else if nb == 117 {
+                        if match_at(trimmed, i, "(unit-resolution ") { steps += 1 }
+                    } else if nb == 109 {
+                        if match_at(trimmed, i, "(mp ") || match_at(trimmed, i, "(mp~ ") || match_at(trimmed, i, "(monotonicity ") { steps += 1 }
+                    } else if nb == 114 {
+                        if match_at(trimmed, i, "(rewrite ") || match_at(trimmed, i, "(rewrite* ") || match_at(trimmed, i, "(refl ") { steps += 1 }
+                    } else if nb == 108 {
+                        if match_at(trimmed, i, "(lemma ") { steps += 1 }
+                        if match_at(trimmed, i, "(let ") || match_at(trimmed, i, "(let\n") { let_cnt += 1 }
+                    } else if nb == 116 {
+                        if match_at(trimmed, i, "(trans ") || match_at(trimmed, i, "(trans* ") || match_at(trimmed, i, "(th-lemma ") { steps += 1 }
+                        if match_at(trimmed, i, "(trust") {
+                            return SolverProofTranscript {
+                                parsed: false,
+                                reason: "proof DAG contains unproven (trust)",
+                                step_count: steps,
+                                asserted_count: asserted_cnt,
+                                cert_digest: "",
+                            }
+                        }
+                    } else if nb == 115 {
+                        if match_at(trimmed, i, "(symm ") || match_at(trimmed, i, "(sk ") { steps += 1 }
+                        if match_at(trimmed, i, "(sorry") {
+                            return SolverProofTranscript {
+                                parsed: false,
+                                reason: "proof DAG contains unproven (sorry)",
+                                step_count: steps,
+                                asserted_count: asserted_cnt,
+                                cert_digest: "",
+                            }
+                        }
+                    } else if nb == 113 {
+                        if match_at(trimmed, i, "(quant-inst ") || match_at(trimmed, i, "(quant-intro ") { steps += 1 }
+                    } else if nb == 101 {
+                        if match_at(trimmed, i, "(elim-unused ") { steps += 1 }
+                        if match_at(trimmed, i, "(error") {
+                            return SolverProofTranscript {
+                                parsed: false,
+                                reason: "proof DAG contains solver (error)",
+                                step_count: steps,
+                                asserted_count: asserted_cnt,
+                                cert_digest: "",
+                            }
+                        }
+                    } else if nb == 110 {
+                        if match_at(trimmed, i, "(not-or-elim ") || match_at(trimmed, i, "(nnf-pos ") || match_at(trimmed, i, "(nnf-neg ") { steps += 1 }
+                    } else if nb == 100 {
+                        if match_at(trimmed, i, "(def-axiom ") || match_at(trimmed, i, "(def-intro ") || match_at(trimmed, i, "(distribute ") || match_at(trimmed, i, "(der ") { steps += 1 }
+                    } else if nb == 105 {
+                        if match_at(trimmed, i, "(iff-true ") || match_at(trimmed, i, "(iff-false ") || match_at(trimmed, i, "(iff~ ") || match_at(trimmed, i, "(intro-def ") { steps += 1 }
+                    } else if nb == 99 {
+                        if match_at(trimmed, i, "(commutativity ") { steps += 1 }
+                    } else if nb == 104 {
+                        if match_at(trimmed, i, "(hypothesis ") || match_at(trimmed, i, "(hyper-resolve ") { steps += 1 }
+                    } else if nb == 112 {
+                        if match_at(trimmed, i, "(pull-quant ") || match_at(trimmed, i, "(push-quant ") { steps += 1 }
+                    } else if nb == 98 {
+                        if match_at(trimmed, i, "(bind ") { steps += 1 }
+                    }
+                }
+            } else if b == 41 {
+                if !saw_false_close && i >= 6 && match_at(trimmed, i - 6, " false)") {
+                    saw_false_close = true
+                }
+                depth -= 1
+                if depth == 0 {
+                    end_pos = i + 1
+                    break
+                }
+                if depth < 0 {
+                    return SolverProofTranscript {
+                        parsed: false,
+                        reason: "unbalanced closing parenthesis in proof DAG",
+                        step_count: steps,
+                        asserted_count: asserted_cnt,
+                        cert_digest: "",
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if depth != 0 || end_pos < 0 {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "truncated or unbalanced (proof ...) S-expression",
+            step_count: steps,
+            asserted_count: asserted_cnt,
+            cert_digest: "",
+        }
+    }
+
+    if let Err(root_err) = verify_root_derivation_head(trimmed, proof_pos, end_pos) {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: root_err,
+            step_count: steps,
+            asserted_count: asserted_cnt,
+            cert_digest: "",
+        }
+    }
+
+    if !saw_false_close {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "proof expression lacks a `false` marker",
+            step_count: steps,
+            asserted_count: asserted_cnt,
+            cert_digest: "",
+        }
+    }
+
+    if steps <= 0 {
+        return SolverProofTranscript {
+            parsed: false,
+            reason: "proof DAG contains zero recognized inference steps",
+            step_count: 0,
+            asserted_count: asserted_cnt,
+            cert_digest: "",
+        }
+    }
+
+    let proof_len = end_pos - proof_pos
+    let full_dag_hex = hex_u64_fixed16(fnv_hash)
+    let digest = fnv1a_64_hex("kova.proof_kernel.v2|" + fmt_i64(proof_len) + "|" + fmt_i64(steps) + "|" + fmt_i64(let_cnt) + "|" + fmt_i64(asserted_cnt) + "|" + full_dag_hex)
+    return SolverProofTranscript {
+        parsed: true,
+        reason: "ok",
+        step_count: steps,
+        asserted_count: asserted_cnt,
+        cert_digest: digest,
+    }
+}

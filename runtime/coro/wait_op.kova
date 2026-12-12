@@ -1,0 +1,169 @@
+// One completion wins the carrier wait under the operation gate. Wake
+// delivery happens after the gate is released, once the result is visible.
+package rt.sync.wait_op
+
+import rt.atomic.{atomic_store_u32}
+
+const IDLE: i32 = 1
+const PARKED: i32 = 2
+const COMPLETED: i32 = 3
+const TIMED_OUT: i32 = 4
+const CANCELED: i32 = 5
+
+const WAIT_PENDING: i32 = 0
+const WAIT_COMPLETED: i32 = 1
+const WAIT_CANCELED: i32 = 2
+const WAIT_TIMED_OUT: i32 = 3
+const WAIT_CLOSED: i32 = 4
+const NO_ARM: usize = 18446744073709551615
+
+const CORE: usize = 8
+const TOKEN: usize = 48
+const OUTCOME: usize = 56
+const ARM: usize = 64
+const RESULT: usize = 72
+const WAKER: usize = 80
+const USER: usize = 96
+
+@repr(.c)
+struct Wake { target: usize, ops: usize }
+
+extern "C" fn keel_wait_next_token() -> u64
+extern "C" fn keel_wait_core_init(core: usize, generation: u64, token: u64, operation: u64) -> bool
+extern "C" fn keel_wait_core_state(core: usize, generation: u64, token: u64, operation: u64) -> i32
+extern "C" fn keel_wait_core_park(core: usize, generation: u64, token: u64, operation: u64) -> i32
+extern "C" fn keel_wait_core_settle(core: usize, generation: u64, token: u64, operation: u64, terminal: i32) -> i32
+extern "C" fn keel_coro_arm_waker() -> Wake
+extern "C" fn keel_coro_disarm_waker(wake: Wake)
+extern "C" fn keel_coro_park_with_waker(wake: Wake, deadline: u64) -> bool
+extern "C" fn keel_coro_park_interruptible(wake: Wake, deadline: u64) -> bool
+extern "C" fn keel_waker_retain(wake: Wake)
+extern "C" fn keel_waker_release(wake: Wake)
+extern "C" fn keel_waker_wake(wake: Wake)
+extern "C" fn keel_sched_obs_begin_resource_wait(kind: u16, resource: usize) -> bool
+extern "C" fn keel_sched_obs_end_resource_wait()
+extern "C" fn keel_task_interruptible_exec() -> usize
+extern "C" fn keel_task_exec_canceled(task: usize) -> bool
+extern "C" fn kova_wait_obs_park(token: u64)
+extern "C" fn kova_wait_op_lock(op: usize)
+extern "C" fn kova_wait_op_unlock(op: usize)
+extern "C" fn kova_wait_op_trap(initializing: bool)
+
+fn get[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
+}
+
+fn put[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
+}
+
+@export("keel_wait_op_reset")
+fn wait_reset(op: usize) {
+    atomic_store_u32(op, 0, .Relaxed)
+    let mut word: usize = CORE
+    while word < TOKEN {
+        put[u64](op + word, 0)
+        word += sizeof[u64]() as usize
+    }
+    let token = unsafe { keel_wait_next_token() }
+    put[u64](op + TOKEN, token)
+    if !unsafe { keel_wait_core_init(op + CORE, 0, token, 0) } {
+        unsafe { kova_wait_op_trap(true) }
+    }
+    put[i32](op + OUTCOME, WAIT_COMPLETED)
+    put[usize](op + ARM, NO_ARM)
+    put[usize](op + RESULT, 0)
+    put[usize](op + USER, 0)
+}
+
+@export("keel_wait_op_init")
+fn wait_init(op: usize) -> bool {
+    wait_reset(op)
+    let wake = unsafe { keel_coro_arm_waker() }
+    put[Wake](op + WAKER, wake)
+    return wake.target != 0
+}
+
+@export("keel_wait_op_destroy")
+fn wait_destroy(op: usize) {
+    let wake = get[Wake](op + WAKER)
+    unsafe {
+        keel_coro_disarm_waker(wake)
+        keel_waker_release(wake)
+    }
+    atomic_store_u32(op, 0, .Relaxed)
+}
+
+@export("keel_wait_op_begin_park")
+fn begin_park(op: usize) -> bool {
+    let token = get[u64](op + TOKEN)
+    if unsafe { keel_wait_core_park(op + CORE, 0, token, 0) } != PARKED { return false }
+    unsafe { kova_wait_obs_park(token) }
+    return true
+}
+
+@export("keel_wait_op_outcome")
+fn wait_outcome(op: usize) -> i32 {
+    let state = unsafe { keel_wait_core_state(op + CORE, 0, get[u64](op + TOKEN), 0) }
+    if state == IDLE || state == PARKED { return WAIT_PENDING }
+    if state == COMPLETED { return get[i32](op + OUTCOME) }
+    if state == TIMED_OUT { return WAIT_TIMED_OUT }
+    if state == CANCELED { return WAIT_CANCELED }
+    unsafe { kova_wait_op_trap(false) }
+    return WAIT_CLOSED
+}
+
+@export("keel_wait_op_park_resource")
+fn park_resource(op: usize, deadline: u64, interruptible: bool, kind: u16, resource: usize) -> i32 {
+    let parking = begin_park(op)
+    let observed = parking && kind != 0 && unsafe { keel_sched_obs_begin_resource_wait(kind, resource) }
+    let task: usize = if parking && interruptible { unsafe { keel_task_interruptible_exec() } } else { 0 }
+    let notified = parking && unsafe {
+        if interruptible { keel_coro_park_interruptible(get[Wake](op + WAKER), deadline) }
+        else { keel_coro_park_with_waker(get[Wake](op + WAKER), deadline) }
+    }
+    // A notification may settle the arm before the carrier switches out.
+    if observed { unsafe { keel_sched_obs_end_resource_wait() } }
+    unsafe { kova_wait_op_lock(op) }
+    if parking && !notified {
+        let terminal = if unsafe { keel_task_exec_canceled(task) } { CANCELED } else { TIMED_OUT }
+        unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) }
+    }
+    let outcome = wait_outcome(op)
+    unsafe { kova_wait_op_unlock(op) }
+    return outcome
+}
+
+@export("keel_wait_op_park")
+fn wait_park(op: usize, deadline: u64) -> i32 {
+    return park_resource(op, deadline, true, 0, 0)
+}
+
+@export("keel_wait_op_claim_locked")
+fn claim_locked(op: usize, outcome: i32, arm: usize, result: usize) -> Wake {
+    if outcome == WAIT_PENDING { return Wake { target: 0, ops: 0 } }
+    let terminal = if outcome == WAIT_CANCELED { CANCELED }
+        else if outcome == WAIT_TIMED_OUT { TIMED_OUT }
+        else { COMPLETED }
+    if unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) } == 0 {
+        return Wake { target: 0, ops: 0 }
+    }
+    put[usize](op + ARM, arm)
+    put[usize](op + RESULT, result)
+    if terminal == COMPLETED { put[i32](op + OUTCOME, outcome) }
+    let wake = get[Wake](op + WAKER)
+    unsafe { keel_waker_retain(wake) }
+    return wake
+}
+
+@export("keel_wait_op_try_complete")
+fn try_complete(op: usize, outcome: i32, arm: usize, result: usize) -> bool {
+    unsafe { kova_wait_op_lock(op) }
+    let wake = claim_locked(op, outcome, arm, result)
+    unsafe {
+        kova_wait_op_unlock(op)
+        keel_waker_wake(wake)
+        keel_waker_release(wake)
+    }
+    return wake.target != 0
+}

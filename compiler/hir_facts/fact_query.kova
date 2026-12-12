@@ -2,6 +2,14 @@ package kova_stage1
 
 import hir
 import hir_cfg
+import stage1.hir_facts.fact_contract.{
+    AccessKeepaliveFact, AccessModalityKind, CanonicalPlaceIntervalFact, FnEffectCostFact,
+    HirFunctionFacts, HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
+    StableLocalIdentity, StorageStrategyKind, TypeCapabilityFlagsV2,
+    FACT_ANY_BIT_PATTERN, FACT_BITWISE_COPY, FACT_EVACUABLE, FACT_HAS_INVARIANT_SEAL,
+    FACT_NO_UNINIT_PADDING, FACT_SEND_ACROSS_TASK, FACT_UNIQUE_LINEAR,
+    FACT_CLEANUP_CANCEL, FACT_CLEANUP_ERROR, FACT_CLEANUP_NORMAL,
+}
 import std.collections
 
 // Read-only consumer query facade over stage1 HirModule + HirCfg (KOV-324).
@@ -55,4 +63,187 @@ fn query_cfg_cleanup_op_count(cfg: HirCfg) -> i64 {
         b += 1
     }
     return total
+}
+
+fn hir_fact_scalar(kind: i64) -> bool {
+    return (kind >= HIR_TY_I64 && kind <= HIR_TY_BOOL) ||
+        (kind >= HIR_TY_I8 && kind <= HIR_TY_U128)
+}
+
+fn hir_query_value_facts(ty: HirType) -> HirValueFacts {
+    let mut out = HirValueFacts {}
+    if ty.ref_kind != HIR_REF_NONE {
+        if ty.ref_kind == HIR_REF_MUT {
+            out.storage = StorageStrategyKind.IslandHeap
+            out.modality = AccessKeepaliveFact {
+                access: AccessModalityKind.IslandScoped, keepalive: KeepaliveKind.IslandActivation,
+            }
+        } else if ty.ref_kind == HIR_REF_FROZEN {
+            out.modality = AccessKeepaliveFact { access: AccessModalityKind.FrozenImmutable }
+        }
+        out.capabilities.known = FACT_EVACUABLE | FACT_SEND_ACROSS_TASK
+        return out
+    }
+    if hir_fact_scalar(ty.kind) {
+        let any_bits = ty.kind != HIR_TY_BOOL && ty.kind != HIR_TY_CHAR
+        let padding = if ty.kind == HIR_TY_BOOL { 0 } else { FACT_NO_UNINIT_PADDING }
+        let bit_flags = padding | (if any_bits { FACT_ANY_BIT_PATTERN } else { 0 })
+        out.capabilities = TypeCapabilityFlagsV2 {
+            known: (127 - FACT_NO_UNINIT_PADDING) | padding,
+            flags: FACT_BITWISE_COPY | FACT_EVACUABLE | FACT_SEND_ACROSS_TASK | bit_flags,
+        }
+        out.storage = StorageStrategyKind.StackOrValue
+    }
+    if ty.is_unique || ty.kind == HIR_TY_UNIQUE {
+        out.capabilities.known |= FACT_UNIQUE_LINEAR
+        out.capabilities.flags |= FACT_UNIQUE_LINEAR
+    }
+    if ty.is_evacuable {
+        out.capabilities.known |= FACT_EVACUABLE
+        out.capabilities.flags |= FACT_EVACUABLE
+    }
+    if ty.has_invariant_seal {
+        out.capabilities.known |= FACT_HAS_INVARIANT_SEAL
+        out.capabilities.flags |= FACT_HAS_INVARIANT_SEAL
+    }
+    if ty.is_arena_allocated { out.storage = StorageStrategyKind.ArenaBulk }
+    if ty.kind == HIR_TY_ARRAY {
+        out.storage = StorageStrategyKind.StackOrValue
+        if ty.array_len >= 0 { out.lifecycle.initialized_prefix = Some(ty.array_len) }
+    }
+    if ty.has_frozen_backing {
+        if ty.kind == HIR_TY_BYTES { out.storage = StorageStrategyKind.IndependentBlock }
+        out.modality = AccessKeepaliveFact {
+            access: AccessModalityKind.FrozenImmutable, keepalive: KeepaliveKind.SharedFrozenBlock,
+        }
+        out.layout.frozen_backing = true
+        out.lifecycle.frozen = Some(true)
+    }
+    out.layout.repr_c = Some(ty.repr_c)
+    return out
+}
+
+// Use the existing CFG projection walk. A dynamic index, an unknown extent
+// or a different root cannot be upgraded to a constant interval.
+fn hir_query_place_interval(hir: HirModule, expr: HirExprId, binding: HirBindingId,
+                            root: StableLocalIdentity) -> Option[CanonicalPlaceIntervalFact] {
+    if expr.slot < 0 || expr.slot >= hir.exprs.len() || root.owner_item_key == "" { return None }
+    if binding.slot < 0 || hir_place_root(hir, expr).slot != binding.slot { return None }
+    let path = Vec[HirExprId].new()
+    defer path.destroy()
+    hir_cfg_place_path(hir, expr, path)
+    let mut field_path = ""
+    let mut lo = 0
+    let mut base = expr
+    for i in 0..path.len() {
+        base = path.index_get(i)
+        let node = hir.exprs.index_get(base.slot)
+        if node.kind == HIR_EXPR_FIELD {
+            field_path = field_path + "." + node.text
+        } else {
+            if i != path.len() - 1 || node.right.slot < 0 { return None }
+            let index = hir.exprs.index_get(node.right.slot)
+            if index.kind != HIR_EXPR_INT { return None }
+            lo = index.number
+            base = node.operand
+        }
+    }
+    let ty = hir_get_type(hir.types, hir.exprs.index_get(base.slot).type_id)
+    if ty.kind != HIR_TY_ARRAY || ty.ref_kind != HIR_REF_NONE || lo < 0 || lo >= ty.array_len { return None }
+    let hi = if base.slot == expr.slot { ty.array_len } else { lo + 1 }
+    return Some(CanonicalPlaceIntervalFact { root: root, field_path: field_path, lo: lo, hi: hi })
+}
+
+// ABI roots use the same typed place query as projections. The published
+// identity is the declaration key and parameter ordinal.
+fn hir_query_parameter_interval(types: HirTypeTable, ty: HirTypeId,
+                                root: StableLocalIdentity) -> Option[CanonicalPlaceIntervalFact] {
+    let hir = hir_module_with_types(root.owner_item_key, types)
+    let id = hir_add_fn(hir, "", ty)
+    let func = hir.functions.index_get(id.slot)
+    let binding = hir_add_binding(func, HirBinding { name: root.debug_name, type_id: ty, span_pos: -1, is_param: true })
+    let value = hir_var(hir, func, binding, -1)
+    let interval = hir_query_place_interval(hir, value, binding, root)
+    let expr = hir.exprs.index_get(value.slot)
+    let args = expr.args
+    let fields = expr.arg_fields
+    let params = expr.param_types
+    let bindings = func.bindings
+    let bodies = hir.bodies
+    let body = bodies.index_get(func.body.slot).stmts
+    let functions = hir.functions
+    let exprs = hir.exprs
+    let stmts = hir.stmts
+    let islands = hir.islands
+    args.destroy()
+    fields.destroy()
+    params.destroy()
+    bindings.destroy()
+    body.destroy()
+    bodies.destroy()
+    functions.destroy()
+    exprs.destroy()
+    stmts.destroy()
+    islands.destroy()
+    return interval
+}
+
+fn hir_query_decl_effect_cost(guarantees: i64, scoped_mut_mask: i64) -> FnEffectCostFact {
+    return FnEffectCostFact {
+        allocation_upper_bound: if guarantees & 2 != 0 { Some(0) } else { None },
+        may_suspend: if guarantees & 1 != 0 { Some(false) } else { None },
+        scoped_mut_mask: if scoped_mut_mask >= 0 { Some(scoped_mut_mask) } else { None },
+    }
+}
+
+// The projected indices are constant, in-bounds reads of a by-value array.
+// Their HIR has no calls, writes, allocation or unchecked subexpressions.
+fn hir_query_index_pair_effects(hir: HirModule, left: HirExprId, right: HirExprId,
+                                lhs: CanonicalPlaceIntervalFact, rhs: CanonicalPlaceIntervalFact) -> FnEffectCostFact {
+    if !hir_proven_array_read(hir, left, lhs) || !hir_proven_array_read(hir, right, rhs) {
+        return FnEffectCostFact {}
+    }
+    return FnEffectCostFact { allocation_upper_bound: Some(0), may_suspend: Some(false), trap_free: true }
+}
+
+fn hir_proven_array_read(hir: HirModule, id: HirExprId, interval: CanonicalPlaceIntervalFact) -> bool {
+    let read = hir.exprs.index_get(id.slot)
+    if read.kind != HIR_EXPR_INDEX || read.operand.slot < 0 || read.right.slot < 0 { return false }
+    let base = hir.exprs.index_get(read.operand.slot)
+    let index = hir.exprs.index_get(read.right.slot)
+    return base.kind == HIR_EXPR_VAR && index.kind == HIR_EXPR_INT &&
+        interval.lo == index.number && interval.hi == interval.lo + 1
+}
+
+// Follow only reachable operations. An unavailable exit reason or a gap in
+// source CFG coverage prevents publishing a complete edge mask.
+fn hir_query_cleanup_edges(cfg: HirCfg) -> Option[i64] {
+    let visited = Vec[bool].new()
+    let queue = Vec[HirBlockId].new()
+    defer visited.destroy()
+    defer queue.destroy()
+    for _block in cfg.blocks { visited.push(false) }
+    let _entry = visited.set(cfg.entry.slot, true)
+    queue.push(cfg.entry)
+    let mut mask = 0
+    let mut next = 0
+    while next < queue.len() {
+        let block = cfg.blocks.index_get(queue.index_get(next).slot)
+        next += 1
+        for op in block.ops {
+            if op.kind == HIR_CFG_CLEANUP_GAP { return None }
+            if op.kind != HIR_CFG_CLEANUP { continue }
+            if op.reason == HIR_EXIT_NORMAL { mask |= FACT_CLEANUP_NORMAL }
+            else if op.reason == HIR_EXIT_ERROR { mask |= FACT_CLEANUP_ERROR }
+            else if op.reason == HIR_EXIT_CANCEL { mask |= FACT_CLEANUP_CANCEL }
+            else if op.reason != HIR_EXIT_TRAP { return None }
+        }
+        for successor in block.succs {
+            if !visited.index_get(successor.slot) {
+                let _seen = visited.set(successor.slot, true)
+                queue.push(successor)
+            }
+        }
+    }
+    return Some(mask)
 }

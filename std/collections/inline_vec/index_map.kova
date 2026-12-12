@@ -3,7 +3,7 @@
 package std.collections.inline_vec
 
 import std.collections.inline_vec.slot_index.{IndexedEntry, SlotIndex, index_hash}
-import std.collections.{HashKey, MapEntryView, Vec}
+import std.collections.{CollectionErrorKind, HashKey, MapEntryView, ReplaceRejected, UpsertReplaced, Vec}
 
 // The vector determines iteration order. The open-addressed table indexes keys
 // into that vector. Copies alias the same storage. Serialize access and
@@ -14,9 +14,12 @@ pub struct IndexMap[K, V] {
 }
 
 impl[K: HashKey, V] IndexMap[K, V] {
-    pub fn create() -> IndexMap[K, V] {
+    pub fn new() -> IndexMap[K, V] {
         return IndexMap[K, V].with_capacity(0)
     }
+
+    @doc(hidden)
+    pub fn create() -> IndexMap[K, V] { return IndexMap[K, V].new() }
 
     pub fn with_capacity(capacity: i64) -> IndexMap[K, V] {
         let entries = Vec[IndexedEntry[K, V]].with_capacity(capacity)
@@ -160,6 +163,58 @@ impl[K: HashKey, V] IndexMap[K, V] {
         return self.entries.iter_get(index).view
     }
 
+    pub fn upsert(self, key: K, value: V) -> Option[UpsertReplaced[K, V]] {
+        let hash = index_hash(key)
+        if let Some(index) = self.indices.find(self.entries, key, hash) {
+            let old = self.entries.index_get(index)
+            let _ = self.entries.set(index, IndexedEntry[K, V] {
+                view: MapEntryView[K, V] { key: old.view.key, value: value },
+                hash: old.hash,
+            })
+            return Some(UpsertReplaced[K, V] {
+                unadopted_key: key,
+                old_value: old.view.value,
+            })
+        }
+        let _ = self.insert(key, value)
+        return None
+    }
+
+    pub fn replace(self, key: K, value: V) -> Result[UpsertReplaced[K, V], ReplaceRejected[MapEntryView[K, V]]] {
+        let hash = index_hash(key)
+        let Some(index) = self.indices.find(self.entries, key, hash) else {
+            return Err(ReplaceRejected[MapEntryView[K, V]] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: MapEntryView[K, V] { key: key, value: value },
+            })
+        }
+        let old = self.entries.index_get(index)
+        let _ = self.entries.set(index, IndexedEntry[K, V] {
+            view: MapEntryView[K, V] { key: old.view.key, value: value },
+            hash: old.hash,
+        })
+        return Ok(UpsertReplaced[K, V] {
+            unadopted_key: key,
+            old_value: old.view.value,
+        })
+    }
+
+    pub fn remove_entry(self, key: K) -> Option[MapEntryView[K, V]] {
+        let Some(index) = self.indices.remove(self.entries, key, index_hash(key)) else { return None }
+        let Some(removed) = self.entries.remove(index) else { return None }
+        let mut cursor = index
+        while cursor < self.entries.len() {
+            let moved = self.entries.index_get(cursor)
+            self.indices.relocate(moved.hash, cursor + 1, cursor)
+            cursor += 1
+        }
+        return Some(removed.view)
+    }
+
+    pub fn release(self) -> void {
+        self.destroy()
+    }
+
     pub fn destroy(self) -> void {
         let entries = self.entries
         self.indices.destroy()
@@ -172,9 +227,12 @@ pub struct IndexSet[K] {
 }
 
 impl[K: HashKey] IndexSet[K] {
-    pub fn create() -> IndexSet[K] {
+    pub fn new() -> IndexSet[K] {
         return IndexSet[K].with_capacity(0)
     }
+
+    @doc(hidden)
+    pub fn create() -> IndexSet[K] { return IndexSet[K].new() }
 
     pub fn with_capacity(capacity: i64) -> IndexSet[K] {
         return IndexSet[K] { map: IndexMap[K, bool].with_capacity(capacity) }
@@ -204,5 +262,20 @@ impl[K: HashKey] IndexSet[K] {
     pub fn iter_len(self) -> i64 { return self.len() }
     pub fn iter_get(self, index: i64) -> K { return self.map.iter_get(index).key }
     pub fn clear(self) -> void { self.map.clear() }
+    pub fn insert_or_return(self, key: K) -> Option[K] {
+        return match self.map.upsert(key, true) {
+            Some(rep) => Some(rep.unadopted_key),
+            None => None,
+        }
+    }
+
+    pub fn remove_value(self, key: K) -> Option[K] {
+        return match self.map.remove_entry(key) {
+            Some(entry) => Some(entry.key),
+            None => None,
+        }
+    }
+
+    pub fn release(self) -> void { self.map.release() }
     pub fn destroy(self) -> void { self.map.destroy() }
 }

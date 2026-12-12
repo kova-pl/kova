@@ -20,11 +20,20 @@ NIGHTLY_STAMPS = (
     "v1.2.3-nightly.19000101", "v1.2.3-nightly.190001010000",
     "v1.2.3-nightly.20991231", "v1.2.3-nightly.209912312359",
 )
+SHARED_CORE_MODULES = (
+    "core/obs/event_ring.kova",
+    "core/obs/events.kova",
+    "core/obs/incident_sink.kova",
+    "core/obs/ledger.kova",
+    "core/obs/log_anchor.kova",
+    "core/obs/log_export.kova",
+)
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
 
-def write_release(directory, tag, target, *, omit_runtime=False, extra_files=None, compiler_mode=0o755):
+def write_release(directory, tag, target, *, omit_runtime=False, omit_shared_core=False,
+                  extra_files=None, compiler_mode=0o755):
     directory.mkdir(parents=True, exist_ok=True)
     windows = target == "windows-x86_64"
     name = f"kova-{tag}-{target}"
@@ -39,8 +48,15 @@ def write_release(directory, tag, target, *, omit_runtime=False, extra_files=Non
         "std/core.kova": b"new standard library",
         "x/module.kova": b"new package",
     }
+    files.update({
+        module: f"package {module.removesuffix('.kova').replace('/', '.')}\n".encode()
+        for module in SHARED_CORE_MODULES
+    })
     if omit_runtime:
         del files["lib/libkeel_rt.a"]
+    if omit_shared_core:
+        files = {name: contents for name, contents in files.items()
+                 if not name.startswith("core/")}
     if extra_files:
         files.update(extra_files)
     if windows:
@@ -130,6 +146,7 @@ class InstallerCases:
         self.assertFalse(list((self.prefix / "bin").glob("keel-obsd*")))
         self.assertEqual((self.prefix / "lib/libkeel_rt.a").read_bytes(), b"new runtime")
         self.assertTrue((self.prefix / "include/keel/runtime.h").is_file())
+        self.assertTrue((self.prefix / "core/obs/ledger.kova").is_file())
         self.assertTrue((self.prefix / "std/core.kova").is_file())
         self.assertTrue((self.prefix / "x/module.kova").is_file())
         self.assertFalse((self.prefix / ".kova-install.lock").exists())
@@ -281,6 +298,12 @@ class InstallerCases:
         write_release(self.assets, STABLE, self.target, omit_runtime=True)
         original = self.seed_install()
         self.invoke(error="libkeel_rt.a")
+        self.assert_preserved(original)
+
+    def test_archive_missing_shared_core_obs_sources_is_rejected(self):
+        write_release(self.assets, STABLE, self.target, omit_shared_core=True)
+        original = self.seed_install()
+        self.invoke(error="core/obs")
         self.assert_preserved(original)
 
     def test_upgrade_preserves_files_added_after_staging(self):

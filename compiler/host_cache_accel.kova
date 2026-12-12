@@ -3,7 +3,7 @@ package kova_stage1
 import build_cas
 import build_dag
 import runtime_abi
-import opt.input_discovery_index.{InputFileStamp, input_native_file_stamp}
+import opt.input_discovery_index.{InputFileStamp, input_native_directory_stamp, input_native_file_stamp}
 import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
 import std.bytes.{ByteString, Bytes}
@@ -104,7 +104,84 @@ fn hca_portable_file_stamp(path: String) -> Result[InputFileStamp, String] {
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
 
 @cfg(target_os: "linux")
-fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
+extern "C" fn stat(path: String, storage: *mut u8) -> i32
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@repr(.c)
+struct LinuxX8664Stat {
+    device: u64,
+    inode: u64,
+    links: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    pad0: u32,
+    rdev: u64,
+    size: i64,
+    blksize: i64,
+    blocks: i64,
+    atime_s: i64,
+    atime_ns: i64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    ctime_s: i64,
+    ctime_ns: i64,
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+@repr(.c)
+struct LinuxAarch64Stat {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    links: u32,
+    uid: u32,
+    gid: u32,
+    rdev: u64,
+    pad1: u64,
+    size: i64,
+    blksize: i32,
+    pad2: i32,
+    blocks: i64,
+    atime_s: i64,
+    atime_ns: i64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    ctime_s: i64,
+    ctime_ns: i64,
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
+    let storage = Bytes.with_capacity(144) catch { return Err("cannot allocate input metadata buffer") }
+    defer storage.destroy()
+    let p = storage.as_mut_ptr()
+    if unsafe { stat(path, p) } != 0 { return Err("cannot stamp frontend input " + path) }
+    let file = unsafe { *builtin.ptr_cast[*const LinuxX8664Stat](p) }
+    if (file.mode & 0xf000) != 0x8000 { return Err("input is not a regular file: " + path) }
+    if file.mtime_s < 0 || file.ctime_s < 0 { return Err("input lacks change tracking " + path) }
+    return Ok(InputFileStamp {
+        target: path, device: file.device, inode: file.inode, size: file.size,
+        mtime_ns: file.mtime_s * 1000000000 + file.mtime_ns,
+        ctime_ns: file.ctime_s * 1000000000 + file.ctime_ns,
+    })
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
+    let storage = Bytes.with_capacity(128) catch { return Err("cannot allocate input metadata buffer") }
+    defer storage.destroy()
+    let p = storage.as_mut_ptr()
+    if unsafe { stat(path, p) } != 0 { return Err("cannot stamp frontend input " + path) }
+    let file = unsafe { *builtin.ptr_cast[*const LinuxAarch64Stat](p) }
+    if (file.mode & 0xf000) != 0x8000 { return Err("input is not a regular file: " + path) }
+    if file.mtime_s < 0 || file.ctime_s < 0 { return Err("input lacks change tracking " + path) }
+    return Ok(InputFileStamp {
+        target: path, device: file.device, inode: file.inode, size: file.size,
+        mtime_ns: file.mtime_s * 1000000000 + file.mtime_ns,
+        ctime_ns: file.ctime_s * 1000000000 + file.ctime_ns,
+    })
+}
 
 @cfg(target_os: "windows")
 extern "C" fn MultiByteToWideChar(page: u32, flags: u32, input: String,
@@ -119,9 +196,9 @@ extern "C" fn GetFileInformationByHandleEx(handle: i64, kind: i32, info: i64, si
 
 @cfg(target_os: "windows")
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    if path == "" || path.len >= 32767 { return Err("cannot stamp input " + path) }
+    if path == "" || path.len() >= 32767 { return Err("cannot stamp input " + path) }
     // UTF-16 uses at most one code unit per byte of UTF-8, plus the terminator.
-    let capacity = path.len + 1
+    let capacity = path.len() + 1
     let wide = Bytes.with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
     defer wide.destroy()
     let name = builtin.lossy_to[i64](builtin.addr(wide.as_mut_ptr()))
@@ -158,10 +235,15 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
         inode: unsafe { ptr_load[u64](address, 1) }, size: size, mtime_ns: modified, ctime_ns: changed })
 }
 
-fn hca_directory_stamp(path: String) -> i64 { return unsafe { keel_rt_host_file_stamp(path) } }
+fn hca_directory_stamp(path: String) -> i64 {
+    if unsafe { keel_rt_host_os() } == "linux" {
+        return input_native_directory_stamp(unsafe { keel_rt_host_realpath(path) })
+    }
+    return unsafe { keel_rt_host_file_stamp(path) }
+}
 
 fn hca_frame(mut out: Buf, value: String) {
-    out.append(f"{value.len}:")
+    out.append(f"{value.len()}:")
     out.append(value)
 }
 

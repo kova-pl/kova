@@ -46,8 +46,9 @@ def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] 
         "h_comptime_mir": [
             "comptime_vm.kova",
             "comptime_value.kova",
-            "comptime_expr.kova",
             "comptime_eval.kova",
+            "comptime_declarations.kova",
+            "pir/comptime_pir_vm.kova",
             "comptime_meta.kova",
             "const_generics.kova",
             "derive_json.kova",
@@ -81,7 +82,7 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov917_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.kova", pkg_dir / "pass_fingerprint.kova")
+            (pkg_dir / "pass_fingerprint.kova").symlink_to(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.kova")
             test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.kova"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.kova", test_dst)
             proc = subprocess.run(

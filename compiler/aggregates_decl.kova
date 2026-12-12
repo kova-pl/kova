@@ -16,8 +16,10 @@ import hir_frontend
 import std.collections
 
 fn unique_type_name(st: CompilerState, pos: i64, kind: i64) -> bool {
-    let name = token_text(st, pos)
-    if scalar_type(name) >= 0 || str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") ||
+    let source_name = token_text(st, pos)
+    let name = package_declaration_name(st, pos)
+    check_package_import_shadow(st, pos)
+    if scalar_type(source_name) >= 0 || source_name == "Option" || source_name == "Result" || source_name == "Key" ||
         lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
         lookup_type_alias(st, name) != 0 {
         report_error_at(st, pos, "E0200", "duplicate type definition `" + name + "`")
@@ -44,19 +46,15 @@ fn declare_aggregate(st: CompilerState, pos: i64, kind: i64, annotations: i64) {
         return
     }
     if has_decl_flag(annotations, 8) {
-        if kind > AGG_C_STRUCT {
-            report_error_at(st, pos, "E0202", "`@view` requires a struct")
-        } else if has_decl_flag(annotations, 4) {
-            report_error_at(st, pos, "E0213", "a struct cannot be both `@unique` and `@view`")
-        }
+        report_error_at(st, pos, "E0936",
+            "[HIR_VOM_VIEW_STRUCT_RETIRED] `@view` on struct `" + token_text(st, pos) +
+            "` is removed in v0.5; repair: declare a plain `struct` and project read-only views via `bind[" +
+            token_text(st, pos) + "](...)` (reserve `@view` for reactive `@view fn`)")
     }
-    let name = token_text(st, pos)
+    let name = package_declaration_name(st, pos)
     let saved = cur_pos(st)
     set_pos(st, pos + 1)
     if peek_kind(st) == TOK_LBRACKET {
-        if annotation_named(st, pos - 1, "derive") != 0 {
-            report_error_at(st, pos, "E0827", "@derive(...) is not yet supported on generic types")
-        }
         let parameters = parse_type_parameters(st, false)
         let template = ivec_new()
         let _pos = ivec_push(template, pos)
@@ -119,6 +117,14 @@ fn collect_aggregate_names(st: CompilerState, start: i64) {
                 skip_inactive_declaration(st)
                 continue
             }
+            if peek_kind_at(st, -1) != TOK_STAR && consume_kw(st, "const") {
+                if !discover_comptime_constant(st, annotations) { return }
+                continue
+            }
+            if at_kw(st, "comptime") && peek_kind_at(st, 1) == TOK_IDENT &&
+                token_text(st, cur_pos(st) + 1) == "fn" && peek_kind_at(st, 2) == TOK_IDENT {
+                discover_comptime_function(st, cur_pos(st) + 2, add_decl_flag(annotations, 1024))
+            }
             if consume_kw(st, "type") {
                 if !declare_type_alias(st, annotations) {
                     return
@@ -137,9 +143,9 @@ fn collect_aggregate_names(st: CompilerState, start: i64) {
                 declare_aggregate(st, cur_pos(st) + 1, AGG_TRAIT, annotations)
             }
         }
-        if token == TOK_LBRACE {
+        if token == TOK_LBRACE || token == TOK_LBRACKET || token == TOK_LPAREN {
             depth += 1
-        } else if token == TOK_RBRACE {
+        } else if token == TOK_RBRACE || token == TOK_RBRACKET || token == TOK_RPAREN {
             depth -= 1
         }
         advance(st)
@@ -147,7 +153,7 @@ fn collect_aggregate_names(st: CompilerState, start: i64) {
 }
 
 fn parse_aggregate_decl(st: CompilerState) -> bool {
-    let name = peek_text(st)
+    let name = package_declaration_name(st, cur_pos(st))
     if !expect_kind(st, TOK_IDENT, "an aggregate name") {
         return false
     }
@@ -165,7 +171,7 @@ fn parse_aggregate_decl(st: CompilerState) -> bool {
     if ty < 0 {
         return false
     }
-    return parse_aggregate_body(st, aggregate_entry(st, ty), true)
+    return lower_comptime_aggregate(st, ty, cur_pos(st))
 }
 
 fn save_aggregate_declaration(st: CompilerState, ty: i64, line: String) {
@@ -201,9 +207,10 @@ fn emit_aggregate_declarations(st: CompilerState) {
         if kind <= AGG_ENUM || kind == AGG_TRAIT {
             let declaration = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
             if !str_eq(declaration, "") {
+                let owner = ivec_get(aggregate_entry(st, ty), 0)
+                emit_cgu_owner(st, "type", aggregate_name(st, ty), owner)
                 emit_line(st, declaration + type_layout_attributes(st, ty, true))
                 if kind == AGG_STRUCT || kind == AGG_C_STRUCT {
-                    let owner = ivec_get(aggregate_entry(st, ty), 0)
                     emit_line(st, "ATTR struct " + aggregate_name(st, ty) +
                         " package_fingerprint " + bmeta_quote(package_fingerprint(st, owner)))
                 }

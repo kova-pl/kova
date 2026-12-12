@@ -1,0 +1,194 @@
+package stage1.pir.pir_validate
+
+import pir_model.{PirReadPools, PirPod, PirInst, PirError, PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_LITERAL, PIR_VALUE, pir_index, pir_range}
+import pir_grammar.{PirSlot, PirResult, PirExtra, PirGrammar, pir_grammar, pir_extra_shape, pir_extra_slot}
+
+fn operand_kind(module: PirReadPools, id: u32) -> u32 {
+    if !pir_index(id, module.operands.len()) { return 0 }
+    return module.operands.index_get(builtin.to[i64](id)).kind
+}
+
+fn optional_index(id: u32, count: u32) -> bool {
+    return id == PIR_NONE || id < count
+}
+
+fn slot_valid(module: PirReadPools, id: u32, slot: PirSlot) -> bool {
+    return match slot {
+        PirSlot.Zero => id == 0,
+        PirSlot.Ordinal => true,
+        PirSlot.Block => id != PIR_NONE,
+        PirSlot.Value => operand_kind(module, id) == PIR_VALUE || operand_kind(module, id) == PIR_LITERAL,
+        PirSlot.Literal => operand_kind(module, id) == PIR_LITERAL,
+        PirSlot.Symbol => operand_kind(module, id) == PIR_SYMBOL,
+        PirSlot.Callee => operand_kind(module, id) == PIR_SYMBOL || operand_kind(module, id) == PIR_VALUE,
+        PirSlot.MaybeValue => id == PIR_NONE || operand_kind(module, id) == PIR_VALUE || operand_kind(module, id) == PIR_LITERAL,
+    }
+}
+
+fn result_valid(module: PirReadPools, inst: PirInst, result: PirResult) -> bool {
+    let absent = inst.result_id == PIR_NONE && inst.type_id == PIR_NONE
+    let typed = inst.result_id != PIR_NONE && operand_kind(module, inst.type_id) == PIR_TYPE
+    return match result {
+        PirResult.Void => absent,
+        PirResult.Typed => typed,
+        PirResult.Optional => absent || typed,
+    }
+}
+
+fn inst_operands_valid(module: PirReadPools, inst: PirInst, grammar: PirGrammar) -> bool {
+    if grammar.extra == PirExtra.None {
+        return slot_valid(module, inst.op0, grammar.op0) &&
+            slot_valid(module, inst.op1, grammar.op1) &&
+            slot_valid(module, inst.op2, grammar.op2)
+    }
+    if !slot_valid(module, inst.op2, grammar.op2) || !pir_extra_shape(grammar.extra, inst.op1) ||
+        !pir_range(inst.op0, inst.op1, module.extra_u32_pool.len()) {
+        return false
+    }
+    let start = builtin.to[i64](inst.op0)
+    let count = builtin.to[i64](inst.op1)
+    let mut i = 0
+    while i < count {
+        if !slot_valid(module, module.extra_u32_pool.index_get(start + i), pir_extra_slot(grammar.extra, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn pir_validate_pools(module: PirReadPools) -> Result[void, PirError] {
+    for operand in module.operands {
+        if operand.kind == PIR_TYPE {
+            if operand.type_id != PIR_NONE || operand.hi == 0 ||
+                !pir_range(operand.lo, operand.hi, module.content.len()) {
+                return Err(PirError.InvalidRecord)
+            }
+        } else {
+            if operand_kind(module, operand.type_id) != PIR_TYPE { return Err(PirError.InvalidRecord) }
+            if operand.kind == PIR_VALUE {
+                if operand.lo == PIR_NONE || operand.hi != 0 { return Err(PirError.InvalidRecord) }
+            } else if operand.kind == PIR_SYMBOL || operand.kind == PIR_LITERAL {
+                if (operand.kind == PIR_SYMBOL && operand.hi == 0) ||
+                    !pir_range(operand.lo, operand.hi, module.content.len()) {
+                    return Err(PirError.InvalidRecord)
+                }
+            } else {
+                return Err(PirError.InvalidRecord)
+            }
+        }
+    }
+
+    for read in module.decl_reads {
+        if builtin.to[i64](read.pod) >= module.pods.len() || read.reserved != 0 ||
+            read.len == 0 || !pir_range(read.start, read.len, module.content.len()) {
+            return Err(PirError.InvalidRecord)
+        }
+    }
+
+    if module.files.len() > 65536 { return Err(PirError.InvalidRecord) }
+    for file in module.files {
+        if file.len == 0 || !pir_range(file.start, file.len, module.content.len()) {
+            return Err(PirError.InvalidRecord)
+        }
+    }
+    for span in module.spans {
+        if span.line == 0 || span.column == 0 || builtin.to[i64](span.file_id) >= module.files.len() {
+            return Err(PirError.InvalidRecord)
+        }
+    }
+    return Ok(void)
+}
+
+// Each extra range is charged before its words are traversed.
+pub const PIR_MAX_EXTRA_WORDS: i64 = 1048576
+
+fn validate_pod_budget(module: PirReadPools, pod: PirPod, remaining: i64) -> Result[i64, PirError] {
+    let mut used: i64 = 0
+    if operand_kind(module, pod.symbol_id) != PIR_SYMBOL || operand_kind(module, pod.signature_id) != PIR_TYPE ||
+        module.operands.index_get(builtin.to[i64](pod.symbol_id)).type_id != pod.signature_id ||
+        !pir_range(pod.insts_start, pod.insts_len, module.insts.len()) ||
+        !pir_range(pod.spans_start, pod.spans_len, module.spans.len()) ||
+        !pir_range(pod.edges_start, pod.edges_len, module.edges.len()) ||
+        !pir_range(pod.scopes_start, pod.scopes_len, module.scopes.len()) ||
+        !optional_index(pod.decl_span_id, pod.spans_len) || !optional_index(pod.scope_id, pod.scopes_len) {
+        return Err(PirError.InvalidRecord)
+    }
+
+    let mut index: u32 = 0
+    while index < pod.scopes_len {
+        let scope = module.scopes.index_get(builtin.to[i64](pod.scopes_start) + builtin.to[i64](index))
+        if !optional_index(scope.parent_id, index) || !optional_index(scope.span_id, pod.spans_len) {
+            return Err(PirError.InvalidRecord)
+        }
+        index += 1
+    }
+
+    index = 0
+    while index < pod.edges_len {
+        let edge = module.edges.index_get(builtin.to[i64](pod.edges_start) + builtin.to[i64](index))
+        if edge.from_block == PIR_NONE || edge.to_block == PIR_NONE { return Err(PirError.InvalidRecord) }
+        index += 1
+    }
+
+    index = 0
+    while index < pod.insts_len {
+        let inst = module.insts.index_get(builtin.to[i64](pod.insts_start) + builtin.to[i64](index))
+        let grammar = try pir_grammar(inst.opcode)
+        if grammar.extra != PirExtra.None {
+            let count = builtin.to[i64](inst.op1)
+            if count > remaining - used { return Err(PirError.TooLarge) }
+            used += count
+        }
+        if inst.flags != 0 || !optional_index(inst.span_id, pod.spans_len) ||
+            !optional_index(inst.scope_id, pod.scopes_len) || !result_valid(module, inst, grammar.result) ||
+            !inst_operands_valid(module, inst, grammar) {
+            return Err(PirError.InvalidRecord)
+        }
+        index += 1
+    }
+    return Ok(used)
+}
+
+// Content and operand kinds must already have passed pir_validate_pools.
+pub fn pir_validate_pod(module: PirReadPools, pod: PirPod) -> Result[void, PirError] {
+    let _ = try validate_pod_budget(module, pod, PIR_MAX_EXTRA_WORDS)
+    return Ok(void)
+}
+
+// Validates physical records and references. SSA dominance, type checking
+// and CFG consistency belong to the producing/verifying compiler pass.
+pub fn pir_validate(module: PirReadPools) -> Result[void, PirError] {
+    return pir_validate_budget(module, PIR_MAX_EXTRA_WORDS)
+}
+
+// Lowering appends each extra range once. Bound traversal by the allocated
+// words for compiler-produced modules, including the self-hosted compiler.
+pub fn pir_validate_lowered(module: PirReadPools) -> Result[void, PirError] {
+    return pir_validate_budget(module, module.extra_u32_pool.len())
+}
+
+fn pir_validate_budget(module: PirReadPools, extra_limit: i64) -> Result[void, PirError] {
+    try pir_validate_pools(module)
+    let mut extra_words: i64 = 0
+    let mut insts: i64 = 0
+    let mut spans: i64 = 0
+    let mut edges: i64 = 0
+    let mut scopes: i64 = 0
+    for pod in module.pods {
+        if builtin.to[i64](pod.insts_start) != insts || builtin.to[i64](pod.spans_start) != spans ||
+            builtin.to[i64](pod.edges_start) != edges || builtin.to[i64](pod.scopes_start) != scopes {
+            return Err(PirError.InvalidRecord)
+        }
+        extra_words += try validate_pod_budget(module, pod, extra_limit - extra_words)
+        insts += builtin.to[i64](pod.insts_len)
+        spans += builtin.to[i64](pod.spans_len)
+        edges += builtin.to[i64](pod.edges_len)
+        scopes += builtin.to[i64](pod.scopes_len)
+    }
+    if insts != module.insts.len() || spans != module.spans.len() ||
+        edges != module.edges.len() || scopes != module.scopes.len() {
+        return Err(PirError.InvalidRecord)
+    }
+    return Ok(void)
+}

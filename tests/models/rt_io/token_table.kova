@@ -1,0 +1,517 @@
+//! Layer-1 `rt.io.token_table` 64-bit `(slot_idx, generation)` registration core,
+//! ABA-proof fd/handle reuse guard, and read/write directional readiness waiter dispatch (KOV-742).
+//!
+//! Prevents stale kernel readiness events (`epoll` / `kqueue` / `IOCP`) queued before
+//! `close(fd)` from spuriously waking a new coroutine after the OS recycles the same `fd`.
+//! Strictly `@pure @no_alloc @no_suspend` with zero imports from `std.*` or `stage1.*`.
+
+package tests.models.rt_io.token_table
+
+import rt.io.reactor.{reactor_wakeup_sentinel_token}
+
+@repr(.u8)
+pub enum IoTokenStatus {
+    Ok,
+    TableFull,
+    InvalidArgument,
+    StaleOrClosedToken,
+    WakeupSentinel,
+}
+
+@repr(.c)
+pub struct IoSourceSlot {
+    pub fd_or_handle: i64,
+    pub generation: u32,
+    pub interest_mask: u32,
+    pub ready_epoch_read: u64,
+    pub ready_epoch_write: u64,
+    pub read_waiter_task_id: u64,
+    pub read_waiter_epoch: u64,
+    pub write_waiter_task_id: u64,
+    pub write_waiter_epoch: u64,
+    pub owner_id: u64,
+    pub occupied: u8,
+    pub closing: u8,
+    pub reserved_u16: u16,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct IoTokenTable8 {
+    pub s0: IoSourceSlot,
+    pub s1: IoSourceSlot,
+    pub s2: IoSourceSlot,
+    pub s3: IoSourceSlot,
+    pub s4: IoSourceSlot,
+    pub s5: IoSourceSlot,
+    pub s6: IoSourceSlot,
+    pub s7: IoSourceSlot,
+    pub active_count: u32,
+    pub reserved_pad: u32,
+    pub stale_tokens_dropped: u64,
+    pub wakeup_notifications_seen: u64,
+}
+
+@repr(.c)
+pub struct IoRegisterOutcome {
+    pub table: IoTokenTable8,
+    pub token: u64,
+    pub slot_idx: u32,
+    pub status_code: u8,
+    pub reserved_pad0: u8,
+    pub reserved_pad1: u16,
+}
+
+@repr(.c)
+pub struct IoBindWaiterOutcome {
+    pub table: IoTokenTable8,
+    pub immediate_ready: bool,
+    pub observed_ready_epoch: u64,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct IoDispatchReadyOutcome {
+    pub table: IoTokenTable8,
+    pub woken_read_task_id: u64,
+    pub woken_read_epoch: u64,
+    pub woken_write_task_id: u64,
+    pub woken_write_epoch: u64,
+    pub is_wakeup_sentinel: bool,
+    pub stale_dropped: bool,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct IoDeregisterOutcome {
+    pub table: IoTokenTable8,
+    pub canceled_read_task_id: u64,
+    pub canceled_write_task_id: u64,
+    pub next_generation: u32,
+    pub status_code: u8,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn io_token_status_code(st: IoTokenStatus) -> u8 {
+    return match st {
+        IoTokenStatus.Ok => builtin.lossy_to[u8](0),
+        IoTokenStatus.TableFull => builtin.lossy_to[u8](1),
+        IoTokenStatus.InvalidArgument => builtin.lossy_to[u8](2),
+        IoTokenStatus.StaleOrClosedToken => builtin.lossy_to[u8](3),
+        IoTokenStatus.WakeupSentinel => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn io_interest_readable() -> u32 {
+    return builtin.lossy_to[u32](1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn io_interest_writable() -> u32 {
+    return builtin.lossy_to[u32](2)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn io_interest_error() -> u32 {
+    return builtin.lossy_to[u32](4)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn io_interest_closed() -> u32 {
+    return builtin.lossy_to[u32](8)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pack_io_token(slot_idx: u32, generation: u32) -> u64 {
+    let hi = (generation as u64) << (builtin.lossy_to[u64](32))
+    return hi | (slot_idx as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unpack_io_token_slot(token: u64) -> u32 {
+    return builtin.truncate[u32](token)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unpack_io_token_gen(token: u64) -> u32 {
+    return builtin.truncate[u32](token >> 32)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn bump_non_zero_gen(cur: u32) -> u32 {
+    // Reserve generation 0 and 0xFFFFFFFF (sentinel) so valid tokens always sit in [1, 0xFFFFFFFE].
+    if cur >= (builtin.lossy_to[u32](4294967293)) {
+        return builtin.lossy_to[u32](1)
+    }
+    return cur + (builtin.lossy_to[u32](1))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn empty_source_slot(init_gen: u32) -> IoSourceSlot {
+    return IoSourceSlot {
+        fd_or_handle: -1 as i64,
+        generation: init_gen,
+        interest_mask: builtin.lossy_to[u32](0),
+        ready_epoch_read: builtin.lossy_to[u64](0),
+        ready_epoch_write: builtin.lossy_to[u64](0),
+        read_waiter_task_id: builtin.lossy_to[u64](0),
+        read_waiter_epoch: builtin.lossy_to[u64](0),
+        write_waiter_task_id: builtin.lossy_to[u64](0),
+        write_waiter_epoch: builtin.lossy_to[u64](0),
+        owner_id: builtin.lossy_to[u64](0),
+        occupied: builtin.lossy_to[u8](0),
+        closing: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_io_token_table() -> IoTokenTable8 {
+    return IoTokenTable8 {
+        s0: empty_source_slot(builtin.lossy_to[u32](1)),
+        s1: empty_source_slot(builtin.lossy_to[u32](1)),
+        s2: empty_source_slot(builtin.lossy_to[u32](1)),
+        s3: empty_source_slot(builtin.lossy_to[u32](1)),
+        s4: empty_source_slot(builtin.lossy_to[u32](1)),
+        s5: empty_source_slot(builtin.lossy_to[u32](1)),
+        s6: empty_source_slot(builtin.lossy_to[u32](1)),
+        s7: empty_source_slot(builtin.lossy_to[u32](1)),
+        active_count: builtin.lossy_to[u32](0),
+        reserved_pad: builtin.lossy_to[u32](0),
+        stale_tokens_dropped: builtin.lossy_to[u64](0),
+        wakeup_notifications_seen: builtin.lossy_to[u64](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn get_io_slot(table: IoTokenTable8, idx: u32) -> IoSourceSlot {
+    return match idx {
+        0 => table.s0,
+        1 => table.s1,
+        2 => table.s2,
+        3 => table.s3,
+        4 => table.s4,
+        5 => table.s5,
+        6 => table.s6,
+        _ => table.s7,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn set_io_slot(table: IoTokenTable8, idx: u32, slot: IoSourceSlot) -> IoTokenTable8 {
+    let mut next = table
+    match idx {
+        0 => { next.s0 = slot }
+        1 => { next.s1 = slot }
+        2 => { next.s2 = slot }
+        3 => { next.s3 = slot }
+        4 => { next.s4 = slot }
+        5 => { next.s5 = slot }
+        6 => { next.s6 = slot }
+        _ => { next.s7 = slot }
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn find_free_io_slot(table: IoTokenTable8) -> i32 {
+    let mut i: u32 = builtin.lossy_to[u32](0)
+    while i < (builtin.lossy_to[u32](8)) {
+        let s = get_io_slot(table, i)
+        if s.occupied == (builtin.lossy_to[u8](0)) {
+            return builtin.bitcast[i32](i)
+        }
+        i = i + (builtin.lossy_to[u32](1))
+    }
+    return -builtin.lossy_to[i32](1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn register_io_source(
+    table: IoTokenTable8,
+    fd_or_handle: i64,
+    interest_mask: u32,
+    owner_id: u64,
+) -> IoRegisterOutcome {
+    if fd_or_handle < (0 as i64) || interest_mask == (builtin.lossy_to[u32](0)) {
+        return IoRegisterOutcome {
+            table: table,
+            token: builtin.lossy_to[u64](0),
+            slot_idx: builtin.lossy_to[u32](0),
+            status_code: io_token_status_code(IoTokenStatus.InvalidArgument),
+            reserved_pad0: builtin.lossy_to[u8](0),
+            reserved_pad1: builtin.lossy_to[u16](0),
+        }
+    }
+    let free_idx = find_free_io_slot(table)
+    if free_idx < (builtin.lossy_to[i32](0)) {
+        return IoRegisterOutcome {
+            table: table,
+            token: builtin.lossy_to[u64](0),
+            slot_idx: builtin.lossy_to[u32](0),
+            status_code: io_token_status_code(IoTokenStatus.TableFull),
+            reserved_pad0: builtin.lossy_to[u8](0),
+            reserved_pad1: builtin.lossy_to[u16](0),
+        }
+    }
+    let idx = builtin.bitcast[u32](free_idx)
+    let prev = get_io_slot(table, idx)
+    let cur_gen = if prev.generation == (builtin.lossy_to[u32](0)) { builtin.lossy_to[u32](1) } else { prev.generation }
+    let slot = IoSourceSlot {
+        fd_or_handle: fd_or_handle,
+        generation: cur_gen,
+        interest_mask: interest_mask,
+        ready_epoch_read: builtin.lossy_to[u64](0),
+        ready_epoch_write: builtin.lossy_to[u64](0),
+        read_waiter_task_id: builtin.lossy_to[u64](0),
+        read_waiter_epoch: builtin.lossy_to[u64](0),
+        write_waiter_task_id: builtin.lossy_to[u64](0),
+        write_waiter_epoch: builtin.lossy_to[u64](0),
+        owner_id: owner_id,
+        occupied: builtin.lossy_to[u8](1),
+        closing: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+    let mut next = set_io_slot(table, idx, slot)
+    next.active_count = next.active_count + (builtin.lossy_to[u32](1))
+    let tok = pack_io_token(idx, cur_gen)
+    return IoRegisterOutcome {
+        table: next,
+        token: tok,
+        slot_idx: idx,
+        status_code: io_token_status_code(IoTokenStatus.Ok),
+        reserved_pad0: builtin.lossy_to[u8](0),
+        reserved_pad1: builtin.lossy_to[u16](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn bind_io_waiter(
+    table: IoTokenTable8,
+    token: u64,
+    is_write: bool,
+    known_ready_epoch: u64,
+    task_id: u64,
+    task_epoch: u64,
+) -> IoBindWaiterOutcome {
+    if task_id == (builtin.lossy_to[u64](0)) || token == (builtin.lossy_to[u64](0)) || token == reactor_wakeup_sentinel_token() {
+        return IoBindWaiterOutcome {
+            table: table,
+            immediate_ready: false,
+            observed_ready_epoch: builtin.lossy_to[u64](0),
+            status_code: io_token_status_code(IoTokenStatus.InvalidArgument),
+        }
+    }
+    let idx = unpack_io_token_slot(token)
+    let tok_gen = unpack_io_token_gen(token)
+    if idx >= (builtin.lossy_to[u32](8)) {
+        return IoBindWaiterOutcome {
+            table: table,
+            immediate_ready: false,
+            observed_ready_epoch: builtin.lossy_to[u64](0),
+            status_code: io_token_status_code(IoTokenStatus.StaleOrClosedToken),
+        }
+    }
+    let mut slot = get_io_slot(table, idx)
+    if slot.occupied == (builtin.lossy_to[u8](0)) || slot.closing != (builtin.lossy_to[u8](0)) || slot.generation != tok_gen {
+        return IoBindWaiterOutcome {
+            table: table,
+            immediate_ready: false,
+            observed_ready_epoch: builtin.lossy_to[u64](0),
+            status_code: io_token_status_code(IoTokenStatus.StaleOrClosedToken),
+        }
+    }
+
+    // Edge-triggered lost-wakeup guard: if kernel readiness already advanced `ready_epoch_*`
+    // past the caller's `known_ready_epoch`, return `immediate_ready = true` without parking!
+    let cur_ready = if is_write { slot.ready_epoch_write } else { slot.ready_epoch_read }
+    if cur_ready != known_ready_epoch {
+        return IoBindWaiterOutcome {
+            table: table,
+            immediate_ready: true,
+            observed_ready_epoch: cur_ready,
+            status_code: io_token_status_code(IoTokenStatus.Ok),
+        }
+    }
+
+    if is_write {
+        slot.write_waiter_task_id = task_id
+        slot.write_waiter_epoch = task_epoch
+    } else {
+        slot.read_waiter_task_id = task_id
+        slot.read_waiter_epoch = task_epoch
+    }
+    let next = set_io_slot(table, idx, slot)
+    return IoBindWaiterOutcome {
+        table: next,
+        immediate_ready: false,
+        observed_ready_epoch: cur_ready,
+        status_code: io_token_status_code(IoTokenStatus.Ok),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn dispatch_kernel_ready_token(
+    table: IoTokenTable8,
+    token: u64,
+    ready_mask: u32,
+) -> IoDispatchReadyOutcome {
+    let mut next = table
+    if token == reactor_wakeup_sentinel_token() {
+        next.wakeup_notifications_seen = next.wakeup_notifications_seen + (builtin.lossy_to[u64](1))
+        return IoDispatchReadyOutcome {
+            table: next,
+            woken_read_task_id: builtin.lossy_to[u64](0),
+            woken_read_epoch: builtin.lossy_to[u64](0),
+            woken_write_task_id: builtin.lossy_to[u64](0),
+            woken_write_epoch: builtin.lossy_to[u64](0),
+            is_wakeup_sentinel: true,
+            stale_dropped: false,
+            status_code: io_token_status_code(IoTokenStatus.WakeupSentinel),
+        }
+    }
+
+    let idx = unpack_io_token_slot(token)
+    let tok_gen = unpack_io_token_gen(token)
+    if token == (builtin.lossy_to[u64](0)) || idx >= (builtin.lossy_to[u32](8)) {
+        next.stale_tokens_dropped = next.stale_tokens_dropped + (builtin.lossy_to[u64](1))
+        return IoDispatchReadyOutcome {
+            table: next,
+            woken_read_task_id: builtin.lossy_to[u64](0),
+            woken_read_epoch: builtin.lossy_to[u64](0),
+            woken_write_task_id: builtin.lossy_to[u64](0),
+            woken_write_epoch: builtin.lossy_to[u64](0),
+            is_wakeup_sentinel: false,
+            stale_dropped: true,
+            status_code: io_token_status_code(IoTokenStatus.StaleOrClosedToken),
+        }
+    }
+
+    let mut slot = get_io_slot(next, idx)
+    if slot.occupied == (builtin.lossy_to[u8](0)) || slot.generation != tok_gen {
+        next.stale_tokens_dropped = next.stale_tokens_dropped + (builtin.lossy_to[u64](1))
+        return IoDispatchReadyOutcome {
+            table: next,
+            woken_read_task_id: builtin.lossy_to[u64](0),
+            woken_read_epoch: builtin.lossy_to[u64](0),
+            woken_write_task_id: builtin.lossy_to[u64](0),
+            woken_write_epoch: builtin.lossy_to[u64](0),
+            is_wakeup_sentinel: false,
+            stale_dropped: true,
+            status_code: io_token_status_code(IoTokenStatus.StaleOrClosedToken),
+        }
+    }
+
+    let err_or_closed = (ready_mask & (io_interest_error() | io_interest_closed())) != (builtin.lossy_to[u32](0))
+    let wake_read = err_or_closed || ((ready_mask & io_interest_readable()) != (builtin.lossy_to[u32](0)))
+    let wake_write = err_or_closed || ((ready_mask & io_interest_writable()) != (builtin.lossy_to[u32](0)))
+
+    let mut r_task: u64 = builtin.lossy_to[u64](0)
+    let mut r_epoch: u64 = builtin.lossy_to[u64](0)
+    let mut w_task: u64 = builtin.lossy_to[u64](0)
+    let mut w_epoch: u64 = builtin.lossy_to[u64](0)
+
+    if wake_read {
+        slot.ready_epoch_read = slot.ready_epoch_read + (builtin.lossy_to[u64](1))
+        r_task = slot.read_waiter_task_id
+        r_epoch = slot.read_waiter_epoch
+        slot.read_waiter_task_id = builtin.lossy_to[u64](0)
+        slot.read_waiter_epoch = builtin.lossy_to[u64](0)
+    }
+    if wake_write {
+        slot.ready_epoch_write = slot.ready_epoch_write + (builtin.lossy_to[u64](1))
+        w_task = slot.write_waiter_task_id
+        w_epoch = slot.write_waiter_epoch
+        slot.write_waiter_task_id = builtin.lossy_to[u64](0)
+        slot.write_waiter_epoch = builtin.lossy_to[u64](0)
+    }
+
+    next = set_io_slot(next, idx, slot)
+    return IoDispatchReadyOutcome {
+        table: next,
+        woken_read_task_id: r_task,
+        woken_read_epoch: r_epoch,
+        woken_write_task_id: w_task,
+        woken_write_epoch: w_epoch,
+        is_wakeup_sentinel: false,
+        stale_dropped: false,
+        status_code: io_token_status_code(IoTokenStatus.Ok),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn deregister_io_source(table: IoTokenTable8, token: u64) -> IoDeregisterOutcome {
+    let idx = unpack_io_token_slot(token)
+    let tok_gen = unpack_io_token_gen(token)
+    if token == (builtin.lossy_to[u64](0)) || token == reactor_wakeup_sentinel_token() || idx >= (builtin.lossy_to[u32](8)) {
+        return IoDeregisterOutcome {
+            table: table,
+            canceled_read_task_id: builtin.lossy_to[u64](0),
+            canceled_write_task_id: builtin.lossy_to[u64](0),
+            next_generation: builtin.lossy_to[u32](0),
+            status_code: io_token_status_code(IoTokenStatus.StaleOrClosedToken),
+        }
+    }
+    let slot = get_io_slot(table, idx)
+    if slot.occupied == (builtin.lossy_to[u8](0)) || slot.generation != tok_gen {
+        return IoDeregisterOutcome {
+            table: table,
+            canceled_read_task_id: builtin.lossy_to[u64](0),
+            canceled_write_task_id: builtin.lossy_to[u64](0),
+            next_generation: slot.generation,
+            status_code: io_token_status_code(IoTokenStatus.StaleOrClosedToken),
+        }
+    }
+    let next_gen = bump_non_zero_gen(slot.generation)
+    let cleared = empty_source_slot(next_gen)
+    let mut next = set_io_slot(table, idx, cleared)
+    if next.active_count > (builtin.lossy_to[u32](0)) {
+        next.active_count = next.active_count - (builtin.lossy_to[u32](1))
+    }
+    return IoDeregisterOutcome {
+        table: next,
+        canceled_read_task_id: slot.read_waiter_task_id,
+        canceled_write_task_id: slot.write_waiter_task_id,
+        next_generation: next_gen,
+        status_code: io_token_status_code(IoTokenStatus.Ok),
+    }
+}

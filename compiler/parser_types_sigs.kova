@@ -18,13 +18,20 @@ fn parse_closure_parameters(st: CompilerState, expected: i64, positions: i64, pa
     }
     advance(st)
     let types: i64 = member_types(st, expected)
+    let mask = scoped_mut_cb_mask(st, expected)
     while peek_kind(st) != 124 && peek_kind(st) != 0 {
+        let explicit_mut = consume_kw(st, "mut")
         let pos: i64 = cur_pos(st)
         if !expect_kind(st, 1, "a closure parameter name") { return }
         let index: i64 = ivec_len(params) + 2
+        let scoped = scoped_mut_parameter(mask, index - 2)
+        if explicit_mut && !scoped {
+            report_error_at(st, pos, "E0943", "mutable closure parameter needs a scoped callback type. Pass the closure to a `fn(mut T) -> R` parameter.")
+        }
         let mut ty: i64 = -1
         if consume_kind(st, 58) {
             ty = parse_primary_type(st)
+            if scoped { ty = raw_pointer_type(st, pos, ty, true) }
         } else if aggregate_kind(st, expected) == 12 && index < ivec_len(types) {
             ty = ivec_get(types, index)
         } else if read_state_cell(st.select_handler) != 0 {
@@ -147,7 +154,7 @@ fn same_trait_type(st: CompilerState, expected: i64, actual: i64, implementation
             same_trait_type(st, type_component(st, expected, 0), type_component(st, actual, 0), implementation)
     }
     if kind == AGG_REF && managed_ref_kind(st, expected) != managed_ref_kind(st, actual) { return false }
-    if kind == 4 || kind == 9 || kind == 11 {
+    if kind == AGG_OPTION || kind == AGG_REF {
         return same_trait_type(st, type_component(st, expected, 0), type_component(st, actual, 0), implementation)
     }
     if kind == 5 {
@@ -177,6 +184,8 @@ fn matches_trait_signature(st: CompilerState, signature: i64, contract: i64, imp
     if ivec_len(actual) != ivec_len(params) || ivec_get(signature, 3) != ivec_get(contract, 3) ||
         !same_trait_type(st, ivec_get(contract, 6), ivec_get(signature, 6), implementation) ||
         !effect_superset(declared_effect_mask(flags), declared_effect_mask(guarantees)) ||
+        (has_decl_flag(flags, DECL_IO) && !has_decl_flag(guarantees, DECL_IO) &&
+         !bundled_effect_declaration(st, ivec_get(contract, 13))) ||
         !same_numbers(ivec_get(signature, 2), ivec_get(contract, 2)) ||
         !same_numbers(ivec_get(signature, 11), ivec_get(contract, 11)) {
         return false
@@ -281,7 +290,8 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
         i += 1
     }
     let out: i64 = buf_new()
-    buf_push_str(out, "VTABLE $vtable." + trait_name + "." + owner_name + " " + trait_name + " " + owner_name + " [")
+    let table = "$vtable." + trait_name + "." + owner_name
+    buf_push_str(out, "VTABLE " + table + " " + trait_name + " " + owner_name + " [")
     let methods: i64 = member_names(st, trait_ty)
     i = 0
     while i < svec_len(methods) {
@@ -312,6 +322,7 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
         i += 1
     }
     if emit && ivec_get(entry, 5) == 0 && is_struct_type(st, owner) {
+        emit_cgu_owner(st, "vtable", table, pos)
         emit_line(st, buf_as_str(out) + " ]")
     }
 }
@@ -319,12 +330,22 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
 fn process_trait_impls(st: CompilerState, emit: bool) {
     let mut i: i64 = 0
     while i < ivec_len(st.trait_implementations) {
-        validate_impl(st, ivec_get(st.trait_implementations, i), emit)
+        let implementation = ivec_get(st.trait_implementations, i)
+        // Metadata restores the public dispatch entries of a checked
+        // implementation. Its body and associated-type layout stay upstream.
+        if !metadata_declaration(st, ivec_get(implementation, 0)) {
+            validate_impl(st, implementation, emit)
+        }
         i += 1
     }
 }
 
 fn instantiate_trait_impl(st: CompilerState, template: i64, owner: i64) -> i64 {
+    if let Some(arena) = st.contract_declaration_arena {
+        let mut declaration = st
+        declaration.contract_declaration_arena = None
+        return with (mem: arena) { instantiate_trait_impl(declaration, template, owner) }
+    }
     let parameters: i64 = ivec_get(template, 5)
     if parameters == 0 {
         return template

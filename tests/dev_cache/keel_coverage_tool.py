@@ -429,7 +429,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
             suite_dir = td / f"suite_{idx}_{tf.stem}"
             suite_dir.mkdir()
             for m in mod_files:
-                shutil.copy2(m, suite_dir / m.name)
+                (suite_dir / m.name).symlink_to(m)
             runner_path = suite_dir / f"__runner_{tf.name}"
             runner_path.write_text(convert_test_file_to_main(tf.read_text(encoding="utf-8")), encoding="utf-8")
 

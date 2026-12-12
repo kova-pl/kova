@@ -21,6 +21,7 @@ from typing import Iterable
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap_lock
+from check_cpp_loc_guard import HOTPATCH_RELOC_HEADER
 
 
 BUILD_DIR_TOKEN = "@KOVA_BUILD_DIR@"
@@ -248,7 +249,7 @@ def bridge_section(path: Path) -> str:
 
 
 def native_bridge_key(root: Path) -> str:
-    bridge_digest = tree_hash(root, ("compiler/backend/llvm/bridge",), ())
+    bridge_digest = tree_hash(root, ("compiler/backend/llvm/bridge",), (HOTPATCH_RELOC_HEADER.as_posix(),))
     lock = root / "bootstrap.lock"
     abi = lock_abi_version(lock)
     if abi is not None:
@@ -582,7 +583,7 @@ def import_candidates(
     for extension in SOURCE_EXTENSIONS:
         flat = relative.with_suffix(extension)
         nested = relative / (leaf + extension)
-        if namespace == "std" or (namespace == "rt" and not legacy):
+        if namespace in {"std", "core"} or (namespace == "rt" and not legacy):
             if namespace == "rt" and not legacy:
                 logical = Path(*parts[1:])
                 logical_flat = logical.with_suffix(extension)
@@ -594,6 +595,8 @@ def import_candidates(
                 continue
             yield nested
             yield flat
+            if name == "core.atomic":
+                yield Path("runtime") / ("atomic" + extension)
         elif namespace == "x" and len(parts) > 1:
             for suffix in (nested, flat):
                 # A staged harness uses the distribution first. For the in-tree
@@ -753,6 +756,13 @@ def stage1_keys(
     compiler = hashlib.sha256(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
+    stage0_std_inputs = (
+        "cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt", "bootstrap/stage0_atomic.kova",
+    )
+    stage0_std_preparation = tree_hash(root, (), stage0_std_inputs)
+    objects = hashlib.sha256(
+        f"{compiler}\n{stage0_std_preparation}\n".encode()
+    ).hexdigest()[:24]
     staging, harness_entry, *fixtures = HARNESS_INPUTS
     harness_sources = stage1_import_hash(
         root, Path("compiler") / Path(harness_entry).name, (harness_entry, *fixtures),
@@ -760,12 +770,12 @@ def stage1_keys(
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
-    runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
+    runtime_core = tree_hash(root, ("runtime", "core"), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
-        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
+        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{objects}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
         "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
@@ -774,18 +784,53 @@ def stage1_keys(
     if executable_identity is not None:
         if bootstrap not in {"stage0", "seed"}:
             raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
+        # Match the native link roots in CMake's runtime archive.
+        memory_roots = (
+            "runtime/mem/c_abi_exports.kova",
+            "runtime/mem/island.kova",
+            "runtime/mem/arena_core.kova",
+            "runtime/mem/arena_island.kova",
+            "runtime/mem/system_allocator.kova",
+            "runtime/mem/perf_counters.kova",
+        )
+        debug_os_roots = (
+            "runtime/debug/c_abi_exports.kova",
+            "runtime/os/c_abi_exports.kova",
+            "runtime/host/os_c_abi_exports.kova",
+        )
         closure = {
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
             "imports": sources,
             "runtime_abi": tree_hash(root, ("runtime/abi/include", "runtime/arch"), ()),
-            # Includes the compact runtime, observation stub, static TLS and gc_pal.
+            # Includes the compact runtime, observation stub, static TLS and memory PALs.
             "native_runtime": tree_hash(
                 root, ("runtime/native", "runtime/mem"), (),
                 suffixes=NATIVE_SOURCE_SUFFIXES,
             ),
+            "native_kova_core": tree_hash(
+                root, ("runtime/core",), (), suffixes=SOURCE_EXTENSIONS,
+            ),
+            "native_kova_mem": {
+                path: stage1_import_hash(root, Path(path))
+                for path in memory_roots if (root / path).is_file()
+            },
+            "native_kova_fs": {
+                path: stage1_import_hash(root, Path(path))
+                for path in ("runtime/fs/c_abi_exports.kova", "runtime/host/cache_c_abi_exports.kova")
+                if (root / path).is_file()
+            },
+            "native_kova_debug_os": {
+                path: stage1_import_hash(root, Path(path))
+                for path in debug_os_roots if (root / path).is_file()
+            },
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
-                "bootstrap.lock", "bootstrap/boot_from_kir.c", "toolchain-sdk.lock.json",
+                "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
+                "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
+                "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
+                "bootstrap/seed_debug_os_stubs.c",
+                "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+                *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
         }
@@ -802,7 +847,15 @@ def stage1_keys(
                 {"stage0": digest, "imports": bootstrap_sources}, "stage0",
             )
         if bootstrap == "seed" or seed_fallback:
-            regular_file(root / "bootstrap/stage1_seed.bc", "Stage-1 seed")
+            seed_file = root / "bootstrap/stage1_seed.bc"
+            if not seed_file.is_file():
+                # After release cutover, the pinned manifest represents the
+                # seed in the source-tree hash without downloading at key time.
+                manifest = regular_file(root / "bootstrap/SEED_MANIFEST.txt", "Stage-1 seed manifest")
+                fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines()
+                              if "=" in line and not line.lstrip().startswith("#"))
+                if not re.fullmatch(r"[0-9a-f]{64}", fields.get("bitcode_sha256", "")):
+                    raise ValueError("Stage-1 seed manifest lacks a valid bitcode_sha256")
             # The pinned bitcode has the legacy loader even after the Stage-0 pin moves.
             legacy_sources = bootstrap_sources if stage0_version == "0.4.3" else stage1_import_hash(root, entry, legacy=True)
             seed_key = executable_key({
@@ -1561,6 +1614,21 @@ def command_cache_stats(args: argparse.Namespace) -> int:
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not command:
         raise CacheError("cache-stats requires a build command")
+    if (link_input := args.bootstrap_link_input) is not None:
+        with Path(link_input).open("rb") as stream:
+            archive = stream.read(8) == b"!<arch>\n"
+        if archive:
+            index = command.index(link_input)
+            if sys.platform == "darwin":
+                flags = ["-force_load", link_input]
+            elif os.name == "nt":
+                flags = [f"/WHOLEARCHIVE:{link_input}"]
+            else:
+                flags = ["--whole-archive", link_input, "--no-whole-archive"]
+            command[index:index + 1] = flags
+            print("Stage-1 link input is a retained CGU archive", flush=True)
+        else:
+            print("Stage-1 link input is a legacy single object", flush=True)
     if os.environ.get("KOVA_CACHE_STATS") != "1":
         return subprocess.run(command).returncode
 
@@ -1682,6 +1750,7 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--action", choices=("compile", "link"), required=True)
     stats.add_argument("--artifact", required=True)
     stats.add_argument("--prelink-hit", action="store_true")
+    stats.add_argument("--bootstrap-link-input", help="whole-load this input if the bootstrap emitted an archive")
     stats.add_argument("argv", nargs=argparse.REMAINDER)
 
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")

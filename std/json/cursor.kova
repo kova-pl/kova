@@ -21,6 +21,7 @@ pub enum JsonVal {
 }
 
 
+@no_suspend
 pub fn json_parse_int(input: String, start: i64) -> Result[i64, JsonErr] {
     let n = unsafe { keel_str_byte_len(input) }
     let mut pos = json_skip_ws(input, start)
@@ -52,6 +53,7 @@ pub fn json_parse_int(input: String, start: i64) -> Result[i64, JsonErr] {
     return Ok(acc * sign)
 }
 
+@no_suspend
 pub fn json_parse_string(input: String, start: i64) -> Result[String, JsonErr] {
     let n = unsafe { keel_str_byte_len(input) }
     let mut pos = json_skip_ws(input, start)
@@ -73,6 +75,7 @@ pub fn json_parse_string(input: String, start: i64) -> Result[String, JsonErr] {
     return Ok(decoded.value)
 }
 
+@no_suspend
 pub fn json_parse_value(input: String) -> Result[JsonVal, JsonErr] {
     let n = unsafe { keel_str_byte_len(input) }
     let pos = json_skip_ws(input, 0)
@@ -137,10 +140,12 @@ struct JsonCursorState {
     pending: u64,
 }
 
+@no_suspend
 fn json_value_delimiter(ch: i64) -> bool {
     return ch < 0 || is_ws(ch) || ch == 44 || ch == 93 || ch == 125
 }
 
+@no_suspend
 fn json_cursor_ws(input: JsonInput, mut pos: i64) -> i64 {
     while is_ws(input.byte(pos)) { pos += 1 }
     return pos
@@ -155,6 +160,7 @@ const JSON_CURSOR_NUMBER: i64 = -4
 const JSON_CURSOR_TYPE: i64 = -5
 const JSON_CURSOR_TRUNCATED: i64 = -6
 
+@no_suspend
 fn json_cursor_error(code: i64) -> JsonDecodeErr {
     if code == JSON_CURSOR_EOF { return JsonDecodeErr.UnexpectedEof }
     if code == JSON_CURSOR_ESCAPE || code == JSON_CURSOR_TRUNCATED { return JsonDecodeErr.InvalidEscape }
@@ -163,6 +169,7 @@ fn json_cursor_error(code: i64) -> JsonDecodeErr {
     return JsonDecodeErr.InvalidSyntax
 }
 
+@no_suspend
 fn json_scan_literal(input: JsonInput, start: i64, text: String) -> i64 {
     let literal = JsonInput.open(text)
     let mut i = 0
@@ -176,18 +183,23 @@ fn json_scan_literal(input: JsonInput, start: i64, text: String) -> i64 {
     return start + i
 }
 
+@no_suspend
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 @pure
+@no_suspend
 extern "C" fn keel_json_scan_string_run(address: i64, size: i64, pos: i64) -> i64
 
+@no_suspend
 fn json_unescaped_end(input: JsonInput, pos: i64) -> i64 {
     return unsafe { keel_json_scan_string_run(input.address, input.size, pos) }
 }
 
+@no_suspend
 fn json_hex_byte(ch: i64) -> bool {
     return is_digit(ch) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
 }
 
+@no_suspend
 fn json_hex_escape_truncated(input: JsonInput, start: i64) -> bool {
     let mut pos = start
     while pos < start + 4 {
@@ -199,6 +211,7 @@ fn json_hex_escape_truncated(input: JsonInput, start: i64) -> bool {
     return false
 }
 
+@no_suspend
 fn json_escape_truncated(input: JsonInput, pos: i64) -> bool {
     let escaped = input.byte(pos + 1)
     if escaped < 0 { return true }
@@ -215,6 +228,7 @@ fn json_escape_truncated(input: JsonInput, pos: i64) -> bool {
     return json_hex_escape_truncated(input, pos + 8)
 }
 
+@no_suspend
 fn json_skip_string(input: JsonInput, start: i64) -> i64 {
     let mut run = start + 1
     while true {
@@ -234,6 +248,7 @@ struct JsonDecodedString {
     end: i64,
 }
 
+@no_suspend
 fn json_decode_escapes(input: JsonInput, source: String, content: i64, first_escape: i64) -> JsonDecodedString {
     let buffer = unsafe { keel_buf_new() }
     json_builder_require(buffer != 0, "out of memory decoding JSON string")
@@ -258,6 +273,7 @@ fn json_decode_escapes(input: JsonInput, source: String, content: i64, first_esc
     return JsonDecodedString { value: "", end: end }
 }
 
+@no_suspend
 fn json_decode_string(input: JsonInput, source: String, start: i64) -> JsonDecodedString {
     let content = start + 1
     let end = json_unescaped_end(input, content)
@@ -276,7 +292,8 @@ pub struct JsonCursor {
 }
 
 impl JsonCursor {
-    pub fn create(input: String) -> JsonCursor {
+    @no_suspend
+    pub fn new(input: String) -> JsonCursor {
         return JsonCursor {
             input: JsonInput.open(input),
             source: input,
@@ -284,15 +301,22 @@ impl JsonCursor {
         }
     }
 
+    @doc(hidden)
+    @no_suspend
+    pub fn create(input: String) -> JsonCursor { return JsonCursor.new(input) }
+
+    @no_suspend
     pub fn skip_ws(self) -> void {
         self.state[0].pos = json_cursor_ws(self.input, self.state[0].pos)
     }
 
     // Return the byte at the current position, or -1 at end of input.
+    @no_suspend
     pub fn peek_byte(self) -> i64 {
         return self.input.byte(self.state[0].pos)
     }
 
+    @no_suspend
     pub fn expect_eof(self) -> Result[void, JsonDecodeErr] {
         self.skip_ws()
         if self.peek_byte() >= 0 { return Err(JsonDecodeErr.TrailingGarbage) }
@@ -300,10 +324,12 @@ impl JsonCursor {
         return Ok(void)
     }
 
+    @no_suspend
     fn container_bit(self) -> u64 {
         return builtin.bitcast[u64](1) << builtin.bitcast[u64](self.state[0].depth - 1)
     }
 
+    @no_suspend
     fn value_start_offset(self) -> i64 {
         if self.state[0].depth > 0 && (self.state[0].pending & self.container_bit()) == 0 {
             return JSON_CURSOR_SYNTAX
@@ -313,6 +339,7 @@ impl JsonCursor {
         return if start >= self.input.size { JSON_CURSOR_EOF } else { start }
     }
 
+    @no_suspend
     fn did_read(self, end: i64) -> void {
         self.state[0].pos = end
         if self.state[0].depth > 0 {
@@ -320,6 +347,7 @@ impl JsonCursor {
         }
     }
 
+    @no_suspend
     fn expect_container_start(self, object: bool) -> Result[void, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -340,14 +368,17 @@ impl JsonCursor {
         return Ok(void)
     }
 
+    @no_suspend
     pub fn expect_object_start(self) -> Result[void, JsonDecodeErr] {
         return self.expect_container_start(true)
     }
 
+    @no_suspend
     pub fn expect_array_start(self) -> Result[void, JsonDecodeErr] {
         return self.expect_container_start(false)
     }
 
+    @no_suspend
     fn next_member(self, object: bool) -> i64 {
         if self.state[0].depth == 0 { return JSON_CURSOR_SYNTAX }
         let bit = self.container_bit()
@@ -376,6 +407,7 @@ impl JsonCursor {
         return 1
     }
 
+    @no_suspend
     fn consume_key_colon(self, end: i64) -> i64 {
         let colon = json_cursor_ws(self.input, end)
         let ch = self.input.byte(colon)
@@ -385,6 +417,7 @@ impl JsonCursor {
         return 0
     }
 
+    @no_suspend
     pub fn next_object_field(self) -> Result[Option[String], JsonDecodeErr] {
         let next = self.next_member(true)
         if next < 0 { return Err(json_cursor_error(next)) }
@@ -397,16 +430,19 @@ impl JsonCursor {
         return Ok(Some(decoded.value))
     }
 
+    @no_suspend
     pub fn next_object_key(self) -> Result[Option[String], JsonDecodeErr] {
         return self.next_object_field()
     }
 
+    @no_suspend
     pub fn next_array_elem(self) -> Result[bool, JsonDecodeErr] {
         let next = self.next_member(false)
         if next < 0 { return Err(json_cursor_error(next)) }
         return Ok(next == 1)
     }
 
+    @no_suspend
     pub fn read_string(self) -> Result[String, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -417,6 +453,7 @@ impl JsonCursor {
         return Ok(decoded.value)
     }
 
+    @no_suspend
     fn scan_number_token(self, start: i64) -> JsonCursorNumber {
         let ch = self.input.byte(start)
         if ch != 45 && !is_digit(ch) {
@@ -430,18 +467,21 @@ impl JsonCursor {
     }
 
     // Compiler-generated unsigned decoders use these Result interfaces.
+    @no_suspend
     fn value_start(self) -> Result[i64, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         return Ok(start)
     }
 
+    @no_suspend
     fn scan_number(self, start: i64) -> Result[JsonNumber, JsonDecodeErr] {
         let number = self.scan_number_token(start)
         if number.end < 0 { return Err(json_cursor_error(number.end)) }
         return Ok(JsonNumber { end: number.end, integer: number.integer, error: "" })
     }
 
+    @no_suspend
     pub fn read_i64(self) -> Result[i64, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -460,6 +500,7 @@ impl JsonCursor {
         return Err(if number.integer { JsonDecodeErr.InvalidNumber } else { JsonDecodeErr.TypeMismatch })
     }
 
+    @no_suspend
     pub fn read_f64(self) -> Result[f64, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -483,6 +524,7 @@ impl JsonCursor {
         return Ok(value)
     }
 
+    @no_suspend
     pub fn read_bool(self) -> Result[bool, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -495,6 +537,7 @@ impl JsonCursor {
         return Ok(value)
     }
 
+    @no_suspend
     pub fn read_null(self) -> Result[void, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -506,17 +549,20 @@ impl JsonCursor {
     }
 
     // Return the exact JSON text of one value. The cursor advances past it.
+    @no_suspend
     pub fn read_raw_value(self) -> Result[String, JsonDecodeErr] {
         let start = try self.value_start()
         try self.skip_value()
         return Ok(json_span_text(self.source, JsonSpan { start: start, end: self.state[0].pos }))
     }
 
+    @no_suspend
     pub fn is_null(self) -> bool {
         let start = json_cursor_ws(self.input, self.state[0].pos)
         return json_scan_literal(self.input, start, "null") >= 0
     }
 
+    @no_suspend
     pub fn skip_value(self) -> Result[void, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
@@ -560,6 +606,7 @@ impl JsonCursor {
     }
 }
 
+@no_suspend
 fn json_decode_from_path(error: JsonPathError) -> JsonDecodeErr {
     if error.reason == "unterminated string" || error.reason == "expected JSON value" {
         return JsonDecodeErr.UnexpectedEof

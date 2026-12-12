@@ -1,0 +1,89 @@
+//! Incremental MCP stream framing shared by stdio and in-memory callers.
+package tools.mcp
+
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, to_lower, trim_ascii}
+
+pub enum McpFraming {
+    ContentLength,
+    LineJson,
+}
+
+pub struct McpFrame {
+    pub body: String,
+    pub consumed: i64,
+}
+
+const MAX_HEADER: i64 = 8192
+const MAX_BODY: i64 = 67108864
+
+pub fn mcp_encode_frame(framing: McpFraming, body: String) -> Result[String, String] {
+    let size = byte_len(body)
+    if size > MAX_BODY { return Err("MCP body too large") }
+    return match framing {
+        McpFraming.ContentLength => Ok(f"Content-Length: {size}\r\n\r\n" + body),
+        McpFraming.LineJson => {
+            if find_byte_offset(body, "\n", 0).is_some() || find_byte_offset(body, "\r", 0).is_some() {
+                return Err("line JSON requires a single line")
+            }
+            Ok(body + "\n")
+        },
+    }
+}
+
+// None asks for more bytes. After an error the caller should close the stream.
+pub fn mcp_decode_frame(framing: McpFraming, input: String) -> Result[Option[McpFrame], String] {
+    if match framing { McpFraming.LineJson => true, _ => false } {
+        let Some(end) = find_byte_offset(input, "\n", 0) else {
+            if byte_len(input) > MAX_BODY + 1 { return Err("MCP line too large") }
+            return Ok(None)
+        }
+        let end_body = if end > 0 && byte_at(input, end - 1) == 13 { end - 1 } else { end }
+        if end_body > MAX_BODY { return Err("MCP line too large") }
+        return Ok(Some(McpFrame { body: byte_slice(input, 0, end_body), consumed: end + 1 }))
+    }
+    let Some(end) = find_byte_offset(input, "\r\n\r\n", 0) else {
+        if byte_len(input) >= MAX_HEADER { return Err("MCP header too large") }
+        return Ok(None)
+    }
+    let start_body = end + 4
+    if start_body > MAX_HEADER { return Err("MCP header too large") }
+
+    let mut at = 0
+    let mut length = -1
+    while at <= end {
+        let Some(next) = find_byte_offset(input, "\r\n", at) else { return Err("invalid MCP header") }
+        let line = byte_slice(input, at, next)
+        let Some(colon) = find_byte_offset(line, ":", 0) else { return Err("invalid MCP header") }
+        if colon == 0 { return Err("empty MCP header name") }
+        for i in 0..colon {
+            let ch = byte_at(line, i)
+            let punctuation = find_byte_offset("!#$%&'*+-.^_`|~", byte_slice(line, i, i + 1), 0).is_some()
+            if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || punctuation) {
+                return Err("invalid MCP header name")
+            }
+        }
+        for i in colon + 1..byte_len(line) {
+            let ch = byte_at(line, i)
+            if ch != 9 && (ch < 32 || ch > 126) { return Err("invalid MCP header value") }
+        }
+        if to_lower(byte_slice(line, 0, colon)) == "content-length" {
+            if length >= 0 { return Err("duplicate Content-Length") }
+            let value = trim_ascii(byte_slice(line, colon + 1, byte_len(line)))
+            if value == "" { return Err("empty Content-Length") }
+            length = 0
+            for i in 0..byte_len(value) {
+                let digit = byte_at(value, i) - 48
+                if digit < 0 || digit > 9 || length > (MAX_BODY - digit) / 10 {
+                    return Err("invalid Content-Length")
+                }
+                length = length * 10 + digit
+            }
+        }
+        at = next + 2
+    }
+
+    if length < 0 { return Err("missing Content-Length") }
+    let consumed = start_body + length
+    if byte_len(input) < consumed { return Ok(None) }
+    return Ok(Some(McpFrame { body: byte_slice(input, start_body, consumed), consumed: consumed }))
+}

@@ -17,7 +17,7 @@ SOURCE = """\
 trait Read { fn get(self) -> i64 }
 struct Counter { n: i64 }
 impl Read for Counter { fn get(self) -> i64 { return self.n } }
-extern "c" fn opaque_clobber()
+extern "C" fn opaque_clobber()
 
 fn known_receiver() -> i64 {
     let value: dyn Read = Counter { n: 4 }
@@ -34,9 +34,9 @@ struct Payload { a: i64; b: i64; c: i64 }
 @repr(.packed)
 struct Packed { pad: u8; wide: i64 }
 fn sync_increment(n: i32) -> i32 { return n + 1 }
-fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> ref mut Payload {
+fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> i64 {
     dst.a = src.a + packed.wide
-    return dst
+    return dst.a
 }
 fn slice_accepts_empty(bytes: []u8) -> i64 { return bytes.len() }
 fn empty_slice() -> i64 {
@@ -44,7 +44,7 @@ fn empty_slice() -> i64 {
     return slice_accepts_empty(bytes)
 }
 
-@align(16)
+@repr(align: 16)
 struct Fresh { a: i64; b: i64; c: i64; d: i64 }
 fn allocate_unique() -> ref Fresh { return new Fresh { a: 1, b: 2, c: 3, d: 4 } }
 
@@ -156,10 +156,12 @@ def test_param_and_scalar_signature_invariants(debug, optimized):
     assert result == "i32" and re.fullmatch(rf"i32 {SSA}", params), (result, params)
 
     result, params, body = function(debug, "keel_fn_modal_borrows")
+    assert "readonly" not in params.split(", ", 1)[0].split(), params
     packed = params.rsplit(", ", 1)[1]
     assert "align" not in packed.split(), packed
     assert re.search(r"\bload i64, ptr [^,]+, align 1\b", body), body
-    assert "noalias" not in result.split(), result
+    # C8 rejects returning caller-owned references; inspect a copied scalar.
+    assert result == "i64", result
 
     _, params, _ = function(optimized, "keel_fn_modal_borrows")
     dst, src, _ = re.split(r", (?![^()]*\))", params)
@@ -276,11 +278,10 @@ def test_aggregate_stack_lifetimes(work, compiler):
         """
 import std.task.{TaskMgr}
 
-extern "c" fn keel_coro_current_stack_limit() -> usize
-extern "c" fn keel_coro_stack_check(frame_bytes: usize) -> void
-extern "c" fn keel_coro_yield() -> void
+extern "C" fn keel_coro_current_stack_limit() -> usize
+extern "C" fn keel_coro_stack_check(frame_bytes: usize) -> void
+extern "C" fn keel_coro_yield() -> void
 
-@inline(.never)
 fn stack_branches(arm: i64, read_at: i64) -> i64 {
     assert(unsafe { keel_coro_current_stack_limit() } != 0)
     unsafe { keel_coro_stack_check(393216) }
@@ -301,10 +302,8 @@ fn stack_branches(arm: i64, read_at: i64) -> i64 {
     return -1
 }
 
-@inline(.never)
 fn return_array(value: i64) -> [4]i64 { return [value; 4] }
 
-@inline(.never)
 fn verify_calls(arm: i64, index: i64, left: String, right: String) -> void {
 """)
     for arm in range(call_branches):
@@ -327,7 +326,6 @@ fn verify_calls(arm: i64, index: i64, left: String, right: String) -> void {
     assert(false)
 }
 
-@inline(.never)
 fn verify_loop(index: i64) -> void {
     for i in 0..6 {
         let original: [16]i64 = [i; 16]
@@ -390,9 +388,12 @@ fn main() -> void {{
     check_lifetimes(calls, results)
     _, _, loop = function(ir, "keel_fn_verify_loop")
     arrays = set(re.findall(r"^  (%[\w.]+) = alloca \[8 x i64\]", loop, re.M))
-    captured = arrays.intersection(re.findall(r"call void @keel_ctx_push\(i64 \d+, ptr (%[\w.]+)\)", loop))
-    assert captured, "missing aggregate captured by defer"
-    for slot in captured:
+    # Deferred bodies are expanded at exits. Their captured aggregate and its
+    # initial copy must survive continue, break and suspension without a reuse
+    # lifetime, whether cleanup needs a runtime closure or inline statements.
+    assert arrays, "missing aggregate retained by defer"
+    for slot in arrays:
+        assert re.search(rf"getelementptr .* ptr {re.escape(slot)},", loop), slot
         assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(slot)}\)", loop)
 
     for level in ("-O0", "-O2"):
@@ -423,6 +424,23 @@ def main():
             run(work, opt, "-passes=verify", "-disable-output", path)
             modules.append(ir)
         debug, o2, o3 = modules
+
+        mutation = work / "mutation.kova"
+        mutation.write_text("""import std.mem
+struct Payload { value: i64 }
+fn update(target: ref mut Payload) { target.value = 42 }
+fn main() -> i64 {
+    let island = MutIsland[Payload].create_with_budget(65536, Payload { value: 1 })
+    let result = island.with_mut(|target: ref mut Payload| -> i64 {
+        update(target)
+        return target.value
+    })
+    island.destroy()
+    assert_eq(result, 42)
+    return 0
+}
+""", encoding="utf-8")
+        run(work, compiler, "run", mutation, "--opt=3")
 
         test_param_and_scalar_signature_invariants(debug, o2)
         test_fresh_unique_return(o2)

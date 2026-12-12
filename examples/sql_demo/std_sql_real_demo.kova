@@ -1,0 +1,79 @@
+//! File-backed SQL through the experimental SQL demo API.
+
+import std.fs
+import sql
+
+fn require(passed: bool) -> void {
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn create_orders(path: String, hostile: String) -> Result[void, SqlErr] {
+    let db = try SqlDb.open(path)
+    defer db.close()
+
+    try db.begin()
+    try db.exec("CREATE TABLE IF NOT EXISTS orders (id INT, customer TEXT, active BOOL)")
+    let insert = try db.prepare("INSERT INTO orders (id, customer, active) VALUES ($1, $2, $3)")
+    defer insert.finalize()
+    try insert.bind_i64(1, 42)
+    try insert.bind_text(2, hostile)
+    try insert.bind_i64(3, 1)
+    assert_eq(try insert.exec(), 1)
+    try insert.bind_i64(1, 7)
+    try insert.bind_text(2, "a second order")
+    assert_eq(try insert.exec(), 1)
+    try db.commit()
+
+    let by_customer = try db.prepare("SELECT id FROM orders WHERE customer = ? ORDER BY id LIMIT 2")
+    defer by_customer.finalize()
+    try by_customer.bind_text(1, hostile)
+    require(try by_customer.step())
+    assert_eq(try by_customer.col_i64(0), 42)
+    require(!(try by_customer.step()))
+
+    assert_eq(try db.exec("UPDATE orders SET active = FALSE WHERE id = 42"), 1)
+    assert_eq(try db.exec("DELETE FROM orders WHERE id = 7"), 1)
+
+    try db.begin()
+    assert_eq(try db.exec("UPDATE orders SET customer = 'discarded' WHERE id = 42"), 1)
+    assert_eq(try db.exec("INSERT INTO orders VALUES (99, 'discarded order', FALSE)"), 1)
+    let pending = try db.prepare("SELECT customer FROM orders WHERE id = 42")
+    defer pending.finalize()
+    require(try pending.step())
+    require((try pending.col_text(0)) == "discarded")
+    try db.rollback()
+    return Ok(void)
+}
+
+fn verify_orders(path: String, hostile: String) -> Result[void, SqlErr] {
+    let db = try SqlDb.open(path)
+    defer db.close()
+    let rows = try db.prepare("SELECT * FROM orders ORDER BY id DESC")
+    defer rows.finalize()
+
+    require(try rows.step())
+    assert_eq(try rows.col_i64(0), 42)
+    let customer = try rows.col_text(1)
+    assert_eq(try rows.col_i64(2), 0)
+    require(!(try rows.step()))
+    require(customer == hostile)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let fs = OsFs.open(".") catch { return 1 }
+    defer fs.destroy()
+    let directory = fs.temp_dir() catch { return 1 }
+    let path = directory + "/orders.wal"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(directory) catch {}
+    }
+
+    let hostile = "' OR '1'='1'; DROP TABLE orders;--"
+    create_orders(path, hostile) catch error { println(error.message()); return 1 }
+    verify_orders(path, hostile) catch error { println(error.message()); return 1 }
+
+    println("embedded SQL CRUD, binding, rollback, and reopen PASS")
+    return 0
+}

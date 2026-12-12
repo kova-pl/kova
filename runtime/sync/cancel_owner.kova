@@ -1,0 +1,77 @@
+package rt.sync.cancel_owner
+
+import rt.atomic.{kova_atomic_fetch_add_usize_relaxed, atomic_fetch_sub_usize}
+import rt.sync.cancel_layout.{KovaCancelState, KovaCancelLineage, KovaCancelHeader, KovaCancelFlags, kova_cancel_deadline}
+
+@repr(.c)
+struct KovaCancelOwnerPrefix { state: KovaCancelState, parent: usize }
+
+@repr(.c)
+struct KovaCancelOwner { prefix: KovaCancelOwnerPrefix, refs: usize }
+
+extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+
+pub fn kova_cancel_init(state: usize, parent: usize, deadline: i64, shielded: bool) {
+    unsafe {
+        let _cleared = memset(state, 0, sizeof[KovaCancelState]() as usize)
+        let inherited = kova_cancel_deadline(parent)
+        let effective = if inherited > 0 && (deadline <= 0 || inherited < deadline) { inherited } else { deadline }
+        let header = ptr.from_addr[*mut KovaCancelHeader](state)
+        *header = KovaCancelHeader {
+            flags: KovaCancelFlags { canceled: false, shielded: shielded },
+            deadline: effective,
+            parent: parent,
+        }
+    }
+}
+
+fn kova_cancel_owner_slot(state: usize) -> *mut usize {
+    return unsafe { ptr.from_addr[*mut usize](state + sizeof[KovaCancelLineage]() as usize) }
+}
+
+fn kova_cancel_parent_slot(owner: usize) -> *mut usize {
+    return unsafe { ptr.from_addr[*mut usize](owner + sizeof[KovaCancelState]() as usize) }
+}
+
+fn kova_cancel_refcount(owner: usize) -> usize {
+    return owner + sizeof[KovaCancelOwnerPrefix]() as usize
+}
+
+pub fn kova_cancel_owner_retain(state: usize) -> usize {
+    if state == 0 { return 0 }
+    let owner = unsafe { *kova_cancel_owner_slot(state) }
+    if owner != 0 {
+        let _previous = kova_atomic_fetch_add_usize_relaxed(kova_cancel_refcount(owner), 1)
+    }
+    return owner
+}
+
+pub fn kova_cancel_owner_release(owner: usize) {
+    let mut current = owner
+    while current != 0 && atomic_fetch_sub_usize(kova_cancel_refcount(current), 1) == 1 {
+        unsafe {
+            let parent = *kova_cancel_parent_slot(current)
+            free(current)
+            current = parent
+        }
+    }
+}
+
+// Heap-owned descendants keep their parent's token alive. Standalone tokens
+// still borrow their parent for the lifetime specified by the C ABI.
+pub fn kova_cancel_create_owned(parent: usize, deadline: i64) -> usize {
+    unsafe {
+        let owner = malloc(sizeof[KovaCancelOwner]() as usize)
+        if owner == 0 { return 0 }
+        kova_cancel_init(owner, parent, deadline, false)
+        let owner_slot = kova_cancel_owner_slot(owner)
+        *owner_slot = owner
+        let parent_slot = kova_cancel_parent_slot(owner)
+        *parent_slot = kova_cancel_owner_retain(parent)
+        let refs = ptr.from_addr[*mut usize](kova_cancel_refcount(owner))
+        *refs = 1
+        return owner
+    }
+}

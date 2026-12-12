@@ -85,6 +85,74 @@ class BundledSysrootTests(unittest.TestCase):
                 )
                 self.assertEqual(win_exe.read_bytes()[:2], b"MZ")
 
+                # Objects compiled with UCRT <stdio.h> emit COMDAT SelectAny definitions
+                # of fprintf/printf/vsnprintf/snprintf. Linking them against the bundled
+                # sysroot must not collide with crt_startup.obj in libcmt.lib.
+                comdat_c = Path(tmp) / "win_comdat.c"
+                comdat_o = Path(tmp) / "win_comdat.obj"
+                comdat_exe = Path(tmp) / "win_comdat.exe"
+                comdat_c.write_text(
+                    "#include <stdarg.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+                    "typedef struct _FILE FILE;\n"
+                    "__declspec(dllimport) FILE* __acrt_iob_func(unsigned ix);\n"
+                    "__declspec(dllimport) int __stdio_common_vfprintf(uint64_t, FILE*, const char*, void*, va_list);\n"
+                    "__declspec(dllimport) int __stdio_common_vsprintf(uint64_t, char*, size_t, const char*, void*, va_list);\n"
+                    "__attribute__((used)) __inline int printf(const char* fmt, ...) {\n"
+                    "    va_list a; va_start(a, fmt);\n"
+                    "    int r = __stdio_common_vfprintf(0, __acrt_iob_func(1), fmt, NULL, a);\n"
+                    "    va_end(a); return r;\n"
+                    "}\n"
+                    "__attribute__((used)) __inline int snprintf(char* b, size_t n, const char* fmt, ...) {\n"
+                    "    va_list a; va_start(a, fmt);\n"
+                    "    int r = __stdio_common_vsprintf(2ULL, b, n, fmt, NULL, a);\n"
+                    "    va_end(a); return r;\n"
+                    "}\n"
+                    "static __declspec(thread) int tls_counter = 1;\n"
+                    "int main(void) { char buf[16]; snprintf(buf, sizeof(buf), \"%d\", tls_counter); printf(\"%s\", buf); return 0; }\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [
+                        clang, "--target=x86_64-pc-windows-msvc", "-fms-compatibility",
+                        "-std=c11", "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+                        "-c", str(comdat_c), "-o", str(comdat_o),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        lld_link, "/nologo", "/machine:x64", "/subsystem:console",
+                        f"/libpath:{win_lib}", f"/out:{comdat_exe}", str(comdat_o),
+                        "libcmt.lib", "libvcruntime.lib", "libucrt.lib",
+                        "legacy_stdio_definitions.lib", "kernel32.lib",
+                    ],
+                    check=True, env={"PATH": os.environ.get("PATH", "")},
+                )
+                self.assertEqual(comdat_exe.read_bytes()[:2], b"MZ")
+                if sys.platform == "win32":
+                    out = subprocess.check_output([str(comdat_exe)], text=True)
+                    self.assertEqual(out, "1")
+
+                # Shared library (/dll) links against the bundled sysroot must resolve _DllMainCRTStartup.
+                dll_c = Path(tmp) / "win_dll.c"
+                dll_o = Path(tmp) / "win_dll.obj"
+                dll_out = Path(tmp) / "win_dll.dll"
+                dll_c.write_text("__declspec(dllexport) int kova_dll_probe(void) { return 42; }\n", encoding="utf-8")
+                subprocess.run(
+                    [clang, "--target=x86_64-pc-windows-msvc", "-O2", "-c", str(dll_c), "-o", str(dll_o)],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        lld_link, "/nologo", "/machine:x64", "/dll",
+                        f"/libpath:{win_lib}", f"/out:{dll_out}", str(dll_o),
+                        "libcmt.lib", "libvcruntime.lib", "libucrt.lib",
+                        "legacy_stdio_definitions.lib", "kernel32.lib",
+                    ],
+                    check=True, env={"PATH": os.environ.get("PATH", "")},
+                )
+                self.assertEqual(dll_out.read_bytes()[:2], b"MZ")
+
     @unittest.skipUnless(
         sys.platform.startswith("linux")
         and Path("/usr/lib/x86_64-linux-musl/libc.a").is_file()

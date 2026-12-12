@@ -15,9 +15,10 @@ import opt.kbm3_layout.{FrozenImage, ImageReadMode}
 import llvm_kir_parse.{lkp_hash_shard}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
 import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_comptime_file, shm_comptime_file_payload}
-import std.bytes.{Bytes}
+import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
+import std.encoding.{hex_encode_bytes}
 import std.json.{JsonBuilder}
 import std.fmt.{Buf}
 import runtime_abi
@@ -25,6 +26,7 @@ import std.text.{contains, ends_with, find_byte_offset, replace_all, split_vec, 
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
+extern "C" fn keel_host_sha256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
 
 // The project driver owns overlays and loaded-source bookkeeping. overlays
 // returns an owned vector, and paths must use the loader's absolute spelling.
@@ -38,13 +40,6 @@ pub struct HostFrontendServices {
     pub reset_loaded: fn(i64),
     pub record_loaded: fn(i64, String),
 }
-const HFC_ANALYSIS: Key[fn(String) -> i64] = Key[fn(String) -> i64] {}
-const HFC_CHECK_DIAGNOSTIC: Key[Vec[bool]] = Key[Vec[bool]] {}
-
-pub fn host_analysis_scope[T](sink: fn(String) -> i64, body: fn() -> T) -> T {
-    with (HFC_ANALYSIS: sink) { return body() }
-}
-
 pub fn host_frontend_digest(text: String) -> String { return blake3_hex(text) }
 pub fn host_content_sha256(text: String) -> String { return sha256_hex(text) }
 
@@ -78,7 +73,7 @@ pub fn host_float_bits(value: f64, width: i64) -> u64 {
 
 // All project and cache paths use forward slashes at this boundary.
 fn hfc_dirname(path: String) -> String {
-    let mut i = path.len - 1
+    let mut i = path.len() - 1
     while i >= 0 && build_str_at(path, i) != 47 { i -= 1 }
     if i < 0 { return "." }
     if i == 0 || (i == 2 && build_str_at(path, 1) == 58) { return build_str_slice(path, 0, i + 1) }
@@ -86,27 +81,13 @@ fn hfc_dirname(path: String) -> String {
 }
 
 fn hfc_basename(path: String) -> String {
-    let mut i = path.len - 1
+    let mut i = path.len() - 1
     while i >= 0 && build_str_at(path, i) != 47 { i -= 1 }
-    return build_str_slice(path, i + 1, path.len)
+    return build_str_slice(path, i + 1, path.len())
 }
 
 fn hfc_join(dir: String, name: String) -> String {
     return if ends_with(dir, "/") { dir + name } else { dir + "/" + name }
-}
-
-fn hfc_relative(root: String, path: String) -> String {
-    let mut base = root
-    let mut up = ""
-    while true {
-        let prefix = hfc_join(base, "")
-        if starts_with(path, prefix) { return up + build_str_slice(path, prefix.len, path.len) }
-        let parent = hfc_dirname(base)
-        if parent == base { return path }
-        base = parent
-        up = up + "../"
-    }
-    return path
 }
 
 fn hfc_run_write(path: String, text: String) -> Result[void, String] {
@@ -114,13 +95,12 @@ fn hfc_run_write(path: String, text: String) -> Result[void, String] {
     let parent = try build_cache_directory(hfc_dirname(normalized))
     defer parent.destroy()
     let name = hfc_basename(normalized)
-    let old = parent.read_to_string(name, text.len) catch { return parent.write_atomic(name, text) }
+    let old = parent.read_to_string(name, text.len()) catch { return parent.write_atomic(name, text) }
     if old == text { return Ok(void) }
     return parent.write_atomic(name, text)
 }
 
 pub fn host_write_analysis(path: String, text: String) -> i64 {
-    if let Some(sink) = context.get(HFC_ANALYSIS) { return sink(text) }
     hfc_run_write(path, text) catch { return 1 }
     return 0
 }
@@ -135,6 +115,7 @@ pub fn host_bmeta_write_companion(path: String, header: String, payload: String)
 // persistence use the existing binary-safe runtime filesystem capability.
 @no_suspend
 extern "C" fn keel_eprintln(text: String)
+@no_suspend
 extern "C" fn keel_buf_push_text_slice(buffer: i64, text: String, start: i64, end: i64)
 extern "C" fn keel_rt_host_stdout_path() -> String
 
@@ -147,7 +128,7 @@ fn hfc_os() -> String { return unsafe { keel_rt_host_os() } }
 pub fn host_bmeta_companion_path() -> String {
     let path = unsafe { keel_rt_host_stdout_path() }
     if !ends_with(path, ".bmeta") || !hfc_is_file(hfc_canonical(path)) { return "" }
-    return build_str_slice(path, 0, path.len - 6) + ".comptime"
+    return build_str_slice(path, 0, path.len() - 6) + ".comptime"
 }
 
 const HFC_INPUT_LIMIT: i64 = 536870912
@@ -157,12 +138,13 @@ const HFC_BMETA_LIMIT: i64 = 67108864
 struct HfcFile { id: String, path: String, digest: String, }
 struct HfcDirEntry { name: String, kind: i64, }
 struct HfcInputs {
+    capture: Option[HnoCapture],
     files: Vec[HfcFile],
     dependencies: Vec[HfcFile],
     ids: HashMap[String, String],
     paths: HashMap[String, String],
     snapshot: HcaInputSnapshot,
-    check_only: bool,
+    memo: Option[BuildCacheFs],
 }
 
 fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
@@ -185,7 +167,7 @@ fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[Bytes, 
     }
     defer count_storage.destroy()
     let count = unsafe { builtin.ptr_cast[*mut usize](count_storage.as_mut_ptr()) }
-    let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, builtin.lossy_to[usize](name.len),
+    let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, builtin.lossy_to[usize](name.len()),
         0, data.as_mut_ptr(), builtin.lossy_to[usize](size + 1), count) }
     if status != 0 || unsafe { *count } != builtin.lossy_to[usize](size) {
         data.destroy()
@@ -218,45 +200,193 @@ fn hfc_binary_digest(bytes: Bytes) -> String { return blake3_hex_bytes_buf(bytes
 fn hfc_file_digest(path: String) -> Result[String, String] {
     let bytes = try hfc_read_bytes(path, HFC_INPUT_LIMIT)
     defer bytes.destroy()
-    return Ok(hfc_binary_digest(bytes))
+    return Ok(hca_sha256(bytes))
 }
 
-fn hfc_compiler_digest() -> Result[String, String] {
+@cfg(target_os: "linux")
+fn hfc_compiler_path() -> Result[String, String] {
+    // Opening the procfs magic link pins the running executable even after a
+    // rename or unlink. Resolving it to a pathname would discard that binding.
+    return Ok("/proc/self/exe")
+}
+
+@cfg(target_os: "macos")
+fn hfc_compiler_path() -> Result[String, String] {
     let path = hfc_canonical(unsafe { keel_rt_host_executable() })
-    let size = unsafe { keel_rt_host_file_size(path) }
-    if size <= 0 { return Err("cannot fingerprint compiler") }
-    let stamp = unsafe { keel_rt_host_file_stamp(path) }
-    let fs = try BuildCacheFs.open(hfc_dirname(path))
-    defer fs.destroy()
-    let name = hfc_basename(path)
-    let name_size = builtin.lossy_to[usize](name.len)
-    let chunk_size = 4194304
-    let bytes = Bytes.with_capacity(chunk_size) catch { return Err("cannot allocate compiler fingerprint buffer") }
-    defer bytes.destroy()
-    let count_bytes = Bytes.with_capacity(sizeof[usize]()) catch { return Err("cannot allocate compiler fingerprint count") }
-    defer count_bytes.destroy()
-    let count = unsafe { builtin.ptr_cast[*mut usize](count_bytes.as_mut_ptr()) }
-    let mut material = Buf.new()
-    defer material.close()
-    // Keep the original compiler fingerprint when cache acceleration is off.
-    let native_hash = hfc_os() == "windows" && hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })
-    let schema = if native_hash { "keel.compiler.sha256-chunks.v1" } else { "keel.compiler.v1" }
-    material.append(f"{schema}\n{size}\n")
-    let mut start = 0
-    while start < size {
-        let width = if size - start > chunk_size { chunk_size } else { size - start }
-        let length = builtin.lossy_to[usize](width)
-        let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, name_size,
-            builtin.lossy_to[u64](start), bytes.as_mut_ptr(), length, count) }
-        if status != 0 || unsafe { *count } != length { return Err("cannot read compiler fingerprint chunk") }
-        bytes.set_len(width)
-        material.append(if native_hash { hca_sha256(bytes) } else { hfc_binary_digest(bytes) })
-        start += width
+    if path == "" { return Err("cannot resolve compiler executable") }
+    return Ok(path)
+}
+
+@cfg(target_os: "windows")
+fn hfc_compiler_path() -> Result[String, String] {
+    return Err("running compiler image identity is unavailable")
+}
+
+extern "C" fn openat(directory: i32, path: String, flags: i32) -> i32
+
+@cfg(target_os: "linux")
+fn hfc_compiler_open(path: String) -> i32 {
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK. A swapped-in FIFO must never block.
+    return unsafe { openat(-100, path, 0x80000 | 0x800) }
+}
+
+@cfg(target_os: "macos")
+fn hfc_compiler_open(path: String) -> i32 {
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW.
+    return unsafe { openat(-2, path, 0x01000104) }
+}
+
+@cfg(target_os: "windows")
+fn hfc_compiler_open(path: String) -> i32 { return -1 }
+
+@cfg(target_os: "linux")
+extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    let storage = Bytes.with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.destroy()
+    let p = storage.as_mut_ptr()
+    if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
+    let file = unsafe { *builtin.ptr_cast[*const LinuxX8664Stat](p) }
+    return hfc_compiler_native_stamp(path, file.mode, file.device, file.inode, file.size,
+        file.mtime_s, file.mtime_ns, file.ctime_s, file.ctime_ns)
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    let storage = Bytes.with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.destroy()
+    let p = storage.as_mut_ptr()
+    if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
+    let file = unsafe { *builtin.ptr_cast[*const LinuxAarch64Stat](p) }
+    return hfc_compiler_native_stamp(path, file.mode, file.device, file.inode, file.size,
+        file.mtime_s, file.mtime_ns, file.ctime_s, file.ctime_ns)
+}
+
+fn hfc_compiler_native_stamp(path: String, mode: u32, device: u64, inode: u64, size: i64,
+    mtime_s: i64, mtime_ns: i64, ctime_s: i64, ctime_ns: i64) -> Result[InputFileStamp, String] {
+    if (mode & 0xf000) != 0x8000 || size <= 0 || mtime_s < 0 || ctime_s <= 0 {
+        return Err("compiler lacks regular file metadata")
     }
-    if unsafe { keel_rt_host_file_size(path) } != size || unsafe { keel_rt_host_file_stamp(path) } != stamp {
+    return Ok(InputFileStamp {
+        target: path, device: device, inode: inode, size: size,
+        mtime_ns: mtime_s * 1000000000 + mtime_ns,
+        ctime_ns: ctime_s * 1000000000 + ctime_ns,
+    })
+}
+
+@cfg(target_os: "macos")
+extern "C" fn getpid() -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn proc_pidfdinfo(process: i32, fd: i32, flavor: i32, buffer: *mut u8, size: i32) -> i32
+
+@cfg(target_os: "macos")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    // sys/proc_info.h: PROC_PIDFDVNODEINFO returns struct vnode_fdinfo.
+    let storage = Bytes.with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.destroy()
+    if unsafe { proc_pidfdinfo(getpid(), fd, 1, storage.as_mut_ptr(), 176) } != 176 {
+        return Err("cannot stat open compiler")
+    }
+    return hfc_darwin_vnode_stamp(path, hfc_bytes_address(storage) + 24)
+}
+
+@cfg(target_os: "macos")
+fn hfc_darwin_vnode_stamp(path: String, address: i64) -> Result[InputFileStamp, String] {
+    // struct vnode_info starts with vinfo_stat on both 64-bit Darwin ABIs.
+    let device = unsafe { builtin.lossy_to[u64](builtin.to[i64](ptr_load[i32](address, 0))) }
+    let mode = unsafe { builtin.to[u32](ptr_load[u16](address, 2)) }
+    let inode = unsafe { ptr_load[u64](address, 1) }
+    let size = unsafe { ptr_load[i64](address, 11) }
+    return hfc_compiler_native_stamp(path, mode, device, inode, size,
+        unsafe { ptr_load[i64](address, 5) }, unsafe { ptr_load[i64](address, 6) },
+        unsafe { ptr_load[i64](address, 7) }, unsafe { ptr_load[i64](address, 8) })
+}
+
+@cfg(target_os: "macos")
+extern "C" fn _dyld_get_image_header(index: u32) -> *const u8
+
+@cfg(target_os: "macos")
+extern "C" fn proc_pidinfo(process: i32, flavor: i32, argument: u64, buffer: *mut u8, size: i32) -> i32
+
+@cfg(target_os: "macos")
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
+    // _NSGetExecutablePath supplies a candidate pathname. Authenticate the
+    // opened file against the vnode backing the main Mach-O header mapping.
+    let header = unsafe { builtin.lossy_to[i64](builtin.addr(_dyld_get_image_header(0))) }
+    if header == 0 || unsafe { ptr_load[u32](header, 3) } != 2 {
+        return Err("cannot locate main Mach-O image")
+    }
+    // sys/proc_info.h: PROC_PIDREGIONPATHINFO returns proc_regionwithpathinfo.
+    let storage = Bytes.with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
+    defer storage.destroy()
+    if unsafe { proc_pidinfo(getpid(), 8, builtin.lossy_to[u64](header), storage.as_mut_ptr(), 1272) } != 1272 {
+        return Err("cannot inspect running compiler image")
+    }
+    let address = hfc_bytes_address(storage)
+    // pri_address is at byte 80. The main header starts its file-backed region.
+    if unsafe { ptr_load[i64](address, 10) } != header {
+        return Err("cannot identify running compiler mapping")
+    }
+    let image = try hfc_darwin_vnode_stamp(stamp.target, address + 96)
+    if !input_stamp_equal(stamp, image) { return Err("compiler path refers to a different image") }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] { return Ok(void) }
+
+@cfg(target_os: "windows")
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
+    return Err("running compiler image identity is unavailable")
+}
+
+@cfg(target_os: "windows")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    return Err("compiler handle metadata is unavailable")
+}
+
+@cfg(target_os: "linux")
+extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
+
+@cfg(target_os: "macos")
+extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
+
+@cfg(target_os: "windows")
+fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize { return -1 }
+
+fn hfc_verify_compiler_stamp(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
+    if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) {
         return Err("compiler changed while fingerprinting")
     }
-    return Ok(host_frontend_digest(material.finish()))
+    return Ok(void)
+}
+
+fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String] {
+    if stamp.size > HFC_INPUT_LIMIT { return Err("compiler exceeds read limit") }
+    try hfc_verify_compiler_stamp(fd, stamp)
+    let capacity = stamp.size + 1
+    let bytes = Bytes.with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
+    defer bytes.destroy()
+    let mut size: i64 = 0
+    while size < capacity {
+        let tail = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](size)) }
+        let count = unsafe { pread(fd, tail, builtin.lossy_to[usize](capacity - size), size) }
+        if count < 0 { return Err("cannot read open compiler") }
+        if count == 0 { break }
+        size += builtin.to[i64](count)
+    }
+    if size != stamp.size { return Err("compiler changed size while fingerprinting") }
+    let digest = Bytes.with_capacity(32) catch { return Err("cannot allocate compiler digest") }
+    defer digest.destroy()
+    let hashed = unsafe { keel_host_sha256(builtin.ptr_cast[*const u8](bytes.as_mut_ptr()),
+        builtin.lossy_to[u32](size), digest.as_mut_ptr()) }
+    if unsafe { builtin.addr(hashed) } == 0 { return Err("cannot hash open compiler") }
+    try hfc_verify_compiler_stamp(fd, stamp)
+    digest.set_len(32)
+    return Ok(hex_encode_bytes(ByteString.from_bytes(digest)))
 }
 
 fn hfc_canonical(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
@@ -280,7 +410,7 @@ fn hfc_directory(path: String, entries: Vec[HfcDirEntry]) -> Result[void, String
 
 fn hfc_import_identifier(name: String) -> bool {
     if name == "" || build_json_digit(build_str_at(name, 0)) { return false }
-    for i in 0..name.len {
+    for i in 0..name.len() {
         let ch = build_str_at(name, i)
         if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || build_json_digit(ch)) { return false }
     }
@@ -293,7 +423,8 @@ fn hfc_source_text_name(name: String) -> bool {
 
 fn hfc_source_name(name: String, bundled: bool) -> bool {
     return hfc_source_text_name(name) || ends_with(name, ".bmeta") ||
-        (!bundled && name == "mod.kova")
+        (!bundled && (name == "mod.kova" || name == "kova.lock" || name == "kova.lock" ||
+            name == "kova.work" || name == "kova.work"))
 }
 
 fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
@@ -301,30 +432,47 @@ fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
     let _reverse = inputs.paths.get_or_insert(id, path)
 }
 
-fn hfc_check_stamp_digest(path: String, stamp: InputFileStamp) -> String {
+// File identity is a lookup hint for the project-local content memo.
+fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
+    let Some(memo) = inputs.memo else { return inputs.snapshot.digest(path, hfc_file_digest) }
+    let stamp = inputs.snapshot.observe(path) catch { return hfc_file_digest(path) }
+    if stamp.ctime_ns == 0 { return inputs.snapshot.digest(path, hfc_file_digest) }
     let mut material = Buf.new()
     defer material.close()
     hca_std_stamp(material, path, stamp)
-    return host_frontend_digest(material.finish())
+    let identity = host_frontend_digest(material.finish())
+    let slot = host_frontend_digest(path)
+    let saved = memo.read_to_string(slot, 128) catch { "" }
+    if saved.len() == 128 && starts_with(saved, identity) {
+        let digest = build_str_slice(saved, 64, 128)
+        if build_digest_valid(digest) { return Ok(digest) }
+    }
+    let digest = try inputs.snapshot.digest(path, hfc_file_digest)
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("source changed while fingerprinting")
+    }
+    memo.write_atomic(slot, identity + digest) catch { return Ok(digest) }
+    return Ok(digest)
 }
 
-fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
-    if inputs.check_only && inputs.snapshot.enabled {
-        if let Ok(stamp) = inputs.snapshot.observe(path) {
-            // A native change time covers in-place changes with a restored
-            // mtime. Hosts with a portable stamp still hash source contents.
-            if stamp.ctime_ns != 0 { return Ok(hfc_check_stamp_digest(path, stamp)) }
-        }
+fn hfc_read_bmeta_companion(inputs: HfcInputs, path: String, id: String) -> Result[void, String] {
+    if !ends_with(path, ".bmeta") { return Ok(void) }
+    let companion = build_str_slice(path, 0, path.len() - 6) + ".comptime"
+    hno_discover_path(inputs.capture, companion)
+    if hfc_is_file(companion) {
+        let digest = try hfc_input_digest(inputs, companion)
+        inputs.dependencies.push(HfcFile { id: id + "\0comptime", path: "", digest: digest })
     }
-    return inputs.snapshot.digest(path, hfc_file_digest)
+    return Ok(void)
 }
 
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
             namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
+            mappings: Vec[HacPathMapping],
             frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
     defer entries.destroy()
-    let capture = context.get(HNO_CAPTURE)
+    let capture = inputs.capture
     let before = if capture.is_some() { hca_directory_stamp(directory) } else { 0 }
     try hfc_directory(directory, entries)
     entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
@@ -354,20 +502,25 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
             if item.kind != 8 && !hfc_is_file(target) { continue }
         }
         if let Some(active) = capture { hno_discover_entry(active, child, target, !dir) }
+        let through_link = link || aliased
+        let virtual = if through_link { hac_mapped_path(mappings, target) } else { "" }
+        // Relative imports start at the resolved file's directory.
+        if through_link && !dir && virtual == "" {
+            return Err("frontend source symlink outside mapped roots: " + child)
+        }
         if link {
-            let prefix = hfc_join(root, "")
-            let identity = if starts_with(target, prefix) { build_str_slice(target, prefix.len, target.len) } else { target }
+            let identity = if virtual != "" { virtual } else { namespace + id }
             inputs.dependencies.push(HfcFile {
-                id: namespace + id + "\0target", path: "", digest: host_frontend_digest(identity),
+                id: namespace + id + "\0target", path: "", digest: host_content_sha256(identity),
             })
         }
         if dir {
             if !ancestors.contains(target) {
-                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors, frozen)
+                try hfc_walk(inputs, root, target, id, namespace, bundled, through_link, ancestors, mappings, frozen)
             }
         } else {
-            let external = bundled || aliased || link
-            let source_id = if external { namespace + id } else { id }
+            let external = bundled || through_link
+            let source_id = namespace + id
             hfc_record_path(inputs, target, source_id)
             // Windows' loader can retain a junction's lexical spelling.
             if target != hfc_join(root, id) { hfc_record_path(inputs, hfc_join(root, id), source_id) }
@@ -378,15 +531,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
                 let record = HfcFile { id: source_id, path: target, digest: digest }
                 if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
             }
-            if ends_with(target, ".bmeta") {
-                let companion = build_str_slice(target, 0, target.len - 6) + ".comptime"
-                hno_discover_path(companion)
-                if hfc_is_file(companion) {
-                    inputs.dependencies.push(HfcFile {
-                        id: source_id + "\0comptime", path: "", digest: try hfc_input_digest(inputs, companion),
-                    })
-                }
-            }
+            try hfc_read_bmeta_companion(inputs, target, source_id)
         }
     }
     return Ok(void)
@@ -408,13 +553,13 @@ fn hfc_extension_candidate(root: String) -> bool {
     return false
 }
 
-fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
+fn hfc_extension_root(recording: Option[HnoCapture], roots: Vec[String], path: String, probe: bool) {
     if path == "" { return }
-    hno_discover_path(path)
+    hno_discover_path(recording, path)
     let root = hfc_canonical(path)
     // A skipped ancestor x directory can later contribute an import.
     if probe && root != "" {
-        if let Some(capture) = context.get(HNO_CAPTURE) {
+        if let Some(capture) = recording {
             if !capture.project.is_empty() && hfc_is_directory(root) {
                 let entries = Vec[HfcDirEntry].new()
                 defer entries.destroy()
@@ -429,100 +574,133 @@ fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
         (!probe || hfc_extension_candidate(root)) { roots.push(root) }
 }
 
-fn hfc_frozen_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, files: Vec[HfcFile]) -> Result[String, String] {
-    let mut material = Buf.new()
-    defer material.close()
-    material.append("keel.frontend.std-stamps.v1\n")
-    hca_frame(material, root)
-    let mut use_check_stamps = inputs.check_only
-    for file in files {
-        let observed = try inputs.snapshot.observe(file.path)
-        if observed.ctime_ns == 0 { use_check_stamps = false }
-        hca_std_stamp(material, file.id, observed)
-    }
-    let stamp = host_frontend_digest(material.finish())
-    if use_check_stamps { return Ok(stamp) }
-    let cached = hca_std_lookup(fs, stamp)
-    if cached != "" {
-        hfc_debug("std KBM3 bundle hit")
-        return Ok(cached)
-    }
-    let exports = Vec[StdKbm3Export].new()
-    defer exports.destroy()
-    for file in files {
-        let before = try inputs.snapshot.observe(file.path)
-        let digest = try inputs.snapshot.digest(file.path, hfc_file_digest)
-        if !input_stamp_equal(before, try hca_file_stamp(file.path)) {
-            return Err("stdlib changed while fingerprinting")
-        }
-        exports.push(StdKbm3Export { qualified_name: file.id, signature: digest })
-    }
-    return hca_std_store(fs, stamp, exports)
-}
-
-fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String]) -> Result[void, String] {
-    if !inputs.snapshot.enabled {
-        return hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, None)
-    }
+fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
+                ancestors: HashSet[String], mappings: Vec[HacPathMapping]) -> Result[void, String] {
     let files = Vec[HfcFile].new()
     defer files.destroy()
-    try hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, Some(files))
-    let bundle = hfc_frozen_std(inputs, fs, root, files) catch error {
-        hfc_debug(error)
-        ""
-    }
-    if bundle != "" {
-        hno_note_std_bundle(bundle)
-        inputs.dependencies.push(HfcFile { id: "@stdlib", path: "", digest: bundle })
-    } else {
-        for file in files {
-            inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: try hfc_input_digest(inputs, file.path) })
+    try hfc_walk(inputs, root, root, "", "@std/", true, false, ancestors, mappings, Some(files))
+    files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
+    let exports = Vec[StdKbm3Export].new()
+    defer exports.destroy()
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("keel.frontend.std-content.v1\n")
+    for file in files {
+        let digest = try hfc_input_digest(inputs, file.path)
+        inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: digest })
+        if inputs.snapshot.enabled {
+            hca_frame(material, file.id)
+            material.append(digest)
+            exports.push(StdKbm3Export { qualified_name: file.id, signature: digest })
         }
+    }
+    if inputs.snapshot.enabled {
+        let key = host_frontend_digest(material.finish())
+        let cached = hca_std_lookup(fs, key)
+        let bundle = if cached != "" { cached } else { hca_std_store(fs, key, exports) catch error { hfc_debug(error); "" } }
+        if bundle != "" { hno_note_std_bundle(inputs.capture, cache_root, bundle) }
     }
     return Ok(void)
 }
 
-fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: HostFrontendServices,
-                   project: i64) -> Result[String, String] {
+fn hfc_read_distribution_dir(inputs: HfcInputs, source: String, name: String,
+                             ancestors: HashSet[String], mappings: Vec[HacPathMapping]) -> Result[void, String] {
+    let path = hfc_join(source, name)
+    hno_discover_path(inputs.capture, path)
+    let directory = hfc_canonical(path)
+    if directory == "" || !hfc_is_directory(directory) { return Ok(void) }
+    let prefix = "@toolchain/" + name
+    if directory != path {
+        inputs.dependencies.push(HfcFile { id: prefix + "\0target", path: "",
+            digest: host_content_sha256(directory) })
+    }
+    return hfc_walk(inputs, path, directory, "", prefix + "/",
+        true, directory != path, ancestors, mappings, None)
+}
+
+fn hfc_read_runtime_file(inputs: HfcInputs, source: String, name: String) -> Result[void, String] {
+    let path = hfc_join(source, name)
+    hno_discover_path(inputs.capture, path)
+    let file = hfc_canonical(path)
+    if file == "" || !hfc_is_file(file) { return Ok(void) }
+    let id = "@toolchain/" + name
+    hfc_record_path(inputs, file, id)
+    if file != path {
+        inputs.dependencies.push(HfcFile { id: id + "\0target", path: "",
+            digest: host_content_sha256(file) })
+        hfc_record_path(inputs, path, id)
+    }
+    let digest = try hfc_input_digest(inputs, file)
+    inputs.dependencies.push(HfcFile { id: id, path: file, digest: digest })
+    return hfc_read_bmeta_companion(inputs, file, id)
+}
+
+// Logical rt imports can reach the compiler distribution alongside std.
+fn hfc_read_runtime(inputs: HfcInputs, source: String, ancestors: HashSet[String],
+                    mappings: Vec[HacPathMapping]) -> Result[void, String] {
+    if source == "" { return Ok(void) }
+    try hfc_read_distribution_dir(inputs, source, "runtime", ancestors, mappings)
+    try hfc_read_distribution_dir(inputs, source, "rt", ancestors, mappings)
+    try hfc_read_runtime_file(inputs, source, "rt.kova")
+    try hfc_read_runtime_file(inputs, source, "rt.kova")
+    return hfc_read_runtime_file(inputs, source, "rt.bmeta")
+}
+
+fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
+                   services: HostFrontendServices, project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
     defer ancestors.destroy()
-    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, None)
+    let std_root = host_root_path(services.std_root())
+    let mappings = hac_source_mappings(project, root, std_root)
+    defer mappings.destroy()
+    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, mappings, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
-    let std_root = hfc_canonical(services.std_root())
-    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors) }
+    if std_root != "" { try hfc_read_std(inputs, fs, std_root, cache_root, ancestors, mappings) }
 
     let roots = Vec[String].new()
     defer roots.destroy()
     let source = host_source_root()
+    try hfc_read_runtime(inputs, source, ancestors, mappings)
+    if source != "" {
+        // Logical stage1 imports probe both trees before project-local candidates.
+        // A newly present candidate adds a dependency even if the old file still exists.
+        try hfc_read_distribution_dir(inputs, source, "compiler", ancestors, mappings)
+        try hfc_read_distribution_dir(inputs, source, "stage1", ancestors, mappings)
+        try hfc_read_distribution_dir(inputs, source, "core", ancestors, mappings)
+    }
     let installed = host_installed_root()
-    if installed != "" { hfc_extension_root(roots, hfc_join(installed, "x"), false) }
-    if source != "" { hfc_extension_root(roots, hfc_join(source, "x"), false) }
-    hfc_extension_root(roots, hfc_join(root, "x"), false)
+    if installed != "" { hfc_extension_root(inputs.capture, roots, hfc_join(installed, "x"), false) }
+    if source != "" { hfc_extension_root(inputs.capture, roots, hfc_join(source, "x"), false) }
+    hfc_extension_root(inputs.capture, roots, hfc_join(root, "x"), false)
     let mut parent = hfc_dirname(root)
     while parent != root && parent != "." {
-        hfc_extension_root(roots, hfc_join(parent, "x"), true)
+        hfc_extension_root(inputs.capture, roots, hfc_join(parent, "x"), true)
         let next = hfc_dirname(parent)
         if parent == next { break }
         parent = next
     }
     let mut contributing = 0
     for x_root in roots {
-        let prefix = if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
+        let virtual = hac_mapped_path(mappings, x_root)
+        let prefix = if virtual != "" { virtual + "/" }
+            else if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
         let before = inputs.dependencies.len()
-        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, None)
+        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, mappings, None)
         if inputs.dependencies.len() != before { contributing += 1 }
     }
     let overlays = services.overlays(project)
     defer overlays.destroy()
     for overlay in overlays {
-        let id = "@overlay/" + hfc_relative(root, overlay.path)
-        inputs.dependencies.push(HfcFile { id: id, path: overlay.path, digest: host_frontend_digest(overlay.text) })
+        let virtual = hac_mapped_path(mappings, hps_canonical(overlay.path))
+        if virtual == "" { return Err("overlay outside frontend input roots") }
+        let id = "@overlay/" + virtual
+        inputs.dependencies.push(HfcFile { id: id, path: overlay.path, digest: host_content_sha256(overlay.text) })
         hfc_record_path(inputs, overlay.path, id)
     }
     inputs.dependencies.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     let material = build_buf_new()
-    build_buf_push_str(material, "keel.frontend.deps.v1\n")
+    build_buf_push_str(material, "keel.frontend.deps.v2\n")
     hfc_hash_files(material, inputs.dependencies)
     return Ok(host_frontend_digest(build_buf_as_str(material)))
 }
@@ -530,7 +708,7 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: 
 fn hfc_hash_files(material: i64, files: Vec[HfcFile]) {
     for file in files {
         // The length-bearing buffer is essential for the embedded separators.
-        unsafe { keel_buf_push_text_slice(material, file.id, 0, file.id.len) }
+        unsafe { keel_buf_push_text_slice(material, file.id, 0, file.id.len()) }
         build_buf_push_byte(material, 0)
         build_buf_push_str(material, file.digest)
         build_buf_push_byte(material, 0)
@@ -589,8 +767,6 @@ struct HnoCapture {
     link: Vec[HnoLink],
 }
 
-const HNO_CAPTURE: Key[HnoCapture] = Key[HnoCapture] {}
-
 fn hno_abort(capture: HnoCapture, reason: String) {
     if !capture.project.is_empty() { hfc_debug("no-op cache skipped: " + reason) }
     capture.project.clear()
@@ -631,7 +807,7 @@ fn hno_listing(path: String, entries: Vec[HfcDirEntry], output: String) -> Strin
     for entry in entries {
         let name = entry.name
         if name == ".git" || name == ".kova-cache" || name == "kova-out" ||
-            (path == path_dirname(output) && (name == path_basename(output) || name == path_basename(output) + ".o")) { continue }
+            (path == host_path_dirname(output) && (name == host_path_basename(output) || name == host_path_basename(output) + ".o")) { continue }
         hca_frame(out, name)
         out.append(f"{entry.kind}\n")
     }
@@ -668,10 +844,10 @@ fn hno_project_paths(capture: HnoCapture, project: i64, root: String) -> Result[
         return Err("build graph has additional inputs or side effects")
     }
     let entry = p.inputs.index_get(0).source
-    if entry != root && !starts_with(entry, path_join(root, "")) {
+    if entry != root && !starts_with(entry, host_path_join(root, "")) {
         return Err("entry is outside the project")
     }
-    try hno_manifest_paths(capture, path_dirname(entry))
+    try hno_manifest_paths(capture, host_path_dirname(entry))
     try hno_plain_package(capture, root)
     return hno_track_file(capture, entry)
 }
@@ -680,16 +856,16 @@ fn hno_manifest_paths(capture: HnoCapture, start: String) -> Result[void, String
     let mut dir = start
     while true {
         for name in ["mod.kova", "kova.work", "kova.lock"] {
-            try hno_track_path(capture, path_join(dir, name))
+            try hno_track_path(capture, host_path_join(dir, name))
         }
-        let parent = path_dirname(dir)
+        let parent = host_path_dirname(dir)
         if parent == dir { return Ok(void) }
         dir = parent
     }
 }
 
-fn hno_discover_search(path: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_discover_search(recording: Option[HnoCapture], path: String) {
+    let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
     let absolute = hpb_absolute(capture.cwd, path)
     let target = hfc_canonical(absolute)
@@ -701,37 +877,37 @@ fn hno_discover_search(path: String) {
 
 fn hno_plain_package(capture: HnoCapture, root: String) -> Result[void, String] {
     if (try hpb_build_source(root)).is_some() { return Err("package has a build script") }
-    let native = path_join(root, "native")
+    let native = host_path_join(root, "native")
     // A native compile may read arbitrary C headers. Permit existing link
     // objects and archives through the closed linker report.
     if hfc_canonical(native) != "" { return Err("package has a native source directory") }
     try hno_track_alias(capture, native, "")
-    try hno_track_path(capture, path_join(root, "build.kova"))
+    try hno_track_path(capture, host_path_join(root, "build.kova"))
     return Ok(void)
 }
 
-fn hno_begin_project(project: i64, root: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_begin_project(recording: Option[HnoCapture], project: i64, root: String) {
+    let Some(capture) = recording else { return }
     if capture.project.len() != 1 || capture.project.index_get(0) != 0 { return }
     let explicit = capture.output.index_get(0)
     let requested = if explicit != "" { explicit } else { host_project_output(project) }
     let output = if requested != "" { requested } else if hfc_os() == "windows" { "a.exe" } else { "a.out" }
     let path = hpb_absolute(capture.cwd, output)
-    let parent = hpb_weak_path(path_dirname(path))
+    let parent = hpb_weak_path(host_path_dirname(path))
     if parent == "" || !hno_path_valid(path) {
         hno_abort(capture, "cannot resolve output")
         return
     }
-    if parent != path_dirname(path) {
-        hno_track_alias(capture, path_dirname(path), parent) catch error { hno_abort(capture, error); return }
+    if parent != host_path_dirname(path) {
+        hno_track_alias(capture, host_path_dirname(path), parent) catch error { hno_abort(capture, error); return }
     }
-    capture.output.set(0, path_join(parent, path_basename(path)))
+    capture.output.set(0, host_path_join(parent, host_path_basename(path)))
     hno_project_paths(capture, project, root) catch error { hno_abort(capture, error); return }
     capture.project.set(0, project)
 }
 
-fn hno_discover_path(path: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_discover_path(recording: Option[HnoCapture], path: String) {
+    let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
     hno_track_path(capture, path) catch error { hno_abort(capture, error) }
 }
@@ -746,11 +922,10 @@ fn hno_discover_entry(capture: HnoCapture, path: String, target: String, file: b
     }
 }
 
-fn hno_note_std_bundle(digest: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_note_std_bundle(recording: Option[HnoCapture], root: String, digest: String) {
+    let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
-    let root = hpb_slashes(build_cas_global_root(unsafe { keel_env_get("KEEL_CACHE_DIR") }, hfc_os()))
-    let path = hfc_canonical(path_join(root, hca_std_blob(digest)))
+    let path = hfc_canonical(host_path_join(root, hca_std_blob(digest)))
     let stamp = hca_file_stamp(path) catch error { hno_abort(capture, error); return }
     let _ = capture.files.insert(path, stamp)
 }

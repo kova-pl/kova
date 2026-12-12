@@ -130,7 +130,7 @@ fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     let facts = frontend_hir_type_facts(st, ty)
     let closure = aggregate_kind(st, ty) == AGG_CLOSURE
     if !closure && (facts & (HIR_MODAL_BUFFER | HIR_MODAL_WRITABLE | HIR_MODAL_RAW_REF)) == 0 { return 0 }
-    let binding = operand_binding(st, value, false)
+    let binding = operand_binding(st, value, true)
     if binding >= 0 { return ivec_get(st.var_island_origins, binding) }
     if str_starts_with(value, "(str ") || str_starts_with(value, "(wrap none ") { return 0 }
     let mut origin = 0
@@ -148,12 +148,18 @@ fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     while i < var_count(st) {
         let recorded = ivec_get(st.var_island_origins, i)
         if recorded != 0 && contains_expression(value, var_kir_value(st, i)) {
-            origin = merge_island_origins(origin, recorded)
+            let local_ty = var_type(st, i)
+            let local_facts = frontend_hir_type_facts(st, local_ty)
+            if (local_facts & (HIR_MODAL_BUFFER | HIR_MODAL_WRITABLE | HIR_MODAL_RAW_REF)) != 0 ||
+                aggregate_kind(st, local_ty) == AGG_CLOSURE {
+                origin = merge_island_origins(origin, recorded)
+            }
         }
         i += 1
     }
     let memory = read_state_cell(st.island_memory)
-    if memory != 0 && (str_starts_with(value, "(bin ++ ") || str_starts_with(value, "(new ")) {
+    if memory != 0 && (str_starts_with(value, "(bin ++ ") || str_starts_with(value, "(new ") ||
+        str_starts_with(value, "(call ")) {
         origin = merge_island_origins(origin, memory)
     }
     if origin != 0 || closure { return origin }
@@ -219,135 +225,6 @@ fn expression_arena_depth(st: CompilerState, value: String) -> i64 {
     return depth
 }
 
-fn find_context_key(st: CompilerState, owner: String, name: String) -> i64 {
-    let mut i: i64 = 0
-    while i < ivec_len(st.context_keys) {
-        let entry: i64 = ivec_get(st.context_keys, i)
-        let pos: i64 = ivec_get(entry, 0)
-        if str_eq(owner, package_name(st, pos)) && str_eq(name, token_text(st, pos)) {
-            return entry
-        }
-        i += 1
-    }
-    return 0
-}
-
-fn lookup_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
-    let owner: String = package_name(st, pos)
-    let local: i64 = find_context_key(st, owner, name)
-    if local != 0 {
-        return local
-    }
-    let mut found: i64 = 0
-    let mut i: i64 = 0
-    while i < ivec_len(st.context_keys) {
-        let entry: i64 = ivec_get(st.context_keys, i)
-        let decl: i64 = ivec_get(entry, 0)
-        if str_eq(name, token_text(st, decl)) && has_decl_flag(ivec_get(entry, 1), 16) {
-            if found != 0 {
-                report_error_at(st, pos, "E0200", "ambiguous context key `" + name + "`")
-                return 0
-            }
-            found = entry
-        }
-        i += 1
-    }
-    return found
-}
-
-fn qualified_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
-    let mut i: i64 = 0
-    while i < ivec_len(st.context_keys) {
-        let entry: i64 = ivec_get(st.context_keys, i)
-        let decl: i64 = ivec_get(entry, 0)
-        if str_eq(qualified_name(package_name(st, decl), token_text(st, decl)), name) {
-            check_decl_access(st, pos, decl, ivec_get(entry, 1), "context key", "read")
-            return entry
-        }
-        i += 1
-    }
-    return 0
-}
-
-fn parse_global_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
-    let start: i64 = cur_pos(st)
-    let mut qualified: String = name
-    while peek_kind(st) == 46 && peek_kind_at(st, 1) == 1 {
-        advance(st)
-        qualified = qualified + "." + peek_text(st)
-        advance(st)
-        let entry: i64 = qualified_context_key(st, pos, qualified)
-        if entry != 0 { return entry }
-    }
-    set_pos(st, start)
-    return lookup_context_key(st, pos, name)
-}
-
-fn known_context_key_id(st: CompilerState, id: i64) -> bool {
-    let mut i: i64 = 0
-    while i < ivec_len(st.context_key_types) {
-        if context_key_id(st, ivec_get(st.context_key_types, i)) == id { return true }
-        i += 1
-    }
-    return false
-}
-
-fn register_context_slot(st: CompilerState, pos: i64, canonical: String, imported: i64) -> i64 {
-    let fingerprint = package_fingerprint(st, pos)
-    let computed = builtin.bitcast[i64](unsafe { host_semantic_id_64(fingerprint, canonical) })
-    let id = if imported == 0 { computed } else { imported }
-    let mut i = 0
-    while i < st.context_slots.len() {
-        let slot = st.context_slots.index_get(i)
-        if slot.id == id && str_eq(slot.canonical, canonical) { return id }
-        i += 1
-    }
-    if known_context_key_id(st, id) {
-        report_error_at(st, pos, "E0200", "nominal context key ID collision for `" + canonical + "`")
-    } else if computed == id {
-        st.context_slots.push(ContextSlot { id: id, fingerprint: fingerprint, canonical: canonical })
-    }
-    return id
-}
-
-fn collect_context_key(st: CompilerState, flags: i64) -> bool {
-    let pos: i64 = cur_pos(st)
-    let name: String = peek_text(st)
-    if !expect_kind(st, 1, "a Key declaration name") || !expect_kind(st, 58, "`:` after Key name") {
-        return false
-    }
-    let annotated: i64 = parse_type(st)
-    if !expect_kind(st, 61, "`=` before Key initializer") {
-        return false
-    }
-    let init: i64 = parse_type(st)
-    if !expect_kind(st, 123, "`{` in Key initializer") || !expect_kind(st, 125, "`}` after empty Key initializer") {
-        return false
-    }
-    if aggregate_kind(st, annotated) != 11 || annotated != init {
-        report_error_at(st, pos, "E0202", "global declaration requires an immutable `Key[T]` with a matching initializer")
-        return false
-    }
-    let owner: String = package_name(st, pos)
-    if find_context_key(st, owner, name) != 0 {
-        report_error_at(st, pos, "E0200", "duplicate context key `" + name + "`")
-        return false
-    }
-    let canonical = qualified_name(owner, name)
-    let id = register_context_slot(st, pos, canonical, imported_context_id(st, canonical))
-    let ty: i64 = key_type(st, pos, type_component(st, annotated, 0), id)
-    let key: i64 = ivec_new()
-    let _pos: i64 = ivec_push(key, pos)
-    let _flags: i64 = ivec_push(key, flags)
-    let _ty: i64 = ivec_push(key, ty)
-    let _entry: i64 = ivec_push(st.context_keys, key)
-    return true
-}
-
-fn context_dispatch_name(payload: i64) -> String {
-    return "$context.get." + i64_text(payload)
-}
-
 // The manager callbacks are C function pointers, which the bootstrap compiler
 // cannot express in shared std source. Stage-1 emits the extern declarations
 // directly into KIR instead, after all std modules have been parsed.
@@ -362,35 +239,6 @@ fn emit_manager_ffi_externs(st: CompilerState) {
     emit_line(st, "EXT keel_err_mgr_pop void")
     emit_line(st, "EXT keel_rt_trap_try_call i64 (fnptr:((i64)):(i64)) i64" +
         " (fnptr:((i64),(str),(str),(i64)):(i64)) i64 i64")
-}
-
-fn emit_context_dispatchers(st: CompilerState) {
-    // Every function and closure body has been parsed by this point, so the
-    // deferred `with (err: ...)` suspension analysis can see transitive edges.
-    check_with_err_suspension(st)
-    emit_manager_ffi_externs(st)
-    let mut next: i64 = 0
-    while next < ivec_len(st.context_dispatch_types) {
-        let payload: i64 = ivec_get(st.context_dispatch_types, next)
-        let result: i64 = option_type(st, 0, payload)
-        let payload_kir: String = ty_to_kir(st, payload)
-        let option_kir: String = ty_to_kir(st, result)
-        emit_line(st, "FN " + context_dispatch_name(payload) + " " + option_kir + " $key:i64")
-        let mut i: i64 = 0
-        while i < ivec_len(st.context_key_types) {
-            let candidate: i64 = ivec_get(st.context_key_types, i)
-            if type_component(st, candidate, 0) == payload {
-                let number: String = i64_text(context_key_id(st, candidate))
-                emit_line(st, "IF (bin == (var $key) (int " + number + "))")
-                emit_line(st, "RET (ctx_get " + unsigned_text(builtin.bitcast[u64](context_key_id(st, candidate))) + " " + payload_kir + ")")
-                emit_line(st, "ENDIF")
-            }
-            i += 1
-        }
-        emit_line(st, "RET (wrap none " + option_kir + ")")
-        emit_line(st, "ENDFN")
-        next += 1
-    }
 }
 
 fn propagate_may_suspend(st: CompilerState) {

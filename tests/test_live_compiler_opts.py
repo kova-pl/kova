@@ -11,6 +11,9 @@ import tempfile
 import unittest
 
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
+
 KOVA = Path(sys.argv.pop(1)).resolve()
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,12 +25,12 @@ class CompilerOpts(unittest.TestCase):
         self.root = Path(scratch.name)
         self.source = self.root / "main.kova"
 
-    def kova(self, *args, env=None):
+    def kova(self, *args, env=None, compiler=KOVA):
         standard_library = str(ROOT / "std")
         compile_env = {**os.environ, "KEEL_STD_DIR": standard_library, "KOVA_STD_DIR": standard_library}
         if env is not None:
             compile_env.update(env)
-        result = subprocess.run([KOVA, *args], cwd=self.root, capture_output=True,
+        result = subprocess.run([compiler, *args], cwd=self.root, capture_output=True,
                                 text=True, timeout=120, env=compile_env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
@@ -68,7 +71,9 @@ fn main() {
         self.kova("check", self.source, "--target=wasm32-unknown-unknown")
 
     def test_outline_projects_implicit_prelude_with_attributes(self):
-        std = self.root / "std"
+        distribution = self.root / "distribution"
+        compiler = stage_distribution_compiler(KOVA, distribution)
+        std = distribution / "std"
         prelude = std / "io" / "io.kova"
         prelude.parent.mkdir(parents=True)
         prelude.write_text("""
@@ -79,11 +84,12 @@ extern "C" fn keel_eprintln(message: String)
 fn unrelated() { let braces = "{eprintln}" }
 @inline(.never)
 @no_suspend
+@io
 pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
 """)
         self.source.write_text('fn main() { eprintln("outline prelude") }\n')
         env = {"KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
-        ir = self.kova("check", self.source, "--emit-llvm", "--opt=0", env=env)
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=0", env=env, compiler=compiler)
         declaration = next(line for line in ir.splitlines()
                            if line.startswith("define ") and '@"keel_fn_$export.std.io.eprintln"(' in line)
         attributes = declaration.split("#", 1)[1].split()[0]
@@ -91,7 +97,12 @@ pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
         self.assertNotIn("keel_fn_unrelated", ir)
 
     def test_hot_warm_cold_llvm_definition_order(self):
-        self.source.write_text("""
+        distribution = self.root / "distribution"
+        compiler = stage_distribution_compiler(KOVA, distribution)
+        std = distribution / "std"
+        std.mkdir()
+        source = std / "order.kova"
+        source.write_text("""
 @cold
 fn slow(x: u32) -> u32 { return x ^ 3 }
 fn middle(x: u32) -> u32 { return x ^ 2 }
@@ -99,7 +110,8 @@ fn middle(x: u32) -> u32 { return x ^ 2 }
 fn fast(x: u32) -> u32 { return x ^ 1 }
 fn main() { assert_eq(fast(middle(slow(42))), 42) }
 """)
-        ir = self.kova("check", self.source, "--emit-llvm", "--opt=2")
+        env = {"KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
+        ir = self.kova("check", source, "--emit-llvm", "--opt=2", env=env, compiler=compiler)
         definitions = [line for line in ir.splitlines() if line.startswith("define ")]
         positions = [next(i for i, line in enumerate(definitions) if f"@keel_fn_{name}(" in line)
                      for name in ("fast", "middle", "slow")]
@@ -108,11 +120,9 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
     def test_modal_temporary_keeps_observable_manager_allocations(self):
         self.source.write_text("""
 import std.mem.{MemManager, QuotaArenaMgr}
-@align(32)
+@repr(align: 32)
 struct Point { x: i64 }
-@inline(.never)
 fn field_read(x: i64) -> i64 { return (new Point { x: x }).x }
-@inline(.never)
 fn reference_return(x: i64) -> ref Point { return new Point { x: x } }
 fn main() {
     assert_eq(field_read(42), 42)
@@ -164,9 +174,9 @@ fn right64(x: u64, k: u64) -> u64 { return x.rotr(k) }
 fn left64(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
 fn right32(x: u32, k: u32) -> u32 { return (x >> k) | (x << (32 - k)) }
 fn fixed32(x: u32) -> u32 { return (x << 4) | (x >> 28) }
-fn cast32(x: u32, k: i64) -> u32 { return (x >> (k as u32)) | (x << ((32 - k) as u32)) }
+fn cast32(x: u32, k: i64) -> u32 { return (x >> builtin.lossy_to[u32](k)) | (x << builtin.lossy_to[u32](32 - k)) }
 fn signed(x: i64, k: i64) -> i64 { return (x << k) | (x >> (64 - k)) }
-comptime fn constant_rotate() -> u32 { return builtin.rotr(0x80000001 as u32, 33) }
+comptime fn constant_rotate() -> u32 { let value: u32 = 0x80000001; return builtin.rotr(value, 33) }
 const ROTATED = comptime constant_rotate()
 fn main() {
     assert_eq(left32(0x80000001, 32), 0x80000001)
@@ -192,10 +202,8 @@ fn main() {
     def test_shift_or_still_traps_at_zero_width_and_narrowing_overflow(self):
         self.source.write_text("""
 extern "C" fn keel_argc() -> i64
-@inline(.never)
 fn direct(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
-@inline(.never)
-fn narrow(x: u32, k: i64) -> u32 { return (x >> (k as u32)) | (x << ((32 - k) as u32)) }
+fn narrow(x: u32, k: i64) -> u32 { return (x >> builtin.lossy_to[u32](k)) | (x << builtin.lossy_to[u32](32 - k)) }
 fn main() {
     let argc = unsafe { keel_argc() }
     if argc == 1 { assert_eq(direct(42, 0), 0) }

@@ -1,0 +1,209 @@
+"""End-to-end metadata checks. Run with the path to the kova compiler."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+COMPILER = Path(sys.argv.pop(1)).resolve()
+ROOT = Path(__file__).resolve().parents[2]
+
+SOURCE = """\
+package upstream
+
+pub struct Value {
+    pub number: i64,
+    private_storage: STORAGE,
+}
+
+pub fn entry(value: Value) -> i64 {
+    return helper(value.number)
+}
+
+pub fn generic[T](value: T) -> T {
+    let _number = helper(1)
+    return value
+}
+
+fn helper(number: i64) -> i64 {
+    return number + INCREMENT
+}
+"""
+
+
+class Fingerprints(unittest.TestCase):
+    def emit(self, storage="i64", increment="1", source_text=SOURCE, dependencies=None):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "api.kova")
+            source.write_text(source_text.replace("STORAGE", storage).replace("INCREMENT", increment))
+            for name, contents in (dependencies or {}).items():
+                Path(directory, name).write_text(contents.replace("STORAGE", storage))
+            result = subprocess.run(
+                [COMPILER, "check", source, "--emit-bmeta"],
+                env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["summary"]
+
+    def test_private_helper_changes_only_l2(self):
+        before = self.emit()
+        after = self.emit(increment="2")
+        old = before["bmeta_layers"]
+        new = after["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+        for summary in (before, after):
+            entry = next(fn for fn in summary["fns"] if fn["name"] == "entry")
+            self.assertEqual(entry["l3_entry_abi"], "resumable_l1_anchored")
+
+    def test_private_value_layout_changes_l3(self):
+        old = self.emit()["bmeta_layers"]
+        new = self.emit(storage="u8")["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_public_field_moving_between_identical_slots_changes_l3(self):
+        public = "    pub number: i64,\n"
+        private = "    private_storage: STORAGE,\n"
+        source = SOURCE.replace(public + private, private + public)
+        before = self.emit()
+        after = self.emit(source_text=source)
+        self.assertEqual(before["structs"][0]["layout_fingerprint"], after["structs"][0]["layout_fingerprint"])
+        old = before["bmeta_layers"]
+        new = after["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_private_field_reordering_keeps_l1(self):
+        first = "    private_storage: STORAGE,\n"
+        second = "    other: u8,\n"
+        old = self.emit(source_text=SOURCE.replace(first, first + second))["bmeta_layers"]
+        new = self.emit(source_text=SOURCE.replace(first, second + first))["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_embedded_private_value_layout_changes_l3(self):
+        source = SOURCE.replace("private_storage: STORAGE", "private_storage: [2]Payload")
+        source += "\nstruct Payload { count: STORAGE }\n"
+        old = self.emit(source_text=source)["bmeta_layers"]
+        new = self.emit(storage="u8", source_text=source)["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_non_embedded_private_value_layout_keeps_l3(self):
+        source = SOURCE.replace("private_storage: STORAGE", "private_storage: *const Payload")
+        source += "\nstruct Payload { count: STORAGE }\n"
+        old = self.emit(source_text=source)["bmeta_layers"]
+        new = self.emit(storage="u8", source_text=source)["bmeta_layers"]
+        self.assertEqual(old, new)
+
+    def test_imported_payload_layout_changes_l3_for_by_value_exports(self):
+        dependencies = {"payload.kova": """\
+package payload
+pub struct Payload { storage: STORAGE }
+pub enum Envelope { Item(Payload) }
+"""}
+        header = "package upstream\nimport payload.{Payload, Envelope}\n"
+        exports = {
+            "enum payload": "pub enum Event { Empty, Item(Payload) }",
+            "function parameter": "pub fn accept(_item: Option[Envelope]) {}",
+            "function result": "pub fn make() -> Option[Payload] { return None }",
+        }
+        for kind, declaration in exports.items():
+            with self.subTest(kind=kind):
+                source = header + declaration + "\n"
+                old = self.emit(storage="u8", source_text=source, dependencies=dependencies)["bmeta_layers"]
+                new = self.emit(storage="i64", source_text=source, dependencies=dependencies)["bmeta_layers"]
+                self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+                self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_imported_payload_behind_pointer_keeps_l3(self):
+        source = """\
+package upstream
+import payload.{Payload}
+pub enum Event { Item(*const Payload) }
+pub fn accept(_item: *const Payload) {}
+"""
+        dependencies = {"payload.kova": "package payload\npub struct Payload { storage: STORAGE }\n"}
+        old = self.emit(storage="u8", source_text=source, dependencies=dependencies)["bmeta_layers"]
+        new = self.emit(storage="i64", source_text=source, dependencies=dependencies)["bmeta_layers"]
+        self.assertEqual(old, new)
+
+    def test_private_helper_outside_shared_bodies_keeps_metadata(self):
+        source = SOURCE.replace("    let _number = helper(1)\n", "")
+        self.assertEqual(self.emit(source_text=source), self.emit(increment="2", source_text=source))
+
+    def test_same_named_methods_on_different_receivers_change_l2_when_swapped(self):
+        source = """\
+package upstream
+struct A { number: i64 }
+struct B { number: i64 }
+
+impl A {
+    fn helper(self) -> i64 { return self.number + A_INCREMENT }
+}
+impl B {
+    fn helper(self) -> i64 { return self.number + B_INCREMENT }
+}
+
+pub fn generic[T](value: T) -> T {
+    let a = A { number: 0 }
+    let b = B { number: 0 }
+    let _sum = a.helper() + b.helper()
+    return value
+}
+"""
+        old = self.emit(source_text=source.replace("A_INCREMENT", "1").replace("B_INCREMENT", "2"))["bmeta_layers"]
+        new = self.emit(source_text=source.replace("A_INCREMENT", "2").replace("B_INCREMENT", "1"))["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def cached_layers(self, source_text):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory, "project")
+            (project / "src").mkdir(parents=True)
+            (project / "mod.kova").write_text('Mod {name: "upstream", version: "0.1.0", paths: ["src"]}\n')
+            (project / "src" / "main.kova").write_text(source_text + "\nfn main() -> i64 { return generic(0) }\n")
+            cache = Path(directory, "cache")
+            result = subprocess.run(
+                [COMPILER, "build", project, "--emit-obj", "-o", Path(directory, "main.o")],
+                env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "1",
+                     "KEEL_NO_CACHE": "0", "KEEL_CACHE_DIR": str(cache)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entries = list((cache / "frontend-v1" / "entries").glob("*/*.json"))
+            self.assertEqual(len(entries), 1, result.stderr)
+            record = entries[0].read_bytes()
+            manifest = json.loads(record.split(b"\n", 1)[1] if record.startswith(b"keel.cache.v2\t") else record)
+            digest = next(pkg["bmeta"] for pkg in manifest["packages"] if pkg["name"] == "upstream")
+            blob = (cache / "cas" / digest[:2] / digest).read_bytes()
+            self.assertEqual(blob[:4], b"KBM2")
+            # The JSON payload precedes the 32-byte checksum in KBM2.
+            size = int.from_bytes(blob[16:20], "little")
+            return json.loads(blob[-32 - size:-32])["summary"]["bmeta_layers"]
+
+    def test_package_cache_l2_tracks_shared_generic_body(self):
+        before = SOURCE.replace("helper(1)", "1").replace("STORAGE", "i64").replace("INCREMENT", "1")
+        shared_edit = before.replace("let _number = 1", "let _number = 2")
+        private_edit = before.replace("return number + 1", "return number + 2")
+        old = self.cached_layers(before)
+        new = self.cached_layers(shared_edit)
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertEqual(old, self.cached_layers(private_edit))
+        for text, layers in ((before, old), (shared_edit, new)):
+            self.assertEqual(layers, self.emit(source_text=text)["bmeta_layers"])
+
+
+if __name__ == "__main__":
+    unittest.main()

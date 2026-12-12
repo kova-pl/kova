@@ -35,8 +35,13 @@ def main():
         subprocess.run([clang, *flags, "-O1", "-c", source, "-o", obj], check=True, timeout=120)
         assert b"__asan_report_" in obj.read_bytes(), "Keel function bodies lack ASan checks"
         executable = work / "guard_fault"
+        if sys.platform.startswith("linux"):
+            # The runtime archives have mutual dependencies requiring repeated scans.
+            runtime_libraries = ["-Wl,--start-group", runtime, runtime_core, "-Wl,--end-group"]
+        else:
+            runtime_libraries = [runtime, runtime_core, runtime]
         subprocess.run(
-            [clang, *flags, obj, runtime, runtime_core, runtime, "-pthread", "-ldl", "-o", executable],
+            [clang, *flags, obj, *runtime_libraries, "-pthread", "-ldl", "-o", executable],
             check=True, timeout=120,
         )
         env = {

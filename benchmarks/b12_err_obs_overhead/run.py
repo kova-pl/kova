@@ -226,11 +226,11 @@ def obs_runtime_archive(kova):
 
 
 def runtime_headers(kova):
-    candidates = (kova.parent.parent / "include", ROOT / "include")
+    candidates = (kova.parent.parent / "include", ROOT / "runtime/abi/include")
     for candidate in candidates:
         if (candidate / "keel/runtime/rt_obs_stub.h").is_file():
             return candidate.resolve()
-    raise ValueError(f"cannot find Keel runtime headers under {ROOT / 'include'}")
+    raise ValueError(f"cannot find keel/runtime/rt_obs_stub.h under {candidates[0]} or {candidates[1]}")
 
 
 def suite_digest():
@@ -346,6 +346,11 @@ def percent_delta(profile, baseline):
 
 
 def build_error_programs(kova, work, env):
+    # Stage the legacy fixture with the same migration used by the Windows benchmarks.
+    keel_source = work / "main.kova"
+    shutil.copyfile(SUITE_PATH / "err_path/main.kova", keel_source)
+    command([sys.executable, ROOT / "scripts/migrate_v042_syntax.py", "apply", keel_source],
+            env=env, cwd=work)
     binaries = {
         "keel-o3": work / "err-keel-o3",
         "rust-release": work / "err-rust-release",
@@ -354,7 +359,7 @@ def build_error_programs(kova, work, env):
         "cpp-exceptions": work / "err-cpp-exceptions",
     }
     specs = {
-        "keel-o3": [kova, "build", SUITE_PATH / "err_path/main.kova", "-O3",
+        "keel-o3": [kova, "build", keel_source, "-O3",
                     "-o", binaries["keel-o3"]],
         "rust-release": ["rustc", "--edition=2024", "-C", "opt-level=3",
                          "-C", "debug-assertions=no",
@@ -369,6 +374,10 @@ def build_error_programs(kova, work, env):
                            "-o", binaries["cpp-exceptions"]],
     }
     for profile, spec in specs.items():
+        if profile != "keel-o3" and not shutil.which(spec[0], path=env.get("PATH")):
+            print(f"{spec[0]} unavailable: skipping {profile} baseline", file=sys.stderr)
+            del binaries[profile]
+            continue
         print(f"build error profile {profile}", file=sys.stderr, flush=True)
         command(spec, env=env, cwd=work)
     return binaries
@@ -381,7 +390,7 @@ def measure_error_workload(binaries, calls, rounds, warmup, env):
         checksum = expected_checksum(calls, rate)
         for round_index in range(-warmup, rounds):
             tag = "warmup" if round_index < 0 else f"round {round_index + 1}"
-            for profile in rotated(ERROR_PROFILES, rate_index + max(round_index, 0)):
+            for profile in rotated(tuple(binaries), rate_index + max(round_index, 0)):
                 print(
                     f"error rate={rate}% {profile} {tag}",
                     file=sys.stderr,
@@ -457,8 +466,12 @@ def build_http_programs(kova, work, env, headers):
         f"--link-lib={obs_runtime_archive(kova)}",
     ], env=env, cwd=work)
     print("build HTTP load generator", file=sys.stderr, flush=True)
-    command(["go", "build", "-trimpath", "-o", loadgen, loadgen_source],
-            env=env, cwd=work)
+    if shutil.which("go", path=env.get("PATH")):
+        command(["go", "build", "-trimpath", "-o", loadgen, loadgen_source],
+                env=env, cwd=work)
+    else:
+        print("Go unavailable: using Python HTTP load generator", file=sys.stderr)
+        loadgen = None
     return {
         "off": server_off,
         "stub_idle": server_stub,
@@ -745,9 +758,9 @@ def running_obsd(obsd_path, openssl_path, work, env):
         text=True,
     )
     try:
-        line = read_ready_line(process, "keel-obsd")
-        match = re.fullmatch(r"keel-obsd listening on port ([0-9]+)", line)
-        require(match, f"invalid keel-obsd readiness line: {line!r}")
+        line = read_ready_line(process, obsd_path.name)
+        match = re.fullmatch(r"(?:kova|keel)-obsd listening on port ([0-9]+)", line)
+        require(match, f"invalid {obsd_path.name} readiness line: {line!r}")
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(certs["ca"]))
         context.load_cert_chain(str(certs["client_cert"]), str(certs["client_key"]))
         handle = Obsd(process, int(match[1]), uds_dir, certs, context)
@@ -985,8 +998,9 @@ def validate_loadgen(data, requests):
 
 
 def run_loadgen(loadgen, port, requests, env):
+    prefix = [loadgen] if loadgen else [sys.executable, SUITE_PATH / "obs_overhead/loadgen.py"]
     result = command([
-        loadgen, "-port", port, "-workers", HTTP_CONNECTIONS,
+        *prefix, "-port", port, "-workers", HTTP_CONNECTIONS,
         "-requests", requests, "-warmup", HTTP_WARMUP_PER_CONNECTION,
     ], env=env, timeout=120)
     try:
@@ -1149,13 +1163,13 @@ def measure_http_workload(binaries, base_env, obsd, requests, rounds, warmup):
     return samples
 
 
-def aggregate_error_samples(samples, calls):
+def aggregate_error_samples(samples, calls, selected_profiles=ERROR_PROFILES):
     rates = {}
     for rate in ERROR_RATES:
         ok, errors = expected_counts(calls, rate)
         checksum = expected_checksum(calls, rate)
         profiles = {}
-        for profile in ERROR_PROFILES:
+        for profile in selected_profiles:
             rows = sorted(
                 (row for row in samples if row["rate"] == rate and row["profile"] == profile),
                 key=lambda row: row["round"],
@@ -1245,10 +1259,11 @@ def collect_provenance(kova, obsd_path, rounds, warmup, smoke, suite_hash):
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         "toolchains": {
             "kova": probe_value((kova, "--version"), fallback="version unavailable"),
-            "go": value("go", "version"),
-            "rustc": value("rustc", "--version"),
+            "go": probe_value(("go", "version")),
+            "http_load_generator": "go" if shutil.which("go") else "python asyncio",
+            "rustc": probe_value(("rustc", "--version")),
             "clang": value("clang", "--version").splitlines()[0],
-            "clang++": value("clang++", "--version").splitlines()[0],
+            "clang++": probe_value(("clang++", "--version")).splitlines()[0],
             "openssl": probe_value(("openssl", "version")),
             "keel_obsd_sha256": sha256(obsd_path) if obsd_path is not None else None,
             "python": platform.python_version(),
@@ -1321,7 +1336,7 @@ def report_markdown(report, json_sha256):
         )
         keel_rows = error_metrics[str(rate)]["keel-o3"]["metrics"]
         keel_ns = keel_rows["ns_per_call"]["median"]
-        for profile in ERROR_PROFILES:
+        for profile in configuration["error_profiles"]:
             measured = error_metrics[str(rate)][profile]
             metrics = measured["metrics"]
             verification = measured["verification"]
@@ -1525,7 +1540,7 @@ def verify_sync(directory):
 
 
 def make_report(meta, configuration, error_samples, http_samples):
-    error_metrics = aggregate_error_samples(error_samples, configuration["error_calls"])
+    error_metrics = aggregate_error_samples(error_samples, configuration["error_calls"], configuration["error_profiles"])
     http_profiles = aggregate_http_samples(http_samples)
     deltas = compute_http_deltas(http_profiles)
     verification_rates = {}
@@ -1558,7 +1573,7 @@ def make_report(meta, configuration, error_samples, http_samples):
             "ok": ok,
             "err": errors,
             "checksum": expected_checksum(calls, rate),
-            "profiles": list(ERROR_PROFILES),
+            "profiles": list(configuration["error_profiles"]),
         }
     live_expected = (
         configuration["http_requests"] + 1
@@ -1626,7 +1641,7 @@ def configuration_for(args):
 
 def run_benchmark(args, kova):
     configuration = configuration_for(args)
-    obsd_path = adjacent_artifact(kova, ("keel-obsd",))
+    obsd_path = executable(adjacent_artifact(kova, ("kova-obsd", "keel-obsd")), "kova-obsd")
     openssl_path = shutil.which("openssl")
     require(openssl_path, "openssl is required for ephemeral mTLS certificates")
     require(DARWIN_TIME.is_file(), "Darwin /usr/bin/time is required for Peak RSS")
@@ -1650,6 +1665,7 @@ def run_benchmark(args, kova):
         work = Path(temporary)
         env = environment(work)
         error_binaries = build_error_programs(kova, work, env)
+        configuration["error_profiles"] = list(error_binaries)
         error_samples = measure_error_workload(
             error_binaries,
             configuration["error_calls"],

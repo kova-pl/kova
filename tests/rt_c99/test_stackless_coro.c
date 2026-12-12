@@ -35,6 +35,8 @@
 
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_types.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -43,6 +45,8 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include "keel/runtime/rt_internal.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
@@ -51,9 +55,6 @@
 #include <unistd.h>
 #endif
 
-int64_t keel_vthread_local_create(int64_t max_tasks);
-int64_t keel_vthread_spawn_native(int64_t manager, void (*fn)(void*), void* arg);
-void keel_vthread_destroy(int64_t manager);
 uint64_t keel_monotonic_now_ns(void);
 
 static void require(bool condition, const char* message, ...) {
@@ -544,6 +545,42 @@ static void test_scheduler_destroy_cancels_channel_wait(void) {
             "canceling a channel wait must release the task frame slab");
 }
 
+typedef struct {
+    int64_t id;
+    bool inherited;
+} task_local_probe_t;
+
+static void* stackless_task_local_probe(void* arg) {
+    const task_local_probe_t* probe = arg;
+    keel_str_t value;
+    const int64_t address = (int64_t)(intptr_t)&value;
+    require(keel_task_local_get(probe->id, address) == probe->inherited, "stackless snapshot visibility");
+    if (probe->inherited) require(keel_str_eq(value, keel_str_from_static("parent", 6)), "inherited value");
+    value = keel_str_from_static("child", 5);
+    const int64_t binding = keel_task_local_push(probe->id, address);
+    require(keel_task_local_get(probe->id, address), "stackless binding");
+    require(keel_str_eq(value, keel_str_from_static("child", 5)), "stackless child value");
+    keel_task_local_pop(binding);
+    return NULL;
+}
+
+static void test_stackless_task_local_snapshot(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(2);
+    require(sched != NULL, "stackless scheduler for task locals");
+    const int64_t id = keel_task_local_create();
+    keel_str_t value = keel_str_from_static("parent", 6);
+    const int64_t address = (int64_t)(intptr_t)&value;
+    task_local_probe_t first = {id, true};
+    task_local_probe_t second = {id, false};
+    const int64_t binding = keel_task_local_push(id, address);
+    require(keel_sl_sched_spawn(sched, stackless_task_local_probe, &first) == KEEL_SPAWN_OK, "bound spawn");
+    keel_task_local_pop(binding);
+    require(keel_sl_sched_spawn(sched, stackless_task_local_probe, &second) == KEEL_SPAWN_OK, "unbound spawn");
+    require(keel_sl_sched_wait_idle(sched, 0), "stackless task-local children drained");
+    require(!keel_task_local_get(id, address), "stackless child bindings did not escape");
+    keel_sl_sched_destroy(sched);
+}
+
 static void test_negative_sleep_status(void) {
     require(keel_sl_sleep_try(-1) == KEEL_IO_OTHER,
             "negative sleep try must return KEEL_IO_OTHER");
@@ -727,6 +764,124 @@ static void pause_millisecond(void) {
     nanosleep(&delay, NULL);
 }
 
+void keel_wait_op_reset(keel_wait_op_t* op);
+
+typedef struct {
+    keel_sl_sched_t* sched;
+    keel_mpmc_chan_t* channel;
+    keel_atomic_i64_t wake_blocked, release_wake, destroying, destroyed;
+} channel_wake_race;
+
+static void ignore_test_wake_ref(keel_wake_target_t* target) { (void)target; }
+
+static void hold_channel_wake(keel_wake_target_t* target) {
+    channel_wake_race* race = (void*)target;
+    keel_atomic_i64_store(&race->wake_blocked, 1, KEEL_MEM_RELEASE);
+    while (!keel_atomic_i64_load(&race->release_wake, KEEL_MEM_ACQUIRE)) pause_millisecond();
+}
+
+static void* close_wake_race_channel(void* arg) {
+    channel_wake_race* race = arg;
+    keel_mpmc_chan_close(race->channel);
+    return NULL;
+}
+
+static void* destroy_wake_race_scheduler(void* arg) {
+    channel_wake_race* race = arg;
+    keel_atomic_i64_store(&race->destroying, 1, KEEL_MEM_RELEASE);
+    keel_sl_sched_destroy(race->sched);
+    keel_atomic_i64_store(&race->destroyed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void test_scheduler_destroy_waits_for_claimed_channel_wake(void) {
+    channel_wake_race race = {0};
+    race.channel = keel_mpmc_chan_create(0);
+    race.sched = keel_sl_sched_create(1, 0);
+    require(race.channel && race.sched, "channel wake race setup failed");
+
+    /* Close claims and retires both receivers before delivering their wakes.
+     * The first receiver holds delivery of the stackless receiver's wake. */
+    static const keel_wake_ops_t ops = {
+        ignore_test_wake_ref, ignore_test_wake_ref, hold_channel_wake};
+    keel_wait_op_t op = {0};
+    keel_wait_op_reset(&op);
+    op.waker = (keel_carrier_waker_t){(keel_wake_target_t*)&race, &ops};
+    keel_carrier_wait_node_t node = {0};
+    keel_wait_status_t status = 0;
+    int64_t received = 0;
+    require(!keel_mpmc_chan_wait_op_arm_recv(race.channel, &op, &node, &received, &status),
+            "wake barrier receiver must register");
+
+    int cleaned = 0;
+    channel_parked_coro* task = malloc(sizeof(*task));
+    require(task != NULL, "channel wake race task allocation failed");
+    *task = (channel_parked_coro){
+        channel_parked_coro_resume, channel_parked_coro_destroy, race.channel, 0, &cleaned};
+    const int64_t suspends = keel_sl_global_stats().suspends;
+    require(keel_sl_sched_spawn(race.sched, coro_entry, task) == KEEL_SPAWN_OK, "wake race spawn");
+    const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (keel_sl_global_stats().suspends == suspends && keel_monotonic_now_ns() < deadline)
+        pause_millisecond();
+    require(keel_sl_global_stats().suspends > suspends, "stackless receiver did not register");
+
+    pthread_t closer, destroyer;
+    require(pthread_create(&closer, NULL, close_wake_race_channel, &race) == 0, "start channel close");
+    while (!keel_atomic_i64_load(&race.wake_blocked, KEEL_MEM_ACQUIRE) && keel_monotonic_now_ns() < deadline)
+        pause_millisecond();
+    require(keel_atomic_i64_load(&race.wake_blocked, KEEL_MEM_ACQUIRE), "channel close did not claim the batch");
+    require(pthread_create(&destroyer, NULL, destroy_wake_race_scheduler, &race) == 0, "start scheduler destroy");
+    while (!keel_atomic_i64_load(&race.destroying, KEEL_MEM_ACQUIRE) && keel_monotonic_now_ns() < deadline)
+        pause_millisecond();
+    require(keel_atomic_i64_load(&race.destroying, KEEL_MEM_ACQUIRE), "scheduler destroy did not start");
+    for (int i = 0; i < 20; ++i) pause_millisecond();
+    require(!keel_atomic_i64_load(&race.destroyed, KEEL_MEM_ACQUIRE),
+            "scheduler destroy must wait for the claimed channel wake");
+    keel_atomic_i64_store(&race.release_wake, 1, KEEL_MEM_RELEASE);
+    require(pthread_join(closer, NULL) == 0, "join channel close");
+    require(pthread_join(destroyer, NULL) == 0, "join scheduler destroy");
+    require(cleaned == 1, "claimed wake teardown must destroy the coroutine once");
+    keel_mpmc_chan_destroy(race.channel);
+}
+
+typedef struct {
+    int64_t manager;
+    keel_atomic_i64_t start;
+    int64_t spawn_status;
+    int completed;
+} manager_spawn_race;
+
+static void* complete_manager_stackless_task(void* arg) {
+    manager_spawn_race* race = arg;
+    ++race->completed;
+    return NULL;
+}
+
+static void spawn_first_manager_stackless_task(void* arg) {
+    manager_spawn_race* race = arg;
+    while (!keel_atomic_i64_load(&race->start, KEEL_MEM_ACQUIRE)) sched_yield();
+    race->spawn_status = keel_vthread_spawn_stackless(
+        race->manager, complete_manager_stackless_task, race);
+}
+
+static void test_manager_destroy_races_first_stackless_spawn(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    for (int i = 0; i < 64; ++i) {
+        manager_spawn_race race = {.manager = keel_vthread_isolated_create(1, 0), .spawn_status = -1};
+        require(race.manager != 0, "spawn race manager creation failed");
+        /* This managed task keeps the manager alive until the spawn returns. */
+        require(keel_vthread_spawn_native(race.manager, spawn_first_manager_stackless_task, &race)
+                    == KEEL_SPAWN_OK, "spawn race native task");
+        keel_atomic_i64_store(&race.start, 1, KEEL_MEM_RELEASE);
+        keel_vthread_destroy(race.manager);
+        require((race.spawn_status == KEEL_SPAWN_OK && race.completed == 1) ||
+                (race.spawn_status == KEEL_SPAWN_SHUTTING_DOWN && race.completed == 0),
+                "first stackless spawn must drain or reject at shutdown (status=%" PRId64 ", completed=%d)",
+                race.spawn_status, race.completed);
+    }
+    require(keel_sl_global_stats().active == active, "first stackless spawn leaked an active task");
+}
+
 static void* trigger_cancel(void* token) {
     keel_cancel_trigger(token);
     return NULL;
@@ -906,6 +1061,9 @@ static void test_end_to_end_parity(char* compiler, char* fixture) {
         {"-O0", "--coro-mode=stackful", false},
         {"-O0", "--coro-mode=stackless", true},
         {"-O0", "--coro-mode=auto", false},
+        {"-O2", "--coro-mode=stackful", false},
+        {"-O2", "--coro-mode=stackless", true},
+        {"-O2", "--coro-mode=auto", true},
         {"-O3", "--coro-mode=stackful", false},
         {"-O3", "--coro-mode=stackless", true},
         {"-O3", "--coro-mode=auto", true},
@@ -947,7 +1105,7 @@ static void test_conservative_fallback(char* compiler) {
             "fallback indirect ok",
             "package fallback_indirect\n"
             "import std.task.{TaskMgr, SpawnErr}\n"
-            "extern \"c\" fn keel_sl_stats_spawned() -> i64\n"
+            "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
             "fn plus_one(value: i64) -> i64 { return value + 1 }\n"
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
@@ -969,9 +1127,8 @@ static void test_conservative_fallback(char* compiler) {
             "fallback scopes ok",
             "package fallback_scopes\n"
             "import std.mem.{ArenaMgr}\n"
-            "import std.task.{TaskMgr, SpawnErr}\n"
-            "extern \"c\" fn keel_sl_stats_spawned() -> i64\n"
-            "const REQUEST: Key[i64] = Key[i64] {}\n"
+            "import std.task.{Local, TaskMgr, SpawnErr}\n"
+            "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
             "struct Box { value: i64 }\n"
             "fn scoped(arena: ArenaMgr) -> i64 {\n"
             "    let value = with (mem: arena) {\n"
@@ -987,10 +1144,9 @@ static void test_conservative_fallback(char* compiler) {
             "        let arena = ArenaMgr.create(4096)\n"
             "        defer arena.destroy()\n"
             "        let mem_value = scoped(arena)\n"
-            "        let ctx_value = with (REQUEST: 5) {\n"
-            "            context.get(REQUEST) ?? 0\n"
-            "        }\n"
-            "        assert_eq(mem_value + ctx_value, 12)\n"
+            "        let request = Local[i64].create()\n"
+            "        let request_value = request.with(5, || { return request.get_or(0) })\n"
+            "        assert_eq(mem_value + request_value, 12)\n"
             "    }) catch { assert_eq(0, 1) }\n"
             "    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)\n"
             "    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)\n"
@@ -1003,18 +1159,20 @@ static void test_conservative_fallback(char* compiler) {
             "fallback err ok",
             "package fallback_err\n"
             "import std.task.{TaskMgr, SpawnErr}\n"
-            "import std.err.{ServiceErrMgr}\n"
-            "extern \"c\" fn keel_sl_stats_spawned() -> i64\n"
+            "import std.err.{ErrorManager, ServiceErrMgr}\n"
+            "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
             "    defer mgr.destroy()\n"
             "    mgr.spawn(move || {\n"
             "        let err_mgr = ServiceErrMgr.create()\n"
             "        defer err_mgr.destroy()\n"
-            "        with (err: err_mgr) {\n"
+            "        let boundary: dyn ErrorManager = err_mgr\n"
+            "        with (err: boundary) {\n"
             "            assert_msg(false, \"handled\")\n"
             "        }\n"
             "        assert_eq(err_mgr.trap_count(), 1)\n"
+            "        assert_eq(err_mgr.last_trap() == \"handled\", true)\n"
             "    }) catch { assert_eq(0, 1) }\n"
             "    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)\n"
             "    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)\n"
@@ -1027,16 +1185,15 @@ static void test_conservative_fallback(char* compiler) {
             "fallback blocking ok",
             "package fallback_blocking\n"
             "import std.task.{TaskMgr, SpawnErr}\n"
-            "import std.sync.{CoMutex}\n"
-            "extern \"c\" fn keel_sl_stats_spawned() -> i64\n"
+            "import std.sync.{Mutex}\n"
+            "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
             "    defer mgr.destroy()\n"
-            "    let mutex = CoMutex.create()\n"
+            "    let mutex = Mutex[i64].create(7)\n"
             "    defer mutex.destroy()\n"
             "    mgr.spawn(move || {\n"
-            "        mutex.lock()\n"
-            "        mutex.unlock()\n"
+            "        mutex.with_lock(|value: i64| { assert_eq(value, 7) })\n"
             "    }) catch { assert_eq(0, 1) }\n"
             "    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)\n"
             "    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)\n"
@@ -1115,12 +1272,15 @@ int main(int argc, char** argv) {
     test_scheduler_destroy_releases_parked_task();
     test_scheduler_destroy_drains_ready_and_timer_tasks();
     test_scheduler_destroy_cancels_channel_wait();
+    test_stackless_task_local_snapshot();
     test_negative_sleep_status();
     test_manager_destroy_drains_native_tasks();
     test_scheduler_sleep_boundaries();
     test_reactor_sleep_results();
     test_ten_thousand_sleeping_tasks();
 #if !defined(_WIN32)
+    test_scheduler_destroy_waits_for_claimed_channel_wake();
+    test_manager_destroy_races_first_stackless_spawn();
     test_reactor_sleep_concurrent_cancel();
     test_reactor_timer_callback_cancels_token();
 #endif

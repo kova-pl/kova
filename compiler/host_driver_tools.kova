@@ -1,7 +1,8 @@
 package kova_stage1
 
-import std.workspace.{manifest_name_checksum}
+import std.sys.workspace.{manifest_name_checksum}
 import host_platform
+import host_cache_gc
 import host_project_build
 import driver_cli
 import driver_main
@@ -20,7 +21,7 @@ import std.process.{Cmd}
 import std.text.{starts_with, split_vec, to_lower, find_byte_offset}
 
 fn host_init_name(directory: String) -> String {
-    let name = path_basename(hps_absolute(directory))
+    let name = host_path_basename(hps_absolute(directory))
     let buffer = buf_new()
     defer { unsafe { keel_buf_free(buffer) } }
     for i in 0..str_len(name) {
@@ -36,7 +37,7 @@ fn host_init_name(directory: String) -> String {
 extern "C" fn fwrite(data: i64, width: i64, count: i64, stream: i64) -> i64
 
 fn host_init_publish(path: String, text: String) -> Result[void, String] {
-    if !hps_create_directory(path_dirname(path)) { return Err("cannot create parent of " + path) }
+    if !hps_create_directory(host_path_dirname(path)) { return Err("cannot create parent of " + path) }
     let file = unsafe { fopen(path, "wbx") }
     if file == 0 { return Err("package initialization would overwrite " + path) }
     let buffer = buf_new()
@@ -78,14 +79,14 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     }
     let root = hps_absolute(if requested == "" { "." } else { requested })
     if mode == "--work" {
-        return host_init_publish(path_join(root, "kova.work"), "Workspace {\n    members: [\"packages/app\"],\n}\n")
+        return host_init_publish(host_path_join(root, "kova.work"), "Workspace {\n    members: [\"packages/app\"],\n}\n")
     }
     let name = host_init_name(root)
     let source = if mode == "--lib" { "src/lib.kova" } else { "src/main.kova" }
     let body = if mode == "--lib" {
         "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n"
     } else {
-        "pub fn main() -> i64 {\n    println(\"Hello from " + name + "!\")\n    return 0\n}\n"
+        "@io\npub fn main() -> i64 {\n    println(\"Hello from " + name + "!\")\n    return 0\n}\n"
     }
     let fingerprint = try host_init_fingerprint(name)
     let manifest = "Mod {\n    name: " + bmeta_quote(name) + ",\n    version: \"0.1.0\",\n" +
@@ -96,7 +97,7 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     let published = Vec[String].new()
     defer published.destroy()
     for i in 0..3 {
-        let path = path_join(root, files[i])
+        let path = host_path_join(root, files[i])
         host_init_publish(path, contents[i]) catch error {
             for file in published { let _removed = unsafe { keel_remove_file(file) } }
             return Err(error)
@@ -110,8 +111,8 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let start = unsafe { keel_monotonic_now_ns() }
     let directory = unsafe { keel_make_temp_dir("keel-test-json-") }
     if directory == "" { return 1 }
-    let ids = path_join(directory, "build-ids")
-    let evidence = path_join(directory, "evidence.jsonl")
+    let ids = host_path_join(directory, "build-ids")
+    let evidence = host_path_join(directory, "evidence.jsonl")
     defer {
         let _ids = unsafe { keel_remove_file(ids) }
         let _evidence = unsafe { keel_remove_file(evidence) }
@@ -184,15 +185,15 @@ fn host_cache_file_size(path: String) -> i64 { return unsafe { keel_rt_host_file
 struct HostCacheEntry { path: String, size: i64, stamp: i64, }
 
 fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCacheEntry]) {
-    let names = hps_children(if folder == "." { hps_absolute(root) } else { path_join(root, folder) })
+    let names = hps_children(if folder == "." { hps_absolute(root) } else { host_path_join(root, folder) })
     defer names.destroy()
     for name in names {
         if name == "" { continue }
-        let relative = if folder == "." { name } else { path_join(folder, name) }
+        let relative = if folder == "." { name } else { host_path_join(folder, name) }
         if unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
             host_cache_collect(fs, root, relative, files)
         } else if unsafe { keel_fs_os_is_file(fs, relative) } != 0 {
-            let path = path_join(root, relative)
+            let path = host_path_join(root, relative)
             files.push(HostCacheEntry { path: relative, size: host_cache_file_size(path), stamp: host_file_stamp(path) })
         }
     }
@@ -200,7 +201,7 @@ fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCach
 
 fn host_cache_shard(path: String, area: String) -> bool {
     if !starts_with(path, area + "/") { return false }
-    let digest = path_basename(path)
+    let digest = host_path_basename(path)
     return build_digest_valid(digest) && path == build_cache_path(area, digest)
 }
 
@@ -282,15 +283,15 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
     for entry in entries {
         if !host_cache_shard(entry.path, "cas") { continue }
         checked += 1
-        let filename = path_basename(entry.path)
+        let filename = host_path_basename(entry.path)
         let bytes = cache.read_bytes(entry.path, 536870912) catch {
             corrupted += 1
             let _written = stage1_stderr("corrupted: " + filename + "\n")
             continue
         }
-        let digest = build_blake3_bytes(bytes)
+        let valid = build_cache_blob_valid(cache, filename, bytes)
         bytes.destroy()
-        if digest != filename {
+        if !valid {
             corrupted += 1
             let _written = stage1_stderr("corrupted: " + filename + "\n")
         }
@@ -300,8 +301,8 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
 }
 
 fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
-    blobs: HashMap[String, i64], references: Vec[String]) -> bool {
-    let record = cache.read_to_string(entry.path, 1048576) catch { return false }
+    files: HashMap[String, HostCacheEntry], references: Vec[String]) -> bool {
+    let record = build_read_cache_text(BuildCas { fs: cache }, entry.path)
     let lines = split_vec(record, "\n")
     defer lines.destroy()
     let version = lines.get(0) ?? { return false }
@@ -313,9 +314,11 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
     if public.len() != count { return false }
     let metadata = public.index_get(0)
     if metadata != "-" {
-        let size = blobs.get(metadata) ?? { return false }
-        if !legacy && public.index_get(1) != "-" && i64_text(size) != public.index_get(1) { return false }
-        references.push(metadata)
+        if !build_digest_valid(metadata) { return false }
+        let blob = build_cas_path(metadata)
+        let file = files.get(blob) ?? { return false }
+        references.push(blob)
+        if !legacy && public.index_get(1) != "-" && i64_text(file.size) != public.index_get(1) { return false }
     }
     let mut artifacts = 0
     for index in 2..lines.len() {
@@ -325,15 +328,15 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
         defer fields.destroy()
         if fields.len() != count + 1 { return false }
         let digest = fields.index_get(0)
-        let size = blobs.get(digest) ?? { return false }
-        if !legacy && i64_text(size) != fields.index_get(2) { return false }
-        references.push(digest)
+        if !build_digest_valid(digest) { return false }
+        let blob = build_cas_path(digest)
+        let file = files.get(blob) ?? { return false }
+        references.push(blob)
+        if !legacy && i64_text(file.size) != fields.index_get(2) { return false }
         artifacts += 1
     }
     return artifacts > 0
 }
-
-struct HostCacheAction { entry: HostCacheEntry, blobs: Vec[String], }
 
 fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additions: bool) -> Result[void, String] {
     let baseline = try parse_wire_ratchet_records(try hfc_read_text(lock, 1048576))
@@ -360,11 +363,11 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], coun
     defer inventory.destroy()
     for entry in entries {
         if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
-        let (device, inode) = if let Ok(identity) = hca_file_stamp(path_join(root, entry.path)) {
+        let (device, inode) = if let Ok(identity) = hca_file_stamp(host_path_join(root, entry.path)) {
             (builtin.bitcast[i64](identity.device), builtin.bitcast[i64](identity.inode))
         } else { (0, 0) }
         let blob = host_cache_shard(entry.path, "cas")
-        let pinned = blob && cas_quota_has_pin(counts.get(path_basename(entry.path)) ?? 0, CAS_PIN_NONE)
+        let pinned = blob && cas_quota_has_pin(counts.get(entry.path) ?? 0, CAS_PIN_NONE)
         inventory.push(CasObjectRecord { object_id: inventory.len(), dev_id: device,
             inode_id: inode, category_bit: if blob { CAT_SHARED_PERSISTENT } else { CAT_INDEX_JOURNAL },
             logical_bytes: entry.size, physical_bytes: entry.size, pin_reason: if pinned { PIN_VISIBLE_AC_ROOT } else { PIN_NONE },
@@ -377,68 +380,11 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], coun
         f"\"cas_count\":{cas},\"ac_count\":{ac},\"quota_reached\":{full}}}")
 }
 
-fn host_cache_gc(fs: i64, root: String, entries: Vec[HostCacheEntry], max_size: Option[i64], max_age: Option[i64], json: bool) {
-    entries.sort_by(|a: HostCacheEntry, b: HostCacheEntry| { return a.stamp < b.stamp })
-    let cutoff = if let Some(age) = max_age { (unsafe { keel_wall_now_ns() }) / 1000000000 - age } else { 0 }
-    let budget = max_size ?? { 9223372036854775807 }
-    let actions = Vec[HostCacheAction].new()
-    let blobs = HashMap[String, i64].new()
-    let counts = HashMap[String, i64].new()
-    defer {
-        for action in actions { action.blobs.destroy() }
-        actions.destroy()
-        blobs.destroy()
-        counts.destroy()
-    }
-    let mut total = 0
-    for entry in entries {
-        total += entry.size
-        if host_cache_shard(entry.path, "cas") { blobs.insert(path_basename(entry.path), entry.size) }
-    }
-    for entry in entries {
-        if !host_cache_shard(entry.path, "ac") { continue }
-        let references = Vec[String].new()
-        let valid = host_cache_action_references(BuildCacheFs { handle: fs }, entry, blobs, references)
-        if (!valid || (cutoff != 0 && entry.stamp / 1000000000 < cutoff)) &&
-            unsafe { keel_fs_os_remove(fs, entry.path) } == 0 {
-            references.destroy()
-            total -= entry.size
-            continue
-        }
-        for digest in references {
-            counts.insert(digest, (counts.get(digest) ?? { 0 }) + 1)
-        }
-        actions.push(HostCacheAction { entry: entry, blobs: references })
-    }
-    if max_size.is_some() {
-        for action in actions {
-            if total <= budget { break }
-            if unsafe { keel_fs_os_remove(fs, action.entry.path) } != 0 { continue }
-            total -= action.entry.size
-            for digest in action.blobs { counts.insert(digest, (counts.get(digest) ?? { 1 }) - 1) }
-        }
-    }
-    let mut cas = 0; let mut ac = 0
-    for entry in entries {
-        if !host_cache_shard(entry.path, "cas") {
-            if host_cache_shard(entry.path, "ac") && unsafe { keel_fs_os_is_file(fs, entry.path) } != 0 { ac += 1 }
-            continue
-        }
-        let digest = path_basename(entry.path)
-        let old = cutoff != 0 && entry.stamp / 1000000000 < cutoff
-        if (total > budget || old) && !cas_quota_has_pin(counts.get(digest) ?? 0, CAS_PIN_NONE) &&
-            unsafe { keel_fs_os_remove(fs, entry.path) } == 0 {
-            total -= entry.size
-        } else { cas += 1 }
-    }
-    if json { host_cache_gc_audit(fs, root, entries, counts, budget, cas, ac) }
-    else { println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records") }
-}
-
 fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
     let mut action = ""; let mut global = ""; let mut local = ""; let mut project = "."
     let mut ratchet_lock = ""; let mut ratchet_candidate = ""; let mut allow_additions = false
     let mut json = false; let mut size: Option[i64] = None; let mut age: Option[i64] = None
+    let mut target: Option[i64] = None; let mut free: Option[i64] = None; let mut stale: Option[i64] = None
     let mut i = 0
     while i < args.len() {
         let arg = args.index_get(i); i += 1
@@ -450,6 +396,8 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         if arg == "--update-wire-ratchet" { allow_additions = true; continue }
         if arg == "--help" || arg == "-h" {
             println("usage: kova cache [info|gc|verify|clean]")
+            println("       kova cache gc [--max-bytes N] [--target-bytes N] [--min-free-bytes N] [--tmp-max-age 1h]")
+            println("       cache gc exits with status 75 when the global cache is busy")
             println("       kova cache verify --wire-ratchet-lock <file> --wire-ratchet-candidate <file> [--update-wire-ratchet]")
             return Ok(0)
         }
@@ -464,7 +412,10 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         else if name == "--local-cache-dir" { local = value }
         else if name == "--project" { project = value }
         else if name == "--format" { json = value == "json" }
-        else if name == "--max-size" { size = Some(try host_cache_size_format(value, false)) }
+        else if name == "--max-size" || name == "--max-bytes" { size = Some(try host_cache_size_format(value, false)) }
+        else if name == "--target-bytes" { target = Some(try host_cache_size_format(value, false)) }
+        else if name == "--min-free-bytes" { free = Some(try host_cache_size_format(value, false)) }
+        else if name == "--tmp-max-age" { stale = Some(try host_cache_size_format(value, true)) }
         else if name == "--max-age" { age = Some(try host_cache_size_format(value, true)) }
         else if name == "--wire-ratchet-lock" { ratchet_lock = value }
         else if name == "--wire-ratchet-candidate" { ratchet_candidate = value }
@@ -476,32 +427,47 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         }
         try host_cache_verify_wire_ratchet(ratchet_lock, ratchet_candidate, allow_additions)
     }
-    let from_env = unsafe { keel_env_get("KEEL_GLOBAL_CACHE_DIR") }
-    let source = if global != "" { "explicit" } else if from_env != "" { "KEEL_GLOBAL_CACHE_DIR" }
-        else if host_os() == "windows" { if unsafe { keel_env_get("LOCALAPPDATA") } != "" { "LOCALAPPDATA" } else { "fallback" } }
-        else if host_os() == "linux" && unsafe { keel_env_get("XDG_CACHE_HOME") } != "" { "XDG_CACHE_HOME" }
-        else { "HOME" }
-    global = build_cas_global_root(global, host_os())
+    let resolved = build_cas_resolve_root(global, host_os())
+    if resolved.error != "" { return Err(resolved.error) }
+    global = resolved.path
     if local == "" { local = hpb_env("LOCAL_CACHE_DIR") }
-    if local == "" { local = path_join(project, ".kova-cache") }
+    if local == "" { local = host_path_join(project, ".kova-cache") }
     let fs = unsafe { keel_fs_os_open(global) }
     defer { if fs != 0 { unsafe { keel_fs_os_destroy(fs) } } }
-    let entries = Vec[HostCacheEntry].new()
-    defer entries.destroy()
-    if fs != 0 { host_cache_collect(fs, global, ".", entries) }
-    if action == "verify" { return Ok(host_cache_verify(fs, entries)) }
-    if action == "gc" { host_cache_gc(fs, global, entries, size, age, json); return Ok(0) }
+    if action == "gc" {
+        let options = try host_cache_gc_options(size, target, free, stale, age)
+        if fs != 0 {
+            if let Some(lock) = host_cache_gc_run(BuildCacheFs { handle: fs }, global, options, json, None) {
+                if json { println("{\"status\":\"busy\",\"lock\":" + bmeta_quote(lock) + "}") }
+                else { println("cache gc busy: could not acquire " + lock) }
+                return Ok(75)
+            }
+        }
+        return Ok(0)
+    }
     if action == "clean" {
-        for area in ["cas", "ac", "p", "rt", "locks"] {
+        let lock = if fs != 0 { unsafe { keel_fs_os_cache_lock(fs, CACHE_GC_LOCK, 1) } } else { 0 }
+        if fs != 0 && lock == 0 { return Ok(0) }
+        defer { if lock != 0 { unsafe { keel_rt_host_unlock_file(lock) } } }
+        let pin = if fs != 0 { unsafe { keel_fs_os_cache_lock(fs, BUILD_CACHE_PIN, 1) } } else { 0 }
+        if fs != 0 && pin == 0 { return Ok(0) }
+        defer { if pin != 0 { unsafe { keel_rt_host_unlock_file(pin) } } }
+        let areas: [9]String = ["cas", "ac", "p", "rt", "locks", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1"]
+        for index in 0..areas.len() {
+            let area = areas[index]
             if fs != 0 && unsafe { keel_fs_os_is_dir(fs, area) } != 0 {
-                let children = hps_children(path_join(global, area))
+                let children = hps_children(host_path_join(global, area))
                 defer children.destroy()
-                for child in children { if child != "" { try hps_tidy_remove(global, fs, path_join(area, child)) } }
+                for child in children { if child != "" { try hps_tidy_remove(global, fs, host_path_join(area, child)) } }
             }
         }
         println("cleaned global cache " + global)
         return Ok(0)
     }
-    host_cache_info(global, source, local, entries, json)
+    let entries = Vec[HostCacheEntry].new()
+    defer entries.destroy()
+    if fs != 0 { host_cache_collect(fs, global, ".", entries) }
+    if action == "verify" { return Ok(host_cache_verify(fs, entries)) }
+    host_cache_info(global, resolved.source, local, entries, json)
     return Ok(0)
 }

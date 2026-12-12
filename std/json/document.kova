@@ -65,12 +65,13 @@ fn json_name_char(ch: i64) -> bool {
     return json_name_start(ch) || is_digit(ch)
 }
 
+@no_suspend
 fn json_span_text(source: String, span: JsonSpan) -> String {
     return unsafe { keel_str_slice_cstr(source, span.start, span.end) }
 }
 
 fn json_path_text(path: []JsonPathStep) -> String {
-    if path.len == 0 { return "$" }
+    if path.len() == 0 { return "$" }
     let step = path[0]
     let parent = json_path_text(step.parent)
     if step.index >= 0 { return f"{parent}[{step.index}]" }
@@ -95,6 +96,7 @@ struct JsonChar {
     end: i64,
 }
 
+@no_suspend
 fn json_hex_quad(source: JsonInput, start: i64) -> i64 {
     let mut code = 0
     let mut pos = start
@@ -112,6 +114,7 @@ fn json_hex_quad(source: JsonInput, start: i64) -> i64 {
 }
 
 // Decode one JSON string scalar. A negative code marks invalid input.
+@no_suspend
 fn json_string_char(source: JsonInput, pos: i64) -> JsonChar {
     let first = source.byte(pos)
     let invalid = JsonChar { code: -1, end: pos }
@@ -141,6 +144,7 @@ fn json_string_char(source: JsonInput, pos: i64) -> JsonChar {
     return json_utf8_char(source, pos, first)
 }
 
+@no_suspend
 fn json_utf8_char(source: JsonInput, pos: i64, first: i64) -> JsonChar {
     let invalid = JsonChar { code: -1, end: pos }
     if first < 0 { return invalid }
@@ -195,7 +199,7 @@ fn json_member(source: String, list: []mut JsonMember, name: String, key: JsonSp
 
 fn json_find_member(source: JsonInput, list: []mut JsonMember, name: JsonInput, key: JsonSpan, quoted: bool) -> []mut JsonMember {
     let mut entry = list
-    while entry.len > 0 {
+    while entry.len() > 0 {
         let member = entry[0]
         if json_key_matches(source, member.key, name, key, quoted) { return entry }
         entry = member.next
@@ -213,6 +217,7 @@ struct JsonNumber {
     error: String,
 }
 
+@no_suspend
 fn json_scan_number(source: JsonInput, start: i64) -> JsonNumber {
     let mut pos = start
     if source.byte(pos) == 45 { pos += 1 }
@@ -257,6 +262,7 @@ struct JsonInteger {
 }
 
 // Accumulate in the negative range so INT64_MIN never needs negating.
+@no_suspend
 fn json_integer_prefix(source: JsonInput, start: i64, end: i64) -> JsonInteger {
     let mut pos = start
     let negative = source.byte(pos) == 45
@@ -291,7 +297,7 @@ fn json_read_number(source: String, start: i64, path: []JsonPathStep) -> Result[
 
 fn json_read_literal(source: String, start: i64, path: []JsonPathStep, literal: String, kind: JsonKind) -> Result[JsonData, JsonPathError] {
     let mut i = 0
-    while i < literal.len {
+    while i < literal.len() {
         if json_byte(source, start + i) != json_byte(literal, i) {
             return Err(json_error(path, start + i, "invalid literal"))
         }
@@ -334,7 +340,7 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
             key = try json_read_quoted(source, pos, path)
             step.key = key
             step.index = -1
-            if json_member(source, children, source, key).len > 0 {
+            if json_member(source, children, source, key).len() > 0 {
                 return Err(json_error([step], pos, "duplicate object key"))
             }
             pos = json_skip_ws(source, key.end)
@@ -344,7 +350,7 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
         let child_path: []JsonPathStep = [step]
         let value = try json_read_data(source, pos, child_path, depth + 1)
         let entry: []mut JsonMember = [JsonMember { key: key, value: value, next: [] }]
-        if tail.len == 0 { children = entry } else { tail[0].next = entry }
+        if tail.len() == 0 { children = entry } else { tail[0].next = entry }
         tail = entry
         index += 1
         pos = json_skip_ws(source, value.span.end)
@@ -361,7 +367,7 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
 fn json_document(source: String) -> Result[JsonData, JsonPathError] {
     let root = try json_read_data(source, 0, [], 0)
     let end = json_skip_ws(source, root.span.end)
-    if end != source.len { return Err(json_error([], end, "trailing data")) }
+    if end != source.len() { return Err(json_error([], end, "trailing data")) }
     return Ok(root)
 }
 
@@ -371,6 +377,10 @@ pub struct JsonPatch {
 }
 
 impl JsonPatch {
+    pub fn new(source: String) -> Result[JsonPatch, JsonPathError] {
+        return JsonPatch.parse(source)
+    }
+
     pub fn parse(source: String) -> Result[JsonPatch, JsonPathError] {
         return Ok(JsonPatch { source: source, data: try json_document(source) })
     }
@@ -407,10 +417,10 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
     let original = if target.kind == JsonKind.Object { target.children } else { json_atom(JsonKind.Null, 0, 0).children }
     let mut cursor = original
     let mut comma = false
-    while cursor.len > 0 {
+    while cursor.len() > 0 {
         let member = cursor[0]
         let change = json_member(source, patch.children, doc, member.key)
-        if change.len == 0 {
+        if change.len() == 0 {
             json_write_key(buffer, doc, member.key, comma)
             json_write_span(buffer, doc, member.value.span)
             comma = true
@@ -425,9 +435,9 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
         cursor = member.next
     }
     cursor = patch.children
-    while cursor.len > 0 {
+    while cursor.len() > 0 {
         let member = cursor[0]
-        if member.value.kind != JsonKind.Null && json_member(doc, original, source, member.key).len == 0 {
+        if member.value.kind != JsonKind.Null && json_member(doc, original, source, member.key).len() == 0 {
             json_write_key(buffer, source, member.key, comma)
             json_write_patch(buffer, doc, json_atom(JsonKind.Null, 0, 0), source, member.value)
             comma = true

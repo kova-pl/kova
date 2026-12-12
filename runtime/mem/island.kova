@@ -1,425 +1,403 @@
-//! Pure-Kovar `Arena / TempRo / Frozen` memory island headers, deduplicated DAG byte
-//! accounting, write-restore quiescence guards, and iterative non-recursive release worklist (KOV-632).
-//!
-//! Hard safety contracts:
-//! 1. Shared imported Frozen sub-islands (`v2.import(v1)` or diamond DAGs) are deduplicated by
-//!    `(island_id, island_epoch)` when computing physical retained bytes — never double-charged.
-//! 2. Releasing a Frozen island graph uses a bounded iterative worklist (`drain_island_release_worklist_4`)
-//!    with $O(1)$ native stack frames — never unbounded recursion over imported children.
-//! 3. Restoring mutable write access after `TempRo` or reclaiming storage is forbidden while
-//!    `temp_ro_borrow_count > 0`, `cleanup_pending_count > 0`, or `corrupted_or_partial_move != 0`.
-
+// Mutable island ownership and the frozen import DAG.
 package rt.mem.island
 
-@repr(.u8)
-pub enum IslandMode {
-    ArenaMutable,
-    TempReadOnly,
-    FrozenImmutable,
-    Reclaimed,
+import rt.mem.foreign_borrows
+
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_sub_u64, atomic_load_u32,
+                  atomic_load_u64, atomic_store_u32, atomic_store_u64}
+import rt.mem.allocation.{calloc, free, realloc}
+import rt.mem.owners.{Imports, Pin, adjust_pin, require_unpinned}
+
+extern "C" fn keel_mem_island_arena_create(budget: i64) -> usize
+extern "C" fn keel_mem_arena_owns(manager: usize, address: usize) -> bool
+extern "C" fn keel_mem_arena_set_frozen(manager: usize, frozen: bool)
+extern "C" fn keel_mem_arena_adopt(parent: usize, child: usize)
+extern "C" fn keel_mem_island_event(island: usize, event: u32)
+extern "C" fn keel_chunk_mgr_stats(manager: usize) -> ArenaStats
+extern "C" fn keel_chunk_mgr_dispose(manager: usize)
+extern "C" fn keel_chunk_mgr_alloc_aligned(manager: usize, size: usize, alignment: usize) -> usize
+extern "C" fn keel_trap(message: String)
+extern "C" fn memmove(dest: usize, source: usize, bytes: usize) -> usize
+
+const MUTABLE: u32 = 0
+const FROZEN: u32 = 1
+const EVENT_CREATE: u32 = 0
+const EVENT_FREEZE: u32 = 1
+const EVENT_ADOPT: u32 = 2
+const EVENT_RELEASE: u32 = 3
+
+@repr(.c)
+struct Arena {
+    chunk: usize,
+    id: u64,
+    generation: u64,
+    budget: i64,
 }
 
 @repr(.c)
-pub struct IslandHeader {
-    pub island_id: u64,
-    pub island_epoch: u64,
-    pub own_committed_bytes: u64,
-    pub import_id_0: u64,
-    pub import_epoch_0: u64,
-    pub import_id_1: u64,
-    pub import_epoch_1: u64,
-    pub temp_ro_borrow_count: u32,
-    pub cleanup_pending_count: u32,
-    pub external_retain_count: u32,
-    pub internal_ref_count: u32,
-    pub mode_code: u8,
-    pub import_count: u8,
-    pub corrupted_or_partial_move: u8,
-    pub reserved_u8: u8,
+struct ArenaStats {
+    used: i64,
+    objects: i64,
+    borrows: i32,
+}
+
+// These records match keel_island_t. Keep the atomic mode and reference
+// count separate from fields written only by the exclusive owner.
+@repr(.c)
+struct Identity {
+    mode: u32,
+    id: u64,
+    manager: usize,
 }
 
 @repr(.c)
-pub struct IslandCluster4 {
-    pub n0: IslandHeader,
-    pub n1: IslandHeader,
-    pub n2: IslandHeader,
-    pub n3: IslandHeader,
+struct Links {
+    imports: Imports,
+    root: usize,
+    release_next: usize,
 }
 
 @repr(.c)
-pub struct IslandReleaseResult4 {
-    pub cluster: IslandCluster4,
-    pub reclaimed_count: u32,
-    pub reclaimed_bytes: u64,
-    pub steps_executed: u32,
+struct Island {
+    identity: Identity,
+    pin: Pin,
+    refs: u64,
+    links: Links,
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn island_mode_code(mode: IslandMode) -> u8 {
-    return match mode {
-        IslandMode.ArenaMutable => 0 as u8,
-        IslandMode.TempReadOnly => 1 as u8,
-        IslandMode.FrozenImmutable => 2 as u8,
-        IslandMode.Reclaimed => 3 as u8,
-    }
+fn read[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn init_arena_island(
-    island_id: u64,
-    island_epoch: u64,
-    own_committed_bytes: u64,
-) -> IslandHeader {
-    return IslandHeader {
-        island_id: island_id,
-        island_epoch: island_epoch,
-        own_committed_bytes: own_committed_bytes,
-        import_id_0: 0 as u64,
-        import_epoch_0: 0 as u64,
-        import_id_1: 0 as u64,
-        import_epoch_1: 0 as u64,
-        temp_ro_borrow_count: 0 as u32,
-        cleanup_pending_count: 0 as u32,
-        external_retain_count: 0 as u32,
-        internal_ref_count: 1 as u32,
-        mode_code: island_mode_code(IslandMode.ArenaMutable),
-        import_count: 0 as u8,
-        corrupted_or_partial_move: 0 as u8,
-        reserved_u8: 0 as u8,
-    }
+fn write[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn enter_temp_ro_borrow(
-    island: IslandHeader,
-    child_cleanup_items: u32,
-) -> IslandHeader {
-    let mut next = island
-    if next.mode_code == island_mode_code(IslandMode.ArenaMutable) ||
-    next.mode_code == island_mode_code(IslandMode.TempReadOnly) {
-        next.mode_code = island_mode_code(IslandMode.TempReadOnly)
-        next.temp_ro_borrow_count = next.temp_ro_borrow_count + (1 as u32)
-        next.cleanup_pending_count = next.cleanup_pending_count + child_cleanup_items
-    }
-    return next
+fn pin_address(island: usize) -> usize { return island + sizeof[Identity]() as usize }
+fn refs_address(island: usize) -> usize { return pin_address(island) + sizeof[Pin]() as usize }
+fn links_address(island: usize) -> usize { return refs_address(island) + sizeof[u64]() as usize }
+
+fn pin_at(island: usize) -> *mut Pin {
+    return unsafe { ptr.from_addr[*mut Pin](pin_address(island)) }
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn mark_island_partial_move_or_corrupt(island: IslandHeader) -> IslandHeader {
-    let mut next = island
-    next.corrupted_or_partial_move = 1 as u8
-    return next
+fn imports_at(island: usize) -> *mut Imports {
+    return unsafe { ptr.from_addr[*mut Imports](links_address(island)) }
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn complete_temp_ro_borrow_and_cleanup(
-    island: IslandHeader,
-    drained_cleanup_items: u32,
-) -> IslandHeader {
-    let mut next = island
-    if next.temp_ro_borrow_count > (0 as u32) {
-        next.temp_ro_borrow_count = next.temp_ro_borrow_count - (1 as u32)
-    }
-    if drained_cleanup_items >= next.cleanup_pending_count {
-        next.cleanup_pending_count = 0 as u32
-    } else {
-        next.cleanup_pending_count = next.cleanup_pending_count - drained_cleanup_items
-    }
-    return next
+fn require_mutable(island: usize) -> bool {
+    if island != 0 && atomic_load_u32(island, .Acquire) == MUTABLE { return true }
+    unsafe { keel_trap("operation requires a mutable island") }
+    return false
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn can_restore_parent_write_access(island: IslandHeader) -> bool {
-    return island.mode_code == island_mode_code(IslandMode.TempReadOnly) &&
-    island.temp_ro_borrow_count == (0 as u32) &&
-    island.cleanup_pending_count == (0 as u32) &&
-    island.corrupted_or_partial_move == (0 as u8)
+fn require_frozen(island: usize) -> bool {
+    if is_frozen(island) { return true }
+    unsafe { keel_trap("operation requires a frozen island") }
+    return false
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn try_restore_parent_write_access(island: IslandHeader) -> IslandHeader {
-    if !can_restore_parent_write_access(island) {
-        return island
+@export("keel_island_create")
+fn create(budget: i64) -> usize {
+    let island = unsafe { calloc(1, sizeof[Island]() as usize) }
+    if island == 0 { return 0 }
+    let manager = unsafe { keel_mem_island_arena_create(budget) }
+    if manager == 0 {
+        unsafe { free(island) }
+        return 0
     }
-    let mut next = island
-    next.mode_code = island_mode_code(IslandMode.ArenaMutable)
-    return next
+    write[Identity](island, Identity { mode: MUTABLE, id: read[Arena](manager).id, manager: manager })
+    unsafe { keel_mem_island_event(island, EVENT_CREATE) }
+    return island
 }
 
-@pure
-@no_alloc
-@no_suspend
-pub fn freeze_island_immutable(
-    island: IslandHeader,
-    import_0: IslandHeader,
-    has_import_0: bool,
-    import_1: IslandHeader,
-    has_import_1: bool,
-) -> IslandHeader {
-    if island.temp_ro_borrow_count != (0 as u32) ||
-    island.cleanup_pending_count != (0 as u32) ||
-    island.corrupted_or_partial_move != (0 as u8) {
-        return island
+@export("keel_island_pin_mut")
+fn pin(island: usize, fiber: u64) {
+    if require_mutable(island) { let _ = adjust_pin(pin_at(island), fiber, false) }
+}
+
+@export("keel_island_unpin_mut")
+fn unpin(island: usize, fiber: u64) {
+    if require_mutable(island) { let _ = adjust_pin(pin_at(island), fiber, true) }
+}
+
+@export("keel_island_is_pinned")
+fn is_pinned(island: usize) -> bool {
+    return island != 0 && read[Pin](pin_address(island)).depth != 0
+}
+
+@export("keel_island_is_frozen")
+fn is_frozen(island: usize) -> bool {
+    return island != 0 && atomic_load_u32(island, .Acquire) == FROZEN
+}
+
+@export("keel_island_mgr_id")
+fn manager_id(island: usize) -> u64 {
+    return if island == 0 { 0 } else { read[Identity](island).id }
+}
+
+@export("keel_island_get_manager")
+fn manager(island: usize) -> usize {
+    return if island == 0 { 0 } else { read[Identity](island).manager }
+}
+
+@export("keel_island_get_root")
+fn root(island: usize) -> usize {
+    return if island == 0 { 0 } else { read[Links](links_address(island)).root }
+}
+
+fn update_root(island: usize, value: usize) {
+    let address = links_address(island)
+    let mut links = read[Links](address)
+    links.root = value
+    write[Links](address, links)
+}
+
+@export("keel_island_set_root")
+fn set_root(island: usize, value: usize) {
+    if !require_mutable(island) { return }
+    if value != 0 && !unsafe { keel_mem_arena_owns(manager(island), value) } {
+        unsafe { keel_trap("island root must belong to its island") }
+        return
     }
-    let mut next = island
-    next.mode_code = island_mode_code(IslandMode.FrozenImmutable)
-    let mut count: u8 = 0 as u8
-    if has_import_0 && import_0.mode_code == island_mode_code(IslandMode.FrozenImmutable) {
-        next.import_id_0 = import_0.island_id
-        next.import_epoch_0 = import_0.island_epoch
-        count = count + (1 as u8)
+    update_root(island, value)
+}
+
+@export("keel_island_freeze")
+fn freeze(island: usize) -> usize {
+    if !require_mutable(island) || !require_unpinned(read[Pin](pin_address(island)).depth) { return 0 }
+    unsafe { keel_mem_arena_set_frozen(manager(island), true) }
+    atomic_store_u64(refs_address(island), 1, .Release)
+    atomic_store_u32(island, FROZEN, .Release)
+    unsafe { keel_mem_island_event(island, EVENT_FREEZE) }
+    return island
+}
+
+@export("keel_island_try_thaw")
+fn try_thaw(island: usize) -> bool {
+    if !is_frozen(island) || !atomic_cmpxchg_u64_raw(refs_address(island), 1, 0, 0) { return false }
+    unsafe { keel_mem_arena_set_frozen(manager(island), false) }
+    atomic_store_u32(island, MUTABLE, .Release)
+    return true
+}
+
+@export("keel_island_retain_frozen")
+fn retain(island: usize) -> usize {
+    if !require_frozen(island) { return 0 }
+    let address = refs_address(island)
+    while true {
+        let refs = atomic_load_u64(address, .Relaxed)
+        if refs == 0 || refs == ~(0 as u64) {
+            unsafe { keel_trap("invalid frozen island retain") }
+            return 0
+        }
+        if atomic_cmpxchg_u64_raw(address, refs, refs + 1, 0) { return island }
     }
-    if has_import_1 && import_1.mode_code == island_mode_code(IslandMode.FrozenImmutable) {
-        if count == (0 as u8) {
-            next.import_id_0 = import_1.island_id
-            next.import_epoch_0 = import_1.island_epoch
+    return 0
+}
+
+@export("keel_island_import_frozen")
+fn import_frozen(dst: usize, src: usize) -> usize {
+    if !require_mutable(dst) { return 0 }
+    return import_island(imports_at(dst), src)
+}
+
+fn merge_imports(destination: *mut Imports, source: Imports) {
+    if source.count == 0 { return }
+    let mut dest = unsafe { *destination }
+    let mut left = dest.count
+    let mut right = source.count
+    let end = left + right
+    let mut write_at = end
+    let width = sizeof[usize]() as usize
+    while left != 0 && right != 0 {
+        let a = import_at(dest, left - 1)
+        let b = import_at(source, right - 1)
+        let from_left = manager_id(a) >= manager_id(b)
+        write_at -= 1
+        write[usize](dest.islands + write_at * width, if from_left { a } else { b })
+        if from_left {
+            left -= 1
+            if a == b {
+                release(b)
+                right -= 1
+            }
         } else {
-            next.import_id_1 = import_1.island_id
-            next.import_epoch_1 = import_1.island_epoch
-        }
-        count = count + (1 as u8)
-    }
-    next.import_count = count
-    return next
-}
-
-@pure
-@no_alloc
-@no_suspend
-pub fn retain_frozen_island_external(island: IslandHeader) -> IslandHeader {
-    let mut next = island
-    if next.mode_code == island_mode_code(IslandMode.FrozenImmutable) {
-        next.external_retain_count = next.external_retain_count + (1 as u32)
-    }
-    return next
-}
-
-@pure
-@no_alloc
-@no_suspend
-pub fn release_frozen_island_external(island: IslandHeader) -> IslandHeader {
-    let mut next = island
-    if next.external_retain_count > (0 as u32) {
-        next.external_retain_count = next.external_retain_count - (1 as u32)
-    }
-    return next
-}
-
-@pure
-@no_alloc
-@no_suspend
-pub fn can_reclaim_island_storage(island: IslandHeader) -> bool {
-    if island.mode_code == island_mode_code(IslandMode.Reclaimed) {
-        return false
-    }
-    return island.internal_ref_count == (0 as u32) &&
-    island.external_retain_count == (0 as u32) &&
-    island.temp_ro_borrow_count == (0 as u32) &&
-    island.cleanup_pending_count == (0 as u32)
-}
-
-@pure
-@no_alloc
-@no_suspend
-fn get_cluster_node(c: IslandCluster4, idx: usize) -> IslandHeader {
-    if idx == (0 as usize) { return c.n0 }
-    if idx == (1 as usize) { return c.n1 }
-    if idx == (2 as usize) { return c.n2 }
-    return c.n3
-}
-
-@pure
-@no_alloc
-@no_suspend
-fn set_cluster_node(c: IslandCluster4, idx: usize, node: IslandHeader) -> IslandCluster4 {
-    let mut next = c
-    if idx == (0 as usize) {
-        next.n0 = node
-    } else if idx == (1 as usize) {
-        next.n1 = node
-    } else if idx == (2 as usize) {
-        next.n2 = node
-    } else {
-        next.n3 = node
-    }
-    return next
-}
-
-@pure
-@no_alloc
-@no_suspend
-fn find_cluster_index_by_identity(c: IslandCluster4, id: u64, epoch: u64) -> i32 {
-    if id == (0 as u64) {
-        return -1 as i32
-    }
-    if c.n0.island_id == id && c.n0.island_epoch == epoch { return 0 as i32 }
-    if c.n1.island_id == id && c.n1.island_epoch == epoch { return 1 as i32 }
-    if c.n2.island_id == id && c.n2.island_epoch == epoch { return 2 as i32 }
-    if c.n3.island_id == id && c.n3.island_epoch == epoch { return 3 as i32 }
-    return -1 as i32
-}
-
-// Computes exact deduplicated physical retained bytes reachable from `root_idx` across a 4-node DAG.
-// Shared diamond sub-islands are visited once via bitmask `visited_mask` (zero recursion).
-@pure
-@no_alloc
-@no_suspend
-pub fn compute_deduped_retained_bytes_4(cluster: IslandCluster4, root_idx: usize) -> u64 {
-    if root_idx >= (4 as usize) {
-        return 0 as u64
-    }
-    let mut frontier_mask: u8 = ((1 as usize) << root_idx) as u8
-    let mut visited_mask: u8 = 0 as u8
-    let mut total_bytes: u64 = 0 as u64
-
-    let mut iter: usize = 0 as usize
-    while iter < (4 as usize) && frontier_mask != (0 as u8) {
-        let mut pick: usize = 0 as usize
-        while pick < (4 as usize) {
-            let bit: u8 = ((1 as usize) << pick) as u8
-            if (frontier_mask & bit) != (0 as u8) {
-                frontier_mask = frontier_mask & ((255 as u8) ^ bit)
-                if (visited_mask & bit) == (0 as u8) {
-                    visited_mask = visited_mask | bit
-                    let node = get_cluster_node(cluster, pick)
-                    if node.mode_code != island_mode_code(IslandMode.Reclaimed) {
-                        total_bytes = total_bytes + node.own_committed_bytes
-                        if node.import_count >= (1 as u8) {
-                            let c0 = find_cluster_index_by_identity(
-                                cluster,
-                                node.import_id_0,
-                                node.import_epoch_0,
-                            )
-                            if c0 >= (0 as i32) {
-                                let c0_bit: u8 = ((1 as usize) << (c0 as usize)) as u8
-                                if (visited_mask & c0_bit) == (0 as u8) {
-                                    frontier_mask = frontier_mask | c0_bit
-                                }
-                            }
-                        }
-                        if node.import_count >= (2 as u8) {
-                            let c1 = find_cluster_index_by_identity(
-                                cluster,
-                                node.import_id_1,
-                                node.import_epoch_1,
-                            )
-                            if c1 >= (0 as i32) {
-                                let c1_bit: u8 = ((1 as usize) << (c1 as usize)) as u8
-                                if (visited_mask & c1_bit) == (0 as u8) {
-                                    frontier_mask = frontier_mask | c1_bit
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            pick = pick + (1 as usize)
-        }
-        iter = iter + (1 as usize)
-    }
-    return total_bytes
-}
-
-// Iterative worklist-driven release of `root_idx` and any transitively unreferenced imported islands.
-// Guarantees $O(1)$ stack frames and respects external retains / pending cleanups on shared sub-islands.
-@pure
-@no_alloc
-@no_suspend
-pub fn drain_island_release_worklist_4(
-    cluster: IslandCluster4,
-    root_idx: usize,
-) -> IslandReleaseResult4 {
-    if root_idx >= (4 as usize) {
-        return IslandReleaseResult4 {
-            cluster: cluster,
-            reclaimed_count: 0 as u32,
-            reclaimed_bytes: 0 as u64,
-            steps_executed: 0 as u32,
+            right -= 1
         }
     }
-    let mut cur = cluster
-    let mut root_node = get_cluster_node(cur, root_idx)
-    if root_node.internal_ref_count > (0 as u32) {
-        root_node.internal_ref_count = root_node.internal_ref_count - (1 as u32)
-        cur = set_cluster_node(cur, root_idx, root_node)
+    while right != 0 {
+        write_at -= 1
+        right -= 1
+        write[usize](dest.islands + write_at * width, import_at(source, right))
     }
+    let merged = end - write_at
+    unsafe {
+        let _ = memmove(dest.islands + left * width, dest.islands + write_at * width, merged * width)
+        dest.count = left + merged
+        *destination = dest
+    }
+}
 
-    let mut work_mask: u8 = ((1 as usize) << root_idx) as u8
-    let mut reclaimed_count: u32 = 0 as u32
-    let mut reclaimed_bytes: u64 = 0 as u64
-    let mut steps: u32 = 0 as u32
+@export("keel_island_adopt")
+fn adopt(parent: usize, child: usize) -> usize {
+    if !require_mutable(parent) || !require_mutable(child) ||
+        !require_unpinned(read[Pin](pin_address(child)).depth) { return 0 }
+    if parent == child {
+        unsafe { keel_trap("an island cannot adopt itself") }
+        return 0
+    }
+    let dst = manager(parent)
+    let src = manager(child)
+    let remaining = read[Arena](dst).budget - unsafe { keel_chunk_mgr_stats(dst) }.used
+    if unsafe { keel_chunk_mgr_stats(src) }.used > remaining {
+        unsafe { keel_trap("island adoption exceeds the destination budget") }
+        return 0
+    }
+    let child_links = read[Links](links_address(child))
+    let destination = imports_at(parent)
+    if !reserve_imports(destination, child_links.imports.count) {
+        unsafe { keel_trap("island import allocation failed") }
+        return 0
+    }
+    unsafe { keel_mem_arena_adopt(dst, src) }
+    merge_imports(destination, child_links.imports)
+    free_island(child, child_links)
+    unsafe { keel_mem_island_event(parent, EVENT_ADOPT) }
+    return child_links.root
+}
 
-    while work_mask != (0 as u8) && steps < (16 as u32) {
-        let mut idx: usize = 0 as usize
-        while idx < (4 as usize) {
-            let bit: u8 = ((1 as usize) << idx) as u8
-            if (work_mask & bit) != (0 as u8) {
-                work_mask = work_mask & ((255 as u8) ^ bit)
-                steps = steps + (1 as u32)
-                let mut node = get_cluster_node(cur, idx)
-                if can_reclaim_island_storage(node) {
-                    reclaimed_count = reclaimed_count + (1 as u32)
-                    reclaimed_bytes = reclaimed_bytes + node.own_committed_bytes
-                    let imp_cnt = node.import_count
-                    let imp0_id = node.import_id_0
-                    let imp0_ep = node.import_epoch_0
-                    let imp1_id = node.import_id_1
-                    let imp1_ep = node.import_epoch_1
-                    node.mode_code = island_mode_code(IslandMode.Reclaimed)
-                    node.own_committed_bytes = 0 as u64
-                    node.import_count = 0 as u8
-                    cur = set_cluster_node(cur, idx, node)
+fn free_island(island: usize, links: Links) {
+    unsafe {
+        free(links.imports.islands)
+        keel_mem_island_event(island, EVENT_RELEASE)
+        free(island)
+    }
+}
 
-                    if imp_cnt >= (1 as u8) {
-                        let c0 = find_cluster_index_by_identity(cur, imp0_id, imp0_ep)
-                        if c0 >= (0 as i32) {
-                            let mut child0 = get_cluster_node(cur, c0 as usize)
-                            if child0.internal_ref_count > (0 as u32) {
-                                child0.internal_ref_count = child0.internal_ref_count - (1 as u32)
-                                cur = set_cluster_node(cur, c0 as usize, child0)
-                            }
-                            if can_reclaim_island_storage(child0) {
-                                work_mask = work_mask | (((1 as usize) << (c0 as usize)) as u8)
-                            }
-                        }
-                    }
-                    if imp_cnt >= (2 as u8) {
-                        let c1 = find_cluster_index_by_identity(cur, imp1_id, imp1_ep)
-                        if c1 >= (0 as i32) {
-                            let mut child1 = get_cluster_node(cur, c1 as usize)
-                            if child1.internal_ref_count > (0 as u32) {
-                                child1.internal_ref_count = child1.internal_ref_count - (1 as u32)
-                                cur = set_cluster_node(cur, c1 as usize, child1)
-                            }
-                            if can_reclaim_island_storage(child1) {
-                                work_mask = work_mask | (((1 as usize) << (c1 as usize)) as u8)
-                            }
-                        }
-                    }
-                }
-            }
-            idx = idx + (1 as usize)
+// The last reference moves an island to the intrusive reclaim worklist.
+fn enqueue_release(island: usize, pending: usize) -> usize {
+    if atomic_fetch_sub_u64(refs_address(island), 1) != 1 { return pending }
+    let address = links_address(island)
+    let mut links = read[Links](address)
+    links.release_next = pending
+    write[Links](address, links)
+    return island
+}
+
+@export("keel_mem_island_drop_ref")
+fn drop_ref(island: usize, pending: *mut usize) {
+    unsafe { *pending = enqueue_release(island, *pending) }
+}
+
+@export("keel_mem_island_reclaim")
+fn reclaim(mut pending: usize) {
+    while pending != 0 {
+        let island = pending
+        let links = read[Links](links_address(island))
+        pending = links.release_next
+        unsafe { keel_chunk_mgr_dispose(manager(island)) }
+        for i in 0..(links.imports.count as i64) {
+            pending = enqueue_release(import_at(links.imports, i as usize), pending)
+        }
+        free_island(island, links)
+    }
+}
+
+@export("keel_island_release_frozen")
+fn release(island: usize) {
+    if require_frozen(island) { reclaim(enqueue_release(island, 0)) }
+}
+
+@export("keel_island_destroy")
+fn destroy(island: usize) {
+    if island == 0 || !require_unpinned(read[Pin](pin_address(island)).depth) { return }
+    if is_frozen(island) { release(island) } else { reclaim(island) }
+}
+
+@export("keel_island_create_root")
+fn create_root(budget: i64, size: i64, alignment: i64) -> usize {
+    let island = create(budget)
+    if island != 0 && size >= 0 && alignment > 0 {
+        let value = unsafe { keel_chunk_mgr_alloc_aligned(manager(island), size as usize, alignment as usize) }
+        if value != 0 {
+            update_root(island, value)
+            return island
         }
     }
+    destroy(island)
+    unsafe { keel_trap("island root allocation failed") }
+    return 0
+}
 
-    return IslandReleaseResult4 {
-        cluster: cur,
-        reclaimed_count: reclaimed_count,
-        reclaimed_bytes: reclaimed_bytes,
-        steps_executed: steps,
+fn import_at(imports: Imports, index: usize) -> usize {
+    return unsafe { ptr_load[usize](builtin.lossy_to[i64](imports.islands), index as i64) }
+}
+
+fn find(imports: Imports, id: u64) -> usize {
+    let mut lo: usize = 0
+    let mut hi = imports.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if manager_id(import_at(imports, mid)) < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
     }
+    return lo
+}
+
+fn reserve_imports(imports: *mut Imports, extra: usize) -> bool {
+    let mut state = unsafe { *imports }
+    let limit = (~(0 as usize)) / sizeof[usize]() as usize
+    if extra > limit - state.count { return false }
+    let required = state.count + extra
+    if required <= state.capacity { return true }
+    let mut capacity: usize = if state.capacity == 0 { 4 } else { state.capacity }
+    while capacity < required {
+        capacity = if capacity <= limit / 2 { capacity * 2 } else { required }
+    }
+    let buffer = unsafe { realloc(state.islands, capacity * sizeof[usize]() as usize) }
+    if buffer == 0 { return false }
+    state.islands = buffer
+    state.capacity = capacity
+    unsafe { *imports = state }
+    return true
+}
+
+@export("keel_mem_gc_import")
+fn import_island(imports: *mut Imports, island: usize) -> usize {
+    if !require_frozen(island) { return 0 }
+    let mut state = unsafe { *imports }
+    let pos = find(state, manager_id(island))
+    if pos < state.count && import_at(state, pos) == island {
+        return root(island)
+    }
+    if !reserve_imports(imports, 1) {
+        unsafe { keel_trap("island import allocation failed") }
+        return 0
+    }
+    if retain(island) == 0 { return 0 }
+    state = unsafe { *imports }
+    let width = sizeof[usize]() as usize
+    let slot = state.islands + pos * width
+    unsafe {
+        let _ = memmove(slot + width, slot, (state.count - pos) * width)
+        ptr_store[usize](builtin.lossy_to[i64](slot), 0, island)
+        state.count += 1
+        *imports = state
+        return root(island)
+    }
+}
+
+@export("keel_mem_gc_release_imports")
+fn release_imports(imports: *const Imports) {
+    let state = unsafe { *imports }
+    let mut pending: usize = 0
+    for i in 0..(state.count as i64) {
+        pending = enqueue_release(import_at(state, i as usize), pending)
+    }
+    reclaim(pending)
+    unsafe { free(state.islands) }
 }

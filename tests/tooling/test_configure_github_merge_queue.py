@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -29,7 +30,7 @@ def structural_workflow_check(text: str, name: str) -> None:
     if load_yaml_text(text) is not None:
         return
     assert re.search(r"(?m)^name: .+$", text), name
-    trigger = re.search(r"(?m)^'on':$", text)
+    trigger = re.search(r"(?m)^(?:on|'on'|\"on\"):$", text)
     assert trigger, f"{name} has no 'on' block"
     jobs = re.search(r"(?m)^jobs:$", text)
     assert jobs, f"{name} has no jobs block"
@@ -100,6 +101,20 @@ class RulesetPayloadTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_structural_fallback_accepts_trigger_keys_and_rejects_missing_blocks(self):
+        workflow = "name: Test\n{}\n  push:\njobs:\n  test:\n    steps:\n"
+        with patch(__name__ + ".load_yaml_text", return_value=None):
+            for trigger in ("on:", "'on':", '"on":'):
+                with self.subTest(trigger=trigger):
+                    structural_workflow_check(workflow.format(trigger), "test.yml")
+            for broken in (
+                workflow.format("trigger:"),
+                workflow.format("on:").replace("jobs:", "tasks:"),
+                workflow.format("on:").replace("    steps:", "    commands:"),
+            ):
+                with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                    structural_workflow_check(broken, "test.yml")
+
     def test_all_workflows_parse_or_pass_structural_fallback(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             with self.subTest(path=path.name):
@@ -135,7 +150,16 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("  push:\n", text)
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
-        self.assertIn("kova-pl/setup-kova@main", (ROOT / ".github/workflows/ci.yml").read_text())
+        self.assertIn("kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5",
+                      (ROOT / ".github/workflows/ci.yml").read_text())
+
+    def test_governance_gate_triggers_and_pin(self):
+        text = (ROOT / ".github/workflows/governance-gate.yml").read_text()
+        self.assertRegex(text, r"(?m)^  push:\n    branches: \[main\]$")
+        self.assertRegex(text, r"(?m)^  pull_request:$")
+        self.assertRegex(text, r"(?m)^  merge_group:$")
+        self.assertIn("uses: kova-pl/.github/.github/workflows/governance-gate.yml@"
+                      "8ad3fae2ab9018491ec730c426a4e0063c898704 # main", text)
 
     def test_loc_guard_allows_merge_groups_and_skips_drafts_and_deleted_pushes(self):
         path = ROOT / ".github/workflows/cpp-loc-guard.yml"
@@ -151,14 +175,18 @@ class WorkflowContractTests(unittest.TestCase):
         path = ROOT / ".github/workflows/nightly.yml"
         text = path.read_text()
         data = load_yaml_text(text)
+        build_text = (ROOT / ".github/workflows/_nightly-build.yml").read_text()
+        build_data = load_yaml_text(build_text)
         self.assertIn("cron: '0 18 * * *'", text)
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("date_stamp:", text)
-        self.assertNotIn("CMAKE_BUILD_PARALLEL_LEVEL", text)
-        self.assertEqual(text.count("timeout-minutes: 120"), 7)
+        self.assertIn("include: ${{ fromJson(needs.discover.outputs.matrix) }}", text)
+        self.assertIn("uses: ./.github/workflows/_nightly-build.yml", text)
+        self.assertNotIn("CMAKE_BUILD_PARALLEL_LEVEL", build_text)
+        self.assertEqual(build_text.count("timeout-minutes: 120"), 6)
         for job in ("plan", "linux", "linux-x64-cold-seed", "macos-arm64", "windows-x64",
                     "verify-bundle", "publish"):
-            self.assertIn(f"  {job}:", text)
+            self.assertIn(f"  {job}:", build_text)
         for token in (
             "linux-x86_64",
             "linux-aarch64",
@@ -177,11 +205,21 @@ class WorkflowContractTests(unittest.TestCase):
             "nightly-metadata/$tag/manifest.json",
             "release/SHA256SUMS.txt",
         ):
-            self.assertIn(token, text)
+            self.assertIn(token, build_text)
         if data is not None:
             self.assertEqual(data["on"]["schedule"], [{"cron": "0 18 * * *"}])
-            self.assertEqual(data["permissions"], {"contents": "read"})
-            self.assertEqual(data["jobs"]["publish"]["permissions"], {"contents": "write"})
+            self.assertIn("workflow_dispatch", data["on"])
+            nightly = data["jobs"]["nightly"]
+            self.assertEqual(nightly["strategy"]["matrix"]["include"],
+                             "${{ fromJson(needs.discover.outputs.matrix) }}")
+            self.assertEqual(nightly["needs"], "discover")
+            self.assertEqual(set(nightly["with"]), set(build_data["on"]["workflow_call"]["inputs"]))
+            self.assertEqual(build_data["permissions"], {"actions": "read", "contents": "read"})
+            self.assertEqual(build_data["jobs"]["publish"]["permissions"], {"contents": "write"})
+            for job in ("linux", "linux-x64-cold-seed", "macos-arm64", "windows-x64",
+                        "verify-bundle", "publish"):
+                self.assertEqual(build_data["jobs"][job]["timeout-minutes"], 120)
+            self.assertEqual(build_data["jobs"]["publish"]["needs"], ["plan", "verify-bundle"])
 
     def test_required_checks_match_workflow_job_names(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()

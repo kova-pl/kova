@@ -106,26 +106,33 @@ RET (int 0)
 ENDFN
 """
 
+HELLO_UNUSED_ELF_EXPORT = r"""
+FN llvm_perf_unused i64
+RET (int 17)
+ENDFN
+ATTR fn llvm_perf_unused export "llvm_perf_unused"
+"""
+
 PORTABLE = r"""
 struct Defaults { value: i32 = 17 }
 enum Choice { Hit(i32), Miss }
 
 fn slice_length(values: []u8) -> i64 { return values.len() }
 
-@export(symbol: "answer")
+@export("answer")
 fn answer() -> i32 {
     let value = Defaults {}
     let choice = Choice.Hit(value.value + 25)
     return match choice { Choice.Hit(n) => n, Choice.Miss => 0 }
 }
 
-@export(symbol: "length")
+@export("length")
 fn length() -> i64 {
     let bytes: []u8 = []
     return slice_length(bytes)
 }
 
-@export(symbol: "word")
+@export("word")
 fn word(x: usize) -> usize { return x }
 """
 
@@ -153,28 +160,28 @@ fn main() -> i64 {
         v = recv(a) => { v catch { -1 } },
         v = recv(b) => { v catch { -2 } },
         send(b, 33) => 3,
-        tick(0) => 4,
+        tick_ns(0) => 4,
         canceled => 5,
     }
     assert_eq(first, 11)
 
     let sent = select {
         send(b, 44) => 1,
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(sent, 1)
     assert_eq(b.recv() catch { -1 }, 44)
 
     let ticked = select {
         v = recv(a) => { v catch { -1 } },
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(ticked, 2)
 
     a.close()
     let closed = select {
         v = recv(a) => { match v { Err(SyncErr.Closed) => 1, _ => 0 } },
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(closed, 1)
     return 0
@@ -194,38 +201,34 @@ fn main() -> i64 {
 }
 """
 
-# This fixture inspects IR only. Bind KEY directly to exercise the same
-# context lookup pass without pulling in the task runtime.
+# Built-in evidence exercises read hoisting independently of task locals.
 CONTEXT = r"""
-const KEY: Key[i64] = Key[i64] {}
 @no_suspend
 fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
 }
-@inline(never)
 @no_suspend
 fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
-        let Some(value) = context.get(KEY) else { return -1 }
+        let Some(value) = context.budget else { return -1 }
         acc = step(acc, value, i)
     }
     return acc
 }
-@inline(never)
 @no_suspend
 fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
-        let Some(value) = context.get(KEY) else { return -1 }
+        let Some(value) = context.budget else { return -1 }
         acc = next ^ value
     }
     return acc
 }
 fn main() -> i64 {
     assert_eq(trap_first(0, 64), 1)
-    with (KEY: 5) { assert_eq(contextual(4, 7), 31) }
+    with (budget: 5) { assert_eq(contextual(4, 7), 31) }
     return 0
 }
 """
@@ -289,25 +292,21 @@ fn main() -> i64 {
 
 RESULT_RETURNS = r"""enum Fault { Missing, Denied, }
 
-@inline(.never)
 fn result_leaf(code: i64) -> Result[i64, Fault] {
     if code == 1 { return Err(Fault.Missing) }
     if code == 2 { return Err(Fault.Denied) }
     return Ok(code)
 }
 
-@inline(.never)
 fn result_forward(code: i64) -> Result[i64, Fault] {
     defer println("leave forward")
     return Ok(try result_leaf(code))
 }
 
-@inline(.never)
 fn result_callback(code: i64) -> Result[i64, Fault] {
     return result_forward(code)
 }
 
-@inline(.never)
 fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> Result[i64, Fault] {
     return callback(code)
 }
@@ -452,7 +451,8 @@ def text_bytes(binary):
 
 
 def check_release_size_and_strip(probe, work):
-    hello = write(work, "hello.kir", HELLO)
+    kir = HELLO + HELLO_UNUSED_ELF_EXPORT if sys.platform == "linux" else HELLO
+    hello = write(work, "hello.kir", kir)
     debug = work / ("hello-debug" + EXE)
     release = work / ("hello-release" + EXE)
     checked(probe, "native", hello, 0, debug)
@@ -465,7 +465,14 @@ def check_release_size_and_strip(probe, work):
     debug_text = text_bytes(debug)
     release_text = text_bytes(release)
     assert debug_text > 0 and release_text > 0, (release_text, debug_text)
-    if sys.platform == "win32":
+    static_elf = sys.platform == "linux" and not re.search(
+        rb"^\s*INTERP\s", checked("readelf", "-lW", release), re.MULTILINE,
+    )
+    if static_elf:
+        # Both builds include statically linked musl and Kova runtime code,
+        # which dominates this fixture. Require at least a 10% text reduction.
+        assert release_text * 10 <= debug_text * 9, (release_text, debug_text)
+    elif sys.platform == "win32":
         # Both PE files contain the statically linked CRT, which dominates
         # these small binaries. Check that compact linking still saves code.
         assert release_text < debug_text, (release_text, debug_text)
@@ -474,15 +481,22 @@ def check_release_size_and_strip(probe, work):
     print(f"PASS release size in bytes (O0/O3) file {debug_size}/{release_size}, "
           f"text {debug_text}/{release_text}")
 
-    if sys.platform != "win32":
-        nm = shutil.which("nm")
-        if nm:
-            symbols = run(nm, "-gU", release)
-            if symbols.returncode == 0:
-                for symbol in (b"keel_http", b"keel_sql", b"keel_tls"):
-                    assert symbol not in symbols.stdout, symbol
-                return
-        print("SKIP release symbols (nm -gU unavailable)")
+    if sys.platform == "linux":
+        ir = checked(probe, "llvm", hello, 3).decode()
+        main = function_body(ir, "@keel_fn_main")
+        assert "@keel_print_i64(i64 42)" in main, main
+        # The externally visible function survives LLVM O3. Section GC must
+        # remove it from the executable because nothing references it.
+        assert function_body(ir, "@llvm_perf_unused"), ir
+        symbols = checked("nm", "--defined-only", release)
+        assert b" T main\n" in symbols, symbols
+        assert b"llvm_perf_unused" not in symbols, symbols
+    elif sys.platform == "darwin":
+        symbols = checked("nm", "-gU", release)
+    else:
+        return
+    for symbol in (b"keel_http", b"keel_sql", b"keel_tls"):
+        assert symbol not in symbols, symbol
 
 
 def check_wasm_libc(probe, work):
@@ -572,9 +586,9 @@ def check_invariant_and_context_hoisting(compiler, work):
     source = write(work, "context.kova", CONTEXT)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
     body = function_body(ir, "@keel_fn_contextual")
-    lookup = next((block for block in body.split("\n\n") if "@keel_ctx_get" in block), "")
+    lookup = next((block for block in body.split("\n\n") if "@keel_evidence_manager_get" in block), "")
     assert lookup and "phi " not in lookup, body
-    assert body.count("call ptr @keel_ctx_get") == 1, body
+    assert body.count("call ptr @keel_evidence_manager_get") == 1, body
     executable = work / ("context" + EXE)
     build_source(compiler, source, executable, 3)
     assert checked(executable) == b""
@@ -605,9 +619,8 @@ def check_compact_result_returns(compiler, work):
     if arch in {"aarch64", "arm64"} or (arch == "x86_64" and sys.platform != "win32"):
         assert "define { i64, i64 } @keel_fn_result_leaf(" in ir, ir
         assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
-        # Stage-1 takes the address of the closure entry point. Inspect the
-        # signature of the function supplied to the indirect call.
-        assert re.search(r"ptr @keel_fn_result_callback(?:\.closure)?\b", ir), ir
+        # The optimized caller can resolve the function pointer statically.
+        # The callback entry must still use the indirect-call result ABI.
         assert re.search(
             r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback(?:\.closure)?\(",
             ir, re.MULTILINE,

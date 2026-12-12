@@ -31,11 +31,9 @@ fn expect_values(source: IntIter, expected: []i64) {
     expect_end(source)
 }
 
-fn chunks(source: IntIter, size: i64) -> IntIter {
-    return chunk_sum(source, size) catch {
-        assert(false)
-        return source
-    }
+fn expect_chunks(source: IntIter, size: i64, expected: []i64) {
+    let sums = chunk_sum(source, size) catch { assert(false); return }
+    expect_values(sums, expected)
 }
 
 @test("range is half-open and range copies and iterators share a cursor")
@@ -43,10 +41,10 @@ fn test_range_is_half_open_and_range_copies_and_iterators_share_a_cursor() {
     let range = IntRange.create(-2, 2)
     let copy = range
     let source = range.iter()
-    assert_eq(range.next().unwrap_or(0), -2)
-    assert_eq(copy.next().unwrap_or(0), -1)
+    assert_eq(range.next() ?? 0, -2)
+    assert_eq(copy.next() ?? 0, -1)
     expect_next(source, 0)
-    assert_eq(range.next().unwrap_or(0), 1)
+    assert_eq(range.next() ?? 0, 1)
     assert(copy.next().is_none())
     expect_end(source)
     assert(range.next().is_none())
@@ -167,7 +165,7 @@ fn test_skip_propagates_errors_while_dropping_and_while_yielding_items() {
 @test("chunk_sum emits full and partial chunks, including a zero sum")
 fn test_chunk_sum_emits_full_and_partial_chunks_including_a_zero_sum() {
     let source = IntIter.from_values([8, -8, 2, 3, -7])
-    let sums = chunks(source, 2)
+    let sums = chunk_sum(source, 2) catch { assert(false); return }
     expect_next(sums, 0)
     let copy = sums
     expect_next(copy, 5)
@@ -178,9 +176,9 @@ fn test_chunk_sum_emits_full_and_partial_chunks_including_a_zero_sum() {
 
 @test("chunk_sum handles empty, singleton, and oversized chunks")
 fn test_chunk_sum_handles_empty_singleton_and_oversized_chunks() {
-    expect_values(chunks(IntIter.from_values([]), 3), [])
-    expect_values(chunks(IntIter.from_values([-4]), 1), [-4])
-    expect_values(chunks(IntIter.from_values([1, 2, 3]), 9223372036854775807), [6])
+    expect_chunks(IntIter.from_values([]), 3, [])
+    expect_chunks(IntIter.from_values([-4]), 1, [-4])
+    expect_chunks(IntIter.from_values([1, 2, 3]), 9223372036854775807, [6])
 }
 
 @test("chunk_sum rejects nonpositive sizes without advancing the input")
@@ -196,7 +194,7 @@ fn test_chunk_sum_accepts_sums_exactly_at_both_signed_limits() {
     let minimum = -9223372036854775808
     let maximum = 9223372036854775807
     let source = IntIter.from_values([maximum - 1, 1, minimum + 1, -1, minimum, maximum])
-    expect_values(chunks(source, 2), [maximum, minimum, -1])
+    expect_chunks(source, 2, [maximum, minimum, -1])
 }
 
 @test("chunk_sum stops at positive overflow and negative underflow")
@@ -204,7 +202,7 @@ fn test_chunk_sum_stops_at_positive_overflow_and_negative_underflow() {
     let minimum = -9223372036854775808
     let maximum = 9223372036854775807
     let source = IntIter.from_values([maximum, 1, minimum, -1, 2, 3])
-    let sums = chunks(source, 3)
+    let sums = chunk_sum(source, 3) catch { assert(false); return }
     expect_error(sums.next(), IterErr.Overflow)
     expect_error(sums.next(), IterErr.Overflow)
     expect_values(sums, [5])
@@ -213,7 +211,7 @@ fn test_chunk_sum_stops_at_positive_overflow_and_negative_underflow() {
 @test("chunk_sum propagates an input error and discards the incomplete sum")
 fn test_chunk_sum_propagates_an_input_error_and_discards_the_incomplete_sum() {
     let source = IntIter.from_results([Ok(40), Err(IterErr.OutputFull), Ok(2), Ok(3), Ok(4)])
-    let sums = chunks(source, 3)
+    let sums = chunk_sum(source, 3) catch { assert(false); return }
     expect_error(sums.next(), IterErr.OutputFull)
     expect_values(sums, [9])
 }
@@ -274,23 +272,23 @@ fn test_kmerge_sorted_preserves_a_buffered_head_when_another_input_errors() {
 @test("try_collect returns zero for empty input and leaves storage untouched")
 fn test_try_collect_returns_zero_for_empty_input_and_leaves_storage_untouched() {
     let output: []mut i64 = [91, 92]
-    assert_eq(try_collect(IntIter.from_values([]), output).unwrap_or(-1), 0)
+    assert_eq(try_collect(IntIter.from_values([]), output) catch { -1 }, 0)
     assert_eq(output[0], 91)
     assert_eq(output[1], 92)
-    assert_eq(try_collect(IntIter.from_results([]), []).unwrap_or(-1), 0)
+    assert_eq(try_collect(IntIter.from_results([]), []) catch { -1 }, 0)
 }
 
 @test("try_collect fills exact capacity and leaves spare capacity untouched")
 fn test_try_collect_fills_exact_capacity_and_leaves_spare_capacity_untouched() {
     let exact: []mut i64 = [91, 92]
     let source = IntIter.from_values([-5, 0])
-    assert_eq(try_collect(source, exact).unwrap_or(-1), 2)
+    assert_eq(try_collect(source, exact) catch { -1 }, 2)
     assert_eq(exact[0], -5)
     assert_eq(exact[1], 0)
     expect_end(source)
 
     let spare: []mut i64 = [91, 92, 93]
-    assert_eq(try_collect(IntIter.from_values([7]), spare).unwrap_or(-1), 1)
+    assert_eq(try_collect(IntIter.from_values([7]), spare) catch { -1 }, 1)
     assert_eq(spare[0], 7)
     assert_eq(spare[1], 92)
     assert_eq(spare[2], 93)
@@ -335,9 +333,9 @@ fn test_try_collect_returns_a_source_error_even_when_the_output_is_already_full(
 fn test_skip_take_chunk_sum_and_try_collect_compose_across_large_boundaries() {
     let source = IntRange.create(0, 8192).iter()
     let window = take(skip(source, 1024), 4097)
-    let sums = chunks(window, 1024)
+    let sums = chunk_sum(window, 1024) catch { assert(false); return }
     let output: []mut i64 = [0, 0, 0, 0, 0]
-    assert_eq(try_collect(sums, output).unwrap_or(-1), 5)
+    assert_eq(try_collect(sums, output) catch { -1 }, 5)
     assert_eq(output[0], 1572352)
     assert_eq(output[1], 2620928)
     assert_eq(output[2], 3669504)

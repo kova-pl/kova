@@ -1,0 +1,256 @@
+//! Multi-format configuration layer adapters bridging `.env` (`std.dotenv`),
+//! TOML v1.0 (`x.toml`), and safe YAML 1.2 (`x.yaml`) into `std.config`'s
+//! four-layer priority model (`defaults -> file -> env -> cli`) and
+//! `DeserializeShape` struct binding (`load[T]`).
+
+package x.config.layers
+
+import std.config.{ConfigError, ConfigLayer, LoadedConfig, load, resolve}
+import std.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
+import std.dotenv.{DotenvError, DotenvOptions, dotenv_parse_layer, dotenv_parse_with_options, dotenv_to_config_layer_with_policy}
+import x.toml.{TomlError, toml_parse_layer}
+import x.yaml.{YamlError, YamlParseOptions, yaml_parse_layer, yaml_parse_layer_with_options}
+
+pub enum ConfigFormat {
+    Dotenv,
+    Toml,
+    Yaml,
+}
+
+pub enum LayerErrKind {
+    DotenvParseError,
+    TomlParseError,
+    YamlParseError,
+    ConfigBindFailed,
+}
+
+pub struct LayerLoadError {
+    pub kind: LayerErrKind,
+    pub offset: i64,
+    pub end_offset: i64,
+    pub line: i64,
+    pub column: i64,
+    pub path: String,
+    pub reason: String,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn config_layer_from_dotenv_err(err: DotenvError) -> LayerLoadError {
+    return LayerLoadError {
+        kind: LayerErrKind.DotenvParseError,
+        offset: err.offset,
+        end_offset: err.end_offset,
+        line: err.line,
+        column: err.column,
+        path: err.key,
+        reason: err.detail,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn config_layer_from_toml_err(err: TomlError) -> LayerLoadError {
+    return LayerLoadError {
+        kind: LayerErrKind.TomlParseError,
+        offset: err.offset,
+        end_offset: err.end_offset,
+        line: err.line,
+        column: err.column,
+        path: "",
+        reason: err.reason,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn config_layer_from_yaml_err(err: YamlError) -> LayerLoadError {
+    return LayerLoadError {
+        kind: LayerErrKind.YamlParseError,
+        offset: err.offset,
+        end_offset: err.end_offset,
+        line: err.line,
+        column: err.column,
+        path: "",
+        reason: err.reason,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn config_layer_from_bind_err(err: ConfigError) -> LayerLoadError {
+    return LayerLoadError {
+        kind: LayerErrKind.ConfigBindFailed,
+        offset: 0,
+        end_offset: 0,
+        line: 1,
+        column: 1,
+        path: err.path,
+        reason: err.reason,
+    }
+}
+
+pub fn config_layer_to_source_diag(err: LayerLoadError, file_id: i64) -> SourceDiag {
+    let code = match err.kind {
+        .DotenvParseError => "DOTENV",
+        .TomlParseError => "TOML",
+        .YamlParseError => "YAML",
+        .ConfigBindFailed => "CONFIG",
+    }
+    let msg = if err.path == "" { err.reason } else { err.path + ": " + err.reason }
+    let diag = SourceDiag.create(code, Severity.Error, msg)
+    let end = if err.end_offset > err.offset { err.end_offset } else { err.offset + 1 }
+    let labels = diag.labels
+    labels.push(LabeledSpan {
+        span: SourceSpan { file_id: file_id, start: err.offset, end: end },
+        label: msg,
+        severity: Severity.Error,
+    })
+    return diag
+}
+
+impl LayerLoadError {
+    pub fn to_source_diag(self, file_id: i64) -> SourceDiag {
+        return config_layer_to_source_diag(self, file_id)
+    }
+}
+
+@pure
+pub fn config_layer_from_dotenv(text: String) -> Result[ConfigLayer, LayerLoadError] {
+    let layer = dotenv_parse_layer(text) catch err {
+        return Err(config_layer_from_dotenv_err(err))
+    }
+    return Ok(layer)
+}
+
+@pure
+pub fn config_layer_from_dotenv_options(text: String, opts: DotenvOptions) -> Result[ConfigLayer, LayerLoadError] {
+    let doc = dotenv_parse_with_options(text, opts) catch err {
+        return Err(config_layer_from_dotenv_err(err))
+    }
+    return Ok(dotenv_to_config_layer_with_policy(doc, opts.auto_secret_keys))
+}
+
+@pure
+pub fn config_layer_from_toml(text: String) -> Result[ConfigLayer, LayerLoadError] {
+    let layer = toml_parse_layer(text) catch err {
+        return Err(config_layer_from_toml_err(err))
+    }
+    return Ok(layer)
+}
+
+@pure
+pub fn config_layer_from_yaml(text: String) -> Result[ConfigLayer, LayerLoadError] {
+    let layer = yaml_parse_layer(text) catch err {
+        return Err(config_layer_from_yaml_err(err))
+    }
+    return Ok(layer)
+}
+
+@pure
+pub fn config_layer_from_yaml_options(text: String, opts: YamlParseOptions) -> Result[ConfigLayer, LayerLoadError] {
+    let layer = yaml_parse_layer_with_options(text, opts) catch err {
+        return Err(config_layer_from_yaml_err(err))
+    }
+    return Ok(layer)
+}
+
+@pure
+pub fn config_layer_from_format(format: ConfigFormat, text: String) -> Result[ConfigLayer, LayerLoadError] {
+    return match format {
+        .Dotenv => config_layer_from_dotenv(text),
+        .Toml => config_layer_from_toml(text),
+        .Yaml => config_layer_from_yaml(text),
+    }
+}
+
+pub struct ConfigLayers {}
+
+impl ConfigLayers {
+    @pure
+    pub fn from_dotenv(text: String) -> Result[ConfigLayer, LayerLoadError] {
+        return config_layer_from_dotenv(text)
+    }
+
+    @pure
+    pub fn from_dotenv_options(text: String, opts: DotenvOptions) -> Result[ConfigLayer, LayerLoadError] {
+        return config_layer_from_dotenv_options(text, opts)
+    }
+
+    @pure
+    pub fn from_toml(text: String) -> Result[ConfigLayer, LayerLoadError] {
+        return config_layer_from_toml(text)
+    }
+
+    @pure
+    pub fn from_yaml(text: String) -> Result[ConfigLayer, LayerLoadError] {
+        return config_layer_from_yaml(text)
+    }
+
+    @pure
+    pub fn from_yaml_options(text: String, opts: YamlParseOptions) -> Result[ConfigLayer, LayerLoadError] {
+        return config_layer_from_yaml_options(text, opts)
+    }
+
+    @pure
+    pub fn from_format(format: ConfigFormat, text: String) -> Result[ConfigLayer, LayerLoadError] {
+        return config_layer_from_format(format, text)
+    }
+}
+
+pub fn config_load_dotenv[T](dotenv_text: String) -> Result[LoadedConfig[T], LayerLoadError] {
+    let env_layer = try config_layer_from_dotenv(dotenv_text)
+    let empty = ConfigLayer.create()
+    let loaded = load[T](resolve(empty, empty, env_layer, empty)) catch err {
+        return Err(config_layer_from_bind_err(err))
+    }
+    return Ok(loaded)
+}
+
+pub fn config_load_toml[T](toml_text: String) -> Result[LoadedConfig[T], LayerLoadError] {
+    let file_layer = try config_layer_from_toml(toml_text)
+    let empty = ConfigLayer.create()
+    let loaded = load[T](resolve(empty, file_layer, empty, empty)) catch err {
+        return Err(config_layer_from_bind_err(err))
+    }
+    return Ok(loaded)
+}
+
+pub fn config_load_yaml[T](yaml_text: String) -> Result[LoadedConfig[T], LayerLoadError] {
+    let file_layer = try config_layer_from_yaml(yaml_text)
+    let empty = ConfigLayer.create()
+    let loaded = load[T](resolve(empty, file_layer, empty, empty)) catch err {
+        return Err(config_layer_from_bind_err(err))
+    }
+    return Ok(loaded)
+}
+
+// Resolve the complete four-layer configuration stack (`defaults -> file -> .env -> cli`)
+// without touching global process environment (`setenv`) and bind `T` with full
+// provenance (`sources_json`) and secret redaction (`effective_json`).
+pub fn config_load_stack[T](
+    defaults: ConfigLayer,
+    file_format: ConfigFormat,
+    file_text: String,
+    dotenv_text: String,
+    cli: ConfigLayer,
+) -> Result[LoadedConfig[T], LayerLoadError] {
+    let file_layer = if file_text == "" {
+        ConfigLayer.create()
+    } else {
+        try config_layer_from_format(file_format, file_text)
+    }
+    let env_layer = if dotenv_text == "" {
+        ConfigLayer.create()
+    } else {
+        try config_layer_from_dotenv(dotenv_text)
+    }
+    let loaded = load[T](resolve(defaults, file_layer, env_layer, cli)) catch err {
+        return Err(config_layer_from_bind_err(err))
+    }
+    return Ok(loaded)
+}

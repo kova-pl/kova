@@ -1,0 +1,292 @@
+//! Native wait ledger. The slot owns logical settlement and the backend reference.
+//! The caller owns storage lifetime, result publication, and OS notification.
+
+package rt.sync.wait_core
+
+import rt.atomic.{atomic_cmpxchg_u32_raw, atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u64_raw, atomic_load_u64, atomic_store_u64}
+
+pub const WAIT_STATE_EMPTY: i32 = 0
+pub const WAIT_STATE_IDLE: i32 = 1
+pub const WAIT_STATE_PARKED: i32 = 2
+pub const WAIT_STATE_COMPLETED: i32 = 3
+pub const WAIT_STATE_TIMED_OUT: i32 = 4
+pub const WAIT_STATE_CANCELED: i32 = 5
+
+// I/O completion either wins delivery or only discharges the backend reference.
+pub const WAIT_IO_DELIVER: i32 = 1
+pub const WAIT_IO_QUIESCED: i32 = 2
+
+pub const ADMIT_OK: i32 = 0
+pub const ADMIT_OVERLOADED: i32 = 1
+pub const ADMIT_CLEANUP_RESERVE: i32 = 2
+
+pub const ADMISSION_NORMAL: u8 = 0
+pub const CLEANUP_CANCEL: u8 = 1
+pub const CLEANUP_IO_DRAIN: u8 = 2
+pub const CLEANUP_RELEASE: u8 = 3
+
+@repr(.c)
+pub struct WaitIdentity {
+    pub resource_gen: u64,
+    pub wait_token: u64,
+    pub in_flight_op_id: u64,
+}
+
+@repr(.c)
+pub struct WaitSlotData {
+    pub identity: WaitIdentity,
+    pub state: i32,
+    pub backend_pending: u32,
+}
+
+@repr(.c)
+pub struct WaitSlotCore {
+    pub gate: u32,
+    pub padding: u32,
+    pub data: WaitSlotData,
+}
+
+@repr(.c)
+pub struct AdmissionLane {
+    pub limit: u64,
+    pub inflight: u64,
+}
+
+@repr(.c)
+pub struct CleanupReserveLedger {
+    pub lanes: [4]AdmissionLane,
+}
+
+// Validate the whole identity under the same gate as settlement and rearm.
+// The critical sections contain no callbacks, allocation, or OS parking.
+@no_alloc
+@no_suspend
+fn lock_slot(slot: i64) -> void {
+    let addr = builtin.lossy_to[usize](slot)
+    while !atomic_cmpxchg_u32_raw(addr, 0, 1, 0) {
+        while atomic_load_u32(addr, .Relaxed) != 0 {}
+    }
+}
+
+@no_alloc
+@no_suspend
+fn unlock_slot(slot: i64) -> void {
+    atomic_store_u32(builtin.lossy_to[usize](slot), 0, .Release)
+}
+
+// Offset of data in WaitSlotCore (also asserted by the C ABI header).
+const DATA: i64 = 8
+
+@no_alloc
+@no_suspend
+fn matches(data: WaitSlotData, id: WaitIdentity) -> bool {
+    return data.state != WAIT_STATE_EMPTY &&
+        data.identity.resource_gen == id.resource_gen &&
+        data.identity.wait_token == id.wait_token &&
+        data.identity.in_flight_op_id == id.in_flight_op_id
+}
+
+@no_alloc
+@no_suspend
+fn pending(state: i32) -> bool {
+    return state == WAIT_STATE_IDLE || state == WAIT_STATE_PARKED
+}
+
+// Start with zeroed storage. Each episode has a nonzero wait token
+// and an identity triple that is never reused. A nonzero operation ID owns one backend
+// reference until the original completion arrives.
+@no_alloc
+@no_suspend
+pub fn wait_slot_init(slot: i64, id: WaitIdentity) -> bool {
+    if slot == 0 || id.wait_token == 0 { return false }
+    lock_slot(slot)
+    let cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let ready = !pending(cur.state) && cur.backend_pending == 0 && !matches(cur, id)
+    if ready {
+        unsafe {
+            ptr_store[WaitSlotData](slot + DATA, 0, WaitSlotData {
+                identity: id,
+                state: WAIT_STATE_IDLE,
+                backend_pending: if id.in_flight_op_id != 0 { 1 } else { 0 },
+            })
+        }
+    }
+    unlock_slot(slot)
+    return ready
+}
+
+@no_alloc
+@no_suspend
+pub fn wait_slot_state(slot: i64, id: WaitIdentity) -> i32 {
+    if slot == 0 { return WAIT_STATE_EMPTY }
+    lock_slot(slot)
+    let cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    unlock_slot(slot)
+    return if matches(cur, id) { cur.state } else { WAIT_STATE_EMPTY }
+}
+
+// Settlement before this call is already terminal. The OS waiter can commit
+// its park only when this call sees a matching pending episode.
+@no_alloc
+@no_suspend
+pub fn wait_slot_park(slot: i64, id: WaitIdentity) -> i32 {
+    if slot == 0 { return WAIT_STATE_EMPTY }
+    lock_slot(slot)
+    let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let matched = matches(cur, id)
+    if matched && cur.state == WAIT_STATE_IDLE {
+        cur.state = WAIT_STATE_PARKED
+        unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
+    }
+    unlock_slot(slot)
+    return if matched { cur.state } else { WAIT_STATE_EMPTY }
+}
+
+// The winner alone owns the delivery permit. The caller keeps the permit
+// whenever settlement fails, including duplicate and stale delivery.
+@no_alloc
+@no_suspend
+pub fn wait_slot_settle(slot: i64, id: WaitIdentity, state: i32) -> i32 {
+    if slot == 0 || (state != WAIT_STATE_COMPLETED &&
+        state != WAIT_STATE_TIMED_OUT && state != WAIT_STATE_CANCELED) { return 0 }
+    lock_slot(slot)
+    let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let won = matches(cur, id) && pending(cur.state) &&
+        (state != WAIT_STATE_COMPLETED || cur.backend_pending == 0)
+    if won {
+        cur.state = state
+        unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
+    }
+    unlock_slot(slot)
+    return if won { 1 } else { 0 }
+}
+
+// Only original backend completions call this. Cancellation and timeout keep
+// the backend reference intact, so a canceled operation cannot be reused or
+// reclaimed before its matching completion. A silent acknowledgment grants
+// reclamation once and never grants notification.
+@no_alloc
+@no_suspend
+pub fn wait_slot_complete_io(slot: i64, id: WaitIdentity) -> i32 {
+    if slot == 0 { return 0 }
+    lock_slot(slot)
+    let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let mut action: i32 = 0
+    if matches(cur, id) && cur.backend_pending != 0 {
+        cur.backend_pending = 0
+        if pending(cur.state) {
+            cur.state = WAIT_STATE_COMPLETED
+            action = WAIT_IO_DELIVER
+        } else {
+            action = WAIT_IO_QUIESCED
+        }
+        unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
+    }
+    unlock_slot(slot)
+    return action
+}
+
+// One independent lane per cleanup class. Normal work never consumes a
+// reserve slot and a stage cannot exhaust the next stage's admission.
+@no_alloc
+@no_suspend
+pub fn cleanup_reserve_admit(ledger: i64, lane: u8) -> i32 {
+    if ledger == 0 || lane > CLEANUP_RELEASE { return ADMIT_OVERLOADED }
+    let cell = ledger + builtin.to[i64](lane) * 16
+    let limit = unsafe { ptr_load[u64](cell, 0) }
+    let count = builtin.lossy_to[usize](cell + 8)
+    while true {
+        let active = atomic_load_u64(count, .Relaxed)
+        if active >= limit { return ADMIT_OVERLOADED }
+        if atomic_cmpxchg_u64_raw(count, active, active + 1, 0) {
+            return if lane == ADMISSION_NORMAL { ADMIT_OK } else { ADMIT_CLEANUP_RESERVE }
+        }
+    }
+    return ADMIT_OVERLOADED
+}
+
+@no_alloc
+@no_suspend
+pub fn cleanup_reserve_release(ledger: i64, lane: u8) -> bool {
+    if ledger == 0 || lane > CLEANUP_RELEASE { return false }
+    let count = builtin.lossy_to[usize](ledger + builtin.to[i64](lane) * 16 + 8)
+    while true {
+        let active = atomic_load_u64(count, .Relaxed)
+        if active == 0 { return false }
+        if atomic_cmpxchg_u64_raw(count, active, active - 1, 0) { return true }
+    }
+    return false
+}
+
+// R-Holder (KOV-1318-ext): Single 64-byte cache-line exclusive lock/lease header co-locating
+// `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.
+// Acquisition reserves the header before publishing owner metadata. Contenders
+// wait for the release store to publish it before checking for reentrancy.
+const LEASE_FREE: u32 = 0
+const LEASE_HELD: u32 = 1
+const LEASE_CONTENDED: u32 = 2
+const LEASE_PUBLISHING: u32 = 3
+
+pub const LOCK_ACQUIRE_FAST_OK: i32 = 1
+pub const LOCK_ACQUIRE_CONTENDED_WAIT: i32 = 0
+pub const LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK: i32 = -1
+pub const LOCK_ACQUIRE_CYCLE_DEADLOCK: i32 = -2
+
+@repr(.c)
+@align(64)
+pub struct ExclusiveLeaseHeader64 {
+    pub state: u32,
+    pub waiter_count: u32,
+    pub owner_task_id_gen: u64,
+    pub resource_id: u32,
+    pub acquire_site_id: u32,
+    pub resource_gen: u64,
+    pub wait_ticket_head: u64,
+    pub pad0: u64,
+    pub pad1: u64,
+    pub pad2: u64,
+}
+
+@repr(.c)
+pub struct DirectedWaitEdge {
+    pub waiter_task_id_gen: u64,
+    pub waiting_resource_id: u32,
+    pub wait_site_id: u32,
+    pub owner_task_id_gen: u64,
+}
+
+@no_alloc
+@no_suspend
+pub fn exclusive_lease_try_or_check_reentrant(
+    hdr_addr: i64,
+    self_task_id_gen: u64,
+    site_id: u32,
+) -> i32 {
+    if hdr_addr == 0 { return LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK }
+    let state = builtin.lossy_to[usize](hdr_addr)
+    let waiters = state + 4
+    let owner = state + 8
+    let site = state + 20
+    let ticket = state + 32
+    while true {
+        if atomic_cmpxchg_u32_raw(state, LEASE_FREE, LEASE_PUBLISHING, 0) {
+            atomic_store_u64(owner, self_task_id_gen, .Relaxed)
+            atomic_store_u32(site, site_id, .Relaxed)
+            atomic_store_u32(state, LEASE_HELD, .Release)
+            return LOCK_ACQUIRE_FAST_OK
+        }
+        let held = atomic_load_u32(state, .Acquire)
+        if held == LEASE_FREE || held == LEASE_PUBLISHING { continue }
+        if self_task_id_gen != 0 && atomic_load_u64(owner, .Relaxed) == self_task_id_gen {
+            return LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK
+        }
+        if held == LEASE_HELD && !atomic_cmpxchg_u32_raw(state, LEASE_HELD, LEASE_CONTENDED, 0) { continue }
+        while true {
+            let count = atomic_load_u32(waiters, .Relaxed)
+            if atomic_cmpxchg_u32_raw(waiters, count, count + 1, 0) { break }
+        }
+        atomic_store_u64(ticket, self_task_id_gen, .Relaxed)
+        return LOCK_ACQUIRE_CONTENDED_WAIT
+    }
+    return LOCK_ACQUIRE_CONTENDED_WAIT
+}

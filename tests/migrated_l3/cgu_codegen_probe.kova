@@ -13,20 +13,19 @@ fn cgu_probe_main(first_arg: i64) -> i64 {
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
     return with (mem: arena) {
-        stage1_frontend(|| {
+        stage1_frontend(|scope: HfcScope| {
             // All subprocesses in this suite run the same probe executable.
             let digest = unsafe { keel_env_get("KEEL_TEST_CGU_COMPILER_DIGEST") }
             if digest != "" {
-                let scope = context.get(HFC_SCOPE) ?? { return 1 }
                 let retained = Bytes.owned_from_str(digest) catch { return 1 }
                 scope.compiler_digest.push(retained)
             }
-            return cgu_probe_run(first_arg)
+            return cgu_probe_run(first_arg, Some(scope))
         })
     }
 }
 
-fn cgu_probe_run(first_arg: i64) -> i64 {
+fn cgu_probe_run(first_arg: i64, frontend: Option[HfcScope]) -> i64 {
     let mode = unsafe { keel_argv(first_arg) }
     let input = unsafe { keel_argv(first_arg + 1) }
     let arg = unsafe { keel_argv(first_arg + 2) }
@@ -51,7 +50,8 @@ fn cgu_probe_run(first_arg: i64) -> i64 {
         })
         return if result.status == 3 && result.diagnostic == captured { 0 } else { host_kir_status(result) }
     }
-    let backend = host_create_llvm_backend()
+    let mut backend = host_create_llvm_backend()
+    backend.cache_services = Some(hcc_cache_services(frontend))
     defer lil_backend_destroy(backend)
     if mode == "inspect" || mode == "inspect-opt" {
         let result = lil_backend_inspect_kir_target(backend, kir, LilBackendOptions {
@@ -72,11 +72,9 @@ fn cgu_probe_run(first_arg: i64) -> i64 {
         keep_object: if mode == "wasm" { "" } else { extra },
         retain_debug_object: mode == "debug",
     }
-    let result = with (LIL_CACHE_SERVICES: hcc_cache_services()) {
-        if mode == "wasm" { lil_backend_link_wasm_kir_ex(backend, kir, arg, options, false) }
-        else if mode == "shared" { lil_backend_link_shared_kir_ex(backend, kir, arg, options) }
-        else { lil_backend_link_kir_ex(backend, kir, arg, options) }
-    }
+    let result = if mode == "wasm" { lil_backend_link_wasm_kir_ex(backend, kir, arg, options, false) }
+    else if mode == "shared" { lil_backend_link_shared_kir_ex(backend, kir, arg, options) }
+    else { lil_backend_link_kir_ex(backend, kir, arg, options) }
     println(lil_backend_last_timings_json(backend))
     return host_kir_status(result)
 }

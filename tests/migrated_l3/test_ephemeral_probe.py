@@ -12,11 +12,18 @@ observability or, for the cross-stage comparison, matching Stage-0 bmeta.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+
+if __package__:
+    from .compiler_sidecar import stage_distribution_compiler
+else:
+    from compiler_sidecar import stage_distribution_compiler
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,9 +58,9 @@ def run(command, cwd, env, timeout=180):
     )
 
 
-def probe(command, source, spec, work, env, *options):
+def probe(compiler, command, source, spec, work, env, *options):
     return run(
-        [COMPILER, command, source, "--json",
+        [compiler, command, source, "--json",
          "--global-cache-dir=" + str(work / "global-cache"), "--probe", spec, *options],
         work, env,
     )
@@ -68,8 +75,8 @@ def json_stdout(result):
         ) from error
 
 
-def probe_result(command, source, spec, work, env, expect=0):
-    result = probe(command, source, spec, work, env)
+def probe_result(compiler, command, source, spec, work, env, expect=0):
+    result = probe(compiler, command, source, spec, work, env)
     if result.returncode != expect:
         raise AssertionError(
             f"probe {spec!r} exited {result.returncode}, expected {expect}\n"
@@ -154,11 +161,14 @@ def make_order_fixture(work):
     return path
 
 
-def probe_env(work):
+def probe_env(work, distribution, runtime):
     return {
         **os.environ,
         "TMPDIR": str(work), "TMP": str(work), "TEMP": str(work),
-        "KEEL_STD_DIR": str(ROOT / "std"),
+        "KEEL_INSTALLED_ROOT": str(distribution),
+        "KEEL_STD_DIR": str(distribution / "std"),
+        "KOVA_STD_DIR": str(distribution / "std"),
+        "KEEL_RT_LIB": str(runtime),
         "KEEL_CACHE_DIR": str(work / "cache"),
         "KEEL_GLOBAL_CACHE_DIR": str(work / "global-cache"),
         "KEEL_FRONTEND_CACHE": "0",
@@ -189,14 +199,58 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(parsed["data"]["causal_edges"], [], parsed)
         self.assertEqual(parsed["data"]["correlated"], [], parsed)
 
-    def setUp(self):
-        global COMPILER
-        if COMPILER is None:
-            COMPILER = resolve_compiler()
+    @classmethod
+    def setUpClass(cls):
+        compiler = COMPILER or resolve_compiler()
         scratch = tempfile.TemporaryDirectory(prefix="keel-ephemeral-probe-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.distribution = Path(scratch.name) / "distribution"
+        cls.compiler = stage_distribution_compiler(compiler, cls.distribution)
+        for directory in ("std", "core", "runtime"):
+            shutil.copytree(ROOT / directory, cls.distribution / directory, symlinks=True)
+        cls.runtime = compiler.with_name("libkeel_rt.a")
+        if not cls.runtime.is_file():
+            cls.runtime = compiler.parent.parent / "libkeel_rt.a"
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=self.distribution / "std")
         self.addCleanup(scratch.cleanup)
         self.work = Path(scratch.name)
-        self.env = probe_env(self.work)
+        self.env = self.probe_env(self.work)
+
+    def probe_env(self, work):
+        return probe_env(work, self.distribution, self.runtime)
+
+    def probe(self, *args, **kwargs):
+        return probe(self.compiler, *args, **kwargs)
+
+    def probe_result(self, *args, **kwargs):
+        return probe_result(self.compiler, *args, **kwargs)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "musl is selected by the Linux linker")
+    def test_observed_and_probe_links_honor_explicit_musl(self):
+        source = make_fixture(self.work)
+        sysroot = self.work / "empty-sysroot"
+        sysroot.mkdir()
+        env = dict(self.env, KOVA_SYSROOT_DIR=str(sysroot), KOVA_STATIC_TOOLCHAIN_SYSROOT="")
+        expected = "musl link requested but no musl sysroot was found"
+
+        for opt in ("-O0", "-O3"):
+            with self.subTest(opt=opt):
+                result = run(
+                    [self.compiler, "build", source, "--obs-anchors=explicit", "--libc=musl",
+                     opt, "-o", self.work / "observed"],
+                    self.work, env,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected.encode(), result.stderr)
+
+        result = self.probe("run", source, "at rfc6_p1_sensitive_anchors::observe capture {count}",
+                       self.work, env, "-O0", "--libc=musl")
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        report = json_stdout(result)
+        self.assertEqual(report["status"], "unavailable", report)
+        self.assertIn(expected, report["data"]["reason"])
 
     def test_parser_admission(self):
         source = make_order_fixture(self.work)
@@ -212,12 +266,12 @@ class EphemeralProbeMigration(unittest.TestCase):
         expected = [[150, -2], [150, 3]]
         for spec in (exact, alternate, canonical):
             with self.subTest(spec=spec):
-                parsed = probe_result("run", source, spec, self.work, self.env)
+                parsed = self.probe_result("run", source, spec, self.work, self.env)
                 self.assert_status_ok(parsed)
                 self.assertEqual(hit_values(parsed), expected)
                 self.assertEqual(len(list(root.iterdir())), 1,
                                  "equivalent probe specifications must share the shadow")
-        minimum_result = probe_result("run", source, minimum, self.work, self.env)
+        minimum_result = self.probe_result("run", source, minimum, self.work, self.env)
         self.assert_status_ok(minimum_result)
         self.assertEqual(hit_values(minimum_result), [[42], [150], [150], [-(2**63)]])
 
@@ -245,7 +299,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         before = set(root.iterdir())
         for spec in rejected:
             with self.subTest(spec=spec):
-                result = probe("run", source, spec, self.work, self.env)
+                result = self.probe("run", source, spec, self.work, self.env)
                 parsed = json_stdout(result)
                 self.assertEqual(result.returncode, 2, (parsed, result.stderr))
                 self.assertEqual(parsed["status"], "denied", parsed)
@@ -267,12 +321,12 @@ class EphemeralProbeMigration(unittest.TestCase):
             encoding="utf-8",
         )
         target = "at pkg::f capture {}"
-        limits_env = probe_env(limits_dir)
-        default = probe_result(
+        limits_env = self.probe_env(limits_dir)
+        default = self.probe_result(
             "run", limits_source, target, limits_dir, limits_env,
         )
         self.assertEqual(hit_values(default), [[]] * 16)
-        capped = probe_result(
+        capped = self.probe_result(
             "run", limits_source, target + " max_hits=99999999999999999999999",
             limits_dir, limits_env,
         )
@@ -282,14 +336,14 @@ class EphemeralProbeMigration(unittest.TestCase):
     def test_resolution_public_admission(self):
         source = make_order_fixture(self.work)
 
-        allowed = probe_result(
+        allowed = self.probe_result(
             "run", source,
             "at pkg::order::settle when verified && qty < 8 capture {status}",
             self.work, self.env,
         )
         self.assertEqual(allowed["status"], "ok")
         self.assertEqual(hit_values(allowed), [])
-        anchored = probe_result(
+        anchored = self.probe_result(
             "run", source, "at pkg.order::settle capture {qty}", self.work, self.env,
         )
         self.assertEqual(anchored["status"], "ok")
@@ -303,25 +357,25 @@ class EphemeralProbeMigration(unittest.TestCase):
             ))
         for projection in denied_projections:
             with self.subTest(projection=projection):
-                result = probe("run", source, f"at pkg::order::settle {projection}",
+                result = self.probe("run", source, f"at pkg::order::settle {projection}",
                                self.work, self.env)
                 self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
                 self.assert_denied(json_stdout(result))
                 self.assertIn(b'"data":{"status":"denied","candidates":[]}', result.stdout)
 
-        boolean_operand = probe_result(
+        boolean_operand = self.probe_result(
             "run", source,
             "at pkg::order::settle when qty && verified capture {qty}",
             self.work, self.env, expect=1,
         )
         self.assert_denied(boolean_operand)
-        boolean_result = probe_result(
+        boolean_result = self.probe_result(
             "run", source, "at pkg::order::settle when 4 capture {qty}",
             self.work, self.env, expect=1,
         )
         self.assert_denied(boolean_result)
 
-        missing = probe_result(
+        missing = self.probe_result(
             "run", source, "at pkg::order::unknown capture {}", self.work, self.env,
             expect=1,
         )
@@ -329,6 +383,40 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(missing["data"]["status"], "site_unavailable")
         self.assertEqual(missing["data"]["candidates"], [])
         self.assertIsNone(missing["build_id"])
+
+    def test_resolution_repo_relative_source(self):
+        (self.work / "mod.kova").write_text('Mod { name: "probe_fixture", paths: ["src"] }\n', encoding="utf-8")
+        source_dir = self.work / "src"
+        source_dir.mkdir()
+        source = make_order_fixture(source_dir)
+        result = self.probe_result(
+            "run", source, "at pkg.order::settle capture {qty}", self.work, self.env,
+        )
+        self.assert_status_ok(result)
+        self.assertEqual(hit_values(result), [[42], [150], [150], [-(2**63)]])
+
+    def test_resolution_unmapped_import(self):
+        project = self.work / "project"
+        project.mkdir()
+        (project / "mod.kova").write_text('Mod { name: "probe_fixture", paths: ["."] }\n', encoding="utf-8")
+        source = project / "main.kova"
+        source.write_text(
+            "import x.probe_fixture.{observe}\n"
+            "fn main() { assert_eq(observe(42), 42) }\n",
+            encoding="utf-8",
+        )
+        # Ancestor x imports are outside the project and toolchain mappings.
+        package = self.work / "x" / "probe_fixture"
+        package.mkdir(parents=True)
+        (package / "probe_fixture.kova").write_text(
+            "package x.probe_fixture\npub fn observe(count: i64) -> i64 { return count }\n",
+            encoding="utf-8",
+        )
+        result = self.probe_result(
+            "run", source, "at x.probe_fixture::observe capture {count}", self.work, self.env,
+        )
+        self.assert_status_ok(result)
+        self.assertEqual(hit_values(result), [[42]])
 
     def test_resolution_same_cgu_ambiguity(self):
         source = self.work / "order.kova"
@@ -341,7 +429,7 @@ class EphemeralProbeMigration(unittest.TestCase):
             "}\n",
             encoding="utf-8",
         )
-        result = probe_result(
+        result = self.probe_result(
             "run", source, "at pkg::order::settle capture {qty}", self.work, self.env, expect=1,
         )
         self.assertEqual(result["status"], "unavailable")
@@ -363,12 +451,12 @@ class EphemeralProbeMigration(unittest.TestCase):
         original.write_text("original-object", encoding="utf-8")
         root = self.work / ".kova-cache/ephemeral-probes"
         spec = "at rfc6_p1_sensitive_anchors::observe capture {count}"
-        optimized = probe("run", source, spec, self.work, self.env, "-O2")
+        optimized = self.probe("run", source, spec, self.work, self.env, "-O2")
         self.assertEqual(optimized.returncode, 2, optimized.stderr)
         self.assertIn(b"--probe requires -O0", optimized.stderr)
         self.assertFalse(root.exists())
 
-        result = probe_result("run", source, spec, self.work, self.env)
+        result = self.probe_result("run", source, spec, self.work, self.env)
         self.assert_status_ok(result)
         self.assertEqual(hit_values(result), [[42]])
         self.assertTrue(root.is_dir(), root)
@@ -382,13 +470,13 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertTrue(shadow.is_file(), shadow)
         self.assertGreater(shadow.stat().st_size, 0)
         shadow_bytes = shadow.read_bytes()
-        second = probe_result("run", source, spec, self.work, self.env)
+        second = self.probe_result("run", source, spec, self.work, self.env)
         self.assertEqual(hit_values(second), [[42]])
         self.assertEqual(shadow.read_bytes(), shadow_bytes)
         self.assertEqual(list(directories[0].iterdir()), [shadow])
 
         shadow.unlink()
-        retry = probe_result("run", source, spec, self.work, self.env)
+        retry = self.probe_result("run", source, spec, self.work, self.env)
         self.assertEqual(hit_values(retry), [[42]])
         self.assertTrue(shadow.is_file(), shadow)
         self.assertGreater(shadow.stat().st_size, 0)
@@ -405,10 +493,10 @@ class EphemeralProbeMigration(unittest.TestCase):
         deny_project.mkdir()
         denied_source = deny_project / "live.kova"
         denied_source.write_bytes(source.read_bytes())
-        denied = probe_result(
+        denied = self.probe_result(
             "run", denied_source,
             "at rfc6_p1_sensitive_anchors::observe capture {credential}",
-            deny_project, probe_env(deny_project), expect=1,
+            deny_project, self.probe_env(deny_project), expect=1,
         )
         self.assert_denied(denied)
         self.assertFalse((deny_project / ".kova-cache/ephemeral-probes").exists(),
@@ -418,13 +506,13 @@ class EphemeralProbeMigration(unittest.TestCase):
         source = make_order_fixture(self.work)
         root = self.work / ".kova-cache/ephemeral-probes"
         spec = "at pkg::order::settle capture {qty}"
-        first = probe_result("run", source, spec, self.work, self.env)
+        first = self.probe_result("run", source, spec, self.work, self.env)
         expected = [[42], [150], [150], [-(2**63)]]
         self.assertEqual(hit_values(first), expected)
         original = set(root.iterdir())
         self.assertEqual(len(original), 1)
 
-        changed_spec = probe_result("run", source, spec + " max_hits=1", self.work, self.env)
+        changed_spec = self.probe_result("run", source, spec + " max_hits=1", self.work, self.env)
         self.assertEqual(hit_values(changed_spec), [[42]])
         distinct_specs = set(root.iterdir())
         self.assertEqual(len(distinct_specs - original), 1)
@@ -432,7 +520,7 @@ class EphemeralProbeMigration(unittest.TestCase):
 
         source.write_text(ORDER_FIXTURE.replace("settle(a), 42", "settle(a), a.qty"),
                           encoding="utf-8")
-        changed_program = probe_result("run", source, spec, self.work, self.env)
+        changed_program = self.probe_result("run", source, spec, self.work, self.env)
         self.assertEqual(hit_values(changed_program), expected)
         distinct_programs = set(root.iterdir())
         self.assertEqual(len(distinct_programs - distinct_specs), 1)
@@ -452,9 +540,9 @@ class EphemeralProbeMigration(unittest.TestCase):
             os.symlink(cas, project / ".kova-cache", target_is_directory=True)
         except OSError as error:
             self.skipTest(f"directory symlinks are unavailable: {error}")
-        result = probe("run", linked_source,
+        result = self.probe("run", linked_source,
                        "at rfc6_p1_sensitive_anchors::observe capture {count}",
-                       project, probe_env(project))
+                       project, self.probe_env(project))
         parsed = json_stdout(result)
         self.assertEqual(result.returncode, 1, (parsed, result.stderr))
         self.assertEqual(parsed["status"], "unavailable", parsed)
@@ -480,7 +568,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         target = "at probe_recorder::observe capture {value}"
         for limit, expected in ((2, [[11], [22]]), (4, [[11], [22], [33], [11]])):
             with self.subTest(max_hits=limit):
-                report = probe_result("run", source, f"{target} max_hits={limit}", self.work, self.env)
+                report = self.probe_result("run", source, f"{target} max_hits={limit}", self.work, self.env)
                 self.assert_status_ok(report)
                 self.assertEqual(hit_values(report), expected)
                 self.assertIsNone(report["cursor"])
@@ -498,18 +586,18 @@ class EphemeralProbeMigration(unittest.TestCase):
         file.write_bytes(source)
         bmeta = self.work / "live.bmeta"
         bmeta.write_text("original ABI metadata", encoding="utf-8")
-        result = probe_result("run", file,
+        result = self.probe_result("run", file,
                               "at rfc6_p1_sensitive_anchors::observe when count > 10 "
                               "capture {count} max_hits=1", self.work, self.env)
         self.assertEqual(hit_values(result), [[42]])
         self.assertEqual(result["process"]["exit_code"], 0)
         self.assertEqual(result["process"]["output"].replace("\r\n", "\n"), "observed\n")
-        denied = probe_result("run", file,
+        denied = self.probe_result("run", file,
                               "at rfc6_p1_sensitive_anchors::observe capture {credential}",
                               self.work, self.env, expect=1)
         self.assert_denied(denied)
 
-        semantic = run([COMPILER, "check", file, "--emit-sema-json"], self.work, self.env)
+        semantic = run([self.compiler, "check", file, "--emit-sema-json"], self.work, self.env)
         self.assertEqual(semantic.returncode, 0, semantic.stderr)
         doc = json.loads(semantic.stdout)
         self.assertEqual(doc["diagnostics"], [])
@@ -528,7 +616,7 @@ class EphemeralProbeMigration(unittest.TestCase):
             '@test("capture function input")\nfn capture_function_input() -> void { assert_eq(observe(1), 1); assert_eq(observe(15), 15) }\n',
             encoding="utf-8", newline="\n",
         )
-        tested = probe_result("test", test_file,
+        tested = self.probe_result("test", test_file,
                               "at probe_fixture::observe when value > 10 capture {value}",
                               self.work, self.env)
         self.assertEqual(hit_values(tested), [[15]])
@@ -547,24 +635,24 @@ class EphemeralProbeMigration(unittest.TestCase):
             encoding="utf-8",
         )
         target = "at rfc6_p1_sensitive_anchors::observe "
-        allowed = probe_result("run", source, target + "capture {count}", self.work, self.env)
+        allowed = self.probe_result("run", source, target + "capture {count}", self.work, self.env)
         self.assertEqual(hit_values(allowed), [[42]])
         for projection in ("capture {tag}", "when tag == 1 capture {count}"):
             with self.subTest(projection=projection):
-                denied = probe_result("run", source, target + projection,
+                denied = self.probe_result("run", source, target + projection,
                                       self.work, self.env, expect=1)
                 self.assert_denied(denied)
 
     def test_stage1_snapshot(self):
         source = self.work / "live.kova"
         source.write_bytes(FIXTURE.read_bytes())
-        first = run([COMPILER, "check", source, "--emit-sema-json"], self.work, self.env)
-        second = run([COMPILER, "check", source, "--emit-sema-json"], self.work, self.env)
+        first = run([self.compiler, "check", source, "--emit-sema-json"], self.work, self.env)
+        second = run([self.compiler, "check", source, "--emit-sema-json"], self.work, self.env)
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(first.stdout, second.stdout, "repeated Stage-1 snapshots must be byte-identical")
-        bmeta_first = run([COMPILER, "check", source, "--emit-bmeta"], self.work, self.env)
-        bmeta_second = run([COMPILER, "check", source, "--emit-bmeta"], self.work, self.env)
+        bmeta_first = run([self.compiler, "check", source, "--emit-bmeta"], self.work, self.env)
+        bmeta_second = run([self.compiler, "check", source, "--emit-bmeta"], self.work, self.env)
         self.assertEqual(bmeta_first.returncode, 0, bmeta_first.stderr)
         self.assertEqual(bmeta_second.returncode, 0, bmeta_second.stderr)
         self.assertEqual(bmeta_first.stdout, bmeta_second.stdout,
@@ -600,11 +688,11 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(masks[pkg + ".RecordState"]["all_fields_sensitive"], True)
 
         target = "at rfc6_p1_sensitive_anchors::observe "
-        admitted = probe_result("run", source, target + "when count > 1 capture {count}",
+        admitted = self.probe_result("run", source, target + "when count > 1 capture {count}",
                                 self.work, self.env)
         self.assert_status_ok(admitted)
         self.assertEqual(hit_values(admitted), [[42]])
-        denied = probe_result("run", source, target + "when credential > 1 capture {count}",
+        denied = self.probe_result("run", source, target + "when credential > 1 capture {count}",
                                self.work, self.env, expect=1)
         self.assert_denied(denied)
 
@@ -621,7 +709,7 @@ class EphemeralProbeMigration(unittest.TestCase):
                           "produces no bmeta for the fixture.")
         source = self.work / "live.kova"
         source.write_bytes(FIXTURE.read_bytes())
-        stage1 = run([COMPILER, "check", source, "--emit-bmeta"], self.work, self.env)
+        stage1 = run([self.compiler, "check", source, "--emit-bmeta"], self.work, self.env)
         self.assertEqual(stage1.returncode, 0, (stage1.stdout, stage1.stderr))
         self.assertEqual(STAGE0_BMETA.read_bytes(), stage1.stdout)
 

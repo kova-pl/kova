@@ -1,0 +1,165 @@
+package kova_stage1
+
+import stage1.rt_suspend_contracts.{is_suspend_primitive, kir_mentions_suspend_primitive}
+import llvm_kir_module
+import hir
+import thread_local_verify
+import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_with_mode}
+import stage1.pir.pir_model.{PirModule}
+import stage1.pir.kpir_incremental.{KpirDeclarationRead}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract}
+import annotation_effects.{bundled_effect_declaration}
+import state
+import std.collections.{HashSet, Vec}
+import std.text.{contains}
+
+fn kir_may_suspend(text: String) -> bool {
+    return kir_mentions_suspend_primitive(text) || contains(text, "(SELECT_WAIT_FAIR ") ||
+        contains(text, " may_suspend") || contains(text, "(INVOKE ") || contains(text, "(dyn_call ")
+}
+
+fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String) -> bool {
+    if !kir_may_suspend(text) && !contains(text, "\nATTR fn $tls.") { return true }
+    return kir_verify_effects(st, text, None, fallback, None)
+}
+
+fn kir_verify_effects(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
+                      facts: Option[PirCheckContext]) -> bool {
+    let pir = stage1_open_pir(st, text, forms, fallback, facts, PirBuildMode.VerifyOnly) catch error {
+        if error_count(st) == 0 { report_error(st, "E0916", fallback, 1, 1, error) }
+        return false
+    }
+    pir.destroy()
+    return true
+}
+
+fn pir_effect_diagnostic(effects: u64) -> String {
+    if (effects & PIR_EFFECT_SUSPEND) != 0 { return "E0220" }
+    if (effects & PIR_EFFECT_ALLOC) != 0 { return "E0219" }
+    return "E0209"
+}
+
+fn stage1_pir_contracts(st: CompilerState) -> Vec[PirEffectContract] {
+    let contracts = Vec[PirEffectContract].new()
+    for id in 0..svec_len(st.fn_names) {
+        let flags = ivec_get(st.fn_flags, id)
+        let node = ivec_get(st.fn_effect_nodes, id)
+        // Source contract checking assumes unannotated FFI can suspend. PIR
+        // suspension follows the lowered calls and explicit KIR annotations.
+        let symbol = kir_function_name(st, svec_get(st.fn_names, id))
+        let declared_roots = if node > 0 {
+            builtin.bitcast[u64](st.effect_nodes.index_get(node - 1).mask) & ~PIR_EFFECT_SUSPEND
+        } else { 0 }
+        let roots = declared_roots | (if is_suspend_primitive(symbol) { PIR_EFFECT_SUSPEND } else { 0 })
+        let pos = ivec_get(st.fn_positions, id)
+        let forbidden = if pos >= 0 && !bundled_effect_declaration(st, pos) {
+            builtin.bitcast[u64](effect_mask(flags)) & (PIR_EFFECT_ALLOC | PIR_EFFECT_SUSPEND)
+        } else { 0 }
+        if roots != 0 || forbidden != 0 {
+            contracts.push(PirEffectContract { symbol: symbol, roots: roots, forbidden: forbidden })
+        }
+    }
+    return contracts
+}
+
+struct PirCheckSource {
+    display: String,
+    kir_path: String,
+}
+
+struct PirCheckContext {
+    views: Vec[String],
+    sources: Vec[PirCheckSource],
+    contracts: Vec[PirEffectContract],
+    frontend_bodies: Option[Vec[HirFrontendBody]],
+}
+
+fn stage1_pir_check_context(st: CompilerState) -> PirCheckContext {
+    let views = Vec[String].new()
+    let begin = first_aggregate_type()
+    for slot in 0..ivec_len(aggregate_table(st)) {
+        let ty = begin + slot
+        if is_view_struct(st, ty) { views.push(aggregate_name(st, ty)) }
+    }
+    let sources = Vec[PirCheckSource].new()
+    for mapping in st.kir_source_paths {
+        sources.push(PirCheckSource { display: mapping.key, kir_path: mapping.value })
+    }
+    return PirCheckContext {
+        views: views, sources: sources, contracts: stage1_pir_contracts(st), frontend_bodies: st.hir_frontend_bodies,
+    }
+}
+
+fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, fallback: String,
+                             facts: Option[PirCheckContext]) -> Result[PirModule, String] {
+    return stage1_build_pir_source(st, source, fallback, facts, PirBuildMode.Publishable)
+}
+
+fn stage1_build_pir_source(st: CompilerState, source: LkpBodySource, fallback: String,
+                            facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
+    try verify_thread_local_addresses(st, source, fallback)
+    let inputs = facts ?? stage1_pir_check_context(st)
+    defer {
+        if facts.is_none() {
+            let views = inputs.views
+            let sources = inputs.sources
+            let contracts = inputs.contracts
+            views.destroy()
+            sources.destroy()
+            contracts.destroy()
+        }
+    }
+    stage_mem_mark(st.trace_memory, "kir_verify_borrow_parse_scratch")
+    defer stage_mem_mark(st.trace_memory, "kir_verify_borrow_walk_scratch")
+    let views = HashSet[String].create()
+    defer views.destroy()
+    for name in inputs.views { let _view = views.insert(name) }
+    let reads: Option[Vec[KpirDeclarationRead]] = if let Some(capture) = st.kpir_read_capture { Some(capture.rows) } else { None }
+    let (pir, verification) = try lkp_pir_build_source_with_mode(source, fallback, views, inputs.contracts, reads, mode)
+    if st.trace_memory {
+        if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
+        if source.frontend_body_count(true) > 0 {
+            stage_mem_mark(true, "frontend_typed_hir_without_kir")
+            source.trace_frontend_bodies()
+        }
+    }
+    let kir = source.declarations()
+    match verification {
+        PirVerification.Effect(issue) => {
+            let code = pir_effect_diagnostic(issue.effects)
+            let file = fallback
+            for f in kir.functions {
+                if f.signature.name != issue.symbol { continue }
+                report_error(st, code, kir.files.get(f.location.file_id) ?? file, f.location.line, f.location.column,
+                    "effect contract violated in " + issue.symbol)
+                break
+            }
+            pir.destroy()
+            return Err("PIR effect contract failed")
+        },
+        PirVerification.Borrow(issue) => {
+            let loc = issue.location
+            let mut file = kir.files.get(loc.file_id) ?? fallback
+            for mapping in inputs.sources {
+                if mapping.kir_path == file { file = mapping.display; break }
+            }
+            report_error(st, "E0912", file, loc.line, loc.column,
+                "short-lived borrow or Arena view is live across a suspension point in " + issue.symbol)
+            pir.destroy()
+            return Err("PIR borrow verification failed")
+        },
+        PirVerification.Verified | PirVerification.Published => { return Ok(pir) },
+    }
+}
+
+fn stage1_open_pir_source(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String) -> Result[PirModule, String] {
+    return stage1_open_pir(st, text, forms, fallback, None, PirBuildMode.Publishable)
+}
+
+fn stage1_open_pir(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
+                   facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
+    let frontend = if let Some(check) = facts { check.frontend_bodies } else { st.hir_frontend_bodies }
+    return lkp_with_frontend_body_source[PirModule](text, forms, frontend, |source: LkpBodySource| -> Result[PirModule, String] {
+        return stage1_build_pir_source(st, source, fallback, facts, mode)
+    })
+}

@@ -1,6 +1,5 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_types.h"
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
 #include "keel/runtime/rt_audit_internal.h"
@@ -168,8 +167,16 @@ KEEL_WASM_ABI int32_t keel_bytes_append_str(int64_t handle, const char* text) {
     bytes_t* buffer = bytes(handle);
     size_t length = strlen(text);
     if (!length) return 1;
+    const uintptr_t base = (uintptr_t)buffer->ptr;
+    const uintptr_t source = (uintptr_t)text;
+    const bool aliased = buffer->ptr && source >= base && source - base < buffer->cap;
+    const size_t offset = aliased ? (size_t)(source - base) : 0;
     if (!bytes_reserve(buffer, length)) return 0;
-    memcpy(buffer->ptr + buffer->len, text, length);
+    if (aliased) {
+        memmove(buffer->ptr + buffer->len, buffer->ptr + offset, length);
+    } else {
+        memcpy(buffer->ptr + buffer->len, text, length);
+    }
     buffer->len += length;
     return 1;
 }
@@ -236,11 +243,30 @@ KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
             keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len));
 }
 
+KEEL_WASM_ABI keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle) {
+    if (!handle || !keel_bytes_valid_text(handle)) {
+        return (keel_bytes_text_snapshot_t){.status = KEEL_BYTES_TEXT_INVALID};
+    }
+    const bytes_t* buffer = bytes(handle);
+    return keel_str_copy_snapshot((const uint8_t*)buffer->ptr, buffer->len, KEEL_BYTES_TEXT_OOM);
+}
+
 const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start) {
     const bytes_t* buffer = bytes(handle);
     if (!buffer || start < 0 || (uint64_t)start >= buffer->len || buffer->ptr[buffer->len - 1] != '\0')
         return NULL;
     return buffer->ptr + start;
+}
+
+/* Temporary, NUL-terminated view for bootstrap compatibility.
+ * The caller must copy it before any buffer mutation or destruction. */
+KEEL_WASM_ABI const char* keel_bytes_text_view(int64_t handle) {
+    if (!handle || !keel_bytes_valid_text(handle)) return NULL;
+    bytes_t* buffer = bytes(handle);
+    if (!buffer->len) return "";
+    if (!bytes_reserve(buffer, 1)) return NULL;
+    buffer->ptr[buffer->len] = '\0';
+    return buffer->ptr;
 }
 
 KEEL_WASM_ABI const char* keel_bytes_to_str(int64_t handle) {

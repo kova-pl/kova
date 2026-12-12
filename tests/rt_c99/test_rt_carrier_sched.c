@@ -194,13 +194,15 @@ static void test_wait_arbitration(void) {
 }
 
 static void scoped_task(void* arg) {
-    const uint64_t type = 42;
-    CHECK(keel_ctx_get(type) == NULL);
-    keel_ctx_push(type, arg);
+    const uint64_t type = 8;
+    keel_ctx_evidence_t entry = {type, arg};
+    keel_evidence_binding_t binding;
+    CHECK(keel_evidence_manager_get(type) == NULL);
+    keel_evidence_ctx_push(&binding.frame, &binding.cleanup, &entry);
     keel_coro_yield();
-    CHECK(keel_ctx_get(type) == arg);
-    keel_ctx_pop(type);
-    CHECK(keel_ctx_get(type) == NULL);
+    CHECK(keel_evidence_manager_get(type) == arg);
+    keel_evidence_ctx_pop(&binding.frame, &binding.cleanup);
+    CHECK(keel_evidence_manager_get(type) == NULL);
 }
 
 static void test_carrier_scope_reuse(void) {
@@ -273,7 +275,8 @@ static void test_stack_pool(void) {
     keel_stack_release(&pool, stack); keel_stack_t* reused = keel_stack_acquire(&pool); CHECK(reused == stack); keel_stack_release(&pool, reused);
     keel_stack_stats_t stats = keel_stack_pool_stats(&pool); CHECK(stats.total_allocated == 1 && stats.pool_reused == 1 &&
             stats.live_stacks == 0 && stats.cached_stacks == 1);
-    keel_stack_pool_destroy(&pool); CHECK(!pool.head && pool.stats.live_stacks == 0 && pool.stats.cached_stacks == 0);
+    keel_stack_pool_destroy(&pool); CHECK(!pool.quota.head && pool.quota.stats.live_stacks == 0 &&
+                                          pool.quota.stats.cached_stacks == 0);
 }
 #if defined(__linux__)
 static size_t linux_mapping_count(void) {

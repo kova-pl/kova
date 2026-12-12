@@ -1,9 +1,12 @@
-//! Spillable vector: inline storage below the threshold, heap storage above it.
+//! Spillable vector: inline storage below the threshold, heap storage above it (`COL-07`).
 
 package std.collections.inline_vec
 
 import std.collections.inline_vec.array_vec.{ArrayVec, InsertError}
-import std.collections.{Vec}
+import std.collections.{
+    CapacityRejected, CollectionErrorKind, CollectionObserver, CollectionResourceOp, InsertRejected, ReplaceRejected, Vec,
+    checked_needed_capacity, inline_cap_to_i64,
+}
 
 @unique
 pub struct SmallVec[T, const N: usize] {
@@ -25,12 +28,16 @@ fn heap_insert[T](heap: Vec[T], index: i64, value: T) -> void {
 impl[T, const N: usize] SmallVec[T, N] {
     // Pass an array of None, for example SmallVec[i64, 4].create([None; 4]).
     @no_alloc
-    pub fn create(slots: [N]Option[T]) -> SmallVec[T, N] {
+    pub fn new(slots: [N]Option[T]) -> SmallVec[T, N] {
         return SmallVec[T, N] {
             inline: ArrayVec[T, N].create(slots),
             heap: None,
         }
     }
+
+    @doc(hidden)
+    @no_alloc
+    pub fn create(slots: [N]Option[T]) -> SmallVec[T, N] { return SmallVec[T, N].new(slots) }
 
     pub fn len(self) -> i64 {
         if let Some(heap) = self.heap {
@@ -44,7 +51,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     pub fn inline_capacity(self) -> i64 {
-        return builtin.lossy_to[i64](N)
+        return inline_cap_to_i64(N)
     }
 
     pub fn inline_len(self) -> i64 {
@@ -55,7 +62,7 @@ impl[T, const N: usize] SmallVec[T, N] {
         if let Some(heap) = self.heap {
             return heap.capacity()
         }
-        return builtin.lossy_to[i64](N)
+        return inline_cap_to_i64(N)
     }
 
     pub fn spilled(self) -> bool {
@@ -63,8 +70,13 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     fn spill(mut self) -> Vec[T] {
-        let target = if N < 4 { 8 } else { builtin.lossy_to[i64](N) * 2 }
+        let target = if N < 4 { 8 } else { inline_cap_to_i64(N) * 2 }
         let heap = Vec[T].with_capacity(target)
+        self.move_inline_to_heap(heap)
+        return heap
+    }
+
+    fn move_inline_to_heap(mut self, heap: Vec[T]) {
         let mut index = 0
         while index < self.inline.len() {
             heap.push(self.inline.index_get(index))
@@ -72,7 +84,21 @@ impl[T, const N: usize] SmallVec[T, N] {
         }
         self.inline.clear()
         self.heap = Some(heap)
-        return heap
+    }
+
+    /// COL-00 / COL-07: Explicit `reserve(additional)` — spills to heap only when
+    /// `len + additional > inline_capacity`, checking arithmetic overflow.
+    pub fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        let target = try checked_needed_capacity(self.len(), additional)
+        if let Some(heap) = self.heap {
+            return heap.reserve_additional(additional)
+        }
+        if target <= inline_cap_to_i64(N) {
+            return Ok(void)
+        }
+        let heap = try Vec[T].try_with_capacity(target)
+        self.move_inline_to_heap(heap)
+        return Ok(void)
     }
 
     pub fn push(mut self, value: T) -> void {
@@ -80,7 +106,7 @@ impl[T, const N: usize] SmallVec[T, N] {
             heap.push(value)
             return
         }
-        if self.inline.len() < builtin.lossy_to[i64](N) {
+        if self.inline.len() < inline_cap_to_i64(N) {
             let pushed = self.inline.try_push(value)
             assert_msg(pushed.is_ok(), "SmallVec inline push failed below capacity")
             return
@@ -89,6 +115,52 @@ impl[T, const N: usize] SmallVec[T, N] {
         heap.push(value)
     }
 
+    pub fn try_push_observed(mut self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        if let Some(heap) = self.heap { return heap.try_push_observed(value, observer) }
+        if self.inline.len() < inline_cap_to_i64(N) { return self.inline.push(value) }
+        let target = if N < 4 { 8 } else { inline_cap_to_i64(N) * 2 }
+        if !observer.permits_elements[T](target) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return Err(CapacityRejected[T] { kind: CollectionErrorKind.BudgetExceeded, value: value })
+        }
+        let started = observer.begin()
+        let heap = Vec[T].try_with_capacity(target) catch kind {
+            observer.reject(CollectionResourceOp.AllocationRejected)
+            return Err(CapacityRejected[T] { kind: kind, value: value })
+        }
+        self.move_inline_to_heap(heap)
+        observer.complete(CollectionResourceOp.Spill, started)
+        return heap.push_reserved(value)
+    }
+
+    @no_alloc
+    pub fn push_reserved_observed(mut self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        if let Some(heap) = self.heap { return heap.push_reserved_observed(value, observer) }
+        return self.inline.push_observed(value, observer)
+    }
+
+    /// COL-00 / COL-07: `push_reserved` — strictly prohibits spilling or growing
+    /// (`@no_alloc`), returning unconsumed `value` when current inline or spilled
+    /// capacity is full.
+    @no_alloc
+    pub fn push_reserved(mut self, value: T) -> Result[void, CapacityRejected[T]] {
+        if let Some(heap) = self.heap {
+            return heap.push_reserved(value)
+        }
+        return self.inline.push_reserved(value)
+    }
+
+    /// COL-00 / COL-07: `insert_reserved` — strictly prohibits spilling or growing,
+    /// returning unconsumed `value` on `IndexOutOfRange` or `CapacityExceeded`.
+    @no_alloc
+    pub fn insert_reserved(mut self, index: i64, value: T) -> Result[void, InsertRejected[T]] {
+        if let Some(heap) = self.heap {
+            return heap.insert_reserved(index, value)
+        }
+        return self.inline.insert_reserved(index, value)
+    }
+
+    /// COL-00 / COL-07: `pop` never implicitly migrates spilled backing back to inline.
     pub fn pop(mut self) -> Option[T] {
         if let Some(heap) = self.heap {
             return heap.pop()
@@ -105,12 +177,21 @@ impl[T, const N: usize] SmallVec[T, N] {
             heap_insert(heap, index, value)
             return Ok(void)
         }
-        if self.inline.len() < builtin.lossy_to[i64](N) {
+        if self.inline.len() < inline_cap_to_i64(N) {
             return self.inline.insert(index, value)
         }
         let heap = self.spill()
         heap_insert(heap, index, value)
         return Ok(void)
+    }
+
+    /// COL-00 / COL-07: `replace` returns previous owner on `Ok` or returns
+    /// unconsumed `value` on `Err`.
+    pub fn replace(mut self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        if let Some(heap) = self.heap {
+            return heap.replace(index, value)
+        }
+        return self.inline.replace(index, value)
     }
 
     pub fn remove(mut self, index: i64) -> Option[T] {
@@ -148,6 +229,7 @@ impl[T, const N: usize] SmallVec[T, N] {
         return self.inline.set(index, value)
     }
 
+    /// COL-00 / COL-07: `clear` preserves spilled heap capacity and never auto-returns to inline.
     pub fn clear(mut self) -> void {
         if let Some(heap) = self.heap {
             heap.clear()
@@ -174,7 +256,7 @@ impl[T, const N: usize] SmallVec[T, N] {
             None => { return true },
         }
         let length = heap.len()
-        if length > builtin.lossy_to[i64](N) {
+        if length > inline_cap_to_i64(N) {
             return false
         }
         let mut index = 0
@@ -186,6 +268,32 @@ impl[T, const N: usize] SmallVec[T, N] {
         heap.destroy()
         self.heap = None
         return true
+    }
+
+    /// COL-00 / COL-07: Explicit `shrink_to_fit` — returns to inline storage when
+    /// `len <= N`, otherwise compacts the spilled heap buffer to `len`.
+    pub fn shrink_to_fit(mut self) -> void {
+        if self.shrink_to_inline() {
+            return
+        }
+        if let Some(heap) = self.heap {
+            self.heap = Some(heap.shrink_to_fit())
+        }
+    }
+
+    pub fn shrink_to_fit_observed(mut self, observer: CollectionObserver) {
+        if !observer.enabled() {
+            self.shrink_to_fit()
+            return
+        }
+        if let Some(heap) = self.heap {
+            if heap.len() <= inline_cap_to_i64(N) {
+                let started = observer.begin()
+                if self.shrink_to_inline() { observer.complete(CollectionResourceOp.Compact, started) }
+            } else {
+                self.heap = Some(heap.shrink_to_fit_observed(observer))
+            }
+        }
     }
 
     // Copies the element values shallowly into independent vector storage.
@@ -201,12 +309,26 @@ impl[T, const N: usize] SmallVec[T, N] {
         return self.clone()
     }
 
+    @no_suspend
+    pub fn swap(mut self, first: i64, second: i64) -> bool {
+        if let Some(heap) = self.heap { return heap.swap(first, second) }
+        return self.inline.swap(first, second)
+    }
+
     pub fn iter_len(self) -> i64 {
         return self.len()
     }
 
     pub fn iter_get(self, index: i64) -> T {
         return self.index_get(index)
+    }
+
+    pub fn release(mut self) -> void {
+        self.destroy()
+    }
+
+    pub fn release_with(mut self, cleanup: fn(T) -> void) -> void {
+        self.destroy_with(cleanup)
     }
 
     pub fn destroy(mut self) -> void {

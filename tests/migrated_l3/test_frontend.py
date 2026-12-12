@@ -8,7 +8,7 @@ can be made through the current compiler entry point:
 * formatter output and idempotence via ``kova fmt``;
 * syntax diagnostics, source positions and recovery via ``kova check``;
 * expression shape via ``kova check --syntax-only --dump-ast``;
-* fixture pass/fail behavior and the Stage-1 lazy-import/context/width paths;
+* fixture pass/fail behavior and the Stage-1 import/context/width paths;
 * formatter CLI exit statuses, recursive behavior, ``--check`` and ``--diff``.
 
 ``ObservabilityGapsTests`` is an executable report, not a skip: it names each
@@ -307,17 +307,10 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         syntax = self.invoke(
             ["check", str(self.source("v01_syntax.kova", formatted)), "--syntax-only", "--format=json"]
         )
-        # Tuple bindings now parse. The original mutable call argument is
-        # still rejected by the Stage-1 syntax checker.
+        # Tuple bindings and explicit mutable call arguments both parse.
         syntax_doc = json.loads(syntax.stdout)
-        self.assertEqual(syntax.returncode, 1)
-        self.assertEqual(
-            [(item["code"], item["message"]) for item in syntax_doc["diagnostics"]],
-            [
-                ("E0101", "expected a closing delimiter after expressions"),
-                ("E0101", "expected `}` after block"),
-            ],
-        )
+        self.assertEqual(syntax.returncode, 0, syntax_doc)
+        self.assertEqual(syntax_doc["diagnostics"], [])
         status, valid = self.check_json(formatted.replace("uid: x, mut y", "uid: x, y"), "--syntax-only")
         self.assertEqual(status, 0, valid)
         self.assertEqual(valid["diagnostics"], [])
@@ -526,12 +519,18 @@ fn receive(channel: i64) -> i64 {
         # parse; Stage-1 stops after the first, so each position gets an
         # isolated invocation and the multiplicity gap is recorded below.
         source = (
-            "\npub const ID: Key[i64] = Key[i64] {}\n"
-            "let OTHER: Key[i64] = Key[i64] {}\n"
+            "\npub const ID: i64 = 1\n"
+            "const OTHER: i64 = 2\n"
             "@unique\n"
             "struct Token { id: i64 }\n"
-            "@domain_entry\n"
-            "fn entry(mgr: ArenaMgr, f: @pure @no_alloc @no_suspend fn(ref Token) -> i64) -> ref Token {\n"
+            "fn entry(\n"
+            "    mgr: ArenaMgr,\n"
+            "    f:\n"
+            "        @pure\n"
+            "        @no_alloc\n"
+            "        @no_suspend\n"
+            "        fn(ref Token) -> i64,\n"
+            ") -> ref Token {\n"
             "    return new(mgr) Token { id: 1 }\n"
             "}\n"
             "fn omitted() {}\n"
@@ -540,21 +539,21 @@ fn receive(channel: i64) -> i64 {
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("(const ID"), 1)
-        self.assertEqual(result.stdout.count("(let OTHER"), 1)
+        self.assertEqual(result.stdout.count("(const OTHER"), 1)
         self.assertEqual(result.stdout.count("(struct Token"), 1)
         self.assertEqual(result.stdout.count("(fn entry"), 1)
         self.assertEqual(result.stdout.count("(fn omitted"), 1)
         self.assertIn("(fn entry -> ref Token", result.stdout)
         self.assertIn("(new ", result.stdout)
         formatted = self.fmt(
-            "@no_suspend fn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }"
+            "@no_suspend\nfn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }"
         )
         self.assertIn("-> ref Token { return new(mgr) Token {", formatted)
         # Stage-1 emits only the first retired annotation in a combined file; use
         # isolated declarations to retain each migration code.
         for declaration, code, message in (
             ("@value\nstruct A {}\n", "E0700", "`@value` is retired; structs and enums are pure values by default"),
-            ("@context_value\nstruct B {}\n", "E0702", "`@context_value` is retired; use `Key[T]`"),
+            ("@context_value\nstruct B {}\n", "E0702", "`@context_value` is retired; pass a capability explicitly"),
             ("@may_suspend\nfn suspend() {}\n", "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension"),
         ):
             status, document = self.check_json(declaration)
@@ -563,7 +562,7 @@ fn receive(channel: i64) -> i64 {
         # Five arrowless positions, one isolated invocation each.
         for code in (
             "fn old() i64 {}\n",
-            "extern \"c\" fn c_old() void\n",
+            "extern \"C\" fn c_old() void\n",
             "trait Tr { fn m(self) i64 }\n",
             "struct A {}\ntrait Tr { fn m(self) -> i64 }\nimpl Tr for A { fn m(self) i64 {} }\n",
             "type Callback = fn() i64\n",
@@ -768,16 +767,16 @@ fn receive(channel: i64) -> i64 {
             self.assertIn(reason, result.stderr)
 
     def test_cleanup_syntax(self) -> None:
-        # test_cleanup_syntax: using-let spacing and both errdefer forms.
+        # test_cleanup_syntax: let spacing and both errdefer forms.
         source = (
             "\nfn cleanup() {\n"
-            "    using let mut resource: Handle=acquire()\n"
+            "    let mut resource: Handle=acquire()\n"
             "    errdefer { release_error(resource) }\n"
             "    errdefer release_other(resource)\n"
             "}\n"
         )
         formatted = self.fmt(source)
-        self.assertIn("using let mut resource: Handle = acquire()", formatted)
+        self.assertIn("let mut resource: Handle = acquire()", formatted)
         self.assertIn("errdefer { release_error(resource) }", formatted)
         self.assertIn("errdefer release_other(resource)", formatted)
         self.assertEqual(self.fmt(formatted), formatted)
@@ -823,8 +822,7 @@ class FmtCliTests(FrontendCase):
         self.assertIn(pending.as_posix(), recursive.stdout)
 
     def test_fmt_cli_diff(self) -> None:
-        # test_fmt_cli_diff: --check --diff headers/hunk/old/new, no write;
-        # --diff writes canonical source and prints the hunk; CLI repeats it.
+        # Check mode reports a pending diff. Diff mode previews the same edit.
         path = write(self.root / "diff.kova", "fn sample()->i64{1}\n")
         result = self.invoke(["fmt", "--check", "--diff", path])
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -836,10 +834,13 @@ class FmtCliTests(FrontendCase):
         self.assertIn("+fn sample() -> i64 { 1 }", diff)
         self.assertEqual(read(path), "fn sample()->i64{1}\n")
 
-        write_result = self.invoke(["fmt", "--diff", path])
-        self.assertEqual(write_result.returncode, 0, write_result.stderr)
+        preview = self.invoke(["fmt", "--diff", path])
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout + path.as_posix() + "\n", diff)
+        self.assertEqual(read(path), "fn sample()->i64{1}\n")
+        written = self.invoke(["fmt", path])
+        self.assertEqual(written.returncode, 0, written.stderr)
         self.assertEqual(read(path), "fn sample() -> i64 { 1 }\n")
-        self.assertIn("@@", write_result.stdout)
 
         cli_path = write(self.root / "cli_diff.kova", "fn cli()->i64{2}\n")
         cli = self.invoke(["fmt", "--check", "--diff", cli_path])
@@ -862,10 +863,10 @@ class FmtCliTests(FrontendCase):
         self.assertEqual(dirty.returncode, 1, dirty.stderr)
 
 
-class LazyImportTests(FrontendCase):
-    """Migrations of test_lazy_imports (Stage-1 projections)."""
+class ImportMigrationTests(FrontendCase):
+    """Eager imports and diagnostics for retired lazy imports."""
 
-    def test_lazy_import_parse_format_and_effects(self) -> None:
+    def test_import_parse_format_and_effects(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
         positive = fixtures / "rfc2_pos_lazy.kova"
         negative = fixtures / "rfc2_neg_lazy.kova"
@@ -874,8 +875,7 @@ class LazyImportTests(FrontendCase):
         self.assertIn("(file package=rfc2_pos_lazy imports=2", positive_ast.stdout)
         self.assertIn("(fn answer -> i64", positive_ast.stdout)
         self.assertIn("(fn main -> void", positive_ast.stdout)
-        # Stage-1 semantic JSON exposes both import declarations and their lazy
-        # flags.  Individual selected-item vectors are still not exposed.
+        # Semantic JSON retains the import flags for metadata compatibility.
         positive_check = self.invoke(["check", str(positive), "--format=json"], cwd=ROOT)
         self.assertEqual(positive_check.returncode, 0, positive_check.stderr)
         self.assertEqual(json.loads(positive_check.stdout)["error_count"], 0)
@@ -886,7 +886,7 @@ class LazyImportTests(FrontendCase):
         self.assertEqual(len(imports), 2, imports)
         self.assertEqual(
             [(item["path"], item["is_lazy"]) for item in imports],
-            [("rfc2_test.rfc2_routes", True), ("rfc2_test.rfc2_routes", True)],
+            [("rfc2_test.rfc2_routes", False), ("rfc2_test.rfc2_routes", False)],
         )
         calls = [
             item for item in sema_document["call_graph"]
@@ -899,35 +899,34 @@ class LazyImportTests(FrontendCase):
             item for item in sema_document["inferred_effects"]
             if item["function"] == "rfc2_pos_lazy.main"
         )
-        self.assertTrue(main_effects["may_suspend"], main_effects)
+        self.assertFalse(main_effects["may_suspend"], main_effects)
 
-        formatted = self.fmt("lazy\t import rfc2_routes.{ route_value as mount }\n")
-        self.assertEqual(formatted, "lazy import rfc2_routes.{route_value as mount}\n")
+        formatted = self.fmt("import\t rfc2_routes.{ route_value as mount }\n")
+        self.assertEqual(formatted, "import rfc2_routes.{route_value as mount}\n")
 
         metadata = self.invoke(["check", str(positive), "--emit-bmeta"], cwd=ROOT)
         self.assertEqual(metadata.returncode, 0, metadata.stderr)
         summary = json.loads(metadata.stdout)
-        self.assertEqual(summary["summary"]["lazy_imports"], ["rfc2_test.rfc2_routes"])
+        self.assertFalse(summary["summary"].get("lazy_imports"))
         self.assertEqual(len(summary["summary"]["fns"]), 1, summary["summary"])
         self.assertEqual(summary["summary"]["fns"][0]["name"], "answer")
         self.assertEqual(
             [item["name"] for item in summary["summary"]["fns"][0]["annotations"]],
-            ["inline"],
+            ["hot"],
         )
 
         negative_result = self.invoke(["check", str(negative), "--format=json"], cwd=ROOT)
         self.assertNotEqual(negative_result.returncode, 0)
         negative_doc = json.loads(negative_result.stdout)
-        lazy_errors = [item for item in negative_doc["diagnostics"] if item["code"] == "E0920"
-                       and item["message"] == "cannot call lazy-imported module inside @no_suspend function"]
+        lazy_errors = self.lazy_import_errors(negative_doc)
         self.assertEqual(len(lazy_errors), 2, negative_doc["diagnostics"])
-        self.assertEqual([item["line"] for item in lazy_errors], [7, 10])
+        self.assertEqual([item["line"] for item in lazy_errors], [3, 4])
 
         wrapped = fixtures / "rfc2_neg_lazy_value.kova"
         wrapped_result = self.invoke(["check", str(wrapped), "--format=json"], cwd=ROOT)
         self.assertNotEqual(wrapped_result.returncode, 0)
         wrapped_doc = json.loads(wrapped_result.stdout)
-        self.assert_diagnostic(wrapped_doc, "E0220")
+        self.assertEqual(len(self.lazy_import_errors(wrapped_doc)), 1, wrapped_doc)
 
         # The Stage-1 layered plan is observable; cross-stage byte and graph
         # identity remains a recorded gap.
@@ -937,13 +936,11 @@ class LazyImportTests(FrontendCase):
         plan_doc = json.loads(plan.stdout)
         ids = [ident for ident in plan_doc["imports"] if "rfc2_test.rfc2_routes" in ident]
         self.assertEqual(len(ids), 1, plan_doc)
-        self.assertIn("chunk_rfc2_test_rfc2_routes.", plan_doc["imports"][ids[0]])
-        self.assertIn(ids[0], plan_doc["preload"])
+        self.assertIn("rfc2_test_rfc2_routes.", plan_doc["imports"][ids[0]])
+        entry, = [ident for ident in plan_doc["imports"] if "rfc2_pos_lazy" in ident]
+        self.assertIn(ids[0], plan_doc["preload"][entry])
 
-    def test_lazy_import_type_calls(self) -> None:
-        # test_lazy_imports: both associated and instance calls on a lazy
-        # imported type are accepted and bind to the lazy module, and both are
-        # rejected in @no_suspend.
+    def test_imported_type_calls(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
         positive = fixtures / "rfc2_pos_lazy_type.kova"
         negative = fixtures / "rfc2_neg_lazy_type.kova"
@@ -967,54 +964,32 @@ class LazyImportTests(FrontendCase):
         rejected = self.invoke(["check", str(negative), "--format=json"], cwd=ROOT)
         self.assertNotEqual(rejected.returncode, 0)
         document = json.loads(rejected.stdout)
-        lazy = [
+        lazy = self.lazy_import_errors(document)
+        self.assertEqual([item["line"] for item in lazy], [3], document["diagnostics"])
+
+    def lazy_import_errors(self, document):
+        return [
             item for item in document["diagnostics"]
             if item["code"] == "E0920"
-            and item["message"] == "cannot call lazy-imported module inside @no_suspend function"
+            and item["message"] == "`lazy import` is retired; use `import`"
         ]
-        self.assertEqual(len(lazy), 2, document["diagnostics"])
-        self.assertEqual([item["line"] for item in lazy], [6, 9])
 
-    def test_context_identity_and_width(self) -> None:
-        # test_lazy_imports: semantic IDs use the defining package fingerprint;
-        # KIR records context-slot/type origins; bmeta keeps the full-width key;
-        # wasm32/wasm64 select cfg and usize evaluation.
+    def test_task_local_identity_and_width(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
         identity = fixtures / "rfc2_context_identity.kova"
-        bmeta = self.invoke(["check", str(identity), "--emit-bmeta"], cwd=ROOT)
-        self.assertEqual(bmeta.returncode, 0, bmeta.stderr)
-        document = json.loads(bmeta.stdout)
-        keys = document["summary"]["keys"]
-        self.assertEqual(len(keys), 1, keys)
-        self.assertEqual(keys[0]["name"], "REQUEST")
-        self.assertEqual(keys[0]["owner"], "rfc2_context_identity")
-        self.assertEqual(keys[0]["payload"], "Item")
-        kir = self.root / "identity.kir"
-        result = self.invoke(["check", str(identity), f"--emit-kir={kir}"], cwd=ROOT)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = read(kir)
-        slot = re.search(r'CTX_SLOT \$ctx\.(\d+) "([0-9a-f]+)" "rfc2_context_identity.REQUEST"', text)
-        self.assertIsNotNone(slot, text)
-        self.assertEqual(int(slot.group(1)), keys[0]["id"])
-        self.assertIn('"rfc2_context_identity.REQUEST"', text)
-        item_fingerprint = slot.group(2)
-        item_attr = re.search(r'ATTR struct Item package_fingerprint "([0-9a-f]+)"', text)
-        widget_attr = re.search(r'ATTR struct Widget package_fingerprint "([0-9a-f]+)"', text)
-        self.assertIsNotNone(item_attr, text)
-        self.assertIsNotNone(widget_attr, text)
-        self.assertEqual(item_attr.group(1), item_fingerprint)
-        self.assertNotEqual(widget_attr.group(1), item_fingerprint)
-        llvm = self.invoke(["check", str(identity), "--emit-llvm"], cwd=ROOT)
-        self.assertEqual(llvm.returncode, 0, llvm.stderr)
-        type_ids = []
-        for name in ("Item", "Widget"):
-            meta = re.search(rf"@keel_type_meta_{name} = internal constant .* i64 (-?\d+)", llvm.stdout)
-            self.assertIsNotNone(meta, llvm.stdout)
-            type_ids.append(int(meta.group(1)))
-        self.assertNotEqual(*type_ids)
-        request_id = keys[0]["id"]
-        signed_id = request_id if request_id < 2**63 else request_id - 2**64
-        self.assertIn(f"call ptr @keel_ctx_get(i64 {signed_id})", llvm.stdout)
+        for level in ("-O0", "-O3"):
+            run = self.invoke(["run", str(identity), level], cwd=ROOT)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        with self.subTest(mode="metadata"):
+            result = self.invoke(["check", str(identity), "--emit-bmeta"], cwd=ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["summary"]["keys"], [])
+
+        removed = fixtures / "core_i6_neg_key_payload.kova"
+        for mode in ([], ["--syntax-only"]):
+            result = self.invoke(["check", str(removed), *mode], cwd=ROOT)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dynamic context `Key[T]` and `context.get` were removed", result.stderr)
 
         width = fixtures / "rfc2_width.kova"
         for target, present, absent, value in (

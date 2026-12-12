@@ -13,8 +13,8 @@ if [[ ${1-} == -h || ${1-} == --help ]]; then
 The artifact directory contains one Kova SDK archive for each of the four
 supported hosts and a merged SHA256SUMS.txt. The publisher validates the
 archive set, checksum parity, and single-track relocatable SDK layout
-(bin/kova, optional bin/kova-obsd, lib/*, std/*, include/*) before writing
-manifest.json.
+(bin/kova, optional bin/kova-obsd, lib/*, required core/obs/*, std/*,
+include/*) before writing manifest.json.
 
 SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
@@ -98,7 +98,7 @@ component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
 nightly_stamp_pattern='[0-9]{8}([0-9]{4})?'
-nightly_pattern="$stable_pattern-nightly\\.$nightly_stamp_pattern"
+nightly_pattern="v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.$nightly_stamp_pattern"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
     stable) version_pattern=$stable_pattern ;;
@@ -168,6 +168,14 @@ if [[ "$channel" == nightly ]]; then
     nightly_stamp=${version##*-nightly.}
     case "$release_tag" in
         nightly) ;;
+        nightly-dev-*)
+            dev_base=${version%%-nightly.*}
+            dev_tag="nightly-dev-${dev_base#v}"
+            if [[ "$release_tag" != "$dev_tag" && "$release_tag" != "$dev_tag-$nightly_stamp" ]]; then
+                echo "error: nightly dev tag $release_tag does not match version $version" >&2
+                exit 1
+            fi
+            ;;
         nightly-[0-9]*)
             tagged_stamp=${release_tag#nightly-}
             if [[ ! "$tagged_stamp" =~ ^$nightly_stamp_pattern$ ||
@@ -346,6 +354,14 @@ def validate_archive(path, target, extension):
     compiler = f"{root}/bin/kova{suffix}"
     companion = f"{root}/bin/kova-obsd{suffix}"
     native_libraries = ("libkeel_rt.a", "libkeel_crypto_rt.a")
+    shared_core_modules = (
+        "core/obs/event_ring.kova",
+        "core/obs/events.kova",
+        "core/obs/incident_sink.kova",
+        "core/obs/ledger.kova",
+        "core/obs/log_anchor.kova",
+        "core/obs/log_export.kova",
+    )
 
     files = {}
     directories = set()
@@ -426,11 +442,15 @@ def validate_archive(path, target, extension):
                 "AWS-LC.txt", "OpenSSL-LICENSE.txt", "OpenSSL.txt"
             }:
                 pass
-            elif len(parts) >= 3 and parts[1] in {"std", "include", "x"}:
+            elif len(parts) >= 3 and parts[1] in {"core", "std", "include", "x"}:
                 pass
             elif len(parts) == 3 and parts[1] == "lib" and (
-                parts[2] in {"libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a", "libkova_rt_core.a"}
-                or re.fullmatch(r"lib(?:keel|kova)_rt_(?:[a-z0-9_]+_wasm[a-z0-9_]*|wasip2)\.a", parts[2])
+                parts[2] in {*native_libraries, "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a"}
+            ):
+                pass
+            elif len(parts) == 4 and parts[1] == "lib" and parts[2] in {"wasm32", "wasm64"} and (
+                re.fullmatch(rf"lib(?:keel|kova)_rt_[a-z0-9_]+_{parts[2]}(?:_[a-z0-9_]+)?\.a", parts[3])
+                or (parts[2] == "wasm32" and parts[3] in {"libkeel_rt_wasip2.a", "libkova_rt_wasip2.a"})
             ):
                 pass
             elif len(parts) >= 5 and parts[1:3] == ("lib", "sysroot") and parts[-1].endswith((".a", ".o", ".lib", ".tbd")):
@@ -445,6 +465,7 @@ def validate_archive(path, target, extension):
         required = {
             compiler,
             *(f"{root}/lib/{library}" for library in native_libraries),
+            *(f"{root}/{module}" for module in shared_core_modules),
             f"{root}/README.md",
             f"{root}/LICENSE",
         }
@@ -456,7 +477,7 @@ def validate_archive(path, target, extension):
                 raise ValueError(f"archive compiler lacks execute bits: {compiler}")
             if companion in files and not files[companion][1].mode & 0o111:
                 raise ValueError(f"archive companion binary lacks execute bits: {companion}")
-        for directory in ("std", "include"):
+        for directory in ("core/obs", "std", "include"):
             prefix = f"{root}/{directory}/"
             if not any(name.startswith(prefix) for name in files):
                 raise ValueError(f"archive is missing {root}/{directory}/")
@@ -572,7 +593,9 @@ if (( nightly_manifests )); then
     nightly_dir=${NIGHTLY_MANIFEST_DIR:-}
     [[ -d "$nightly_dir" ]] ||
         { echo "error: nightly manifest destination does not exist: $nightly_dir" >&2; exit 1; }
-    for tag in "$version" "nightly-$date_stamp" nightly; do
+    rolling_tag=${NIGHTLY_ROLLING_TAG:-nightly}
+    dated_tag=${NIGHTLY_DATED_TAG:-nightly-$date_stamp}
+    for tag in "$version" "$dated_tag" "$rolling_tag"; do
         destination="$nightly_dir/$tag"
         mkdir -p -- "$destination"
         ln -- "$artifact_dir/SHA256SUMS.txt" \

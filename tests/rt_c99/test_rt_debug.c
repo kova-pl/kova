@@ -407,17 +407,18 @@ typedef struct {
 
 static int64_t trap_with_evidence(void* arg) {
     evidence_probe_t* probe = arg;
-    evidence_binding_t mem, err, task, ctx;
+    evidence_binding_t mem, err, task, ctx, nested;
     keel_error_manager_t manager = {inspect_trap, &probe->inner};
     keel_ctx_evidence_t entry = {7, &probe->inner_value};
     keel_evidence_mem_push(&mem.frame, &mem.cleanup, &probe->inner_value);
     keel_evidence_err_push(&err.frame, &err.cleanup, &manager);
     keel_evidence_task_push(&task.frame, &task.cleanup, &probe->inner_value);
     keel_evidence_ctx_push(&ctx.frame, &ctx.cleanup, &entry);
-    keel_ctx_push(8, &probe->inner_value);
+    keel_ctx_evidence_t nested_entry = {8, &probe->inner_value};
+    keel_evidence_ctx_push(&nested.frame, &nested.cleanup, &nested_entry);
     keel_mem_push(NULL);
     require(!keel_mem_current() && keel_evidence_task_current() == &probe->inner_value &&
-            keel_ctx_get(7) == &probe->inner_value && keel_ctx_get(8) == &probe->inner_value,
+            keel_evidence_manager_get(7) == &probe->inner_value && keel_evidence_manager_get(8) == &probe->inner_value,
             "inner evidence did not shadow the outer scope");
     return trap_from_local_message(NULL);
 }
@@ -434,13 +435,13 @@ static void test_evidence_frames(void) {
 #endif
     for (unsigned repeat = 0; repeat < 3; ++repeat) {
         for (unsigned i = 0; i < depth; ++i) {
-            entries[i] = (keel_ctx_evidence_t){i, &value};
+            entries[i] = (keel_ctx_evidence_t){1 + i % 11, &value};
             keel_evidence_mem_push(&mem[i].frame, &mem[i].cleanup, &value);
             keel_evidence_err_push(&err[i].frame, &err[i].cleanup, NULL);
             keel_evidence_task_push(&task[i].frame, &task[i].cleanup, &value);
             keel_evidence_ctx_push(&ctx[i].frame, &ctx[i].cleanup, &entries[i]);
         }
-        require(keel_mem_current() == &value && keel_ctx_get(0) == &value &&
+        require(keel_mem_current() == &value && keel_evidence_manager_get(1) == &value &&
                 keel_evidence_task_current() == &value, "deep stack evidence lookup failed");
         for (unsigned i = depth; i-- > 0;) {
             keel_evidence_ctx_pop(&ctx[i].frame, &ctx[i].cleanup);
@@ -449,16 +450,15 @@ static void test_evidence_frames(void) {
             keel_evidence_mem_pop(&mem[i].frame, &mem[i].cleanup);
         }
         for (unsigned i = 0; i < 128; ++i) keel_mem_push(&value);
-        for (unsigned i = 0; i < 256; ++i) keel_ctx_push(i, &value);
         for (unsigned i = 0; i < 32; ++i) keel_err_mgr_push(NULL, NULL);
-        require(keel_mem_current() == &value && keel_ctx_get(0) == &value, "legacy evidence lookup failed");
+        require(keel_mem_current() == &value, "legacy memory lookup failed");
         for (unsigned i = 0; i < 32; ++i) keel_err_mgr_pop();
-        for (unsigned i = 256; i-- > 0;) keel_ctx_pop(i);
         for (unsigned i = 0; i < 128; ++i) keel_mem_pop();
     }
 
     keel_mem_push(&probe.outer_value);
-    keel_ctx_push(7, &probe.outer_value);
+    entries[0] = (keel_ctx_evidence_t){7, &probe.outer_value};
+    keel_evidence_ctx_push(&ctx[0].frame, &ctx[0].cleanup, &entries[0]);
     keel_evidence_task_push(&task[0].frame, &task[0].cleanup, &probe.outer_value);
     keel_cleanup_node_t* outer = keel_cleanup_top();
     trap_policy_probe_t boundary = {0};
@@ -466,11 +466,11 @@ static void test_evidence_frames(void) {
     require(!keel_rt_isolate_call(trap_with_evidence, &probe, inspect_trap, &boundary, NULL, &info) &&
             probe.inner.calls == 1 && boundary.calls == 0, "scoped ErrorManager did not decide");
     require(keel_cleanup_top() == outer && keel_mem_current() == &probe.outer_value &&
-            keel_ctx_get(7) == &probe.outer_value && !keel_ctx_get(8) &&
+            keel_evidence_manager_get(7) == &probe.outer_value && !keel_evidence_manager_get(8) &&
             keel_evidence_task_current() == &probe.outer_value,
             "trap did not restore all outer evidence slots");
     keel_evidence_task_pop(&task[0].frame, &task[0].cleanup);
-    keel_ctx_pop(7);
+    keel_evidence_ctx_pop(&ctx[0].frame, &ctx[0].cleanup);
     keel_mem_pop();
     require(keel_cleanup_top() == original, "evidence left stale cleanup nodes");
 #if defined(__APPLE__) || defined(__GLIBC__)
@@ -544,6 +544,22 @@ static void capture_virtual(void* arg) {
 typedef uint8_t wire_v1_t[KEEL_CRASH_PACKET_WIRE_SIZE];
 typedef uint8_t wire_v2_t[KEEL_CRASH_PACKET_V2_WIRE_SIZE];
 
+extern uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle);
+extern uint64_t keel_sim_cap_rng_next_u64(uint64_t chaos_handle);
+
+static void test_sim_rng_transcript(void) {
+    keel_sim_chaos_t chaos;
+    keel_sim_chaos_init(&chaos, 42);
+    const uint64_t handle = (uint64_t)(uintptr_t)&chaos;
+    require(keel_sim_cap_clock_now_ns(handle) == UINT64_C(1000001000), "wrong simulated clock");
+    require(keel_sim_cap_rng_next_u64(handle) == UINT64_C(0xbdd732262feb6e95),
+            "wrong first simulated RNG value");
+    require(keel_sim_cap_rng_next_u64(handle) == UINT64_C(0x28efe333b266f103),
+            "wrong second simulated RNG value");
+    require(keel_sim_chaos_replay_hash(&chaos) == UINT64_C(0x151c13b3369c733d),
+            "simulated RNG changed the fixed-seed transcript");
+}
+
 typedef char wire_v2_size_is_4740[sizeof(wire_v2_t) == 4740 ? 1 : -1];
 
 static void replace_checksum(uint8_t* wire, size_t size) {
@@ -571,6 +587,14 @@ static void test_wire(const keel_crash_packet_t* packet) {
     keel_crash_packet_t decoded = {0};
     require(keel_debug_packet_decode(&decoded, wire, sizeof(wire)), "decode failed");
     require(memcmp(packet, &decoded, sizeof(*packet)) == 0, "packet round trip changed fields");
+    union {
+        keel_crash_packet_t packet;
+        wire_v1_t wire;
+    } in_place;
+    memcpy(in_place.wire, wire, sizeof(wire));
+    require(keel_debug_packet_decode(&in_place.packet, in_place.wire, sizeof(wire)) &&
+            memcmp(&in_place.packet, &decoded, sizeof(decoded)) == 0,
+            "in-place v1 decode changed fields");
     wire_v1_t encoded_again = {0};
     require(keel_debug_packet_encode(&decoded, encoded_again, sizeof(encoded_again)) &&
             memcmp(encoded_again, wire, sizeof(encoded_again)) == 0, "wire round trip changed bytes");
@@ -631,6 +655,25 @@ static void test_v2_golden_wire(void) {
     require(keel_debug_packet_v2_encode(&packet, wire, sizeof(wire)) &&
             memcmp(wire, expected, sizeof(wire)) == 0,
             "v2 wire format changed");
+
+    union {
+        keel_crash_packet_v2_t packet;
+        uint8_t wire[sizeof(wire) + 1];
+    } overlapping;
+    memcpy(overlapping.wire + 1, wire, sizeof(wire));
+    require(keel_debug_packet_v2_decode(&overlapping.packet, overlapping.wire + 1, sizeof(wire)) &&
+            memcmp(&overlapping.packet, &packet, sizeof(packet)) == 0,
+            "overlapping v2 decode changed fields");
+
+    const keel_fatal_trap_packet_v1_t trap = {packet, {5, 1, 3, 2, 17, 23}};
+    union {
+        keel_fatal_trap_packet_v1_t packet;
+        uint8_t wire[KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE];
+    } in_place;
+    require(keel_debug_fatal_trap_packet_encode(&trap, in_place.wire, sizeof(in_place.wire)) &&
+            keel_debug_fatal_trap_packet_decode(&in_place.packet, in_place.wire, sizeof(in_place.wire)) &&
+            memcmp(&in_place.packet, &trap, sizeof(trap)) == 0,
+            "in-place fatal trap decode changed fields");
 }
 
 #if !defined(_WIN32)
@@ -1043,6 +1086,7 @@ int main(int argc, char** argv) {
     test_wire(&virtual_packet);
     test_images_and_v2();
     test_v2_golden_wire();
+    test_sim_rng_transcript();
 #if !defined(_WIN32)
     test_crash_handlers();
     test_competing_crashes();

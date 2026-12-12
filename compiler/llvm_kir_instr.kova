@@ -13,6 +13,7 @@ import opt.target_layout.{layout_target, llvm_scalar_layout}
 import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 import llvm_kir_scan
+import rt_atomic_intrinsics
 
 fn lkp_expr_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, operands: Vec[LkpOperand]) -> Result[i64, String] {
     let id = try lkp_expr(p, c, scope)
@@ -189,7 +190,7 @@ fn lkp_structure_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpO
 }
 
 fn lkp_callable(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
-    if head == "INVOKE" {
+    if head == "INVOKE" || head == "INVOKE_NOSUSPEND" {
         let ty = lkp_type(p, try lkp_expr_arg(p, c, scope, out))
         let start = out.len()
         try lkp_arguments(p, c, scope, out)
@@ -303,9 +304,27 @@ fn lkp_typed_intrinsic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[Lkp
     if head == "BOX_LOAD" { return Ok(ty) }
     if head == "TYPED_ALLOC" { return Ok(integer) }
     try lkp_check_type(p, c, integer, try lkp_expr_arg(p, c, scope, out))
-    if head == "PTR_LOAD" { return Ok(ty) }
+    if head == "PTR_LOAD" || head == "PTR_LOAD_VERIFIED" || head == "PTR_LOAD_VERIFIED_INVARIANT" { return Ok(ty) }
     try lkp_check_type(p, c, ty, try lkp_expr_arg(p, c, scope, out))
     return Ok(unit)
+}
+
+fn lkp_atomic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+    let op = try lkp_word_arg(c, out, "")
+    let width = try lkp_word_arg(c, out, "")
+    let success = try lkp_word_arg(c, out, "")
+    let failure = try lkp_word_arg(c, out, "")
+    if !inline_atomic_op(op, width) || !atomic_valid_orders(op, success, failure) {
+        return Err(lkp_error(c, "invalid atomic operation, type, or ordering"))
+    }
+    let count = atomic_runtime_arity(op)
+    let mut i = 0
+    while i < count {
+        let ty = lkp_primitive(p, atomic_operand_type(op, width, i))
+        try lkp_check_type(p, c, ty, try lkp_expr_arg(p, c, scope, out))
+        i += 1
+    }
+    return Ok(lkp_primitive(p, atomic_result_type(op, width)))
 }
 
 fn lkp_templates(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
@@ -434,6 +453,19 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
     }
     if head == "scalar" { return lkp_scalar(p, c, out) }
     if head == "intop" { return lkp_operator(p, c, scope, out, head) }
+    if head == "bitcast" {
+        let target = try lkp_type_arg(p, c, out)
+        let source = try lkp_expr_arg(p, c, scope, out)
+        let src = lkp_type(p, source).kind
+        let dst = lkp_type(p, target).kind
+        if (src == "f32" && (dst == "u32" || dst == "i32")) ||
+           (dst == "f32" && (src == "u32" || src == "i32")) ||
+           (src == "f64" && (dst == "u64" || dst == "i64")) ||
+           (dst == "f64" && (src == "u64" || src == "i64")) {
+            return Ok(target)
+        }
+        return Err(lkp_error(c, "invalid floating-point bitcast from " + src + " to " + dst))
+    }
     if head == "cast" {
         let target = try lkp_type_arg(p, c, out)
         let source = try lkp_expr_arg(p, c, scope, out)
@@ -449,7 +481,7 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         }
         return Ok(target)
     }
-    if head == "struct" || head == "struct_spread" || head == "field" || head == "enum" {
+    if head == "struct" || head == "struct_view" || head == "struct_spread" || head == "field" || head == "enum" {
         return lkp_structure_expr(p, c, scope, out, head)
     }
     if head == "new" || head == "NEW" || head == "new_in" || head == "NEW_IN" {
@@ -476,6 +508,9 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         if inner != unit || lkp_peek(c) != 41 {
             try lkp_check_assignment(p, c, inner, try lkp_expr_arg(p, c, scope, out))
         }
+        if tag == "err" && lkp_peek(c) != 41 {
+            try lkp_check_type(p, c, unit, try lkp_expr_arg(p, c, scope, out))
+        }
         return Ok(id)
     }
     if head == "widen" {
@@ -495,6 +530,9 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
             let f = p.module.functions.index_get(scope.function_id)
             let ret = try lkp_expect_kind(p, c, f.signature.result, "res", "a Result")
             try lkp_check_assignment(p, c, ret.second, shape.second)
+            if lkp_peek(c) != 41 {
+                try lkp_check_type(p, c, lkp_primitive(p, "void"), try lkp_expr_arg(p, c, scope, out))
+            }
             lkp_exits(scope, 0, node.cleanups)
         } else {
             let bindings = scope.bindings.len()
@@ -539,14 +577,16 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
     }
     if head == "match_expr" { return lkp_inline_match(p, c, scope, out) }
     if head == "with_expr" { return lkp_with_expr(p, c, scope, out) }
-    if head == "CTX_ID" || head == "ctx_get" {
+    if head == "CTX_ID" || head == "ctx_get" || head == "evidence_get" {
         let id = try lkp_context_arg(p, c, out)
         if head == "CTX_ID" { return Ok(integer) }
         let ty = try lkp_type_arg(p, c, out)
         try lkp_check_context(p, c, id, ty)
         return Ok(lkp_derived(p, "opt", ty, -1))
     }
-    if head == "make_dyn" || head == "dyn_call" { return lkp_trait_expr(p, c, scope, out, head) }
+    if head == "make_dyn" || head == "dyn_call" || head == "dyn_call_nosuspend" {
+        return lkp_trait_expr(p, c, scope, out, head)
+    }
     if head == "likely" || head == "unlikely" || head == "ASSERT" {
         try lkp_cond_arg(p, c, scope, out)
         if head != "ASSERT" { return Ok(boolean) }
@@ -557,7 +597,9 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         try lkp_check_type(p, c, integer, try lkp_expr_arg(p, c, scope, out))
         return Ok(integer)
     }
-    if head == "CLOSURE" || head == "FN_ADDR" || head == "INVOKE" { return lkp_callable(p, c, scope, out, head) }
+    if head == "CLOSURE" || head == "FN_ADDR" || head == "INVOKE" || head == "INVOKE_NOSUSPEND" {
+        return lkp_callable(p, c, scope, out, head)
+    }
     if head == "SPAWN_CLOSURE" || head == "SCOPE_SPAWN_CLOSURE" {
         let scoped = head == "SCOPE_SPAWN_CLOSURE"
         try lkp_check_type(p, c, integer, try lkp_expr_arg(p, c, scope, out))
@@ -575,9 +617,10 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         try lkp_check_type(p, c, integer, try lkp_expr_arg(p, c, scope, out))
         return Ok(integer)
     }
+    if head == "ATOMIC" { return lkp_atomic(p, c, scope, out) }
     if head == "BOX_ALLOC" || head == "BOX_LOAD" || head == "BOX_FREE" || head == "CHANNEL_PACK" ||
         head == "CHANNEL_UNPACK" || head == "CHANNEL_DISCARD" || head == "sizeof" || head == "ALIGNOF" ||
-        head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE" || head == "SLICE_LITERAL" {
+        head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_LOAD_VERIFIED" || head == "PTR_LOAD_VERIFIED_INVARIANT" || head == "PTR_STORE" || head == "PTR_STORE_VERIFIED" || head == "SLICE_LITERAL" {
         return lkp_typed_intrinsic(p, c, scope, out, head)
     }
     if head == "ARRAY_LIT" || head == "ARRAY_REPEAT" || head == "ARRAY_GET" || head == "ARRAY_WITH" || head == "ARRAY_SUB" ||
@@ -684,6 +727,16 @@ fn lkp_inline_block_body(p: LkpParser, c: LkpCursor, scope: LkpScope, expected: 
     while lkp_peek(c) != 41 {
         try lkp_expect(c, 40, "(")
         let key = try lkp_word(c, "")
+        if key == "@loc" {
+            let file = try lkp_comment_number(c)
+            let line = try lkp_comment_number(c)
+            let column = try lkp_comment_number(c)
+            try lkp_expect(c, 41, ")")
+            scope.inline_location = Some(LkpLocation {
+                file_id: file, line: line, column: column, kir_line: c.line.number, is_pub: false,
+            })
+            continue
+        }
         if key == "tail" {
             let tail = try lkp_expr(p, c, scope)
             try lkp_check_assignment(p, c, expected, lkp_node_type(p, tail))
@@ -787,6 +840,7 @@ fn lkp_simple_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpIn
 fn lkp_deferred_scope(scope: LkpScope) -> LkpScope {
     return LkpScope {
         bindings: scope.bindings, cleanups: Vec[i64].new(), in_defer: true, function_id: scope.function_id,
+        inline_location: scope.inline_location,
     }
 }
 

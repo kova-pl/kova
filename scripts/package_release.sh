@@ -5,7 +5,7 @@ set -euo pipefail
 #   [build_dir] [version] [target], with an optional leading v or release/
 #   (default 0.4.3). The target defaults to KOVA_TARGET, then the native host.
 #   kova-v<version>-<target>.tar.gz|zip contains one top-level directory with
-#   bin/kova, optional bin/kova-obsd, runtime archives and bundled std/include
+#   bin/kova, optional bin/kova-obsd, runtime archives and bundled sources/includes
 #   trees. Targets are macos-arm64, linux-x86_64, linux-aarch64 and
 #   windows-x86_64; linux-arm64 is normalized to linux-aarch64.
 #   SHA256SUMS.txt uses sha256sum/shasum text records: digest, two spaces,
@@ -93,19 +93,35 @@ for runtime_name in keel_rt keel_crypto_rt; do
     if [[ "$target" == windows-x86_64 && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
     install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
 done
-# Include all WASM packs, including the standalone and PIC math archives.
-for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
-        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_core.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
-    if [[ -f "$runtime_glob" ]]; then
-        install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
+if [[ -f "$build/libkova_rt_core.a" ]]; then
+    python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkeel_rt.a" "$build/libkova_rt_core.a"
+fi
+for runtime in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
+        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
+    [[ -f "$runtime" ]] || continue
+    destination="$package/lib"
+    case "${runtime##*/}" in
+        *_wasm32*.a|*_wasip2.a) destination="$destination/wasm32" ;;
+        *_wasm64*.a) destination="$destination/wasm64" ;;
+    esac
+    if [[ ! -d "$destination" ]]; then
+        mkdir -p "$destination"
     fi
+    install -m 644 "$runtime" "$destination/${runtime##*/}"
 done
 if [[ -d "$build/sysroot" ]]; then
     cp -R "$build/sysroot" "$package/lib/sysroot"
 elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
-cp -R "$root/std" "$root/x" "$package/"
+cp -R "$root/core" "$root/std" "$root/x" "$package/"
+# Keep the same runtime source surface as the CMake SDK install.
+while IFS= read -r -d '' source; do
+    relative=${source#"$root/"}
+    mkdir -p "$package/${relative%/*}"
+    cp "$source" "$package/$relative"
+done < <(find "$root/runtime" -type f \( -name '*.kova' -o -name '*.def' \) -print0)
+cp -R "$build/index" "$package/index"
 mkdir -p "$package/include"
 cp -R "$root/runtime/abi/include/keel" "$package/include/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
@@ -206,7 +222,12 @@ fi
     fi
     compiler="$work/unpacked/$name/bin/kova$suffix"
     test ! -e "$work/unpacked/$name/bin/keel-obsd$suffix"
-    "$compiler" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    version_line=$("$compiler" --version)
+    if ! [[ "$version_line" =~ ^kova\ [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\ \(stage1\ self-hosted\)$ ]]; then
+        printf 'Package smoke expected Stage-1 kova, got %s\n' "$version_line" >&2
+        exit 1
+    fi
+    printf '%s\n' "$version_line"
     if [[ -f "$work/unpacked/$name/bin/kova-obsd$suffix" ]]; then
         "$work/unpacked/$name/bin/kova-obsd$suffix" --version | grep -E '^kova-obsd [0-9]+\.[0-9]+\.[0-9]+'
     fi
@@ -214,8 +235,11 @@ fi
     "$compiler" fetch smoke --offline
     cat > smoke/src/main.kova <<'KEEL'
 package smoke
+import std.collections.resource.semantic
+import std.mem
 import std.sync
 
+@io
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()
@@ -234,11 +258,14 @@ import json, sys
 snapshot = json.load(sys.stdin)
 if snapshot["schema_version"] != 1 or snapshot["diagnostics"]:
     sys.exit("Package smoke semantic check failed.")
-expected = Path(sys.argv[1]).resolve()
 source_dir = Path("smoke/src")
-if not any((source_dir / file["path"]).resolve() == expected for file in snapshot["files"]):
-    sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
-' "$work/unpacked/$name/std/sync/sync.kova"
+resolved = {(source_dir / file["path"]).resolve() for file in snapshot["files"]}
+for bundled in sys.argv[1:]:
+    expected = Path(bundled).resolve()
+    if expected not in resolved:
+        sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
+' "$work/unpacked/$name/std/sync/sync.kova" "$work/unpacked/$name/core/obs/ledger.kova" \
+  "$work/unpacked/$name/runtime/atomic.kova"
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 

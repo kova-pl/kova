@@ -284,7 +284,7 @@ impl ErrorManagerV1 for Policy {
 
 def check_effects_cli(compiler, work):
     effects = """package effects
-import std.err.{AnyError, ErrReport}
+import std.err.{AnyError}
 import std.mem.{ArenaMgr}
 
 fn pure_value() -> i64 { return 42 }
@@ -294,14 +294,14 @@ fn evacuate_value(arena: ArenaMgr) -> i64 {
 fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
 fn construct() -> AnyError { return AnyError.msg("cold") }
 fn construct_caller() -> AnyError { return construct() }
-fn construct_from_report(report: ErrReport) -> AnyError { return AnyError.from_report(report) }
+fn construct_coded() -> AnyError { return AnyError.coded("CODE", "cold") }
 fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
 fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
 fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
 fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
-extern "c" fn opaque() -> i64
+extern "C" fn opaque() -> i64
 fn invoke_opaque() -> i64 { return unsafe { opaque() } }
 fn main() -> i64 { return 0 }
 """
@@ -339,7 +339,7 @@ fn main() -> i64 { return 0 }
     add_rule("access", False, False)
     add_rule("evacuate_value", True, False)
     add_rule("caller", True, False)
-    for name in ("construct", "construct_caller", "construct_from_report",
+    for name in ("construct", "construct_caller", "construct_coded",
                  "with_context", "with_field"):
         add_rule(name, False, True)
     for name in ("invoke", "invoke_dyn", "invoke_opaque"):
@@ -467,18 +467,21 @@ fn place() -> i64 {
         for item in edges
     ), edges
 
-    write(work / "by_value.kova", """package by_value
+    by_value = """package by_value
 
 struct Node { value: i64 }
 struct Held { interior: Option[ref frozen Node] }
 struct Holder { interior: Option[ref frozen Node] }
 
 fn read_held(value: Held) -> i64 {
-    let holder = new Holder { interior: value.interior }
+    let holder = Holder { interior: value.interior }
     return if holder.interior.is_some() { 1 } else { 0 }
 }
-""")
-    result = checked([compiler, "check", "by_value.kova", "--emit-sema-json"], cwd=work)
+"""
+    source = work / "by_value.kova"
+    command = [compiler, "check", source, "--emit-sema-json"]
+    write(source, by_value)
+    result = checked(command, cwd=work)
     snapshot = json.loads(result.stdout)
     assert snapshot["body_facts_available"] is True, snapshot
     assert any(
@@ -488,18 +491,28 @@ fn read_held(value: Held) -> i64 {
         for item in snapshot["mgr_graph"]["edges"]
     ), snapshot["mgr_graph"]
 
+    write(source, by_value.replace("let holder = Holder", "let holder = new Holder"))
+    result = run(command, cwd=work)
+    assert result.returncode == 1, transcript(result)
+    diagnostics = json.loads(result.stdout)["diagnostics"]
+    assert any(
+        item["code"] == "E0712" and "longer-lived storage" in item["message"]
+        for item in diagnostics
+    ), diagnostics
+
 
 def check_profile_cli(compiler, work):
     program = """package app.main
 
-pub fn build_batch(items: i64) -> String {
-    let mut text = ""
+struct Item { value: i64 }
+pub fn build_batch(items: i64) -> Option[ref Item] {
+    let mut last: Option[ref Item] = None
     let mut i = 0
     while i < items {
-        text = text + "x"
+        last = Some(new Item { value: i })
         i = i + 1
     }
-    return text
+    return last
 }
 """
     write(work / "mod.kova", 'Mod {name: "app"}\n')
@@ -511,7 +524,7 @@ pub fn build_batch(items: i64) -> String {
     site = manifest["sites"][0]
     site["symbol"] = "app.main.build_batch"
     site["virtual_file"] = "/keel-ws/app/src/main.kova"
-    site["line"] = 7
+    site["line"] = 8
 
     def write_profile(build_id, site_id):
         write(profile_path, json.dumps({
@@ -651,7 +664,9 @@ def check_manifest_cli(compiler, work):
     observed = json.loads((work / "observed.obs-manifest.json").read_text())
     assert observed["schema"] == "keel.obs-manifest.v1", observed
     assert observed["anchor_mode"] == "explicit", observed
-    assert observed["stackful_fallbacks"] == 1, observed
+    # Both native spawn wrappers remain carriers with the public Mutex API;
+    # the worker and its child frames still have independent stackless evidence.
+    assert observed["stackful_fallbacks"] == 2, observed
     frame = next(
         item for item in observed["sites"]
         if item["symbol"] == "coro_stackless_demo.spill_child")
@@ -769,7 +784,7 @@ def check_manifest_cli(compiler, work):
 def check_evidence_cli(compiler, work):
     write(work / "test-evidence.kova", """import std.os.{env_get}
 
-extern "c" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_write_file(path: String, content: String) -> i64
 
 @test("large evidence")
 fn large_evidence() -> void {

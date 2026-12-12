@@ -1,0 +1,87 @@
+//! KOV-1316: Offline versioned SiteID manifest & 16-byte BuildProfile optimization fingerprint.
+//! Rejects mismatched build profiles with `"Unknown"` instead of mis-symbolizing stale SiteIDs.
+
+package kova_stage1.diagnostics
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+
+@repr(c)
+pub struct BuildProfile16B {
+    pub version: u8,
+    // Version 2 stores app and runtime optimization levels in the low and
+    // high nibbles. Version 1 has a single optimization level.
+    pub opt_level: u8,
+    pub lto_mode: u8,
+    pub sanitizer_mask: u8,
+    pub build_id_fold32: u32,
+    pub site_table_hash: u64,
+}
+
+pub struct SiteMapEntry {
+    pub site_id: u32,
+    pub module_name: String,
+    pub function_name: String,
+    pub file_path: String,
+    pub line: u32,
+    pub opt_level: u8,
+}
+
+pub struct SiteMapManifest {
+    pub schema_version: u32,
+    pub profile: BuildProfile16B,
+    pub entries: Vec[SiteMapEntry],
+}
+
+fn app_opt_level(profile: BuildProfile16B) -> u8 {
+    return profile.opt_level & 15
+}
+
+fn runtime_opt_level(profile: BuildProfile16B) -> u8 {
+    if profile.version == 1 { return app_opt_level(profile) }
+    return profile.opt_level >> 4
+}
+
+fn valid_build_profile(profile: BuildProfile16B) -> bool {
+    return (profile.version == 2 || (profile.version == 1 && profile.opt_level <= 5)) &&
+        app_opt_level(profile) <= 5 && runtime_opt_level(profile) <= 5 &&
+        profile.lto_mode <= 2 && (profile.sanitizer_mask & 240) == 0
+}
+
+pub fn build_profile_matches(a: BuildProfile16B, b: BuildProfile16B) -> bool {
+    return valid_build_profile(a) && a.version == b.version &&
+        a.opt_level == b.opt_level &&
+        a.lto_mode == b.lto_mode &&
+        a.sanitizer_mask == b.sanitizer_mask &&
+        a.build_id_fold32 == b.build_id_fold32 &&
+        a.site_table_hash == b.site_table_hash
+}
+
+pub fn resolve_site_id_checked(manifest: SiteMapManifest, runtime_profile: BuildProfile16B, site_id: u32) -> String {
+    if manifest.schema_version != 1 || !build_profile_matches(manifest.profile, runtime_profile) {
+        return "Unknown"
+    }
+    let mut i: i64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.index_get(i)
+        if e.site_id == site_id {
+            return e.module_name + "::" + e.function_name + "@" + e.file_path + ":" + fmt_u64(builtin.to[u64](e.line))
+        }
+        i += 1
+    }
+    return "Unknown"
+}
+
+pub fn detect_mixed_opt_levels(manifest: SiteMapManifest) -> bool {
+    let app_level = app_opt_level(manifest.profile)
+    if runtime_opt_level(manifest.profile) != app_level { return true }
+    let mut i: i64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.index_get(i)
+        if e.opt_level != app_level {
+            return true
+        }
+        i += 1
+    }
+    return false
+}

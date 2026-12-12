@@ -266,17 +266,20 @@ fn test_cancellation_wakes_a_pending_signal_waiter() {
         return
     }
     defer watcher.close()
-    let canceled = Mutex[bool].create(false)
+    // A canceled task cannot acquire a mutex to report its result.
+    let canceled = Completion.create()
     defer canceled.destroy()
     let manager = TaskMgr.local(2)
     defer manager.destroy()
     let scope = TaskScope.create(manager, 0)
     defer scope.destroy()
     scope.spawn(move || {
-        canceled.set(match watcher.wait() {
-            Err(error) => error == SignalErr.Canceled,
-            Ok(_) => false,
-        })
+        match watcher.wait() {
+            Err(error) => {
+                if error == SignalErr.Canceled { canceled.complete() }
+            },
+            Ok(_) => {},
+        }
     }) catch { assert_msg(false, "could not spawn pending waiter") }
     manager.spawn(move || {
         // The first task parks on the local scheduler before this task runs.
@@ -284,7 +287,10 @@ fn test_cancellation_wakes_a_pending_signal_waiter() {
         scope.cancel()
     }) catch { assert_msg(false, "could not spawn canceling task") }
     assert_msg(manager.join(monotonic_now_ns() + 5000000000), "pending wait did not finish after cancellation")
-    assert_msg(canceled.get(), "cancellation must wake the waiter with Canceled")
+    match canceled.wait_until(monotonic_now_ns() + 1000000000) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "cancellation must wake the waiter with Canceled"),
+    }
     trigger(watcher, Signal.SigTerm)
     expect_delivery(watcher, Signal.SigTerm)
 }

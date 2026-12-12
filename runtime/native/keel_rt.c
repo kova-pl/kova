@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+#include "rt_mem_handle.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_test.h"
@@ -89,12 +90,8 @@ static void keel_trap_write(const char* text, size_t len) {
 #endif
 }
 
-/* ============================================================
- * ErrorManager trap isolation
- * ============================================================ */
-
+/* ErrorManager trap isolation */
 static KEEL_THREAD_LOCAL keel_scope_stacks_t g_tls_scopes;
-
 static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 
@@ -105,11 +102,14 @@ static keel_cleanup_node_t** cleanup_slot(void) {
 
 keel_cleanup_node_t* keel_cleanup_top(void) { return *cleanup_slot(); }
 
-void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
-                       keel_cleanup_fn_t fn, void* ctx) {
+void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind, keel_cleanup_fn_t fn, void* ctx) {
     keel_cleanup_node_t** slot = cleanup_slot();
     *node = (keel_cleanup_node_t){*slot, fn, ctx, kind, 1};
     *slot = node;
+}
+
+void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner) {
+    keel_cleanup_push(node, KEEL_CLEANUP_KIND_USING, fn, owner);
 }
 
 void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }
@@ -541,7 +541,6 @@ static _Atomic(keel_chunk_mgr_t*) g_virtual_root_arena;
  * pointers stay untagged. Descriptors live in a reusable table: destroying one
  * returns its slot to the free list, so repeated `with (mem: custom)` scopes
  * use O(1) control-plane memory and a stale handle cannot alias a newer scope. */
-#define KEEL_CUSTOM_MEM_TAG ((uintptr_t)1)
 #define KEEL_CUSTOM_MEM_SLOTS 1024
 #define KEEL_CUSTOM_MEM_INDEX_BITS 10
 #define KEEL_CUSTOM_MEM_INDEX_MASK ((uintptr_t)(KEEL_CUSTOM_MEM_SLOTS - 1))
@@ -569,10 +568,6 @@ static void lock_custom_mem(void) {
 
 static void unlock_custom_mem(void) {
     atomic_flag_clear_explicit(&g_custom_mem_gate, memory_order_release);
-}
-
-static bool handle_is_custom(const void* handle) {
-    return ((uintptr_t)handle & KEEL_CUSTOM_MEM_TAG) != 0;
 }
 
 static bool custom_mem_parts(const void* handle, size_t* index_out, uint64_t* generation_out) {
@@ -779,11 +774,6 @@ static void restore_legacy_mem(void* ctx, keel_cleanup_reason_t reason) {
     --current_scopes()->mem_depth;
 }
 
-static void restore_legacy_ctx(void* ctx, keel_cleanup_reason_t reason) {
-    restore_ctx(ctx, reason);
-    --current_scopes()->ctx_depth;
-}
-
 static void restore_legacy_err(void* ctx, keel_cleanup_reason_t reason) {
     restore_err(ctx, reason);
     --current_scopes()->err_depth;
@@ -880,7 +870,7 @@ void* keel_arena_create(int64_t capacity) {
 }
 
 void keel_arena_destroy(void* mgr) {
-    if (handle_is_custom(mgr)) {
+    if (keel_mem_handle_is_custom(mgr)) {
         keel_custom_mem_mgr_destroy((int64_t)(uintptr_t)mgr);
         return;
     }
@@ -888,12 +878,12 @@ void keel_arena_destroy(void* mgr) {
 }
 
 int64_t keel_arena_used(void* mgr) {
-    if (handle_is_custom(mgr)) return keel_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
+    if (keel_mem_handle_is_custom(mgr)) return keel_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
     return keel_chunk_mgr_stats(mgr).used_bytes;
 }
 
 int64_t keel_arena_live(void* mgr) {
-    if (handle_is_custom(mgr)) return 0;
+    if (keel_mem_handle_is_custom(mgr)) return 0;
     return keel_chunk_mgr_stats(mgr).live_objects;
 }
 
@@ -920,7 +910,7 @@ void keel_mem_pop(void) {
 void* keel_arena_alloc(void* mgr, int64_t size) {
     void* target = mgr ? mgr : keel_mem_current();
     if (size <= 0) size = 8;
-    if (handle_is_custom(target)) {
+    if (keel_mem_handle_is_custom(target)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(target);
         if (!custom) keel_trap("invalid custom MemManager handle");
         void* ptr = custom_mem_alloc(custom, size);
@@ -939,26 +929,12 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
     return ref.ptr;
 }
 
-void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t align) {
-    if (size == 0) size = 8;
-    if (align == 0) align = 16;
-    if ((align & (align - 1)) != 0) {
-        keel_trap("invalid scoped allocation alignment");
-    }
-    if (align <= 16) return keel_chunk_mgr_alloc_bytes(mgr, size);
-    const size_t padding = align - 16;
-    if (size > SIZE_MAX - padding) return NULL;
-    unsigned char* base = keel_chunk_mgr_alloc_bytes(mgr, size + padding);
-    if (!base) return NULL;
-    return base + ((-(uintptr_t)base) & (align - 1));
-}
-
 void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
     if (!arena) return NULL;
     if ((align & (align - 1)) != 0) {
         keel_trap("invalid scoped allocation alignment");
     }
-    if (handle_is_custom(arena)) {
+    if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
         return custom_mem_alloc_aligned(custom, size == 0 ? 8 : (int64_t)size,
@@ -980,7 +956,7 @@ char* keel_rt_alloc_cstr(size_t len) {
     if (len == SIZE_MAX) return NULL;
     void* arena = keel_mem_scoped_arena();
     if (!arena) return malloc(len + 1);
-    if (handle_is_custom(arena)) {
+    if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
         return custom_mem_alloc(custom, (int64_t)(len + 1));
@@ -988,30 +964,20 @@ char* keel_rt_alloc_cstr(size_t len) {
     return keel_chunk_mgr_alloc_bytes((keel_chunk_mgr_t*)arena, len + 1);
 }
 
-void keel_ctx_push(uint64_t type_id, const void* ptr) {
-    keel_scope_stacks_t* scopes = current_scopes();
-    if (scopes->ctx_depth == KEEL_SCOPE_CTX_MAX) keel_trap("context stack overflow");
-    keel_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth++];
-    entry->entry = (keel_ctx_evidence_t){type_id, ptr};
-    evidence_push(&scopes->ctx_top, &entry->binding.frame, &entry->binding.cleanup,
-                  &entry->entry, restore_legacy_ctx);
-}
-
-void keel_ctx_pop(uint64_t type_id) {
-    keel_scope_stacks_t* scopes = current_scopes();
-    if (!scopes->ctx_depth) return;
-    keel_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth - 1];
-    if (scopes->ctx_top == &entry->binding.frame && entry->entry.type_id == type_id) {
-        evidence_pop(&entry->binding.frame, &entry->binding.cleanup);
-    }
-}
-
-const void* keel_ctx_get(uint64_t type_id) {
+static const void* evidence_address(uint64_t id) {
     for (keel_evidence_frame_t* frame = current_scopes()->ctx_top; frame; frame = frame->prev) {
         const keel_ctx_evidence_t* entry = frame->payload;
-        if (entry->type_id == type_id) return entry->value;
+        if (entry->type_id == id) return entry->value;
     }
     return NULL;
+}
+
+const void* keel_evidence_manager_get(uint64_t slot) {
+    return slot != 0 && slot <= 11 ? evidence_address(slot) : NULL;
+}
+
+const void* keel_evidence_compiler_get(uint64_t site) {
+    return site >= (UINT64_C(1) << 62) && site < (UINT64_C(1) << 63) ? evidence_address(site) : NULL;
 }
 
 /* ============================================================
@@ -1073,15 +1039,41 @@ const char* keel_read_file(const char* path) {
     if (!path) return "";
     FILE* f = fopen(path, "rb");
     if (!f) return "";
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return ""; }
-    char* buf = (char*)malloc((size_t)sz + 1);
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            char* buf = (char*)malloc((size_t)sz + 1);
+            if (!buf) { fclose(f); return ""; }
+            size_t n = fread(buf, 1, (size_t)sz, f);
+            buf[n] = '\0';
+            fclose(f);
+            return buf;
+        }
+        (void)fseek(f, 0, SEEK_SET);
+    }
+    /* Stream zero-length virtual files such as /proc/meminfo and /sys/fs/cgroup files. */
+    size_t cap = 4096;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
     if (!buf) { fclose(f); return ""; }
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    buf[n] = '\0';
+    for (;;) {
+        if (len + 1024 >= cap) {
+            size_t next_cap = cap * 2;
+            char* grown = (char*)realloc(buf, next_cap);
+            if (!grown) { free(buf); fclose(f); return ""; }
+            buf = grown;
+            cap = next_cap;
+        }
+        size_t n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) break;
+    }
     fclose(f);
+    if (len == 0) {
+        free(buf);
+        return "";
+    }
+    buf[len] = '\0';
     return buf;
 }
 

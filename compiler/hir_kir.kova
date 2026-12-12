@@ -2,7 +2,10 @@ package kova_stage1
 
 import hir_modal
 import runtime_abi
-import std.internal.rt.{string_base}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.internal.rt.{keel_buf_free, string_base}
 
 extern "C" fn keel_buf_push_span(buffer: i64, data: i64, length: usize)
 
@@ -39,7 +42,8 @@ fn hir_kir_type(hir: HirModule, id: HirTypeId, out: Vec[HirDiagnostic]) -> Strin
     if ty.abi_type.slot >= 0 {
         return hir_kir_type(hir, ty.abi_type, out)
     }
-    if ty.kind >= HIR_TY_I64 && ty.kind <= HIR_TY_VOID {
+    if (ty.kind >= HIR_TY_I64 && ty.kind <= HIR_TY_VOID) ||
+        (ty.kind >= HIR_TY_I8 && ty.kind <= HIR_TY_U128) {
         return ty.name
     }
     if ty.kind == HIR_TY_STRING {
@@ -155,6 +159,10 @@ fn hir_kir_construct(e: HirKirEmitter, expr: HirExpr) -> String {
     }
     buf_push_byte(out, 41)
     return buf_as_str(out)
+}
+
+fn hir_kir_atomic(expr: HirAtomic, operands: String) -> String {
+    return "(ATOMIC " + expr.op + " " + expr.width + " " + expr.success + " " + expr.failure + operands + ")"
 }
 
 fn hir_kir_call(e: HirKirEmitter, expr: HirExpr) -> String {
@@ -355,7 +363,7 @@ fn hir_kir_expr(e: HirKirEmitter, id: HirExprId) -> String {
 
 // The final stream inherits the closest source location for synthetic code.
 // Repeated locations are redundant even with instructions between them.
-fn kir_deduplicate_locations(text: String) -> String {
+fn kir_deduplicate_locations_impl(text: String) -> String {
     let out = buf_new()
     let mut previous = ""
     let mut start = 0
@@ -369,11 +377,26 @@ fn kir_deduplicate_locations(text: String) -> String {
                 if end < str_len(text) { buf_push_byte(out, 10) }
             }
             if location { previous = line }
+            // The KIR parser consumes locations separately for each function.
+            if str_eq(line, "ENDFN") { previous = "" }
             start = end + 1
         }
         end += 1
     }
     return buf_as_str(out)
+}
+
+fn kir_deduplicate_locations(text: String, trace_memory: bool) -> String {
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let encoded = with (mem: scratch) {
+        let result = Bytes.owned_from_str(kir_deduplicate_locations_impl(text))
+        stage_mem_mark(trace_memory, "kir_deduplicate_locations_scratch")
+        result
+    }
+    scratch.destroy()
+    let copy = encoded catch { return text }
+    defer copy.destroy()
+    return (copy.to_str() catch { return text }) + ""
 }
 
 fn hir_kir_location(out: i64, locations: HirKirLocations, pos: i64, previous: i64) -> void {
@@ -745,7 +768,7 @@ fn hir_emit_module_kir_checked_located(hir: HirModule, diagnostics: Vec[HirDiagn
         }
         i += 1
     }
-    return if diagnostics.len() == 0 { kir_deduplicate_locations(buf_as_str(out)) } else { "" }
+    return if diagnostics.len() == 0 { kir_deduplicate_locations(buf_as_str(out), false) } else { "" }
 }
 
 fn hir_emit_module_kir(hir: HirModule) -> String {
@@ -784,7 +807,7 @@ fn hir_kir_island_transfer(kind: i64, destination: String, source: String) -> St
 // The source frontend retains dead statements for lint. Materialized KIR drops
 // lexical successors of explicit exits before the post-emission contract check.
 fn kir_live_inline(text: String, address: i64, start: i64, end: i64, out: i64,
-                   blocks: i64, closed: i64, exits: i64) {
+                   blocks: i64, closed: i64, exits: i64) -> bool {
     let mut depth = 0
     let mut skipping = -1
     let mut quoted = false
@@ -800,6 +823,7 @@ fn kir_live_inline(text: String, address: i64, start: i64, end: i64, out: i64,
             quoted = true
         } else if byte == 40 {
             if skipping < 0 && depth > 0 && ivec_get(blocks, depth - 1) != 0 && ivec_get(closed, depth - 1) != 0 {
+                if out == 0 { return true }
                 unsafe { keel_buf_push_span(out, address + live_start, builtin.lossy_to[usize](i - live_start)) }
                 skipping = depth
             }
@@ -833,48 +857,99 @@ fn kir_live_inline(text: String, address: i64, start: i64, end: i64, out: i64,
         }
         i += 1
     }
-    if skipping < 0 {
+    if out != 0 && skipping < 0 {
         unsafe { keel_buf_push_span(out, address + live_start, builtin.lossy_to[usize](end - live_start)) }
+    }
+    return false
+}
+
+struct KirReachability {
+    depth: i64 = 0,
+    dead: i64 = -1,
+    live: bool = true,
+}
+
+fn kir_reachability(mut state: KirReachability, head: String, comment: bool) -> KirReachability {
+    let ending = str_starts_with(head, "END")
+    let alternate = str_eq(head, "ELSE") || str_eq(head, "ARM") || str_eq(head, "DEFAULT")
+    if (ending || alternate) && state.depth == state.dead { state.dead = -1 }
+    let function = str_eq(head, "FN")
+    state.live = state.dead < 0 || comment || function
+    if function { state.depth = 0; state.dead = -1 }
+    if str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") || str_eq(head, "MATCH") ||
+        str_eq(head, "DEFER") || str_eq(head, "WITH_MEM") || str_eq(head, "WITH_CTX") { state.depth += 1 }
+    if ending && !str_eq(head, "ENDFN") { state.depth -= 1 }
+    if state.live && (str_eq(head, "RET") || str_eq(head, "BREAK") || str_eq(head, "CONTINUE") ||
+        str_eq(head, "MUST_TAIL_CALL")) { state.dead = state.depth }
+    return state
+}
+
+fn kir_line_head(text: String, address: i64, start: i64, end: i64) -> String {
+    let mut word = start
+    while word < end && unsafe { ptr_load[u8](address, word) } != 32 { word += 1 }
+    return str_slice(text, start, word)
+}
+
+fn kir_reachable_lines(header: Vec[String], body: Vec[String], live: Vec[String]) {
+    let blocks = ivec_new()
+    let closed = ivec_new()
+    let exits = ivec_new()
+    let mut state = KirReachability {}
+    let mut i = 0
+    let header_count = header.len()
+    while i < header_count + body.len() {
+        let line = if i < header_count { header.index_get(i) } else { body.index_get(i - header_count) }
+        i += 1
+        let end = str_len(line)
+        let address = string_base(line)
+        let comment = end > 0 && unsafe { ptr_load[u8](address, 0) } == 59
+        state = kir_reachability(state, kir_line_head(line, address, 0, end), comment)
+        if !state.live { continue }
+        if !comment && kir_live_inline(line, address, 0, end, 0, blocks, closed, exits) {
+            let scratch = buf_new()
+            defer { unsafe { keel_buf_free(scratch) } }
+            let _pruned = kir_live_inline(line, address, 0, end, scratch, blocks, closed, exits)
+            live.push(buf_as_str(scratch))
+        } else { live.push(line) }
     }
 }
 
-fn kir_remove_unreachable(text: String) -> String {
+fn kir_remove_unreachable_impl(text: String) -> String {
     let out = buf_new()
     let blocks = ivec_new()
     let closed = ivec_new()
     let exits = ivec_new()
     let address = string_base(text)
     let length = str_len(text)
-    let mut depth = 0
-    let mut dead = -1
+    let mut state = KirReachability {}
     let mut start = 0
     let mut end = 0
     while end <= length {
         if end == length || unsafe { ptr_load[u8](address, end) } == 10 {
-            let mut word = start
-            while word < end && unsafe { ptr_load[u8](address, word) } != 32 { word += 1 }
-            let head = str_slice(text, start, word)
-            let ending = str_starts_with(head, "END")
-            let alternate = str_eq(head, "ELSE") || str_eq(head, "ARM") || str_eq(head, "DEFAULT")
-            if (ending || alternate) && depth == dead { dead = -1 }
             let comment = start < end && unsafe { ptr_load[u8](address, start) } == 59
-            let live = dead < 0 || comment || str_eq(head, "FN")
-            if live {
+            state = kir_reachability(state, kir_line_head(text, address, start, end), comment)
+            if state.live {
                 if comment {
                     unsafe { keel_buf_push_span(out, address + start, builtin.lossy_to[usize](end - start)) }
                 } else {
-                    kir_live_inline(text, address, start, end, out, blocks, closed, exits)
+                    let _pruned = kir_live_inline(text, address, start, end, out, blocks, closed, exits)
                 }
                 if end < length { buf_push_byte(out, 10) }
             }
-            if str_eq(head, "FN") { depth = 0; dead = -1 }
-            if str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") || str_eq(head, "MATCH") ||
-                str_eq(head, "DEFER") || str_eq(head, "WITH_MEM") || str_eq(head, "WITH_CTX") { depth += 1 }
-            if ending && !str_eq(head, "ENDFN") { depth -= 1 }
-            if live && (str_eq(head, "RET") || str_eq(head, "BREAK") || str_eq(head, "CONTINUE") || str_eq(head, "MUST_TAIL_CALL")) { dead = depth }
             start = end + 1
         }
         end += 1
     }
     return buf_as_str(out)
+}
+
+fn kir_remove_unreachable(text: String) -> String {
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let encoded = with (mem: scratch) {
+        Bytes.owned_from_str(kir_remove_unreachable_impl(text))
+    }
+    scratch.destroy()
+    let copy = encoded catch { return text }
+    defer copy.destroy()
+    return (copy.to_str() catch { return text }) + ""
 }

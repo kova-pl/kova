@@ -1,0 +1,82 @@
+//! LLVM lowering for the typed KIR atomic expression.
+package kova_stage1
+
+import llvm_lower_types
+import llvm_lower_emit
+import rt_atomic_intrinsics
+import runtime_abi
+
+fn lil_atomic_compare_exchange(b: LilBody, at: i64, width: String, operation: String,
+                               success: String, failure: String, addr: String, alignment: String) -> Result[LilValue, String] {
+    let expected = try lil_operand(b, at, 5)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let desired = try lil_operand(b, at, 6)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let out = try lil_operand(b, at, 7)
+    if lil_dead(b) { return Ok(lil_void()) }
+
+    let weak = if operation == "cmpxchg_weak" { " weak" } else { "" }
+    let ty = try lil_type(b.module, width)
+    let pair_type = "{ " + ty + ", i1 }"
+    let pair = lil_value(b, "", "cmpxchg" + weak + " ptr " + addr + ", " + (try lil_typed(b.module, expected)) +
+        ", " + (try lil_typed(b.module, desired)) + " " + success + " " + failure + alignment)
+    let exchanged = lil_value(b, "bool", "extractvalue " + pair_type + " " + pair.ir + ", 1")
+    // A zero out address discards the observed value. Otherwise report it
+    // on both success and failure, including a spurious failure.
+    if out.ir == "0" { return Ok(exchanged) }
+    let has_output = lil_value(b, "bool", "icmp ne " + (try lil_typed(b.module, out)) + ", 0")
+    let write = lil_label(b)
+    let done = lil_label(b)
+    try lil_branch(b, has_output, write, done)
+    lil_block(b, write)
+    let ptr = try lil_cast(b, out, "ptr_mut:void")
+    let old = lil_value(b, width, "extractvalue " + pair_type + " " + pair.ir + ", 0")
+    lil_instruction(b, "store " + (try lil_typed(b.module, old)) + ", ptr " + ptr.ir + alignment)
+    lil_jump(b, done)
+    lil_block(b, done)
+    return Ok(exchanged)
+}
+
+fn lil_atomic(b: LilBody, at: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let op = try lil_word(m, at, 0)
+    let width = try lil_word(m, at, 1)
+    let success = try lil_word(m, at, 2)
+    let failure = try lil_word(m, at, 3)
+    if op == "spin_hint" {
+        let triple = m.options.target.triple
+        if str_starts_with(triple, "x86_64") {
+            lil_instruction(b, "call void asm sideeffect \"pause\", \"\"()")
+        } else if str_starts_with(triple, "aarch64") || str_starts_with(triple, "arm64") {
+            lil_instruction(b, "call void asm sideeffect \"yield\", \"\"()")
+        }
+        return Ok(lil_void())
+    }
+    if op == "fence" || op == "compiler_fence" {
+        let scope = if op == "compiler_fence" { "syncscope(\"singlethread\") " } else { "" }
+        lil_instruction(b, "fence " + scope + success)
+        return Ok(lil_void())
+    }
+    let address = try lil_operand(b, at, 4)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let addr = try lil_cast(b, address, "ptr_mut:void")
+    let alignment = ", align " + i64_text(lil_integer_bits(m, width) / 8)
+    if op == "load" {
+        let ty = try lil_type(m, width)
+        return Ok(lil_value(b, width, "load atomic " + ty + ", ptr " + addr.ir + " " + success + alignment))
+    }
+    if atomic_is_compare_exchange(op) {
+        return lil_atomic_compare_exchange(b, at, width, op, success, failure, addr.ir, alignment)
+    }
+    let operand = try lil_operand(b, at, 5)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let value = try lil_typed(m, operand)
+    if op == "store" {
+        lil_instruction(b, "store atomic " + value + ", ptr " + addr.ir + " " + success + alignment)
+        return Ok(lil_void())
+    }
+    let opcode = atomic_rmw_opcode(op)
+    let prefix = if (opcode == "min" || opcode == "max") && str_starts_with(width, "u") { "u" } else { "" }
+    return Ok(lil_value(b, width, "atomicrmw " + prefix + opcode + " ptr " + addr.ir +
+        ", " + value + " " + success + alignment))
+}

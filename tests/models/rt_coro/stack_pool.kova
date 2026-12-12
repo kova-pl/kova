@@ -1,0 +1,454 @@
+//! Pure-Kovar stackful coroutine stack pool, guard-page geometry, Win64 TIB stack bounds,
+//! anti-ABA generation handles, and L0 cold-stack page reclamation (KOV-631).
+//!
+//! Architectural invariants:
+//! - Layer-1 `rt.coro.stack_pool` imports only `rt.arch` and `rt.sys.*` (zero `std.*` / `stage1.*`).
+//! - Enforces bottom inaccessible guard page (`guard_bytes >= page_size`) below `usable_stack_bottom`
+//!   and 16-byte ABI alignment at `usable_stack_top`.
+//! - Validates Win64 TIB (`DeallocationStack <= StackLimit < StackBase`) and reclaims cold dirty
+//!   pages via POSIX `MADV_DONTNEED` or Win64 `MEM_DECOMMIT` without unmapping pooled slots.
+
+package tests.models.rt_coro.stack_pool
+
+import rt.arch.{CoroContextSysV, align_stack_down_16, init_sysv_coro_context}
+import rt.sys.mod.{HostOsKind, SysResult, is_page_aligned, round_up_page_size, sys_ok}
+import rt.sys.posix.{sys_madvise_dontneed}
+import rt.sys.windows.{
+    CoroContextWin64, init_win64_coro_context, verify_win64_tib_bounds, win_virtual_decommit,
+}
+
+@repr(.u8)
+pub enum StackPoolStatus {
+    Ok,
+    InvalidGeometry,
+    PoolExhausted,
+    StaleEpochOrAba,
+    DoubleRelease,
+}
+
+@repr(.c)
+pub struct StackSlotGeometry {
+    pub alloc_base_addr: usize,
+    pub guard_bytes: usize,
+    pub usable_stack_bottom: usize,
+    pub usable_stack_top: usize,
+    pub total_mapped_bytes: usize,
+    pub valid: bool,
+}
+
+@repr(.c)
+pub struct StackSlotEntry {
+    pub alloc_base_addr: usize,
+    pub guard_bytes: usize,
+    pub usable_bytes: usize,
+    pub min_hot_retain_bytes: usize,
+    pub lowest_touched_sp: usize,
+    pub slot_epoch: u64,
+    pub in_use: u8,
+    pub initialized: u8,
+    pub reserved_u16: u16,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct StackSlotHandle {
+    pub slot_index: u32,
+    pub reserved_u32: u32,
+    pub slot_epoch: u64,
+    pub usable_bottom: usize,
+    pub usable_top: usize,
+}
+
+@repr(.c)
+pub struct StackPool4 {
+    pub page_size_bytes: usize,
+    pub s0: StackSlotEntry,
+    pub s1: StackSlotEntry,
+    pub s2: StackSlotEntry,
+    pub s3: StackSlotEntry,
+    pub active_count: u32,
+    pub reclaim_advise_count: u32,
+}
+
+@repr(.c)
+pub struct StackAcquireOutcome {
+    pub pool: StackPool4,
+    pub handle: StackSlotHandle,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct StackColdTrimSpan {
+    pub trim_addr: usize,
+    pub trim_len_bytes: usize,
+    pub eligible: bool,
+}
+
+@repr(.c)
+pub struct StackReleaseOutcome {
+    pub pool: StackPool4,
+    pub trim_span: StackColdTrimSpan,
+    pub status_code: u8,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn stack_pool_status_code(status: StackPoolStatus) -> u8 {
+    return match status {
+        StackPoolStatus.Ok => builtin.lossy_to[u8](0),
+        StackPoolStatus.InvalidGeometry => builtin.lossy_to[u8](1),
+        StackPoolStatus.PoolExhausted => builtin.lossy_to[u8](2),
+        StackPoolStatus.StaleEpochOrAba => builtin.lossy_to[u8](3),
+        StackPoolStatus.DoubleRelease => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_stack_slot_geometry(
+    alloc_base_addr: usize,
+    guard_pages: usize,
+    usable_bytes_req: usize,
+    page_size: usize,
+) -> StackSlotGeometry {
+    if alloc_base_addr == (builtin.lossy_to[usize](0)) ||
+    guard_pages == (builtin.lossy_to[usize](0)) ||
+    usable_bytes_req == (builtin.lossy_to[usize](0)) ||
+    page_size == (builtin.lossy_to[usize](0)) ||
+    !is_page_aligned(alloc_base_addr, page_size) {
+        return StackSlotGeometry {
+            alloc_base_addr: builtin.lossy_to[usize](0),
+            guard_bytes: builtin.lossy_to[usize](0),
+            usable_stack_bottom: builtin.lossy_to[usize](0),
+            usable_stack_top: builtin.lossy_to[usize](0),
+            total_mapped_bytes: builtin.lossy_to[usize](0),
+            valid: false,
+        }
+    }
+    let guard_bytes = guard_pages * page_size
+    let usable_aligned = round_up_page_size(usable_bytes_req, page_size)
+    let bottom = alloc_base_addr + guard_bytes
+    let raw_top = bottom + usable_aligned
+    let aligned_top = align_stack_down_16(raw_top)
+    if aligned_top <= bottom {
+        return StackSlotGeometry {
+            alloc_base_addr: builtin.lossy_to[usize](0),
+            guard_bytes: builtin.lossy_to[usize](0),
+            usable_stack_bottom: builtin.lossy_to[usize](0),
+            usable_stack_top: builtin.lossy_to[usize](0),
+            total_mapped_bytes: builtin.lossy_to[usize](0),
+            valid: false,
+        }
+    }
+    return StackSlotGeometry {
+        alloc_base_addr: alloc_base_addr,
+        guard_bytes: guard_bytes,
+        usable_stack_bottom: bottom,
+        usable_stack_top: aligned_top,
+        total_mapped_bytes: guard_bytes + usable_aligned,
+        valid: true,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_sysv_stack_slot_context(
+    geom: StackSlotGeometry,
+    entry_fn_addr: u64,
+    arg_opaque: u64,
+    exit_fn_addr: u64,
+) -> CoroContextSysV {
+    return init_sysv_coro_context(geom.usable_stack_top, entry_fn_addr, arg_opaque, exit_fn_addr)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_and_verify_win64_stack_slot_context(
+    geom: StackSlotGeometry,
+    entry_fn_addr: u64,
+    arg_opaque: u64,
+    exit_fn_addr: u64,
+) -> CoroContextWin64 {
+    let ctx = init_win64_coro_context(
+        geom.alloc_base_addr,
+        geom.usable_stack_bottom,
+        geom.usable_stack_top,
+        entry_fn_addr,
+        arg_opaque,
+        exit_fn_addr,
+    )
+    if !verify_win64_tib_bounds(
+        builtin.lossy_to[usize](ctx.tib_dealloc_stack),
+        builtin.lossy_to[usize](ctx.tib_stack_limit),
+        builtin.lossy_to[usize](ctx.tib_stack_base),
+        builtin.lossy_to[usize](ctx.rsp),
+    ) {
+        let mut invalid = ctx
+        invalid.rsp = builtin.lossy_to[u64](0)
+        return invalid
+    }
+    return ctx
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn make_slot_entry(
+    base_addr: usize,
+    guard_bytes: usize,
+    usable_bytes: usize,
+    min_hot_retain_bytes: usize,
+) -> StackSlotEntry {
+    let top = align_stack_down_16(base_addr + guard_bytes + usable_bytes)
+    return StackSlotEntry {
+        alloc_base_addr: base_addr,
+        guard_bytes: guard_bytes,
+        usable_bytes: usable_bytes,
+        min_hot_retain_bytes: min_hot_retain_bytes,
+        lowest_touched_sp: top,
+        slot_epoch: builtin.lossy_to[u64](1),
+        in_use: builtin.lossy_to[u8](0),
+        initialized: if base_addr != (builtin.lossy_to[usize](0)) { builtin.lossy_to[u8](1) } else { builtin.lossy_to[u8](0) },
+        reserved_u16: builtin.lossy_to[u16](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_stack_pool_4(
+    page_size: usize,
+    base0: usize,
+    base1: usize,
+    base2: usize,
+    base3: usize,
+    guard_bytes: usize,
+    usable_bytes: usize,
+    min_hot_retain_bytes: usize,
+) -> StackPool4 {
+    return StackPool4 {
+        page_size_bytes: page_size,
+        s0: make_slot_entry(base0, guard_bytes, usable_bytes, min_hot_retain_bytes),
+        s1: make_slot_entry(base1, guard_bytes, usable_bytes, min_hot_retain_bytes),
+        s2: make_slot_entry(base2, guard_bytes, usable_bytes, min_hot_retain_bytes),
+        s3: make_slot_entry(base3, guard_bytes, usable_bytes, min_hot_retain_bytes),
+        active_count: builtin.lossy_to[u32](0),
+        reclaim_advise_count: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn get_pool_slot(pool: StackPool4, idx: u32) -> StackSlotEntry {
+    if idx == (builtin.lossy_to[u32](0)) { return pool.s0 }
+    if idx == (builtin.lossy_to[u32](1)) { return pool.s1 }
+    if idx == (builtin.lossy_to[u32](2)) { return pool.s2 }
+    return pool.s3
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn set_pool_slot(pool: StackPool4, idx: u32, slot: StackSlotEntry) -> StackPool4 {
+    let mut next = pool
+    if idx == (builtin.lossy_to[u32](0)) {
+        next.s0 = slot
+    } else if idx == (builtin.lossy_to[u32](1)) {
+        next.s1 = slot
+    } else if idx == (builtin.lossy_to[u32](2)) {
+        next.s2 = slot
+    } else {
+        next.s3 = slot
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pool_acquire_stack_slot(pool: StackPool4) -> StackAcquireOutcome {
+    let mut idx: u32 = builtin.lossy_to[u32](0)
+    while idx < (builtin.lossy_to[u32](4)) {
+        let mut s = get_pool_slot(pool, idx)
+        if s.initialized != (builtin.lossy_to[u8](0)) && s.in_use == (builtin.lossy_to[u8](0)) {
+            s.in_use = builtin.lossy_to[u8](1)
+            let bottom = s.alloc_base_addr + s.guard_bytes
+            let top = align_stack_down_16(bottom + s.usable_bytes)
+            s.lowest_touched_sp = top
+            let mut next = set_pool_slot(pool, idx, s)
+            next.active_count = next.active_count + (builtin.lossy_to[u32](1))
+            let handle = StackSlotHandle {
+                slot_index: idx,
+                reserved_u32: builtin.lossy_to[u32](0),
+                slot_epoch: s.slot_epoch,
+                usable_bottom: bottom,
+                usable_top: top,
+            }
+            return StackAcquireOutcome {
+                pool: next,
+                handle: handle,
+                status_code: stack_pool_status_code(StackPoolStatus.Ok),
+            }
+        }
+        idx = idx + (builtin.lossy_to[u32](1))
+    }
+    return StackAcquireOutcome {
+        pool: pool,
+        handle: StackSlotHandle {
+            slot_index: builtin.lossy_to[u32](0),
+            reserved_u32: builtin.lossy_to[u32](0),
+            slot_epoch: builtin.lossy_to[u64](0),
+            usable_bottom: builtin.lossy_to[usize](0),
+            usable_top: builtin.lossy_to[usize](0),
+        },
+        status_code: stack_pool_status_code(StackPoolStatus.PoolExhausted),
+    }
+}
+
+// Downward-growing stack: `observed_min_sp` between `[usable_bottom, usable_top - min_hot_retain]`
+// leaves cold dirty pages in `[page_floor(observed_min_sp), page_floor(usable_top - min_hot_retain))`
+// eligible for `MADV_DONTNEED` / `MEM_DECOMMIT` while keeping top hot frames resident.
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_stack_cold_trim_span(
+    slot: StackSlotEntry,
+    observed_min_sp: usize,
+    page_size: usize,
+) -> StackColdTrimSpan {
+    if page_size == (builtin.lossy_to[usize](0)) || slot.initialized == (builtin.lossy_to[u8](0)) {
+        return StackColdTrimSpan {
+            trim_addr: builtin.lossy_to[usize](0),
+            trim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    let bottom = slot.alloc_base_addr + slot.guard_bytes
+    let top = align_stack_down_16(bottom + slot.usable_bytes)
+    if observed_min_sp < bottom || observed_min_sp >= top {
+        return StackColdTrimSpan {
+            trim_addr: builtin.lossy_to[usize](0),
+            trim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    let hot_keep = round_up_page_size(slot.min_hot_retain_bytes, page_size)
+    if hot_keep >= (top - bottom) {
+        return StackColdTrimSpan {
+            trim_addr: builtin.lossy_to[usize](0),
+            trim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    let hot_boundary = top - hot_keep
+    let dirty_floor = observed_min_sp - (observed_min_sp % page_size)
+    let trim_start = if dirty_floor < bottom { bottom } else { dirty_floor }
+    let trim_end = hot_boundary - (hot_boundary % page_size)
+    if trim_end <= trim_start {
+        return StackColdTrimSpan {
+            trim_addr: builtin.lossy_to[usize](0),
+            trim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    return StackColdTrimSpan {
+        trim_addr: trim_start,
+        trim_len_bytes: trim_end - trim_start,
+        eligible: true,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pool_release_stack_slot(
+    pool: StackPool4,
+    handle: StackSlotHandle,
+    observed_min_sp: usize,
+) -> StackReleaseOutcome {
+    if handle.slot_index >= (builtin.lossy_to[u32](4)) {
+        return StackReleaseOutcome {
+            pool: pool,
+            trim_span: StackColdTrimSpan {
+                trim_addr: builtin.lossy_to[usize](0),
+                trim_len_bytes: builtin.lossy_to[usize](0),
+                eligible: false,
+            },
+            status_code: stack_pool_status_code(StackPoolStatus.InvalidGeometry),
+        }
+    }
+    let mut s = get_pool_slot(pool, handle.slot_index)
+    if s.slot_epoch != handle.slot_epoch {
+        return StackReleaseOutcome {
+            pool: pool,
+            trim_span: StackColdTrimSpan {
+                trim_addr: builtin.lossy_to[usize](0),
+                trim_len_bytes: builtin.lossy_to[usize](0),
+                eligible: false,
+            },
+            status_code: stack_pool_status_code(StackPoolStatus.StaleEpochOrAba),
+        }
+    }
+    if s.in_use == (builtin.lossy_to[u8](0)) {
+        return StackReleaseOutcome {
+            pool: pool,
+            trim_span: StackColdTrimSpan {
+                trim_addr: builtin.lossy_to[usize](0),
+                trim_len_bytes: builtin.lossy_to[usize](0),
+                eligible: false,
+            },
+            status_code: stack_pool_status_code(StackPoolStatus.DoubleRelease),
+        }
+    }
+
+    let trim = compute_stack_cold_trim_span(s, observed_min_sp, pool.page_size_bytes)
+    s.in_use = builtin.lossy_to[u8](0)
+    s.slot_epoch = s.slot_epoch + (builtin.lossy_to[u64](1))
+    s.lowest_touched_sp = align_stack_down_16(s.alloc_base_addr + s.guard_bytes + s.usable_bytes)
+    let mut next = set_pool_slot(pool, handle.slot_index, s)
+    if next.active_count > (builtin.lossy_to[u32](0)) {
+        next.active_count = next.active_count - (builtin.lossy_to[u32](1))
+    }
+    if trim.eligible {
+        next.reclaim_advise_count = next.reclaim_advise_count + (builtin.lossy_to[u32](1))
+    }
+    return StackReleaseOutcome {
+        pool: next,
+        trim_span: trim,
+        status_code: stack_pool_status_code(StackPoolStatus.Ok),
+    }
+}
+
+@no_alloc
+@no_suspend
+@io
+pub fn reclaim_cold_stack_pages(
+    os: HostOsKind,
+    arm64: bool,
+    span: StackColdTrimSpan,
+    page_size: usize,
+) -> SysResult {
+    if !span.eligible || span.trim_len_bytes == (builtin.lossy_to[usize](0)) {
+        return sys_ok(0)
+    }
+    match os {
+        .Windows => {
+            return win_virtual_decommit(span.trim_addr, span.trim_len_bytes)
+        }
+        .Linux => {
+            return sys_madvise_dontneed(os, arm64, span.trim_addr, span.trim_len_bytes, page_size)
+        }
+        .MacOs => {
+            return sys_madvise_dontneed(os, arm64, span.trim_addr, span.trim_len_bytes, page_size)
+        }
+        _ => {
+            return sys_ok(0)
+        }
+    }
+}

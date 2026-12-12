@@ -19,15 +19,40 @@ fn verify_bad(body: String, prefix: String) -> void {
     assert_msg(str_starts_with(result.message, prefix), result.message)
 }
 
+fn check_cleanup_node_binding() {
+    let header = "KIR 2\nEXT keel_cleanup_push void i64 i32 i64 i64\nEXT keel_cleanup_pop void i64\n" +
+        "FN paired void original:i64 replacement:i64\n"
+    let register = "LET node i64 (var original)\n" +
+        "EXPR (call keel_cleanup_push (var node) (scalar i32 0) (int 0) (int 0))\n"
+    let push = header + register
+    let pop = "EXPR (call keel_cleanup_pop (var node))\n"
+    let assign = "SET (var node) (var replacement)\n"
+    let end = "RET\nENDFN\n"
+    let valid = kir_verify_stage(push + pop + assign + end, "cleanup.kova", KIR_VERIFY_CLEANUP)
+    assert_msg(valid.valid, valid.message)
+    let shadow = "EXPR (with_expr void none (block (let node i64 (var replacement)) (set (var node) (var original))))\n"
+    let distinct = kir_verify_stage(push + shadow + pop + end, "cleanup.kova", KIR_VERIFY_CLEANUP)
+    assert_msg(distinct.valid, distinct.message)
+    let nested = "EXPR (with_expr void none (block (set (var node) (var replacement))))\n"
+    for write in [assign, nested, "UPDATE += (var node) (int 1)\n"] {
+        let invalid = kir_verify_stage(push + write + pop + end, "cleanup.kova", KIR_VERIFY_CLEANUP)
+        assert_msg(!invalid.valid, "reassigned cleanup node accepted")
+        assert_msg(str_starts_with(invalid.message, "reassignment of a registered cleanup node"), invalid.message)
+    }
+    let rebound = header + "DEFER\n" + register + "ENDDEFER\nLET node i64 (var replacement)\n" + pop + end
+    let reused = kir_verify_stage(rebound, "cleanup.kova", KIR_VERIFY_CLEANUP)
+    assert_msg(!reused.valid, "cleanup matched a new binding in a reused verifier slot")
+}
+
 fn check_locations() -> void {
     let raw = "KIR 2\n; @file 0 \"x.kova\"\n; @loc 0 2 3\nFN f void\n; @loc 0 2 3\nLET x i64 (int 0)\n; @loc 0 4 5\nEXPR (var x)\n; @loc 0 4 5\nRET\nENDFN\n"
     let expected = "KIR 2\n; @file 0 \"x.kova\"\n; @loc 0 2 3\nFN f void\nLET x i64 (int 0)\n; @loc 0 4 5\nEXPR (var x)\nRET\nENDFN\n"
-    let normalized = kir_deduplicate_locations(raw)
+    let normalized = kir_deduplicate_locations(raw, false)
     assert_msg(str_eq(normalized, expected), "locations must change only with source position")
-    assert_msg(str_eq(kir_deduplicate_locations(normalized), expected), "location normalization must be idempotent")
+    assert_msg(str_eq(kir_deduplicate_locations(normalized, false), expected), "location normalization must be idempotent")
     verify_ok(normalized)
     let pub = "; @loc 0 2 3 pub\n; @loc 0 2 3\n; @loc 0 2 3\n"
-    assert_msg(str_eq(kir_deduplicate_locations(pub), "; @loc 0 2 3 pub\n; @loc 0 2 3\n"), "public function marker must survive")
+    assert_msg(str_eq(kir_deduplicate_locations(pub, false), "; @loc 0 2 3 pub\n; @loc 0 2 3\n"), "public function marker must survive")
 }
 
 fn check_hir_synthetic_locations() -> void {
@@ -127,6 +152,12 @@ fn check_kir_post_emit() -> void {
     verify_bad("FN f void\nDEFER\nRET\nENDDEFER\nENDFN\n", "return exits")
     verify_ok("KIR 2\nFN f i64\nWHILE (bool 1)\nIF (bool 1)\nRET (int 3)\nENDIF\nENDWHILE\nENDFN\n")
     verify_ok("KIR 2\nFN f i64\nWHILE (bool 1)\nWHILE (bool 1)\nBREAK\nENDWHILE\nENDWHILE\nENDFN\n")
+    verify_ok("KIR 2\nFN f i64\nWHILE (bool 1)\nEXPR (with_expr void none (block (while (bool 1) (block (break)))))\nENDWHILE\nENDFN\n")
+    verify_bad("FN f i64\nWHILE (bool 1)\nEXPR (with_expr void none (block (while (with_expr bool none (block (break))) (block))))\nENDWHILE\nENDFN\n", "non-void")
+    verify_bad("FN f i64\nWHILE (bool 1)\nEXPR (with_expr void none (block (for i (int 0) (with_expr i64 none (block (break))) false (block))))\nENDWHILE\nENDFN\n", "non-void")
+    verify_ok("KIR 2\nFN f i64 retry:bool\nEXPR (with_expr void none (block (while (bool 1) (block (if (var retry) (block (continue))) (ret (int 42))))))\nENDFN\n")
+    verify_bad("FN f i64 retry:bool\nEXPR (with_expr void none (block (while (bool 1) (block (if (var retry) (block (break))) (ret (int 42))))))\nENDFN\n", "non-void")
+    verify_bad("FN f i64 retry:bool\nEXPR (with_expr void none (block (while (var retry) (block (ret (int 42))))))\nENDFN\n", "non-void")
     verify_ok("KIR 2\nFN f void\nEXPR (ifexpr void (bool 0) (block (bool 1)) (block (void)))\nRET\nENDFN\n")
     verify_bad("FN f i64\nWHILE (bool 1)\nBREAK\nENDWHILE\nENDFN\n", "non-void")
     verify_bad("FN f i64\nLET x i64 (int 1)\nENDFN\n", "non-void")
@@ -146,6 +177,7 @@ fn check_kir_post_emit() -> void {
     check_hir_synthetic_locations()
     check_inferred_expression_types()
     check_conditional_expression_types()
+    check_cleanup_node_binding()
     let st = st_new(false)
     write_state_cell(st.json_diagnostics, 1)
     assert_msg(!kir_verify_report(st, "KIR 2\nFN f i64\nRET\nENDFN\n", "fallback.kova"), "ICE must fail closed")

@@ -1,18 +1,24 @@
-//! Timers backed by the native reactor and a bounded blocking-work pool.
+//! Reactor timers and block-oriented byte I/O.
 
 package std.io
+
+import transfer
 
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, ByteBuffer}
+import std.net.{TcpStream}
+import std.tls.{TlsStream}
 
 @no_suspend
 extern "C" fn keel_eprintln(message: String) -> void
 extern "C" fn keel_io_reactor_create() -> i64
 extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
 extern "C" fn keel_io_reactor_destroy(reactor: i64) -> void
-extern "C" fn keel_io_offload_create(workers: i64, capacity: i64) -> i64
-extern "C" fn keel_io_offload_destroy(pool: i64) -> void
+extern "C" fn keel_tcp_recv_bytes(fd: i64, address: i64, count: i64, peek: i32) -> i64
+extern "C" fn keel_tls_read(handle: i64, output: *mut u8, count: i64, deadline: u64) -> i64
+@no_suspend
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
 
 /// Write a message followed by a newline to standard error.
 @no_suspend
@@ -38,11 +44,14 @@ pub struct Reactor {
 }
 
 impl Reactor {
-    pub fn create() -> Reactor {
+    pub fn new() -> Reactor {
         let handle = unsafe { keel_io_reactor_create() }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return Reactor { handle: OpaqueHandle[ReactorTag].from_raw(handle) }
     }
+
+    @doc(hidden)
+    pub fn create() -> Reactor { return Reactor.new() }
 
     // An earlier task deadline cuts the sleep short.
     pub fn sleep_ns(self, ns: i64) -> Result[void, IoErr] {
@@ -60,25 +69,6 @@ impl Reactor {
     // Exclude new calls while destroying the reactor.
     pub fn destroy(self) -> void {
         unsafe { keel_io_reactor_destroy(self.handle.raw()) }
-    }
-}
-
-struct OffloadPoolTag {}
-
-pub struct OffloadPool {
-    handle: OpaqueHandle[OffloadPoolTag],
-}
-
-impl OffloadPool {
-    // Both dimensions must be positive. Capacity counts queued jobs.
-    pub fn create(workers: i64, capacity: i64) -> OffloadPool {
-        let handle = unsafe { keel_io_offload_create(workers, capacity) }
-        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return OffloadPool { handle: OpaqueHandle[OffloadPoolTag].from_raw(handle) }
-    }
-
-    pub fn destroy(self) -> void {
-        unsafe { keel_io_offload_destroy(self.handle.raw()) }
     }
 }
 
@@ -101,15 +91,78 @@ pub trait Writer {
     fn flush(mut self) -> Result[void, IoErr]
 }
 
+fn io_address(buffer: Bytes) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+}
+
+fn io_append(dst: Bytes, src: Bytes, start: i64, count: i64) -> Result[void, IoErr] {
+    let end = dst.len()
+    dst.reserve(count) catch { return Err(IoErr.Other) }
+    unsafe {
+        let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)),
+            ptr.from_addr[*const u8](builtin.addr(src.as_mut_ptr()) + builtin.lossy_to[usize](start)),
+            builtin.lossy_to[usize](count))
+    }
+    dst.set_len(end + count)
+    return Ok(void)
+}
+
+impl Reader for TcpStream {
+    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
+        if max_bytes == 0 { return Ok(0) }
+        let end = dst.len()
+        dst.reserve(max_bytes) catch { return Err(IoErr.Other) }
+        let count = unsafe { keel_tcp_recv_bytes(self.fd, io_address(dst) + end, max_bytes, 0) }
+        if count < 0 { return Err(IoErr.Other) }
+        dst.set_len(end + count)
+        return Ok(count)
+    }
+}
+
+impl Writer for TcpStream {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+        return Ok(self.send_bytes(src) catch { return Err(IoErr.Other) })
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+impl Reader for TlsStream {
+    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
+        if max_bytes == 0 { return Ok(0) }
+        let end = dst.len()
+        dst.reserve(max_bytes) catch { return Err(IoErr.Other) }
+        let count = unsafe { keel_tls_read(self.runtime_handle(), ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)), max_bytes, 0) }
+        if count < 0 {
+            return Err(match count { -6 => IoErr.Canceled, -7 => IoErr.TimedOut, _ => IoErr.Other })
+        }
+        dst.set_len(end + count)
+        return Ok(count)
+    }
+}
+
+impl Writer for TlsStream {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+        return Ok(self.send_bytes(src) catch { return Err(IoErr.Other) })
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
 pub struct MemoryReader {
     data: ByteBuffer,
     cursor: i64,
 }
 
 impl MemoryReader {
-    pub fn create(data: ByteBuffer) -> MemoryReader {
+    pub fn new(data: ByteBuffer) -> MemoryReader {
         return MemoryReader { data: data, cursor: 0 }
     }
+
+    @doc(hidden)
+    pub fn create(data: ByteBuffer) -> MemoryReader { return MemoryReader.new(data) }
 
     pub fn from_str(text: String) -> Result[MemoryReader, IoErr] {
         let data = Bytes.from_str(text) catch { return Err(IoErr.Other) }
@@ -143,12 +196,7 @@ impl Reader for MemoryReader {
         if count == 0 {
             return Ok(0)
         }
-        let chunk = self.data.slice(
-            self.cursor,
-            self.cursor + count,
-        ) catch { return Err(IoErr.Other) }
-        defer chunk.destroy()
-        dst.append_bytes(chunk) catch { return Err(IoErr.Other) }
+        try io_append(dst, self.data, self.cursor, count)
         self.cursor += count
         return Ok(count)
     }
@@ -159,9 +207,12 @@ pub struct MemoryWriter {
 }
 
 impl MemoryWriter {
-    pub fn create() -> MemoryWriter {
+    pub fn new() -> MemoryWriter {
         return MemoryWriter { data: io_allocate_buffer(0) }
     }
+
+    @doc(hidden)
+    pub fn create() -> MemoryWriter { return MemoryWriter.new() }
 
     pub fn len(self) -> i64 {
         return self.data.len()
@@ -202,12 +253,15 @@ pub struct LimitedReader[R] {
 }
 
 impl[R: Reader] LimitedReader[R] {
-    pub fn create(inner: R, limit: i64) -> LimitedReader[R] {
+    pub fn new(inner: R, limit: i64) -> LimitedReader[R] {
         return LimitedReader[R] {
             inner: inner,
             remaining_bytes: if limit < 0 { 0 } else { limit },
         }
     }
+
+    @doc(hidden)
+    pub fn create(inner: R, limit: i64) -> LimitedReader[R] { return LimitedReader[R].new(inner, limit) }
 
     pub fn remaining(self) -> i64 {
         return self.remaining_bytes
@@ -231,6 +285,8 @@ impl[R: Reader] Reader for LimitedReader[R] {
     }
 }
 
+/// Buffered adapter for copyable Reader values. For an owned unique File use
+/// std.fs.BufFileReader, which also consumes or returns the file on teardown.
 pub struct BufReader[R] {
     inner: R,
     buffer: ByteBuffer,
@@ -240,7 +296,7 @@ pub struct BufReader[R] {
 }
 
 impl[R: Reader] BufReader[R] {
-    pub fn create(inner: R, cap: i64) -> BufReader[R] {
+    pub fn new(inner: R, cap: i64) -> BufReader[R] {
         let capacity = if cap <= 0 { 1 } else { cap }
         return BufReader[R] {
             inner: inner,
@@ -250,6 +306,9 @@ impl[R: Reader] BufReader[R] {
             capacity: capacity,
         }
     }
+
+    @doc(hidden)
+    pub fn create(inner: R, cap: i64) -> BufReader[R] { return BufReader[R].new(inner, cap) }
 
     fn refill(mut self) -> Result[i64, IoErr] {
         self.buffer.clear()
@@ -279,37 +338,37 @@ impl[R: Reader] BufReader[R] {
             return Err(IoErr.InvalidInput)
         }
         let out = io_allocate_buffer(if max_len < 128 { max_len } else { 128 })
-        let mut saw_data = false
-        while true {
-            match self.read_byte() {
-                Ok(Some(byte)) => {
-                    if out.len() >= max_len {
-                        out.destroy()
-                        return Err(IoErr.BufferFull)
-                    }
-                    out.push_byte(byte) catch {
-                        out.destroy()
-                        return Err(IoErr.Other)
-                    }
-                    saw_data = true
-                    if byte == delim {
-                        break
-                    }
-                },
-                Ok(None) => {
-                    if !saw_data {
-                        out.destroy()
-                        return Ok(None)
-                    }
-                    break
-                },
-                Err(err) => {
-                    out.destroy()
-                    return Err(err)
-                },
-            }
+        let result = self.read_until_into(out, delim, max_len) catch error {
+            out.destroy()
+            return Err(error)
+        }
+        if !result {
+            out.destroy()
+            return Ok(None)
         }
         return Ok(Some(out))
+    }
+
+    fn read_until_into(mut self, out: Bytes, delim: u8, max_len: i64) -> Result[bool, IoErr] {
+        while true {
+            if self.position == self.filled && try self.refill() == 0 {
+                return Ok(out.len() != 0)
+            }
+            let end = self.buffer.index_of_byte(delim, self.position)
+            let count = (end ?? (self.filled - 1)) + 1 - self.position
+            let space = max_len - out.len()
+            let copied = if count < space { count } else { space }
+            if copied > 0 {
+                try io_append(out, self.buffer, self.position, copied)
+                self.position += copied
+            }
+            if copied < count {
+                self.position += 1
+                return Err(IoErr.BufferFull)
+            }
+            if end != None { return Ok(true) }
+        }
+        return Ok(false)
     }
 
     pub fn read_line(mut self, max_len: i64) -> Result[Option[String], IoErr] {
@@ -341,52 +400,32 @@ impl[R: Reader] BufReader[R] {
             return Err(IoErr.InvalidInput)
         }
         let out = io_allocate_buffer(n)
-        let mut index = 0
-        while index < n {
-            match self.read_byte() {
-                Ok(Some(byte)) => {
-                    out.push_byte(byte) catch {
-                        out.destroy()
-                        return Err(IoErr.Other)
-                    }
-                },
-                Ok(None) => {
-                    out.destroy()
-                    return Err(IoErr.UnexpectedEof)
-                },
-                Err(err) => {
-                    out.destroy()
-                    return Err(err)
-                },
-            }
-            index += 1
+        self.read_up_to(out, n) catch error {
+            out.destroy()
+            return Err(error)
+        }
+        if out.len() != n {
+            out.destroy()
+            return Err(IoErr.UnexpectedEof)
         }
         return Ok(out)
     }
 
     pub fn read_all(mut self, max_bytes: i64) -> Result[ByteBuffer, IoErr] {
-        if max_bytes < 0 {
-            return Err(IoErr.InvalidInput)
-        }
+        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
         let out = io_allocate_buffer(if max_bytes < 1024 { max_bytes } else { 1024 })
-        while out.len() < max_bytes {
-            match self.read_byte() {
-                Ok(Some(byte)) => {
-                    out.push_byte(byte) catch {
-                        out.destroy()
-                        return Err(IoErr.Other)
-                    }
-                },
-                Ok(None) => {
-                    break
-                },
-                Err(err) => {
-                    out.destroy()
-                    return Err(err)
-                },
-            }
+        self.read_up_to(out, max_bytes) catch error {
+            out.destroy()
+            return Err(error)
         }
         return Ok(out)
+    }
+
+    fn read_up_to(mut self, out: Bytes, limit: i64) -> Result[void, IoErr] {
+        while out.len() < limit {
+            if try self.read(out, limit - out.len()) == 0 { break }
+        }
+        return Ok(void)
     }
 
     pub fn destroy(self) -> void {
@@ -410,17 +449,14 @@ impl[R: Reader] Reader for BufReader[R] {
         }
         let available = self.filled - self.position
         let count = if max_bytes < available { max_bytes } else { available }
-        let chunk = self.buffer.slice(
-            self.position,
-            self.position + count,
-        ) catch { return Err(IoErr.Other) }
-        defer chunk.destroy()
-        dst.append_bytes(chunk) catch { return Err(IoErr.Other) }
+        try io_append(dst, self.buffer, self.position, count)
         self.position += count
         return Ok(count)
     }
 }
 
+/// Buffered adapter for copyable Writer values. For an owned unique File use
+/// std.fs.BufFileWriter, which also consumes or returns the file on teardown.
 pub struct BufWriter[W] {
     inner: W,
     buffer: ByteBuffer,
@@ -428,7 +464,7 @@ pub struct BufWriter[W] {
 }
 
 impl[W: Writer] BufWriter[W] {
-    pub fn create(inner: W, cap: i64) -> BufWriter[W] {
+    pub fn new(inner: W, cap: i64) -> BufWriter[W] {
         let capacity = if cap <= 0 { 1 } else { cap }
         return BufWriter[W] {
             inner: inner,
@@ -436,6 +472,9 @@ impl[W: Writer] BufWriter[W] {
             capacity: capacity,
         }
     }
+
+    @doc(hidden)
+    pub fn create(inner: W, cap: i64) -> BufWriter[W] { return BufWriter[W].new(inner, cap) }
 
     pub fn buffered(self) -> i64 {
         return self.buffer.len()
@@ -459,8 +498,15 @@ impl[W: Writer] BufWriter[W] {
     }
 
     pub fn destroy(mut self) -> void {
-        self.flush() catch {}
+        self.finish() catch {}
+    }
+
+    /// Flush and free the buffer even on error. The caller still owns the inner
+    /// writer. Inspect this result when discarding flush errors is unacceptable.
+    pub fn finish(mut self) -> Result[void, IoErr] {
+        let result = self.flush()
         self.buffer.destroy()
+        return result
     }
 }
 
@@ -474,8 +520,7 @@ fn io_write_fully[W: Writer](mut writer: W, src: ByteBuffer, count: i64) -> Resu
         } else {
             src.slice(offset, count) catch { return Err(IoErr.Other) }
         }
-        let mut sink = writer
-        let written = sink.write_bytes(remaining) catch error {
+        let written = writer.write_bytes(remaining) catch error {
             if offset != 0 { remaining.destroy() }
             return Err(error)
         }
@@ -499,7 +544,7 @@ impl[W: Writer] Writer for BufWriter[W] {
             if self.buffer.len() > 0 {
                 try self.flush()
             }
-            return io_write_fully(self.inner, src, count)
+            return io_write_fully(mut self.inner, src, count)
         }
         if self.buffer.len() + count > self.capacity {
             try self.flush()
@@ -527,8 +572,7 @@ impl[W: Writer] Writer for BufWriter[W] {
                     break
                 }
             }
-            let mut sink = self.inner
-            let written = sink.write_bytes(remaining) catch error {
+            let written = self.inner.write_bytes(remaining) catch error {
                 if offset != 0 { remaining.destroy() }
                 failure = Some(error)
                 break
@@ -561,11 +605,12 @@ impl[W: Writer] Writer for BufWriter[W] {
             Some(error) => { return Err(error) },
             None => {},
         }
-        let mut sink = self.inner
-        return sink.flush()
+        return self.inner.flush()
     }
 }
 
+/// Copy through copyable Reader/Writer views; the caller retains their owners.
+/// Use std.fs.io_copy_files to transfer and close unique File owners instead.
 pub fn io_copy[
     R: Reader,
     W: Writer,
@@ -582,7 +627,7 @@ pub fn io_copy[
         if count == 0 {
             break
         }
-        let _ = try io_write_fully(writer, buffer, count)
+        let _ = try io_write_fully(mut writer, buffer, count)
         total += count
     }
     try writer.flush()
@@ -607,7 +652,7 @@ pub fn io_copy_n[
         if count == 0 {
             break
         }
-        let _ = try io_write_fully(writer, buffer, count)
+        let _ = try io_write_fully(mut writer, buffer, count)
         total += count
         remaining -= count
     }

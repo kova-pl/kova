@@ -128,11 +128,13 @@ fn parse_field(st: CompilerState, base: String) -> String {
         return cursor
     }
     if aggregate_kind(st, ty) == 20 && str_eq(field, "len") {
+        report_syntax_migration(st, pos, "len")
         emit_stmt(st, "EXPR", "expr", " " + base)
         set_last_ty(st, 0)
         return "(int " + i64_text(type_component(st, ty, 1)) + ")"
     }
     if (ty == 1 || aggregate_kind(st, ty) == 18) && str_eq(field, "len") {
+        report_syntax_migration(st, pos, "len")
         set_last_ty(st, 0)
         return slice_expression(st, ty, "SLICE_LEN", " " + base)
     }
@@ -164,7 +166,8 @@ fn parse_field(st: CompilerState, base: String) -> String {
         let _type = ivec_push(projection, member)
         write_state_cell(st.projection_place, projection)
     }
-    return "(field " + base + " " + field + " " + i64_text(index) + ")"
+    let projected = "(field " + base + " " + field + " " + i64_text(index) + ")"
+    return hir_frontend_field(st, projected, get_last_ty(st), base, field, index)
 }
 
 fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
@@ -177,28 +180,24 @@ fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
 }
 
 fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
-    if str_eq(name, "len") {
-        if !parse_no_argument_method(st, pos, name) {
-            set_last_ty(st, -1)
-            return "(int 0)"
-        }
-        set_last_ty(st, 0)
-        if aggregate_kind(st, ty) == 20 {
-            return "(int " + i64_text(type_component(st, ty, 1)) + ")"
-        }
-        return slice_expression(st, ty, "SLICE_LEN", " " + receiver)
+    let empty = str_eq(name, "is_empty")
+    if !empty && !str_eq(name, "len") { return "" }
+    if !parse_no_argument_method(st, pos, name) {
+        set_last_ty(st, -1)
+        return if empty { "(bool 0)" } else { "(int 0)" }
     }
-    if str_eq(name, "is_empty") {
-        if !parse_no_argument_method(st, pos, name) {
-            set_last_ty(st, -1)
-            return "(bool 0)"
-        }
-        set_last_ty(st, 2)
-        let mut length: String = "(int " + i64_text(type_component(st, ty, 1)) + ")"
-        if aggregate_kind(st, ty) != 20 { length = slice_expression(st, ty, "SLICE_LEN", " " + receiver) }
-        return "(bin == " + length + " (int 0))"
+    let result_ty = if empty { 2 } else { 0 }
+    set_last_ty(st, result_ty)
+    if aggregate_kind(st, ty) == 20 {
+        let count = type_component(st, ty, 1)
+        let result = if empty { if count == 0 { "(bool 1)" } else { "(bool 0)" } }
+            else { "(int " + i64_text(count) + ")" }
+        // Keep evaluation here, including when the query is in a lazy branch.
+        return "(with_expr " + ty_to_kir(st, result_ty) + " (mem none) " +
+            kir_block(" (expr " + receiver + ")", result) + ")"
     }
-    return ""
+    let length = slice_expression(st, ty, "SLICE_LEN", " " + receiver)
+    return if empty { "(bin == " + length + " (int 0))" } else { length }
 }
 
 fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
@@ -208,7 +207,8 @@ fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, n
     let id: i64 = lookup_fn(st, target)
     if id >= 0 { return id }
     if aggregate_arguments(st, owner) != 0 {
-        let template: i64 = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
+        let declaration = ivec_get(aggregate_entry(st, owner), 0)
+        let template: i64 = lookup_function_template(st, impl_template_name(package_declaration_name(st, declaration), name))
         let parameters: i64 = ivec_get(template, 1)
         if template != 0 && ivec_len(parameters) == ivec_get(template, 5) {
             let args: i64 = empty_type_arguments(parameters)
@@ -231,7 +231,7 @@ fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String,
     let flags: i64 = ivec_get(st.fn_flags, id)
     check_named_type_access(st, pos, owner)
     check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
-    check_call_effects(st, pos, name, declared_effect_mask(flags))
+    check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
     warn_deprecated_call(st, pos, id, name)
     return true
 }
@@ -292,6 +292,7 @@ fn receiver_binding_name(value: String) -> String {
 
 fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String, receiver: i64) {
     let binding = operand_binding(st, value, true)
+    lint_flow_binding_event(st, LINT_FLOW_WRITE, binding, pos)
     let qualifier = managed_ref_kind(st, receiver)
     let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, var_type(st, binding)) }
     if binding >= 0 && modal_binding_downgraded(st, binding) && modal_contains_writable(st, var_type(st, binding)) {
@@ -359,6 +360,7 @@ fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) 
     if writing && !raw_pointer_mutable(st, pointer) {
         report_error_at(st, pos, "E0203", "cannot write through a read-only raw pointer")
     }
+    note_body_effect(st, pos, "raw memory access", BODY_EFFECT_IMPURE)
     set_last_ty(st, element)
     return "(un * " + operand + ")"
 }
@@ -388,7 +390,7 @@ fn begin_if_pattern(st: CompilerState, bindings: i64, selector: String, pos: i64
     let previous = begin_capture(st)
     let moved: bool = register_pattern_bindings(st, bindings)
     if moved { flow_value_use(st, pos, source, ty, 2) }
-    activate_pattern_bindings(st, bindings, base, false)
+    activate_pattern_bindings(st, bindings, base, false, true)
     emit_pattern_bindings(st, bindings, selector)
     return end_capture(st, previous)
 }
@@ -409,10 +411,15 @@ fn tuple_binding_start(st: CompilerState) -> bool {
     let mut offset: i64 = 1
     let mut count: i64 = 0
     while true {
-        if peek_kind_at(st, offset) == 1 && str_eq(token_text(st, cur_pos(st) + offset), "mut") {
-            offset += 1
+        if peek_kind_at(st, offset) == 1 {
+            let mode = token_text(st, cur_pos(st) + offset)
+            if mode == "mut" || mode == "move" { offset += 1 }
         }
         if peek_kind_at(st, offset) != 1 { return false }
+        let pos = cur_pos(st) + offset
+        let name = token_text(st, pos)
+        if name == "true" || name == "false" || name == "null" || name == "none" || name == "void" ||
+            builtin_pattern_variant(name) || imported_pattern_variant(st, pos) >= 0 { return false }
         offset += 1
         count += 1
         if peek_kind_at(st, offset) == 44 {
@@ -447,11 +454,12 @@ fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subjec
 fn emit_loop_binding(st: CompilerState, pos: i64, ty: i64, value: String) {
     if str_eq(token_text(st, pos), "_") {
         check_discard(st, pos, value, ty)
-        emit_stmt(st, "EXPR", "expr", " " + value)
+        hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
         return
     }
     let name: String = flow_reg_var(st, pos, ty, 0)
-    emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + value)
+    let kind = ty_to_kir(st, ty)
+    hir_frontend_statement(st, "LET", "let", " " + name + " " + kind + " " + value, name, kind, "", "", value)
 }
 
 fn emit_container_bindings(st: CompilerState, first: i64, second: i64, ty: i64, value: String) {
@@ -459,34 +467,13 @@ fn emit_container_bindings(st: CompilerState, first: i64, second: i64, ty: i64, 
         emit_loop_binding(st, first, ty, value)
         return
     }
-    let tuple: bool = aggregate_kind(st, ty) == 22
-    let fields: i64 = member_names(st, ty)
-    if !tuple && (!is_struct_type(st, ty) || svec_len(fields) != 2) {
-        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple or two-field struct")
+    if aggregate_kind(st, ty) != AGG_TUPLE || ivec_len(member_types(st, ty)) != 2 {
+        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple")
         return
     }
     let item: String = temporary_value(st, ty, value)
-    let mut names: i64 = fields
-    if tuple {
-        names = svec_new()
-        let _first: i64 = svec_push(names, "_0")
-        let _second: i64 = svec_push(names, "_1")
-    } else {
-        check_named_type_access(st, first, ty)
-    }
-    let mut i: i64 = 0
-    while i < 2 {
-        let field: String = svec_get(names, i)
-        let entry: i64 = aggregate_entry(st, ty)
-        if !tuple && !same_package(st, token_package(st, first), token_package(st, ivec_get(entry, 0))) &&
-            !has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16) {
-            report_error_at(st, first, "E0212", "cannot destructure private field `" + field + "`")
-        }
-        let mut binding: i64 = first
-        if i == 1 { binding = second }
-        emit_loop_binding(st, binding, type_component(st, ty, i), pattern_field(item, field, i))
-        i += 1
-    }
+    emit_loop_binding(st, first, type_component(st, ty, 0), pattern_field(item, "_0", 0))
+    emit_loop_binding(st, second, type_component(st, ty, 1), pattern_field(item, "_1", 1))
 }
 
 fn assignment_operator(kind: i64) -> i64 {
@@ -539,9 +526,10 @@ fn assignment_kind(st: CompilerState) -> i64 {
 }
 
 fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
-    check_must_use(st, pos, value, ty)
-    let callee: i64 = lookup_fn(st, kir_direct_target(value))
-    if aggregate_kind(st, ty) == 5 || (callee >= 0 && function_annotation(st, callee, "must_use") != 0) {
+    let annotation = must_use_annotation(st, value, ty)
+    check_must_use(st, pos, annotation)
+    let policy = effective_policy(st, pos, "must_use")
+    if (annotation != 0 || aggregate_kind(st, ty) == 5) && policy < POLICY_DENY && policy != POLICY_EXPECT {
         record_must_use_site(st, pos)
     }
     if aggregate_kind(st, ty) == 5 {
@@ -645,6 +633,13 @@ fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
 }
 
 fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64, args: i64, owner: i64) -> i64 {
+    if let Some(arena) = st.contract_declaration_arena {
+        let mut declaration = st
+        declaration.contract_declaration_arena = None
+        return with (mem: arena) {
+            specialize_function(declaration, pos, name + "", template, copy_number_row(args), owner)
+        }
+    }
     let parameters: i64 = ivec_get(template, 1)
     if ivec_len(parameters) != ivec_len(args) {
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" + name + "`")

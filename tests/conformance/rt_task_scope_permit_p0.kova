@@ -1,0 +1,252 @@
+package tests.conformance.rt_task_scope_permit_p0
+
+import std.io.{Reactor}
+import std.sync.{Channel, Completion}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteReservation}
+import std.sync.permit_pool.{PermitLease, PermitPool}
+import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, cancel_current, is_canceled, monotonic_now_ns, scope, with_cancel_shield}
+
+extern "C" fn keel_task_current_exec() -> *mut void
+extern "C" fn keel_exec_freeze_pin_depth(task: *mut void) -> i32
+
+@test("structured scope retains the parent pin until a shielded child exits")
+fn test_scope_drain() {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let reactor = Reactor.create()
+        defer reactor.destroy()
+        let ready = Completion.create()
+        defer ready.destroy()
+        let access = Completion.create()
+        defer access.destroy()
+        let parent = unsafe { keel_task_current_exec() }
+        let initial_pin = unsafe { keel_exec_freeze_pin_depth(parent) }
+        let deadline = monotonic_now_ns() + 300000000
+        let outcome = scope[i64](manager, deadline, |children| {
+            assert(children.spawn(move || {
+                with_cancel_shield[void](3000, || {
+                    ready.complete()
+                    let wait_ns = deadline - monotonic_now_ns() + 20000000
+                    if wait_ns > 0 { assert(reactor.sleep_ns(wait_ns).is_ok()) }
+                    assert(monotonic_now_ns() >= deadline)
+                    assert(unsafe { keel_exec_freeze_pin_depth(parent) } > initial_pin)
+                    access.complete()
+                })
+            }).is_ok())
+            assert(ready.wait().is_ok())
+            return 7
+        })
+        assert(match outcome { Err(SpawnErr.ShuttingDown) => true, _ => false })
+        assert(manager.active() == 1)
+        assert(access.wait_until(monotonic_now_ns() + 1000000).is_ok())
+        assert_eq(unsafe { keel_exec_freeze_pin_depth(parent) }, initial_pin)
+    }).is_ok())
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert_eq(manager.active(), 0)
+}
+
+fn entry_error() -> Result[void, i64] { return Err(17) }
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    if entry == 0 { return }
+    if entry % 3 == 0 {
+        cancel_current()
+        assert(is_canceled())
+        return
+    }
+    if entry % 3 == 1 && entry_error().is_err() { return }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    assert(reactor.sleep_ns(arg).is_ok())
+}
+
+@test("limiter slots become reusable before any join")
+fn test_limit_reuse() {
+    let manager = LimitMgr.create(TaskMgr.isolated(2, 0), 2)
+    defer manager.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let mut submitted = 0
+    while submitted < 30 {
+        assert(monotonic_now_ns() < deadline)
+        match manager.spawn_entry(submitted + 1, 4000000) {
+            Ok(_) => { submitted += 1 },
+            Err(SpawnErr.Overloaded) => assert(reactor.sleep_ns(500000).is_ok()),
+            Err(_) => assert(false),
+        }
+    }
+    while manager.active_count() != 0 {
+        assert(monotonic_now_ns() < deadline)
+        assert(reactor.sleep_ns(500000).is_ok())
+    }
+    assert_eq(manager.admitted_count(), 30)
+    assert(manager.join_all(deadline))
+}
+
+fn take_lease(pool: PermitPool) -> Result[PermitLease, i64] {
+    let acquired = pool.try_acquire(3)
+    let lease = acquired catch { return Err(1) }
+    return Ok(move lease)
+}
+
+fn quota_exit(channel: ByteBoundedChannel[i64], pool: PermitPool, mode: i64) -> Result[void, i64] {
+    let reservation = channel.try_reserve_bytes(32) catch { return Err(2) }
+    let lease = take_lease(pool) catch error {
+        reservation.destroy()
+        return Err(error)
+    }
+    if mode == 4 {
+        let bytes = reservation.release() catch { lease.destroy(); return Err(5) }
+        let permits = lease.release(0) catch { return Err(6) }
+        assert_eq(bytes, 0)
+        assert_eq(permits, 3)
+        return Ok(void)
+    }
+    defer reservation.destroy()
+    defer lease.destroy()
+    assert_eq(channel.snapshot().reserved_bytes, 32)
+    assert_eq(pool.snapshot().available_permits, 0)
+    if mode == 0 { return Ok(void) }
+    if mode == 1 { return Err(3) }
+    if mode == 2 {
+        try entry_error()
+        return Ok(void)
+    }
+    if mode == 3 {
+        let empty = Channel.create(1)
+        defer empty.destroy()
+        cancel_current()
+        let _value = empty.recv() catch { return Err(4) }
+        return Ok(void)
+    }
+    return Ok(void)
+}
+
+fn check_quota(channel: ByteBoundedChannel[i64], pool: PermitPool) {
+    let snapshot = channel.snapshot()
+    assert_eq(snapshot.byte_limit - snapshot.used_bytes - snapshot.reserved_bytes, 32)
+    assert_eq(snapshot.live_reservations, 0)
+    assert_eq(pool.snapshot().available_permits, 3)
+    assert_eq(pool.snapshot().live_leases, 0)
+}
+
+@test("linear byte and permit quota is conserved on every owning exit")
+fn test_quota_cleanup() {
+    let channel = ByteBoundedChannel[i64].create(32)
+    defer channel.destroy()
+    let pool = PermitPool.create(1403, 3)
+    defer pool.destroy()
+    assert(quota_exit(channel, pool, 0).is_ok())
+    check_quota(channel, pool)
+    assert(quota_exit(channel, pool, 1).is_err())
+    check_quota(channel, pool)
+    assert(quota_exit(channel, pool, 2).is_err())
+    check_quota(channel, pool)
+    assert(quota_exit(channel, pool, 4).is_ok())
+    check_quota(channel, pool)
+
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert(match quota_exit(channel, pool, 3) { Err(4) => true, _ => false })
+    }).is_ok())
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    check_quota(channel, pool)
+}
+
+@unique
+struct CountedLease {
+    lease: PermitLease,
+    drops: ByteBoundedChannel[i64],
+}
+
+impl CountedLease {
+    fn destroy(move self) {
+        let CountedLease { lease: move lease, drops: drops } = move self
+        lease.destroy()
+        assert(drops.try_send(1, 1).is_ok())
+    }
+}
+
+fn counted_lease(pool: PermitPool, drops: ByteBoundedChannel[i64]) -> Result[CountedLease, i64] {
+    let lease = try take_lease(pool)
+    return Ok(CountedLease { lease: move lease, drops: drops })
+}
+
+fn abandon_permit(manager: TaskMgr) {
+    let permit = manager.try_spawn_permit[CountedLease]() catch { assert(false); return }
+    defer permit.destroy()
+    assert_eq(manager.spawned(), 0)
+}
+
+@test("two-phase spawn retains caller ownership on failure and drops the task's lease once")
+fn test_spawn_permit() {
+    let pool = PermitPool.create(1404, 3)
+    defer pool.destroy()
+    let drops = ByteBoundedChannel[i64].create(4)
+    defer drops.destroy()
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    abandon_permit(manager)
+    assert_eq(manager.active(), 0)
+
+    let resource = counted_lease(pool, drops) catch { assert(false); return }
+    assert(manager.spawn(|| {}).is_ok())
+    match manager.try_spawn_permit[CountedLease]() {
+        Err(SpawnErr.Overloaded) => {},
+        Err(_) => assert(false),
+        Ok(move unexpected) => { unexpected.destroy(); assert(false) },
+    }
+    assert_eq(pool.snapshot().available_permits, 0)
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    let permit = manager.try_spawn_permit[CountedLease]() catch { resource.destroy(); assert(false); return }
+    permit.spawn_with_permit(move || {
+        let owned = move resource
+        defer owned.destroy()
+        assert_eq(owned.lease.permits, 3)
+    })
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert_eq(drops.try_recv() catch { assert(false); return }, 1)
+    assert(drops.try_recv().is_err())
+    assert_eq(pool.snapshot().available_permits, 3)
+}
+
+@test("cancellation before first execution drops all unstarted captures")
+fn test_spawn_permit_canceled() {
+    let pool = PermitPool.create(1405, 3)
+    defer pool.destroy()
+    let drops = ByteBoundedChannel[i64].create(4)
+    defer drops.destroy()
+    let channel = ByteBoundedChannel[i64].create(32)
+    defer channel.destroy()
+    let parent = TaskMgr.isolated(1, 1)
+    defer parent.destroy()
+    let child = TaskMgr.local(1)
+    defer child.destroy()
+    assert(scope[void](parent, 0, |children| {
+        assert(children.spawn(move || {
+            let resource = counted_lease(pool, drops) catch { assert(false); return }
+            let bytes = channel.try_reserve_bytes(32) catch { resource.destroy(); assert(false); return }
+            let permit = child.try_spawn_permit[(CountedLease, ByteReservation)]() catch {
+                bytes.destroy()
+                resource.destroy()
+                assert(false)
+                return
+            }
+            permit.spawn_with_permit(move || {
+                resource.destroy()
+                bytes.destroy()
+                assert_msg(false, "canceled task entered its body")
+            })
+        }).is_ok())
+    }).is_ok())
+    assert_eq(child.completed(), 0)
+    assert(drops.try_recv().is_err())
+    assert_eq(pool.snapshot().available_permits, 0)
+    assert(child.join(monotonic_now_ns() + 5000000000))
+    assert_eq(drops.try_recv() catch { assert(false); return }, 1)
+    assert(drops.try_recv().is_err())
+    check_quota(channel, pool)
+}

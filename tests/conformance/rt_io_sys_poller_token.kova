@@ -1,6 +1,6 @@
 //! Conformance suite for KOV-742:
-//!   1. Layer-0 POSIX `epoll`/`kqueue`/`eventfd2`/`pipe2` syscall table & 12-byte x86_64
-//!      packed `epoll_event` 64-bit generational token roundtrip (`rt.sys.reactor_posix`)
+//!   1. Linux reactor syscall numbers, Darwin kqueue dispatch, and the 12-byte x86_64
+//!      packed `epoll_event` generational token roundtrip (`rt.sys.reactor_posix`)
 //!   2. Layer-0 Windows `x86_64` `iocp.def` whitelist verification (`stage1.lld_win_iat`) &
 //!      `OVERLAPPED`/`OVERLAPPED_ENTRY` ABI geometry (`rt.sys.reactor_windows`)
 //!   3. Layer-1 `rt.io.token_table` 64-bit `(slot_idx, generation)` ABA-proof fd reuse guard,
@@ -8,13 +8,15 @@
 
 package tests.conformance.rt_io_sys_poller_token
 
+import rt.io.reactor.{reactor_wakeup_sentinel_token}
+
 import std.text.scan.{byte_len}
 import std.mem.{__alloc_state, __free_state}
 
-import rt.io.token_table.{
+import tests.models.rt_io.token_table.{
     IoTokenStatus, bind_io_waiter, deregister_io_source, dispatch_kernel_ready_token,
     init_io_token_table, io_interest_closed, io_interest_readable, io_interest_writable,
-    io_token_status_code, pack_io_token, reactor_wakeup_sentinel_token, register_io_source,
+    io_token_status_code, pack_io_token, register_io_source,
     unpack_io_token_gen, unpack_io_token_slot,
 }
 import rt.sys.mod.{HostOsKind}
@@ -57,52 +59,51 @@ fn verify_posix_reactor_syscalls_and_epoll_packing() -> bool {
         return false
     }
 
-    if posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.Kqueue) !=
-    33554794 ||
-    posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.Kevent64) !=
-    33554801 ||
+    // Darwin routes kqueue and kevent64 through libSystem.
+    if posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.Kqueue) != -1 ||
+    posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.Kevent64) != -1 ||
     posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.EpollCreate1) != -1 {
         return false
     }
 
-    if linux_epoll_event_x64_size_bytes() != (12 as usize) ||
-    linux_epoll_event_arm64_size_bytes() != (16 as usize) ||
-    darwin_kevent64_size_bytes() != (48 as usize) ||
-    epoll_ctl_add_op() != (1 as i32) ||
-    epoll_ctl_del_op() != (2 as i32) ||
-    epoll_ctl_mod_op() != (3 as i32) {
+    if linux_epoll_event_x64_size_bytes() != (builtin.lossy_to[usize](12)) ||
+    linux_epoll_event_arm64_size_bytes() != (builtin.lossy_to[usize](16)) ||
+    darwin_kevent64_size_bytes() != (builtin.lossy_to[usize](48)) ||
+    epoll_ctl_add_op() != (builtin.lossy_to[i32](1)) ||
+    epoll_ctl_del_op() != (builtin.lossy_to[i32](2)) ||
+    epoll_ctl_mod_op() != (builtin.lossy_to[i32](3)) {
         return false
     }
 
-    let high_tok = pack_io_token(5 as u32, 305419896 as u32)
+    let high_tok = pack_io_token(builtin.lossy_to[u32](5), builtin.lossy_to[u32](305419896))
     let x64_ev = pack_epoll_x64_event(epoll_edge_rw_events(true), high_tok)
     let roundtrip = unpack_epoll_x64_token(x64_ev)
     let arm_ev = pack_epoll_arm64_event(epoll_edge_read_events(false), high_tok)
     let kev = make_darwin_kevent64(
-        42 as u64,
+        builtin.lossy_to[u64](42),
         kqueue_evfilt_read(),
         kqueue_ev_add_enable_clear(),
         high_tok,
     )
     if roundtrip != high_tok ||
-    unpack_io_token_slot(roundtrip) != (5 as u32) ||
-    unpack_io_token_gen(roundtrip) != (305419896 as u32) ||
+    unpack_io_token_slot(roundtrip) != (builtin.lossy_to[u32](5)) ||
+    unpack_io_token_gen(roundtrip) != (builtin.lossy_to[u32](305419896)) ||
     arm_ev.data_u64 != high_tok ||
     kev.udata != high_tok ||
-    kqueue_evfilt_write() != (-2 as i16) ||
-    kqueue_evfilt_user() != (-10 as i16) {
+    kqueue_evfilt_write() != (-builtin.lossy_to[i16](2)) ||
+    kqueue_evfilt_user() != (-builtin.lossy_to[i16](10)) {
         return false
     }
 
-    return sys_epoll_ctl(HostOsKind.Linux, false, -1, 1, 3, 0 as usize).errno == (9 as i32) &&
-    sys_epoll_ctl(HostOsKind.Linux, false, 4, 1, 5, 0 as usize).errno == (22 as i32) &&
-    sys_epoll_pwait(HostOsKind.Linux, false, 4, 0 as usize, 16, 0).errno == (22 as i32) &&
-    sys_pipe2_nonblock(HostOsKind.Linux, false, 0 as usize).errno == (22 as i32) &&
-    sys_kevent64_poll(HostOsKind.MacOs, true, 3, 0 as usize, 1, 0 as usize, 0, 0 as usize).errno ==
-    (22 as i32) &&
-    sys_fd_read(HostOsKind.Linux, false, -1, 0 as usize, 0 as usize).errno == (9 as i32) &&
-    sys_fd_write(HostOsKind.Linux, false, 3, 0 as usize, 8 as usize).errno == (22 as i32) &&
-    sys_fd_close(HostOsKind.Linux, false, -1).errno == (9 as i32)
+    return sys_epoll_ctl(HostOsKind.Linux, false, -1, 1, 3, builtin.lossy_to[usize](0)).errno == (builtin.lossy_to[i32](9)) &&
+    sys_epoll_ctl(HostOsKind.Linux, false, 4, 1, 5, builtin.lossy_to[usize](0)).errno == (builtin.lossy_to[i32](22)) &&
+    sys_epoll_pwait(HostOsKind.Linux, false, 4, builtin.lossy_to[usize](0), 16, 0).errno == (builtin.lossy_to[i32](22)) &&
+    sys_pipe2_nonblock(HostOsKind.Linux, false, builtin.lossy_to[usize](0)).errno == (builtin.lossy_to[i32](22)) &&
+    sys_kevent64_poll(HostOsKind.MacOs, true, 3, builtin.lossy_to[usize](0), 1, builtin.lossy_to[usize](0), 0, builtin.lossy_to[usize](0)).errno ==
+    (builtin.lossy_to[i32](22)) &&
+    sys_fd_read(HostOsKind.Linux, false, -1, builtin.lossy_to[usize](0), builtin.lossy_to[usize](0)).errno == (builtin.lossy_to[i32](9)) &&
+    sys_fd_write(HostOsKind.Linux, false, 3, builtin.lossy_to[usize](0), builtin.lossy_to[usize](8)).errno == (builtin.lossy_to[i32](22)) &&
+    sys_fd_close(HostOsKind.Linux, false, -1).errno == (builtin.lossy_to[i32](9))
 }
 
 fn verify_win32_iocp_def_and_overlapped_abi() -> bool {
@@ -116,11 +117,11 @@ fn verify_win32_iocp_def_and_overlapped_abi() -> bool {
         return false
     }
 
-    let ov = init_win64_overlapped(8589934599 as u64)
-    if win64_overlapped_size_bytes() != (32 as usize) ||
-    win64_overlapped_entry_size_bytes() != (32 as usize) ||
-    ov.offset_lo != (7 as u32) ||
-    ov.offset_hi != (2 as u32) {
+    let ov = init_win64_overlapped(builtin.lossy_to[u64](8589934599))
+    if win64_overlapped_size_bytes() != (builtin.lossy_to[usize](32)) ||
+    win64_overlapped_entry_size_bytes() != (builtin.lossy_to[usize](32)) ||
+    ov.offset_lo != (builtin.lossy_to[u32](7)) ||
+    ov.offset_hi != (builtin.lossy_to[u32](2)) {
         return false
     }
 
@@ -134,53 +135,53 @@ fn verify_generational_token_table_aba_and_lost_wakeup() -> bool {
     let t0 = init_io_token_table()
     let reg1 = register_io_source(
         t0,
-        17 as i64,
+        builtin.lossy_to[i64](17),
         io_interest_readable() | io_interest_writable(),
-        9001 as u64,
+        builtin.lossy_to[u64](9001),
     )
     if reg1.status_code != io_token_status_code(IoTokenStatus.Ok) ||
-    reg1.slot_idx != (0 as u32) ||
-    unpack_io_token_gen(reg1.token) != (1 as u32) {
+    reg1.slot_idx != (builtin.lossy_to[u32](0)) ||
+    unpack_io_token_gen(reg1.token) != (builtin.lossy_to[u32](1)) {
         return false
     }
     let tok_v1 = reg1.token
 
-    let b_read = bind_io_waiter(reg1.table, tok_v1, false, 0 as u64, 101 as u64, 1 as u64)
-    let b_write = bind_io_waiter(b_read.table, tok_v1, true, 0 as u64, 102 as u64, 2 as u64)
+    let b_read = bind_io_waiter(reg1.table, tok_v1, false, builtin.lossy_to[u64](0), builtin.lossy_to[u64](101), builtin.lossy_to[u64](1))
+    let b_write = bind_io_waiter(b_read.table, tok_v1, true, builtin.lossy_to[u64](0), builtin.lossy_to[u64](102), builtin.lossy_to[u64](2))
     if b_read.immediate_ready || b_write.immediate_ready {
         return false
     }
 
     let d1 = dispatch_kernel_ready_token(b_write.table, tok_v1, io_interest_readable())
-    if d1.woken_read_task_id != (101 as u64) ||
-    d1.woken_write_task_id != (0 as u64) ||
+    if d1.woken_read_task_id != (builtin.lossy_to[u64](101)) ||
+    d1.woken_write_task_id != (builtin.lossy_to[u64](0)) ||
     d1.stale_dropped {
         return false
     }
 
-    let b_race = bind_io_waiter(d1.table, tok_v1, false, 0 as u64, 103 as u64, 1 as u64)
-    if !b_race.immediate_ready || b_race.observed_ready_epoch != (1 as u64) {
+    let b_race = bind_io_waiter(d1.table, tok_v1, false, builtin.lossy_to[u64](0), builtin.lossy_to[u64](103), builtin.lossy_to[u64](1))
+    if !b_race.immediate_ready || b_race.observed_ready_epoch != (builtin.lossy_to[u64](1)) {
         return false
     }
 
     let dereg = deregister_io_source(b_race.table, tok_v1)
     if dereg.status_code != io_token_status_code(IoTokenStatus.Ok) ||
-    dereg.canceled_write_task_id != (102 as u64) ||
-    dereg.next_generation != (2 as u32) {
+    dereg.canceled_write_task_id != (builtin.lossy_to[u64](102)) ||
+    dereg.next_generation != (builtin.lossy_to[u32](2)) {
         return false
     }
 
-    let reg2 = register_io_source(dereg.table, 17 as i64, io_interest_readable(), 9002 as u64)
+    let reg2 = register_io_source(dereg.table, builtin.lossy_to[i64](17), io_interest_readable(), builtin.lossy_to[u64](9002))
     let tok_v2 = reg2.token
-    if reg2.slot_idx != (0 as u32) || unpack_io_token_gen(tok_v2) != (2 as u32) {
+    if reg2.slot_idx != (builtin.lossy_to[u32](0)) || unpack_io_token_gen(tok_v2) != (builtin.lossy_to[u32](2)) {
         return false
     }
-    let b_new = bind_io_waiter(reg2.table, tok_v2, false, 0 as u64, 201 as u64, 1 as u64)
+    let b_new = bind_io_waiter(reg2.table, tok_v2, false, builtin.lossy_to[u64](0), builtin.lossy_to[u64](201), builtin.lossy_to[u64](1))
 
     let d_stale = dispatch_kernel_ready_token(b_new.table, tok_v1, io_interest_closed())
     if !d_stale.stale_dropped ||
-    d_stale.woken_read_task_id != (0 as u64) ||
-    d_stale.table.stale_tokens_dropped != (1 as u64) {
+    d_stale.woken_read_task_id != (builtin.lossy_to[u64](0)) ||
+    d_stale.table.stale_tokens_dropped != (builtin.lossy_to[u64](1)) {
         return false
     }
 
@@ -189,19 +190,19 @@ fn verify_generational_token_table_aba_and_lost_wakeup() -> bool {
         reactor_wakeup_sentinel_token(),
         io_interest_readable(),
     )
-    if !d_wake.is_wakeup_sentinel || d_wake.table.wakeup_notifications_seen != (1 as u64) {
+    if !d_wake.is_wakeup_sentinel || d_wake.table.wakeup_notifications_seen != (builtin.lossy_to[u64](1)) {
         return false
     }
 
     let d_live = dispatch_kernel_ready_token(d_wake.table, tok_v2, io_interest_readable())
-    return !d_live.stale_dropped && d_live.woken_read_task_id == (201 as u64)
+    return !d_live.stale_dropped && d_live.woken_read_task_id == (builtin.lossy_to[u64](201))
 }
 
 @test("kov_742_posix_reactor_syscalls_and_epoll_packing")
 fn test_kov_742_posix_reactor_syscalls_and_epoll_packing() {
     assert_msg(
         verify_posix_reactor_syscalls_and_epoll_packing(),
-        "POSIX epoll/kqueue/eventfd2/pipe2 syscall numbers or x86_64 12B epoll_event packing failed",
+        "Linux reactor syscall numbers, Darwin dispatch, or x86_64 epoll_event packing failed",
     )
 }
 
@@ -233,8 +234,8 @@ fn test_darwin_kevent64_timeout() {
     }
     let queue = sys_kqueue_create(HostOsKind.MacOs, true)
     assert_eq(queue.errno, 0)
-    let fd = queue.value as i32
-    let result = sys_kevent64_poll(HostOsKind.MacOs, true, fd, 0, 0, (storage + 16) as usize, 1, storage as usize)
+    let fd = builtin.lossy_to[i32](queue.value)
+    let result = sys_kevent64_poll(HostOsKind.MacOs, true, fd, 0, 0, builtin.lossy_to[usize]((storage + 16)), 1, builtin.lossy_to[usize](storage))
     assert_eq(sys_fd_close(HostOsKind.MacOs, true, fd).errno, 0)
     assert_eq(result.errno, 0)
     assert_eq(result.value, 0)
@@ -243,10 +244,10 @@ fn test_darwin_kevent64_timeout() {
 @cfg(target_os: "windows", target_arch: "x86_64")
 @test("Win64 IOCP rejects invalid handles before calling the OS")
 fn test_win64_iocp_handle_guards() {
-    assert(win32_iocp_associate_handle(0 as isize, 4 as isize, 1 as usize).errno == (6 as i32) &&
-    win32_iocp_poll_batch(0 as isize, 0 as usize, 8 as u32, 0 as usize, 0 as u32).errno ==
-    (6 as i32) &&
-    win32_iocp_post_wakeup(0 as isize, 1 as usize).errno == (6 as i32) &&
-    win32_iocp_cancel_io_ex(0 as isize, 0 as usize).errno == (6 as i32) &&
-    win32_iocp_close(0 as isize).errno == (6 as i32))
+    assert(win32_iocp_associate_handle(builtin.lossy_to[isize](0), builtin.lossy_to[isize](4), builtin.lossy_to[usize](1)).errno == (builtin.truncate[i32](6)) &&
+    win32_iocp_poll_batch(builtin.lossy_to[isize](0), builtin.lossy_to[usize](0), builtin.truncate[u32](8), builtin.lossy_to[usize](0), builtin.truncate[u32](0)).errno ==
+    (builtin.truncate[i32](6)) &&
+    win32_iocp_post_wakeup(builtin.lossy_to[isize](0), builtin.lossy_to[usize](1)).errno == (builtin.truncate[i32](6)) &&
+    win32_iocp_cancel_io_ex(builtin.lossy_to[isize](0), builtin.lossy_to[usize](0)).errno == (builtin.truncate[i32](6)) &&
+    win32_iocp_close(builtin.lossy_to[isize](0)).errno == (builtin.truncate[i32](6)))
 }

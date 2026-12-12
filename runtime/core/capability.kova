@@ -1,0 +1,156 @@
+//! Execution-bound slots and capability attenuation for rt_core.h.
+
+package rt.core.capability
+
+type KovaCleanup = extern "C" fn(i64, i32)
+type KovaSlotDispose = extern "C" fn(i64)
+
+extern "C" fn keel_cleanup_top() -> i64
+extern "C" fn keel_cleanup_push(node: i64, kind: i32, callback: KovaCleanup, callback_ctx: i64)
+extern "C" fn keel_cleanup_remove(node: i64)
+extern "C" fn keel_current_frame() -> i64
+extern "C" fn keel_rt_fatal_trap(message: String)
+extern "C" fn malloc(bytes: usize) -> i64
+extern "C" fn kova_core_slot_cleanup_matches(node: i64, callback: KovaCleanup) -> bool
+extern "C" fn kova_core_mark_heap_cap_slot(slot: i64)
+extern "C" fn kova_core_is_heap_cap_slot(slot: i64) -> bool
+
+@repr(.c)
+struct KovaCapability { mask: u64 }
+
+const KOVA_CLEANUP_EVIDENCE: i32 = 6
+const KOVA_CLEANUP_ARMED: i64 = 28
+const KOVA_CLEANUP_CTX: i64 = 16
+const KOVA_SLOT_ID: i64 = 32
+const KOVA_SLOT_VALUE: i64 = 40
+const KOVA_SLOT_DISPOSE: i64 = 48
+const KOVA_FRAME_DOMAIN: i64 = 8
+const KOVA_CAP_CEILING: i64 = 464
+const KOVA_CAP_EFFECTIVE: i64 = 56
+const KOVA_CAP_PREVIOUS: i64 = 64
+const KOVA_CAP_SCOPE_SIZE: usize = 72
+const KOVA_SLOT_CAPABILITY: i32 = 0
+const KOVA_SLOT_NET_EGRESS: i32 = 1
+const KOVA_CAP_NET_EGRESS: u64 = 4
+const KOVA_CAP_UNRESTRICTED_EGRESS: u64 = 128
+
+fn kova_cap_load[T](address: i64) -> T { return unsafe { ptr_load[T](address, 0) } }
+fn kova_cap_store[T](address: i64, value: T) { unsafe { ptr_store[T](address, 0, value) } }
+
+fn kova_slot_dispose(slot: i64) {
+    if kova_cap_load[usize](slot + KOVA_SLOT_DISPOSE) == 0 { return }
+    let dispose = kova_cap_load[KovaSlotDispose](slot + KOVA_SLOT_DISPOSE)
+    unsafe { dispose(slot) }
+}
+
+fn kova_slot_cleanup_callback() -> KovaCleanup {
+    return |slot: i64, _reason: i32| { kova_slot_dispose(slot) }
+}
+
+fn kova_slot_find(id: i32) -> i64 {
+    let cleanup = kova_slot_cleanup_callback()
+    let mut node = unsafe { keel_cleanup_top() }
+    while node != 0 {
+        if kova_cap_load[u32](node + KOVA_CLEANUP_ARMED) != 0 &&
+            unsafe { kova_core_slot_cleanup_matches(node, cleanup) } {
+            let slot = kova_cap_load[i64](node + KOVA_CLEANUP_CTX)
+            if kova_cap_load[i32](slot + KOVA_SLOT_ID) == id { return slot }
+        }
+        node = kova_cap_load[i64](node)
+    }
+    return 0
+}
+
+@export("keel_scoped_slot_push")
+fn kova_slot_push(slot: i64, id: i32, value: i64, dispose: usize) {
+    let mut node = unsafe { keel_cleanup_top() }
+    while node != 0 {
+        if node == slot {
+            unsafe { keel_rt_fatal_trap("scoped slot already active") }
+            return
+        }
+        node = kova_cap_load[i64](node)
+    }
+    kova_cap_store[i32](slot + KOVA_SLOT_ID, id)
+    kova_cap_store[i64](slot + KOVA_SLOT_VALUE, value)
+    kova_cap_store[usize](slot + KOVA_SLOT_DISPOSE, dispose)
+    unsafe { keel_cleanup_push(slot, KOVA_CLEANUP_EVIDENCE, kova_slot_cleanup_callback(), slot) }
+}
+
+@export("keel_scoped_slot_pop")
+fn kova_slot_pop(slot: i64) {
+    if kova_slot_find(kova_cap_load[i32](slot + KOVA_SLOT_ID)) != slot {
+        unsafe { keel_rt_fatal_trap("scoped slot pop out of order") }
+        return
+    }
+    unsafe { keel_cleanup_remove(slot) }
+    kova_slot_dispose(slot)
+}
+
+@export("keel_scoped_slot_current")
+fn kova_slot_current(id: i32) -> i64 {
+    let slot = kova_slot_find(id)
+    return if slot == 0 { 0 } else { kova_cap_load[i64](slot + KOVA_SLOT_VALUE) }
+}
+
+@export("keel_cap_intersect")
+fn kova_cap_intersect(captured: KovaCapability, caller: KovaCapability) -> KovaCapability {
+    return KovaCapability { mask: captured.mask & caller.mask }
+}
+
+@export("keel_cap_current")
+fn kova_cap_current() -> KovaCapability {
+    let frame = unsafe { keel_current_frame() }
+    let domain = kova_cap_load[i64](frame + KOVA_FRAME_DOMAIN)
+    let mut ceiling = if domain == 0 { ~(0 as u64) } else { kova_cap_load[u64](domain + KOVA_CAP_CEILING) }
+    let scoped = kova_slot_current(KOVA_SLOT_CAPABILITY)
+    if scoped != 0 { ceiling &= kova_cap_load[u64](scoped) }
+    if kova_slot_current(KOVA_SLOT_NET_EGRESS) != 0 { ceiling &= ~KOVA_CAP_UNRESTRICTED_EGRESS }
+    return KovaCapability { mask: ceiling }
+}
+
+@export("keel_cap_snapshot")
+fn kova_cap_snapshot() -> KovaCapability {
+    let mut cap = kova_cap_current()
+    if cap.mask & KOVA_CAP_UNRESTRICTED_EGRESS == 0 { cap.mask &= ~KOVA_CAP_NET_EGRESS }
+    return cap
+}
+
+@export("keel_cap_scope_push")
+fn kova_cap_scope_push(scope: i64, captured: KovaCapability) {
+    let previous = kova_cap_current()
+    kova_cap_store[KovaCapability](scope + KOVA_CAP_PREVIOUS, previous)
+    kova_cap_store[KovaCapability](scope + KOVA_CAP_EFFECTIVE, kova_cap_intersect(captured, previous))
+    kova_slot_push(scope, KOVA_SLOT_CAPABILITY, scope + KOVA_CAP_EFFECTIVE, 0)
+}
+
+@export("keel_cap_scope_pop")
+fn kova_cap_scope_pop(scope: i64) { kova_slot_pop(scope) }
+
+@export("keel_cap_push_attenuated")
+fn kova_cap_push_attenuated(cap: KovaCapability) -> KovaCapability {
+    let scope = unsafe { malloc(KOVA_CAP_SCOPE_SIZE) }
+    if scope == 0 {
+        unsafe { keel_rt_fatal_trap("capability scope allocation failed") }
+        return KovaCapability { mask: 0 }
+    }
+    kova_cap_scope_push(scope, cap)
+    unsafe { kova_core_mark_heap_cap_slot(scope) }
+    return kova_cap_load[KovaCapability](scope + KOVA_CAP_PREVIOUS)
+}
+
+@export("keel_cap_pop")
+fn kova_cap_pop(previous: KovaCapability) {
+    let slot = kova_slot_find(KOVA_SLOT_CAPABILITY)
+    if slot == 0 || !unsafe { kova_core_is_heap_cap_slot(slot) } ||
+        kova_cap_load[u64](slot + KOVA_CAP_PREVIOUS) != previous.mask {
+        unsafe { keel_rt_fatal_trap("capability pop does not match active scope") }
+        return
+    }
+    kova_slot_pop(slot)
+}
+
+@export("keel_cap_require")
+fn kova_cap_require(mask: u64) -> bool {
+    return (kova_cap_current().mask & mask) == mask
+}

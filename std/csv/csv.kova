@@ -136,7 +136,6 @@ impl CsvWriteOptions {
 // Scoped zero-copy view over a single decoded CSV field. Unescaped fields
 // borrow directly from the caller's input slice; fields containing escaped `""`
 // borrow the unescaped prefix written into the caller's scratch slice.
-@view
 pub struct CsvFieldView {
     pub bytes: []u8,
     pub record_index: i64,
@@ -144,6 +143,11 @@ pub struct CsvFieldView {
     pub quoted: bool,
     pub unescaped: bool,
 }
+
+// The field view borrows input or scratch for the duration of this callback.
+pub type CsvFieldVisitor =
+    @no_suspend
+    fn(CsvFieldView) -> bool
 
 pub enum CsvStreamTokenKind {
     Field,
@@ -195,7 +199,7 @@ impl CsvReader {
     @no_alloc
     @no_suspend
     pub fn next_token(mut self, input: []u8, scratch: []mut u8) -> Result[CsvStreamToken, CsvError] {
-        let n = input.len
+        let n = input.len()
         if self.done {
             return Ok(CsvStreamToken {
                 kind: CsvStreamTokenKind.EndOfInput, start: n, end: n,
@@ -206,7 +210,7 @@ impl CsvReader {
 
         // Strip leading UTF-8 BOM once at byte 0.
         if self.pos == 0 && self.record_index == 0 && self.field_index == 0 && !self.pending_trailing_field {
-            if n >= 3 && input[0] == 239 as u8 && input[1] == 187 as u8 && input[2] == 191 as u8 {
+            if n >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
                 self.pos = 3
             }
         }
@@ -215,14 +219,14 @@ impl CsvReader {
         if self.opts.skip_blank_lines && self.field_index == 0 && !self.pending_trailing_field {
             while self.pos < n {
                 let b = input[self.pos]
-                if b == 10 as u8 {
+                if b == 10 {
                     self.pos += 1
                     self.line += 1
                     self.column = 1
                     continue
                 }
-                if b == 13 as u8 {
-                    if self.pos + 1 >= n || input[self.pos + 1] != 10 as u8 {
+                if b == 13 {
+                    if self.pos + 1 >= n || input[self.pos + 1] != 10 {
                         return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, self.pos, self.pos + 1,
                             self.line, self.column, self.record_index,
                             "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
@@ -258,7 +262,7 @@ impl CsvReader {
         // Handle end-of-record newline after at least one field has been read (and no trailing comma is pending).
         if !self.pending_trailing_field && self.field_index > 0 && self.pos < n {
             let b = input[self.pos]
-            if b == 10 as u8 {
+            if b == 10 {
                 let nl_pos = self.pos
                 self.pos += 1
                 self.line += 1
@@ -272,8 +276,8 @@ impl CsvReader {
                     record_index: rec, field_index: 0, quoted: false, from_scratch: false,
                 })
             }
-            if b == 13 as u8 {
-                if self.pos + 1 >= n || input[self.pos + 1] != 10 as u8 {
+            if b == 13 {
+                if self.pos + 1 >= n || input[self.pos + 1] != 10 {
                     return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, self.pos, self.pos + 1,
                         self.line, self.column, self.record_index,
                         "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
@@ -301,7 +305,7 @@ impl CsvReader {
 
         // A trailing delimiter right before newline or EOF yields one empty field.
         if self.pending_trailing_field {
-            if self.pos >= n || input[self.pos] == 10 as u8 || input[self.pos] == 13 as u8 {
+            if self.pos >= n || input[self.pos] == 10 || input[self.pos] == 13 {
                 self.pending_trailing_field = false
                 let f_idx = self.field_index
                 self.field_index += 1
@@ -315,7 +319,7 @@ impl CsvReader {
         }
 
         // Empty line when skip_blank_lines == false produces a single empty field.
-        if self.pos < n && (input[self.pos] == 10 as u8 || input[self.pos] == 13 as u8) {
+        if self.pos < n && (input[self.pos] == 10 || input[self.pos] == 13) {
             let f_idx = self.field_index
             self.field_index += 1
             return Ok(CsvStreamToken {
@@ -331,7 +335,7 @@ impl CsvReader {
         let start_col = self.column
 
         // Quoted field: `"..."`
-        if input[self.pos] == 34 as u8 {
+        if input[self.pos] == 34 {
             self.pos += 1
             self.column += 1
             self.record_bytes += 1
@@ -346,12 +350,12 @@ impl CsvReader {
 
             while self.pos < n {
                 let b = input[self.pos]
-                if b == 34 as u8 {
+                if b == 34 {
                     // Escaped `""` inside quoted field.
-                    if self.pos + 1 < n && input[self.pos + 1] == 34 as u8 {
+                    if self.pos + 1 < n && input[self.pos + 1] == 34 {
                         if !has_escaped {
                             let prefix_len = self.pos - content_start
-                            if prefix_len > scratch.len {
+                            if prefix_len > scratch.len() {
                                 return Err(csv_err(CsvErrKind.ScratchBufferOverflow, start_pos, self.pos + 2,
                                     self.line, self.column, self.record_index,
                                     "caller scratch buffer too small to unescape quoted CSV field"))
@@ -364,12 +368,12 @@ impl CsvReader {
                             scratch_len = prefix_len
                             has_escaped = true
                         }
-                        if scratch_len >= scratch.len {
+                        if scratch_len >= scratch.len() {
                             return Err(csv_err(CsvErrKind.ScratchBufferOverflow, self.pos, self.pos + 2,
                                 self.line, self.column, self.record_index,
                                 "caller scratch buffer too small to unescape quoted CSV field"))
                         }
-                        scratch[scratch_len] = 34 as u8
+                        scratch[scratch_len] = 34
                         scratch_len += 1
                         self.pos += 2
                         self.column += 2
@@ -405,7 +409,7 @@ impl CsvReader {
                                     "CSV record exceeds max_record_bytes limit"))
                             }
                             self.pending_trailing_field = true
-                        } else if after != 10 as u8 && after != 13 as u8 {
+                        } else if after != 10 && after != 13 {
                             return Err(csv_err(CsvErrKind.UnexpectedQuote, self.pos, self.pos + 1,
                                 self.line, self.column, self.record_index,
                                 "unexpected character after closing quote in CSV field"))
@@ -429,7 +433,7 @@ impl CsvReader {
                 }
 
                 if has_escaped {
-                    if scratch_len >= scratch.len {
+                    if scratch_len >= scratch.len() {
                         return Err(csv_err(CsvErrKind.ScratchBufferOverflow, self.pos, self.pos + 1,
                             self.line, self.column, self.record_index,
                             "caller scratch buffer too small to unescape quoted CSV field"))
@@ -440,7 +444,7 @@ impl CsvReader {
 
                 self.pos += 1
                 self.record_bytes += 1
-                if b == 10 as u8 {
+                if b == 10 {
                     self.line += 1
                     self.column = 1
                 } else {
@@ -480,7 +484,7 @@ impl CsvReader {
                     quoted: false, from_scratch: false,
                 })
             }
-            if b == 10 as u8 {
+            if b == 10 {
                 let end_pos = self.pos
                 let f_idx = self.field_index
                 self.field_index += 1
@@ -490,8 +494,8 @@ impl CsvReader {
                     quoted: false, from_scratch: false,
                 })
             }
-            if b == 13 as u8 {
-                if self.pos + 1 >= n || input[self.pos + 1] != 10 as u8 {
+            if b == 13 {
+                if self.pos + 1 >= n || input[self.pos + 1] != 10 {
                     return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, self.pos, self.pos + 1,
                         self.line, self.column, self.record_index,
                         "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
@@ -505,7 +509,7 @@ impl CsvReader {
                     quoted: false, from_scratch: false,
                 })
             }
-            if b == 34 as u8 {
+            if b == 34 {
                 return Err(csv_err(CsvErrKind.UnexpectedQuote, self.pos, self.pos + 1,
                     self.line, self.column, self.record_index,
                     "unescaped quote (`\"`) inside unquoted CSV field"))
@@ -537,7 +541,7 @@ impl CsvReader {
 @no_suspend
 @effects_of(visit)
 pub fn csv_scan_fields(input: []u8, scratch: []mut u8, opts: CsvReadOptions,
-                   visit: fn(CsvFieldView) -> bool) -> Result[i64, CsvError] {
+                   visit: CsvFieldVisitor) -> Result[i64, CsvError] {
     let mut reader = CsvReader.create(opts)
     let mut records = 0
     while true {
@@ -708,7 +712,7 @@ fn csv_unescape_quotes(text: String, start: i64, end: i64) -> String {
     let mut run_start = start
     let mut i = start
     while i < end {
-        if text[i] == builtin.truncate[u8](34) && i + 1 < end && text[i + 1] == builtin.truncate[u8](34) {
+        if text[i] == 34 && i + 1 < end && text[i + 1] == 34 {
             out = out + text[run_start..i + 1]
             i += 2
             run_start = i
@@ -725,9 +729,9 @@ fn csv_unescape_quotes(text: String, start: i64, end: i64) -> String {
 // Pure String-based RFC 4180 parser enforcing `max_record_bytes` and exact spans.
 @pure
 pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, CsvError] {
-    let n = text.len
+    let n = text.len()
     let mut pos = 0
-    if n >= 3 && text[0] == builtin.truncate[u8](239) && text[1] == builtin.truncate[u8](187) && text[2] == builtin.truncate[u8](191) {
+    if n >= 3 && text[0] == 239 && text[1] == 187 && text[2] == 191 {
         pos = 3
     }
     let mut line = 1
@@ -742,14 +746,14 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
         if opts.skip_blank_lines {
             while pos < n {
                 let b = text[pos]
-                if b == builtin.truncate[u8](10) {
+                if b == 10 {
                     pos += 1
                     line += 1
                     col = 1
                     continue
                 }
-                if b == builtin.truncate[u8](13) {
-                    if pos + 1 >= n || text[pos + 1] != 10 as u8 {
+                if b == 13 {
+                    if pos + 1 >= n || text[pos + 1] != 10 {
                         return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, pos, pos + 1,
                             line, col, raw_record_idx,
                             "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
@@ -783,7 +787,7 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
             let mut cell_text = ""
             let mut cell_quoted = false
 
-            if pos < n && text[pos] == builtin.truncate[u8](34) {
+            if pos < n && text[pos] == 34 {
                 cell_quoted = true
                 pos += 1
                 col += 1
@@ -799,8 +803,8 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
 
                 while pos < n {
                     let b = text[pos]
-                    if b == builtin.truncate[u8](34) {
-                        if pos + 1 < n && text[pos + 1] == builtin.truncate[u8](34) {
+                    if b == 34 {
+                        if pos + 1 < n && text[pos + 1] == 34 {
                             has_escaped = true
                             pos += 2
                             col += 2
@@ -831,7 +835,7 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
                     }
                     pos += 1
                     record_bytes += 1
-                    if b == builtin.truncate[u8](10) {
+                    if b == 10 {
                         line += 1
                         col = 1
                     } else {
@@ -861,13 +865,13 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
                                 cell_line, cell_col, raw_record_idx,
                                 "CSV record exceeds max_record_bytes limit"))
                         }
-                    } else if after == builtin.truncate[u8](10) {
+                    } else if after == 10 {
                         pos += 1
                         line += 1
                         col = 1
                         at_record_end = true
-                    } else if after == builtin.truncate[u8](13) {
-                        if pos + 1 >= n || text[pos + 1] != 10 as u8 {
+                    } else if after == 13 {
+                        if pos + 1 >= n || text[pos + 1] != 10 {
                             return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, pos, pos + 1,
                                 line, col, raw_record_idx,
                                 "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
@@ -888,10 +892,10 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
                 let start = pos
                 while pos < n {
                     let b = text[pos]
-                    if b == delim || b == 10 as u8 || b == 13 as u8 {
+                    if b == delim || b == 10 || b == 13 {
                         break
                     }
-                    if b == 34 as u8 {
+                    if b == 34 {
                         return Err(csv_err(CsvErrKind.UnexpectedQuote, pos, pos + 1,
                             line, col, raw_record_idx,
                             "unescaped quote (`\"`) inside unquoted CSV field"))
@@ -917,13 +921,13 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
                             cell_line, cell_col, raw_record_idx,
                             "CSV record exceeds max_record_bytes limit"))
                     }
-                } else if text[pos] == builtin.truncate[u8](10) {
+                } else if text[pos] == 10 {
                     pos += 1
                     line += 1
                     col = 1
                     at_record_end = true
                 } else {
-                    if pos + 1 >= n || text[pos + 1] != 10 as u8 {
+                    if pos + 1 >= n || text[pos + 1] != 10 {
                         return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, pos, pos + 1,
                             line, col, raw_record_idx,
                             "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
@@ -988,8 +992,8 @@ pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, C
 @no_suspend
 pub fn csv_is_formula_trigger(byte: u8) -> bool {
     // '=', '+', '-', '@', '\t', '\r' trigger formula evaluation in Excel/Sheets/Calc.
-    return byte == 61 as u8 || byte == 43 as u8 || byte == 45 as u8 ||
-        byte == 64 as u8 || byte == 9 as u8 || byte == 13 as u8
+    return byte == 61 || byte == 43 || byte == 45 ||
+        byte == 64 || byte == 9 || byte == 13
 }
 
 @pure
@@ -997,8 +1001,8 @@ fn csv_double_quotes(value: String) -> String {
     let mut out = ""
     let mut run_start = 0
     let mut i = 0
-    while i < value.len {
-        if value[i] == builtin.truncate[u8](34) {
+    while i < value.len() {
+        if value[i] == 34 {
             out = out + value[run_start..i] + "\"\""
             i += 1
             run_start = i
@@ -1006,21 +1010,21 @@ fn csv_double_quotes(value: String) -> String {
             i += 1
         }
     }
-    if run_start < value.len {
-        out = out + value[run_start..value.len]
+    if run_start < value.len() {
+        out = out + value[run_start..value.len()]
     }
     return out
 }
 
 @pure
 pub fn csv_escape_field(value: String, opts: CsvWriteOptions) -> String {
-    let protect = opts.sanitize_formulas && value.len > 0 && csv_is_formula_trigger(value[0])
+    let protect = opts.sanitize_formulas && value.len() > 0 && csv_is_formula_trigger(value[0])
     let payload = if protect { "'" + value } else { value }
     let mut needs_quotes = protect
     let mut i = 0
-    while i < payload.len && !needs_quotes {
+    while i < payload.len() && !needs_quotes {
         let b = payload[i]
-        if b == opts.delimiter || b == 34 as u8 || b == 10 as u8 || b == 13 as u8 {
+        if b == opts.delimiter || b == 34 || b == 10 || b == 13 {
             needs_quotes = true
         }
         i += 1
@@ -1033,10 +1037,10 @@ pub fn csv_escape_field(value: String, opts: CsvWriteOptions) -> String {
 
 @pure
 fn csv_delim_str(delimiter: u8) -> String {
-    if delimiter == builtin.truncate[u8](44) { return "," }
-    if delimiter == builtin.truncate[u8](9) { return "\t" }
-    if delimiter == builtin.truncate[u8](59) { return ";" }
-    if delimiter == builtin.truncate[u8](124) { return "|" }
+    if delimiter == 44 { return "," }
+    if delimiter == 9 { return "\t" }
+    if delimiter == 59 { return ";" }
+    if delimiter == 124 { return "|" }
     let sample = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
     let code = builtin.to[i64](delimiter)
     if code >= 32 && code <= 126 {
@@ -1050,7 +1054,7 @@ pub fn csv_format_record(fields: []String, opts: CsvWriteOptions) -> String {
     let sep = csv_delim_str(opts.delimiter)
     let mut out = ""
     let mut i = 0
-    while i < fields.len {
+    while i < fields.len() {
         if i > 0 { out = out + sep }
         out = out + csv_escape_field(fields[i], opts)
         i += 1
@@ -1122,7 +1126,7 @@ pub fn csv_encode_rows[T](rows: []T, opts: CsvWriteOptions) -> Result[String, Cs
     }
 
     let mut r = 0
-    while r < rows.len {
+    while r < rows.len() {
         let raw_json = config_encode_wire[T](rows[r])
         let mut col_idx = 0
         comptime for field in meta.serialize_shape[T]() {
@@ -1148,10 +1152,10 @@ pub fn csv_encode_rows[T](rows: []T, opts: CsvWriteOptions) -> Result[String, Cs
 @no_alloc
 @no_suspend
 fn csv_looks_like_json_composite(type_name: String, cell: String) -> bool {
-    if cell.len == 0 { return false }
-    if type_name.len >= 2 && type_name[0] == 91 as u8 && type_name[1] == 93 as u8 { return true }
+    if cell.len() == 0 { return false }
+    if type_name.len() >= 2 && type_name[0] == 91 && type_name[1] == 93 { return true }
     let first = cell[0]
-    return first == 91 as u8 || first == 123 as u8
+    return first == 91 || first == 123
 }
 
 // Deserialize RFC 4180 CSV records into `Vec[T]` driven by `meta.deserialize_shape[T]()`,
@@ -1187,7 +1191,7 @@ pub fn csv_decode_rows[T](text: String, opts: CsvReadOptions) -> Result[Vec[T], 
         if matched_wire == "" {
             if opts.reject_unknown_headers {
                 results.destroy()
-                return Err(csv_err(CsvErrKind.UnknownHeader, hdr_cell.offset, hdr_cell.offset + hdr_name.len,
+                return Err(csv_err(CsvErrKind.UnknownHeader, hdr_cell.offset, hdr_cell.offset + hdr_name.len(),
                     hdr_cell.line, hdr_cell.column, 0,
                     "unknown CSV header column `" + hdr_name + "`"))
             }
@@ -1195,7 +1199,7 @@ pub fn csv_decode_rows[T](text: String, opts: CsvReadOptions) -> Result[Vec[T], 
             let probe = resolve(ConfigLayer.create(), seen_wires, ConfigLayer.create(), ConfigLayer.create())
             if let Some(_) = probe.get(matched_wire) {
                 results.destroy()
-                return Err(csv_err(CsvErrKind.DuplicateHeader, hdr_cell.offset, hdr_cell.offset + hdr_name.len,
+                return Err(csv_err(CsvErrKind.DuplicateHeader, hdr_cell.offset, hdr_cell.offset + hdr_name.len(),
                     hdr_cell.line, hdr_cell.column, 0,
                     "duplicate CSV header binding for field `" + matched_wire + "`"))
             }
@@ -1272,7 +1276,7 @@ impl CsvWriter {
     @pure
     pub fn write_field(mut self, value: String) -> CsvWriter {
         if self.col_in_row > 0 {
-            unsafe { keel_buf_push_byte(self.buf, self.opts.delimiter as i64) }
+            unsafe { keel_buf_push_byte(self.buf, builtin.lossy_to[i64](self.opts.delimiter)) }
         }
         let escaped = csv_escape_field(value, self.opts)
         unsafe { keel_buf_push_str(self.buf, escaped) }
@@ -1295,7 +1299,7 @@ impl CsvWriter {
     @pure
     pub fn write_record(mut self, fields: []String) -> CsvWriter {
         let mut i = 0
-        while i < fields.len {
+        while i < fields.len() {
             self = self.write_field(fields[i])
             i += 1
         }
@@ -1328,7 +1332,7 @@ impl Csv {
         input: []u8,
         scratch: []mut u8,
         opts: CsvReadOptions,
-        visit: fn(CsvFieldView) -> bool,
+        visit: CsvFieldVisitor,
     ) -> Result[i64, CsvError] {
         return csv_scan_fields(input, scratch, opts, visit)
     }

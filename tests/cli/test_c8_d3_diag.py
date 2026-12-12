@@ -1,0 +1,149 @@
+"""Run with python3 tests/cli/test_c8_d3_diag.py path/to/kova."""
+
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from test_diag_agent_format import CONFORMANCE, Compiler, ndjson
+
+
+def test_d3_repairs(kova):
+    tail = kova.source("borrowed_tail.kova", """
+fn leak() -> []i64 {
+    let items: [2]i64 = [10, 20]
+    items[..]
+}
+""")
+    parameter = kova.source("borrowed_parameter.kova", """
+struct Payload { value: i64 }
+fn slice(input: []u8) -> []u8 {
+    let alias = input[0..1]
+    return alias
+}
+fn reference(input: ref Payload) -> ref Payload { return input }
+fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.value } }
+""")
+    cases = [
+        ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.kova",
+         ("Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
+        ("E0712", tail, ("Span", "ValidatedFrame")),
+        ("E0712", parameter, ("Span", "ValidatedFrame")),
+        ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.kova",
+         ("borrow", "view", "mutating", "evacuating")),
+        ("E0920", CONFORMANCE / "v05_neg_view_struct_retired_e0936.kova",
+         ("immutable value binding",)),
+    ]
+    for code, source, terms in cases:
+        records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+        matching = [d for d in records if d["code"] == code]
+        assert matching and all(term in matching[0]["hint"] for term in terms), records
+        legacy = kova.diagnostics(source)
+        assert any(d["code"] == code and "hint" not in d for d in legacy), legacy
+        assert all(d["code"] != "E0980" for d in legacy), legacy
+    assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712", "E0712"]
+
+
+def test_rule_cards(kova):
+    for code in ("E0712", "E0906", "E0936", "E0981", "E0982", "E0948"):
+        result = kova.run("explain", "--diagnostic", code)
+        assert len(result.stdout) <= 1024, result.stdout
+        card = json.loads(result.stdout)
+        assert card["schema"] == "kova.diag-explain.v1" and card["code"] == code, card
+        assert all(card[key] for key in ("invariant", "wrong", "right")), card
+    assert json.loads(kova.run("explain", "--diagnostic", "E0980", status=1).stdout)["error"] == "unknown diagnostic code"
+
+
+def test_aggregate_parameter_returns(kova):
+    # Check each return independently so another error cannot mask a bypass.
+    for borrowed_type in ("[]u8", "ref Payload"):
+        for result_type, expression in (
+            (f"Option[{borrowed_type}]", "Some(input)"),
+            (f"Result[{borrowed_type}, i64]", "Ok(input)"),
+            (f"Result[i64, {borrowed_type}]", "Err(input)"),
+            (f"({borrowed_type}, i64)", "(input, 1)"),
+            ("Wrapped", "Wrapped { item: input }"),
+            ("Option[Wrapped]", "Some(Wrapped { item: input })"),
+        ):
+            for explicit in (True, False):
+                body = f"return {expression}" if explicit else expression
+                source = kova.source("aggregate_return.kova", f"""
+struct Payload {{ value: i64 }}
+struct Wrapped {{ item: {borrowed_type} }}
+fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
+""")
+                errors = kova.diagnostics(source)
+                assert [d["code"] for d in errors] == ["E0712"], (body, result_type, errors)
+
+
+def test_scalar_parameter_copies(kova):
+    source = kova.source("scalar_parameter_copies.kova", """
+struct Payload { value: i64 }
+struct Copied { value: i64 }
+fn make_payload(value: i64) -> ref Payload { return new Payload { value: value } }
+fn make_copied(value: Copied) -> ref Payload { return make_payload(value.value) }
+fn scalar(input: ref Payload) -> ref Payload { return make_payload(input.value) }
+fn tail(input: ref Payload) -> ref Payload { make_payload(input.value) }
+fn arithmetic(input: ref Payload) -> ref Payload { return make_payload(input.value + 1) }
+fn aggregate(input: ref Payload) -> ref Payload { return make_copied(Copied { value: input.value }) }
+fn nested(input: ref Payload) -> Option[ref Payload] { return Some(make_payload(input.value)) }
+fn indexed(input: []i64) -> ref Payload { return make_payload(input[0]) }
+fn length(input: []i64) -> ref Payload { return make_payload(input.len()) }
+fn make_slice(value: i64) -> []i64 { return [value] }
+fn slice(input: ref Payload) -> []i64 { return make_slice(input.value) }
+fn main() -> i64 {
+    let input = new Payload { value: 42 }
+    assert_eq(scalar(input).value, 42)
+    assert_eq(tail(input).value, 42)
+    assert_eq(arithmetic(input).value, 43)
+    assert_eq(aggregate(input).value, 42)
+    return 0
+}
+""")
+    kova.run("check", source)
+    kova.run("run", "--sanitize=mem", source)
+    # A scalar argument must not hide a separate pointer-bearing argument.
+    for expression in ("input.item", "retain(input.item, input.value)"):
+        source = kova.source("retained_parameter_projection.kova", f"""
+struct Child {{ value: i64 }}
+struct Payload {{ item: ref Child, value: i64 }}
+fn retain(item: ref Child, value: i64) -> ref Child {{ return new Child {{ value: value }} }}
+fn leak(input: ref Payload) -> ref Child {{ return {expression} }}
+""")
+        errors = kova.diagnostics(source)
+        assert [d["code"] for d in errors] == ["E0712"], (expression, errors)
+
+
+def test_capsule_moves(kova):
+    prefix = "import std.sys.verified_frame.{ExternalBufferCapsule}\n"
+    lost = kova.source("lost_capsule.kova", prefix + """
+fn lose(move cap: ExternalBufferCapsule) {}
+""")
+    copied = kova.source("copied_capsule.kova", prefix + """
+fn copy(move cap: ExternalBufferCapsule) {
+    let duplicate = cap
+    cap.destroy()
+    duplicate.destroy()
+}
+""")
+    for source, code in ((lost, "E0709"), (copied, "E0713")):
+        errors = kova.diagnostics(source)
+        assert any(d["code"] == code for d in errors), errors
+
+    cleanup = kova.source("deferred_capsule.kova", prefix + """
+fn cleanup(move cap: ExternalBufferCapsule) {
+    defer cap.destroy()
+}
+""")
+    kova.run("check", cleanup)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as directory:
+        compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
+        test_d3_repairs(compiler)
+        test_aggregate_parameter_returns(compiler)
+        test_scalar_parameter_copies(compiler)
+        test_rule_cards(compiler)
+        test_capsule_moves(compiler)
+    print("C8 D3 diagnostic CLI tests passed")

@@ -1,0 +1,138 @@
+//! C ABI records shared by cold-error packet storage and traversal.
+package rt.err.cold_layout
+
+extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn kova_cold_oom_address() -> usize
+
+pub const KOVA_COLD_OOM: i64 = -1
+
+@io
+pub fn kova_cold_oom_storage() -> usize {
+    return unsafe { kova_cold_oom_address() }
+}
+
+@io
+pub fn kova_cold_empty_text() -> *const u8 {
+    let address = unsafe { keel_str_address("\0empty cold error message") }
+    return unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](address)) }
+}
+
+@repr(.c)
+pub struct KovaColdErrorField {
+    pub next: *const KovaColdErrorField,
+    pub key: *const u8,
+    pub value: *const u8,
+    pub opaque: bool,
+}
+
+@repr(.c)
+pub struct KovaColdErrorFrame {
+    pub next: *const KovaColdErrorFrame,
+    pub step: i64,
+    pub fields: *const KovaColdErrorField,
+    pub code: *const u8,
+    pub message: *const u8,
+    pub site_id: u32,
+    pub next_task_cause: bool,
+}
+
+@repr(.c)
+pub struct KovaColdErrorPrefix {
+    pub packet: *mut void,
+    pub depth: i64,
+    pub last_leaf_depth: i64,
+    pub first_leaf: *const KovaColdErrorFrame,
+    pub last_leaf: *const KovaColdErrorFrame,
+}
+
+@repr(.c)
+pub struct KovaColdErrorView {
+    pub prefix: KovaColdErrorPrefix,
+    pub frame: KovaColdErrorFrame,
+    pub formatted: *const u8,
+    pub json: *const u8,
+    pub cause_count: i64,
+    pub next_cause: i64,
+}
+
+@repr(.c)
+pub struct KovaColdErrorPacket {
+    pub root: KovaColdErrorView,
+    pub storage: KovaColdPacketStorage,
+}
+
+@repr(.c)
+pub struct KovaColdErrorBlock {
+    pub next: *mut KovaColdErrorBlock,
+    pub slab: *mut KovaColdErrorSlab,
+}
+
+@repr(.c)
+pub struct KovaColdErrorSlab {
+    pub next: *mut KovaColdErrorSlab,
+    pub link: *mut *mut KovaColdErrorSlab,
+    pub available: *mut KovaColdErrorBlock,
+    pub used: usize,
+}
+
+@repr(.c)
+pub struct KovaColdPacketStorage {
+    pub owner: *mut KovaColdErrorPacket,
+    pub blocks: *mut KovaColdErrorBlock,
+    pub tail: *mut KovaColdErrorBlock,
+    pub pins: i64,
+    pub aggregate_seen: bool,
+}
+
+pub fn kova_cold_view(handle: i64) -> *const KovaColdErrorView {
+    let address = if handle == KOVA_COLD_OOM { kova_cold_oom_storage() + 8 } else { builtin.lossy_to[usize](handle) }
+    return unsafe { ptr.from_addr[*const KovaColdErrorView](address) }
+}
+
+pub fn kova_cold_frame(cursor: i64) -> *const KovaColdErrorFrame {
+    return unsafe { ptr.from_addr[*const KovaColdErrorFrame](builtin.lossy_to[usize](cursor)) }
+}
+
+pub fn kova_cold_first(handle: i64) -> *const KovaColdErrorFrame {
+    let view = builtin.addr(kova_cold_view(handle))
+    let address = view + builtin.lossy_to[usize](sizeof[KovaColdErrorPrefix]())
+    return unsafe { ptr.from_addr[*const KovaColdErrorFrame](address) }
+}
+
+pub fn kova_cold_owner(handle: i64) -> *mut KovaColdErrorPacket {
+    let address = unsafe { builtin.addr((*kova_cold_view(handle)).prefix.packet) }
+    return kova_cold_packet_owner(unsafe { ptr.from_addr[*mut void](address) })
+}
+
+pub fn kova_cold_packet_owner(address: *mut void) -> *mut KovaColdErrorPacket {
+    let mut packet = unsafe { ptr.from_addr[*mut KovaColdErrorPacket](builtin.addr(address)) }
+    while true {
+        let parent = unsafe { (*packet).storage.owner }
+        if builtin.addr(parent) == 0 { return packet }
+        packet = parent
+    }
+    return packet
+}
+
+pub fn kova_cold_packet_storage(packet: *mut KovaColdErrorPacket) -> *mut KovaColdPacketStorage {
+    return unsafe { ptr.from_addr[*mut KovaColdPacketStorage](builtin.addr(packet) + sizeof[KovaColdErrorView]() as usize) }
+}
+
+pub fn kova_cold_mut_view(handle: i64) -> *mut KovaColdErrorView {
+    return unsafe { ptr.from_addr[*mut KovaColdErrorView](builtin.lossy_to[usize](handle)) }
+}
+
+@repr(.c)
+struct KovaColdPacketLinks {
+    root: KovaColdErrorView,
+    owner: *mut KovaColdErrorPacket,
+    blocks: *mut KovaColdErrorBlock,
+    tail: *mut KovaColdErrorBlock,
+}
+
+pub fn kova_cold_pin_cell(packet: *mut KovaColdErrorPacket) -> *mut i64 {
+    // The C ABI aligns int64_t to eight bytes on all supported targets,
+    // including wasm32 where the three pointers need a pad.
+    let storage = builtin.lossy_to[usize](sizeof[KovaColdPacketLinks]())
+    return unsafe { ptr.from_addr[*mut i64](builtin.addr(packet) + storage) }
+}

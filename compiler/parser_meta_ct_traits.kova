@@ -50,10 +50,11 @@ fn collect_trait_associated_types(st: CompilerState, trait_ty: i64) -> bool {
             let mut bound: i64 = -1
             if consume_kind(st, 58) {
                 let bound_pos: i64 = cur_pos(st)
-                bound = lookup_trait(st, peek_text(st))
+                let bound_name = peek_text(st)
                 if !expect_kind(st, 1, "a trait bound for the associated type") {
                     return false
                 }
+                bound = lookup_trait(st, resolve_package_type_name(st, bound_pos, bound_name))
                 if bound < 0 {
                     report_error_at(st, bound_pos, "E0724", "unknown associated type bound")
                 }
@@ -73,7 +74,7 @@ fn collect_trait_associated_types(st: CompilerState, trait_ty: i64) -> bool {
 
 fn collect_trait(st: CompilerState, associated_pass: bool) -> bool {
     let pos: i64 = cur_pos(st)
-    let name: String = peek_text(st)
+    let name = package_declaration_name(st, pos)
     if !expect_kind(st, 1, "a trait name") { return false }
     let trait_ty: i64 = lookup_trait(st, name)
     if !read_supertraits(st, trait_ty, associated_pass) { return false }
@@ -138,7 +139,7 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
         }
         ivec_set(signature, 12, parameters)
         ivec_set(signature, 13, method_pos)
-        ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, method_pos, signature) + 1)
+        ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, method_pos, signature))
         let _name: i64 = svec_push(member_names(st, trait_ty), method)
         let _signature: i64 = ivec_push(member_types(st, trait_ty), signature)
         let _flags: i64 = ivec_push(ivec_get(aggregate_entry(st, trait_ty), 8), flags)
@@ -151,7 +152,7 @@ fn has_trait_projection(st: CompilerState, ty: i64) -> bool {
     if kind == 13 {
         return true
     }
-    if kind == 11 || kind == 18 || kind == 20 {
+    if kind == AGG_SLICE || kind == AGG_ARRAY {
         return has_trait_projection(st, type_component(st, ty, 0))
     }
     let parts: i64 = pattern_parts(st, ty)
@@ -281,6 +282,11 @@ fn new_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parame
 }
 
 fn register_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parameters: i64) -> i64 {
+    let witness = layout_witness_trait(st, trait_ty)
+    if witness != "" {
+        report_error_at(st, pos, "E0223", "`" + witness + "` is sealed; use `@derive(" + witness + ")`")
+        return -1
+    }
     if is_mem_manager_trait(st, trait_ty) &&
         (!bundled_mem_declaration(st, pos) || !trusted_mem_provider(st, owner)) {
         report_error_at(st, pos, "E0223", "MemManager is a trusted storage contract; implement MemPolicy and compose it with PolicyMgr")
@@ -336,20 +342,48 @@ fn collect_impl_associated_types(st: CompilerState, entry: i64) -> bool {
     return true
 }
 
+fn trait_impl_head(st: CompilerState, pos: i64) -> bool {
+    if ivec_get(st.tok_kinds, pos) != TOK_IDENT && ivec_get(st.tok_kinds, pos) != TOK_DERIVE_TYPE { return false }
+    let mut next = pos + 1
+    while ivec_get(st.tok_kinds, next) == TOK_DOT && ivec_get(st.tok_kinds, next + 1) == TOK_IDENT {
+        next += 2
+    }
+    return token_text(st, next) == "for"
+}
+
+fn collect_metadata_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64) -> i64 {
+    let receiver = bmeta_qualified_type(st, owner)
+    let imported = imported_impl(st, bmeta_qualified_type(st, trait_ty), receiver)
+    if imported == 0 || svec_get(imported, 1) != receiver || svec_get(imported, 2) != package_name(st, pos) {
+        report_error_at(st, pos, "E0891", "metadata trait method has no matching implementation")
+        return 0
+    }
+    let existing = lookup_trait_impl(st, trait_ty, owner)
+    if existing == 0 { return new_trait_impl(st, pos, trait_ty, owner, 0, cur_pos(st), 0) }
+    if svec_get(st.tok_files, ivec_get(existing, 0)) == svec_get(st.tok_files, pos) { return existing }
+    record_trait_conflict(st, pos, trait_ty, owner)
+    return -1
+}
+
 fn collect_impl(st: CompilerState) -> bool {
     if peek_kind(st) == 91 {
         return collect_generic_impl(st)
     }
     let pos: i64 = cur_pos(st)
     let mut trait_ty: i64 = -1
-    if peek_kind(st) == 1 && str_eq(token_text(st, pos + 1), "for") {
-        trait_ty = lookup_trait(st, peek_text(st))
+    if trait_impl_head(st, pos) {
+        let name = peek_text(st)
+        if peek_kind(st) == TOK_DERIVE_TYPE {
+            trait_ty = parse_derived_type(st)
+        } else {
+            advance(st)
+            trait_ty = lookup_trait(st, resolve_package_type_name(st, pos, name))
+        }
         if trait_ty < 0 {
-            report_error_at(st, pos, "E0202", "unknown trait `" + peek_text(st) + "`")
+            report_error_at(st, pos, "E0202", "unknown trait `" + name + "`")
             return false
         }
         check_named_type_access(st, pos, trait_ty)
-        advance(st)
         advance(st)
     }
     let owner: i64 = parse_type(st)
@@ -363,7 +397,9 @@ fn collect_impl(st: CompilerState) -> bool {
     }
     let mut implementation: i64 = 0
     if trait_ty >= 0 {
-        implementation = register_trait_impl(st, pos, trait_ty, owner, 0)
+        implementation = if metadata_declaration(st, pos) && qualified_package(st, token_package(st, pos)) {
+            collect_metadata_trait_impl(st, pos, trait_ty, owner)
+        } else { register_trait_impl(st, pos, trait_ty, owner, 0) }
         if implementation < 0 {
             set_pos(st, cur_pos(st) - 1)
             return skip_braced_body(st)
@@ -402,12 +438,16 @@ fn collect_impl_members(st: CompilerState, owner: i64, implementation: i64) -> b
         let external: bool = consume_kw(st, "extern")
         let mut abi: i64 = 0
         if external {
-            if implementation != 0 {
+            if implementation != 0 && !metadata_declaration(st, cur_pos(st)) {
                 report_error_at(st, cur_pos(st), "E0101", "expected a C ABI declaration in an inherent impl")
                 return false
             }
             abi = extern_abi(st)
             if abi < 0 { return false }
+            if implementation != 0 && abi != 0 {
+                report_error_at(st, cur_pos(st), "E0891", "metadata trait methods require the Keel ABI")
+                return false
+            }
         }
         let mut method_flags: i64 = comptime_function_prefix(st, flags)
         if abi == 1 { method_flags = add_decl_flag(method_flags, 2048) }
@@ -417,8 +457,14 @@ fn collect_impl_members(st: CompilerState, owner: i64, implementation: i64) -> b
         }
         let pos: i64 = cur_pos(st)
         let name: String = peek_text(st)
-        if implementation != 0 && lookup_member(st, ivec_get(implementation, 1), name) < 0 {
-            report_error_at(st, pos, "E0724", "method `" + name + "` is outside the trait contract")
+        if implementation != 0 {
+            let trait_ty = ivec_get(implementation, 1)
+            let member = lookup_member(st, trait_ty, name)
+            if member < 0 {
+                report_error_at(st, pos, "E0724", "method `" + name + "` is outside the trait contract")
+            } else if has_decl_flag(trait_method_flags(st, trait_ty, member), DECL_INTERNAL) {
+                method_flags = add_decl_flag(method_flags, DECL_INTERNAL)
+            }
         }
         if !collect_signature(st, external, owner, method_flags) {
             return false
@@ -451,8 +497,9 @@ fn collect_trait_signatures(st: CompilerState, start: i64, associated_pass: bool
 
 fn collect_generic_trait_impl(st: CompilerState, parameters: i64) -> bool {
     let pos: i64 = cur_pos(st)
-    let trait_ty: i64 = lookup_trait(st, peek_text(st))
+    let name = peek_text(st)
     advance(st)
+    let trait_ty = lookup_trait(st, resolve_package_type_name(st, pos, name))
     advance(st)
     if trait_ty < 0 {
         report_error_at(st, pos, "E0202", "unknown trait in generic impl")
@@ -490,10 +537,11 @@ fn collect_symbolic_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner
 }
 
 fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> bool {
+    let trait_ty: i64 = ivec_get(entry, 1)
     let methods: i64 = ivec_get(entry, 6)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if consume_kind(st, 59) { continue }
-        let flags: i64 = parse_declaration_annotations(st, "")
+        let mut flags: i64 = parse_declaration_annotations(st, "")
         if flags < 0 { return false }
         if cfg_inactive(flags) {
             skip_inactive_member(st)
@@ -508,10 +556,13 @@ fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> b
         let name_pos: i64 = cur_pos(st) + 1
         let name: String = token_text(st, name_pos)
         if !consume_kw(st, "fn") || !expect_kind(st, 1, "a trait impl method name") { return false }
-        if lookup_member(st, ivec_get(entry, 1), name) < 0 || ivec_get(find_impl_signature(st, entry, name, -1), 0) != 0 {
+        let member = lookup_member(st, trait_ty, name)
+        if member < 0 || ivec_get(find_impl_signature(st, entry, name, -1), 0) != 0 {
             report_error_at(st, name_pos, "E0724", "unexpected or duplicate method `" + name + "` in trait impl")
+        } else if has_decl_flag(trait_method_flags(st, trait_ty, member), DECL_INTERNAL) {
+            flags = add_decl_flag(flags, DECL_INTERNAL)
         }
-        check_error_manager_decide(st, ivec_get(entry, 1), name_pos, flags)
+        check_error_manager_decide(st, trait_ty, name_pos, flags)
         let signature: i64 = read_signature(st, false, owner)
         if signature == 0 { return false }
         let method: i64 = ivec_new()
@@ -525,15 +576,16 @@ fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> b
 
 fn collect_generic_impl(st: CompilerState) -> bool {
     let impl_parameters: i64 = parse_type_parameters(st, true)
-    if peek_kind(st) == 1 && str_eq(token_text(st, cur_pos(st) + 1), "for") {
+    if trait_impl_head(st, cur_pos(st)) {
         return collect_generic_trait_impl(st, impl_parameters)
     }
     let count: i64 = ivec_len(impl_parameters)
     let pos: i64 = cur_pos(st)
-    let source_name: String = peek_text(st)
+    let root_name = peek_text(st)
     if !expect_kind(st, 1, "a generic impl target") {
         return false
     }
+    let source_name = resolve_package_type_name(st, pos, root_name)
     let aggregate: i64 = lookup_aggregate_template(st, source_name)
     if aggregate == 0 || peek_kind(st) != 91 {
         report_error_at(st, pos, "E0202", "generic impl requires a generic aggregate target")

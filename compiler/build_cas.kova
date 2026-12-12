@@ -1,12 +1,18 @@
 package kova_stage1
 import std.internal.rt
 import build_dag
+import driver_stdio
+import runtime_abi
 import std.collections.{Vec}
 import std.bytes.{Bytes}
+import std.text.{find_byte_offset, replace_all, split_vec, starts_with}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
 extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
-pub struct BuildCas { fs: BuildCacheFs }
+pub struct BuildCas { fs: BuildCacheFs, pin: i64 = 0 }
 pub struct BuildActionOutput { bytes: Bytes, used: Vec[BuildUsedSymbols], }
 pub struct BuildCachedOutput { bytes: Bytes, digest: String, hit: bool, cutoff: i64, }
 fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
@@ -25,42 +31,260 @@ fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
 
 pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
     if build_str_eq(root, "") { return Err("global cache root is empty") }
-    return Ok(BuildCas { fs: try build_cache_directory(root) })
+    let fs = try build_cache_directory(root)
+    // Concurrent readers and publishers all share the pin. The collector
+    // takes it exclusively before snapshotting manifests or removing files.
+    let pin = unsafe { keel_fs_os_cache_lock(fs.handle, BUILD_CACHE_PIN, 0) }
+    if pin == 0 {
+        fs.destroy()
+        return Err("global cache is busy")
+    }
+    return Ok(BuildCas { fs: fs, pin: pin })
 }
 
-pub fn build_cas_close(cache: BuildCas) { cache.fs.destroy() }
-// Match the native root precedence. An explicit root keeps tests isolated.
+struct HostCacheGcQueue { arena: ArenaMgr, roots: Vec[String] }
+
+fn host_cache_gc_queue(queue: Option[HostCacheGcQueue], root: String) {
+    let active = queue ?? { return }
+    for path in active.roots { if path == root { return } }
+    with (mem: active.arena) { active.roots.push(root + "") }
+}
+
+fn build_cas_open_with_gc(root: String, queue: Option[HostCacheGcQueue]) -> Result[BuildCas, String] {
+    let cache = try build_cas_open(root)
+    host_cache_gc_queue(queue, root)
+    return Ok(cache)
+}
+
+const BUILD_CACHE_PIN: String = "gc.active"
+
+pub fn build_cas_close(cache: BuildCas) {
+    if cache.pin != 0 { unsafe { keel_rt_host_unlock_file(cache.pin) } }
+    cache.fs.destroy()
+}
+pub struct BuildCasRoot { pub path: String, pub source: String, error: String = "", }
+
+const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
+
+fn build_cas_has_explicit_root() -> bool {
+    for name in BUILD_CAS_ROOT_VARIABLES {
+        if unsafe { keel_env_get(name) } != "" { return true }
+    }
+    return false
+}
+
+fn build_cas_is_unc(path: String) -> bool {
+    return starts_with(path, "//") && !starts_with(path, "///")
+}
+
+fn build_cas_normalize_path(path: String) -> String {
+    if path == "" { return "" }
+    let clean = replace_all(path, "\\", "/")
+    let drive = has_drive_root(clean)
+    let unc = build_cas_is_unc(clean)
+    let absolute = starts_with(clean, "/") || drive
+    let parts = split_vec(if drive { str_slice(clean, 3, clean.len()) } else { clean }, "/")
+    defer parts.destroy()
+    let stack = Vec[String].new()
+    defer stack.destroy()
+    // A UNC root includes both the server and share components.
+    let minimum = if unc { 2 } else { 0 }
+    for part in parts {
+        if part == "." || part == "" { continue }
+        if part == ".." {
+            if stack.len() > minimum && stack.index_get(stack.len() - 1) != ".." {
+                let _removed = stack.pop()
+                continue
+            }
+            if absolute { continue }
+        }
+        stack.push(part)
+    }
+    let mut result = if drive { str_slice(clean, 0, 3) } else if unc { "//" } else if absolute { "/" } else { "" }
+    for part in stack { result = if result == "" { part } else { host_path_join(result, part) } }
+    return if result == "" { "." } else { result }
+}
+
+fn build_cache_validate_leaf(path: String) -> Result[String, String] {
+    let status = Bytes.with_capacity(4) catch { return Err("cannot allocate cache leaf status") }
+    defer status.destroy()
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    let canonical = unsafe { keel_rt_host_resolve_leaf(path, is_link) }
+    if unsafe { *is_link } != 0 { return Err("Git cache path contains a symbolic link: " + path) }
+    return Ok(if canonical == "" { path } else { canonical })
+}
+
+fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, String] {
+    let real = host_root_path(path)
+    if real != "" { return Ok(real) }
+    if path.len() <= root_end { return Ok(path) }
+    let leaf = host_path_basename(path)
+    if leaf == ".." { return Err("cannot resolve parent directory in cache path: " + path) }
+    let base = try build_cache_parent_path(host_path_dirname(path), root_end)
+    return Ok(if leaf == "." || leaf == "" { base } else { host_path_join(base, leaf) })
+}
+
+fn build_cache_root_path(path: String) -> Result[String, String] {
+    let windows = unsafe { keel_rt_host_os() } == "windows"
+    let drive = windows && has_drive_root(path)
+    let unc = windows && build_cas_is_unc(path)
+    let share_end = if unc { path_unc_share_end(path) } else { -1 }
+    if unc && share_end < 0 { return Err("invalid UNC path") }
+    let root_end = if unc { share_end } else if drive { 3 } else { 1 }
+    for i in (if drive { 2 } else { 0 })..path.len() {
+        let byte = str_at(path, i)
+        if byte < 32 || byte == 127 || byte == 58 || byte == 92 { return Err("invalid cache path") }
+    }
+    // Strip directory markers so a trailing slash or /. cannot hide a link.
+    let mut end = path.len()
+    while end > root_end {
+        if str_at(path, end - 1) == 47 { end -= 1 }
+        else if str_at(path, end - 1) == 46 && str_at(path, end - 2) == 47 { end -= 1 }
+        else { break }
+    }
+    let clean = str_slice(path, 0, end)
+    if end == root_end { return build_cache_validate_leaf(clean) }
+    let leaf = host_path_basename(clean)
+    let parent = if leaf == ".." { clean } else { host_path_dirname(clean) }
+    // Resolve the original parent before interpreting parent-directory components.
+    // Win32 path lookup can collapse `..` before checking the preceding directory.
+    if windows {
+        let mut offset = root_end - 1
+        while let Some(slash) = find_byte_offset(parent, "/..", offset) {
+            offset = slash + 3
+            if offset < parent.len() && str_at(parent, offset) != 47 { continue }
+            let prefix = str_slice(parent, 0, if slash < root_end { root_end } else { slash })
+            if host_root_path(prefix) == "" { return Err("cannot resolve parent directory in cache path: " + parent) }
+        }
+    }
+    let base = try build_cache_parent_path(parent, root_end)
+    return build_cache_validate_leaf(if leaf == ".." { base } else { host_path_join(base, leaf) })
+}
+
+fn build_cas_root(path: String, source: String) -> BuildCasRoot {
+    let normalized = if unsafe { keel_rt_host_os() } == "windows" || starts_with(path, "\\\\") {
+        replace_all(path, "\\", "/")
+    } else { path }
+    let absolute = if str_starts_with(normalized, "/") || has_drive_root(normalized) { normalized }
+        else { host_path_join(host_root_path("."), normalized) }
+    let resolved = build_cache_root_path(absolute) catch error {
+        return BuildCasRoot { path: "", source: source, error: error }
+    }
+    return BuildCasRoot { path: resolved, source: source }
+}
+
+pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot {
+    let unset = BuildCasRoot { path: "", source: "" }
+    let explicit = if override == "" { unset } else { build_cas_root(override, "explicit") }
+    let mut selected = unset
+    for name in BUILD_CAS_ROOT_VARIABLES {
+        let value = unsafe { keel_env_get(name) }
+        if value == "" { continue }
+        let candidate = build_cas_root(value, name)
+        if selected.source == "" { selected = candidate }
+        else if selected.path != candidate.path {
+            let winner = if explicit.source == "" { selected.source + "='" + selected.path + "'" }
+                else { "explicit cache root '" + explicit.path + "'" }
+            let _written = stage1_stderr("warning: conflicting cache roots " + selected.source + "='" +
+                selected.path + "' and " + name + "='" + candidate.path + "'. Using " + winner + "\n")
+        }
+    }
+    if explicit.source != "" { return explicit }
+    if selected.source != "" { return selected }
+    let home_name = if host_os == "windows" && unsafe { keel_env_get("HOME") } == "" { "USERPROFILE" } else { "HOME" }
+    let home = unsafe { keel_env_get(home_name) }
+    if home != "" { return build_cas_root(home + "/.cache/kova", home_name) }
+    let temporary = unsafe { keel_env_get("TMPDIR") }
+    let fallback = if temporary != "" { temporary } else if host_os == "windows" { "." } else { "/tmp" }
+    return build_cas_root(fallback + "/kova-cache", "fallback")
+}
 
 pub fn build_cas_global_root(override: String, host_os: String) -> String {
-    if !build_str_eq(override, "") { return override }
-    let configured = unsafe { keel_env_get("KEEL_GLOBAL_CACHE_DIR") }
-    if !build_str_eq(configured, "") { return configured }
-    if build_str_eq(host_os, "windows") { let local = unsafe { keel_env_get("LOCALAPPDATA") }
-        if !build_str_eq(local, "") { return local + "/keel/cache" }
-    } else {
-        // XDG_CACHE_HOME is used on Linux, but not on macOS.
-        if build_str_eq(host_os, "linux") { let xdg = unsafe { keel_env_get("XDG_CACHE_HOME") }
-            if !build_str_eq(xdg, "") { return xdg + "/keel" }
-        }
-        let home_dir = unsafe { keel_env_get("HOME") }
-        if !build_str_eq(home_dir, "") { return home_dir + "/.cache/keel" }
-    }
-    let temporary = unsafe { keel_env_get("TMPDIR") }
-    return (if build_str_eq(temporary, "") { "/tmp" } else { temporary }) + "/keel-cache"
+    return build_cas_resolve_root(override, host_os).path
 }
+fn build_cas_trace_enabled() -> bool {
+    let configured = unsafe { keel_env_get("KOVA_CACHE_TRACE") }
+    return if configured != "" { configured == "1" } else { unsafe { keel_env_get("KEEL_CACHE_TRACE") == "1" } }
+}
+
+fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: String, hint: String) {
+    if !build_cas_trace_enabled() { return }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("layer", layer)
+    json.field_str("cache_root", root)
+    json.field_i64("hits", hits)
+    json.field_i64("misses", misses)
+    json.field_str("key", key)
+    if hint != "" { json.field_str("hint", hint) }
+    json.end_object()
+    let _written = stage1_stderr("[cache-trace] " + json.finish() + "\n")
+}
+
 fn build_cas_path(digest: String) -> String { return "cas/" + build_str_slice(digest, 0, 2) + "/" + digest }
 fn build_cache_path(area: String, key: String) -> String { return area + "/" + build_str_slice(key, 0, 2) + "/" + key }
 
+const BUILD_CACHE_BLOB_HEADERS: String = "cas/v2/integrity"
+
+fn build_cache_blob_header(bytes: Bytes, version: String) -> String {
+    let crc = unsafe { keel_fs_cache_crc32(bytes.runtime_handle()) }
+    return f"keel.blob.{version}\t{bytes.len()}\t{crc}\n"
+}
+
+fn build_cache_read_blob_header(fs: BuildCacheFs, path: String) -> String {
+    let header = fs.read_bytes(path, 128) catch { return "" }
+    defer header.destroy()
+    if header.index_of_byte(0, 0).is_some() { return "" }
+    return header.to_str() catch { return "" }
+}
+
+fn build_cache_publish_blob_header(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
+    let header = Bytes.from_str(build_cache_blob_header(bytes, "v3")) catch { return Err("cannot allocate CAS integrity header") }
+    defer header.destroy()
+    return fs.publish_cache_file(build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest), header)
+}
+
+fn build_cache_publish_blob(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
+    // Keep the integrity header detached so clonefile can deliver the raw
+    // payload unchanged. The manifest is published after both files.
+    try fs.publish_cache_file(build_cas_path(digest), bytes)
+    return build_cache_publish_blob_header(fs, digest, bytes)
+}
+
+fn build_cache_blob_valid(fs: BuildCacheFs, digest: String, bytes: Bytes) -> bool {
+    if build_blake3_bytes(bytes) != digest { return false }
+    let path = build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)
+    // The address verifies pre-v2 blobs and complete blobs left by an
+    // interrupted publisher before the detached header became visible.
+    if !fs.is_file(path) { return true }
+    let header = build_cache_read_blob_header(fs, path)
+    return header == build_cache_blob_header(bytes, if starts_with(header, "keel.blob.v3\t") { "v3" } else { "v2" })
+}
+
 pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
     if bytes.len() > 268435456 { return Err("CAS blob exceeds read limit") }
-    let digest = build_blake3_bytes(bytes); let path = build_cas_path(digest)
+    let digest = build_blake3_bytes(bytes)
     // A corrupt blob is repairable by publishing its actual content again.
     let existing = try build_cas_get(cache, digest)
     match existing {
-        Some(data) => { data.destroy(); return Ok(digest) },
+        Some(data) => {
+            data.destroy()
+            let path = build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)
+            if build_cache_read_blob_header(cache.fs, path) == build_cache_blob_header(bytes, "v3") {
+                // Version 3 publishers flush contents before each rename. A
+                // concurrent repair may still be committing either binding.
+                for entry in [build_cas_path(digest), path] {
+                    if unsafe { keel_fs_os_cache_sync_parent(cache.fs.handle, entry) } != 0 {
+                        return Err("cannot sync cache file parent " + entry)
+                    }
+                }
+                return Ok(digest)
+            }
+        },
         None => {},
     }
-    cache.fs.mkdir_all("cas/" + build_str_slice(digest, 0, 2)) catch { return Err("cannot create CAS shard") }; cache.fs.write_bytes_atomic(path, bytes) catch { return Err("cannot publish CAS blob") }
+    try build_cache_publish_blob(cache.fs, digest, bytes)
     return Ok(digest)
 }
 // Native cache reads fail closed: missing, oversized, unreadable, truncated
@@ -72,7 +296,8 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], S
     let path = build_cas_path(digest)
     if !cache.fs.is_file(path) { return Ok(None) }
     let data = cache.fs.read_bytes(path, 268435456) catch { return Ok(None) }
-    if !build_str_eq(build_blake3_bytes(data), digest) { data.destroy(); return Ok(None) }
+    if !build_cache_blob_valid(cache.fs, digest, data) { data.destroy(); return Ok(None) }
+    cache.fs.touch_cache_hit(path)
     return Ok(Some(data))
 }
 // Project the unchanged Stage-1 API onto the native ActionSpec: default
@@ -81,7 +306,7 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], S
 // build_cache_upstream_path(pkg). Both fixed-width hashes participate.
 // Native pack() uses decimal byte lengths and ':', not bmeta's LE32 frames.
 fn build_cache_pack(out: Bytes, text: String) {
-    build_append_text(out, build_i64_text(text.len) + ":"); build_append_text(out, text)
+    build_append_text(out, build_i64_text(text.len()) + ":"); build_append_text(out, text)
 }
 fn build_cache_action_key(input: String, upstreams: Vec[BuildBmeta], early: bool) -> String {
     let sorted = build_action_upstreams(upstreams) catch { return "" }; defer sorted.destroy()
@@ -115,16 +340,16 @@ struct BuildCacheRecord {
 }
 struct BuildCacheEarly { key: String, upstreams: Vec[BuildBmeta], paths: Vec[String] }
 fn build_cache_hex(text: String) -> String { let out = build_buf_new(); let mut i = 0
-    while i < text.len { let ch = build_str_at(text, i)
+    while i < text.len() { let ch = build_str_at(text, i)
         build_buf_push_byte(out, build_str_at("0123456789abcdef", ch / 16))
         build_buf_push_byte(out, build_str_at("0123456789abcdef", ch & 15)); i += 1
     }
     return build_buf_as_str(out)
 }
 fn build_cache_unhex(text: String) -> Result[String, String] {
-    if text.len % 2 != 0 { return Err("odd cache hex length") }
+    if text.len() % 2 != 0 { return Err("odd cache hex length") }
     let out = build_buf_new(); defer { unsafe { keel_buf_free(out) } }; let mut i = 0
-    while i < text.len { let mut value = 0; let mut j = 0
+    while i < text.len() { let mut value = 0; let mut j = 0
         while j < 2 { let ch = build_str_at(text, i + j)
             let digit = if ch >= 48 && ch <= 57 { ch - 48 } else if ch >= 97 && ch <= 102 { ch - 87 }
                 else if ch >= 65 && ch <= 70 { ch - 55 } else { -1 }
@@ -137,9 +362,9 @@ fn build_cache_unhex(text: String) -> Result[String, String] {
     return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(out), 0) })
 }
 fn build_cache_unsigned(text: String) -> Result[u64, String] {
-    if text.len == 0 { return Err("empty cache integer") }
+    if text.len() == 0 { return Err("empty cache integer") }
     let mut value: u64 = 0; let mut i = 0
-    while i < text.len { let ch = build_str_at(text, i)
+    while i < text.len() { let ch = build_str_at(text, i)
         if ch < 48 || ch > 57 { return Err("invalid cache integer") }
         let digit = builtin.lossy_to[u64](ch - 48)
         if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) { return Err("cache integer overflow") }
@@ -149,15 +374,15 @@ fn build_cache_unsigned(text: String) -> Result[u64, String] {
 }
 fn build_cache_fields(text: String, separator: i64) -> Vec[String] {
     let fields = Vec[String].new(); let mut start = 0; let mut i = 0
-    while i < text.len {
+    while i < text.len() {
         if build_str_at(text, i) == separator { fields.push(build_str_slice(text, start, i)); start = i + 1 }
         i += 1
     }
-    fields.push(build_str_slice(text, start, text.len)); return fields
+    fields.push(build_str_slice(text, start, text.len())); return fields
 }
 fn build_cache_lines(text: String) -> Result[Vec[String], String] {
-    if text.len == 0 || text.len > 1048576 || build_str_at(text, text.len - 1) != 10 { return Err("truncated or oversized cache record") }
-    let lines = build_cache_fields(build_str_slice(text, 0, text.len - 1), 10)
+    if text.len() == 0 || text.len() > 1048576 || build_str_at(text, text.len() - 1) != 10 { return Err("truncated or oversized cache record") }
+    let lines = build_cache_fields(build_str_slice(text, 0, text.len() - 1), 10)
     return Ok(lines)
 }
 fn build_cache_normalize_usage(used: Vec[BuildUsedSymbols]) -> Vec[BuildUsedSymbols] {
@@ -198,7 +423,7 @@ fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_siz
     let normalized = build_cache_normalize_usage(used); defer build_cache_usage_destroy(normalized)
     let out = build_buf_new(); build_buf_push_str(out, if used.is_empty() { "keel.action.v2\n" } else { "keel.action.v3\n" })
     let public_size = match bmeta_size { Some(value) => f"{value}", None => "-", }
-    build_buf_push_str(out, (if bmeta.len == 0 { "-" } else { bmeta }) + "\t" + public_size + "\n" + digest + "\tartifact\t" + f"{size}" + "\n")
+    build_buf_push_str(out, (if bmeta.len() == 0 { "-" } else { bmeta }) + "\t" + public_size + "\n" + digest + "\tartifact\t" + f"{size}" + "\n")
     if !used.is_empty() { build_buf_push_str(out, "@used-symbols\n") }; let mut i = 0
     while i < normalized.len() { let usage = normalized.index_get(i)
         build_buf_push_str(out, "U\t" + build_cache_hex(usage.pkg) + "\t" + build_i64_text(usage.referenced.len()) + "\t" + build_i64_text(usage.negative.len()) + "\n")
@@ -239,14 +464,14 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
         if build_str_eq(tag, "U") {
             if fields.len() != 4 || positive != seen_positive || negative != seen_negative { return Err("truncated usage record") }
             let pkg = try build_cache_unhex(fields.index_get(1))
-            if pkg.len == 0 { return Err("empty usage package") }; let mut j = 0
+            if pkg.len() == 0 { return Err("empty usage package") }; let mut j = 0
             while j < used.len() { if build_str_eq(used.index_get(j).pkg, pkg) { return Err("duplicate usage package") }; j += 1 }
             positive = try build_cache_unsigned(fields.index_get(2)); negative = try build_cache_unsigned(fields.index_get(3)); seen_positive = 0; seen_negative = 0
             used.push(BuildUsedSymbols { pkg: pkg, referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() })
         } else if build_str_eq(tag, "P") {
             if fields.len() != 3 || used.is_empty() { return Err("orphan symbol reference") }
             let name = try build_cache_unhex(fields.index_get(1)); let ref_digest = fields.index_get(2)
-            if name.len == 0 || !build_digest_valid(ref_digest) { return Err("invalid symbol reference") }
+            if name.len() == 0 || !build_digest_valid(ref_digest) { return Err("invalid symbol reference") }
             used.index_get(used.len() - 1).referenced.push(BuildUsedSymbol { name: name, digest: ref_digest }); seen_positive += 1
         } else if build_str_eq(tag, "N") {
             if fields.len() != 2 || used.is_empty() { return Err("orphan negative reference") }
@@ -290,7 +515,7 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
         let a = build_cache_fields(lines.index_get(i), 9); defer a.destroy(); let h = build_cache_fields(lines.index_get(i + 1), 9); defer h.destroy()
         if a.len() != 2 || !build_str_eq(a.index_get(0), "A") || h.len() != 5 || !build_str_eq(h.index_get(0), "H") { return Err("invalid early metadata tags") }
         let path = try build_cache_unhex(a.index_get(1)); let pkg = try build_cache_unhex(h.index_get(1)); let semantic = h.index_get(2); let link = h.index_get(3)
-        if pkg.len == 0 || path.len == 0 || !build_digest_valid(semantic) || !build_digest_valid(link) { return Err("invalid early metadata") }
+        if pkg.len() == 0 || path.len() == 0 || !build_digest_valid(semantic) || !build_digest_valid(link) { return Err("invalid early metadata") }
         let mut j = 0
         while j < early.paths.len() { if build_str_eq(early.paths.index_get(j), path) { return Err("duplicate early upstream") }; j += 1 }
         let symbol_count = try build_cache_unsigned(h.index_get(4))
@@ -303,7 +528,7 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
             if fields.len() != 6 || !build_str_eq(fields.index_get(0), "S") { return Err("invalid early symbol tag") }
             let kind = try build_cache_unsigned(fields.index_get(1)); let flags = fields.index_get(2)
             let name = try build_cache_unhex(fields.index_get(3)); let signature = try build_cache_unhex(fields.index_get(4)); let digest = fields.index_get(5)
-            if kind > 7 || flags.len != 2 || name.len == 0 || !build_digest_valid(digest) { return Err("invalid early symbol") }
+            if kind > 7 || flags.len() != 2 || name.len() == 0 || !build_digest_valid(digest) { return Err("invalid early symbol") }
             // Native v1 treats each flag byte as true exactly when it is '1'.
             symbols.push(BuildSymbol { kind: builtin.lossy_to[i64](kind), name: name, signature: signature, digest: digest,
                 is_template: build_str_at(flags, 0) == 49, is_comptime: build_str_at(flags, 1) == 49 }); i += 1; symbol_slot += 1
@@ -315,20 +540,46 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
 fn build_read_usage(text: String) -> Result[Vec[BuildUsedSymbols], String] {
     let record = try build_cache_parse_action(text); return Ok(record.used)
 }
+const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
+const BUILD_CACHE_RECORD_MAGIC: String = "keel.cache.v2\t"
+
 fn build_read_cache_text(cache: BuildCas, path: String) -> String {
-    if !cache.fs.is_file(path) { return "" }
-    let bytes = cache.fs.read_bytes(path, 1048576) catch { return "" }; defer bytes.destroy()
-    // Read bytes rather than the legacy C-string bridge: native early v1 may
-    // ignore binary trailing lines, and action parsers must see every byte.
-    let out = build_buf_new(); let mut i = 0
-    while i < bytes.len() { build_buf_push_byte(out, build_byte(bytes, i)); i += 1 }
-    return build_buf_as_str(out)
+    return build_read_cache_text_limit(cache.fs, path, BUILD_CACHE_RECORD_LIMIT)
+}
+
+fn build_read_cache_text_limit(fs: BuildCacheFs, path: String, limit: i64) -> String {
+    if !fs.is_file(path) { return "" }
+    let bytes = fs.read_bytes(path, limit + 128) catch { return "" }
+    defer bytes.destroy()
+    if bytes.index_of_byte(0, 0).is_some() { return "" }
+    let text = bytes.to_str() catch { return "" }
+    if !starts_with(text, BUILD_CACHE_RECORD_MAGIC) {
+        return if text.len() <= limit { text } else { "" }
+    }
+    let end = find_byte_offset(text, "\n", 0) ?? { return "" }
+    let fields = build_cache_fields(build_str_slice(text, BUILD_CACHE_RECORD_MAGIC.len(), end), 9)
+    defer fields.destroy()
+    if fields.len() != 2 { return "" }
+    let payload = build_str_slice(text, end + 1, text.len())
+    if payload.len() > limit || fields.index_get(0) != build_i64_text(payload.len()) ||
+        fields.index_get(1) != sha256_hex(path + "\n" + payload) { return "" }
+    return payload
+}
+fn build_publish_cache_text(cache: BuildCas, path: String, text: String) -> Result[void, String] {
+    return build_publish_cache_text_limit(cache.fs, path, text, BUILD_CACHE_RECORD_LIMIT)
+}
+
+fn build_publish_cache_text_limit(fs: BuildCacheFs, path: String, text: String, limit: i64) -> Result[void, String] {
+    if text.len() > limit { return Err("oversized cache record") }
+    let checksum = sha256_hex(path + "\n" + text)
+    let framed = BUILD_CACHE_RECORD_MAGIC + build_i64_text(text.len()) + "\t" + checksum + "\n" + text
+    let bytes = Bytes.from_str(framed) catch { return Err("cannot allocate cache record") }
+    defer bytes.destroy()
+    return fs.publish_cache_file(path, bytes)
 }
 fn build_publish_record(cache: BuildCas, area: String, key: String, text: String) -> Result[void, String] {
-    if !build_digest_valid(key) || text.len > 1048576 { return Err("invalid or oversized cache record") }
-    cache.fs.mkdir_all(area + "/" + build_str_slice(key, 0, 2)) catch { return Err("cannot create action cache shard") }
-    cache.fs.write_atomic(build_cache_path(area, key), text) catch { return Err("cannot publish action cache record") }
-    return Ok(void)
+    if !build_digest_valid(key) { return Err("invalid cache record key") }
+    return build_publish_cache_text(cache, build_cache_path(area, key), text)
 }
 // A standalone action record has usage but no previous semantic fingerprint.
 // It can prove only Level 2; lookup pairs it with early metadata for Level 1.
@@ -407,7 +658,12 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildB
     let parsed = build_cache_parse_action(exact)
     match parsed {
         Ok(record) => { defer build_cache_usage_destroy(record.used); let found = try build_cache_record_blob(cache, record)
-            match found { Some(bytes) => { return Ok(Some(BuildCachedOutput { bytes: bytes, digest: record.digest, hit: true, cutoff: 0 })) }, None => {} }
+            match found {
+                Some(bytes) => {
+                    cache.fs.touch_cache_hit(build_cache_path("ac", key))
+                    return Ok(Some(BuildCachedOutput { bytes: bytes, digest: record.digest, hit: true, cutoff: 0 }))
+                }, None => {},
+            }
         },
         Err(_) => {},
     }
@@ -422,14 +678,16 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildB
     let found = try build_cache_record_blob(cache, record)
     match found {
         Some(bytes) => {
+            cache.fs.touch_cache_hit(build_cache_path("early", early_key))
+            cache.fs.touch_cache_hit(build_cache_path("ac", early.key))
             if promote {
                 // Re-rendering also upgrades v1/v2 and normalizes usage.
                 let action = build_cache_render_native(record.digest, builtin.lossy_to[u64](bytes.len()), record.bmeta, record.bmeta_size, record.used)
                 let early_record = build_cache_render_early(key, upstreams)
-                if early_record.len == 0 { bytes.destroy(); return Err("early record exceeds cache limit") }
+                if early_record.len() == 0 { bytes.destroy(); return Err("early record exceeds cache limit") }
                 build_publish_record(cache, "ac", key, action) catch error { bytes.destroy(); return Err(error) }
                 // An unreadable early index must not prevent exact promotion.
-                if early_record.len <= 1048576 { build_publish_record(cache, "early", early_key, early_record) catch error { bytes.destroy(); return Err(error) } }
+                if early_record.len() <= 1048576 { build_publish_record(cache, "early", early_key, early_record) catch error { bytes.destroy(); return Err(error) } }
             }
             return Ok(Some(BuildCachedOutput { bytes: bytes, digest: record.digest, hit: true, cutoff: cutoff }))
         },
@@ -452,11 +710,11 @@ pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec
     // not create an entry that only the writer would consider a hit.
     let checked = build_cache_parse_action(record) catch error { output.bytes.destroy(); return Err(error) }; build_cache_usage_destroy(checked.used)
     let early_record = build_cache_render_early(key, upstreams)
-    if early_record.len == 0 { output.bytes.destroy(); return Err("early record exceeds cache limit") }
+    if early_record.len() == 0 { output.bytes.destroy(); return Err("early record exceeds cache limit") }
     build_cas_put(cache, output.bytes) catch error { output.bytes.destroy(); return Err(error) }
     build_publish_record(cache, "ac", key, record) catch error { output.bytes.destroy(); return Err(error) }
     // Oversized dependency metadata only disables the optional early index.
-    if !upstreams.is_empty() && early_record.len <= 1048576 { build_publish_record(cache, "early", early, early_record) catch error { output.bytes.destroy(); return Err(error) } }
+    if !upstreams.is_empty() && early_record.len() <= 1048576 { build_publish_record(cache, "early", early, early_record) catch error { output.bytes.destroy(); return Err(error) } }
     return Ok(BuildCachedOutput { bytes: output.bytes, digest: digest, hit: false, cutoff: 0 })
 }
 fn build_record_cutoff_exact(record: String, upstreams: Vec[BuildBmeta]) -> bool {
@@ -470,6 +728,13 @@ extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+extern "C" fn keel_fs_cache_crc32(bytes: i64) -> i64
+extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
+extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_materialize(from: i64, source: String, to: i64, path: String, limit: i64, mode: i64) -> i64
+extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
+extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
+extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_last_err() -> i64
@@ -488,6 +753,17 @@ impl BuildCacheFs {
         return Ok(void)
     }
     fn is_file(self, path: String) -> bool { return unsafe { keel_fs_os_is_file(self.handle, path) } != 0 }
+    fn touch_cache_hit(self, path: String) {
+        unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
+    }
+    fn publish_cache_file(self, path: String, bytes: Bytes) -> Result[void, String] {
+        try self.mkdir_all(host_path_dirname(path))
+        let staging_key = sha256_hex(path)
+        if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
+            return Err("cannot publish cache file " + path)
+        }
+        return Ok(void)
+    }
     fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
     fn write_atomic(self, path: String, text: String) -> Result[void, String] {
         if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
@@ -507,7 +783,7 @@ impl BuildCacheFs {
         defer count_buffer.destroy()
         let count = unsafe { builtin.ptr_cast[*mut usize](count_buffer.as_mut_ptr()) }
         let data = Bytes.with_capacity(length) catch { return Err("out of memory reading cache range") }
-        let status = unsafe { keel_osfs_read_at_bytes(self.handle, path, builtin.lossy_to[usize](path.len), offset,
+        let status = unsafe { keel_osfs_read_at_bytes(self.handle, path, builtin.lossy_to[usize](path.len()), offset,
             data.as_mut_ptr(), builtin.lossy_to[usize](length), count) }
         if status != 0 || unsafe { *count } != builtin.lossy_to[usize](length) {
             data.destroy()
@@ -517,7 +793,7 @@ impl BuildCacheFs {
         return Ok(data)
     }
     pub fn read_bytes(self, path: String, limit: i64) -> Result[Bytes, String] {
-        let path_len = builtin.lossy_to[usize](path.len)
+        let path_len = builtin.lossy_to[usize](path.len())
         let count_buffer = Bytes.with_capacity(8) catch { return Err("out of memory reading CAS") }; defer count_buffer.destroy()
         let count = unsafe { builtin.ptr_cast[*mut usize](keel_bytes_data(count_buffer.runtime_handle())) }; let mut capacity = if limit < 4096 { limit + 1 } else { 4096 }
         while true { let data = Bytes.with_capacity(capacity) catch { return Err("out of memory reading CAS") }

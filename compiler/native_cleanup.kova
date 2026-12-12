@@ -9,11 +9,19 @@ import state
 
 // Stage-1 reserves four i64 slots for the runtime cleanup header.
 const CLEANUP_PAYLOAD_WORD: i64 = 4
-const CLEANUP_ARMED_U32: i64 = 7
+const ERR_SITE_PROPAGATION: i64 = 1
+const ERR_SITE_ORIGIN: i64 = 2
 
 fn emit_cleanup_runtime(st: CompilerState) {
-    if read_state_cell(st.error_cleanup_used) != 0 && lookup_fn(st, "keel_task_is_canceled") < 0 {
-        emit_line(st, "EXT keel_task_is_canceled bool")
+    let err_sites = read_state_cell(st.err_site_used)
+    if (err_sites & ERR_SITE_PROPAGATION) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
+        emit_line(st, "EXT keel_obs_record_err_propagation void u32")
+    }
+    if (err_sites & ERR_SITE_ORIGIN) != 0 && lookup_fn(st, "keel_obs_record_err_origin") < 0 {
+        emit_line(st, "EXT keel_obs_record_err_origin void u32")
+    }
+    if read_state_cell(st.error_cleanup_used) != 0 && lookup_fn(st, "keel_task_is_cancelled") < 0 {
+        emit_line(st, "EXT keel_task_is_cancelled bool")
     }
     if read_state_cell(st.cleanup_runtime) == 0 { return }
     if lookup_fn(st, "keel_cleanup_top") < 0 { emit_line(st, "EXT keel_cleanup_top i64") }
@@ -27,6 +35,38 @@ fn emit_cleanup_runtime(st: CompilerState) {
         emit_line(st, f"EXPR (call keel_island_unpin_mut (PTR_LOAD ptr_mut:void (var $node){island_handle_field(st)}) (cast u64 (PTR_LOAD i64 (var $node) (int 5))))")
         emit_line(st, "ENDFN")
     }
+}
+
+fn error_site_call(st: CompilerState, pos: i64, is_origin: bool) -> String {
+    if read_state_cell(st.err_site_recording) == 0 { return "" }
+    let flag = if is_origin { ERR_SITE_ORIGIN } else { ERR_SITE_PROPAGATION }
+    let hook = if is_origin { "keel_obs_record_err_origin" } else { "keel_obs_record_err_propagation" }
+    write_state_cell(st.err_site_used, read_state_cell(st.err_site_used) | flag)
+    let file = host_path_basename(svec_get(st.tok_files, pos))
+    let key = f"{package_name(st, pos)}:{file}:{i64_text(ivec_get(st.tok_offsets, pos))}:err"
+    let hash = sym_index_hash(key) & 4294967295
+    let site = if hash == 0 { 1 } else { hash }
+    let scalar = f"(scalar u32 {i64_text(site)})"
+    let call = f"(call {hook} {scalar})"
+    if st.hir_frontend_capture.is_some() {
+        let argument = hir_frontend_record(st, scalar, 11, HirFrontendValue.Integer(builtin.bitcast[u64](site)))
+        let values = svec_new()
+        let _arg = svec_push(values, argument)
+        let _call = hir_frontend_call(st, call, TY_VOID, hook, values)
+    }
+    return " " + call
+}
+
+fn prepare_returning_error(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let mut returned = value
+    if aggregate_kind(st, ty) == AGG_RESULT && str_starts_with(value, "(wrap err ") {
+        let call = error_site_call(st, pos, true)
+        if call != "" {
+            returned = str_slice(value, 0, str_len(value) - 1) + call + ")"
+            returned = hir_frontend_error_origin(st, returned, ty, value, str_slice(call, 1, str_len(call)))
+        }
+    }
+    return preserve_returning_cold_error(st, ty, returned)
 }
 
 fn cleanup_callback(st: CompilerState, pos: i64, callback: String) -> String {
@@ -53,15 +93,14 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
         if kind == TOK_RBRACE { depth -= 1 }
         if kind == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "defer") || str_eq(word, "errdefer") ||
-                (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) { return 1 }
+            if str_eq(word, "defer") || str_eq(word, "errdefer") { return 1 }
         }
         pos += 1
     }
     return 0
 }
 
-fn emit_cleanup_place(st: CompilerState, binding: i64) {
+fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
     if binding < 0 || read_state_cell(st.cleanup_addressing) == 0 || !var_mutable(st, binding) { return }
     let ty = var_type(st, binding)
     if ty < 0 { return }
@@ -69,62 +108,31 @@ fn emit_cleanup_place(st: CompilerState, binding: i64) {
     let pos = ivec_get(st.var_positions, binding)
     let kir = ty_to_kir(st, ty)
     let ptr_ty = f"ptr_mut:{kir}"
-    let storage = stack_slot_address(st, pos, f"cleanup_place:{kir}", ptr_ty,
-        f"(var {var_kir_name(st, binding)})")
+    let value = f"(var {var_kir_name(st, binding)})"
+    let storage = if borrowed {
+        scoped_mut_address(st, raw_pointer_type(st, pos, ty, true), value)
+    } else {
+        stack_slot_address(st, pos, f"cleanup_place:{kir}", ptr_ty, value)
+    }
     emit_stmt(st, "LET", "let", f" {ptr} {ptr_ty} {storage}")
     svec_set(st.var_cleanup_places, binding, ptr)
 }
 
-fn using_record(st: CompilerState, binding: i64) -> String {
-    return svec_get(st.var_using_records, binding)
+fn emit_cleanup_place(st: CompilerState, binding: i64) {
+    bind_cleanup_place(st, binding, false)
 }
 
-fn using_set_armed(st: CompilerState, record: String, armed: bool) {
-    if str_eq(record, "") { return }
-    if armed {
-        let index = if configured_pointer_width(st) == 32 { 4 } else { CLEANUP_ARMED_U32 }
-        emit_stmt(st, "EXPR", "expr", f" (PTR_STORE u32 (var {record}){cleanup_field(index)} (scalar u32 1))")
-    } else {
-        emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_disarm (var {record}))")
-    }
-}
-
-fn using_update_snapshot(st: CompilerState, binding: i64) {
-    if !str_eq(cleanup_place_name(st, binding), "") { return }
-    let record = using_record(st, binding)
-    let ty = ty_to_kir(st, var_type(st, binding))
-    let snapshot = f"(PTR_LOAD i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)})"
-    emit_stmt(st, "EXPR", "expr", f" (PTR_STORE {ty} {snapshot} (int 0) {var_kir_value(st, binding)})")
-}
-
-fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
-    let owner = pointee_type(st, ty)
-    let mut id = container_method(st, pos, value, owner, "destroy")
-    if id < 0 { id = container_method(st, pos, value, owner, "close") }
-    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != 1 || fn_ret(st, id) != TY_VOID {
-        report_error_at(st, pos, "E0910", "`using` requires a resource with a `destroy()` or `close()` method returning void")
-        return -1
-    }
-    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(st.fn_positions, id)), owner, 1)
-    return id
-}
-
-fn register_cleanup_for(st: CompilerState, pos: i64, ty: i64, value: String, place: String,
-                        id: i64) -> String {
+fn register_cold_error_guard(st: CompilerState, pos: i64, ty: i64, value: String, id: i64) -> String {
     write_state_cell(st.cleanup_runtime, 1)
     let kir = ty_to_kir(st, ty)
-    let callback = f"$using.cleanup.{new_temporary(st)}"
+    let callback = f"$cold_error.cleanup.{new_temporary(st)}"
     let mark = new_temporary(st)
     let record = new_temporary(st)
     let snapshot = new_temporary(st)
     let _callback = svec_push(st.closure_functions, f"FN {callback} void $record:i64 $reason:i32\nLET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $resource {kir} (PTR_LOAD {kir} (var $snapshot) (int 0))\nEXPR {container_call(st, id, "(var $resource)", "")}\nENDFN")
     emit_stmt(st, "LET", "let", f" {mark} i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "using_node", 5)}")
-    let payload = if str_eq(place, "") {
-        stack_slot(st, pos, f"using_payload:{kir}", value)
-    } else {
-        f"(PTR_LOAD i64 {stack_slot(st, pos, f"using_pointer:{kir}", f"(var {place})")} (int 0))"
-    }
+    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "cold_error_node", 5)}")
+    let payload = stack_slot(st, pos, f"cold_error_payload:{kir}", value)
     emit_stmt(st, "LET", "let", f" {snapshot} i64 {payload}")
     emit_stmt(st, "EXPR", "expr", f" (PTR_STORE i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)} (var {snapshot}))")
     emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_push (var {record}) (scalar i32 2) {cleanup_callback(st, pos, callback)} (var {record}))")
@@ -134,12 +142,6 @@ fn register_cleanup_for(st: CompilerState, pos: i64, ty: i64, value: String, pla
     return record
 }
 
-fn register_resource_cleanup(st: CompilerState, pos: i64, ty: i64, value: String, place: String) -> String {
-    let id = using_destructor(st, pos, ty, value)
-    if id < 0 { return "" }
-    return register_cleanup_for(st, pos, ty, value, place, id)
-}
-
 fn register_cold_error_cleanup(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let owner = pointee_type(st, ty)
     let id = container_method(st, pos, value, owner, "__unpin_and_destroy")
@@ -147,15 +149,7 @@ fn register_cold_error_cleanup(st: CompilerState, pos: i64, ty: i64, value: Stri
         report_error_at(st, pos, "E0910", "cold error guards require an ownership release")
         return ""
     }
-    return register_cleanup_for(st, pos, ty, value, "", id)
-}
-
-fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
-    let record = register_resource_cleanup(st, pos, var_type(st, binding), var_kir_value(st, binding),
-        cleanup_place_name(st, binding))
-    if str_eq(record, "") { return }
-    svec_set(st.var_using_records, binding, record)
-    flow_defer_finish(st, flow_defer_start(st))
+    return register_cold_error_guard(st, pos, ty, value, id)
 }
 
 fn track_cold_error_guard(st: CompilerState, record: String, original: String) -> i64 {
@@ -202,6 +196,8 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
     let saved = new_temporary(st)
     let kir = ty_to_kir(st, ty)
     let local = f"(var {saved})"
+    remember_placement_origin(st, local, placement_origin(st, ty, value))
+    remember_bytes_evidence(st, local, owned_bytes_evidence(st, ty, value))
     return f"(with_expr {kir} none (block (let {saved} {kir} {value}) (expr (match_expr bool {local} (arm err:{returned}:{ty_to_kir(st, err)} (block{disarm} (tail (bool 1)))) (default (bool 0)))) (tail {local})))"
 }
 
@@ -236,13 +232,31 @@ fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> S
     let condition = f"(match_expr bool {local} (arm err:_:{ty_to_kir(st, type_component(st, ty, 1))} (bool 1)) (default (bool 0)))"
     let flags = errdefer_statements(st, base, condition)
     if str_eq(flags, "") { return value }
+    remember_placement_origin(st, local, placement_origin(st, ty, value))
+    remember_bytes_evidence(st, local, owned_bytes_evidence(st, ty, value))
     let kir = ty_to_kir(st, ty)
-    return f"(with_expr {kir} none (block (let {name} {kir} {value}){flags} (tail {local})))"
-}
-
-fn cleanup_cancel_condition(st: CompilerState, error_flag: String) -> String {
-    write_state_cell(st.error_cleanup_used, 1)
-    return f"(bin || (var {error_flag}) (call keel_task_is_canceled))"
+    let rendered = f"(with_expr {kir} none (block (let {name} {kir} {value}){flags} (tail {local})))"
+    if st.hir_frontend_capture.is_none() { return rendered }
+    let mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous = begin_capture(st)
+    hir_frontend_statement(st, "LET", "let", f" {name} {kir} {value}", name, kir, "", "", value)
+    let _local = hir_frontend_record(st, local, ty, HirFrontendValue.Binding(name))
+    let failed = hir_frontend_error_flag(st, condition, local)
+    let cleanups = ivec_get(read_state_cell(st.move_flow), 5)
+    for i in base..flow_defer_count(st) {
+        let cleanup = ivec_get(cleanups, i)
+        if flow_defer_is_error_only(cleanup) {
+            let flag = cleanup_error_name(cleanup)
+            let place = hir_frontend_record(st, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
+            hir_frontend_statement(st, "SET", "set", f" {place} {failed}", "", "", "", place, failed)
+        }
+    }
+    let buffer = read_state_cell(st.kir_buf)
+    let body = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    hir_frontend_inline_block(st, buffer, body, local, ty)
+    return hir_frontend_scoped_expr(st, rendered, ty, kir_block(body, local))
 }
 
 fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
@@ -251,9 +265,6 @@ fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
     let mut i = 0
     while i < ivec_get(cleanup, 4) {
         if contains_number(references, ivec_get(st.var_positions, i)) {
-            // Mutable receiver parameters can be borrowed by the caller.
-            // Preserve their existing place-based KIR when no local slot exists.
-            if var_mutable(st, i) && str_eq(cleanup_place_name(st, i), "") { return 0 }
             let _binding = ivec_push(bindings, i)
         }
         i += 1
@@ -281,14 +292,6 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         buf_push_str(initializers, f" {field}=(var {name})")
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
-        let guard = using_record(st, binding)
-        if !str_eq(guard, "") {
-            let field = f"capture{i64_text(index)}"
-            buf_push_str(fields, f" {field}:i64")
-            buf_push_str(initializers, f" {field}=(var {guard})")
-            buf_push_str(locals, f"LET {guard} i64 (field (var $env) {field} {i64_text(index)})\n")
-            index += 1
-        }
         i += 1
     }
     let mut entry = f"FN {callback} void $record:i64 $reason:i32\n"
@@ -298,51 +301,62 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         payload = stack_slot(st, pos, f"defer_payload:{env}", f"(struct {env}{buf_as_str(initializers)})")
         entry = f"{entry}LET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $env {env_kir} (PTR_LOAD {env_kir} (var $snapshot) (int 0))\n{buf_as_str(locals)}"
     }
-    let _callback = svec_push(st.closure_functions, f"{entry}EXPR (with_expr void none {kir_block(body, "")})\nENDFN")
+    let block = kir_block(body, "")
+    let omitted = ivec_len(captures) == 0 && hir_frontend_lift(st, callback, TY_VOID, block, "", 0)
+    let work = if omitted { "" } else { f"EXPR (with_expr void none {block})\n" }
+    let _callback = svec_push(st.closure_functions, f"{entry}{work}ENDFN")
 
     write_state_cell(st.cleanup_runtime, 1)
     let mark = new_temporary(st)
     let record = new_temporary(st)
-    let kind = if on_error { "1" } else { "0" }
-    emit_stmt(st, "LET", "let", f" {mark} i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "defer_node", 5)}")
+    let top = hir_frontend_render_call(st, 0, "keel_cleanup_top", 0)
+    let storage = stack_words(st, pos, "defer_node", 5)
+    hir_frontend_statement(st, "LET", "let", f" {mark} i64 {top}", mark, "i64", "", "", top)
+    hir_frontend_statement(st, "LET", "let", f" {record} i64 {storage}", record, "i64", "", "", storage)
     if ivec_len(captures) > 0 {
         emit_stmt(st, "EXPR", "expr", f" (PTR_STORE i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)} {payload})")
     }
-    emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_push (var {record}) (scalar i32 {kind}) {cleanup_callback(st, pos, callback)} (var {record}))")
+    let record_value = hir_frontend_record(st, f"(var {record})", 0, HirFrontendValue.Binding(record))
+    let args = svec_new()
+    let _receiver = svec_push(args, record_value)
+    let _kind = svec_push(args, hir_frontend_integer(st, 8, if on_error { 1 } else { 0 }))
+    let address = cleanup_callback(st, pos, callback)
+    if str_starts_with(address, "(FN_ADDR ") {
+        let _callback_address = hir_frontend_record_type(st, address, "(fnptr:((i64),(i32)):(void))",
+            HirFrontendValue.Closure("FN_ADDR", callback, "", 0, 0))
+    }
+    let _callback_arg = svec_push(args, address)
+    let _payload = svec_push(args, record_value)
+    let push = hir_frontend_render_call(st, TY_VOID, "keel_cleanup_push", args)
+    hir_frontend_statement(st, "EXPR", "expr", f" {push}", "", "", "", "", push)
     return mark
 }
 
 fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, on_error: bool) {
     let flag = cleanup_error_name(cleanup)
-    if on_error { emit_stmt(st, "LET", "let", f" {flag} bool (bool 0)") }
+    if on_error {
+        let initial = hir_frontend_bool(st, false)
+        hir_frontend_statement(st, "LET", "let", f" {flag} bool {initial}", flag, "bool", "", "", initial)
+    }
     let captures = cleanup_capture_bindings(st, cleanup)
-    let mark = if captures != 0 {
-        emit_defer_callback(st, pos, captures, body, on_error)
-    } else {
-        ""
-    }
-    emit_control(st, "DEFER", " (defer (block")
-    if !str_eq(mark, "") {
-        let reason = if on_error {
-            f"(ifexpr i32 (call keel_task_is_canceled) (scalar i32 3) (ifexpr i32 (var {flag}) (scalar i32 1) (scalar i32 0)))"
-        } else {
-            "(scalar i32 0)"
-        }
-        if on_error { write_state_cell(st.error_cleanup_used, 1) }
-        emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_unwind_to (var {mark}) {reason})")
-    } else {
-        let work = f"(with_expr void none {kir_block(body, "")})"
-        if on_error {
-            let condition = cleanup_cancel_condition(st, flag)
-            emit_control(st, f"IF {condition}", f" (if {condition} (block")
-            emit_stmt(st, "EXPR", "expr", f" {work}")
-            emit_control(st, "ENDIF", "))")
-        } else {
-            emit_stmt(st, "EXPR", "expr", f" {work}")
-        }
-    }
-    emit_control(st, "ENDDEFER", "))")
+    let mark = emit_defer_callback(st, pos, captures, body, on_error)
+    hir_frontend_control(st, "DEFER", "", " (defer (block", "", "", "", "")
+    let normal_exit = hir_frontend_integer(st, 8, 0)
+    let reason = if on_error {
+        write_state_cell(st.error_cleanup_used, 1)
+        let place = hir_frontend_record(st, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
+        let error_exit = hir_frontend_integer(st, 8, 1)
+        let result = hir_frontend_if(st, f"(ifexpr i32 {place} {error_exit} {normal_exit})", 8, place, error_exit, normal_exit)
+        let canceled = hir_frontend_render_call(st, TY_BOOL, "keel_task_is_cancelled", 0)
+        let cancel_exit = hir_frontend_integer(st, 8, 3)
+        hir_frontend_if(st, f"(ifexpr i32 {canceled} {cancel_exit} {result})", 8, canceled, cancel_exit, result)
+    } else { normal_exit }
+    let args = svec_new()
+    let _mark = svec_push(args, hir_frontend_record(st, f"(var {mark})", 0, HirFrontendValue.Binding(mark)))
+    let _reason = svec_push(args, reason)
+    let call = hir_frontend_render_call(st, TY_VOID, "keel_cleanup_unwind_to", args)
+    hir_frontend_statement(st, "EXPR", "expr", f" {call}", "", "", "", "", call)
+    hir_frontend_control(st, "ENDDEFER", "", "))", "", "", "", "")
 }
 
 fn enable_unwind_defers(st: CompilerState) {
@@ -350,7 +364,7 @@ fn enable_unwind_defers(st: CompilerState) {
     while pos < ivec_len(st.tok_kinds) {
         if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "errdefer") || (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) ||
+            if str_eq(word, "errdefer") ||
                 isolate_call_prefix(st, pos) > 0 ||
                 (str_eq(word, "with") && ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN &&
                  str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON) {

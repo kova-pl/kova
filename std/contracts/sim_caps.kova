@@ -1,0 +1,149 @@
+//! ClockCap / RngCap & `@invariant` (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
+//! Zero-cost `@repr(.transparent)` narrow capability wrappers bridged to `keel_sim_chaos_t`
+//! for zero-code-change Deterministic Simulation Testing (DST), paired with pure scalar
+//! `@invariant` violation sentinels writing `FatalPacketV1` (`BuildID` + `chaos_seed` +
+//! `transcript_hash` + `active_site_id`) directly into the OOB `MAP_SHARED` flight ring.
+
+package std.contracts.sim_caps
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_cap_clock_now_ns(chaos_handle: u64) -> i64
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_cap_rng_next_u64(chaos_handle: u64) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_cap_invariant_fatal(
+    site_id: u32,
+    build_id_fold32: u32,
+    chaos_seed: u64,
+    transcript_hash: u64,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> void
+
+// Zero-cost transparent Clock capability (`0` = production OS monotonic clock;
+// non-zero = deterministic `keel_sim_chaos_t*` virtual clock + FNV-1a transcript).
+@repr(.transparent)
+pub struct ClockCap {
+    pub chaos_handle: u64,
+}
+
+// Zero-cost transparent RNG capability (`0` = production entropy stream;
+// non-zero = deterministic `keel_sim_chaos_t*` SplitMix64 stream + FNV-1a transcript).
+@repr(.transparent)
+pub struct RngCap {
+    pub chaos_handle: u64,
+}
+
+@repr(.c)
+pub struct InvariantFatalSnapshotV1 {
+    pub triggered: bool,
+    pub active_site_id: u32,
+    pub build_id_fold32: u32,
+    pub chaos_seed: u64,
+    pub transcript_hash: u64,
+    pub lhs_val: u64,
+    pub rhs_val: u64,
+}
+
+impl ClockCap {
+    @no_alloc
+    @no_suspend
+    pub fn live() -> ClockCap {
+        return ClockCap { chaos_handle: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_sim_chaos(chaos_ptr_addr: u64) -> ClockCap {
+        return ClockCap { chaos_handle: chaos_ptr_addr }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn now_mono_ns(self) -> i64 {
+        return unsafe { keel_sim_cap_clock_now_ns(self.chaos_handle) }
+    }
+}
+
+impl RngCap {
+    @no_alloc
+    @no_suspend
+    pub fn live() -> RngCap {
+        return RngCap { chaos_handle: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_sim_chaos(chaos_ptr_addr: u64) -> RngCap {
+        return RngCap { chaos_handle: chaos_ptr_addr }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn next_u64(self) -> u64 {
+        return unsafe { keel_sim_cap_rng_next_u64(self.chaos_handle) }
+    }
+}
+
+// Hot-path scalar `@invariant` check: strictly 1 scalar compare + cold branch (`cmp + jcc`),
+// zero heap allocation; on violation writes `FatalPacketV1` directly to OOB SHM.
+@no_alloc
+@no_suspend
+pub fn check_scalar_invariant_oob(
+    cond: bool,
+    active_site_id: u32,
+    build_id_fold32: u32,
+    chaos_seed: u64,
+    transcript_hash: u64,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> InvariantFatalSnapshotV1 {
+    if cond {
+        return InvariantFatalSnapshotV1 {
+            triggered: false,
+            active_site_id: 0,
+            build_id_fold32: 0,
+            chaos_seed: 0,
+            transcript_hash: 0,
+            lhs_val: 0,
+            rhs_val: 0,
+        }
+    }
+    return InvariantFatalSnapshotV1 {
+        triggered: true,
+        active_site_id: active_site_id,
+        build_id_fold32: build_id_fold32,
+        chaos_seed: chaos_seed,
+        transcript_hash: transcript_hash,
+        lhs_val: lhs_val,
+        rhs_val: rhs_val,
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn enforce_scalar_invariant_fatal(
+    cond: bool,
+    active_site_id: u32,
+    build_id_fold32: u32,
+    chaos_seed: u64,
+    transcript_hash: u64,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> void {
+    if !cond {
+        unsafe {
+            keel_sim_cap_invariant_fatal(
+                active_site_id,
+                build_id_fold32,
+                chaos_seed,
+                transcript_hash,
+                lhs_val,
+                rhs_val,
+            )
+        }
+    }
+}

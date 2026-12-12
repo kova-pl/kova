@@ -1,6 +1,6 @@
 package kova_stage1
 
-import std.workspace.{build_manifest_destroy, parse_manifest}
+import std.sys.workspace.{build_manifest_destroy, parse_manifest}
 import driver_fmt_lint
 import driver_check
 import runtime_abi
@@ -16,7 +16,7 @@ extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 
 pub struct DriverDocItem {
     file: String, name: String, kind: String, owner: String, signature: String, doc: String, public: bool,
-    type_text: String = "", line: i64 = 0, col: i64 = 0,
+    hidden: bool = false, type_text: String = "", line: i64 = 0, col: i64 = 0,
     effects: String = "", deprecated: String = "", since: String = "", note: String = "", replacement: String = "",
 }
 pub struct DriverDocModule { file: String, doc: String, items: Vec[DriverDocItem], }
@@ -64,8 +64,8 @@ fn driver_doc_item(cursor: JsonCursor) -> Result[DriverDocItem, JsonDecodeErr] {
 fn driver_doc_matches_file(raw: String, file: String) -> bool {
     if raw == "" { return false }
     let project = driver_find_project_root(file)
-    let root = if project == "" { path_dirname(file) } else { project }
-    for base in [root, path_dirname(file), ""] {
+    let root = if project == "" { host_path_dirname(file) } else { project }
+    for base in [root, host_path_dirname(file), ""] {
         let candidate = driver_graph_path(base, raw)
         if candidate == file { return true }
         if canonical_file(candidate) != "" { return false }
@@ -188,7 +188,7 @@ fn driver_doc_owner_target(owner: String) -> String {
 }
 
 fn driver_doc_visible(item: DriverDocItem, items: Vec[DriverDocItem]) -> bool {
-    if item.kind == "local" || item.kind == "param" || item.kind == "reference" { return false }
+    if item.hidden || item.kind == "local" || item.kind == "param" || item.kind == "reference" { return false }
     if item.owner == "" {
         return item.public && (item.kind == "fn" || item.kind == "const" || item.kind == "type" ||
             item.kind == "struct" || item.kind == "enum" || item.kind == "trait")
@@ -377,6 +377,7 @@ fn driver_doc_parse_annotation(item: DriverDocItem, source: String, mask: String
     if name == "pure" || name == "no_alloc" || name == "no_suspend" {
         item.effects = driver_doc_effect_add(item.effects, name)
     }
+    if name == "doc" { item.hidden = true }
     if name != "deprecated" { return item }
     at = driver_doc_skip_space(mask, at, end)
     if str_at(mask, at) == 40 {
@@ -618,7 +619,7 @@ fn driver_doc_page_index(pages: Vec[DriverDocPage], path: String) -> i64 {
 
 fn driver_doc_resolve_file(pages: Vec[DriverDocPage], mut raw: String, root: String, entry: String) -> i64 {
     if raw == "" { return -1 }
-    for base in [root, path_dirname(entry), ""] {
+    for base in [root, host_path_dirname(entry), ""] {
         let candidate = driver_graph_path(base, raw)
         let index = driver_doc_page_index(pages, candidate)
         if index >= 0 || canonical_file(candidate) != "" { return index }
@@ -784,7 +785,7 @@ fn driver_doc_assign_slugs(mut pages: Vec[DriverDocPage], root: String) {
 }
 
 fn driver_doc_public_top(item: DriverDocItem) -> bool {
-    return item.owner == "" && item.public && (item.kind == "struct" || item.kind == "enum" ||
+    return !item.hidden && item.owner == "" && item.public && (item.kind == "struct" || item.kind == "enum" ||
         item.kind == "trait" || item.kind == "type" || item.kind == "const" || item.kind == "fn")
 }
 
@@ -846,7 +847,7 @@ fn driver_doc_build_nodes(page: DriverDocPage) {
     }
     for kind in ["field", "type", "fn", "impl"] {
         for symbol in page.symbols {
-            if symbol.kind != kind || (symbol.owner == "" && kind != "impl") { continue }
+            if symbol.hidden || symbol.kind != kind || (symbol.owner == "" && kind != "impl") { continue }
             let mut item = symbol
             let dot = find_byte_offset(item.owner, ".", 0) ?? { str_len(item.owner) }
             let target = if kind == "impl" { driver_doc_owner_target(item.name) }
@@ -905,7 +906,7 @@ fn driver_doc_load_site(input: String, mut pages: Vec[DriverDocPage], analyze: f
     let project = driver_find_project_root(input)
     let root = if canonical_file(input) == "" && !ends_with(input, "/...") && input != "..." {
         unsafe { keel_path_realpath(input) }
-    } else if project != "" { project } else { path_dirname(files.index_get(0)) }
+    } else if project != "" { project } else { host_path_dirname(files.index_get(0)) }
     for file in files {
         let relative = path_relative(root, file)
         let qualifier = if starts_with(relative, "../") { path_stem(file) }
@@ -925,7 +926,7 @@ fn driver_doc_load_site(input: String, mut pages: Vec[DriverDocPage], analyze: f
     let mut doc = ""
     let mut intro = 0
     let mut package_name = ""
-    let manifest = driver_tool_read(path_join(root, "mod.kova")) catch { "" }
+    let manifest = driver_tool_read(host_path_join(root, "mod.kova")) catch { "" }
     if manifest != "" {
         let parsed = parse_manifest(manifest)
         if let Ok(value) = parsed { package_name = value.name; build_manifest_destroy(value) }
@@ -942,7 +943,7 @@ fn driver_doc_load_site(input: String, mut pages: Vec[DriverDocPage], analyze: f
         pages.index_set(i, page)
         i += 1
     }
-    if package_name == "" { package_name = path_basename(root) }
+    if package_name == "" { package_name = host_path_basename(root) }
     if package_name == "" { package_name = "package" }
     return Ok(DriverDocSite { name: package_name, doc: doc, intro: intro, pages: pages })
 }

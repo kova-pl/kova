@@ -8,6 +8,20 @@
 extern "C" {
 #endif
 
+/* Task-local snapshots use addresses of Keel String values in ABI words.
+ * The runtime owns its copy until the binding and all inheriting tasks exit. */
+int64_t keel_task_local_create(void);
+int64_t keel_task_local_push(int64_t id, int64_t value_address);
+void keel_task_local_pop(int64_t binding);
+bool keel_task_local_get(int64_t id, int64_t out_address);
+uint64_t keel_task_deadline_ns(void);
+bool keel_task_is_cancelled(void);
+
+/* Non-inherited breaker admissions keyed by a task-local identity. Taking
+ * the admission consumes it and returns zero when there is no watermark. */
+uint64_t keel_task_causal_admit(int64_t breaker_id);
+uint64_t keel_task_causal_take_admission(int64_t breaker_id);
+
 /* Opaque i64 handles. Creation returns zero on failure. Pass live handles of
  * the corresponding kind, and serialize destruction with all other calls.
  * Zero selects the default worker count or an unlimited task count. */
@@ -25,7 +39,15 @@ int64_t keel_vthread_offload_cpu(int64_t manager, keel_cpu_entry_fn_t entry, int
  * Both compilers emit keel_fn_keel_vthread_entry for that definition. The
  * caller must keep any resources referenced by arg alive until tasks drain. */
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg);
+void keel_vthread_call_entry(int64_t entry, int64_t arg);
 int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg);
+typedef void (*keel_spawn_permit_callback_t)(int64_t permit);
+/* Returns a permit handle or a negated KEEL_SPAWN_* failure. */
+int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size, int64_t alignment);
+int64_t keel_vthread_spawn_permit_storage(int64_t permit);
+void keel_vthread_spawn_permit_commit(int64_t permit, keel_spawn_permit_callback_t run,
+                                      keel_spawn_permit_callback_t drop);
+void keel_vthread_spawn_permit_abort(int64_t permit);
 /* Tier 4 spawn: drives an LLVM switched-resume coroutine on the
  * manager's stackless scheduler. Returns a KEEL_SPAWN_* status. */
 int64_t keel_vthread_spawn_stackless(int64_t manager, keel_sl_entry_fn_t entry, void* arg);
@@ -162,6 +184,16 @@ int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
+int64_t keel_fs_cache_crc32(int64_t bytes_handle);
+int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
+int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path);
+/* Returns 1 for copy-on-write clone, 0 for a byte copy, and -1 on failure. */
+int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, const char* path,
+                               int64_t limit, int64_t mode);
+/* Nonblocking shared/exclusive lock. Release with keel_rt_host_unlock_file. */
+int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive);
+void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce_seconds);
+int64_t keel_fs_os_cache_available(int64_t fs);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
 int64_t keel_fs_os_exists(int64_t fs, const char* path);
 int64_t keel_fs_os_is_dir(int64_t fs, const char* path);
@@ -176,6 +208,23 @@ void keel_fs_os_destroy(int64_t fs);
 /* Read immediately after open/read/temp_dir without an intervening suspension.
  * Empty files return "" with KEEL_IO_OK. Strings outlive the Fs handle. */
 int64_t keel_fs_os_last_err(void);
+
+/* Native streaming handles. Failures are negative status codes. Open and
+ * readdir return owned handles. Transfer offsets -1 and -2 select the
+ * sequential cursor and append, respectively. Metadata returns byte size
+ * for regular files and -1 for directories. Directory names borrow storage
+ * from the snapshot and are empty on invalid UTF-8. */
+int64_t keel_fs_stream_open(int64_t fs, const char* path, int64_t path_len, int64_t mode);
+int64_t keel_fs_stream_read(int64_t file, int64_t offset, int64_t len, int64_t bytes);
+int64_t keel_fs_stream_write(int64_t file, int64_t offset, int64_t bytes);
+int64_t keel_fs_stream_sync(int64_t file, bool data_only);
+int64_t keel_fs_stream_metadata(int64_t file);
+int64_t keel_fs_stream_readdir(int64_t file, int64_t limit);
+int64_t keel_fs_stream_dir_count(int64_t snapshot);
+const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index);
+int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index);
+void keel_fs_stream_dir_destroy(int64_t snapshot);
+int64_t keel_fs_stream_close(int64_t file);
 
 int64_t keel_os_args_count(void);
 const char* keel_os_arg(int64_t index);

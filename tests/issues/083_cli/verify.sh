@@ -15,8 +15,10 @@ for bridge in libkeel_llvm_bridge.dylib libkeel_llvm_bridge.so keel_llvm_bridge.
         cp "$(dirname "$compiler")/$bridge" "$scratch/bin/"
     fi
 done
-cp -R "$root/std" "$scratch/std"
+cp -R "$root/core" "$root/runtime" "$root/std" "$scratch/"
 kova="$scratch/bin/kova"
+export KEEL_INSTALLED_ROOT="$scratch" KEEL_SOURCE_ROOT="$scratch"
+export KEEL_STD_DIR="$scratch/std" KOVA_STD_DIR="$scratch/std"
 unset KEEL_COMPLETE MYAPP_CONFIG PORT
 
 expect_output() {

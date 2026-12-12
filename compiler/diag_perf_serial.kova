@@ -1,0 +1,178 @@
+// Conservative adjacent suspension diagnostic for the typed frontend.
+package kova_stage1
+
+import std.collections.{HashMap, HashSet, Vec}
+
+// Origins are binding tokens. Fresh is established only for a resolved
+// constructor that creates a new runtime object on every successful call.
+struct SerialOrigin {
+    root: i64 = -1,
+    fresh: bool = false,
+}
+
+struct SerialHirCall {
+    pos: i64 = -1,
+    callee: i64 = -1,
+    scope: i64 = -1,
+    receiver: SerialOrigin = SerialOrigin {},
+    argument: SerialOrigin = SerialOrigin {},
+    output: i64 = -1,
+    fresh: bool = false,
+    complete: bool = false,
+    expression: String = "",
+}
+
+struct SerialPair {
+    first: SerialHirCall,
+    second: SerialHirCall,
+}
+
+struct SerialPerf {
+    active: StateCell,
+    lint_mode: bool,
+    calls: Vec[SerialHirCall],
+    origins: HashMap[String, SerialOrigin],
+    pairs: Vec[SerialPair],
+    released: HashSet[i64],
+}
+
+fn serial_perf(lint_mode: bool) -> SerialPerf {
+    return SerialPerf {
+        active: new_state_cell(-1), lint_mode: lint_mode, calls: Vec[SerialHirCall].new(),
+        origins: HashMap[String, SerialOrigin].new(), pairs: Vec[SerialPair].new(),
+        released: HashSet[i64].create(),
+    }
+}
+
+fn serial_origin_key(st: CompilerState, binding: i64) -> String {
+    return f"{current_suspend_scope(st)}:{ivec_get(st.var_positions, binding)}"
+}
+
+fn serial_place_origin(st: CompilerState, perf: SerialPerf, value: String) -> SerialOrigin {
+    // A projection has the containing place's root. Mutability and any form
+    // other than a named place or projection leave provenance unknown.
+    let binding = operand_binding(st, value, true)
+    if binding < 0 || var_mutable(st, binding) { return SerialOrigin {} }
+    let origin = perf.origins.get(serial_origin_key(st, binding)) ??
+        SerialOrigin { root: ivec_get(st.var_positions, binding) }
+    return if perf.released.contains(origin.root) { SerialOrigin { root: origin.root } } else { origin }
+}
+
+fn serial_observe_call(st: CompilerState, pos: i64, callee: i64, operands: i64, expression: String) {
+    let Some(perf) = st.serial_perf else { return }
+    let active = read_state_cell(perf.active)
+    if active < 0 || callee < 0 || read_state_cell(st.return_ty) == -2 { return }
+    let declaration = ivec_get(st.fn_positions, callee)
+    if !bundled_effect_declaration(st, declaration) { return }
+    let method = token_text(st, declaration)
+    let instance = has_receiver(st, callee)
+    let owner = if instance { ivec_get(fn_param_types(st, callee), 0) }
+        else if aggregate_kind(st, fn_ret(st, callee)) == AGG_RESULT { type_component(st, fn_ret(st, callee), 0) }
+        else { fn_ret(st, callee) }
+    let channel = declaration_in_package(st, owner, "std.sync", "Channel")
+    let reactor = declaration_in_package(st, owner, "std.io", "Reactor")
+    if !(channel || reactor) { return }
+    if !instance {
+        if method == "create" {
+            perf.calls.set(active, SerialHirCall { fresh: true, expression: expression })
+        }
+        return
+    }
+    let values = ivec_get(operands, 0)
+    let receiver = serial_place_origin(st, perf, svec_get(values, 0))
+    if !receiver.fresh { return }
+    if method == "destroy" || method == "close" {
+        let _released = perf.released.insert(receiver.root)
+        return
+    }
+    // Model operations whose resource footprint is limited to their receiver.
+    if !((channel && method == "recv") || (reactor && method == "sleep_ns")) { return }
+    for i in 0..svec_len(values) {
+        if svec_get(ivec_get(operands, 1), i) != "" { return }
+    }
+    let mut argument = SerialOrigin {}
+    if !channel {
+        let value = svec_get(values, 1)
+        if !str_starts_with(value, "(int ") && !str_starts_with(value, "(scalar ") {
+            argument = serial_place_origin(st, perf, value)
+            if argument.root < 0 || argument.fresh { return }
+        }
+    }
+    perf.calls.set(active, SerialHirCall {
+        pos: pos, callee: callee, scope: current_suspend_scope(st), receiver: receiver,
+        argument: argument, expression: expression,
+    })
+}
+
+fn serial_observe_try(st: CompilerState, operand: String, result: String) {
+    let Some(perf) = st.serial_perf else { return }
+    let active = read_state_cell(perf.active)
+    if active < 0 { return }
+    let mut call = perf.calls.index_get(active)
+    if call.expression == operand {
+        call.expression = result
+        perf.calls.set(active, call)
+    }
+}
+
+fn serial_observe_value(st: CompilerState, value: String, binding: i64) {
+    let Some(perf) = st.serial_perf else { return }
+    let active = read_state_cell(perf.active)
+    if active < 0 { return }
+    let mut call = perf.calls.index_get(active)
+    if binding >= 0 && !var_mutable(st, binding) {
+        let root = ivec_get(st.var_positions, binding)
+        call.output = root
+        let origin = if call.fresh && call.expression == value { SerialOrigin { root: root, fresh: true } }
+            else { serial_place_origin(st, perf, value) }
+        let _prior = perf.origins.insert(serial_origin_key(st, binding),
+            if origin.root < 0 { SerialOrigin { root: root } } else { origin })
+    }
+    // A candidate must be the entire expression. Hidden calls, catch
+    // bodies, writes, and other control or evaluation boundaries break a pair.
+    call.complete = call.callee >= 0 && call.expression == value
+    perf.calls.set(active, call)
+}
+
+fn serial_parse_stmt(st: CompilerState, allow_tail: bool, previous: SerialHirCall) -> (String, SerialHirCall) {
+    let Some(perf) = st.serial_perf else { return (parse_stmt(st, allow_tail), SerialHirCall {}) }
+    let parent = read_state_cell(perf.active)
+    if bundled_effect_declaration(st, cur_pos(st)) || read_state_cell(st.suppress_diagnostics) != 0 {
+        write_state_cell(perf.active, -1)
+        let value = parse_stmt(st, allow_tail)
+        write_state_cell(perf.active, parent)
+        return (value, SerialHirCall {})
+    }
+    write_state_cell(perf.active, perf.calls.len())
+    perf.calls.push(SerialHirCall {})
+    let value = parse_stmt(st, allow_tail)
+    write_state_cell(perf.active, parent)
+    let call = perf.calls.pop() ?? SerialHirCall {}
+    if call.complete && previous.complete && call.scope == previous.scope &&
+        call.receiver.root != previous.receiver.root &&
+        call.receiver.root != previous.output && call.argument.root != previous.output {
+        perf.pairs.push(SerialPair { first: previous, second: call })
+    }
+    return (value, call)
+}
+
+fn serial_suspend_diagnostics(st: CompilerState) {
+    let Some(perf) = st.serial_perf else { return }
+    let emitted = HashMap[i64, bool].new()
+    defer emitted.destroy()
+    for pair in perf.pairs {
+        let first = pair.first
+        let pos = pair.second.pos
+        if emitted.get(pos).is_some() || !contains_number(st.suspend_roots, first.callee) ||
+            !contains_number(st.suspend_roots, pair.second.callee) { continue }
+        let _prior = emitted.insert(pos, true)
+        let code = if perf.lint_mode { "W1212" } else { "KOV-PERF-004" }
+        let file = svec_get(st.tok_files, pos)
+        let line = token_line(st, pos)
+        let col = ivec_get(st.tok_cols, pos)
+        let message = f"accidental_serial_suspend: independent suspension follows line {token_line(st, first.pos)}. Consider std.task.par."
+        if !perf.lint_mode || lint_should_emit(st, "accidental_serial_suspend", file, line, col, message) {
+            save_diagnostic(st, "warning", code, file, line, col, str_len(token_text(st, pos)), message)
+        }
+    }
+}

@@ -130,3 +130,17 @@ zero added C++ lines.
 Untested consumers in that configuration are the Windows
 `KEEL_OBS_TEST_WINDOWS_TRANSPORT` path and `tests/dwu/054/socketpair_probe.c`,
 the Linux raw-syscall audit path, and the B12 observation benchmark bridge.
+
+## KOV-1431 native runtime core
+
+The native runtime now links the 131 exports from the retired 1,877-line
+`runtime/native/rt_core.c` through `kova_rt_core`. The `runtime/core/*.kova`
+modules own the runtime behavior. `rt_core_pal.c` provides storage and the
+platform calls used by those modules. The combined runtime C/ASM and header
+budget falls from 44,050 to 42,718 physical lines.
+
+The unchanged portable seed imports `keel_cap_require` and reaches domain
+startup and shutdown through the native entry point. Its private bootstrap
+archive supplies those operations and the startup hooks they need while it
+builds the Kova core. The final native runtime gets those exports from
+`kova_rt_core`. The freestanding Wasm runtime uses its existing separate core.

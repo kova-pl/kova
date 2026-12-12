@@ -1,0 +1,461 @@
+package tests.conformance.pir_roundtrip_and_hash
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.fs.{OsFs}
+import std.process.{env_get}
+import std.collections.{HashSet, Vec}
+import std.text.{contains}
+import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
+import stage1.pir.lkp_to_pir.{lkp_pir_verify, lkp_pir_verify_with_input, lkp_to_pir_lowered, PirVerification}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+import stage1.pir.pir_model.{
+    PirModule, PirPools, PirPod, PirInst, PirOperand, PirSpan8, PirEdge, PirScope, PirFile, PirDigest, PirError,
+    PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_LITERAL, PIR_VALUE, pir_empty_digest, pir_digest_eq,
+}
+import stage1.pir.pir_grammar.{
+    PIR_BLOCK, PIR_PARAM, PIR_CALL, PIR_SWITCH, PIR_AGGREGATE, PIR_JUMP, PIR_RETURN,
+}
+import stage1.pir.pir_bytes.{pir_read_word}
+import stage1.pir.pir_hash.{pir_body_blake3}
+import stage1.pir.pir_printer.{pir_print}
+import stage1.pir.pir_validate.{pir_validate}
+import stage1.pir.kpir_codec.{kpir_encode, kpir_decode}
+
+const EFFECTS: u64 = 0x0102030405060709
+const WIRE_KIR: String = "KIR 2\n" +
+    "STRUCT Pair first:i64 second:i64\n" +
+    "; @file 0 \"helper.kova\"\n" +
+    "; @file 1 \"entry.kova\"\n" +
+    "; @loc 0 4 1\n" +
+    "FN demo.helper i64 x:i64\n" +
+    "; @loc 0 5 3\n" +
+    "MATCH (var x)\n" +
+    "ARM int:0\n" +
+    "RET (int 1)\n" +
+    "DEFAULT\n" +
+    "RET (var x)\n" +
+    "ENDMATCH\n" +
+    "ENDFN\n" +
+    "; @loc 1 10 1 pub\n" +
+    "FN demo.entry struct:Pair x:i64\n" +
+    "; @loc 1 11 5\n" +
+    "LET a i64 (call demo.helper (var x))\n" +
+    "; @loc 1 12 5\n" +
+    "LET f (fnptr:((i64)):(i64)) (FN_ADDR (fnptr:((i64)):(i64)) demo.helper)\n" +
+    "; @loc 1 13 5\n" +
+    "LET b i64 (INVOKE (var f) (var a))\n" +
+    "; @loc 1 14 5\n" +
+    "RET (struct Pair first=(var a) second=(var b))\n" +
+    "ENDFN\n"
+
+fn require_published(result: PirVerification) -> Result[void, PirError] {
+    return match result { PirVerification.Published => Ok(void), _ => Err(PirError.InvalidRecord), }
+}
+
+@test
+fn publication_requires_matching_kir_bodies() -> Result[void, PirError] {
+    let parsed = lkp_parse_kir("KIR 2\nFN demo i64\nRET (int 1)\nENDFN\n") catch { return Err(PirError.InvalidRecord) }
+    let empty = lkp_parse_kir("KIR 2\n") catch { return Err(PirError.InvalidRecord) }
+    let changed = lkp_parse_kir("KIR 2\nFN demo i64\nRET (int 2)\nENDFN\n") catch { return Err(PirError.InvalidRecord) }
+    defer { lkp_free_module(parsed); lkp_free_module(empty); lkp_free_module(changed) }
+    let module = try lkp_to_pir_lowered(parsed, "")
+    defer module.destroy()
+    let views = HashSet[String].create()
+    defer views.destroy()
+    assert(lkp_pir_verify(empty, module, views, None).is_err())
+    assert(!module.is_publishable())
+    assert(lkp_pir_verify(changed, module, views, None).is_err())
+    assert(!module.is_publishable())
+    try require_published(try lkp_pir_verify(parsed, module, views, None))
+    assert(lkp_pir_verify(changed, module, views, None).is_err())
+    assert(!module.is_publishable())
+    try require_published(try lkp_pir_verify(parsed, module, views, None))
+    let data = try kpir_encode(module)
+    defer data.destroy()
+    let decoded = try kpir_decode(data)
+    defer decoded.destroy()
+    assert(lkp_pir_verify(empty, decoded, views, None).is_err())
+    assert(!decoded.is_publishable())
+    try require_published(try lkp_pir_verify(parsed, decoded, views, None))
+    return Ok(void)
+}
+
+@test
+fn publication_requires_matching_kir_structure() -> Result[void, PirError] {
+    let body = "; @loc 0 3 1 pub\nFN demo i64\nRET (int 1)\nENDFN\n"
+    let kir = "KIR 2\nCTX_KEY 1 i64\n" + body
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let views = HashSet[String].create()
+    defer views.destroy()
+    let module = try lkp_to_pir_lowered(parsed, "fallback.kova")
+    defer module.destroy()
+    try require_published(try lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova"))
+    assert(lkp_pir_verify(parsed, module, views, None).is_err())
+    assert(!module.is_publishable())
+    let changed_global = lkp_parse_kir("KIR 2\nCTX_KEY 2 i64\n" + body) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(changed_global)
+    assert(lkp_pir_verify_with_input(changed_global, module, views, None, "fallback.kova").is_err())
+    let changed_flags = lkp_parse_kir(kir + "ATTR fn demo no_suspend\n") catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(changed_flags)
+    assert(lkp_pir_verify_with_input(changed_flags, module, views, None, "fallback.kova").is_err())
+    assert(!module.is_publishable())
+
+    let mut pools = module.pools()
+    let original = pools.pods.index_get(0)
+    let digest = try pir_body_blake3(module, original)
+    let path = pools.files.index_get(0)
+    pools.content.set(builtin.to[i64](path.start), 88) catch { return Err(PirError.InvalidRecord) }
+    assert(pir_digest_eq(digest, try pir_body_blake3(module, original)))
+    assert(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova").is_err())
+    pools.content.set(builtin.to[i64](path.start), 102) catch { return Err(PirError.InvalidRecord) }
+    let scope = pools.scopes.index_get(0)
+    pools.scopes.index_set(0, PirScope { parent_id: PIR_NONE, span_id: PIR_NONE })
+    assert(pir_digest_eq(digest, try pir_body_blake3(module, original)))
+    assert(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova").is_err())
+    pools.scopes.index_set(0, scope)
+    try require_published(try lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova"))
+    pools.operands.push(pools.operands.index_get(0))
+    assert(pir_digest_eq(digest, try pir_body_blake3(module, original)))
+    assert(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova").is_err())
+    assert(!module.is_publishable())
+    return Ok(void)
+}
+
+fn published_fixture(kir: String) -> Result[PirModule, PirError] {
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let views = HashSet[String].create()
+    let contracts = Vec[PirEffectContract].new()
+    defer { views.destroy(); contracts.destroy() }
+    contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
+    let module = try lkp_to_pir_lowered(parsed, "")
+    let verification = lkp_pir_verify(parsed, module, views, Some(contracts)) catch error {
+        module.destroy()
+        return Err(error)
+    }
+    require_published(verification) catch error {
+        module.destroy()
+        return Err(error)
+    }
+    return Ok(module)
+}
+
+fn add_content(pools: PirPools, kind: u32, ty: u32, value: String) -> Result[void, PirError] {
+    let start = pools.content.len()
+    pools.content.append_str(value) catch { return Err(PirError.OutOfMemory) }
+    pools.operands.push(PirOperand {
+        kind: kind, type_id: ty, lo: builtin.truncate[u32](start),
+        hi: builtin.truncate[u32](pools.content.len() - start),
+    })
+    return Ok(void)
+}
+
+fn inst(opcode: u16, result: u32, ty: u32, a: u32, b: u32, span: u32, scope: u32) -> PirInst {
+    return PirInst {
+        opcode: opcode, flags: 0, result_id: result, type_id: ty,
+        op0: a, op1: b, op2: 0, span_id: span, scope_id: scope,
+    }
+}
+
+fn add_fixture(pools: PirPools, shifted: bool) -> Result[void, PirError] {
+    let mut base: u32 = 0
+    let mut extra: u32 = 0
+    if shifted {
+        try add_content(pools, PIR_TYPE, PIR_NONE, "unrelated")
+        pools.extra_u32_pool.push(0xffffffff)
+        base = 1
+        extra = 1
+    }
+    try add_content(pools, PIR_TYPE, PIR_NONE, "(fnptr)->Pair")
+    try add_content(pools, PIR_TYPE, PIR_NONE, "u8")
+    try add_content(pools, PIR_TYPE, PIR_NONE, "Pair{u8,u8}")
+    try add_content(pools, PIR_TYPE, PIR_NONE, "(u8,u8)->u8")
+    try add_content(pools, PIR_SYMBOL, base, "demo.entry")
+    try add_content(pools, PIR_SYMBOL, base + 3, "demo.helper")
+    let literal = builtin.truncate[u32](pools.content.len())
+    pools.content.push_byte(0) catch { return Err(PirError.OutOfMemory) }
+    pools.content.push_byte(1) catch { return Err(PirError.OutOfMemory) }
+    pools.operands.push(PirOperand { kind: PIR_LITERAL, type_id: base + 1, lo: literal, hi: 1 })
+    pools.operands.push(PirOperand { kind: PIR_LITERAL, type_id: base + 1, lo: literal + 1, hi: 1 })
+    pools.operands.push(PirOperand { kind: PIR_VALUE, type_id: base + 3, lo: 0, hi: 0 })
+    pools.operands.push(PirOperand { kind: PIR_VALUE, type_id: base + 1, lo: 1, hi: 0 })
+    pools.operands.push(PirOperand { kind: PIR_VALUE, type_id: base + 1, lo: 2, hi: 0 })
+    pools.operands.push(PirOperand { kind: PIR_VALUE, type_id: base + 2, lo: 3, hi: 0 })
+
+    let file_start = builtin.truncate[u32](pools.content.len())
+    pools.content.append_str("demo.kova") catch { return Err(PirError.OutOfMemory) }
+    pools.files.push(PirFile { start: file_start, len: 9 })
+    pools.spans.push(PirSpan8 { line: 4, column: 1, file_id: 0 })
+    pools.spans.push(PirSpan8 { line: 10, column: 1, file_id: 0 })
+    pools.spans.push(PirSpan8 { line: 12, column: 5, file_id: 0 })
+    pools.scopes.push(PirScope { parent_id: PIR_NONE, span_id: 0 })
+    pools.scopes.push(PirScope { parent_id: PIR_NONE, span_id: 0 })
+    pools.scopes.push(PirScope { parent_id: 0, span_id: 1 })
+    pools.edges.push(PirEdge { from_block: 0, to_block: 1 })
+    pools.edges.push(PirEdge { from_block: 0, to_block: 1 })
+    pools.edges.push(PirEdge { from_block: 0, to_block: 2 })
+
+    pools.insts.push(inst(PIR_BLOCK, PIR_NONE, PIR_NONE, 0, 0, 0, 0))
+    pools.insts.push(inst(PIR_JUMP, PIR_NONE, PIR_NONE, 1, 0, 0, 0))
+    pools.insts.push(inst(PIR_BLOCK, PIR_NONE, PIR_NONE, 1, 0, 0, 0))
+    pools.insts.push(inst(PIR_RETURN, PIR_NONE, PIR_NONE, base + 6, 0, 0, 0))
+    pools.pods.push(PirPod {
+        symbol_id: base + 5, signature_id: base + 3, insts_start: 0, insts_len: 4,
+        spans_start: 0, spans_len: 1, edges_start: 0, edges_len: 1, scopes_start: 0, scopes_len: 1,
+        decl_span_id: 0, scope_id: 0, effect_mask: 0, body_blake3: pir_empty_digest(),
+    })
+
+    pools.extra_u32_pool.push(base + 5)
+    pools.extra_u32_pool.push(base + 6)
+    pools.extra_u32_pool.push(base + 7)
+    pools.extra_u32_pool.push(base + 8)
+    pools.extra_u32_pool.push(base + 9)
+    pools.extra_u32_pool.push(base + 7)
+    pools.extra_u32_pool.push(base + 10)
+    pools.extra_u32_pool.push(2)
+    pools.extra_u32_pool.push(base + 6)
+    pools.extra_u32_pool.push(1)
+    pools.extra_u32_pool.push(base + 9)
+    pools.extra_u32_pool.push(base + 10)
+    pools.extra_u32_pool.push(0xdeadbeef) // Unreferenced allocator space before section padding.
+
+    pools.insts.push(inst(PIR_BLOCK, PIR_NONE, PIR_NONE, 0, 0, 1, 1))
+    pools.insts.push(inst(PIR_PARAM, 0, base + 3, 0, 0, 1, 1))
+    pools.insts.push(inst(PIR_CALL, 1, base + 1, extra, 3, 1, 1))
+    pools.insts.push(inst(PIR_CALL, 2, base + 1, extra + 3, 3, 1, 1))
+    pools.insts.push(inst(PIR_SWITCH, PIR_NONE, PIR_NONE, extra + 6, 4, 1, 1))
+    pools.insts.push(inst(PIR_BLOCK, PIR_NONE, PIR_NONE, 1, 0, 1, 1))
+    pools.insts.push(inst(PIR_JUMP, PIR_NONE, PIR_NONE, 2, 0, 1, 1))
+    pools.edges.push(PirEdge { from_block: 1, to_block: 2 })
+    pools.insts.push(inst(PIR_BLOCK, PIR_NONE, PIR_NONE, 2, 0, 1, 1))
+    pools.insts.push(inst(PIR_AGGREGATE, 3, base + 2, extra + 10, 2, 1, 1))
+    pools.insts.push(inst(PIR_RETURN, PIR_NONE, PIR_NONE, base + 11, 0, 1, 1))
+    pools.pods.push(PirPod {
+        symbol_id: base + 4, signature_id: base, insts_start: 4, insts_len: 10,
+        spans_start: 1, spans_len: 2, edges_start: 1, edges_len: 3, scopes_start: 1, scopes_len: 2,
+        decl_span_id: 0, scope_id: 1, effect_mask: EFFECTS, body_blake3: pir_empty_digest(),
+    })
+    return Ok(void)
+}
+
+// Hash normalization and validation also exercise deliberately noncanonical pools.
+fn synthetic_fixture(shifted: bool) -> Result[PirModule, PirError] {
+    let module = try PirModule.create()
+    add_fixture(module.pools(), shifted) catch error {
+        module.destroy()
+        return Err(error)
+    }
+    return Ok(module)
+}
+
+// The Python protocol test also generates a C header from these actual PIR
+// declarations and compiles static sizeof and offsetof assertions against it.
+@export(abi: .c, "pir_test_layout")
+fn pir_test_layout(pod: PirPod, inst: PirInst, operand: PirOperand, span: PirSpan8, module: PirModule,
+                   edge: PirEdge, scope: PirScope, file: PirFile) -> u64 {
+    return pod.effect_mask
+}
+
+@test
+fn fixed_width_layout() -> Result[void, PirError] {
+    assert_eq(sizeof[PirSpan8](), 8)
+    assert_eq(sizeof[PirOperand](), 16)
+    assert_eq(sizeof[PirInst](), 32)
+    assert_eq(sizeof[PirEdge](), 8)
+    assert_eq(sizeof[PirScope](), 8)
+    assert_eq(sizeof[PirFile](), 8)
+    assert_eq(sizeof[PirDigest](), 32)
+    assert_eq(sizeof[PirPod](), 88)
+    assert_eq(sizeof[PirModule](), 8)
+    assert_eq(alignof[PirPod](), 8)
+
+    // Inspect the native record independently of codec field writes.
+    let raw = Bytes.with_capacity(88) catch { return Err(PirError.OutOfMemory) }
+    defer raw.destroy()
+    raw.set_len(88)
+    let marker = PirPod {
+        symbol_id: 1, signature_id: 2, insts_start: 3, insts_len: 4, spans_start: 5, spans_len: 6,
+        edges_start: 7, edges_len: 8, scopes_start: 9, scopes_len: 10, decl_span_id: 11, scope_id: 12,
+        effect_mask: 13, body_blake3: PirDigest { word0: 14, word1: 15, word2: 16, word3: 17 },
+    }
+    let address = builtin.lossy_to[i64](builtin.addr(raw.as_mut_ptr()))
+    unsafe { ptr_store[PirPod](address, 0, marker) }
+    let data = ByteString.from_bytes(raw)
+    for i in 0..12 {
+        assert_eq(pir_read_word(data, i * 4, 4), builtin.bitcast[u64](i + 1))
+    }
+    for i in 0..5 {
+        assert_eq(pir_read_word(data, 48 + i * 8, 8), builtin.bitcast[u64](i + 13))
+    }
+    return Ok(void)
+}
+
+@test
+fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
+    let module = try published_fixture(WIRE_KIR)
+    defer module.destroy()
+    let data = try kpir_encode(module)
+    defer data.destroy()
+    let loaded = try kpir_decode(data)
+    defer loaded.destroy()
+    assert(!loaded.is_publishable())
+    assert(kpir_encode(loaded).is_err())
+    let pools = loaded.read_pools()
+    let pod = pools.pods.index_get(1)
+    assert(pir_digest_eq(pod.body_blake3, try pir_body_blake3(module, module.read_pools().pods.index_get(1))))
+    let disassembly = try pir_print(module)
+    assert_eq(try pir_print(loaded), disassembly)
+    for fragment in ["demo.helper", "demo.entry", "helper.kova", "entry.kova", "switch ", "aggregate ", "call ["] {
+        assert(contains(disassembly, fragment))
+    }
+    return Ok(void)
+}
+
+@test
+fn synthetic_disassembly() -> Result[void, PirError] {
+    let module = try synthetic_fixture(false)
+    defer module.destroy()
+    let pod = module.read_pools().pods.index_get(1)
+    assert_eq(pod.spans_start, 1)
+    assert_eq(pod.edges_start, 1)
+    assert_eq(pod.decl_span_id, 0)
+    assert_eq(pod.scope_id, 1)
+    let expected = "pir v1\n" +
+        "fn @\"demo.helper\":\"(u8,u8)->u8\" effects=0x0 decl_span=0 scope=0\n" +
+        "  span 0 \"demo.kova\":4:1\n" +
+        "  scope 0 parent=- span=0\n" +
+        "  block bb0 ; span=0 scope=0\n" +
+        "  jump bb1 ; span=0 scope=0\n" +
+        "  block bb1 ; span=0 scope=0\n" +
+        "  return 0x00:\"u8\" ; span=0 scope=0\n" +
+        "  edge bb0 -> bb1\n" +
+        "end\n" +
+        "fn @\"demo.entry\":\"(fnptr)->Pair\" effects=0x102030405060709 decl_span=0 scope=1\n" +
+        "  span 0 \"demo.kova\":10:1\n" +
+        "  span 1 \"demo.kova\":12:5\n" +
+        "  scope 0 parent=- span=0\n" +
+        "  scope 1 parent=0 span=1\n" +
+        "  block bb0 ; span=1 scope=1\n" +
+        "  %0:\"(u8,u8)->u8\" = param 0 ; span=1 scope=1\n" +
+        "  %1:\"u8\" = call [@\"demo.helper\":\"(u8,u8)->u8\", 0x00:\"u8\", 0x01:\"u8\"] ; span=1 scope=1\n" +
+        "  %2:\"u8\" = call [%0:\"(u8,u8)->u8\", %1:\"u8\", 0x01:\"u8\"] ; span=1 scope=1\n" +
+        "  switch [%2:\"u8\", bb2, 0x00:\"u8\", bb1] ; span=1 scope=1\n" +
+        "  block bb1 ; span=1 scope=1\n" +
+        "  jump bb2 ; span=1 scope=1\n" +
+        "  block bb2 ; span=1 scope=1\n" +
+        "  %3:\"Pair{u8,u8}\" = aggregate [%1:\"u8\", %2:\"u8\"] ; span=1 scope=1\n" +
+        "  return %3:\"Pair{u8,u8}\" ; span=1 scope=1\n" +
+        "  edge bb0 -> bb1\n" +
+        "  edge bb0 -> bb2\n" +
+        "  edge bb1 -> bb2\n" +
+        "end\n"
+    assert_eq(try pir_print(module), expected)
+    return Ok(void)
+}
+
+@test
+fn body_hash_dereferences_operands_and_ignores_source_metadata() -> Result[void, PirError] {
+    let original = try synthetic_fixture(false)
+    defer original.destroy()
+    let shifted = try synthetic_fixture(true)
+    defer shifted.destroy()
+    let pools = shifted.pools()
+    let pod = pools.pods.index_get(1)
+    let expected = try pir_body_blake3(original, original.pools().pods.index_get(1))
+    assert(pir_digest_eq(expected, try pir_body_blake3(shifted, pod)))
+    let mut spans = pools.spans
+    spans.index_set(1, PirSpan8 { line: 137, column: 3, file_id: 0 })
+    spans.index_set(2, PirSpan8 { line: 140, column: 9, file_id: 0 })
+    let mut moved = pod
+    moved.decl_span_id = 1
+    moved.scope_id = 0
+    assert(pir_digest_eq(expected, try pir_body_blake3(shifted, moved)))
+
+    let symbol = pools.operands.index_get(6)
+    let literal = pools.operands.index_get(7)
+    let ty = pools.operands.index_get(2)
+    for target in [symbol.lo, literal.lo, ty.lo] {
+        let pos = builtin.to[i64](target)
+        let before = pools.content.at(pos) ?? 0
+        pools.content.set(pos, 42) catch { return Err(PirError.InvalidRecord) }
+        assert(!pir_digest_eq(expected, try pir_body_blake3(shifted, pod)))
+        pools.content.set(pos, before) catch { return Err(PirError.InvalidRecord) }
+    }
+    return Ok(void)
+}
+
+@test
+fn malformed_extra_operands_are_rejected() -> Result[void, PirError] {
+    let module = try synthetic_fixture(false)
+    defer module.destroy()
+    let pools = module.pools()
+    try pir_validate(pools.read())
+    let mut words = pools.extra_u32_pool
+    words.index_set(0, 6) // A literal cannot be a callee.
+    assert(pir_validate(pools.read()).is_err())
+    words.index_set(0, 5)
+    let mut insts = pools.insts
+    let mut switch = insts.index_get(8)
+    switch.op1 = 3 // A case requires both a literal and a block.
+    insts.index_set(8, switch)
+    assert(pir_validate(pools.read()).is_err())
+    return Ok(void)
+}
+
+@test
+fn empty_module_roundtrips() -> Result[void, PirError] {
+    let module = try published_fixture("KIR 2\n")
+    defer module.destroy()
+    let data = try kpir_encode(module)
+    defer data.destroy()
+    let loaded = try kpir_decode(data)
+    defer loaded.destroy()
+    assert(!loaded.is_publishable())
+    assert(kpir_encode(loaded).is_err())
+    assert_eq(try pir_print(loaded), "pir v1\n")
+    return Ok(void)
+}
+
+@io
+fn decode_fixture(fs: OsFs) -> i64 {
+    let data = fs.read_bytes("input.kpir", 65536) catch { return 7 }
+    defer data.destroy()
+    let module = kpir_decode(data) catch error {
+        return match error {
+            PirError.BadMagic => 10,
+            PirError.UnsupportedVersion => 11,
+            PirError.InvalidLayout => 12,
+            PirError.ChecksumMismatch => 13,
+            PirError.InvalidRecord => 14,
+            PirError.BodyHashMismatch => 15,
+            PirError.TooLarge => 17,
+            _ => 16,
+        }
+    }
+    module.destroy()
+    return 0
+}
+
+// Standalone entry point used by the independent byte reader.
+@io
+fn main() -> i64 {
+    let directory = env_get("KOVA_KPIR_FIXTURE_DIR") ?? ""
+    if directory == "" { return 2 }
+    let fs = OsFs.open(directory) catch { return 3 }
+    defer fs.destroy()
+    let mode = env_get("KOVA_KPIR_FIXTURE_MODE") ?? ""
+    if mode == "decode" { return decode_fixture(fs) }
+    if mode == "publication" {
+        publication_requires_matching_kir_bodies() catch { return 18 }
+        publication_requires_matching_kir_structure() catch { return 19 }
+        return 0
+    }
+    let module = published_fixture(WIRE_KIR) catch { return 4 }
+    defer module.destroy()
+    let data = kpir_encode(module) catch { return 5 }
+    defer data.destroy()
+    fs.write_bytes_atomic("fixture.kpir", data) catch { return 6 }
+    return 0
+}

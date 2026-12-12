@@ -1,0 +1,452 @@
+//! Pure-Kovar bounded MPMC ring channel (`capacity 1..4`), zero-buffer synchronous rendezvous
+//! channel (`capacity == 0`), close-drain protocol, and multi-waiter `OneshotSlot` (`SingleFlight` /
+//! `Once` async completion broadcast) for `rt.sync` (KOV-741).
+
+package tests.models.rt_sync.channel
+
+import tests.models.rt_sync.wait_queue.{
+    WaitTicket, WaiterQueue4, init_waiter_queue_4, wq_enqueue_waiter, wq_grant_head_waiter,
+    wq_wake_all_closed,
+}
+
+@repr(.u8)
+pub enum ChanOpStatus {
+    CompletedImmediate,
+    ParkedWaiting,
+    ChannelClosed,
+    ClosedAndDrained,
+    WaitQueueFull,
+}
+
+@repr(.c)
+pub struct BoundedChannel4 {
+    pub chan_id: u64,
+    pub head_seq: u64,
+    pub tail_seq: u64,
+    pub b0: u64,
+    pub b1: u64,
+    pub b2: u64,
+    pub b3: u64,
+    pub send_waiters: WaiterQueue4,
+    pub recv_waiters: WaiterQueue4,
+    pub capacity: u32,
+    pub closed: u8,
+    pub reserved_u8: u8,
+    pub reserved_u16: u16,
+}
+
+@repr(.c)
+pub struct ChanSendOutcome {
+    pub chan: BoundedChannel4,
+    pub ticket: WaitTicket,
+    pub woken_receiver_task_id: u64,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct ChanRecvOutcome {
+    pub chan: BoundedChannel4,
+    pub ticket: WaitTicket,
+    pub item_u64: u64,
+    pub woken_sender_task_id: u64,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct ChanCloseOutcome {
+    pub chan: BoundedChannel4,
+    pub woken_senders: u32,
+    pub woken_receivers: u32,
+}
+
+@repr(.u8)
+pub enum OneshotState {
+    Empty,
+    CompletedValue,
+    FailedRetryable,
+    FailedTerminal,
+}
+
+@repr(.c)
+pub struct OneshotSlot {
+    pub slot_id: u64,
+    pub value_u64: u64,
+    pub waiters: WaiterQueue4,
+    pub state_code: u8,
+    pub reserved_u8: u8,
+    pub reserved_u16: u16,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct OneshotCompleteOutcome {
+    pub slot: OneshotSlot,
+    pub accepted: bool,
+    pub woken_waiter_count: u32,
+    pub first_woken_task_id: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn chan_status_code(s: ChanOpStatus) -> u8 {
+    return match s {
+        ChanOpStatus.CompletedImmediate => builtin.lossy_to[u8](0),
+        ChanOpStatus.ParkedWaiting => builtin.lossy_to[u8](1),
+        ChanOpStatus.ChannelClosed => builtin.lossy_to[u8](2),
+        ChanOpStatus.ClosedAndDrained => builtin.lossy_to[u8](3),
+        ChanOpStatus.WaitQueueFull => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn oneshot_state_code(s: OneshotState) -> u8 {
+    return match s {
+        OneshotState.Empty => builtin.lossy_to[u8](0),
+        OneshotState.CompletedValue => builtin.lossy_to[u8](1),
+        OneshotState.FailedRetryable => builtin.lossy_to[u8](2),
+        OneshotState.FailedTerminal => builtin.lossy_to[u8](3),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_bounded_channel_4(chan_id: u64, capacity: u32) -> BoundedChannel4 {
+    let eff_cap = if capacity > (builtin.lossy_to[u32](4)) { builtin.lossy_to[u32](4) } else { capacity }
+    return BoundedChannel4 {
+        chan_id: chan_id,
+        head_seq: builtin.lossy_to[u64](0),
+        tail_seq: builtin.lossy_to[u64](0),
+        b0: builtin.lossy_to[u64](0),
+        b1: builtin.lossy_to[u64](0),
+        b2: builtin.lossy_to[u64](0),
+        b3: builtin.lossy_to[u64](0),
+        send_waiters: init_waiter_queue_4(),
+        recv_waiters: init_waiter_queue_4(),
+        capacity: eff_cap,
+        closed: builtin.lossy_to[u8](0),
+        reserved_u8: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn buf_get(c: BoundedChannel4, seq: u64) -> u64 {
+    let idx = seq & (builtin.lossy_to[u64](3))
+    if idx == (builtin.lossy_to[u64](0)) { return c.b0 }
+    if idx == (builtin.lossy_to[u64](1)) { return c.b1 }
+    if idx == (builtin.lossy_to[u64](2)) { return c.b2 }
+    return c.b3
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn buf_set(c: BoundedChannel4, seq: u64, val: u64) -> BoundedChannel4 {
+    let mut next = c
+    let idx = seq & (builtin.lossy_to[u64](3))
+    if idx == (builtin.lossy_to[u64](0)) {
+        next.b0 = val
+    } else if idx == (builtin.lossy_to[u64](1)) {
+        next.b1 = val
+    } else if idx == (builtin.lossy_to[u64](2)) {
+        next.b2 = val
+    } else {
+        next.b3 = val
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn chan_buffered_len(c: BoundedChannel4) -> u32 {
+    if c.tail_seq <= c.head_seq {
+        return builtin.lossy_to[u32](0)
+    }
+    return builtin.truncate[u32](c.tail_seq - c.head_seq)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn chan_send(
+    c: BoundedChannel4,
+    sender_task_id: u64,
+    sender_epoch: u64,
+    item_u64: u64,
+) -> ChanSendOutcome {
+    let empty_ticket = WaitTicket {
+        slot_index: builtin.lossy_to[u32](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+        wait_epoch: builtin.lossy_to[u64](0),
+    }
+    if c.closed != (builtin.lossy_to[u8](0)) {
+        return ChanSendOutcome {
+            chan: c,
+            ticket: empty_ticket,
+            woken_receiver_task_id: builtin.lossy_to[u64](0),
+            status_code: chan_status_code(ChanOpStatus.ChannelClosed),
+        }
+    }
+
+    // 1. Direct rendezvous handoff if a receiver is already parked waiting!
+    if c.recv_waiters.live_pending_count > (builtin.lossy_to[u32](0)) {
+        let g = wq_grant_head_waiter(c.recv_waiters, builtin.lossy_to[u64](1), item_u64, false)
+        if g.found_live_waiter {
+            let mut next = c
+            next.recv_waiters = g.queue
+            return ChanSendOutcome {
+                chan: next,
+                ticket: empty_ticket,
+                woken_receiver_task_id: g.woken_task_id,
+                status_code: chan_status_code(ChanOpStatus.CompletedImmediate),
+            }
+        }
+    }
+
+    // 2. Buffer space available (`capacity > 0` and `len < capacity`).
+    if c.capacity > (builtin.lossy_to[u32](0)) && chan_buffered_len(c) < c.capacity {
+        let mut next = buf_set(c, c.tail_seq, item_u64)
+        next.tail_seq = next.tail_seq + (builtin.lossy_to[u64](1))
+        return ChanSendOutcome {
+            chan: next,
+            ticket: empty_ticket,
+            woken_receiver_task_id: builtin.lossy_to[u64](0),
+            status_code: chan_status_code(ChanOpStatus.CompletedImmediate),
+        }
+    }
+
+    // 3. Full ring or `capacity == 0` rendezvous with no receiver yet -> park sender carrying `item_u64`!
+    let enq = wq_enqueue_waiter(c.send_waiters, sender_task_id, sender_epoch, builtin.lossy_to[u32](1), item_u64)
+    if !enq.admitted {
+        return ChanSendOutcome {
+            chan: c,
+            ticket: empty_ticket,
+            woken_receiver_task_id: builtin.lossy_to[u64](0),
+            status_code: chan_status_code(ChanOpStatus.WaitQueueFull),
+        }
+    }
+    let mut next = c
+    next.send_waiters = enq.queue
+    return ChanSendOutcome {
+        chan: next,
+        ticket: enq.ticket,
+        woken_receiver_task_id: builtin.lossy_to[u64](0),
+        status_code: chan_status_code(ChanOpStatus.ParkedWaiting),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn chan_recv(
+    c: BoundedChannel4,
+    receiver_task_id: u64,
+    receiver_epoch: u64,
+) -> ChanRecvOutcome {
+    let empty_ticket = WaitTicket {
+        slot_index: builtin.lossy_to[u32](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+        wait_epoch: builtin.lossy_to[u64](0),
+    }
+
+    // 1. Drain buffered items first (even after `closed == 1`!).
+    if chan_buffered_len(c) > (builtin.lossy_to[u32](0)) {
+        let val = buf_get(c, c.head_seq)
+        let mut next = c
+        next.head_seq = next.head_seq + (builtin.lossy_to[u64](1))
+        let mut woken_sender: u64 = builtin.lossy_to[u64](0)
+        // If a sender was blocked on a full ring, promote its item into the newly freed tail slot and wake it!
+        if next.send_waiters.live_pending_count > (builtin.lossy_to[u32](0)) {
+            let gs = wq_grant_head_waiter(next.send_waiters, builtin.lossy_to[u64](1), builtin.lossy_to[u64](0), false)
+            if gs.found_live_waiter {
+                next.send_waiters = gs.queue
+                next = buf_set(next, next.tail_seq, gs.waiter_payload_u64)
+                next.tail_seq = next.tail_seq + (builtin.lossy_to[u64](1))
+                woken_sender = gs.woken_task_id
+            }
+        }
+        return ChanRecvOutcome {
+            chan: next,
+            ticket: empty_ticket,
+            item_u64: val,
+            woken_sender_task_id: woken_sender,
+            status_code: chan_status_code(ChanOpStatus.CompletedImmediate),
+        }
+    }
+
+    // 2. Zero-buffer (`capacity == 0`) direct rendezvous with a parked sender!
+    if c.send_waiters.live_pending_count > (builtin.lossy_to[u32](0)) {
+        let gs = wq_grant_head_waiter(c.send_waiters, builtin.lossy_to[u64](1), builtin.lossy_to[u64](0), false)
+        if gs.found_live_waiter {
+            let mut next = c
+            next.send_waiters = gs.queue
+            return ChanRecvOutcome {
+                chan: next,
+                ticket: empty_ticket,
+                item_u64: gs.waiter_payload_u64,
+                woken_sender_task_id: gs.woken_task_id,
+                status_code: chan_status_code(ChanOpStatus.CompletedImmediate),
+            }
+        }
+    }
+
+    // 3. Empty & closed -> `ClosedAndDrained`.
+    if c.closed != (builtin.lossy_to[u8](0)) {
+        return ChanRecvOutcome {
+            chan: c,
+            ticket: empty_ticket,
+            item_u64: builtin.lossy_to[u64](0),
+            woken_sender_task_id: builtin.lossy_to[u64](0),
+            status_code: chan_status_code(ChanOpStatus.ClosedAndDrained),
+        }
+    }
+
+    // 4. Empty & open -> park receiver!
+    let enq = wq_enqueue_waiter(
+        c.recv_waiters,
+        receiver_task_id,
+        receiver_epoch,
+        builtin.lossy_to[u32](1),
+        builtin.lossy_to[u64](0),
+    )
+    if !enq.admitted {
+        return ChanRecvOutcome {
+            chan: c,
+            ticket: empty_ticket,
+            item_u64: builtin.lossy_to[u64](0),
+            woken_sender_task_id: builtin.lossy_to[u64](0),
+            status_code: chan_status_code(ChanOpStatus.WaitQueueFull),
+        }
+    }
+    let mut next = c
+    next.recv_waiters = enq.queue
+    return ChanRecvOutcome {
+        chan: next,
+        ticket: enq.ticket,
+        item_u64: builtin.lossy_to[u64](0),
+        woken_sender_task_id: builtin.lossy_to[u64](0),
+        status_code: chan_status_code(ChanOpStatus.ParkedWaiting),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn chan_close(c: BoundedChannel4) -> ChanCloseOutcome {
+    let mut next = c
+    next.closed = builtin.lossy_to[u8](1)
+    let ws = wq_wake_all_closed(next.send_waiters)
+    next.send_waiters = ws.queue
+    let mut woken_r: u32 = builtin.lossy_to[u32](0)
+    if chan_buffered_len(next) == (builtin.lossy_to[u32](0)) {
+        let wr = wq_wake_all_closed(next.recv_waiters)
+        next.recv_waiters = wr.queue
+        woken_r = wr.woken_count
+    }
+    return ChanCloseOutcome {
+        chan: next,
+        woken_senders: ws.woken_count,
+        woken_receivers: woken_r,
+    }
+}
+
+// --- `OneshotSlot` (`SingleFlight` / async `Once` multi-waiter completion cell) ---
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_oneshot_slot(slot_id: u64) -> OneshotSlot {
+    return OneshotSlot {
+        slot_id: slot_id,
+        value_u64: builtin.lossy_to[u64](0),
+        waiters: init_waiter_queue_4(),
+        state_code: oneshot_state_code(OneshotState.Empty),
+        reserved_u8: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn oneshot_subscribe_waiter(
+    slot: OneshotSlot,
+    task_id: u64,
+    task_epoch: u64,
+) -> OneshotSlot {
+    if slot.state_code == oneshot_state_code(OneshotState.CompletedValue) ||
+    slot.state_code == oneshot_state_code(OneshotState.FailedTerminal) {
+        return slot
+    }
+    let enq = wq_enqueue_waiter(slot.waiters, task_id, task_epoch, builtin.lossy_to[u32](1), builtin.lossy_to[u64](0))
+    let mut next = slot
+    next.waiters = enq.queue
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn oneshot_complete_value(slot: OneshotSlot, value_u64: u64) -> OneshotCompleteOutcome {
+    if slot.state_code == oneshot_state_code(OneshotState.CompletedValue) ||
+    slot.state_code == oneshot_state_code(OneshotState.FailedTerminal) {
+        return OneshotCompleteOutcome {
+            slot: slot,
+            accepted: false,
+            woken_waiter_count: builtin.lossy_to[u32](0),
+            first_woken_task_id: builtin.lossy_to[u64](0),
+        }
+    }
+    let mut next = slot
+    next.state_code = oneshot_state_code(OneshotState.CompletedValue)
+    next.value_u64 = value_u64
+    let woken = wq_wake_all_closed(next.waiters)
+    next.waiters = woken.queue
+    return OneshotCompleteOutcome {
+        slot: next,
+        accepted: true,
+        woken_waiter_count: woken.woken_count,
+        first_woken_task_id: woken.first_woken_task_id,
+    }
+}
+
+//Retryable failure wakes current waiters and resets to `FailedRetryable` so a subsequent leader can retry cleanly.
+@pure
+@no_alloc
+@no_suspend
+pub fn oneshot_fail_disposition(
+    slot: OneshotSlot,
+    retryable: bool,
+) -> OneshotCompleteOutcome {
+    if slot.state_code == oneshot_state_code(OneshotState.CompletedValue) ||
+    slot.state_code == oneshot_state_code(OneshotState.FailedTerminal) {
+        return OneshotCompleteOutcome {
+            slot: slot,
+            accepted: false,
+            woken_waiter_count: builtin.lossy_to[u32](0),
+            first_woken_task_id: builtin.lossy_to[u64](0),
+        }
+    }
+    let mut next = slot
+    next.state_code = if retryable {
+        oneshot_state_code(OneshotState.FailedRetryable)
+    } else {
+        oneshot_state_code(OneshotState.FailedTerminal)
+    }
+    let woken = wq_wake_all_closed(next.waiters)
+    next.waiters = woken.queue
+    return OneshotCompleteOutcome {
+        slot: next,
+        accepted: true,
+        woken_waiter_count: woken.woken_count,
+        first_woken_task_id: woken.first_woken_task_id,
+    }
+}

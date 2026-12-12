@@ -1,0 +1,332 @@
+package stage1.pir.kpir_codec
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import pir_model.{PirModule, PirPools, PirReadPools, PirPod, PirInst, PirOperand, PirSpan8, PirEdge, PirScope, PirFile, PirDeclRead, PirDigest, PirError, pir_empty_digest, pir_digest_eq}
+import pir_bytes.{pir_read_word, pir_read_digest, pir_append_word, pir_append_u32, pir_append_digest, pir_append_range, pir_blake3}
+import pir_hash.{pir_hash_validated_body, pir_check_body_budget}
+import pir_validate.{pir_validate}
+
+// KPIR v1 is little-endian. The 64-byte header contains magic, u16 version,
+// u16 header size, u64 file size, u64 directory offset, u32 section count,
+// u32 reserved (zero), and a 32-byte BLAKE3 of the directory through EOF.
+// Directory rows are (u32 kind, u32 stride, u64 offset, u64 count). Kinds
+// 1..9 occur once in order. V2 appends declaration reads as section 10.
+// Sections are tightly packed and 8-byte aligned.
+// Inter-section and final alignment bytes are zero. Offsets are absolute.
+// Each record preserves the field order and stride of its @repr(.c) type.
+const KPIR_MAGIC: u64 = 0x5249504b
+const KPIR_VERSION: u64 = 1
+const KPIR_READ_SET_VERSION: u64 = 2
+const KPIR_HEADER: i64 = 64
+const KPIR_SECTIONS: i64 = 9
+const KPIR_ENTRY: i64 = 24
+const KPIR_PAYLOAD: i64 = KPIR_HEADER + KPIR_SECTIONS * KPIR_ENTRY
+const KPIR_MAX: i64 = 4294967295
+const KPIR_STRIDES: [10]i64 = [88, 32, 16, 8, 8, 8, 4, 8, 1, 48]
+
+struct KpirSection {
+    offset: i64,
+    count: i64,
+}
+
+struct KpirReader {
+    data: ByteString,
+}
+
+impl KpirReader {
+    fn u16_at(self, at: i64) -> u16 { return builtin.truncate[u16](pir_read_word(self.data, at, 2)) }
+    fn u32_at(self, at: i64) -> u32 { return builtin.truncate[u32](pir_read_word(self.data, at, 4)) }
+    fn u64_at(self, at: i64) -> u64 { return pir_read_word(self.data, at, 8) }
+
+    fn section(self, index: i64) -> KpirSection {
+        let at = KPIR_HEADER + index * KPIR_ENTRY
+        return KpirSection {
+            offset: builtin.bitcast[i64](self.u64_at(at + 8)),
+            count: builtin.bitcast[i64](self.u64_at(at + 16)),
+        }
+    }
+}
+
+fn kpir_align8(value: i64) -> i64 { return (value + 7) & ~7 }
+
+fn pad(out: Bytes, end: i64) -> Result[void, PirError] {
+    for _ in out.len()..end {
+        out.push_byte(0) catch { return Err(PirError.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn checksum(data: Bytes) -> Result[PirDigest, PirError] {
+    let covered = data.slice(KPIR_HEADER, data.len()) catch { return Err(PirError.OutOfMemory) }
+    defer covered.destroy()
+    return pir_blake3(covered)
+}
+
+fn write_word_at(data: Bytes, at: i64, value: u64) -> Result[void, PirError] {
+    for i in 0..8 {
+        let byte = builtin.truncate[u8](value >> builtin.bitcast[u64](i * 8))
+        data.set(at + i, byte) catch { return Err(PirError.InvalidLayout) }
+    }
+    return Ok(void)
+}
+
+fn write_header(out: Bytes, size: i64, counts: [10]i64) -> Result[void, PirError] {
+    try pir_append_word(out, KPIR_MAGIC, 4)
+    let sections = if counts[9] == 0 { KPIR_SECTIONS } else { KPIR_SECTIONS + 1 }
+    try pir_append_word(out, if sections == KPIR_SECTIONS { KPIR_VERSION } else { KPIR_READ_SET_VERSION }, 2)
+    try pir_append_word(out, builtin.bitcast[u64](KPIR_HEADER), 2)
+    try pir_append_word(out, builtin.bitcast[u64](size), 8)
+    try pir_append_word(out, builtin.bitcast[u64](KPIR_HEADER), 8)
+    try pir_append_word(out, builtin.bitcast[u64](sections), 4)
+    try pir_append_word(out, 0, 4)
+    try pir_append_digest(out, pir_empty_digest())
+    let mut offset = KPIR_HEADER + sections * KPIR_ENTRY
+    for i in 0..sections {
+        let stride = KPIR_STRIDES[i]
+        let count = counts[i]
+        try pir_append_word(out, builtin.bitcast[u64](i + 1), 4)
+        try pir_append_word(out, builtin.bitcast[u64](stride), 4)
+        try pir_append_word(out, builtin.bitcast[u64](offset), 8)
+        try pir_append_word(out, builtin.bitcast[u64](count), 8)
+        offset = kpir_align8(offset + stride * count)
+    }
+    return Ok(void)
+}
+
+fn write_pod(out: Bytes, pools: PirReadPools, pod: PirPod) -> Result[void, PirError] {
+    let digest = try pir_hash_validated_body(pools, pod)
+    try pir_append_u32(out, pod.symbol_id)
+    try pir_append_u32(out, pod.signature_id)
+    try pir_append_u32(out, pod.insts_start)
+    try pir_append_u32(out, pod.insts_len)
+    try pir_append_u32(out, pod.spans_start)
+    try pir_append_u32(out, pod.spans_len)
+    try pir_append_u32(out, pod.edges_start)
+    try pir_append_u32(out, pod.edges_len)
+    try pir_append_u32(out, pod.scopes_start)
+    try pir_append_u32(out, pod.scopes_len)
+    try pir_append_u32(out, pod.decl_span_id)
+    try pir_append_u32(out, pod.scope_id)
+    try pir_append_word(out, pod.effect_mask, 8)
+    return pir_append_digest(out, digest)
+}
+
+fn write_sections(out: Bytes, pools: PirReadPools) -> Result[void, PirError] {
+    for pod in pools.pods { try write_pod(out, pools, pod) }
+    for inst in pools.insts {
+        try pir_append_word(out, builtin.to[u64](inst.opcode), 2)
+        try pir_append_word(out, builtin.to[u64](inst.flags), 2)
+        try pir_append_u32(out, inst.result_id)
+        try pir_append_u32(out, inst.type_id)
+        try pir_append_u32(out, inst.op0)
+        try pir_append_u32(out, inst.op1)
+        try pir_append_u32(out, inst.op2)
+        try pir_append_u32(out, inst.span_id)
+        try pir_append_u32(out, inst.scope_id)
+    }
+    for operand in pools.operands {
+        try pir_append_u32(out, operand.kind)
+        try pir_append_u32(out, operand.type_id)
+        try pir_append_u32(out, operand.lo)
+        try pir_append_u32(out, operand.hi)
+    }
+    for span in pools.spans {
+        try pir_append_u32(out, span.line)
+        try pir_append_word(out, builtin.to[u64](span.column), 2)
+        try pir_append_word(out, builtin.to[u64](span.file_id), 2)
+    }
+    for edge in pools.edges {
+        try pir_append_u32(out, edge.from_block)
+        try pir_append_u32(out, edge.to_block)
+    }
+    for scope in pools.scopes {
+        try pir_append_u32(out, scope.parent_id)
+        try pir_append_u32(out, scope.span_id)
+    }
+    for value in pools.extra_u32_pool { try pir_append_u32(out, value) }
+    try pad(out, kpir_align8(out.len()))
+    for file in pools.files {
+        try pir_append_u32(out, file.start)
+        try pir_append_u32(out, file.len)
+    }
+    pools.content.append_to(out) catch { return Err(PirError.OutOfMemory) }
+    try pad(out, kpir_align8(out.len()))
+    for read in pools.decl_reads {
+        try pir_append_u32(out, read.pod)
+        try pir_append_u32(out, read.start)
+        try pir_append_u32(out, read.len)
+        try pir_append_u32(out, read.reserved)
+        try pir_append_digest(out, read.digest)
+    }
+    return Ok(void)
+}
+
+fn write_kpir(out: Bytes, pools: PirReadPools, size: i64, counts: [10]i64) -> Result[void, PirError] {
+    try write_header(out, size, counts)
+    try write_sections(out, pools)
+    let digest = try checksum(out)
+    try write_word_at(out, 32, digest.word0)
+    try write_word_at(out, 40, digest.word1)
+    try write_word_at(out, 48, digest.word2)
+    return write_word_at(out, 56, digest.word3)
+}
+
+// The writer derives the stored body digests from the supplied pools.
+pub fn kpir_encode(module: PirModule) -> Result[Bytes, PirError] {
+    if !module.is_publishable() { return Err(PirError.UnverifiedModule) }
+    let pools = module.read_pools()
+    let counts: [10]i64 = [
+        pools.pods.len(), pools.insts.len(), pools.operands.len(), pools.spans.len(),
+        pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(),
+        pools.files.len(), pools.content.len(), pools.decl_reads.len(),
+    ]
+    let sections = if counts[9] == 0 { KPIR_SECTIONS } else { KPIR_SECTIONS + 1 }
+    let mut size = KPIR_HEADER + sections * KPIR_ENTRY
+    for i in 0..sections {
+        if counts[i] > (KPIR_MAX - size) / KPIR_STRIDES[i] { return Err(PirError.TooLarge) }
+        size = kpir_align8(size + counts[i] * KPIR_STRIDES[i])
+        if size > KPIR_MAX { return Err(PirError.TooLarge) }
+    }
+    try pir_validate(pools)
+    try pir_check_body_budget(pools)
+    let out = Bytes.with_capacity(size) catch { return Err(PirError.OutOfMemory) }
+    write_kpir(out, pools, size, counts) catch error {
+        out.destroy()
+        return Err(error)
+    }
+    return Ok(out)
+}
+
+fn kpir_validate_layout(data: Bytes, reader: KpirReader) -> Result[void, PirError] {
+    let size = data.len()
+    if size < KPIR_PAYLOAD || size > KPIR_MAX { return Err(PirError.InvalidLayout) }
+    if pir_read_word(reader.data, 0, 4) != KPIR_MAGIC { return Err(PirError.BadMagic) }
+    let version = pir_read_word(reader.data, 4, 2)
+    if version != KPIR_VERSION && version != KPIR_READ_SET_VERSION { return Err(PirError.UnsupportedVersion) }
+    let sections = if version == KPIR_VERSION { KPIR_SECTIONS } else { KPIR_SECTIONS + 1 }
+    let payload = KPIR_HEADER + sections * KPIR_ENTRY
+    if size < payload { return Err(PirError.InvalidLayout) }
+    if builtin.to[i64](reader.u16_at(6)) != KPIR_HEADER || reader.u64_at(8) != builtin.bitcast[u64](size) ||
+        reader.u64_at(16) != builtin.bitcast[u64](KPIR_HEADER) ||
+        builtin.to[i64](reader.u32_at(24)) != sections || reader.u32_at(28) != 0 {
+        return Err(PirError.InvalidLayout)
+    }
+
+    let mut next = payload
+    for i in 0..sections {
+        let at = KPIR_HEADER + i * KPIR_ENTRY
+        let stride = KPIR_STRIDES[i]
+        let section = reader.section(i)
+        if builtin.to[i64](reader.u32_at(at)) != i + 1 || builtin.to[i64](reader.u32_at(at + 4)) != stride ||
+            section.offset != next || section.count < 0 || section.count > (size - next) / stride {
+            return Err(PirError.InvalidLayout)
+        }
+        let end = next + section.count * stride
+        next = kpir_align8(end)
+        if next > size { return Err(PirError.InvalidLayout) }
+        for padding in end..next {
+            if (data.at(padding) ?? 1) != 0 { return Err(PirError.InvalidLayout) }
+        }
+    }
+    if next != size { return Err(PirError.InvalidLayout) }
+    let digest = try checksum(data)
+    if !pir_digest_eq(digest, pir_read_digest(reader.data, 32)) { return Err(PirError.ChecksumMismatch) }
+    return Ok(void)
+}
+
+fn read_pod(row: KpirReader, at: i64) -> PirPod {
+    return PirPod {
+        symbol_id: row.u32_at(at), signature_id: row.u32_at(at + 4),
+        insts_start: row.u32_at(at + 8), insts_len: row.u32_at(at + 12),
+        spans_start: row.u32_at(at + 16), spans_len: row.u32_at(at + 20),
+        edges_start: row.u32_at(at + 24), edges_len: row.u32_at(at + 28),
+        scopes_start: row.u32_at(at + 32), scopes_len: row.u32_at(at + 36),
+        decl_span_id: row.u32_at(at + 40), scope_id: row.u32_at(at + 44),
+        effect_mask: row.u64_at(at + 48), body_blake3: pir_read_digest(row.data, at + 56),
+    }
+}
+
+fn read_inst(row: KpirReader, at: i64) -> PirInst {
+    return PirInst {
+        opcode: row.u16_at(at), flags: row.u16_at(at + 2), result_id: row.u32_at(at + 4),
+        type_id: row.u32_at(at + 8), op0: row.u32_at(at + 12), op1: row.u32_at(at + 16),
+        op2: row.u32_at(at + 20), span_id: row.u32_at(at + 24), scope_id: row.u32_at(at + 28),
+    }
+}
+
+fn push[T](rows: Vec[T], row: T) -> Result[void, PirError] {
+    rows.try_push(row) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn read_sections(reader: KpirReader, pools: PirPools) -> Result[void, PirError] {
+    let pods = reader.section(0)
+    for i in 0..pods.count { try push(pools.pods, read_pod(reader, pods.offset + i * KPIR_STRIDES[0])) }
+    let insts = reader.section(1)
+    for i in 0..insts.count { try push(pools.insts, read_inst(reader, insts.offset + i * KPIR_STRIDES[1])) }
+    let operands = reader.section(2)
+    for i in 0..operands.count {
+        let at = operands.offset + i * KPIR_STRIDES[2]
+        try push(pools.operands, PirOperand {
+            kind: reader.u32_at(at), type_id: reader.u32_at(at + 4),
+            lo: reader.u32_at(at + 8), hi: reader.u32_at(at + 12),
+        })
+    }
+    let spans = reader.section(3)
+    for i in 0..spans.count {
+        let at = spans.offset + i * KPIR_STRIDES[3]
+        try push(pools.spans, PirSpan8 { line: reader.u32_at(at), column: reader.u16_at(at + 4), file_id: reader.u16_at(at + 6) })
+    }
+    let edges = reader.section(4)
+    for i in 0..edges.count {
+        let at = edges.offset + i * KPIR_STRIDES[4]
+        try push(pools.edges, PirEdge { from_block: reader.u32_at(at), to_block: reader.u32_at(at + 4) })
+    }
+    let scopes = reader.section(5)
+    for i in 0..scopes.count {
+        let at = scopes.offset + i * KPIR_STRIDES[5]
+        try push(pools.scopes, PirScope { parent_id: reader.u32_at(at), span_id: reader.u32_at(at + 4) })
+    }
+    let extras = reader.section(6)
+    for i in 0..extras.count { try push(pools.extra_u32_pool, reader.u32_at(extras.offset + i * KPIR_STRIDES[6])) }
+    let files = reader.section(7)
+    for i in 0..files.count {
+        let at = files.offset + i * KPIR_STRIDES[7]
+        try push(pools.files, PirFile { start: reader.u32_at(at), len: reader.u32_at(at + 4) })
+    }
+    let content = reader.section(8)
+    try pir_append_range(pools.content, reader.data, content.offset, content.count)
+    if reader.u16_at(4) == 2 {
+        let reads = reader.section(9)
+        for i in 0..reads.count {
+            let at = reads.offset + i * KPIR_STRIDES[9]
+            try push(pools.decl_reads, PirDeclRead {
+                pod: reader.u32_at(at), start: reader.u32_at(at + 4), len: reader.u32_at(at + 8),
+                reserved: reader.u32_at(at + 12), digest: pir_read_digest(reader.data, at + 16),
+            })
+        }
+    }
+    let decoded = pools.read()
+    try pir_validate(decoded)
+    try pir_check_body_budget(decoded)
+    for pod in decoded.pods {
+        let expected = try pir_hash_validated_body(decoded, pod)
+        if !pir_digest_eq(expected, pod.body_blake3) { return Err(PirError.BodyHashMismatch) }
+    }
+    return Ok(void)
+}
+
+// Layout and digests are checked here. Publication requires semantic verification
+// with the original effect contracts and borrow information.
+pub fn kpir_decode(data: Bytes) -> Result[PirModule, PirError] {
+    let reader = KpirReader { data: ByteString.from_bytes(data) }
+    try kpir_validate_layout(data, reader)
+    let module = try PirModule.create()
+    read_sections(reader, module.pools()) catch error {
+        module.destroy()
+        return Err(error)
+    }
+    return Ok(module)
+}

@@ -6,7 +6,7 @@ import std.bytes.{Bytes}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.crypto.{blake3_hex}
-import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_str_slice_cstr}
 import compile_baseline.r2_release_nonlto_cache.{r2_persistent_object_key}
 import compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import opt.target_layout.{layout_target, llvm_scalar_layout}
@@ -14,7 +14,7 @@ import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 
 fn lkp_cursor(line: LkpLine) -> LkpCursor {
-    let position = Vec[i64].new()
+    let position = Vec[i64].with_capacity(1)
     position.push(0)
     return LkpCursor { line: line, position: position }
 }
@@ -55,7 +55,7 @@ fn lkp_word(c: LkpCursor, extra: String) -> Result[String, String] {
     }
     if start == at { return Err(lkp_error(c, "expected an operand")) }
     let _set = c.position.set(0, at)
-    return Ok(byte_slice(c.line.text, start, at))
+    return Ok(unsafe { keel_str_slice_cstr(c.line.text, start, at) })
 }
 
 fn lkp_quoted(c: LkpCursor, comment: bool) -> Result[String, String] {
@@ -183,6 +183,20 @@ fn lkp_intern(p: LkpParser, kind: String, first: i64, second: i64, name: String,
         Some(id) => { return id },
         None => {},
     }
+    if let Some(arena) = p.declaration_arena {
+        return with (mem: arena) {
+            lkp_insert_derived(p, lkp_copy_text(key), lkp_copy_text(kind), first, second, lkp_copy_text(name), members)
+        }
+    }
+    return lkp_insert_derived(p, key, kind, first, second, name, members)
+}
+
+fn lkp_copy_text(text: String) -> String {
+    return byte_slice(text, 0, byte_len(text))
+}
+
+fn lkp_insert_derived(p: LkpParser, key: String, kind: String, first: i64, second: i64,
+                      name: String, members: Vec[i64]) -> i64 {
     let mut ty = lkp_new_type(kind, name)
     ty.first = first
     ty.second = second
@@ -192,11 +206,7 @@ fn lkp_intern(p: LkpParser, kind: String, first: i64, second: i64, name: String,
         ty.fields.push(LkpField { name: "entry", type_id: word })
         ty.fields.push(LkpField { name: "env", type_id: word })
     }
-    i = 0
-    while i < members.len() {
-        ty.members.push(members.index_get(i))
-        i += 1
-    }
+    for member in members { ty.members.push(member) }
     let id = lkp_add_type(p, ty)
     p.derived.insert(key, id)
     return id
@@ -340,7 +350,9 @@ fn lkp_new_parser(module: LkpModule, legacy: bool, lines: Vec[LkpLine]) -> LkpPa
         primitives: HashMap[String, i64].new(), semantic_count: Vec[i64].new(),
         traits: HashMap[String, i64].new(), functions: HashMap[String, i64].new(),
         runtime: HashMap[String, LkpSignature].new(), aliases: HashMap[String, u64].new(),
-        contexts: HashMap[u64, i64].new(), comments: Vec[LkpLocation].new(), cgu_sources: HashMap[i64, String].new(),
+        contexts: HashMap[u64, i64].new(),
+        comments: Vec[LkpLocation].try_owned_with_capacity(0) ?? Vec[LkpLocation].new(),
+        cgu_sources: HashMap[i64, LkpCguOrigin].new(),
         source_cursor: Vec[i64].new(), binding_counter: Vec[i64].new(), cleanup_compat: Vec[bool].new(),
         assignments: Vec[String].new(),
     }
@@ -474,7 +486,18 @@ fn lkp_global(p: LkpParser, item: LkpGlobal) {
 fn lkp_record_comment(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     let tag = try lkp_word(c, "")
     if tag == "cgu-source" {
-        let _old = p.cgu_sources.insert(c.line.number - 1, try lkp_word(c, ""))
+        let source = if lkp_peek(c) == 34 { try lkp_quoted(c, true) } else { try lkp_word(c, "") }
+        let package_name = if lkp_peek(c) == 34 { try lkp_quoted(c, true) } else { "" }
+        let shared_body = if lkp_peek(c) == 34 { try lkp_quoted(c, true) } else { "" }
+        let _old = p.cgu_sources.insert(c.line.number - 1,
+            LkpCguOrigin { path: source, package_name: package_name, shared_body: shared_body })
+    } else if tag == "cgu-contract" {
+        let name = try lkp_quoted(c, true)
+        let _old = p.module.cgu_contracts.insert(name, try lkp_word(c, ""))
+    } else if tag == "cgu-owner" {
+        let kind = try lkp_word(c, "")
+        let name = try lkp_quoted(c, true)
+        let _old = p.module.cgu_owners.insert(kind + " " + name, try lkp_quoted(c, true))
     } else if tag == "@file" {
         let id = try lkp_comment_number(c)
         let path = try lkp_quoted(c, true)
@@ -515,19 +538,23 @@ fn lkp_scan(p: LkpParser, text: String) {
     let mut number = 1
     while start < byte_len(text) {
         let stop = find_byte_offset(text, "\n", start) ?? byte_len(text)
-        let mut first = start
-        while first < stop && lkp_space(byte_at(text, first)) { first += 1 }
-        if first < stop {
-            if byte_at(text, first) == 59 {
-                let c = lkp_cursor(LkpLine { text: byte_slice(text, first + 1, stop), number: number })
-                match lkp_record_comment(p, c) { Ok(_) => {}, Err(_) => {}, }
-                c.position.destroy()
-            } else {
-                p.lines.push(LkpLine { text: byte_slice(text, start, stop), number: number })
-            }
-        }
+        lkp_scan_line(p, byte_slice(text, start, stop), number)
         start = stop + 1
         number += 1
+    }
+}
+
+fn lkp_scan_line(p: LkpParser, line: String, number: i64) {
+    let stop = byte_len(line)
+    let mut first = 0
+    while first < stop && lkp_space(byte_at(line, first)) { first += 1 }
+    if first == stop { return }
+    if byte_at(line, first) == 59 {
+        let c = lkp_cursor(LkpLine { text: unsafe { keel_str_slice_cstr(line, first + 1, stop) }, number: number })
+        match lkp_record_comment(p, c) { Ok(_) => {}, Err(_) => {}, }
+        c.position.destroy()
+    } else {
+        p.lines.push(LkpLine { text: line, number: number })
     }
 }
 
@@ -662,7 +689,7 @@ fn lkp_lookup_function(p: LkpParser, c: LkpCursor, name: String) -> Result[LkpSi
     }
 }
 
-fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool) -> Result[i64, String] {
+fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool, imported: bool) -> Result[i64, String] {
     let name = try lkp_word(c, "")
     if starts_with(name, "$kir.") { return Err(lkp_error(c, "reserved KIR intrinsic name " + name)) }
     let result = try lkp_read_type(p, c)
@@ -723,7 +750,7 @@ fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool) -> Result[i6
     let id = p.module.functions.len()
     p.module.functions.push(LkpFunc {
         signature: LkpSignature { name: name, result: result, params: params.clone() },
-        is_extern: external, locations: Vec[LkpLocation].new(),
+        is_extern: external, is_imported: imported, locations: Vec[LkpLocation].new(),
     })
     let _old = p.functions.insert(name, id)
     return Ok(id)
@@ -810,19 +837,25 @@ fn lkp_bind(p: LkpParser, scope: LkpScope, name: String, type_id: i64) -> LkpOpe
     return LkpOperand { kind: "binding", text: lowered, index: type_id }
 }
 
-fn lkp_lookup_var(p: LkpParser, c: LkpCursor, scope: LkpScope) -> Result[LkpOperand, String] {
-    let name = try lkp_word(c, "")
+fn lkp_find_binding(scope: LkpScope, name: String) -> Option[LkpOperand] {
     let mut i = scope.bindings.len()
     while i > 0 {
         i -= 1
         let item = scope.bindings.index_get(i)
-        if item.source_name == name { return Ok(LkpOperand { kind: "binding", text: item.name, index: item.type_id }) }
+        if item.source_name == name { return Some(LkpOperand { kind: "binding", text: item.name, index: item.type_id }) }
     }
+    return None
+}
+
+fn lkp_lookup_var(p: LkpParser, c: LkpCursor, scope: LkpScope) -> Result[LkpOperand, String] {
+    let name = try lkp_word(c, "")
+    if let Some(binding) = lkp_find_binding(scope, name) { return Ok(binding) }
     if p.legacy { return Ok(LkpOperand { kind: "binding", text: name, index: lkp_primitive(p, "i64") }) }
     return Err(lkp_error(c, "unknown variable " + name))
 }
 
 fn lkp_location(p: LkpParser, scope: LkpScope, number: i64) -> LkpLocation {
+    if let Some(location) = scope.inline_location { return location }
     let f = p.module.functions.index_get(scope.function_id)
     let mut lo = 0
     let mut hi = f.locations.len()
@@ -838,8 +871,14 @@ fn lkp_location(p: LkpParser, scope: LkpScope, number: i64) -> LkpLocation {
 
 fn lkp_node(p: LkpParser, c: LkpCursor, scope: LkpScope, opcode: String) -> i64 {
     let id = p.module.instructions.len()
+    // Most expression nodes have a fixed operand count. Reserve it directly
+    // so the arena does not keep eight slots for every variable and literal.
+    let capacity = if opcode == "bin" { 3 }
+        else if opcode == "un" || opcode == "field" { 2 }
+        else if opcode == "var" || opcode == "str" || opcode == "int" || opcode == "bool" || opcode == "float" { 1 }
+        else { 0 }
     p.module.instructions.push(LkpInst {
-        opcode: opcode, operands: Vec[LkpOperand].new(),
+        opcode: opcode, operands: Vec[LkpOperand].with_capacity(capacity),
         location: lkp_location(p, scope, c.line.number), cleanups: Vec[i64].new(),
     })
     return id

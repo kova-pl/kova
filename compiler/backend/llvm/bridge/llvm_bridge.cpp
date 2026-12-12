@@ -1,6 +1,10 @@
 #include "llvm_bridge.h"
+#include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
+#include <llvm-c/Analysis.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/DebugInfo.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
@@ -9,6 +13,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -45,6 +50,8 @@
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
 #include <llvm/Transforms/Coroutines/CoroSplit.h>
+#include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
+#include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
@@ -69,6 +76,15 @@
 #include <llvm/Support/ConvertUTF.h>
 #include <windows.h>
 #else
+#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK)
+#include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
+#include <llvm/ExecutionEngine/JITLink/JITLink.h>
+#include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unordered_map>
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -90,7 +106,7 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 struct keel_llvm_bridge_cgu {
-    enum class State { Created, Loaded, Optimized, Finished };
+    enum class State { Created, Building, Loaded, Optimized, Finished };
     State state = State::Created;
     std::string triple;
     std::string data_layout;
@@ -108,6 +124,173 @@ namespace {
 using Status = keel_llvm_bridge_status;
 using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
+
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size);
+char* print_owned_module(LLVMModuleRef module, size_t* size);
+
+LLVMModuleRef create_inspection_module(LLVMContextRef context, const char* triple, const char* layout) {
+    auto parsed = llvm::DataLayout::parse(layout);
+    if (!parsed) {
+        llvm::consumeError(parsed.takeError());
+        return nullptr;
+    }
+    auto module = std::make_unique<llvm::Module>("<llvm bridge>", *llvm::unwrap(context));
+    module->setTargetTriple(llvm::Triple(llvm::Triple::normalize(triple)));
+    module->setDataLayout(*parsed);
+    return llvm::wrap(module.release());
+}
+
+LLVMMetadataRef distinct_metadata(LLVMContextRef context, LLVMMetadataRef* items, size_t count) {
+    llvm::SmallVector<llvm::Metadata*, 8> operands;
+    for (auto item : llvm::ArrayRef(items, count))
+        operands.push_back(llvm::unwrap(item));
+    return llvm::wrap(llvm::MDTuple::getDistinct(*llvm::unwrap(context), operands));
+}
+
+LLVMValueRef build_aggregate_value(LLVMBuilderRef builder, LLVMValueRef aggregate, LLVMValueRef inserted,
+                                   const unsigned* indices, size_t count) {
+    auto path = llvm::ArrayRef(indices, count);
+    auto* value = llvm::unwrap(aggregate);
+    if (inserted)
+        return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::InsertValueInst::Create(value, llvm::unwrap(inserted), path)));
+    return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::ExtractValueInst::Create(value, path)));
+}
+
+// Append new fields to preserve older ModuleApi prefixes.
+// Version 1 ends at add_module_flag and version 2 ends at dispose_message.
+struct ModuleApi {
+    decltype(&LLVMGetModuleContext) module_context = &LLVMGetModuleContext;
+    decltype(&LLVMIntTypeInContext) int_type = &LLVMIntTypeInContext;
+    decltype(&LLVMVoidTypeInContext) void_type = &LLVMVoidTypeInContext;
+    decltype(&LLVMPointerTypeInContext) pointer_type = &LLVMPointerTypeInContext;
+    decltype(&LLVMFunctionType) function_type = &LLVMFunctionType;
+    decltype(&LLVMAddFunction) add_function = &LLVMAddFunction;
+    decltype(&LLVMSetLinkage) set_linkage = &LLVMSetLinkage;
+    decltype(&LLVMSetVisibility) set_visibility = &LLVMSetVisibility;
+    decltype(&LLVMSetDLLStorageClass) set_dll_storage = &LLVMSetDLLStorageClass;
+    decltype(&LLVMCreateBuilderInContext) create_builder = &LLVMCreateBuilderInContext;
+    decltype(&LLVMDisposeBuilder) dispose_builder = &LLVMDisposeBuilder;
+    decltype(&LLVMAppendBasicBlockInContext) append_block = &LLVMAppendBasicBlockInContext;
+    decltype(&LLVMPositionBuilderAtEnd) position_builder = &LLVMPositionBuilderAtEnd;
+    decltype(&LLVMGetParam) get_param = &LLVMGetParam;
+    decltype(&LLVMConstInt) const_int = &LLVMConstInt;
+    decltype(&LLVMBuildAnd) build_and = &LLVMBuildAnd;
+    decltype(&LLVMBuildOr) build_or = &LLVMBuildOr;
+    decltype(&LLVMBuildXor) build_xor = &LLVMBuildXor;
+    decltype(&LLVMBuildRet) build_ret = &LLVMBuildRet;
+    decltype(&LLVMBuildCall2) build_call = &LLVMBuildCall2;
+    decltype(&LLVMBuildTrunc) build_trunc = &LLVMBuildTrunc;
+    decltype(&LLVMGetEnumAttributeKindForName) enum_attr_kind = &LLVMGetEnumAttributeKindForName;
+    decltype(&LLVMCreateEnumAttribute) enum_attr = &LLVMCreateEnumAttribute;
+    decltype(&LLVMCreateStringAttribute) string_attr = &LLVMCreateStringAttribute;
+    decltype(&LLVMAddAttributeAtIndex) add_attr = &LLVMAddAttributeAtIndex;
+    decltype(&LLVMMDStringInContext2) metadata_string = &LLVMMDStringInContext2;
+    decltype(&LLVMAddModuleFlag) add_module_flag = &LLVMAddModuleFlag;
+    decltype(&print_module_ir) print_ir = &print_module_ir;
+    decltype(&LLVMDisposeMessage) dispose_message = &LLVMDisposeMessage;
+    decltype(&LLVMTypeOf) type_of = &LLVMTypeOf;
+    decltype(&LLVMSetValueName2) value_name = &LLVMSetValueName2;
+    decltype(&LLVMFloatTypeInContext) floating = &LLVMFloatTypeInContext;
+    decltype(&LLVMDoubleTypeInContext) double_type = &LLVMDoubleTypeInContext;
+    decltype(&LLVMArrayType2) array_type = &LLVMArrayType2;
+    decltype(&LLVMStructTypeInContext) struct_type = &LLVMStructTypeInContext;
+    decltype(&LLVMStructCreateNamed) named_struct = &LLVMStructCreateNamed;
+    decltype(&LLVMStructSetBody) struct_body = &LLVMStructSetBody;
+    decltype(&LLVMGlobalGetValueType) function_value_type = &LLVMGlobalGetValueType;
+    decltype(&LLVMAddGlobal) global_variable = &LLVMAddGlobal;
+    decltype(&LLVMSetInitializer) initializer = &LLVMSetInitializer;
+    decltype(&LLVMSetGlobalConstant) global_constant = &LLVMSetGlobalConstant;
+    decltype(&LLVMSetUnnamedAddress) unnamed = &LLVMSetUnnamedAddress;
+    decltype(&LLVMSetThreadLocalMode) tls = &LLVMSetThreadLocalMode;
+    decltype(&LLVMSetSection) section = &LLVMSetSection;
+    decltype(&LLVMSetAlignment) alignment = &LLVMSetAlignment;
+    decltype(&LLVMSetFunctionCallConv) function_cc = &LLVMSetFunctionCallConv;
+    decltype(&LLVMSetInstructionCallConv) call_cc = &LLVMSetInstructionCallConv;
+    decltype(&LLVMPositionBuilderBefore) position = &LLVMPositionBuilderBefore;
+    decltype(&LLVMGetFirstInstruction) first_instruction = &LLVMGetFirstInstruction;
+    decltype(&LLVMConstIntOfStringAndSize) int_text = &LLVMConstIntOfStringAndSize;
+    decltype(&LLVMConstRealOfStringAndSize) float_text = &LLVMConstRealOfStringAndSize;
+    decltype(&LLVMConstNull) null_value = &LLVMConstNull;
+    decltype(&LLVMGetUndef) undef_value = &LLVMGetUndef;
+    decltype(&LLVMGetPoison) poison_value = &LLVMGetPoison;
+    decltype(&LLVMConstNamedStruct) const_struct = &LLVMConstNamedStruct;
+    decltype(&LLVMConstArray2) const_array = &LLVMConstArray2;
+    decltype(&LLVMConstStringInContext2) const_bytes = &LLVMConstStringInContext2;
+    decltype(&LLVMConstGEPWithNoWrapFlags) const_gep = &LLVMConstGEPWithNoWrapFlags;
+    decltype(&LLVMConstIntToPtr) const_inttoptr = &LLVMConstIntToPtr;
+    decltype(&LLVMConstPtrToInt) const_ptrtoint = &LLVMConstPtrToInt;
+    decltype(&LLVMBuildBinOp) build_bin = &LLVMBuildBinOp;
+    decltype(&LLVMBuildCast) build_cast = &LLVMBuildCast;
+    decltype(&LLVMBuildFNeg) build_fneg = &LLVMBuildFNeg;
+    decltype(&LLVMBuildICmp) build_icmp = &LLVMBuildICmp;
+    decltype(&LLVMBuildFCmp) build_fcmp = &LLVMBuildFCmp;
+    decltype(&LLVMBuildRetVoid) build_ret_void = &LLVMBuildRetVoid;
+    decltype(&LLVMBuildUnreachable) build_unreachable = &LLVMBuildUnreachable;
+    decltype(&LLVMBuildBr) build_br = &LLVMBuildBr;
+    decltype(&LLVMBuildCondBr) build_cond_br = &LLVMBuildCondBr;
+    decltype(&LLVMBuildSwitch) build_switch = &LLVMBuildSwitch;
+    decltype(&LLVMAddCase) add_case = &LLVMAddCase;
+    decltype(&LLVMBuildPhi) build_phi = &LLVMBuildPhi;
+    decltype(&LLVMAddIncoming) add_incoming = &LLVMAddIncoming;
+    decltype(&LLVMBuildSelect) build_select = &LLVMBuildSelect;
+    decltype(&LLVMBuildAlloca) build_alloca = &LLVMBuildAlloca;
+    decltype(&LLVMBuildArrayAlloca) build_array_alloca = &LLVMBuildArrayAlloca;
+    decltype(&LLVMBuildLoad2) build_load = &LLVMBuildLoad2;
+    decltype(&LLVMBuildStore) build_store = &LLVMBuildStore;
+    decltype(&LLVMBuildGEPWithNoWrapFlags) build_gep = &LLVMBuildGEPWithNoWrapFlags;
+    decltype(&LLVMBuildExtractValue) build_extract = &LLVMBuildExtractValue;
+    decltype(&LLVMBuildInsertValue) build_insert = &LLVMBuildInsertValue;
+    decltype(&LLVMSetOrdering) set_ordering = &LLVMSetOrdering;
+    decltype(&LLVMSetVolatile) set_volatile = &LLVMSetVolatile;
+    decltype(&LLVMSetWeak) set_weak = &LLVMSetWeak;
+    decltype(&LLVMBuildAtomicRMW) build_atomic_rmw = &LLVMBuildAtomicRMW;
+    decltype(&LLVMBuildAtomicCmpXchg) build_cmpxchg = &LLVMBuildAtomicCmpXchg;
+    decltype(&LLVMBuildFence) build_fence = &LLVMBuildFence;
+    decltype(&LLVMSetTailCallKind) set_tail = &LLVMSetTailCallKind;
+    decltype(&LLVMCreateTypeAttribute) type_attr = &LLVMCreateTypeAttribute;
+    decltype(&LLVMAddCallSiteAttribute) call_attr = &LLVMAddCallSiteAttribute;
+    decltype(&LLVMValueAsMetadata) value_metadata = &LLVMValueAsMetadata;
+    decltype(&LLVMMetadataAsValue) metadata_value = &LLVMMetadataAsValue;
+    decltype(&LLVMMDNodeInContext2) metadata_tuple = &LLVMMDNodeInContext2;
+    decltype(&distinct_metadata) metadata_distinct = &distinct_metadata;
+    decltype(&LLVMTemporaryMDNode) metadata_temp = &LLVMTemporaryMDNode;
+    decltype(&LLVMMetadataReplaceAllUsesWith) metadata_replace = &LLVMMetadataReplaceAllUsesWith;
+    decltype(&LLVMGetMDKindIDInContext) metadata_kind = &LLVMGetMDKindIDInContext;
+    decltype(&LLVMSetMetadata) set_metadata = &LLVMSetMetadata;
+    decltype(&LLVMAddNamedMetadataOperand) append_metadata = &LLVMAddNamedMetadataOperand;
+    decltype(&LLVMSetSubprogram) set_subprogram = &LLVMSetSubprogram;
+    decltype(&LLVMInstructionSetDebugLoc) set_debug_location = &LLVMInstructionSetDebugLoc;
+    decltype(&LLVMDIBuilderCreateFile) di_file = &LLVMDIBuilderCreateFile;
+    decltype(&LLVMDIBuilderCreateCompileUnit) di_unit = &LLVMDIBuilderCreateCompileUnit;
+    decltype(&LLVMDIBuilderCreateFunction) di_function = &LLVMDIBuilderCreateFunction;
+    decltype(&LLVMDIBuilderCreateSubroutineType) di_signature = &LLVMDIBuilderCreateSubroutineType;
+    decltype(&LLVMDIBuilderCreateDebugLocation) di_location = &LLVMDIBuilderCreateDebugLocation;
+    decltype(&LLVMDIBuilderCreateLexicalBlockFile) di_lexical = &LLVMDIBuilderCreateLexicalBlockFile;
+    decltype(&LLVMCreateDIBuilder) di_create = &LLVMCreateDIBuilder;
+    decltype(&LLVMDIBuilderFinalize) di_finalize = &LLVMDIBuilderFinalize;
+    decltype(&LLVMGetTypeKind) type_kind = &LLVMGetTypeKind;
+    decltype(&LLVMMetadataTypeInContext) metadata_type = &LLVMMetadataTypeInContext;
+    decltype(&LLVMGetElementType) array_element = &LLVMGetElementType;
+    decltype(&LLVMRemoveEnumAttributeAtIndex) remove_attr = &LLVMRemoveEnumAttributeAtIndex;
+    decltype(&LLVMSetNUW) set_nuw = &LLVMSetNUW;
+    decltype(&LLVMSetNSW) set_nsw = &LLVMSetNSW;
+    decltype(&LLVMSetExact) set_exact = &LLVMSetExact;
+    decltype(&LLVMIsAInstruction) is_instruction = &LLVMIsAInstruction;
+    decltype(&LLVMTokenTypeInContext) token_type = &LLVMTokenTypeInContext;
+    decltype(&LLVMGetInlineAsm) inline_asm = &LLVMGetInlineAsm;
+    decltype(&LLVMConstBitCast) const_bitcast = &LLVMConstBitCast;
+    decltype(&LLVMDisposeDIBuilder) di_dispose = &LLVMDisposeDIBuilder;
+    decltype(&LLVMContextCreate) context_create = &LLVMContextCreate;
+    decltype(&LLVMContextDispose) context_dispose = &LLVMContextDispose;
+    decltype(&create_inspection_module) inspection_module = &create_inspection_module;
+    decltype(&LLVMDisposeModule) dispose_module = &LLVMDisposeModule;
+    decltype(&LLVMVerifyModule) verify_module = &LLVMVerifyModule;
+    decltype(&print_owned_module) print_module = &print_owned_module;
+    decltype(&LLVMVectorType) vector_type = &LLVMVectorType;
+    decltype(&LLVMConstVector) const_vector = &LLVMConstVector;
+    decltype(&build_aggregate_value) build_aggregate = &build_aggregate_value;
+};
+constexpr ModuleApi module_api{};
 
 constexpr int worker_status_base = 64;
 constexpr char worker_command[] = "__internal_llvm_worker";
@@ -202,6 +385,20 @@ bool has_loaded_module(State state) {
     return state == State::Loaded || state == State::Optimized;
 }
 
+char* print_owned_module(LLVMModuleRef module, size_t* size) {
+    *size = 0;
+    if (!module)
+        return nullptr;
+    auto* text = LLVMPrintModuleToString(module);
+    if (text)
+        *size = std::strlen(text);
+    return text;
+}
+
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size) {
+    return print_owned_module(cgu && has_loaded_module(cgu->state) ? llvm::wrap(cgu->module.get()) : nullptr, size);
+}
+
 Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
     if (!buf || value.size() >= cap)
         return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "output buffer is missing or too small");
@@ -220,6 +417,26 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
         has_debug_unit = true;
     }
     return has_debug_unit;
+}
+
+Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
+    const auto& triple = cgu.machine->getTargetTriple();
+    const auto& ir_triple = module.getTargetTriple();
+    if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
+    if (module.getDataLayout() != cgu.machine->createDataLayout())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
+    module.setTargetTriple(triple);
+    std::string message;
+    llvm::raw_string_ostream diagnostics(message);
+    if (llvm::verifyModule(module, &diagnostics))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+    if (!cgu.llvm_error.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu.llvm_error);
+    if (!cgu.split_dwarf_name.empty() && !matches_split_dwarf(module, cgu.split_dwarf_name))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                    "IR split DWARF metadata must specify the configured published name");
+    return KEEL_LLVM_BRIDGE_OK;
 }
 
 void initialize_targets() {
@@ -729,7 +946,16 @@ void add_coroutine_passes(llvm::ModulePassManager& pipeline) {
     pipeline.addPass(llvm::CoroCleanupPass());
 }
 
-void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
+void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
+    if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
+        const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
+            ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread;
+        for (auto& function : *cgu.module) {
+            if (!function.isDeclaration() &&
+                !function.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
+                function.addFnAttr(attribute);
+        }
+    }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
 
@@ -742,6 +968,13 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
         add_coroutine_passes(pipeline);
     }
     pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
+    // CoroSplit carries the attributes into the outlined functions.
+    if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
+        pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
+    if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
+        pipeline.addPass(llvm::ModuleThreadSanitizerPass());
+        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
+    }
     run_pipeline(*cgu.module, builder, pipeline);
 }
 
@@ -757,6 +990,10 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 } // namespace
 
 extern "C" {
+
+const void* keel_llvm_bridge_module_api(uint32_t version) {
+    return version >= 1 && version <= 4 ? &module_api : nullptr;
+}
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
                                    keel_llvm_bridge_cgu** out_cgu, Error* error) {
@@ -941,23 +1178,44 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
-        const auto& triple = cgu->machine->getTargetTriple();
-        const auto& ir_triple = module->getTargetTriple();
-        if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
-        if (module->getDataLayout() != cgu->machine->createDataLayout())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
-        module->setTargetTriple(triple);
-        std::string message;
-        llvm::raw_string_ostream stream(message);
-        if (llvm::verifyModule(*module, &stream))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
-        if (!cgu->llvm_error.empty())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu->llvm_error);
-        if (!cgu->split_dwarf_name.empty() && !matches_split_dwarf(*module, cgu->split_dwarf_name))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
-                        "IR split DWARF metadata must specify the configured published name");
+        const auto status = verify_loaded_module(*cgu, *module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->module = std::move(module);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_begin_module(keel_llvm_bridge_cgu* cgu, const char* name, void** out_module,
+                                        Error* error) {
+    if (out_module)
+        *out_module = nullptr;
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu || !nonempty(name) || !out_module)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module construction requires a CGU, name and output");
+        if (cgu->state != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module construction requires an unloaded CGU");
+        auto module = std::make_unique<llvm::Module>(name, cgu->context);
+        module->setTargetTriple(cgu->machine->getTargetTriple());
+        module->setDataLayout(cgu->machine->createDataLayout());
+        *out_module = llvm::wrap(module.get());
+        cgu->module = std::move(module);
+        cgu->state = State::Building;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_finish_module(keel_llvm_bridge_cgu* cgu, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module verification requires a CGU");
+        if (cgu->state != State::Building)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module verification requires a CGU under construction");
+        cgu->state = State::Finished;
+        const auto status = verify_loaded_module(*cgu, *cgu->module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
     });
@@ -994,6 +1252,11 @@ Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, con
 }
 
 Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_level, Error* error) {
+    return keel_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, KEEL_LLVM_BRIDGE_SANITIZER_NONE, error);
+}
+
+Status keel_llvm_bridge_cgu_optimize_sanitized(
+    keel_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, Error* error) {
     return call_bridge(error, [&]() -> Status {
         constexpr llvm::OptimizationLevel levels[] = {
             llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1,
@@ -1001,11 +1264,13 @@ Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_lev
         };
         if (!cgu || opt_level > 3)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 3");
+        if (sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown LLVM sanitizer");
         if (cgu->state != State::Loaded)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
         cgu->state = State::Finished;
         run_with_worker_stack([&] {
-            optimize_module(*cgu, levels[opt_level]);
+            optimize_module(*cgu, levels[opt_level], sanitizer);
             return KEEL_LLVM_BRIDGE_OK;
         });
         if (!cgu->llvm_error.empty())
@@ -1236,6 +1501,330 @@ Status keel_llvm_bridge_link_wasm(const keel_llvm_bridge_link_options* options, 
 }
 
 } // extern "C"
+
+#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
+namespace {
+
+struct BridgeHotpatchMeta {
+    uint32_t slot_index = 0;
+    uint64_t addr_hint = 0;
+    std::string entry_symbol;
+    uint64_t resolved_entry_addr = 0;
+    uint64_t eh_frame_addr = 0;
+    uint64_t eh_frame_size = 0;
+    uint64_t active_epoch = 0;
+};
+
+class BridgeUdsMemoryManager final : public llvm::jitlink::JITLinkMemoryManager {
+public:
+    BridgeUdsMemoryManager(int uds_fd, BridgeHotpatchMeta& meta)
+        : UdsFd(uds_fd), Meta(meta) {}
+
+    void allocate(const llvm::jitlink::JITLinkDylib*, llvm::jitlink::LinkGraph& G,
+                  OnAllocatedFunction OnAllocated) override {
+        constexpr uint64_t PageSize = 4096;
+        llvm::jitlink::BasicLayout BL(G);
+        auto SizesOrErr = BL.getContiguousPageBasedLayoutSizes(PageSize);
+        if (!SizesOrErr) {
+            OnAllocated(SizesOrErr.takeError());
+            return;
+        }
+        uint64_t TotalBytes = SizesOrErr->total();
+        if (TotalBytes == 0) TotalBytes = PageSize;
+
+        struct { uint64_t total_bytes; uint64_t page_size; uint64_t addr_hint; } Req{
+            TotalBytes, PageSize, Meta.addr_hint};
+        keel_hp_wire_hdr_t Hdr{KEEL_HP_MAGIC, KEEL_HP_OP_RESERVE_SLAB, 0, sizeof(Req)};
+        if (keel_hp_send_all(UdsFd, &Hdr, sizeof(Hdr)) != 0 ||
+            keel_hp_send_all(UdsFd, &Req, sizeof(Req)) != 0) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+                "UDS RESERVE_SLAB send failed", llvm::inconvertibleErrorCode()));
+            return;
+        }
+        struct { uint32_t status; uint32_t slab_id; uint64_t remote_base; } Resp{};
+        if (keel_hp_recv_all(UdsFd, &Resp, sizeof(Resp)) != 0 || Resp.status != 0) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+                "UDS RESERVE_SLAB rejected", llvm::inconvertibleErrorCode()));
+            return;
+        }
+        void* LocalSlab = ::mmap(nullptr, static_cast<size_t>(TotalBytes),
+                                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (LocalSlab == MAP_FAILED) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+                "Local WorkingMem mmap failed", llvm::inconvertibleErrorCode()));
+            return;
+        }
+        std::memset(LocalSlab, 0, static_cast<size_t>(TotalBytes));
+        std::vector<keel_hp_wire_seg_t> SegDescs;
+        uint64_t Offset = 0;
+        for (auto& KV : BL.segments()) {
+            const auto& AG = KV.first;
+            auto& Seg = KV.second;
+            uint64_t SegBytes = llvm::alignTo(Seg.ContentSize + Seg.ZeroFillSize, PageSize);
+            if (SegBytes == 0) continue;
+            Seg.WorkingMem = static_cast<char*>(LocalSlab) + Offset;
+            Seg.Addr = llvm::orc::ExecutorAddr(Resp.remote_base + Offset);
+            uint32_t ProtKind = KEEL_HP_PROT_RO;
+            auto Prot = AG.getMemProt();
+            using MemProt = decltype(Prot);
+            using llvm::operator&;
+            if ((Prot & MemProt::Exec) != MemProt::None) {
+                ProtKind = KEEL_HP_PROT_RX;
+            } else if ((Prot & MemProt::Write) != MemProt::None) {
+                ProtKind = KEEL_HP_PROT_RW;
+            }
+            SegDescs.push_back(keel_hp_wire_seg_t{Offset, SegBytes, ProtKind, 0});
+            Offset += SegBytes;
+        }
+        if (auto Err = BL.apply()) {
+            ::munmap(LocalSlab, static_cast<size_t>(TotalBytes));
+            OnAllocated(std::move(Err));
+            return;
+        }
+        OnAllocated(std::make_unique<UdsAlloc>(
+            UdsFd, Meta, Resp.slab_id, Resp.remote_base,
+            LocalSlab, static_cast<size_t>(TotalBytes), std::move(SegDescs)));
+    }
+
+    void deallocate(std::vector<FinalizedAlloc> Allocs,
+                    OnDeallocatedFunction OnDeallocated) override {
+        for (auto& A : Allocs) A.release();
+        OnDeallocated(llvm::Error::success());
+    }
+
+private:
+    class UdsAlloc final : public InFlightAlloc {
+    public:
+        UdsAlloc(int fd, BridgeHotpatchMeta& meta, uint32_t slab_id, uint64_t remote_base,
+                 void* local_slab, size_t total_bytes, std::vector<keel_hp_wire_seg_t> segs)
+            : UdsFd(fd), Meta(meta), SlabId(slab_id), RemoteBase(remote_base),
+              LocalSlab(local_slab), TotalBytes(total_bytes), Segs(std::move(segs)) {}
+
+        ~UdsAlloc() override {
+            if (LocalSlab) ::munmap(LocalSlab, TotalBytes);
+        }
+
+        void abandon(OnAbandonedFunction OnAbandoned) override {
+            if (LocalSlab) {
+                ::munmap(LocalSlab, TotalBytes);
+                LocalSlab = nullptr;
+            }
+            OnAbandoned(llvm::Error::success());
+        }
+
+        void finalize(OnFinalizedFunction OnFinalized) override {
+            struct {
+                uint32_t slab_id;
+                uint32_t slot_index;
+                uint64_t entry_addr;
+                uint64_t eh_frame_addr;
+                uint64_t eh_frame_size;
+                uint32_t num_segs;
+                uint32_t pad;
+            } CommitMeta{SlabId, Meta.slot_index, Meta.resolved_entry_addr,
+                         Meta.eh_frame_addr, Meta.eh_frame_size,
+                         static_cast<uint32_t>(Segs.size()), 0};
+            uint32_t PayloadLen = static_cast<uint32_t>(
+                sizeof(CommitMeta) + Segs.size() * sizeof(keel_hp_wire_seg_t) + TotalBytes);
+            keel_hp_wire_hdr_t Hdr{KEEL_HP_MAGIC, KEEL_HP_OP_COMMIT_SLAB, 0, PayloadLen};
+            bool ok = keel_hp_send_all(UdsFd, &Hdr, sizeof(Hdr)) == 0 &&
+                      keel_hp_send_all(UdsFd, &CommitMeta, sizeof(CommitMeta)) == 0 &&
+                      (Segs.empty() || keel_hp_send_all(UdsFd, Segs.data(),
+                          Segs.size() * sizeof(keel_hp_wire_seg_t)) == 0) &&
+                      keel_hp_send_all(UdsFd, LocalSlab, TotalBytes) == 0;
+            ::munmap(LocalSlab, TotalBytes);
+            LocalSlab = nullptr;
+            if (!ok) {
+                OnFinalized(llvm::make_error<llvm::StringError>(
+                    "UDS COMMIT_SLAB send failed", llvm::inconvertibleErrorCode()));
+                return;
+            }
+            struct { uint32_t status; uint32_t pad; uint64_t active_epoch; } Ack{};
+            if (keel_hp_recv_all(UdsFd, &Ack, sizeof(Ack)) != 0 || Ack.status != 0) {
+                OnFinalized(llvm::make_error<llvm::StringError>(
+                    "UDS COMMIT_SLAB rejected", llvm::inconvertibleErrorCode()));
+                return;
+            }
+            Meta.active_epoch = Ack.active_epoch;
+            OnFinalized(FinalizedAlloc(llvm::orc::ExecutorAddr(RemoteBase)));
+        }
+
+    private:
+        int UdsFd;
+        BridgeHotpatchMeta& Meta;
+        uint32_t SlabId;
+        uint64_t RemoteBase;
+        void* LocalSlab;
+        size_t TotalBytes;
+        std::vector<keel_hp_wire_seg_t> Segs;
+    };
+
+    int UdsFd;
+    BridgeHotpatchMeta& Meta;
+};
+
+class BridgeUdsJITLinkContext final : public llvm::jitlink::JITLinkContext {
+public:
+    BridgeUdsJITLinkContext(llvm::jitlink::JITLinkMemoryManager& MM,
+                            const std::unordered_map<std::string, uint64_t>& Syms,
+                            BridgeHotpatchMeta& Meta, llvm::Error& OutErr)
+        : JITLinkContext(nullptr), MemMgr(MM), RemoteSyms(Syms),
+          SessionMeta(Meta), FinalErr(OutErr) {}
+
+    llvm::jitlink::JITLinkMemoryManager& getMemoryManager() override { return MemMgr; }
+
+    void notifyFailed(llvm::Error Err) override {
+        FinalErr = llvm::joinErrors(std::move(FinalErr), std::move(Err));
+    }
+
+    void lookup(const LookupMap& Symbols,
+                std::unique_ptr<llvm::jitlink::JITLinkAsyncLookupContinuation> LC) override {
+        llvm::jitlink::AsyncLookupResult Res;
+        for (const auto& KV : Symbols) {
+            std::string Name = (*KV.first).str();
+            auto It = RemoteSyms.find(Name);
+            if (It == RemoteSyms.end() && !Name.empty() && Name[0] == '_') {
+                It = RemoteSyms.find(Name.substr(1));
+            }
+            if (It == RemoteSyms.end()) {
+                LC->run(llvm::make_error<llvm::StringError>(
+                    "unresolved target symbol: " + Name, llvm::inconvertibleErrorCode()));
+                return;
+            }
+            Res[KV.first] = llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr(It->second),
+                llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+        }
+        LC->run(std::move(Res));
+    }
+
+    llvm::Error notifyResolved(llvm::jitlink::LinkGraph& G) override {
+        for (llvm::jitlink::Symbol* S : G.defined_symbols()) {
+            if (S->hasName() && (*S->getName() == SessionMeta.entry_symbol ||
+                                 *S->getName() == ("_" + SessionMeta.entry_symbol))) {
+                SessionMeta.resolved_entry_addr = S->getAddress().getValue();
+            }
+        }
+        if (llvm::jitlink::Section* EHF = llvm::jitlink::getEHFrameSection(G)) {
+            llvm::jitlink::SectionRange R(*EHF);
+            if (!R.empty()) {
+                uint64_t Start = R.getFirstBlock()->getAddress().getValue();
+                uint64_t End = R.getLastBlock()->getAddress().getValue() +
+                               R.getLastBlock()->getSize();
+                SessionMeta.eh_frame_addr = Start;
+                SessionMeta.eh_frame_size = End - Start;
+            }
+        }
+        if (SessionMeta.resolved_entry_addr == 0) {
+            return llvm::make_error<llvm::StringError>(
+                "entry symbol not found: " + SessionMeta.entry_symbol,
+                llvm::inconvertibleErrorCode());
+        }
+        return llvm::Error::success();
+    }
+
+    void notifyFinalized(llvm::jitlink::JITLinkMemoryManager::FinalizedAlloc FA) override {
+        FA.release();
+    }
+
+    llvm::jitlink::LinkGraphPassFunction getMarkLivePass(const llvm::Triple&) const override {
+        return llvm::jitlink::markAllSymbolsLive;
+    }
+
+private:
+    llvm::jitlink::JITLinkMemoryManager& MemMgr;
+    const std::unordered_map<std::string, uint64_t>& RemoteSyms;
+    BridgeHotpatchMeta& SessionMeta;
+    llvm::Error& FinalErr;
+};
+
+Status run_jitlink_uds(const char* object_path, const char* uds_socket_path,
+                       const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+                       uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
+    auto BufOrErr = llvm::MemoryBuffer::getFile(object_path);
+    if (!BufOrErr)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open hotpatch object");
+    auto SSP = std::make_shared<llvm::orc::SymbolStringPool>();
+    auto GraphOrErr = llvm::jitlink::createLinkGraphFromObject((*BufOrErr)->getMemBufferRef(), SSP);
+    if (!GraphOrErr)
+        return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(GraphOrErr.takeError()));
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "socket(AF_UNIX) failed");
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (std::strlen(uds_socket_path) >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "UDS socket path too long");
+    }
+    std::memcpy(addr.sun_path, uds_socket_path, std::strlen(uds_socket_path));
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot connect to UDS hotpatch listener");
+    }
+
+    keel_hp_wire_hdr_t qhdr{KEEL_HP_MAGIC, KEEL_HP_OP_QUERY_SYMBOLS, 0, 0};
+    uint32_t sym_count = 0;
+    if (keel_hp_send_all(fd, &qhdr, sizeof(qhdr)) != 0 ||
+        keel_hp_recv_all(fd, &sym_count, sizeof(sym_count)) != 0 || sym_count > 4096u) {
+        ::close(fd);
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS failed");
+    }
+    std::unordered_map<std::string, uint64_t> remote_syms;
+    for (uint32_t i = 0; i < sym_count; ++i) {
+        keel_hp_wire_export_t es{};
+        if (keel_hp_recv_all(fd, &es, sizeof(es)) != 0) {
+            ::close(fd);
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS payload failed");
+        }
+        remote_syms[std::string(es.name, strnlen(es.name, sizeof(es.name)))] = es.addr;
+    }
+
+    BridgeHotpatchMeta meta;
+    meta.slot_index = slot_index;
+    meta.addr_hint = addr_hint;
+    meta.entry_symbol = entry_symbol;
+    BridgeUdsMemoryManager mem_mgr(fd, meta);
+    llvm::Error link_err = llvm::Error::success();
+    llvm::ErrorAsOutParameter eop(&link_err);
+    auto ctx = std::make_unique<BridgeUdsJITLinkContext>(mem_mgr, remote_syms, meta, link_err);
+    llvm::jitlink::link(std::move(*GraphOrErr), std::move(ctx));
+    ::close(fd);
+
+    if (link_err)
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, llvm::toString(std::move(link_err)));
+    if (out_entry_addr) *out_entry_addr = meta.resolved_entry_addr;
+    if (out_epoch) *out_epoch = meta.active_epoch;
+    return KEEL_LLVM_BRIDGE_OK;
+}
+
+} // namespace
+#endif
+
+extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
+    const char* object_path, const char* uds_socket_path,
+    const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+    uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (out_entry_addr) *out_entry_addr = 0;
+        if (out_epoch) *out_epoch = 0;
+        if (!nonempty(object_path) || !nonempty(uds_socket_path) || !nonempty(entry_symbol))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid jitlink hotpatch argument");
+#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
+        return run_jitlink_uds(object_path, uds_socket_path, entry_symbol,
+                               slot_index, addr_hint, out_entry_addr, out_epoch, error);
+#else
+        char err_msg[512] = {0};
+        const int32_t rc = keel_hp_relocate_object_uds(
+            object_path, uds_socket_path, entry_symbol, slot_index, addr_hint,
+            out_entry_addr, out_epoch, err_msg, sizeof(err_msg));
+        if (rc != 0)
+            return fail(error, rc, err_msg[0] ? err_msg : "UDS hotpatch object relocation failed");
+        return KEEL_LLVM_BRIDGE_OK;
+#endif
+    });
+}
 
 namespace {
 

@@ -1,0 +1,313 @@
+package rt.debug.symbols
+
+import rt.debug.images.{find_address}
+import rt.debug.packet.{
+    MAGIC, KIND, MESSAGE, TEXT_END, V1_BASE, V2_IMAGES, V2_FRAMES, FRAME_STRIDE, IMAGE_STRIDE,
+}
+import rt.mem.allocation.{calloc, free}
+import rt.mem.arena_layout.{at, store}
+
+extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn kova_pal_debug_live(pc: u64, addresses: usize) -> bool
+extern "C" fn kova_pal_debug_offline(path: usize, base: u64, pc: u64, out: usize, capacity: usize) -> i32
+extern "C" fn kova_pal_debug_symbol_flags() -> u32
+
+fn valid_report(packet: usize, version: u32) -> bool {
+    if packet == 0 { return false }
+    unsafe {
+        return *at[u32](packet) == MAGIC && *at[u32](packet + 4) == version &&
+            *at[u32](packet + 32) <= 1 && *at[u32](packet + 36) <= 32 &&
+            (version == 1 || *at[u32](packet + TEXT_END) <= 16)
+    }
+}
+
+struct Report {
+    out: usize,
+    size: usize,
+    used: usize,
+}
+
+fn report_byte(report: Report, value: u8) -> Report {
+    if report.used + 1 < report.size {
+        store[u8](report.out + report.used, value)
+        store[u8](report.out + report.used + 1, 0)
+    }
+    return Report { out: report.out, size: report.size, used: report.used + 1 }
+}
+
+fn report_cstr(report: Report, address: usize, limit: usize) -> Report {
+    let mut updated = report
+    let mut index: usize = 0
+    unsafe {
+        while index < limit {
+            let byte = *at[u8](address + index)
+            if byte == 0 { break }
+            updated = report_byte(updated, byte)
+            index += 1
+        }
+    }
+    return updated
+}
+
+@io
+fn report_literal(report: Report, text: String) -> Report {
+    let address = unsafe { keel_str_address(text) }
+    return report_cstr(report, builtin.lossy_to[usize](address), 4096)
+}
+
+fn report_number(report: Report, value: u64, radix: u64) -> Report {
+    let mut digits: [20]u8 = [0; 20]
+    let mut index: i64 = 20
+    let mut remaining = value
+    while true {
+        index -= 1
+        let digit = builtin.lossy_to[u8](remaining % radix)
+        digits[index] = if digit < 10 { 48 + digit } else { 87 + digit }
+        remaining /= radix
+        if remaining == 0 { break }
+    }
+    let mut updated = report
+    while index < 20 {
+        updated = report_byte(updated, digits[index])
+        index += 1
+    }
+    return updated
+}
+
+fn module_basename(path: usize, windows: bool) -> usize {
+    if path == 0 { return 0 }
+    let mut name = path
+    let mut cursor = path
+    unsafe {
+        while *at[u8](cursor) != 0 {
+            let byte = *at[u8](cursor)
+            if byte == 47 || (windows && byte == 92) { name = cursor + 1 }
+            cursor += 1
+        }
+    }
+    return if cursor == path { 0 } else { name }
+}
+
+@io
+fn report_module(report: Report, path: usize, windows: bool) -> Report {
+    let name = module_basename(path, windows)
+    if name == 0 { return report_literal(report, "<unknown>") }
+    return report_cstr(report, name, 4096)
+}
+
+@repr(.c)
+struct LiveSymbol {
+    path: usize,
+    name: usize,
+    base: usize,
+}
+
+@io
+fn offline_available(path: usize, base: u64, pc: u64, scratch: usize) -> bool {
+    // Resolve a byte inside the call so DWARF can report the call site.
+    let address = if pc > base { pc - 1 } else { pc }
+    unsafe {
+        let count = kova_pal_debug_offline(path, base, address, scratch, 512)
+        if count <= 0 { return false }
+        let mut length = count as usize
+        while length != 0 {
+            let last = *at[u8](scratch + length - 1)
+            if last != 10 && last != 13 { break }
+            length -= 1
+        }
+        store[u8](scratch + length, 0)
+        if length < 2 { return length == 1 }
+        let first = *at[u8](scratch)
+        let next = *at[u8](scratch + 1)
+        return !(first == 63 && next == 63 || first == 48 && next == 120)
+    }
+}
+
+@io
+fn append_symbol(report: Report, packet: usize, index: usize, image: usize, scratch: usize, flags: u32) -> Report {
+    let pc = unsafe { *at[u64](packet + TEXT_END + index * 8) }
+    let base = unsafe { *at[u64](packet + V1_BASE) }
+    let mut offset = pc
+    let mut path: usize = 0
+    let mut symbol: usize = 0
+    if image != 0 {
+        let size = unsafe { *at[u64](image + 8) }
+        if pc >= base && pc - base < size {
+            path = unsafe { *at[usize](image) }
+            offset = pc - base
+            if flags != 1 && scratch != 0 && path != 0 {
+                let first = unsafe { *at[u8](path) }
+                let resolved = first != 0 && offline_available(path, base, pc, scratch)
+                if resolved {
+                    symbol = scratch
+                }
+            }
+        }
+    } else if flags != 1 && pc != 0 && scratch != 0 {
+        let live = unsafe { kova_pal_debug_live(pc - 1, scratch) }
+        if live {
+            let info = unsafe { *at[LiveSymbol](scratch) }
+            path = info.path
+            offset = pc - builtin.to[u64](info.base)
+            symbol = info.name
+        } else if flags == 2 {
+            let record = find_address(pc - 1)
+            if record != 0 {
+                path = record + 32
+                let image_base = unsafe { *at[u64](record + 8) }
+                offset = pc - image_base
+            }
+        }
+    }
+    let mut updated = report
+    if symbol != 0 {
+        updated = report_cstr(updated, symbol, 4096)
+        updated = report_literal(updated, " (")
+    }
+    updated = report_module(updated, path, flags == 1)
+    updated = report_literal(updated, "+0x")
+    updated = report_number(updated, offset, 16)
+    if symbol != 0 { updated = report_byte(updated, 41) }
+    return updated
+}
+
+@io
+pub fn symbolize_frame(packet: usize, index: usize, image: usize, out: usize, size: usize) -> usize {
+    if size != 0 && out == 0 { return 0 }
+    if size != 0 { store[u8](out, 0) }
+    if !valid_report(packet, 1) { return 0 }
+    let count = unsafe { *at[u32](packet + 36) }
+    if index >= builtin.to[usize](count) { return 0 }
+    let scratch = unsafe { calloc(1, 512) }
+    let flags = unsafe { kova_pal_debug_symbol_flags() }
+    let report = append_symbol(Report { out: out, size: size, used: 0 }, packet, index, image, scratch, flags)
+    unsafe { free(scratch) }
+    return report.used
+}
+
+@io
+fn report_header(report: Report, packet: usize) -> Report {
+    let carrier = unsafe { *at[u32](packet + 32) }
+    let domain = unsafe { *at[u64](packet + 8) }
+    let task = unsafe { *at[u64](packet + 16) }
+    let thread = unsafe { *at[u64](packet + 24) }
+    let timestamp = unsafe { *at[u64](packet + 40) }
+    let mut updated = report_cstr(report, packet + KIND, MESSAGE - KIND)
+    updated = report_literal(updated, ": ")
+    updated = report_cstr(updated, packet + MESSAGE, TEXT_END - MESSAGE)
+    updated = report_literal(updated, if carrier == 1 { "\ncarrier=vthread domain=" } else { "\ncarrier=os domain=" })
+    updated = report_number(updated, domain, 10)
+    updated = report_literal(updated, " task=")
+    updated = report_number(updated, task, 10)
+    updated = report_literal(updated, " thread=")
+    updated = report_number(updated, thread, 10)
+    updated = report_literal(updated, " timestamp_ns=")
+    return report_number(updated, timestamp, 10)
+}
+
+@io
+pub fn format_packet(packet: usize, image: usize, out: usize, size: usize) -> usize {
+    if size != 0 && out == 0 { return 0 }
+    if size != 0 { store[u8](out, 0) }
+    if !valid_report(packet, 1) { return 0 }
+    let scratch = unsafe { calloc(1, 512) }
+    let flags = unsafe { kova_pal_debug_symbol_flags() }
+    let mut report = report_header(Report { out: out, size: size, used: 0 }, packet)
+    report = report_byte(report, 10)
+    let frames = unsafe { *at[u32](packet + 36) }
+    let mut index: u32 = 0
+    while index < frames {
+        let frame = builtin.to[usize](index)
+        let pc = unsafe { *at[u64](packet + TEXT_END + frame * 8) }
+        report = report_byte(report, 35)
+        report = report_number(report, builtin.to[u64](index), 10)
+        report = report_literal(report, " 0x")
+        report = report_number(report, pc, 16)
+        report = report_byte(report, 32)
+        report = append_symbol(report, packet, frame, image, scratch, flags)
+        report = report_byte(report, 10)
+        index += 1
+    }
+    unsafe { free(scratch) }
+    return report.used
+}
+
+@io
+fn report_image(report: Report, image: usize) -> Report {
+    let id = unsafe { *at[u32](image) }
+    let flags = unsafe { *at[u32](image + 4) }
+    let base = unsafe { *at[u64](image + 8) }
+    let size = unsafe { *at[u64](image + 16) }
+    let slide = unsafe { *at[u64](image + 24) }
+    let mut updated = report_literal(report, "image[")
+    updated = report_number(updated, builtin.to[u64](id), 10)
+    updated = report_literal(updated, "] name=")
+    updated = report_cstr(updated, image + 32, 128)
+    updated = report_literal(updated, " base=0x")
+    updated = report_number(updated, base, 16)
+    updated = report_literal(updated, " size=0x")
+    updated = report_number(updated, size, 16)
+    updated = report_literal(updated, " slide=0x")
+    updated = report_number(updated, slide, 16)
+    updated = report_literal(updated, " build_id=")
+    updated = report_cstr(updated, image + 160, 64)
+    return report_literal(updated, if (flags & 1) != 0 { " main\n" } else { "\n" })
+}
+
+@io
+fn report_v2_frame(report: Report, packet: usize, index: u32, images: u32, windows: bool) -> Report {
+    let frame = packet + V2_FRAMES + builtin.to[usize](index) * FRAME_STRIDE
+    let pc = unsafe { *at[u64](frame) }
+    let relative = unsafe { *at[u64](frame + 8) }
+    let id = unsafe { *at[u32](frame + 16) }
+    let mut updated = report_byte(report, 35)
+    updated = report_number(updated, builtin.to[u64](index), 10)
+    updated = report_literal(updated, " pc=0x")
+    updated = report_number(updated, pc, 16)
+    let mut slot: u32 = 0
+    while slot < images {
+        let image = packet + V2_IMAGES + builtin.to[usize](slot) * IMAGE_STRIDE
+        let image_id = unsafe { *at[u32](image) }
+        if image_id == id {
+            updated = report_byte(updated, 32)
+            updated = report_module(updated, image + 32, windows)
+            updated = report_literal(updated, "+0x")
+            updated = report_number(updated, relative, 16)
+            updated = report_literal(updated, " rel=0x")
+            updated = report_number(updated, relative, 16)
+            updated = report_literal(updated, " image=")
+            updated = report_number(updated, builtin.to[u64](id), 10)
+            return report_byte(updated, 10)
+        }
+        slot += 1
+    }
+    updated = report_literal(updated, " <unknown>+0x")
+    updated = report_number(updated, pc, 16)
+    return report_byte(updated, 10)
+}
+
+@io
+pub fn format_packet_v2(packet: usize, out: usize, size: usize) -> usize {
+    if size != 0 && out == 0 { return 0 }
+    if size != 0 { store[u8](out, 0) }
+    if !valid_report(packet, 2) { return 0 }
+    let images = unsafe { *at[u32](packet + TEXT_END) }
+    let frames = unsafe { *at[u32](packet + 36) }
+    let mut report = report_header(Report { out: out, size: size, used: 0 }, packet)
+    report = report_literal(report, " images=")
+    report = report_number(report, builtin.to[u64](images), 10)
+    report = report_byte(report, 10)
+    let mut index: u32 = 0
+    while index < images {
+        let record = packet + V2_IMAGES + builtin.to[usize](index) * IMAGE_STRIDE
+        report = report_image(report, record)
+        index += 1
+    }
+    let flags = unsafe { kova_pal_debug_symbol_flags() }
+    index = 0
+    while index < frames {
+        report = report_v2_frame(report, packet, index, images, flags == 1)
+        index += 1
+    }
+    return report.used
+}

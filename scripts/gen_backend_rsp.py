@@ -10,7 +10,22 @@ import subprocess
 import sys
 
 
-ENTRY_OBJECTS = {"boot_from_kir.c.o", "boot_from_kir.c.obj", "main.cpp.o", "main.cpp.obj"}
+ENTRY_OBJECTS = {
+    "boot_from_kir.c.o", "boot_from_kir.c.obj",
+    "seed_wait_stubs.c.o", "seed_wait_stubs.c.obj",
+    "seed_carrier_wait_stubs.c.o", "seed_carrier_wait_stubs.c.obj",
+    "seed_causal_stubs.c.o", "seed_causal_stubs.c.obj",
+    "seed_cold_stubs.c.o", "seed_cold_stubs.c.obj",
+    "seed_cancel_stubs.c.o", "seed_cancel_stubs.c.obj",
+    "seed_mem_stubs.c.o", "seed_mem_stubs.c.obj",
+    "seed_flight_compat.c.o", "seed_flight_compat.c.obj",
+    "seed_sched_stubs.c.o", "seed_sched_stubs.c.obj",
+    "seed_fs_cache_stubs.c.o", "seed_fs_cache_stubs.c.obj",
+    "seed_debug_os_stubs.c.o", "seed_debug_os_stubs.c.obj",
+    "seed_sim_stubs.c.o", "seed_sim_stubs.c.obj",
+    "seed_io_stubs.c.o", "seed_io_stubs.c.obj",
+    "main.cpp.o", "main.cpp.obj",
+}
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)
 SHARED_LIB_FILE = re.compile(r"\.(?:dylib|dll|so(?:\.\d+)*)$", re.IGNORECASE)
 LINK_DEPFILE = re.compile(r"\.d$", re.IGNORECASE)
@@ -24,7 +39,7 @@ EXECUTABLE_FLAGS = {
     "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-Bstatic",
     "--no-dynamic-linker", "-nostdlib++", "-rdynamic", "-headerpad_max_install_names",
     "-search_paths_first", "-s", "--strip-all", "--strip-debug", "--export-dynamic",
-    "-dead_strip", "-execute",
+    "-dead_strip", "--gc-sections", "-execute",
 }
 DIRECTORY_OPTIONS = {"-L", "-F", "--library-path"}
 
@@ -196,7 +211,46 @@ def enforce_static_entries(entries, search_dirs):
     return filtered
 
 
-def shared_bridge_inputs(entries):
+def validate_static_response(response):
+    responses = set()
+
+    def arguments(path, active):
+        path = path.resolve()
+        if path in active:
+            raise ValueError(f"recursive backend response file: {path}")
+        responses.add(path)
+        for entry in split_command(path.read_text(encoding="utf-8")):
+            if entry.startswith("@") and not entry.startswith(("@loader_path/", "@rpath/", "@executable_path/")):
+                yield from arguments(Path(entry[1:]), active | {path})
+            else:
+                yield entry
+
+    shared_input = re.compile(r"\.(?:dylib|tbd|dll|so(?:\.[\w-]+)*)$", re.IGNORECASE)
+
+    def reject(entry):
+        raise ValueError(f"static toolchain mode forbids shared backend input {entry!r} in {response}")
+
+    entries = iter(arguments(response, set()))
+    for entry in entries:
+        if entry == "-l":
+            entry += next(entries, "")
+        if shared_input.search(entry) or entry in {"-Bdynamic", "-dy", "-call_shared"}:
+            reject(entry)
+        # Backend libraries must name archives explicitly: -l lookup can select a shared library.
+        if re.match(r"-l(?:LLVM|LLD|keel_llvm_bridge$)", entry, re.IGNORECASE):
+            reject(entry)
+        if entry.startswith("-"):
+            continue
+        # COFF archive options can carry a file argument after the colon.
+        candidate = Path(re.sub(r"^/(?:wholearchive|defaultlib):", "", entry, flags=re.IGNORECASE))
+        if candidate.is_file() and shared_input.search(candidate.resolve().name):
+            reject(entry)
+        if sys.platform == "win32" and candidate.suffix.lower() == ".lib" and candidate.with_suffix(".dll").is_file():
+            reject(entry)
+    return sorted(responses)
+
+
+def shared_bridge_inputs(entries, bridge_dir=None):
     bridge_name = {
         "darwin": "libkeel_llvm_bridge.dylib",
         "win32": "keel_llvm_bridge.lib",
@@ -217,6 +271,8 @@ def shared_bridge_inputs(entries):
             result.extend(("--push-state", "--as-needed", entry, "--pop-state"))
         else:
             result.append(entry)
+    if bridge_dir:
+        result.extend(("-rpath", bridge_dir))
     if sys.platform == "darwin":
         # The bridge's response-file validation accepts @loader_path/ paths.
         result.extend(("-dead_strip_dylibs", "-rpath", "@loader_path/.", "-rpath", "@loader_path/.."))
@@ -314,11 +370,23 @@ def main():
                         help="Emit purely static archive inputs without shared runtime dependencies")
     linkage.add_argument("--shared-bridge", action="store_true",
                         help="Require the shared LLVM bridge and emit relative runtime search paths")
+    linkage.add_argument("--validate-static-response", type=Path,
+                        help="Check supplied backend inputs without rewriting the response file")
+    parser.add_argument("--bridge-dir", help="Preferred runtime search path for the selected shared bridge")
+    parser.add_argument("--bootstrap-archive", type=Path,
+                        help="Add a bootstrap-only archive to keel_bootstrap_libs.rsp")
     parser.add_argument("--llvm-lib-dir", action="append", default=[],
                         help="Additional library directories for static LLVM/C++/compression archives")
     parser.add_argument("--musl-sysroot", default="",
                         help="Optional musl sysroot prefix on Linux")
     args = parser.parse_args()
+    if args.validate_static_response:
+        try:
+            for response in validate_static_response(args.validate_static_response):
+                print(response)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"gen_backend_rsp: {error}\n")
+        return
     build_dir = args.build_dir.resolve()
     target = "kova-seed-boot"
     search_dirs = []
@@ -336,12 +404,16 @@ def main():
             if "$<" in argument:
                 raise ValueError(f"unexpanded CMake generator expression in {argument!r}")
         entries = list(linker_arguments(raw, build_dir))
+        if args.bootstrap_archive:
+            bootstrap_archive = args.bootstrap_archive.resolve()
+            entries = [arg for arg in entries
+                       if not INPUT_FILE.search(arg) or Path(arg).resolve() != bootstrap_archive]
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")
         if args.static_toolchain and sys.platform != "win32":
             entries = enforce_static_entries(entries, search_dirs)
         elif args.shared_bridge:
-            entries = shared_bridge_inputs(entries)
+            entries = shared_bridge_inputs(entries, args.bridge_dir)
         # Link order and repeated archives can be significant for static linking.
         extra_libs = host_libraries(
             args.compiler, args.msvc_runtime,
@@ -349,7 +421,12 @@ def main():
         )
         entries.extend(lib for lib in extra_libs if lib not in entries)
         rsp = build_dir / "keel_backend_libs.rsp"
-        rsp.write_text("".join(quote_argument(arg) + "\n" for arg in entries), encoding="utf-8")
+        contents = "".join(quote_argument(arg) + "\n" for arg in entries)
+        rsp.write_text(contents, encoding="utf-8")
+        if args.bootstrap_archive:
+            bootstrap = build_dir / "keel_bootstrap_libs.rsp"
+            bootstrap.write_text(contents + quote_argument(str(args.bootstrap_archive)) + "\n",
+                                 encoding="utf-8")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"gen_backend_rsp: {error}\n")
     print(f"Wrote {len(entries)} linker entries for {target} to {rsp}")

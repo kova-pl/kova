@@ -186,6 +186,7 @@ def generate_package(index: int, deps: list[int]) -> str:
         "    return bump(scale(seed))",
         "}",
         "",
+        "@io",
         f"pub fn {n}_literal(seed: i64) -> i64 {{",
         '    let marker = "$tmp.0 \\"$closure.0\\" \\\\ $trap.0"',
         "    println(marker)",
@@ -248,7 +249,7 @@ def generate_main(package_count: int) -> str:
     lines = ["package bench.main", ""]
     for index in roots:
         lines.append(f"import {package_name(index)}")
-    lines += ["", "pub fn main() -> i64 {", "    let mut acc: i64 = 0"]
+    lines += ["", "@io", "pub fn main() -> i64 {", "    let mut acc: i64 = 0"]
     for index in roots:
         n = f"p{index:02d}"
         lines += [
@@ -306,6 +307,9 @@ def run_build(
     environment = os.environ.copy()
     # Keep warm builds on the path that reports frontend and CGU cache counters.
     environment["KEEL_NOOP_FASTPATH"] = "0"
+    environment["KEEL_FRONTEND_CACHE"] = "1"
+    # Background GC can lock the temporary cache between consecutive builds.
+    environment["KOVA_CACHE_GC_INTERVAL_SECONDS"] = "disabled"
     environment["KEEL_CACHE_DIR"] = str(cache_dir)
     environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
     environment.update(env_extra or {})
@@ -629,7 +633,7 @@ def bundled_symlink_invalidation_test(kova: str) -> list[str]:
         (workspace / "mod.kova").write_text(MANIFEST, encoding="utf-8")
         (workspace / "src/main.kova").write_text(
             "package bench_monorepo\nimport x.probe\n"
-            "pub fn main() -> i64 { println(marker())\nreturn 0 }\n",
+            "@io\npub fn main() -> i64 { println(marker())\nreturn 0 }\n",
             encoding="utf-8",
         )
         mount = parent / "x/probe"
@@ -681,7 +685,7 @@ def bundled_symlink_invalidation_test(kova: str) -> list[str]:
             (workspace / "src/alias.kova").symlink_to(alias_source)
             (workspace / "src/main.kova").write_text(
                 "package bench_monorepo\nimport alias\n"
-                "pub fn main() -> i64 { println(helper_marker())\nreturn 0 }\n",
+                "@io\npub fn main() -> i64 { println(helper_marker())\nreturn 0 }\n",
                 encoding="utf-8",
             )
             helper = clone / "helper.kova"
@@ -708,7 +712,7 @@ def import_resolution_cache_test(kova: str) -> list[str]:
             header = "".join(f"import {name}\n" for name, _ in imports)
             body = "".join(f"    println({marker}())\n" for _, marker in imports)
             (src / "main.kova").write_text(
-                f"package bench_monorepo\n{header}pub fn main() -> i64 {{\n{body}    return 0\n}}\n",
+                f"package bench_monorepo\n{header}@io\npub fn main() -> i64 {{\n{body}    return 0\n}}\n",
                 encoding="utf-8",
             )
 

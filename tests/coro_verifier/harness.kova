@@ -1,0 +1,194 @@
+package kova_stage1
+
+import kova_s1
+import kir_verify_frame
+import llvm_ir_stackless
+import std.collections.{HashMap}
+import std.text.{contains, replace_all, split_vec}
+
+fn verify_cleanup_fixture(path: String, diagnostic: String) {
+    let kir = unsafe { keel_read_file(path) }
+    let closures = kir_verify_stage(kir, path, KIR_VERIFY_CLOSURES)
+    assert_msg(closures.valid, closures.message)
+    let cleanup = kir_verify_stage(kir, path, KIR_VERIFY_CLEANUP)
+    assert_msg(!cleanup.valid && contains(cleanup.message, diagnostic), cleanup.message)
+}
+
+fn verify_dual_entry() {
+    let source = "declare void @keel_coro_yield()\n" +
+        "define internal fastcc i64 @leaf(i64 %v) nounwind {\nentry:\n  ret i64 %v\n}\n" +
+        "define internal fastcc i64 @shared(i64 %v) nounwind noinline \"keel.may_suspend\"=\"shared\" {\n" +
+        "entry:\n  %saved = call fastcc i64 @leaf(i64 %v)\n  call void @keel_coro_yield()\n  ret i64 %saved\n}\n" +
+        "define i64 @native_root(i64 %v) nounwind {\nentry:\n" +
+        "  %result = call fastcc i64 @shared(i64 %v)\n  ret i64 %result\n}\n"
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: false, wasm_entry: false,
+        compact_wasm: false, collect_frames: false }
+    match lis_lower_assembly(source, options, None) {
+        Ok(ir) => {
+            assert_msg(contains(ir, "define internal fastcc i64 @shared("), "native entry");
+            assert_msg(contains(ir, "define internal fastcc ptr @shared.sl("), "resumable entry");
+            assert_msg(contains(ir, "presplitcoroutine nounwind noinline"), "resumable attributes");
+            assert_msg(contains(ir, "call fastcc ptr @shared.sl("), "resume calling convention");
+            assert_msg(!contains(ir, "@leaf.sl"), "NoSuspend leaf has one entry");
+        },
+        Err(reason) => { assert_msg(false, reason) },
+    }
+}
+
+fn verify_resumable_function_address() {
+    let source = "declare void @keel_coro_yield()\n" +
+        "define internal void @helper() nounwind {\nentry:\n  call void @keel_coro_yield()\n  ret void\n}\n" +
+        "define ptr @poll_root() nounwind \"keel.may_suspend\"=\"poll_root\" {\nentry:\n" +
+        "  call void @helper()\n  ret ptr @helper\n}\n"
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: false, wasm_entry: false,
+        compact_wasm: false, collect_frames: false }
+    match lis_lower_assembly(source, options, None) {
+        Ok(ir) => {
+            assert_msg(contains(ir, "define internal void @helper()"), "missing native function address");
+            assert_msg(contains(ir, "call ptr @helper.sl("), "missing resumable helper call");
+            assert_msg(contains(ir, "store ptr @helper, ptr %keel.sl.out"), "missing function pointer result");
+        },
+        Err(reason) => { assert_msg(false, reason) },
+    }
+}
+
+fn verify_frame_fixture(assembly: String, slot: String, valid: bool) {
+    let lines = split_vec(assembly, "\n")
+    defer lines.destroy()
+    let completed = HashMap[String, String].new()
+    defer completed.destroy()
+    match kir_verify_frame(lines, "keel.sl.", completed, false) {
+        Ok(_) => { assert_msg(valid, "uninitialized resume slot passed legalization") },
+        Err(reason) => { assert_msg(!valid && contains(reason, "uninitialized coroutine frame slot " + slot) &&
+            contains(reason, "keel.sl.resume"), reason) },
+    }
+}
+
+fn verify_derived_frame_pointers(root: String) {
+    assert_msg(kir_frame_pointer("load [2 x { i64, ptr }], ptr %slot", 0) == "%slot", "array pointer operand")
+    assert_msg(kir_frame_pointer("load <{ i64, ptr }>, ptr %slot", 0) == "%slot", "packed pointer operand")
+    assert_msg(kir_frame_pointer("load ptr (i64, ptr addrspace(1)), ptr %slot", 0) == "%slot", "function pointer operand")
+    assert_msg(kir_frame_pointer("call i32 @keel_sl_reactor_sleep_arm(i64 0, i64 0, i64 0, ptr %slot)",
+        36) == "%slot", "sleep argument pointer operand")
+    let frame = unsafe { keel_read_file(root + "/uninitialized_source_gep_resume.ll") }
+    verify_frame_fixture(frame, "%source.local", false)
+    let initialized = replace_all(frame, "join:\n",
+        "join:\n  store { i64, i64 } zeroinitializer, ptr %source.local\n")
+    verify_frame_fixture(initialized, "%source.local", true)
+    // Partial field writes must not initialize a whole aggregate read either.
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second",
+        "%bad = load { i64, i64 }, ptr %source.local"), "%source.local", false)
+    let cast_load = "%cast = bitcast ptr %second to ptr\n  %bad = load i64, ptr %cast"
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second", cast_load), "%source.local", false)
+    verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", cast_load), "%source.local", true)
+    let address_load = "%cast = addrspacecast ptr %second to ptr addrspace(1)\n" +
+        "  %bad = load i64, ptr addrspace(1) %cast"
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second", address_load), "%source.local", false)
+    verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", address_load), "%source.local", true)
+    let nested_load = "%nested = getelementptr i64, ptr %second, i64 0\n  %bad = load i64, ptr %nested"
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second", nested_load), "%source.local", false)
+    verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", nested_load), "%source.local", true)
+    verify_frame_fixture(replace_all(frame, "%source.local", "%keel.sl.local"), "%keel.sl.local", false)
+    verify_frame_fixture(replace_all(initialized, "%source.local", "%keel.sl.local"), "%keel.sl.local", true)
+    // A pointer field in the type must not hide the top-level source operand.
+    let pointer_frame = replace_all(replace_all(frame, "{ i64, i64 }", "{ i64, ptr }"),
+        "%bad = load i64, ptr %second", "%bad = load ptr, ptr %second")
+    verify_frame_fixture(pointer_frame, "%source.local", false)
+    let pointer_initialized = replace_all(pointer_frame, "join:\n",
+        "join:\n  store { i64, ptr } zeroinitializer, ptr %source.local\n")
+    verify_frame_fixture(pointer_initialized, "%source.local", true)
+    let aggregate_load = replace_all(pointer_frame, "%bad = load ptr, ptr %second",
+        "%bad = load { i64, ptr }, ptr %source.local")
+    verify_frame_fixture(aggregate_load, "%source.local", false)
+    verify_frame_fixture(replace_all(aggregate_load, "join:\n",
+        "join:\n  store { i64, ptr } zeroinitializer, ptr %source.local\n"), "%source.local", true)
+}
+
+fn verify_quoted_frame_pointers(root: String) {
+    let frame = unsafe { keel_read_file(root + "/uninitialized_source_gep_resume.ll") }
+    for name in ["%\"T(\"", "%\"T)\"", "%\"T, ptr %decoy\"", "%\"T\\22(\""] {
+        let quoted = name + " = type { i64, i64 }\n" + replace_all(frame, "{ i64, i64 }", name)
+        let write = "join:\n  store " + name + " zeroinitializer, ptr %source.local\n"
+        verify_frame_fixture(quoted, "%source.local", false)
+        verify_frame_fixture(replace_all(quoted, "join:\n", write), "%source.local", true)
+        let direct = replace_all(quoted, "%bad = load i64, ptr %second",
+            "%bad = load " + name + ", ptr %source.local")
+        verify_frame_fixture(direct, "%source.local", false)
+        verify_frame_fixture(replace_all(direct, "join:\n", write), "%source.local", true)
+    }
+}
+
+fn main() -> i64 {
+    let root = unsafe { keel_argv(1) }
+    let bad_closure = "KIR 2\nFN missing_target void\nEXPR (CLOSURE (closure:():(void)) absent)\nRET\nENDFN\n"
+    let closure_check = kir_verify_stage(bad_closure, "closure", KIR_VERIFY_CLOSURES)
+    assert_msg(!closure_check.valid && contains(closure_check.message, "undefined closure entry 'absent'"),
+        closure_check.message)
+    let wrong_env = unsafe { keel_read_file(root + "/wrong_closure_env.kir") }
+    let layout_check = kir_verify_stage(wrong_env, "closure layout", KIR_VERIFY_CLOSURES)
+    assert_msg(!layout_check.valid && contains(layout_check.message,
+        "closure environment type: expected ref:struct:EnvB, got ref:struct:EnvA"), layout_check.message)
+    let matching_env = replace_all(wrong_env, "env:ref:struct:EnvA", "env:ref:struct:EnvB")
+    let matching_check = kir_verify_stage(matching_env, "matching layout", KIR_VERIFY_CLOSURES)
+    assert_msg(matching_check.valid, matching_check.message)
+    verify_cleanup_fixture(root + "/double_cleanup.kir", "moved-out resource")
+    verify_cleanup_fixture(root + "/missing_cleanup.kir", "missing cleanup on normal exit")
+    verify_cleanup_fixture(root + "/conditional_cleanup.kir", "missing cleanup on normal exit")
+    let conditional = unsafe { keel_read_file(root + "/conditional_cleanup.kir") }
+    let unwind = "EXPR (call keel_cleanup_unwind_to (var mark) (scalar i32 0))"
+    let both_arms = replace_all(conditional, "ENDIF", "ELSE\n" + unwind + "\nENDIF")
+    let both_arms_check = kir_verify_stage(both_arms, "both arms", KIR_VERIFY_CLEANUP)
+    assert_msg(both_arms_check.valid, both_arms_check.message)
+    let inline_if = replace_all(conditional, "IF (var flag)\n" + unwind + "\nENDIF",
+        "EXPR (ifexpr void (var flag) (block (expr " +
+        "(call keel_cleanup_unwind_to (var mark) (scalar i32 0)))) (block))")
+    let inline_check = kir_verify_stage(inline_if, "inline conditional cleanup", KIR_VERIFY_CLEANUP)
+    assert_msg(!inline_check.valid && contains(inline_check.message, "missing cleanup on normal exit"),
+        inline_check.message)
+    let trap_exit = "KIR 2\nEXT keel_cleanup_top i64\nEXT keel_cleanup_push void i64 i32 fnptr:(i64,i32):void i64\n" +
+        "FN cleanup void node:i64 reason:i32\nRET\nENDFN\nFN aborting void record:i64\n" +
+        "LET mark i64 (call keel_cleanup_top)\n" +
+        "EXPR (call keel_cleanup_push (var record) (scalar i32 2) (FN_ADDR fnptr:(i64,i32):void cleanup) (var record))\n" +
+        "EXPR (call keel_trap (str \"abort\"))\nENDFN\n"
+    let trap_check = kir_verify_stage(trap_exit, "trap", KIR_VERIFY_CLEANUP)
+    assert_msg(trap_check.valid, trap_check.message)
+    let mut slot_registration = replace_all(trap_exit, "(scalar i32 2)", "(scalar i32 6)")
+    slot_registration = replace_all(slot_registration, "LET mark i64 (call keel_cleanup_top)\n", "")
+    slot_registration = replace_all(slot_registration, "EXPR (call keel_trap (str \"abort\"))\n", "RET\n")
+    let slot_check = kir_verify_stage(slot_registration, "runtime slot", KIR_VERIFY_CLEANUP)
+    assert_msg(slot_check.valid, slot_check.message)
+    let unmarked_cleanup = replace_all(slot_registration, "(scalar i32 6)", "(scalar i32 2)")
+    let unmarked_check = kir_verify_stage(unmarked_cleanup, "unmarked cleanup", KIR_VERIFY_CLEANUP)
+    assert_msg(!unmarked_check.valid && contains(unmarked_check.message, "missing cleanup on normal exit"),
+        unmarked_check.message)
+    let popped = replace_all(unmarked_cleanup, "EXT keel_cleanup_top i64", "EXT keel_cleanup_pop void i64")
+    let balanced = replace_all(popped, "(var record))\nRET", "(var record))\nEXPR (call keel_cleanup_pop (var record))\nRET")
+    let balanced_check = kir_verify_stage(balanced, "explicit local pop", KIR_VERIFY_CLEANUP)
+    assert_msg(balanced_check.valid, balanced_check.message)
+    let nonlocal = replace_all(unmarked_cleanup, "keel_cleanup_push (var record)", "keel_cleanup_push (scalar i64 1)")
+    let nonlocal_check = kir_verify_stage(nonlocal, "unmarked nonlocal cleanup", KIR_VERIFY_CLEANUP)
+    assert_msg(!nonlocal_check.valid && contains(nonlocal_check.message, "cleanup registration has no saved stack mark"),
+        nonlocal_check.message)
+    verify_dual_entry()
+    verify_resumable_function_address()
+    verify_derived_frame_pointers(root)
+    verify_quoted_frame_pointers(root)
+    verify_frame_fixture(unsafe { keel_read_file(root + "/uninitialized_resume.ll") }, "%keel.sl.b0.i0.slot", false)
+    let source_frame = unsafe { keel_read_file(root + "/uninitialized_source_resume.ll") }
+    verify_frame_fixture(source_frame, "%source.local", false)
+    verify_frame_fixture(replace_all(source_frame, "join:\n", "join:\n  store i64 0, ptr %source.local\n"),
+        "%source.local", true)
+    verify_frame_fixture(replace_all(source_frame, "join:\n",
+        "join:\n  call void @init_slot(ptr noalias writeonly sret(i64) align 8 %source.local)\n"),
+        "%source.local", true)
+    let initial_frame = "define internal ptr @initial() presplitcoroutine {\nkeel.sl.entry:\n" +
+        "  %source.local = alloca [1 x i64]\n" +
+        "  %keel.sl.initial.state = call i8 @llvm.coro.suspend(token none, i1 false)\n" +
+        "  switch i8 %keel.sl.initial.state, label %keel.sl.suspend [\n" +
+        "    i8 0, label %body\n    i8 1, label %keel.sl.suspend\n  ]\nbody:\n" +
+        "  %element = getelementptr inbounds [1 x i64], ptr %source.local, i32 0, i64 0\n" +
+        "  store i64 42, ptr %element\n  %value = load [1 x i64], ptr %source.local\n" +
+        "  ret ptr null\nkeel.sl.suspend:\n  ret ptr null\n}\n"
+    verify_frame_fixture(initial_frame, "%source.local", true)
+    return 0
+}

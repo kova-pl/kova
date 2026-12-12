@@ -1,0 +1,103 @@
+//! KOV-1324 (S2-2): Kova Server Reference — High-Pressure Falsification Harness.
+//! Exercises 4 real production disaster patterns:
+//!   1. Cross-connection forwarding via explicit narrow `ConnCap` handles (`@composition_root` isolated).
+//!   2. Slow-downstream reverse backpressure via `ByteBoundedChannel` (`HOLD_REASON_BYTE_QUOTA_FULL = 4001`).
+//!   3. Optimistic retry storm circuit-breaking via `SharedRetryBudget` (zero fanout amplification).
+//!   4. Million-scale high-cardinality tag flood resistance via `BoundedCardinalityTable` (`__overflow__`) + `SelfBoundedLogger`.
+
+package examples.server_reference
+
+import std.obs.narrow_cap.{ConnCap, SharedRetryBudget, BoundedSpanLinks4}
+import std.obs.{LogLevel, InlineFields8, BoundedCardinalityTable, SelfBoundedLogger}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL}
+
+@composition_root
+struct ServerCompositionRoot {
+    listen_port: i64,
+    downstream_byte_quota: i64,
+    retry_budget_total: i64,
+}
+
+struct ForwardOutcome {
+    forwarded_payload: i64,
+    source_conn: u64,
+    target_conn: u64,
+}
+
+// Domain handler receives ONLY narrow `ConnCap` handles — never `ServerCompositionRoot`.
+fn cross_conn_forward(src: ConnCap, dst: ConnCap, payload: i64) -> Result[ForwardOutcome, i64] {
+    if src.conn_id == dst.conn_id {
+        return Err(-1)
+    }
+    return Ok(ForwardOutcome {
+        forwarded_payload: payload,
+        source_conn: src.conn_id,
+        target_conn: dst.conn_id,
+    })
+}
+
+fn run_chaos_suite(root: ServerCompositionRoot) -> i64 {
+    // Chaos 1: Dual-connection cross forwarding with zero ambient context bleed.
+    let conn_a = ConnCap { conn_id: 101 }
+    let conn_b = ConnCap { conn_id: 202 }
+    let fwd = cross_conn_forward(conn_a, conn_b, 64) catch _ { return -10 }
+    let c1_score: i64 = if fwd.source_conn == 101 && fwd.target_conn == 202 { 10 } else { 0 }
+
+    // Chaos 2: Slow downstream reverse backpressure with exact HoldReason propagation.
+    let mut downstream = ByteBoundedChannel[i64].create(root.downstream_byte_quota)
+    defer (move downstream).destroy()
+    let r1 = downstream.try_reserve_bytes(96) catch _ { return -20 }
+    let _u1 = downstream.try_send_reserved(r1, fwd.forwarded_payload) catch _ { return -21 }
+    let backpressure_hold: u32 = match downstream.try_reserve_bytes(64) {
+        Ok(_) => 0,
+        Err(err) => match err {
+            ByteChanErr.OverByteQuota(code) => code,
+            _ => 0,
+        },
+    }
+    let c2_score: i64 = if backpressure_hold == HOLD_REASON_BYTE_QUOTA_FULL { 20 } else { 0 }
+
+    // Chaos 3: Optimistic 8-way fanout retry storm capped by single shared retry budget (limit = 3).
+    let mut budget = SharedRetryBudget.create(root.retry_budget_total)
+    let mut links = BoundedSpanLinks4.empty()
+    let mut leg: i64 = 0
+    let mut allowed_retries: i64 = 0
+    while leg < 8 {
+        let (next_budget, permitted) = budget.try_debit()
+        budget = next_budget
+        if permitted { allowed_retries += 1 }
+        links = links.link_parent(builtin.lossy_to[u64](1000 + leg))
+        leg += 1
+    }
+    let c3_score: i64 = if allowed_retries == 3 && budget.remaining == 0 && links.count == 4 && links.overflowed == 4 { 30 } else { 0 }
+
+    // Chaos 4: High-cardinality random label flood capped cleanly into `__overflow__`.
+    let mut card = BoundedCardinalityTable.new(4)
+    let mut logger = SelfBoundedLogger.create(8, 91, 92, 93)
+    let fields = InlineFields8.empty().push_i64(7, root.listen_port)
+    let mut tag_idx: i64 = 0
+    while tag_idx < 100 {
+        let (next_card, _admitted) = card.admit_label("tenant_dynamic", false)
+        card = next_card
+        logger = logger.emit_bounded(LogLevel.Info, 301, fields)
+        tag_idx += 1
+    }
+    let c4_score: i64 = if card.observed_unique == 4 && card.overflow_hits == 96 && logger.queued == 8 && logger.dropped_total == 92 { 40 } else { 0 }
+
+    return c1_score + c2_score + c3_score + c4_score
+}
+
+@composition_root
+fn boot_server() -> i64 {
+    let root = ServerCompositionRoot {
+        listen_port: 8080,
+        downstream_byte_quota: 128,
+        retry_budget_total: 3,
+    }
+    return run_chaos_suite(root)
+}
+
+fn main() -> i64 {
+    print_i64(boot_server())
+    return 0
+}

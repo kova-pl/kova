@@ -2,8 +2,9 @@
 package kova_stage1
 
 import host_platform_timings
+import cli_check_governance
 
-import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry,
+import std.sys.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry,
     manifest_lower_hex, build_manifest_destroy, workspace_manifest_destroy,
     BuildOptionValue}
 import runtime_abi
@@ -28,113 +29,19 @@ import std.collections.{Vec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.mem.{ArenaMgr}
-import std.process.{Cmd}
 import std.text.{split_vec, replace_all, trim, ends_with}
 
 struct HpsGovChange { path: String, before: String, after: String, }
-struct HpsGovFinding { code: String, scope: String, message: String, }
-struct HpsGovProcess { text: String, error: String, status: i64, }
-
-fn hps_args(values: []String) -> Vec[String] {
-    let args = Vec[String].new()
-    for arg in values { args.push(arg) }
-    return args
-}
-
-fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, String] {
-    let cmd = Cmd.new(program) catch { return Err("cannot create process for " + program) }
-    let limit = 134217728
-    let output = cmd.args(args).max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
-    defer output.destroy()
-    if output.stdout_len() + output.stderr_len() >= limit { return Err("governance output limit exceeded for " + program) }
-    let error = output.stderr_str() catch { "" }
-    let code = if output.signaled { 128 + output.signal_num } else { output.exit_code }
-    let text = output.stdout_str() catch { return Err("invalid UTF-8 output from " + program) }
-    return Ok(HpsGovProcess { text: text, error: error, status: code })
-}
-
-fn hps_gov_git(dir: String, argv: Vec[String]) -> Result[HpsGovProcess, String] {
-    defer argv.destroy()
-    let args = Vec[String].new()
-    defer args.destroy()
-    args.push("-C")
-    args.push(dir)
-    args.push("-c")
-    args.push("core.quotePath=true")
-    for arg in argv { args.push(arg) }
-    return hps_gov_capture("git", args)
-}
-
-// Git C-quotes paths that contain control characters, backslashes, quotes,
-// or non-ASCII bytes. Decode its octal byte escapes, including newline names.
-fn hps_git_name(raw: String) -> Result[String, String] {
-    if !str_starts_with(raw, "\"") { return Ok(raw) }
-    if !ends_with(raw, "\"") { return Err("invalid quoted Git path") }
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    let end = str_len(raw) - 1
-    let mut i = 1
-    while i < end {
-        let mut byte = str_at(raw, i)
-        i += 1
-        if byte == 92 {
-            if i == end { return Err("invalid escape in Git path") }
-            let escape = str_at(raw, i)
-            i += 1
-            if escape >= 48 && escape <= 55 {
-                byte = escape - 48
-                let mut j = 0
-                while j < 2 {
-                    if i == end || str_at(raw, i) < 48 || str_at(raw, i) > 55 { return Err("invalid octal escape in Git path") }
-                    byte = byte * 8 + str_at(raw, i) - 48
-                    i += 1
-                    j += 1
-                }
-                if byte == 0 || byte > 255 { return Err("invalid byte in Git path") }
-            } else {
-                byte = match escape {
-                    34 => 34, 92 => 92, 97 => 7, 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, _ => -1,
-                }
-                if byte < 0 { return Err("invalid escape in Git path") }
-            }
-        }
-        buf_push_byte(out, byte)
-    }
-    return Ok(buf_as_str(out) + "")
-}
-
-fn hps_gov_evidence(path: String) -> Result[String, String] {
-    let path = hps_canonical(path)
-    let fs = BuildCacheFs.open(path_dirname(path)) catch { return Err("unreadable governance evidence " + path) }
-    defer fs.destroy()
-    let text = fetch_read_text(fs, path_basename(path), 8388608) catch { return Err("unreadable governance evidence " + path) }
-    return Ok(text)
-}
-
 fn hps_gov_baseline(name: String) -> bool {
     return name == "keel.baseline.json" || name == "keel.bench.baseline.json" || name == "keel.perf-lock.json"
 }
 
 fn hps_gov_bmeta(name: String) -> bool { return ends_with(name, ".bmeta") || ends_with(name, ".bmeta.json") }
 
-fn hps_gov_review(dir: String, base: String, changes: Vec[HpsGovChange]) -> Result[String, String] {
-    let origin = hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"])) catch {
-        if base != "" { return Err("governance base requires a Git worktree") }
-        return Ok("")
-    }
-    if origin.status != 0 {
-        if base != "" { return Err("governance base requires a Git worktree") }
-        return Ok("")
-    }
-    let root = hps_trim_newlines(origin.text)
-    let mut id = "HEAD"
-    if base != "" {
-        let commit = try hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", base + "^{commit}"]))
-        if commit.status != 0 { return Err("cannot resolve governance base " + base) }
-        let merge = try hps_gov_git(root, hps_args(["merge-base", hps_trim_newlines(commit.text), "HEAD"]))
-        if merge.status != 0 { return Err("cannot compute merge-base for governance base " + base) }
-        id = hps_trim_newlines(merge.text)
-    }
+fn hps_gov_review(base: GovernanceBase, changes: Vec[HpsGovChange]) -> Result[String, String] {
+    let root = base.root
+    let id = base.revision
+    if root == "" { return Ok("") }
     let diff = try hps_gov_git(root, hps_args(["diff", "--no-ext-diff", "--binary", id, "--"]))
     let listing = try hps_gov_git(root, hps_args(["diff", "--name-only", "--no-renames", id, "--"]))
     if diff.status != 0 || listing.status != 0 { return Err("cannot read the reviewed Git diff") }
@@ -143,22 +50,16 @@ fn hps_gov_review(dir: String, base: String, changes: Vec[HpsGovChange]) -> Resu
     for raw in names {
         if raw == "" { continue }
         let path = try hps_git_name(hps_trim_newlines(raw))
-        let name = path_basename(path)
+        let name = host_path_basename(path)
         if !hps_gov_baseline(name) && !hps_gov_bmeta(name) { continue }
         let before = try hps_gov_git(root, hps_args(["show", id + ":" + path]))
-        let source = path_join(root, path)
+        let source = host_path_join(root, path)
         let after = if canonical_file(source) == "" { "" } else { try hps_gov_evidence(source) }
         changes.push(HpsGovChange { path: path,
             before: if before.status == 0 { build_quote(before.text) } else { "" },
             after: if canonical_file(source) != "" { build_quote(after) } else { "" } })
     }
     return Ok(diff.text)
-}
-
-fn hps_trim_newlines(text: String) -> String {
-    let mut end = str_len(text)
-    while end > 0 && (str_at(text, end - 1) == 10 || str_at(text, end - 1) == 13) { end -= 1 }
-    return str_slice(text, 0, end)
 }
 
 fn hps_gov_field(raw: String, name: String) -> String {
@@ -360,7 +261,8 @@ fn hps_gov_add_masks(summary: String, field: String, prefix: String, masks: Vec[
 
 fn hps_gov_masks(text: String, masks: Vec[HpsGovMask]) -> Result[void, String] {
     if text == "" { return Ok(void) }
-    if lsp_raw(text, "version") != "1" { return Err("invalid bmeta version") }
+    let version = lsp_raw(text, "version")
+    if version != "1" && version != "2" { return Err("invalid bmeta version") }
     let summary = lsp_raw(text, "summary")
     let package = hps_json_string(lsp_raw(summary, "package")) ?? { return Err("invalid package") }
     let prefix = package + "::"
@@ -375,10 +277,6 @@ fn hps_gov_masks(text: String, masks: Vec[HpsGovMask]) -> Result[void, String] {
         }
     }
     return Ok(void)
-}
-
-fn hps_gov_finding(findings: Vec[HpsGovFinding], code: String, scope: String, message: String) {
-    findings.push(HpsGovFinding { code: code, scope: scope, message: message })
 }
 
 fn hps_gov_ack(acks: Vec[String], scope: String, hash: String, now: i64) -> bool {
@@ -401,7 +299,7 @@ fn hps_gov_artifact_snapshot(raw: String) -> String {
 }
 
 fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: i64, findings: Vec[HpsGovFinding]) {
-    let name = path_basename(change.path)
+    let name = host_path_basename(change.path)
     let before = hps_gov_artifact_snapshot(change.before)
     let after = hps_gov_artifact_snapshot(change.after)
     if hps_gov_baseline(name) {
@@ -449,13 +347,14 @@ fn hps_gov_fixture(raw: String) -> Result[String, String] {
     return Ok(hash + bmeta_bool(cancelled) + bmeta_bool(clean) + (try build_canonical_json(buckets)))
 }
 
-fn hps_gov_evaluate(input: String, base: String, evidence_path: String, compiler: String, ack_all: bool,
+fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path: String, compiler: String, ack_all: bool,
     findings: Vec[HpsGovFinding]) -> Result[void, String] {
     let entry = hps_canonical(if input == "" { "." } else { input })
-    let dir = if hps_is_dir(entry) { entry } else { path_dirname(entry) }
+    let dir = if hps_is_dir(entry) { entry } else { host_path_dirname(entry) }
     let changes = Vec[HpsGovChange].new()
     defer changes.destroy()
-    let diff = try hps_gov_review(dir, base, changes)
+    let base = try governance_base(dir, ref, exact_base)
+    let diff = try hps_gov_review(base, changes)
     let evidence = if evidence_path == "" { "{}" } else { try hps_gov_evidence(evidence_path) }
     let _validated = try build_canonical_json(evidence)
     let artifacts = hps_gov_array(evidence, "artifacts")
@@ -463,7 +362,7 @@ fn hps_gov_evaluate(input: String, base: String, evidence_path: String, compiler
     for item in artifacts {
         changes.push(HpsGovChange { path: hps_gov_field(item, "path"), before: lsp_raw(item, "before"), after: lsp_raw(item, "after") })
     }
-    let reviewed = if diff == "" && base == "" { hps_gov_field(evidence, "diff") } else { diff }
+    let reviewed = if diff == "" && ref == "" { hps_gov_field(evidence, "diff") } else { diff }
     let trusted_path = unsafe { keel_env_get("KEEL_CI_GOVERNANCE_ACKS") }
     let acks = Vec[String].new()
     defer acks.destroy()
@@ -478,6 +377,7 @@ fn hps_gov_evaluate(input: String, base: String, evidence_path: String, compiler
     let hash = if blanket || reviewed == "" || acks.is_empty() { "" } else { sha256_hex(reviewed) }
     let now = unsafe { keel_wall_now_ns() } / 1000000000
     for change in changes { hps_gov_artifact(change, acks, hash, now, findings) }
+    try governance_verify_sources(base, |scope: String| { return hps_gov_ack(acks, scope, hash, now) }, findings)
     let traps = hps_gov_array(evidence, "trap_paths")
     defer traps.destroy()
     for trap in traps {
@@ -523,8 +423,8 @@ fn hps_gov_evaluate(input: String, base: String, evidence_path: String, compiler
         }
         if report.status != 0 && findings.is_empty() { return Err("semantic governance check failed\n" + report.error) }
     }
-    if base == "" && reviewed == "" && findings.is_empty() {
-        return Err("governance base is required on a clean checkout; pass --governance-base=<ref> or set KEEL_CI_GOVERNANCE_BASE")
+    if base.root == "" && reviewed == "" && findings.is_empty() {
+        return Err("governance requires a Git worktree or supplied governance evidence")
     }
     return Ok(void)
 }
@@ -536,7 +436,7 @@ fn hps_governance_write(text: String, stream: fn(String) -> bool, status: i64) -
 pub fn host_run_governance(plan: DriverCommandPlan, compiler: String, out_stream: fn(String) -> bool,
     err_stream: fn(String) -> bool) -> i64 {
     if plan.action == "help" {
-        return hps_governance_write("usage: kova check [file|project] --ci-governance [--governance-base=<ref>] " +
+        return hps_governance_write("usage: kova check [file|project] --ci-governance [--base-ref <ref>] [--governance-base=<ref>] " +
             "[--governance-evidence=<path>] [--json]\n", out_stream, 0)
     }
     let mut base = unsafe { keel_env_get("KEEL_CI_GOVERNANCE_BASE") }
@@ -546,11 +446,13 @@ pub fn host_run_governance(plan: DriverCommandPlan, compiler: String, out_stream
         if branch != "" { base = "origin/" + branch }
     }
     base = driver_option(plan, "--governance-base") ?? { base }
+    let exact = driver_option(plan, "--base-ref")
+    if let Some(ref) = exact { base = ref }
     let evidence = driver_option(plan, "--governance-evidence") ?? { unsafe { keel_env_get("KEEL_CI_GOVERNANCE_EVIDENCE") } }
     let findings = Vec[HpsGovFinding].new()
     defer findings.destroy()
     let input = plan.inputs.get(0) ?? { "" }
-    hps_gov_evaluate(input, base, evidence, compiler, driver_has_option(plan, "--ack-all"), findings) catch error {
+    hps_gov_evaluate(input, base, exact.is_some(), evidence, compiler, driver_has_option(plan, "--ack-all"), findings) catch error {
         return hps_governance_write("error: " + error + "\n", err_stream, 2)
     }
     let status = if findings.is_empty() { 0 } else { 1 }

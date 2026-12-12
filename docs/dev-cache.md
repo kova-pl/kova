@@ -19,11 +19,11 @@ layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK l
 | `compiler` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | `stage1-bin/kova`, `kova`, `keel_backend_libs.rsp`, `kova-obsd` |
 | `runtime` | `runtime/native/` and `runtime/abi/include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
 
-`KEEL_GLOBAL_CACHE_DIR` is a fifth, frontend-level cache: the Stage-1
-frontend, artifact, and CGU CAS. `build` and `test` always export it (unless
-the caller already set it) together with `KEEL_CGU_CACHE=1`, so compiler
-incremental state stays warm across local builds, worktrees, and invocations.
-The default is `~/.cache/kova/cas`, so every worktree shares the same CAS.
+The compiler shares its frontend, artifact and CGU CAS across worktrees.
+It uses the first non-empty variable in this order: `KOVA_CACHE_DIR`,
+`KEEL_CACHE_DIR`, `KEEL_GLOBAL_CACHE_DIR`. Direct compiler invocations
+default to `~/.cache/kova`. The development build script supplies its CAS
+directory through `KEEL_GLOBAL_CACHE_DIR` and enables `KEEL_CGU_CACHE=1`.
 
 Layer slots live under `~/.cache/kova/dev-cache` by default:
 
@@ -84,7 +84,11 @@ recompile the remaining C sources.
 
 - `KOVA_STAGE0` points at an existing `kova`; no download is performed.
 - `KOVA_DEV_CACHE_DIR` overrides the default `~/.cache/kova/dev-cache`.
-- `KEEL_GLOBAL_CACHE_DIR` overrides the CAS path for every layer.
+- `KOVA_CACHE_DIR` overrides the compiler CAS root. The compiler warns when
+  configured environment variables resolve to different directories.
+- `KOVA_CACHE_TRACE=1` writes `[cache-trace]` JSON records to stderr for
+  frontend, bmeta and CGU lookups. Records include the cache root, key,
+  counts and an available miss hint. `KEEL_CACHE_TRACE=1` is also supported.
 - `--cache-dir` selects a one-off cache location.
 - `--offline` refuses to download Stage-0 and fails cleanly when it is absent.
 - `--cold-seed` ignores the compiler cache and rebuilds Stage-1 from the

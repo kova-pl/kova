@@ -1,0 +1,224 @@
+//! Backend standard-library UX, bug, and leak regressions.
+
+import std.cache.{Cache, CacheWordStorage}
+import std.fmt.{fmt_i64}
+import std.http.{HttpClient, HttpClientConn, HttpErr, HttpMiddleware, HttpRequest, HttpResponse,
+    HttpRouter, HttpServer, HttpTimeouts, MiddlewareChain, MiddlewareContext,
+    MiddlewareStep, RouteParams, RoutedResponse, format_http_response, header_value,
+    parse_http_request}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.net.{http_format_get}
+import sql.{SqlDb, SqlErr, sql_build_select_eq_i64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{contains}
+
+fn require(label: String, ok: bool) -> void {
+    if !ok { println("FAIL: " + label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn ident(state: MiddlewareContext) -> MiddlewareStep {
+    return MiddlewareStep.Continue(state)
+}
+
+fn tag(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
+    response.body.append_str("|" + state.request_id) catch { assert_msg(false, "append response suffix") }
+    return response
+}
+
+fn recover(state: MiddlewareContext, error: HttpErr) -> HttpResponse {
+    return HttpResponse.bad_request("recovered")
+}
+
+fn patch_route(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
+    let Some(id) = params.param("id") else { return Err(HttpErr.Malformed) }
+    return Ok(HttpResponse.text(200, "patched " + id))
+}
+
+fn check_http_helpers() -> Result[void, HttpErr] {
+    let created = HttpResponse.json_with_status(201, "{\"ok\":true}")
+    require("json status", created.status == 201 && created.content_type == "application/json")
+    require("text status", HttpResponse.text(202, "accepted").status == 202)
+
+    let redirect = HttpResponse.redirect(302, "/next")
+    let redirect_wire = try format_http_response(redirect)
+    require("redirect status and location", redirect.status == 302 &&
+        contains(redirect_wire, "HTTP/1.1 302 Found\r\n") &&
+        contains(redirect_wire, "Location: /next\r\n"))
+
+    let tagged = HttpResponse.ok("ok").with_header("X-Trace", "abc").with_header("X-Mode", "demo")
+    let tagged_wire = try format_http_response(tagged)
+    require("custom response headers", contains(tagged_wire, "X-Trace: abc\r\n") &&
+        contains(tagged_wire, "X-Mode: demo\r\n") && contains(tagged_wire, "\r\n\r\nok"))
+
+    require("CRLF header rejected", match HttpResponse.ok("x").try_with_header("X-Bad", "a\r\nInjected: 1") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    require("managed response header rejected", match HttpResponse.ok("x").try_with_header("Content-Length", "99") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+
+    let headers = "Host: localhost\r\nAuthorization: Bearer token\r\nContent-Type: application/json"
+    require("case-insensitive header lookup", header_value(headers, "Authorization") == Some("Bearer token") &&
+        header_value(headers, "cOnTeNt-TyPe") == Some("application/json") &&
+        header_value(headers, "missing") == None)
+
+    let mut router = HttpRouter.new()
+    defer router.destroy()
+    router.patch("/items/:id", patch_route)
+    let hooks: []HttpMiddleware = [HttpMiddleware { before: ident, after: tag }]
+    let chain = MiddlewareChain.create(hooks, recover)
+    defer chain.destroy()
+    let request = try parse_http_request("PATCH /items/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let routed = router.handle_with_middleware(request, chain)
+    require("dynamic PATCH route through middleware", routed.response.status == 200 &&
+        (routed.response.body_text() catch { "" }) == "patched 9|")
+
+    let wrong = try parse_http_request("GET /items/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let refused = router.handle_with_middleware(wrong, chain)
+    require("dynamic 405 keeps Allow", refused.response.status == 405 && refused.allow == "PATCH")
+    return Ok(void)
+}
+
+fn check_http_client_headers() -> Result[void, HttpErr] {
+    let mut server = try HttpServer.bind_loopback()
+    defer server.close()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let conn = server.accept_conn() catch { require("accept custom-header client", false); return }
+        defer conn.close()
+        let next = conn.next_request() catch { require("read custom-header request", false); return }
+        let Some(request) = next else { require("custom-header request present", false); return }
+        require("custom request headers", header_value(request.headers, "X-Trace") == Some("trace-7") &&
+            header_value(request.headers, "Content-Type") == Some("application/json"))
+        conn.respond(HttpResponse.json_with_status(201, "{\"echo\":true}"), false) catch {
+            require("respond to custom-header client", false)
+        }
+    }) catch { return Err(HttpErr.Incomplete) }
+
+    let client = try HttpClientConn.connect_loopback(server.port())
+    defer client.close()
+    client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
+    let response = try client.request_with_headers("POST", "/echo?mode=live",
+        "X-Trace: trace-7\r\n", "application/json", "{\"name\":\"keel\"}")
+    require("custom-header response", response.status == 201 && (response.body_text() catch { "" }) == "{\"echo\":true}")
+    assert(scope.join().is_ok())
+    return Ok(void)
+}
+
+fn check_http_urls() -> Result[void, HttpErr] {
+    let mut server = try HttpServer.bind_loopback()
+    defer server.close()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let first = server.accept_conn() catch { require("accept get_url", false); return }
+        let get_request = first.next_request() catch { require("read get_url", false); return }
+        let Some(get) = get_request else { require("get_url request present", false); return }
+        require("get_url path and query", get.method == "GET" && get.path == "/hello" &&
+            get.query == "name=keel")
+        first.respond(HttpResponse.text(200, "url-get"), false) catch {
+            require("respond get_url", false)
+        }
+        first.close()
+
+        let second = server.accept_conn() catch { require("accept post_url", false); return }
+        let post_request = second.next_request() catch { require("read post_url", false); return }
+        let Some(post) = post_request else { require("post_url request present", false); return }
+        require("post_url body", post.method == "POST" && post.path == "/echo" &&
+            (post.body_text() catch { "" }) == "url-body" && header_value(post.headers, "Content-Type") == Some("text/plain"))
+        second.respond(HttpResponse.text(200, "url-post"), false) catch {
+            require("respond post_url", false)
+        }
+        second.close()
+    }) catch { return Err(HttpErr.Incomplete) }
+
+    let base = "http://127.0.0.1:" + fmt_i64(server.port())
+    let get = try HttpClient.get_url(base + "/hello?name=keel")
+    require("get_url response", get.status == 200 && (get.body_text() catch { "" }) == "url-get")
+    let post = try HttpClient.post_url(base + "/echo", "text/plain", "url-body")
+    require("post_url response", post.status == 200 && (post.body_text() catch { "" }) == "url-post")
+    assert(scope.join().is_ok())
+    return Ok(void)
+}
+
+fn check_sql() -> Result[void, SqlErr] {
+    let db = try SqlDb.open_memory()
+    defer db.close()
+    try db.exec("CREATE TABLE items (id INT, active BOOL)")
+    let insert = try db.prepare("INSERT INTO items (id, active) VALUES ($1, $2)")
+    defer insert.finalize()
+    try insert.bind_i64(1, 7)
+    try insert.bind_bool(2, true)
+    assert_eq(try insert.exec(), 1)
+    let value = try db.query_i64("SELECT id FROM items WHERE id = 7")
+    require("unified SQL try", value == Some(7))
+    let active = try db.query_i64("SELECT active FROM items WHERE id = 7")
+    require("boolean binding", active == Some(1))
+    let text = sql_build_select_eq_i64("users", "id", "name", 42) catch {
+        return Err(SqlErr.InvalidIdentifier)
+    }
+    require("select builder", text == "SELECT id FROM users WHERE name = 42")
+    require("SQL diagnostic message", SqlErr.Runtime("mapped").message() == "mapped")
+    return Ok(void)
+}
+
+fn check_json() -> Result[void, JsonDecodeErr] {
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.begin_array()
+    builder.elem_f64(1.5)
+    builder.elem_null()
+    builder.end_array()
+    let text = builder.finish()
+    let cursor = JsonCursor.create(text)
+    try cursor.expect_array_start()
+    require("float element", try cursor.next_array_elem())
+    require("float round trip", (try cursor.read_f64()) == 1.5)
+    require("null element", try cursor.next_array_elem())
+    require("null look-ahead", cursor.is_null())
+    try cursor.read_null()
+    require("array exhausted", !(try cursor.next_array_elem()))
+    try cursor.expect_eof()
+    return Ok(void)
+}
+
+fn check_cache() -> void {
+    let words = CacheWordStorage.create(3)
+    defer words.destroy()
+    words.store(0, 11)
+    words.store(2, 33)
+    require("small word storage", words.load(0) == 11 && words.load(1) == 0 && words.load(2) == 33)
+
+    let cache = Cache.create(2)
+    defer cache.destroy()
+    cache.put("a", "one", 100, 1000)
+    cache.put("b", "two", 100, 1000)
+    require("cache hit", cache.get("a", 200) == Some("one") && cache.hits() == 1)
+    require("cache miss", cache.get("missing", 200) == None && cache.misses() == 1)
+}
+
+fn check_net_format() -> void {
+    let request = http_format_get("/health?live=1", "example.test")
+    require("GET formatter", request == "GET /health?live=1 HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+}
+
+fn main() -> i64 {
+    check_http_helpers() catch { require("HTTP helpers", false) }
+    check_http_client_headers() catch { require("HTTP client headers", false) }
+    check_http_urls() catch { require("HTTP URL helpers", false) }
+    check_sql() catch { require("SQL helpers", false) }
+    check_json() catch { require("JSON builder helpers", false) }
+    check_cache()
+    check_net_format()
+    println("std backend UX demo PASS")
+    return 0
+}

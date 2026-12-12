@@ -1,0 +1,131 @@
+package rt.os.signal
+
+import rt.mem.arena_layout.{at, store}
+import rt.os.capture.{keel_cancel_current}
+import rt.os.process.{keel_default_reactor, keel_reactor_wait_fd, kova_pal_cancel_deadline}
+
+extern "C" fn kova_pal_signal_state() -> usize
+extern "C" fn kova_pal_signal_lock()
+extern "C" fn kova_pal_signal_unlock()
+extern "C" fn kova_pal_signal_start() -> bool
+extern "C" fn kova_pal_signal_stop()
+extern "C" fn kova_pal_signal_release()
+extern "C" fn kova_pal_signal_notify(signal: i32) -> i32
+extern "C" fn kova_pal_signal_read(reader: isize) -> i32
+extern "C" fn keel_reactor_close_fd(reactor: usize, reader: isize)
+
+@repr(.c)
+struct Watch {
+    generation: i64,
+    reader: isize,
+    active: bool,
+    waiting: bool,
+}
+
+fn reader_offset() -> usize { return sizeof[i64]() as usize }
+fn active_offset() -> usize { return reader_offset() + sizeof[isize]() as usize }
+
+fn retire_reader(state: usize) {
+    unsafe {
+        keel_reactor_close_fd(keel_default_reactor(), (*at[Watch](state)).reader)
+        store[isize](state + reader_offset(), -1)
+        kova_pal_signal_release()
+    }
+}
+
+pub fn watch_shutdown() -> i64 {
+    unsafe {
+        if keel_default_reactor() == 0 { return -1 }
+        kova_pal_signal_lock()
+        defer { kova_pal_signal_unlock() }
+        let state = kova_pal_signal_state()
+        let watch = *at[Watch](state)
+        if watch.reader != -1 { return -3 }
+        if !kova_pal_signal_start() {
+            if (*at[Watch](state)).reader != -1 { retire_reader(state) }
+            return -1
+        }
+        let generation = if watch.generation == 9223372036854775807 { 1 } else { watch.generation + 1 }
+        store[i64](state, generation)
+        store[bool](state + active_offset(), true)
+        return generation
+    }
+}
+
+pub fn notify(shutdown_signal: i32) -> i32 {
+    return unsafe { kova_pal_signal_notify(shutdown_signal) }
+}
+
+pub fn checked_notify(handle: i64, shutdown_signal: i32) -> i32 {
+    unsafe {
+        kova_pal_signal_lock()
+        defer { kova_pal_signal_unlock() }
+        let watch = *at[Watch](kova_pal_signal_state())
+        return if watch.active && watch.generation == handle { notify(shutdown_signal) } else { -5 }
+    }
+}
+
+fn await_signal(reader: isize, deadline: u64, cancel: usize) -> i64 {
+    unsafe {
+        let reactor = keel_default_reactor()
+        while true {
+            let status = keel_reactor_wait_fd(reactor, reader, 1, cancel, deadline)
+            if status == 9 {
+                let cancel_deadline = kova_pal_cancel_deadline(cancel)
+                return if cancel_deadline != 0 && (deadline == 0 || cancel_deadline < deadline) { -4 } else { 0 }
+            }
+            if status != 0 { return if status == 4 { -4 } else { -1 } }
+            let result = kova_pal_signal_read(reader)
+            if result != -3 { return result as i64 }
+        }
+    }
+    return -1
+}
+
+pub fn wait_shutdown(handle: i64, deadline: u64, cancel: usize) -> i64 {
+    unsafe {
+        kova_pal_signal_lock()
+        let state = kova_pal_signal_state()
+        let watch = *at[Watch](state)
+        if !watch.active || watch.generation != handle {
+            kova_pal_signal_unlock()
+            return -5
+        }
+        if watch.waiting {
+            kova_pal_signal_unlock()
+            return -3
+        }
+        let waiting = state + active_offset() + 1
+        store[bool](waiting, true)
+        kova_pal_signal_unlock()
+
+        let result = await_signal(watch.reader, deadline, cancel)
+        kova_pal_signal_lock()
+        defer { kova_pal_signal_unlock() }
+        store[bool](waiting, false)
+        if !(*at[Watch](state)).active {
+            retire_reader(state)
+            return -5
+        }
+        return result
+    }
+}
+
+pub fn wait_current(handle: i64, deadline: i64) -> i64 {
+    if deadline < 0 { return -2 }
+    return unsafe { wait_shutdown(handle, deadline as u64, keel_cancel_current()) }
+}
+
+pub fn close_watch(handle: i64) {
+    unsafe {
+        kova_pal_signal_lock()
+        defer { kova_pal_signal_unlock() }
+        let state = kova_pal_signal_state()
+        let watch = *at[Watch](state)
+        if watch.active && watch.generation == handle {
+            store[bool](state + active_offset(), false)
+            kova_pal_signal_stop()
+            if !watch.waiting { retire_reader(state) }
+        }
+    }
+}

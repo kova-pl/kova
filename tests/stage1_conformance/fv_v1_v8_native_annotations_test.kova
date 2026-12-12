@@ -1,0 +1,395 @@
+package kova_stage1
+
+import fv_annotation_table
+import fv_semantics
+import std.contracts.math.{spec_abs_i64_post, spec_min_i64_post, spec_max_i64_post}
+import std.contracts.collections.{
+    spec_arrayvec_try_push_len,
+    spec_smallvec_spills_on_push,
+    spec_slotmap_reuse_prevents_aba,
+    spec_slotmap_next_gen_or_retire,
+    spec_hashmap_probe_slot,
+    spec_ringbuf_next_head,
+    spec_binary_heap_parent,
+    spec_btree_split_half_keys,
+    spec_s3fifo_bytes_after_admit,
+    spec_cmap_route_shard,
+    spec_mutex_try_lock,
+    spec_rwlock_try_admit_reader,
+    spec_semaphore_release,
+    spec_channel_consume_once,
+    spec_broadcast_lag_count,
+    spec_cancel_complete_cas,
+    spec_coro_frame_can_reclaim,
+    spec_frozen_slot_can_recycle,
+    spec_release_acquire_mp_sound,
+    spec_seqcst_dekker_valid_outcome,
+}
+import std.contracts.bytes.{
+    spec_wire_frame_range_valid,
+    spec_bump_alloc_advance,
+    spec_hpack_varint_accumulate,
+    spec_utf8_canonical_scalar,
+    spec_ipv4_canonical_idempotent,
+}
+
+const FV_ANN_MODEL_INVARIANT: i64 = 201
+const FV_ANN_PROVES: i64 = 202
+const FV_ANN_ASSUMES: i64 = 203
+const FV_ANN_OBSERVES: i64 = 204
+const FV_ANN_COMPLEXITY: i64 = 205
+const FV_TARGET_PACKAGE: i64 = 6
+
+const FV_EXPORT_OK: i64 = 0
+const FV_EXPORT_ERR_MISSING_KIR_BODY: i64 = 1
+const FV_EXPORT_ERR_GENERIC_UNMONOMORPHIZED: i64 = 2
+const FV_EXPORT_ERR_BITWIDTH_DRIFT: i64 = 3
+const FV_EXPORT_ERR_UNTRUSTED_EXTERN_FFI: i64 = 4
+
+struct FvExportedFnUnit {
+    is_generic: bool
+    has_kir_body: bool
+    has_extern_c: bool
+    has_modeled_buf_ffi: bool
+    is_trusted: bool
+    declared_scalar_bits: i64
+    kir_scalar_bits: i64
+    contract_count: i64
+}
+
+fn fv_native_annotation_allows_target(ann_id: i64, target_kind: i64) -> bool {
+    if ann_id >= FV_ANN_REQUIRES && ann_id <= FV_ANN_INVARIANT {
+        if ann_id == FV_ANN_LOOP_INVARIANT && target_kind == FV_TARGET_FN {
+            return true
+        }
+        return fv_annotation_allows_target(ann_id, target_kind)
+    }
+    if ann_id == FV_ANN_MODEL_INVARIANT {
+        return target_kind == FV_TARGET_STRUCT || target_kind == FV_TARGET_FN
+    }
+    if ann_id == FV_ANN_PROVES || ann_id == FV_ANN_ASSUMES || ann_id == FV_ANN_OBSERVES {
+        return target_kind == FV_TARGET_FN || target_kind == FV_TARGET_STRUCT || target_kind == FV_TARGET_PACKAGE
+    }
+    if ann_id == FV_ANN_COMPLEXITY {
+        return target_kind == FV_TARGET_FN
+    }
+    return false
+}
+
+fn fv_validate_exported_fn_unit(unit: FvExportedFnUnit) -> i64 {
+    if unit.is_generic {
+        return FV_EXPORT_ERR_GENERIC_UNMONOMORPHIZED
+    }
+    if !unit.has_kir_body && !unit.is_trusted {
+        return FV_EXPORT_ERR_MISSING_KIR_BODY
+    }
+    if unit.declared_scalar_bits != unit.kir_scalar_bits {
+        return FV_EXPORT_ERR_BITWIDTH_DRIFT
+    }
+    if unit.has_extern_c && !unit.has_modeled_buf_ffi && !unit.is_trusted {
+        return FV_EXPORT_ERR_UNTRUSTED_EXTERN_FFI
+    }
+    return FV_EXPORT_OK
+}
+
+const FV_ID_OK: i64 = 0
+const FV_ID_ERR_COMPILER_VERSION: i64 = 1
+const FV_ID_ERR_TARGET_ABI: i64 = 2
+const FV_ID_ERR_SOURCE_SHA256: i64 = 3
+const FV_ID_ERR_BMETA_HASH: i64 = 4
+const FV_ID_ERR_KIR_DIGEST: i64 = 5
+
+struct FvBuildIdentityStamp {
+    compiler_version_hash: i64
+    target_triple_hash: i64
+    pointer_bytes: i64
+    is_little_endian: bool
+    source_tree_sha256_fold: i64
+    package_bmeta_fold: i64
+    kir_body_fold: i64
+}
+
+fn fv_verify_build_identity_binding(
+    receipt_stamp: FvBuildIdentityStamp,
+    live_build_stamp: FvBuildIdentityStamp,
+) -> i64 {
+    if receipt_stamp.compiler_version_hash != live_build_stamp.compiler_version_hash {
+        return FV_ID_ERR_COMPILER_VERSION
+    }
+    if receipt_stamp.target_triple_hash != live_build_stamp.target_triple_hash ||
+        receipt_stamp.pointer_bytes != live_build_stamp.pointer_bytes ||
+        receipt_stamp.is_little_endian != live_build_stamp.is_little_endian {
+        return FV_ID_ERR_TARGET_ABI
+    }
+    if receipt_stamp.source_tree_sha256_fold != live_build_stamp.source_tree_sha256_fold {
+        return FV_ID_ERR_SOURCE_SHA256
+    }
+    if receipt_stamp.package_bmeta_fold != live_build_stamp.package_bmeta_fold {
+        return FV_ID_ERR_BMETA_HASH
+    }
+    if receipt_stamp.kir_body_fold != live_build_stamp.kir_body_fold {
+        return FV_ID_ERR_KIR_DIGEST
+    }
+    return FV_ID_OK
+}
+
+const FV_DIAG_SEV_P2_RESIDUAL: i64 = 2
+const FV_DIAG_SEV_P1_ASSUMPTION_SUSPECT: i64 = 1
+const FV_DIAG_SEV_P0_PROOF_CONTRADICTION: i64 = 0
+
+struct FvProofDiagTriage {
+    severity: i64
+    contradiction_detected: bool
+    pruned_proven_count: i64
+    suspect_assumption_count: i64
+    active_residual_count: i64
+}
+
+fn fv_triage_runtime_incident(
+    proven_facts_count: i64,
+    assumptions_count: i64,
+    residual_count: i64,
+    failed_fact_was_statically_proved: bool,
+    failed_at_trusted_ffi_boundary: bool,
+) -> FvProofDiagTriage {
+    let safe_proven = if proven_facts_count < 0 { 0 } else { proven_facts_count }
+    let safe_assumes = if assumptions_count < 0 { 0 } else { assumptions_count }
+    let safe_residual = if residual_count < 0 { 0 } else { residual_count }
+
+    if failed_fact_was_statically_proved {
+        return FvProofDiagTriage {
+            severity: FV_DIAG_SEV_P0_PROOF_CONTRADICTION,
+            contradiction_detected: true,
+            pruned_proven_count: if safe_proven > 0 { safe_proven - 1 } else { 0 },
+            suspect_assumption_count: safe_assumes,
+            active_residual_count: safe_residual,
+        }
+    }
+    if failed_at_trusted_ffi_boundary {
+        return FvProofDiagTriage {
+            severity: FV_DIAG_SEV_P1_ASSUMPTION_SUSPECT,
+            contradiction_detected: false,
+            pruned_proven_count: safe_proven,
+            suspect_assumption_count: safe_assumes,
+            active_residual_count: safe_residual,
+        }
+    }
+    return FvProofDiagTriage {
+        severity: FV_DIAG_SEV_P2_RESIDUAL,
+        contradiction_detected: false,
+        pruned_proven_count: safe_proven,
+        suspect_assumption_count: safe_assumes,
+        active_residual_count: safe_residual,
+    }
+}
+
+const FV_BUDGET_OK: i64 = 0
+const FV_BUDGET_ERR_ALLOC_EXCEEDED: i64 = 1
+const FV_BUDGET_ERR_UNBOUNDED_LOOP_IN_O1: i64 = 2
+const FV_BUDGET_ERR_MISSING_DECREASES: i64 = 3
+
+struct FvComplexityCheck {
+    claims_constant_time_o1: bool
+    max_allocs_budget: i64
+    observed_alloc_sites: i64
+    has_while_loop: bool
+    has_decreases_witness: bool
+    loop_bound_is_constant: bool
+}
+
+fn fv_verify_complexity_budget(chk: FvComplexityCheck) -> i64 {
+    if chk.max_allocs_budget >= 0 && chk.observed_alloc_sites > chk.max_allocs_budget {
+        return FV_BUDGET_ERR_ALLOC_EXCEEDED
+    }
+    if chk.has_while_loop && !chk.has_decreases_witness && !chk.loop_bound_is_constant {
+        return FV_BUDGET_ERR_MISSING_DECREASES
+    }
+    if chk.claims_constant_time_o1 && chk.has_while_loop && !chk.loop_bound_is_constant {
+        return FV_BUDGET_ERR_UNBOUNDED_LOOP_IN_O1
+    }
+    return FV_BUDGET_OK
+}
+
+const FV_HEAP_OK: i64 = 0
+const FV_HEAP_ERR_USE_AFTER_FREE: i64 = 1
+const FV_HEAP_ERR_OUT_OF_CAPACITY: i64 = 2
+const FV_HEAP_ERR_UNINITIALIZED_READ: i64 = 3
+const FV_HEAP_ERR_UNINITIALIZED_SET_LEN: i64 = 4
+const FV_HEAP_ERR_DOUBLE_FREE: i64 = 5
+
+struct FvBufOpState {
+    handle_id: i64
+    is_alive: bool
+    len: i64
+    cap: i64
+    slot_written_in_frame: bool
+}
+
+fn fv_check_ptr_load(st: FvBufOpState, index: i64) -> i64 {
+    if !st.is_alive {
+        return FV_HEAP_ERR_USE_AFTER_FREE
+    }
+    if index < 0 || index >= st.cap {
+        return FV_HEAP_ERR_OUT_OF_CAPACITY
+    }
+    if index >= st.len && !st.slot_written_in_frame {
+        return FV_HEAP_ERR_UNINITIALIZED_READ
+    }
+    return FV_HEAP_OK
+}
+
+fn fv_check_ptr_store(st: FvBufOpState, index: i64) -> i64 {
+    if !st.is_alive {
+        return FV_HEAP_ERR_USE_AFTER_FREE
+    }
+    if index < 0 || index >= st.cap {
+        return FV_HEAP_ERR_OUT_OF_CAPACITY
+    }
+    return FV_HEAP_OK
+}
+
+fn fv_check_typed_buf_set_len(st: FvBufOpState, new_len: i64) -> i64 {
+    if !st.is_alive {
+        return FV_HEAP_ERR_USE_AFTER_FREE
+    }
+    if new_len < 0 || new_len > st.cap {
+        return FV_HEAP_ERR_OUT_OF_CAPACITY
+    }
+    if new_len > st.len && !st.slot_written_in_frame {
+        return FV_HEAP_ERR_UNINITIALIZED_SET_LEN
+    }
+    return FV_HEAP_OK
+}
+
+fn fv_check_typed_buf_destroy(handle_id: i64, is_alive: bool) -> i64 {
+    if handle_id != 0 && !is_alive {
+        return FV_HEAP_ERR_DOUBLE_FREE
+    }
+    return FV_HEAP_OK
+}
+
+@test("fv_v1_typed_hir_export_and_build_identity_gates")
+fn fv_v1_typed_hir_export_and_build_identity_gates() {
+    assert_msg(
+        fv_native_annotation_allows_target(FV_ANN_MODEL_INVARIANT, FV_TARGET_STRUCT),
+        "@model_invariant allowed on struct",
+    )
+    assert_msg(
+        fv_native_annotation_allows_target(FV_ANN_PROVES, FV_TARGET_PACKAGE),
+        "@proves allowed on package",
+    )
+    assert_msg(
+        fv_native_annotation_allows_target(FV_ANN_COMPLEXITY, FV_TARGET_FN),
+        "@complexity allowed on fn",
+    )
+    assert_msg(
+        !fv_native_annotation_allows_target(FV_ANN_COMPLEXITY, FV_TARGET_FIELD),
+        "@complexity rejected on struct field",
+    )
+
+    let ok_fn = FvExportedFnUnit {
+        is_generic: false,
+        has_kir_body: true,
+        has_extern_c: true,
+        has_modeled_buf_ffi: true,
+        is_trusted: false,
+        declared_scalar_bits: 64,
+        kir_scalar_bits: 64,
+        contract_count: 3,
+    }
+    assert_msg(fv_validate_exported_fn_unit(ok_fn) == FV_EXPORT_OK, "modeled buf FFI kir_body accepted")
+
+    let unmodeled_ffi = FvExportedFnUnit {
+        is_generic: false,
+        has_kir_body: true,
+        has_extern_c: true,
+        has_modeled_buf_ffi: false,
+        is_trusted: false,
+        declared_scalar_bits: 64,
+        kir_scalar_bits: 64,
+        contract_count: 1,
+    }
+    assert_msg(
+        fv_validate_exported_fn_unit(unmodeled_ffi) == FV_EXPORT_ERR_UNTRUSTED_EXTERN_FFI,
+        "unmodeled extern C without @trusted rejected",
+    )
+
+    let stamp = FvBuildIdentityStamp {
+        compiler_version_hash: 405,
+        target_triple_hash: 8664,
+        pointer_bytes: 8,
+        is_little_endian: true,
+        source_tree_sha256_fold: 999111,
+        package_bmeta_fold: 777222,
+        kir_body_fold: 333444,
+    }
+    assert_msg(fv_verify_build_identity_binding(stamp, stamp) == FV_ID_OK, "identical build identity matches")
+
+    let mutated_src = FvBuildIdentityStamp {
+        compiler_version_hash: 405,
+        target_triple_hash: 8664,
+        pointer_bytes: 8,
+        is_little_endian: true,
+        source_tree_sha256_fold: 999112,
+        package_bmeta_fold: 777222,
+        kir_body_fold: 333444,
+    }
+    assert_msg(
+        fv_verify_build_identity_binding(stamp, mutated_src) == FV_ID_ERR_SOURCE_SHA256,
+        "mutated source tree SHA-256 invalidates receipt",
+    )
+}
+
+@test("fv_v4_v5_v6_diagnostics_complexity_and_unsafe_heap_gates")
+fn fv_v4_v5_v6_diagnostics_complexity_and_unsafe_heap_gates() {
+    let p0 = fv_triage_runtime_incident(42, 3, 5, true, false)
+    assert_msg(p0.severity == FV_DIAG_SEV_P0_PROOF_CONTRADICTION && p0.contradiction_detected, "proved fact failure -> P0 contradiction")
+
+    let p2 = fv_triage_runtime_incident(42, 3, 5, false, false)
+    assert_msg(p2.severity == FV_DIAG_SEV_P2_RESIDUAL && p2.pruned_proven_count == 42, "residual failure prunes 42 proved facts")
+
+    let bad_alloc = FvComplexityCheck {
+        claims_constant_time_o1: true,
+        max_allocs_budget: 0,
+        observed_alloc_sites: 1,
+        has_while_loop: false,
+        has_decreases_witness: false,
+        loop_bound_is_constant: true,
+    }
+    assert_msg(fv_verify_complexity_budget(bad_alloc) == FV_BUDGET_ERR_ALLOC_EXCEEDED, "max_allocs=0 rejects allocating body")
+
+    let live_buf = FvBufOpState {
+        handle_id: 7,
+        is_alive: true,
+        len: 3,
+        cap: 8,
+        slot_written_in_frame: false,
+    }
+    assert_msg(fv_check_ptr_load(live_buf, 2) == FV_HEAP_OK, "reading initialized [0, len) succeeds")
+    assert_msg(fv_check_ptr_load(live_buf, 3) == FV_HEAP_ERR_UNINITIALIZED_READ, "reading uninitialized [len, cap) rejected")
+    assert_msg(fv_check_typed_buf_set_len(live_buf, 4) == FV_HEAP_ERR_UNINITIALIZED_SET_LEN, "growing len before ptr_store rejected")
+    assert_msg(fv_check_typed_buf_destroy(7, false) == FV_HEAP_ERR_DOUBLE_FREE, "double free rejected")
+}
+
+@test("fv_v2_v3_v7_v8_stdlib_contracts_executable_parity")
+fn fv_v2_v3_v7_v8_stdlib_contracts_executable_parity() {
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+    assert_msg(spec_abs_i64_post(i64_min, i64_max), "abs_i64(MIN) == MAX")
+    assert_msg(spec_min_i64_post(-5, 3, -5) && spec_max_i64_post(-5, 3, 3), "min/max specs")
+    assert_msg(spec_arrayvec_try_push_len(4, 4) == 4 && spec_arrayvec_try_push_len(3, 4) == 4, "ArrayVec fixed cap")
+    assert_msg(!spec_smallvec_spills_on_push(3, 4) && spec_smallvec_spills_on_push(4, 4), "SmallVec spill threshold")
+    assert_msg(spec_slotmap_reuse_prevents_aba(7, 8, 42, 42) && spec_slotmap_next_gen_or_retire(10, 10) == -1, "SlotMap ABA & retire")
+    assert_msg(spec_hashmap_probe_slot(99, 5, 16) < 16 && spec_ringbuf_next_head(3, 4, 4) == 0, "HashMap & RingBuf wrap")
+    assert_msg(spec_binary_heap_parent(7) == 3 && spec_btree_split_half_keys(3, 7) == 3, "Heap & BTree split")
+    assert_msg(spec_s3fifo_bytes_after_admit(50, 40, 20, 30, 100) == 80 && spec_cmap_route_shard(12345, 16) < 16, "S3Fifo & CMap")
+    assert_msg(spec_wire_frame_range_valid(64, 8, 24) && !spec_wire_frame_range_valid(64, 6, 24), "Wire 4-byte alignment")
+    assert_msg(spec_bump_alloc_advance(16, 16, 32, 64) == 48 && spec_hpack_varint_accumulate(31, 0, 130) == 33, "Bump & HPACK")
+    assert_msg(spec_utf8_canonical_scalar(128, 2) && !spec_utf8_canonical_scalar(55296, 3), "UTF-8 overlong & surrogate")
+    assert_msg(spec_ipv4_canonical_idempotent(3232235777, 4294967040) == 3232235776, "IPv4 CIDR canonical mask")
+    assert_msg(spec_mutex_try_lock(0) == 1 && spec_rwlock_try_admit_reader(2, false, true) == 2, "Mutex & fair RwLock")
+    assert_msg(spec_semaphore_release(3, 1, 4) == 4 && spec_channel_consume_once(5, 2, 8) == 3, "Semaphore & Channel")
+    assert_msg(spec_broadcast_lag_count(12, 4, 4) == 4 && spec_cancel_complete_cas(0, 2) == 2, "Broadcast lag & Cancel CAS")
+    assert_msg(!spec_coro_frame_can_reclaim(true, true, 1) && spec_frozen_slot_can_recycle(0, 4, 5), "CoroFrame & FrozenSlot")
+    assert_msg(!spec_release_acquire_mp_sound(true, false) && !spec_seqcst_dekker_valid_outcome(0, 0), "Weak-memory MP & Dekker")
+}

@@ -36,7 +36,6 @@ static keel_obs_stub_t* stub;
 static pthread_t service_thread;
 static atomic_bool stopping;
 static int service_started;
-static uint32_t configured_workers;
 
 static int hex_byte(char ch) {
     if (ch >= '0' && ch <= '9') return ch - '0';
@@ -77,7 +76,6 @@ int64_t bench_obs_start(const char* socket_path, const char* build_hex,
         return -2;
     }
     config.worker_count = (uint32_t)workers;
-    configured_workers = config.worker_count;
     config.ring_capacity = 2048;
     config.attempts_per_worker = 1000000;
     config.page_units_per_worker = 1000000;
@@ -110,17 +108,7 @@ int64_t bench_obs_start(const char* socket_path, const char* build_hex,
 
 int64_t bench_obs_event(int64_t worker, int64_t tag) {
     if (!stub || worker < 0) return -1;
-    const uint32_t index = (uint32_t)worker % configured_workers;
-    keel_obs_worker_tick(stub, index);
-    keel_obs_event_rec_t event = {0};
-    event.entity_id = (uint64_t)tag;
-    event.request_tag = (uint64_t)tag;
-    event.generation = 1;
-    event.site_id = KEEL_OBS_IO_COMPLETE;
-    event.fields[0] = tag;
-    event.fields[1] = worker;
-    event.fields[2] = 1;
-    return (int64_t)keel_obs_emit(stub, index, event);
+    return (int64_t)keel_obs_emit_tagged(stub, worker, tag, KEEL_OBS_IO_COMPLETE);
 }
 
 void bench_obs_stop(void) {

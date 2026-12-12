@@ -40,6 +40,8 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <sys/wait.h>
 #endif
 #if defined(__linux__)
+#include "flight_recorder.h"
+#include "log_export.h"
 #include <stdio.h>
 #endif
 #include <unistd.h>
@@ -93,7 +95,9 @@ _Static_assert(offsetof(keel_obs_read_page_t, count) + sizeof(uint32_t) ==
  * fields and the platform-specific transport state at the end. */
 struct keel_obs_stub {
     keel_obs_config_t config;
-    uint8_t runtime_state[25336 - sizeof(keel_obs_config_t)];
+    uint8_t runtime_prefix[184 - sizeof(keel_obs_config_t)];
+    _Atomic uint32_t active_site;
+    uint8_t runtime_state[25336 - 188];
     size_t ring_bytes;
     uint32_t rings_live;
     keel_obs_event_rec_t *rings;
@@ -108,6 +112,7 @@ struct keel_obs_stub {
 #endif
 };
 
+_Static_assert(offsetof(keel_obs_stub_t, active_site) == 184, "active site ABI");
 _Static_assert(sizeof(keel_obs_config_t) == 176 && offsetof(keel_obs_config_t, snapshot) == 160,
                "native config layout");
 _Static_assert(offsetof(keel_obs_stub_t, rings) == 25352 && offsetof(keel_obs_stub_t, workers) == 25360,
@@ -123,6 +128,24 @@ static uint64_t obs_monotonic_now(void) {
     return UINT64_MAX;
 }
 #endif
+
+uint32_t keel_obs_emit_active(keel_obs_stub_t *stub, uint32_t worker,
+                             const keel_obs_event_rec_t *event, uint32_t site);
+uint32_t keel_obs_emit_tagged_active(keel_obs_stub_t *stub, int64_t worker,
+                                    int64_t tag, uint32_t site_id);
+
+keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker, keel_obs_event_rec_t event) {
+    const uint32_t site = atomic_load_explicit(&stub->active_site, memory_order_relaxed);
+    if (site == 0) return KEEL_OBS_EMIT_INACTIVE;
+    return (keel_obs_emit_result_t)keel_obs_emit_active(stub, worker, &event, site);
+}
+
+keel_obs_emit_result_t keel_obs_emit_tagged(keel_obs_stub_t *stub, int64_t worker,
+                                           int64_t tag, uint32_t site_id) {
+    if (atomic_load_explicit(&stub->active_site, memory_order_relaxed) == 0)
+        return KEEL_OBS_EMIT_INACTIVE;
+    return (keel_obs_emit_result_t)keel_obs_emit_tagged_active(stub, worker, tag, site_id);
+}
 
 uint64_t keel_obs_pal_now(const keel_obs_stub_t *stub) {
     if (stub && stub->config.clock)
@@ -157,6 +180,9 @@ bool keel_obs_pal_initialize(keel_obs_stub_t *stub) {
     if (stub->rings == MAP_FAILED) return false;
     stub->listener = -1;
     stub->peer_uid = stub->config.peer_uid_configured ? (uid_t)stub->config.peer_uid : geteuid();
+#if defined(__linux__) && !defined(KEEL_WASM_MINIMAL)
+    keel_obs_flight_start();
+#endif
 #else
     (void)stub;
 #endif
@@ -212,15 +238,6 @@ typedef struct {
 } obs_frame_t;
 
 _Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t), "contiguous frame");
-
-bool keel_obs_wire_version_valid(const keel_obs_wire_hdr_t *hdr);
-bool keel_obs_wire_request_fields_valid(const keel_obs_wire_hdr_t *hdr);
-size_t keel_obs_wire_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid);
-
-/* Shared with the Windows TLS PAL. */
-#define obs_wire_version_valid keel_obs_wire_version_valid
-#define obs_request_fields_valid keel_obs_wire_request_fields_valid
-#define obs_reply keel_obs_wire_reply
 
 #if !defined(_WIN32)
 static bool peer_matches(int fd, uid_t expected) {
@@ -573,4 +590,52 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
 #include "obs_windows/transport.inc"
+#endif
+
+#if defined(__linux__) && !defined(KEEL_WASM_MINIMAL)
+#pragma weak keel_obs_resolve_xdg_runtime_dir
+#pragma weak keel_obs_populate_boot_contract_v1
+#pragma weak keel_obs_shm_oob_open
+#pragma weak keel_obs_flight_start
+#pragma weak keel_obs_flight_lock_wait
+#pragma weak keel_obs_flight_lock_tracking
+#pragma weak keel_obs_flight_comutex
+#pragma weak keel_obs_flight_attach
+#pragma weak keel_obs_flight_detach
+#pragma weak keel_obs_shm_oob_publish_event
+#pragma weak keel_obs_record_err_site
+#pragma weak keel_obs_flight_log_anchor
+#pragma weak keel_obs_shm_oob_record_fatal_trap
+#pragma weak keel_obs_shm_oob_record_invariant_fatal
+#pragma weak keel_obs_record_global_invariant_fatal
+#pragma weak keel_obs_shm_oob_sample_allocator_frag
+#pragma weak keel_obs_shm_oob_read_ro
+#pragma weak keel_obs_shm_oob_close
+#pragma weak keel_err_breadcrumbs_record_cold
+#include "flight_recorder.inc"
+#else
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+void keel_err_breadcrumbs_record_cold(keel_err_breadcrumbs_16b_t *ring, uint32_t *cursor, uint32_t site_id) {
+    if (!ring || !cursor) return;
+    uint32_t idx = (*cursor) & 3u;
+    ring->sites[idx] = site_id;
+    *cursor = (*cursor) + 1u;
+}
+int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap) {
+    (void)out_dir;
+    (void)cap;
+    return -1;
+}
+void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,
+                                            uint64_t chaos_seed, uint64_t transcript_hash,
+                                            uint64_t lhs_val, uint64_t rhs_val) {
+    (void)active_site_id;
+    (void)build_id_fold32;
+    (void)chaos_seed;
+    (void)transcript_hash;
+    (void)lhs_val;
+    (void)rhs_val;
+}
 #endif

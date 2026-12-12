@@ -221,7 +221,7 @@ def single_function_edit(value: int) -> str:
 class GlobalCacheCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="keel-global-cache-py-")
-        self.work = Path(self.tmp.name)
+        self.work = Path(self.tmp.name).resolve()
         self.cache = self.work / "cache"
         self.tmpdir = self.work / "tmp"
         self.tmpdir.mkdir()
@@ -230,9 +230,14 @@ class GlobalCacheCase(unittest.TestCase):
             "KEEL_CGU_COUNT": "4",
             "KEEL_CGU_CACHE": "1",
             "KEEL_CORO_MODE": "stackful",
+            "KOVA_CACHE_DIR": "",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
+            "KEEL_CACHE_DIR": "",
             "KEEL_GLOBAL_CACHE_DIR": str(self.cache),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),
-            "KEEL_FRONTEND_CACHE": "0",
+            # Exercise serialized KIR and the CGU manifest, including deserialization on misses.
+            "KEEL_FRONTEND_CACHE": "1",
+            "KEEL_NOOP_FASTPATH": "0",
             "HOME": str(self.work / "home"),
             "XDG_CACHE_HOME": str(self.work / "home" / ".cache"),
             "TMPDIR": str(self.tmpdir),

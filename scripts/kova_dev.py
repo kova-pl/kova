@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import json
 import os
@@ -37,6 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import bootstrap_lock  # noqa: E402
 import native_sdk_pack  # noqa: E402
+from check_cpp_loc_guard import HOTPATCH_RELOC_HEADER  # noqa: E402
 
 
 SCHEMA_VERSION = 1
@@ -64,6 +67,8 @@ SAFE_SLOT_RE = re.compile(r"[0-9a-f]{64}(?:-[A-Za-z0-9_.-]+)?")
 DEFAULT_CAS_QUOTA_MIB = 2048
 DEFAULT_CAS_MIN_FREE_MIB = 512
 DEFAULT_STALE_FILE_SECONDS = 1.0
+CAS_GC_LOCKS = ("gc.lock", "gc.active")
+CAS_GC_CONTROL_FILES = {*CAS_GC_LOCKS, "gc.schedule", "cas/v2/gc.launch", "cas/v2/gc.stamp"}
 
 
 class DevCacheError(Exception):
@@ -191,7 +196,7 @@ def cache_keys(root: Path) -> dict:
 
 
 def native_bridge_key(root: Path, lock: dict) -> str:
-    """Content hash over compiler/backend/llvm/bridge plus the lock's native ABI."""
+    """Content hash over the native bridge inputs and the lock's native ABI."""
     bridge = root / "compiler/backend/llvm/bridge"
     if not bridge.is_dir():
         raise DevCacheError(f"missing native bridge directory: {bridge}")
@@ -211,9 +216,10 @@ def native_bridge_key(root: Path, lock: dict) -> str:
                 raise DevCacheError(f"unsupported native bridge input: {path}")
 
     visit(bridge)
-    header = root / "runtime/abi/include/keel/runtime/llvm_bridge.h"
-    if header.is_file() and not header.is_relative_to(bridge):
-        entries.append(["runtime/abi/include/keel/runtime/llvm_bridge.h", digest_file(header)])
+    for relative in (Path("runtime/abi/include/keel/runtime/llvm_bridge.h"), HOTPATCH_RELOC_HEADER):
+        header = root / relative
+        if header.is_file():
+            entries.append([relative.as_posix(), digest_file(header)])
     document = {
         "schema": "kova/native-bridge-key-v1",
         "abi_version": lock["native_abi_version"],
@@ -740,6 +746,10 @@ def _read_action_references(path: Path, action_key: str | None = None) -> set[st
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return set()
+    if text.startswith("keel.cache.v2\t"):
+        _, separator, text = text.partition("\n")
+        if not separator:
+            return set()
     if path.parent.parent.name == "macho-hotpatch-v1":
         try:
             record = json.loads(text)
@@ -782,6 +792,8 @@ def scan_cas(cas: Path) -> CasInventory:
             try:
                 relative = PurePosixPath(path.relative_to(cas).as_posix())
             except ValueError:
+                continue
+            if relative.as_posix() in CAS_GC_CONTROL_FILES:
                 continue
             if _cas_is_temp(relative):
                 inventory.stale_temps.append(path)
@@ -1122,6 +1134,44 @@ def cas_gc_apply(plan: dict, *, dry_run: bool) -> dict:
         "quota": plan["quota"],
         "errors": errors,
     }
+
+
+def _try_cas_gc_lock(held: ExitStack, path: Path) -> bool:
+    if path.is_symlink():
+        raise DevCacheError(f"cache GC lock is a symlink: {path}")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0), 0o600)
+    held.callback(os.close, fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise DevCacheError(f"cache GC lock is not a regular file: {path}")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            # The compiler's LockFileEx range starts at byte zero, so this
+            # exclusive byte-range lock conflicts with both modes it uses.
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+            return False
+        raise
+    return True
+
+
+def run_cas_gc(cas: Path, max_mib: int, dry_run: bool) -> dict:
+    with ExitStack() as held:
+        if dry_run:
+            inventory = scan_cas(cas)
+        elif cas.is_dir() and not cas.is_symlink():
+            # Match the compiler's lock order and hold both through deletion.
+            for name in CAS_GC_LOCKS:
+                if not _try_cas_gc_lock(held, cas / name):
+                    return {"status": "busy", "lock": name}
+            inventory = scan_cas(cas)
+        else:
+            inventory = CasInventory(path=cas)
+        return cas_gc_apply(cas_gc_plan(inventory, max_mib), dry_run=dry_run)
+
 
 def stage0_directory(cache_dir: Path, lock: dict, target: str) -> Path:
     return cache_dir / "stage0" / lock["stage0_version"] / target
@@ -2063,13 +2113,13 @@ def positive_int(value: str) -> int:
     return number
 
 
-def positive_mib(value: str) -> int:
+def nonnegative_mib(value: str) -> int:
     try:
         number = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("must be an integer") from error
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1 MiB")
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be at least 0 MiB")
     return number
 
 
@@ -2088,7 +2138,7 @@ def parser() -> argparse.ArgumentParser:
 
     cache_gc = commands.add_parser("cache-gc", help="evict old CAS entries down to a sliding budget")
     cache_gc.add_argument("--cache-dir", type=Path)
-    cache_gc.add_argument("--max-mib", type=positive_mib, default=DEFAULT_CAS_QUOTA_MIB)
+    cache_gc.add_argument("--max-mib", type=nonnegative_mib, default=DEFAULT_CAS_QUOTA_MIB)
     cache_gc.add_argument("--dry-run", action="store_true")
     cache_gc.add_argument("--json", action="store_true")
 
@@ -2143,11 +2193,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "cache-gc":
             cas = global_cas_dir(cache_dir)
-            inventory = scan_cas(cas)
-            plan = cas_gc_plan(inventory, arguments.max_mib)
-            result = cas_gc_apply(plan, dry_run=arguments.dry_run)
+            result = run_cas_gc(cas, arguments.max_mib, arguments.dry_run)
             if arguments.json:
                 print(json.dumps(result, sort_keys=True, indent=2))
+            elif result["status"] == "busy":
+                print(f"CAS busy, could not acquire {result['lock']}")
             else:
                 print(
                     f"CAS {result['status']}: "
@@ -2156,6 +2206,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"removed {result['removed_files']} files, "
                     f"active leases {result['active_lease_count']})"
                 )
+            if result["status"] == "busy":
+                return 75
             return 0 if not result.get("errors") else 1
         if arguments.command == "ensure-stage0":
             lock = load_lock(root)

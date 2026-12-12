@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from migrated_l3.compiler_sidecar import stage_shared_bridge
+from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,16 +38,21 @@ def backend_libraries(response):
 
 
 def compiler_fixture(compiler, build, work, name):
-    stage1 = work / "stage1"
+    stage1 = work / "compiler"
     shutil.copytree(ROOT / "compiler", stage1)
-    for tree in ("std", "runtime", "x"):
+    for tree in ("std", "runtime", "x", "core"):
         shutil.copytree(ROOT / tree, work / tree)
+    compiler = stage_distribution_compiler(compiler, work)
     source = FIXTURES / name
     entry = stage1 / name
     shutil.copyfile(source, entry)
     response = build / "keel_backend_libs.rsp"
+    if not response.is_file():
+        response = build.parent / response.name
+    response = Path(os.environ.get("KEEL_BACKEND_RSP", response)).resolve()
     env = {**os.environ, "KEEL_BACKEND_RSP": str(response),
-           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std")}
+           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std"),
+           "KOVA_STD_DIR": str(work / "std")}
     expectation = source.with_suffix(".stdout")
     if expectation.is_file():
         actual = invoke(compiler, ["run", entry], stage1, env=env).replace("\r\n", "\n")
@@ -191,12 +196,14 @@ def relative_import_order(compiler, work):
         sibling.unlink()
 
 
-def compile_fail_blocks(compiler, work, fixture, cwd):
+def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
     for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
         name, *expected = header.split()
         directory = work / name
         directory.mkdir()
+        for dependency in support:
+            shutil.copy2(dependency, directory)
         source = directory / "main.kova"
         fragments = {}
         for line in tail.split("// END compile-fail", 1)[0].splitlines():
@@ -213,6 +220,31 @@ def compile_fail_blocks(compiler, work, fixture, cwd):
             diagnostics.extend(target["diagnostics"])
         codes = {item["code"] for item in diagnostics}
         assert set(expected) <= codes, (name, expected, output)
+
+
+def fs_wasm_target_gate(compiler, work):
+    native = work / "native_fs.kova"
+    native.write_text(
+        'import std.fs.{OsFs}\nfn main() -> i64 {\n'
+        '    let fs = OsFs.open(".") catch { return 1 }\n'
+        '    fs.destroy()\n    return 0\n}\n',
+        encoding="utf-8",
+    )
+    paths = work / "portable_paths.kova"
+    paths.write_text(
+        'import std.fs.{path_join, path_basename, path_dirname, path_ext}\n'
+        'fn main() -> i64 {\n'
+        '    let path = path_join("dir", "file.txt")\n'
+        '    return if path_basename(path) == "file.txt" && path_dirname(path) == "dir" && '
+        'path_ext(path) == "txt" { 0 } else { 1 }\n}\n',
+        encoding="utf-8",
+    )
+    invoke(compiler, ["check", native], ROOT)
+    for target in ("wasm32-unknown-unknown", "wasm64-unknown-unknown", "wasm32-wasip2"):
+        target_arg = f"--target={target}"
+        invoke(compiler, ["check", paths, target_arg], ROOT)
+        output = invoke(compiler, ["check", native, target_arg, "--format=json"], ROOT, status=1)
+        assert "OsFs" in output, (target, output)
 
 
 def main():
@@ -233,7 +265,13 @@ def main():
             invoke(compiler, ["run", fixture], work)
             compile_fail_blocks(compiler, work, fixture, work)
         elif case == "sql-compile-fail":
-            compile_fail_blocks(compiler, work, ROOT / "tests/fixtures/std_sql_comprehensive.kova", ROOT)
+            demo = ROOT / "examples/sql_demo"
+            support = [demo / f"{name}.kova" for name in ("engine", "file", "parser", "sql", "storage", "wal")]
+            compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.kova", ROOT, support=support)
+        elif case == "fs-streaming-compile-fail":
+            fixture = ROOT / "tests/conformance/fs_streaming_file_p0.kova"
+            compile_fail_blocks(compiler, work, fixture, ROOT)
+            fs_wasm_target_gate(compiler, work)
         elif case == "diag_type_name_stdin_test.kova":
             diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:

@@ -1,0 +1,217 @@
+package tests.conformance.rt_wait_core_races
+
+import std.mem.{__alloc_state, __free_state}
+import std.task.{TaskMgr}
+import rt.atomic.{atomic_fetch_add_usize, atomic_load_usize, atomic_store_usize}
+import rt.sched.core.{
+    UnifiedSchedCore, UnifiedTaskDesc, SCHED_RUNNABLE, TASK_MODE_STACKFUL,
+    unified_sched_init, unified_sched_park_wait, unified_sched_poll_next, unified_sched_submit,
+}
+import rt.sync.wait_core.{
+    WaitIdentity, WaitSlotCore, WaitSlotData, wait_slot_init, wait_slot_state,
+    wait_slot_park, wait_slot_settle, wait_slot_complete_io, WAIT_STATE_EMPTY,
+    WAIT_STATE_IDLE, WAIT_STATE_PARKED, WAIT_STATE_COMPLETED, WAIT_STATE_CANCELED,
+    WAIT_STATE_TIMED_OUT, WAIT_IO_DELIVER, WAIT_IO_QUIESCED, AdmissionLane,
+    CleanupReserveLedger, cleanup_reserve_admit, cleanup_reserve_release,
+    ADMISSION_NORMAL, CLEANUP_CANCEL, CLEANUP_IO_DRAIN, CLEANUP_RELEASE,
+    ADMIT_OK, ADMIT_OVERLOADED, ADMIT_CLEANUP_RESERVE,
+}
+
+fn identity(generation: u64, token: u64, op: u64) -> WaitIdentity {
+    return WaitIdentity { resource_gen: generation, wait_token: token, in_flight_op_id: op }
+}
+
+fn new_slot() -> i64 {
+    let slot = __alloc_state(sizeof[WaitSlotCore]())
+    unsafe {
+        ptr_store[WaitSlotCore](slot, 0, WaitSlotCore {
+            gate: 0, padding: 0,
+            data: WaitSlotData { identity: identity(0, 0, 0), state: WAIT_STATE_EMPTY, backend_pending: 0 },
+        })
+    }
+    return slot
+}
+
+@test("completion before park is terminal and grants one permit")
+fn wake_before_park() {
+    let slot = new_slot()
+    defer { __free_state(slot) }
+    let id = identity(1, 1, 0)
+    assert(wait_slot_init(slot, id))
+    assert_eq(wait_slot_settle(slot, id, WAIT_STATE_COMPLETED), 1)
+    assert_eq(wait_slot_settle(slot, id, WAIT_STATE_COMPLETED), 0)
+    assert_eq(wait_slot_settle(slot, id, WAIT_STATE_CANCELED), 0)
+    assert_eq(wait_slot_park(slot, id), WAIT_STATE_COMPLETED)
+}
+
+@test("every park race settles one terminal state and preserves the delivery permit")
+fn single_terminal_state() {
+    let slot = new_slot()
+    defer { __free_state(slot) }
+    for episode in 1..4 {
+        let id = identity(1, builtin.lossy_to[u64](episode), 0)
+        assert(wait_slot_init(slot, id))
+        assert_eq(wait_slot_state(slot, id), WAIT_STATE_IDLE)
+        assert_eq(wait_slot_park(slot, id), WAIT_STATE_PARKED)
+        let winner = if episode == 1 { WAIT_STATE_CANCELED } else {
+            if episode == 2 { WAIT_STATE_TIMED_OUT } else { WAIT_STATE_COMPLETED }
+        }
+        assert_eq(wait_slot_settle(slot, id, winner), 1)
+        assert_eq(wait_slot_settle(slot, id, WAIT_STATE_COMPLETED), 0)
+        assert_eq(wait_slot_settle(slot, id, WAIT_STATE_CANCELED), 0)
+        assert_eq(wait_slot_settle(slot, id, WAIT_STATE_TIMED_OUT), 0)
+        assert_eq(wait_slot_state(slot, id), winner)
+    }
+}
+
+@test("the original completion quiesces a canceled I/O episode before slot reuse")
+fn late_io_acknowledgment() {
+    let slot = new_slot()
+    defer { __free_state(slot) }
+    let original = identity(4, 7, 11)
+    let replacement = identity(4, 7, 12)
+    assert(wait_slot_init(slot, original))
+    assert_eq(wait_slot_settle(slot, original, WAIT_STATE_CANCELED), 1)
+    assert(!wait_slot_init(slot, replacement))
+    assert_eq(wait_slot_complete_io(slot, identity(5, 7, 11)), 0)
+    assert_eq(wait_slot_complete_io(slot, identity(4, 8, 11)), 0)
+    assert_eq(wait_slot_complete_io(slot, replacement), 0)
+    assert_eq(wait_slot_complete_io(slot, original), WAIT_IO_QUIESCED)
+    assert_eq(wait_slot_state(slot, original), WAIT_STATE_CANCELED)
+    assert_eq(wait_slot_complete_io(slot, original), 0)
+
+    assert(wait_slot_init(slot, replacement))
+    assert_eq(wait_slot_park(slot, replacement), WAIT_STATE_PARKED)
+    assert_eq(wait_slot_complete_io(slot, original), 0)
+    assert_eq(wait_slot_state(slot, replacement), WAIT_STATE_PARKED)
+    assert_eq(wait_slot_complete_io(slot, replacement), WAIT_IO_DELIVER)
+    assert_eq(wait_slot_complete_io(slot, replacement), 0)
+    assert_eq(wait_slot_state(slot, replacement), WAIT_STATE_COMPLETED)
+}
+
+@test("each CleanupReserve lane can admit and release under normal overload")
+fn cleanup_reserve_survives_overload() {
+    let ledger = __alloc_state(sizeof[CleanupReserveLedger]())
+    defer { __free_state(ledger) }
+    let lane = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe { ptr_store[CleanupReserveLedger](ledger, 0, CleanupReserveLedger { lanes: [lane, lane, lane, lane] }) }
+    assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OK)
+    assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OVERLOADED)
+    assert_eq(cleanup_reserve_admit(ledger, CLEANUP_CANCEL), ADMIT_CLEANUP_RESERVE)
+    assert_eq(cleanup_reserve_admit(ledger, CLEANUP_CANCEL), ADMIT_OVERLOADED)
+    assert_eq(cleanup_reserve_admit(ledger, CLEANUP_IO_DRAIN), ADMIT_CLEANUP_RESERVE)
+    assert_eq(cleanup_reserve_admit(ledger, CLEANUP_RELEASE), ADMIT_CLEANUP_RESERVE)
+    assert(cleanup_reserve_release(ledger, CLEANUP_CANCEL))
+    assert(cleanup_reserve_release(ledger, CLEANUP_IO_DRAIN))
+    assert(cleanup_reserve_release(ledger, CLEANUP_RELEASE))
+    assert(!cleanup_reserve_release(ledger, CLEANUP_RELEASE))
+    assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OVERLOADED)
+    assert(cleanup_reserve_release(ledger, ADMISSION_NORMAL))
+    assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OK)
+    assert(cleanup_reserve_release(ledger, ADMISSION_NORMAL))
+}
+
+fn runnable(id: u64, cleanup: u8) -> UnifiedTaskDesc {
+    return UnifiedTaskDesc {
+        task_id_gen: id, entry_or_frame_ptr: 0, mode: TASK_MODE_STACKFUL, is_cleanup: cleanup,
+        pad0: 0, site_id: 0, state: SCHED_RUNNABLE, pad1: 0,
+    }
+}
+
+fn poll_task(core: i64, out: i64, expected_id: u64) {
+    assert_eq(unified_sched_poll_next(core, out), 1)
+    let desc = unsafe { ptr_load[UnifiedTaskDesc](out, 0) }
+    assert_eq(desc.task_id_gen, expected_id)
+}
+
+@test("a one-entry normal queue admits cleanup separately and preserves FIFO")
+fn one_entry_queue_with_cleanup() {
+    let core = __alloc_state(sizeof[UnifiedSchedCore]())
+    let queue = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let out = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let ledger = __alloc_state(sizeof[CleanupReserveLedger]())
+    defer { __free_state(core); __free_state(queue); __free_state(out); __free_state(ledger) }
+    let lane = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe { ptr_store[CleanupReserveLedger](ledger, 0, CleanupReserveLedger { lanes: [lane, lane, lane, lane] }) }
+    unified_sched_init(core, queue, 1, ledger)
+
+    assert_eq(unified_sched_submit(core, runnable(1, 0)), ADMIT_OK)
+    assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OVERLOADED)
+    assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OVERLOADED)
+    assert_eq(unified_sched_submit(core, runnable(3, 1)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OVERLOADED)
+    poll_task(core, out, 1)
+    assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OK)
+    poll_task(core, out, 3)
+    assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OK)
+    poll_task(core, out, 2)
+    poll_task(core, out, 4)
+    assert_eq(unified_sched_poll_next(core, out), 0)
+}
+
+@test("the normal ledger limits a larger queue and normal dequeue restores admission")
+fn normal_admission_below_queue_capacity() {
+    let core = __alloc_state(sizeof[UnifiedSchedCore]())
+    let queue = __alloc_state(4 * sizeof[UnifiedTaskDesc]())
+    let out = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let ledger = __alloc_state(sizeof[CleanupReserveLedger]())
+    defer { __free_state(core); __free_state(queue); __free_state(out); __free_state(ledger) }
+    let normal = AdmissionLane { limit: 2, inflight: 0 }
+    let cleanup = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe { ptr_store[CleanupReserveLedger](ledger, 0, CleanupReserveLedger { lanes: [normal, cleanup, cleanup, cleanup] }) }
+    unified_sched_init(core, queue, 4, ledger)
+
+    assert_eq(unified_sched_submit(core, runnable(1, 0)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(3, 0)), ADMIT_OVERLOADED)
+    assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OK)
+
+    poll_task(core, out, 1)
+    assert_eq(unified_sched_submit(core, runnable(3, 0)), ADMIT_OK)
+    poll_task(core, out, 2)
+    assert_eq(unified_sched_submit(core, runnable(5, 0)), ADMIT_OK)
+    poll_task(core, out, 4)
+    assert_eq(unified_sched_submit(core, runnable(6, 0)), ADMIT_OVERLOADED)
+    poll_task(core, out, 3)
+    poll_task(core, out, 5)
+    assert_eq(unified_sched_poll_next(core, out), 0)
+}
+
+@test("cross-thread park accounting does not overwrite the owner queue")
+fn concurrent_park_and_dispatch() {
+    let core = __alloc_state(sizeof[UnifiedSchedCore]())
+    let queue = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let out = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let latch_storage = __alloc_state(sizeof[usize]())
+    defer { __free_state(core); __free_state(queue); __free_state(out); __free_state(latch_storage) }
+    unified_sched_init(core, queue, 1, 0)
+    let latch = builtin.lossy_to[usize](latch_storage)
+    atomic_store_usize(latch, 0, .Relaxed)
+    let manager = TaskMgr.isolated(4, 4)
+    defer manager.destroy()
+    for _worker in 0..4 {
+        manager.spawn(move || {
+            let slot = new_slot()
+            defer { __free_state(slot) }
+            let _arrived = atomic_fetch_add_usize(latch, 1)
+            while atomic_load_usize(latch, .Acquire) != 5 {}
+            for episode in 1..4097 {
+                let id = identity(1, builtin.lossy_to[u64](episode), 0)
+                assert(wait_slot_init(slot, id))
+                assert_eq(unified_sched_park_wait(core, slot, id, 0), WAIT_STATE_PARKED)
+                assert_eq(wait_slot_settle(slot, id, WAIT_STATE_COMPLETED), 1)
+            }
+        }) catch { assert(false) }
+    }
+    while atomic_load_usize(latch, .Acquire) != 4 {}
+    atomic_store_usize(latch, 5, .Release)
+    for issued in 1..16385 {
+        let task = builtin.lossy_to[u64](issued)
+        assert_eq(unified_sched_submit(core, runnable(task, 0)), ADMIT_OK)
+        poll_task(core, out, task)
+    }
+    assert(manager.join(0))
+    let final = unsafe { ptr_load[UnifiedSchedCore](core, 0) }
+    assert_eq(final.parked_total, 16384)
+    assert_eq(final.dispatched_total, 16384)
+}

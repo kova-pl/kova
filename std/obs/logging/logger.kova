@@ -2,10 +2,12 @@
 
 package std.obs.logging.logger
 
-import std.obs.logging.fields.{LogFields}
-import std.obs.logging.output.{LogErr, LogLayout, LogRecord, LogSink}
+import std.obs.logging.fields.{LogFields, scoped_log_fields}
+import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr, QueuedStreamSink}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
+import std.obs.trace.{trace_id, span_id}
+import std.task.{request_id}
 
 pub struct LogContext {
     pub trace_id: String,
@@ -22,9 +24,11 @@ impl LogContext {
     }
 }
 
-// The built-in key is the ScopedSlot-compatible ambient storage hook. A
-// `with (LOG_CONTEXT: value) { ... }` block shadows and restores automatically.
-pub const LOG_CONTEXT: Key[LogContext] = Key[LogContext] {}
+pub fn with_log_context[R](binding: LogContext, body: fn() -> R) -> R {
+    return trace_id().with[R](binding.trace_id, || {
+        return span_id().with[R](binding.span_id, body)
+    })
+}
 
 pub trait LogContextSource {
     fn current(self) -> Option[LogContext]
@@ -34,12 +38,15 @@ pub struct ScopedContextSource {}
 
 impl LogContextSource for ScopedContextSource {
     pub fn current(self) -> Option[LogContext] {
-        return context.get(LOG_CONTEXT)
+        return current_scoped_context()
     }
 }
 
 pub fn current_scoped_context() -> Option[LogContext] {
-    return context.get(LOG_CONTEXT)
+    let trace = trace_id().get()
+    let span = span_id().get()
+    if trace.is_none() && span.is_none() { return None }
+    return Some(LogContext.create(trace ?? "", span ?? ""))
 }
 
 pub enum LoggerErr {
@@ -52,7 +59,44 @@ pub struct Logger {
     registry: CallsiteRegistry,
     layout: dyn LogLayout,
     sink: dyn LogSink,
+    owned_stream: Option[QueuedStreamSink],
     source: dyn LogContextSource,
+}
+
+struct ContextLayout {
+    layout: dyn LogLayout,
+    source: dyn LogContextSource,
+}
+
+impl LogLayout for ContextLayout {
+    fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr] {
+        let fields = record.fields
+        let mut inherited = scoped_log_fields()
+        defer inherited.destroy()
+        let mut overlay = LogFields.empty()
+        defer overlay.destroy()
+        let mut index = 0
+        while let Some(entry) = inherited.entry_at(index) {
+            if fields.get(entry.key).is_none() {
+                assert(overlay.set(entry.key, entry.value))
+            }
+            index += 1
+        }
+        if let Some(current) = self.source.current() {
+            if current.trace_id != "" && fields.get("trace_id").is_none() {
+                let _ = overlay.set_if_absent("trace_id", LogValue.Text(current.trace_id))
+            }
+            if current.span_id != "" && fields.get("span_id").is_none() {
+                let _ = overlay.set_if_absent("span_id", LogValue.Text(current.span_id))
+            }
+        }
+        if let Some(request) = request_id().get() {
+            if fields.get("request_id").is_none() {
+                let _ = overlay.set_if_absent("request_id", LogValue.Text(request))
+            }
+        }
+        return self.layout.write_record(record.with_overlay(overlay), sink)
+    }
 }
 
 impl Logger {
@@ -60,11 +104,16 @@ impl Logger {
     // logger once after emission; the sink remains owned by its creator.
     pub fn create(filter: LogFilter, registry: CallsiteRegistry,
         layout: dyn LogLayout, sink: dyn LogSink) -> Logger {
+        let owned_stream: Option[QueuedStreamSink] = match sink.delivery() {
+            LogDelivery.Stream(writer) => Some(QueuedStreamSink.create_default(writer)),
+            _ => None,
+        }
         return Logger {
             filter: filter,
             registry: registry,
             layout: layout,
             sink: sink,
+            owned_stream: owned_stream,
             source: ScopedContextSource {},
         }
     }
@@ -75,6 +124,7 @@ impl Logger {
             registry: self.registry,
             layout: self.layout,
             sink: self.sink,
+            owned_stream: self.owned_stream,
             source: source,
         }
     }
@@ -89,31 +139,37 @@ impl Logger {
         return self.registry.lookup_count()
     }
 
-    // The caller has already passed `enabled`. Context is read exactly once,
-    // and explicit fields win over automatic correlation fields without
-    // mutating the caller's field storage.
+    // The caller has already passed `enabled`. Read context once for each
+    // admitted record. Explicit fields win without mutating caller storage.
     pub fn emit_enabled(mut self, level: LogLevel, callsite: Callsite,
-        message: String, mut fields: LogFields) -> Result[void, LoggerErr] {
+        message: String, fields: LogFields) -> Result[void, LoggerErr] {
         let Some(target) = self.registry.lookup(callsite) else { return Err(LoggerErr.UnknownCallsite) }
-        let mut overlay = LogFields.empty()
-        if let Some(current) = self.source.current() {
-            if current.trace_id != "" && fields.get("trace_id").is_none() {
-                let _ = overlay.set_inline("trace_id", LogValue.Text(current.trace_id))
-            }
-            if current.span_id != "" && fields.get("span_id").is_none() {
-                let _ = overlay.set_inline("span_id", LogValue.Text(current.span_id))
+        let record = LogRecord.create(level, target, callsite.id, message, fields)
+        let layout = ContextLayout { layout: self.layout, source: self.source }
+        let written = if let Some(queue) = self.owned_stream {
+            queue.write_record(layout, record)
+        } else {
+            match self.sink.delivery() {
+                LogDelivery.Queued(queue) => queue.write_record(layout, record),
+                _ => layout.write_record(record, self.sink),
             }
         }
-        let record = LogRecord.create(level, target, callsite.id, message, fields).with_overlay(overlay)
-        let result: Result[void, LoggerErr] = match self.layout.write_record(record, self.sink) {
+        let result: Result[void, LoggerErr] = match written {
             Ok(_) => Ok(void),
             Err(error) => Err(LoggerErr.Layout(error)),
         }
-        overlay.destroy()
         return result
     }
 
+    /// Run from the stream consumer. It may wait for the underlying writer.
+    pub fn drain_one(self) -> Result[bool, LogSinkErr] {
+        if let Some(queue) = self.owned_stream { return queue.drain_one() }
+        if let LogDelivery.Queued(queue) = self.sink.delivery() { return queue.drain_one() }
+        return Ok(false)
+    }
+
     pub fn destroy(self) -> void {
+        if let Some(queue) = self.owned_stream { queue.destroy() }
         let filter = self.filter
         let registry = self.registry
         filter.destroy()

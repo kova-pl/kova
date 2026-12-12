@@ -7,6 +7,8 @@ import host_frontend_cache
 import runtime_abi
 import hir_modal
 import snapshot_forms
+import kir_lines
+import kpir_reads
 import std.collections.{Vec}
 import rt_pkg_policy.{is_rt_package_name}
 
@@ -28,28 +30,6 @@ fn first_aggregate_type() -> i64 {
     return 19
 }
 
-fn primitive_kir_type(ty: i64) -> String {
-    if ty == 1 { return "str" }
-    if ty == 2 { return "bool" }
-    if ty == 3 { return "void" }
-    if ty == 4 { return "f64" }
-    if ty == 5 { return "opt:i64" }
-    if ty == 6 { return "i8" }
-    if ty == 7 { return "i16" }
-    if ty == 8 { return "i32" }
-    if ty == 9 { return "u8" }
-    if ty == 10 { return "u16" }
-    if ty == 11 { return "u32" }
-    if ty == 12 { return "u64" }
-    if ty == 13 { return "isize" }
-    if ty == 14 { return "usize" }
-    if ty == 15 { return "f32" }
-    if ty == 16 { return "char" }
-    if ty == 17 { return "i128" }
-    if ty == 18 { return "u128" }
-    return "i64"
-}
-
 fn is_integer_type(ty: i64) -> bool {
     return ty == 0 || (ty >= 6 && ty <= 14) || ty == 17 || ty == 18
 }
@@ -61,11 +41,6 @@ fn configured_pointer_width(st: CompilerState) -> i64 {
 
 fn configured_integer_bit_width(st: CompilerState, ty: i64) -> i64 {
     return integer_bit_width_for_target(ty, configured_pointer_width(st))
-}
-
-fn integer_bit_width(ty: i64) -> i64 {
-    if ty == 13 || ty == 14 { return unsafe { host_pointer_width() } }
-    return integer_bit_width_for_target(ty, 64)
 }
 
 fn integer_bit_width_for_target(ty: i64, pointer_width: i64) -> i64 {
@@ -91,6 +66,7 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
     if ty < first_aggregate_type() {
         return primitive_kir_type(ty)
     }
+    kpir_capture_layout(st, ty)
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 3 {
         return "enum:" + aggregate_name(st, ty)
@@ -201,8 +177,8 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
             append_type_names(st, out, args, 0, ", ")
             buf_push_str(out, "]")
         }
-    } else if kind == AGG_OPTION || kind == AGG_RESULT || kind == AGG_KEY {
-        let prefix = if kind == AGG_OPTION { "Option[" } else if kind == AGG_RESULT { "Result[" } else { "Key[" }
+    } else if kind == AGG_OPTION || kind == AGG_RESULT {
+        let prefix = if kind == AGG_OPTION { "Option[" } else { "Result[" }
         buf_push_str(out, prefix)
         append_type_name(st, out, type_component(st, ty, 0))
         if kind == AGG_RESULT {
@@ -236,7 +212,7 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
         if has_decl_flag(effects, 4) { buf_push_str(out, "@pure ") }
         if has_decl_flag(effects, 2) { buf_push_str(out, "@no_alloc ") }
         if has_decl_flag(effects, 1) { buf_push_str(out, "@no_suspend ") }
-        if c_function_pointer(st, ty) { buf_push_str(out, "extern \"c\" ") }
+        if c_function_pointer(st, ty) { buf_push_str(out, "extern \"C\" ") }
         buf_push_str(out, "fn(")
         append_type_names(st, out, member_types(st, ty), 2, ", ")
         buf_push_str(out, ") -> ")
@@ -310,7 +286,7 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     if expected < 0 || actual < 0 {
         return false
     }
-    if expected == actual || key_compatible(st, expected, actual) || function_compatible(st, expected, actual) ||
+    if expected == actual || function_compatible(st, expected, actual) ||
         pointer_compatible(st, expected, actual) || managed_ref_compatible(st, expected, actual) {
         return true
     }
@@ -324,6 +300,15 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     let qualifier = modal_wrapper_mismatch(st, expected, actual)
     if qualifier != HIR_REF_NONE {
         report_error_at(st, pos, modal_view_error(qualifier), "cannot use a read-only payload in " + site)
+        return false
+    }
+    if callable_type(st, expected) && callable_type(st, actual) &&
+        scoped_mut_cb_mask(st, expected) != scoped_mut_cb_mask(st, actual) {
+        if scoped_mut_cb_mask(st, expected) != 0 {
+            scoped_mut_callback_mismatch(st, pos)
+        } else {
+            scoped_mut_type_error(st, pos)
+        }
         return false
     }
     if same_function_shape(st, expected, actual) {
@@ -379,6 +364,7 @@ fn aggregate_kind(st: CompilerState, ty: i64) -> i64 {
 }
 
 fn member_names(st: CompilerState, ty: i64) -> i64 {
+    kpir_capture_layout(st, ty)
     return ivec_get(aggregate_entry(st, ty), 2)
 }
 
@@ -473,6 +459,12 @@ fn grow_structural_types(st: CompilerState, old: i64, capacity: i64) -> i64 {
 // The index only holds structural entries, whose kinds and components are
 // fixed once registered. The aggregate table still assigns IDs in registration order.
 fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
+    if let Some(arena) = st.contract_declaration_arena {
+        // Structural entries and their component rows are shared by later declarations.
+        let mut declaration = st
+        declaration.contract_declaration_arena = None
+        return with (mem: arena) { intern_type(declaration, pos, kind, copy_number_row(types)) }
+    }
     let mut slots = read_state_cell(st.structural_types)
     let mut capacity = ivec_len(slots)
     let mut slot = 0
@@ -623,11 +615,21 @@ fn function_type(st: CompilerState, pos: i64, params: i64, ret: i64, effects: i6
 fn function_value_type(st: CompilerState, id: i64) -> i64 {
     let flags: i64 = ivec_get(st.fn_flags, id)
     let mut effects: i64 = declared_effect_mask(flags)
-    let parameter = effect_parameter_index(st, id)
-    if parameter >= 0 {
-        effects = effects & function_effects(st, ivec_get(fn_param_types(st, id), parameter))
+    let mask = effect_parameter_index(st, id)
+    if mask != 0 {
+        let ptypes = fn_param_types(st, id)
+        let mut pi = 0
+        while pi < ivec_len(ptypes) && pi < 16 {
+            if effect_param_selected(mask, pi) {
+                effects = effects & function_effects(st, ivec_get(ptypes, pi))
+            }
+            pi += 1
+        }
     }
-    if is_extern_c(flags) { effects += 8 }
+    if is_extern_c(flags) {
+        if !modeled_non_io_foreign(st, id, flags) { effects = effects & ~4 }
+        effects += 8
+    }
     return function_type(st, ivec_get(st.fn_positions, id), fn_param_types(st, id),
         fn_ret(st, id), effects)
 }
@@ -636,6 +638,9 @@ fn same_function_shape(st: CompilerState, expected: i64, actual: i64) -> bool {
     if aggregate_kind(st, expected) != 12 || aggregate_kind(st, actual) != 12 {
         return false
     }
+    // Lowered pointer types do not encode the scoped borrow contract. Keep it
+    // in the shape so every compatibility path, including C adapters, checks it.
+    if scoped_mut_cb_mask(st, expected) != scoped_mut_cb_mask(st, actual) { return false }
     let destination: i64 = member_types(st, expected)
     let source: i64 = member_types(st, actual)
     if ivec_len(destination) != ivec_len(source) || ivec_get(destination, 0) != ivec_get(source, 0) {
@@ -680,33 +685,6 @@ fn function_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
         effect_superset(function_effects(st, actual), function_effects(st, expected))
 }
 
-fn key_type(st: CompilerState, pos: i64, payload: i64, id: i64) -> i64 {
-    if payload < 0 {
-        return payload
-    }
-    let components: i64 = ivec_new()
-    let _payload: i64 = ivec_push(components, payload)
-    let _id: i64 = ivec_push(components, id)
-    let ty: i64 = intern_type(st, pos, 11, components)
-    if id != 0 && !contains_number(st.context_key_types, ty) {
-        let _key: i64 = ivec_push(st.context_key_types, ty)
-    }
-    return ty
-}
-
-fn context_key_id(st: CompilerState, ty: i64) -> i64 {
-    if aggregate_kind(st, ty) == 11 {
-        return type_component(st, ty, 1)
-    }
-    return 0
-}
-
-fn key_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
-    return aggregate_kind(st, expected) == 11 && aggregate_kind(st, actual) == 11 &&
-        type_component(st, expected, 0) == type_component(st, actual, 0) &&
-        (context_key_id(st, expected) == 0 || context_key_id(st, actual) == 0)
-}
-
 fn qualified_name(owner: String, name: String) -> String {
     if str_eq(owner, "") {
         return name
@@ -732,6 +710,10 @@ fn type_contains_view(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 1, 0)
 }
 
+fn type_contains_slice_or_ref(st: CompilerState, ty: i64) -> bool {
+    return type_reaches(st, ty, 8, 0)
+}
+
 fn type_is_unique(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 2, 0)
 }
@@ -740,11 +722,32 @@ fn type_contains_string(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 5, 0)
 }
 
+// Containers expose integer handles, so pointer/view classification alone
+// cannot identify storage allocated by the ambient arena. Follow aggregates
+// as well, including generic wrappers, enums and recursive records.
+fn type_contains_arena_storage(st: CompilerState, ty: i64) -> bool {
+    return type_reaches(st, ty, 7, 0)
+}
+
+fn arena_storage_type(st: CompilerState, ty: i64) -> bool {
+    if !is_struct_type(st, ty) { return false }
+    let name = aggregate_base_name(st, ty)
+    let owner_package = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+    if str_eq(owner_package, "std.bytes") { return str_eq(name, "Bytes") }
+    if str_eq(owner_package, "std.collections.inline_vec") {
+        return str_eq(name, "IndexMap") || str_eq(name, "IndexSet")
+    }
+    return str_eq(owner_package, "std.collections") &&
+        (str_eq(name, "Vec") || str_eq(name, "HashMap") || str_eq(name, "HashSet") ||
+         str_eq(name, "Deque") || str_eq(name, "BoundedVec") || str_eq(name, "PriorityQueue") ||
+         str_eq(name, "MinHeap") || str_eq(name, "MaxHeap") || str_eq(name, "SlotMap") || str_eq(name, "TaggedSlotMap"))
+}
+
 // Aggregate members can still be filled in between queries. Reuse the marks
 // across traversals and give each traversal its own generation.
 fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool {
     if ty < first_aggregate_type() {
-        return ty == TY_STRING && (property == 3 || property == 5)
+        return ty == TY_STRING && (property == 3 || property == 5 || property == 7)
     }
     let generation = read_state_cell(st.type_reach_generation) + 1
     write_state_cell(st.type_reach_generation, generation)
@@ -773,23 +776,27 @@ fn mark_type_reached(marks: i64, slot: i64, generation: i64) {
 // equality follow by-value components.
 fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64) -> bool {
     let first = first_aggregate_type()
-    if ty < first { return ty == TY_STRING && (property == 3 || property == 5) }
+    if ty < first { return ty == TY_STRING && (property == 3 || property == 5 || property == 7) }
     let slot = ty - first
     let entry = ivec_get(st.aggregates, slot)
     if entry == 0 { return false }
     let kind = ivec_get(entry, 1)
     let types = ivec_get(entry, 3)
+    if property == 7 && arena_storage_type(st, ty) { return true }
     if property == 1 && (kind == 1 || kind == 2) && has_decl_flag(ivec_get(entry, 7), 8) {
         return true
     }
     if property == 2 && kind >= 1 && kind <= 3 && has_decl_flag(ivec_get(entry, 7), 4) {
         return true
     }
-    if property == 3 && (kind == 9 || kind == 18) { return true }
+    if property == 3 && (kind == AGG_REF || kind == AGG_SLICE || kind == AGG_DYN || kind == AGG_RAW_POINTER) {
+        return true
+    }
+    if property == 8 && (kind == AGG_REF || kind == AGG_SLICE) { return true }
     if property == 4 && (kind == 10 || ((kind == 1 || kind == 2) && is_arena_manager(st, ty))) {
         return true
     }
-    if (property == 3 || property == 6) && kind == 12 && !has_decl_flag(ivec_get(types, 1), 8) {
+    if (property == 3 || property == 6 || property == 7) && kind == 12 && !has_decl_flag(ivec_get(types, 1), 8) {
         return true
     }
     if kind >= 7 && kind != 17 && kind != 20 && kind != 22 && !(kind == 9 && property == 1) {
@@ -875,7 +882,7 @@ fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
     // not become assignable merely because their sentinel values match.
     if expected == TY_ERROR || actual == TY_ERROR { return true }
     if expected < 0 || actual < 0 { return false }
-    return expected == actual || key_compatible(st, expected, actual) ||
+    return expected == actual ||
         function_compatible(st, expected, actual) || pointer_compatible(st, expected, actual) ||
         managed_ref_compatible(st, expected, actual) || error_member_index(st, expected, actual) >= 0
 }
@@ -922,6 +929,12 @@ fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site:
         return value
     }
     if aggregate_kind(st, expected) == 8 && expected != actual && actual >= 0 {
+        if is_bind_local_kir(st, value) {
+            report_error_at(st, pos, "E0930",
+                "[HIR_VOM_DYN_FORBIDDEN] read-only `bind[T]` virtual object cannot be coerced into dynamic dispatch `" +
+                type_name(st, expected) + "`; repair: materialize a concrete struct value first")
+            return value
+        }
         return coerce_dyn(st, pos, expected, actual, value)
     }
     let member: i64 = error_member_index(st, expected, actual)
@@ -962,7 +975,10 @@ fn end_capture(st: CompilerState, previous: i64) -> String {
 
 fn emit_statements(st: CompilerState, statements: String) {
     record_snapshot_body_chunk(st, statements)
-    buf_push_str(read_state_cell(st.kir_buf), statements)
+    let buffer = read_state_cell(st.kir_buf)
+    if buffer == 0 {
+        if let Some(lines) = st.kir_check_lines { kir_append_lines(lines, statements, false) }
+    } else { buf_push_str(buffer, statements) }
 }
 
 fn new_temporary(st: CompilerState) -> String {
@@ -976,12 +992,13 @@ fn temporary_value(st: CompilerState, ty: i64, value: String) -> String {
         return value
     }
     if ty == 3 {
-        emit_stmt(st, "EXPR", "expr", " " + value)
+        hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
         return "(void)"
     }
     let name: String = new_temporary(st)
-    emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + value)
+    let kind = ty_to_kir(st, ty)
+    hir_frontend_statement(st, "LET", "let", " " + name + " " + kind + " " + value, name, kind, "", "", value)
     let temporary = "(var " + name + ")"
     remember_island_value(st, temporary, island_value_origin(st, ty, value))
-    return temporary
+    return hir_frontend_record(st, temporary, ty, HirFrontendValue.Binding(name))
 }

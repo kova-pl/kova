@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_wasm.h"
+#include "log_export.h"
 
 #define WASI_IMPORT(module, name) __attribute__((import_module(module), import_name(name)))
 
@@ -165,6 +166,83 @@ static void print_text(const char* text, bool newline) {
 void keel_println(const char* text) { print_text(text, true); }
 void keel_print_str(const char* text) { print_text(text, false); }
 void keel_print_bool(bool value) { keel_println(value ? "true" : "false"); }
+
+static char* log_quote_text(char* out, const keel_obs_log_text_t* text) {
+    static const char hex[] = "0123456789abcdef";
+    *out++ = '"';
+    for (size_t i = 0; i < text->len && i < sizeof(text->bytes); ++i) {
+        const uint8_t byte = text->bytes[i];
+        if (byte < 32 || byte == 127) {
+            *out++ = '\\';
+            *out++ = 'x';
+            *out++ = hex[byte >> 4];
+            *out++ = hex[byte & 15];
+        } else {
+            if (byte == '"' || byte == '\\') *out++ = '\\';
+            *out++ = (char)byte;
+        }
+    }
+    if (text->truncated) {
+        memcpy(out, "...", 3);
+        out += 3;
+    }
+    *out++ = '"';
+    return out;
+}
+
+static char* log_write_unsigned(char* out, uint64_t number) {
+    char digits[20];
+    size_t i = sizeof(digits);
+    do {
+        digits[--i] = (char)('0' + number % 10);
+        number /= 10;
+    } while (number);
+    const size_t len = sizeof(digits) - i;
+    memcpy(out, digits + i, len);
+    return out + len;
+}
+
+void keel_obs_log_wasi_write(keel_obs_log_record_t record) {
+    enum {
+        field_capacity = sizeof(record.fields) / sizeof(record.fields[0]),
+        quoted_text_capacity = 4 * sizeof(record.message.bytes) + 5,
+    };
+    const unsigned severity = record.anchor.severity < 4 ? record.anchor.severity : 3;
+    // Prefix, message, each escaped key/value pair with a space and '=', and newline.
+    char line[4 + sizeof(record.message.bytes) + field_capacity * (2 * quoted_text_capacity + 2) + 1];
+    memcpy(line, "[?] ", 4);
+    line[1] = "DIWE"[severity];
+    char* out = line + 4;
+    for (size_t i = 0; i < record.message.len && i < sizeof(record.message.bytes); ++i) {
+        const uint8_t byte = record.message.bytes[i];
+        *out++ = byte < 32 ? ' ' : (char)byte;
+    }
+    for (size_t i = 0; i < record.field_count && i < field_capacity; ++i) {
+        const keel_obs_log_field_t* field = &record.fields[i];
+        *out++ = ' ';
+        if (field->key_id) out = log_write_unsigned(out, field->key_id);
+        else out = log_quote_text(out, &field->key);
+        *out++ = '=';
+        if (field->kind == 1) {
+            uint64_t magnitude = (uint64_t)field->number;
+            if (field->number < 0) {
+                *out++ = '-';
+                magnitude = 0 - magnitude;
+            }
+            out = log_write_unsigned(out, magnitude);
+        } else if (field->kind == 2) {
+            const size_t len = field->number ? 4 : 5;
+            memcpy(out, field->number ? "true" : "false", len);
+            out += len;
+        } else {
+            out = log_quote_text(out, &field->text);
+        }
+    }
+    *out++ = '\n';
+    const uint32_t stream = wasi_get_stdout();
+    write_stdout(stream, line, (size_t)(out - line));
+    wasi_drop_stdout(stream);
+}
 
 void keel_print_i64(int64_t value) {
     const int64_t buffer = keel_buf_new();

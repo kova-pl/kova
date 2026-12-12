@@ -51,9 +51,9 @@ pub fn hws_size_trace_owners(raw: String, digest: String) -> Result[HwsSizeOwner
 fn hws_read_bytes(path: String) -> Result[Bytes, String] {
     let real = hps_real(path)
     if real == "" { return Err("cannot read `" + path + "`") }
-    let fs = BuildCacheFs.open(path_dirname(real)) catch { return Err("cannot read `" + path + "`") }
+    let fs = BuildCacheFs.open(host_path_dirname(real)) catch { return Err("cannot read `" + path + "`") }
     defer fs.destroy()
-    let bytes = fs.read_bytes(path_basename(real), HWS_LIMIT) catch { return Err("cannot read `" + path + "`") }
+    let bytes = fs.read_bytes(host_path_basename(real), HWS_LIMIT) catch { return Err("cannot read `" + path + "`") }
     return Ok(bytes)
 }
 
@@ -63,15 +63,15 @@ fn hws_size_layer(package: String, leaf: bool) -> String {
 
 fn hws_chunk_stem(path: String) -> String {
     let stem = path_stem(path)
-    let dot = stem.len - 17
-    if dot >= 0 && build_text_at(stem, dot) == 46 && hws_fingerprint(build_text_slice(stem, dot + 1, stem.len)) {
+    let dot = stem.len() - 17
+    if dot >= 0 && build_text_at(stem, dot) == 46 && hws_fingerprint(build_text_slice(stem, dot + 1, stem.len())) {
         return build_text_slice(stem, 0, dot)
     }
     return stem
 }
 
 fn hws_inferred_package(stem: String) -> String {
-    let name = if build_text_starts(stem, "chunk_") { build_text_slice(stem, 6, stem.len) } else { stem }
+    let name = if build_text_starts(stem, "chunk_") { build_text_slice(stem, 6, stem.len()) } else { stem }
     for standard in WASM_STD_PACKAGES {
         if replace_all(standard, ".", "_") == name { return standard }
     }
@@ -80,9 +80,9 @@ fn hws_inferred_package(stem: String) -> String {
 
 fn hws_local_url(url: String) -> Option[String] {
     if build_text_starts(url, "/") || hps_absolute_path(hps_path(url)) { return None }
-    if url.len > 0 && hws_alpha(build_text_at(url, 0)) {
+    if url.len() > 0 && hws_alpha(build_text_at(url, 0)) {
         let mut i = 1
-        while i < url.len {
+        while i < url.len() {
             let c = build_text_at(url, i)
             if c == 58 { return None }
             if !hws_alpha(c) && !hws_digit(c) && c != 43 && c != 45 && c != 46 { break }
@@ -122,13 +122,13 @@ fn hws_map_chunks(path: String, chunks: Vec[HwsSizeChunk], external: Vec[String]
     defer files.destroy()
     for item in imports {
         let id = item.key
-        let mut end = id.len - 1
+        let mut end = id.len() - 1
         while end >= 0 && build_text_at(id, end) != 64 { end -= 1 }
         if !build_text_starts(id, "keel:") || end <= 5 { return Err("invalid Keel import map logical ID: " + id) }
         let package = build_text_slice(id, 5, end)
         let url = hps_json_string(item.value) ?? { "" }
         let local = hws_local_url(url) ?? { hpb_unique(external, url); continue }
-        if !build_text_ends(local, ".wasm") || path_basename(local) == ".wasm" { return Err("invalid local WASM chunk URL: " + url) }
+        if !build_text_ends(local, ".wasm") || host_path_basename(local) == ".wasm" { return Err("invalid local WASM chunk URL: " + url) }
         if files.insert(local, true).is_some() { return Err("duplicate local WASM chunk URL: " + url) }
         let leaf = id == entry || hws_chunk_stem(local) == "chunk_" + replace_all(package, ".", "_")
         chunks.push(HwsSizeChunk { path: url, package: package, id: id, layer: hws_size_layer(package, leaf), initial: hpb_contains(initial, id) })
@@ -159,7 +159,7 @@ fn hws_rank_functions(chunk: HwsSizeChunk, module: HwsBinarySizes, owners: Optio
     for body in module.functions {
         let mut package = chunk.package
         if let Some(metadata) = owners {
-            let suffix = find_byte_offset(body.name, ".sl", 0) ?? { body.name.len }
+            let suffix = find_byte_offset(body.name, ".sl", 0) ?? { body.name.len() }
             let owner = metadata.owners.get(body.name) ?? { metadata.owners.get(build_text_slice(body.name, 0, suffix)) ?? { "" } }
             package = if owner == "" { "<unattributed>" } else { owner }
             if owner != "" {
@@ -178,7 +178,7 @@ fn hws_rank_functions(chunk: HwsSizeChunk, module: HwsBinarySizes, owners: Optio
 }
 
 fn hws_size_pad(value: String, width: i64, left: bool) -> String {
-    let space = build_text_slice("                            ", 0, width - value.len)
+    let space = build_text_slice("                            ", 0, width - value.len())
     return if left { space + value } else { value + space }
 }
 
@@ -191,7 +191,7 @@ fn hws_human_table(title: String, counts: HashMap[String, i64]) -> String {
     buf_push_str(out, "\n" + hws_size_pad(title, 28, false) + hws_size_pad("Raw bytes", 12, true) + "\n")
     for name in names {
         let quoted = hws_quote(name)
-        let text = build_text_slice(quoted, 1, quoted.len - 1)
+        let text = build_text_slice(quoted, 1, quoted.len() - 1)
         buf_push_str(out, hws_size_pad(text, 28, false) + hws_size_pad(i64_text(counts.get(name) ?? { 0 }), 12, true) + "\n")
     }
     return buf_as_str(out) + ""
@@ -200,9 +200,9 @@ fn hws_human_table(title: String, counts: HashMap[String, i64]) -> String {
 pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: i64,
     gzip: Option[fn(Bytes) -> Option[i64]]) -> Result[String, String] {
     let directory = hps_is_dir(input)
-    let standalone = !directory && build_text_ends(input, ".wasm") && path_basename(input) != ".wasm"
-    let root = if directory { hps_canonical(input) } else { path_dirname(hps_absolute(input)) }
-    let map = if directory { path_join(root, "importmap.json") } else { input }
+    let standalone = !directory && build_text_ends(input, ".wasm") && host_path_basename(input) != ".wasm"
+    let root = if directory { hps_canonical(input) } else { host_path_dirname(hps_absolute(input)) }
+    let map = if directory { host_path_join(root, "importmap.json") } else { input }
     let mapped = !standalone && (!directory || hps_regular(map))
     let chunks = Vec[HwsSizeChunk].new()
     let external = Vec[String].new()
@@ -212,11 +212,11 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
     else {
         let names = if standalone { Vec[String].new() } else { try hpb_list(root) }
         defer names.destroy()
-        if standalone { names.push(path_basename(hps_path(input))) }
+        if standalone { names.push(host_path_basename(hps_path(input))) }
         let wasm = Vec[String].new()
         defer wasm.destroy()
         for name in names {
-            if build_text_ends(name, ".wasm") && name != ".wasm" && hpb_is_file(path_join(root, name)) { wasm.push(name) }
+            if build_text_ends(name, ".wasm") && name != ".wasm" && hpb_is_file(host_path_join(root, name)) { wasm.push(name) }
         }
         if wasm.is_empty() { return Err("no WASM artifacts in " + input) }
         for name in wasm {
@@ -230,9 +230,9 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
     }
     let monolithic = !mapped && chunks.len() == 1
     let mut symbols = requested_symbols
-    if symbols == "" && hpb_is_file(path_join(root, "wasm-trace-symbols.json")) { symbols = path_join(root, "wasm-trace-symbols.json") }
+    if symbols == "" && hpb_is_file(host_path_join(root, "wasm-trace-symbols.json")) { symbols = host_path_join(root, "wasm-trace-symbols.json") }
     if symbols == "" && monolithic {
-        let sidecar = path_join(root, chunks.index_get(0).path + ".symbols.json")
+        let sidecar = host_path_join(root, chunks.index_get(0).path + ".symbols.json")
         if hpb_is_file(sidecar) { symbols = sidecar }
     }
     let symbol_text = if symbols == "" { "" } else { try hws_read(symbols) }
@@ -253,7 +253,7 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
     for row in chunks {
         let mut chunk = row
         let local = hws_local_url(chunk.path) ?? { return Err("invalid local WASM chunk URL: " + chunk.path) }
-        let path = path_join(root, local)
+        let path = host_path_join(root, local)
         let bytes = try hws_read_bytes(path)
         defer bytes.destroy()
         let module = hws_parse_binary_sizes(bytes) catch reason { return Err(path + ": " + reason) }
@@ -319,7 +319,7 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
             let package = hws_quote(row.package)
             let function = hws_quote(row.function.name)
             buf_push_str(out, hws_size_pad(i64_text(row.function.raw_bytes), 12, true) + "  " +
-                build_text_slice(package, 1, package.len - 1) + " / " + build_text_slice(function, 1, function.len - 1) + "\n")
+                build_text_slice(package, 1, package.len() - 1) + " / " + build_text_slice(function, 1, function.len() - 1) + "\n")
         }
     }
     return Ok(buf_as_str(out) + "")
@@ -328,20 +328,20 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
 pub fn hws_standard_source(root: String, name: String) -> Result[String, String] {
     if root == "" || !hws_is_standard(name) { return Err("invalid WASM standard package or std root") }
     let relative = if name == HWS_STD_CORE { "internal/rt" }
-        else { replace_all(build_text_slice(name, 4, name.len), ".", "/") }
-    let nested = relative + "/" + path_basename(relative)
+        else { replace_all(build_text_slice(name, 4, name.len()), ".", "/") }
+    let nested = relative + "/" + host_path_basename(relative)
     for extension in [".kova"] {
         for stem in [nested, relative] {
-            let path = path_join(root, stem + extension)
+            let path = host_path_join(root, stem + extension)
             if hpb_is_file(path) && !hpb_std_reference_file(path) { return Ok(path) }
         }
     }
-    return Ok(path_join(root, nested + ".kova"))
+    return Ok(host_path_join(root, nested + ".kova"))
 }
 
 pub fn hws_helper_pack(name: String) -> String {
     if name == "std.bytes" || name == "std.collections" || name == "std.err" || name == "std.json" {
-        return build_text_slice(name, 4, name.len)
+        return build_text_slice(name, 4, name.len())
     }
     return ""
 }
@@ -352,22 +352,24 @@ pub fn hws_gc_method(name: String) -> bool {
 
 pub fn hws_stage1_package_function(name: String) -> bool {
     let mut symbol = name
-    if build_text_starts(name, "$method.") { symbol = build_text_slice(name, 8, name.len) }
-    else if build_text_starts(name, "$impl.") { symbol = build_text_slice(name, 6, name.len) }
+    if build_text_starts(name, "$method.") { symbol = build_text_slice(name, 8, name.len()) }
+    else if build_text_starts(name, "$impl.") { symbol = build_text_slice(name, 6, name.len()) }
     else if build_text_starts(name, "$") { return false }
     let suffix = find_byte_offset(symbol, "$", 0) ?? { return true }
-    let role = build_text_slice(symbol, suffix, symbol.len)
+    let role = build_text_slice(symbol, suffix, symbol.len())
     return role == "$place" || role == "$mut"
 }
 
 pub struct HwsBaseInputs {
-    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String], pub std_root: String,
+    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String],
+    pub math: String, pub std_root: String,
 }
 
-fn hws_archive(name: String, compiler_dir: String, runtime_dir: String) -> String {
-    for dir in [compiler_dir, path_join(path_dirname(compiler_dir), "lib"), runtime_dir] {
+fn hws_archive(name: String, arch: String, compiler_dir: String, runtime_dir: String) -> String {
+    let lib = host_path_join(host_path_dirname(compiler_dir), "lib")
+    for dir in [host_path_join(lib, arch), compiler_dir, lib, runtime_dir] {
         if dir != "" {
-            let path = path_join(dir, name)
+            let path = host_path_join(dir, name)
             if hpb_is_file(path) { return path }
         }
     }
@@ -384,27 +386,36 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     let arch = if build_text_starts(target, "wasm32-") { "wasm32" } else if build_text_starts(target, "wasm64-") { "wasm64" } else { "" }
     let missing = "missing WASM runtime archive for " + target
     if arch == "" { return Err(missing) }
-    let compiler_dir = path_dirname(hps_path(compiler))
-    let micro = hws_archive("libkeel_rt_micro_" + arch + "_pic.a", compiler_dir, runtime_dir)
-    let modular = micro != ""
-    let core = if modular { micro } else { hws_archive("libkeel_rt_core_" + arch + ".a", compiler_dir, runtime_dir) }
-    if core == "" { return Err(missing) }
+    let compiler_dir = host_path_dirname(hps_path(compiler))
+    let micro = hws_archive("libkeel_rt_micro_" + arch + "_pic.a", arch, compiler_dir, runtime_dir)
+    // Compiler builtins and portable math/crypto are linked on demand by each chunk.
+    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", arch, compiler_dir, runtime_dir)
+    let required = ["gc", "collections", "bytes", "err", "json", "debug", "task"]
     let packages = HashMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.destroy() } }
-    let mut material = "keel-wasm-abi.v11\n" + target + "\n" +
-        (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    let mut modular = micro != "" && math != ""
     if modular {
-        for name in ["gc", "collections", "bytes", "err", "json", "debug"] {
-            let archive = hws_archive("libkeel_rt_" + name + "_" + arch + "_pic.a", compiler_dir, runtime_dir)
-            if archive != "" {
-                material = material + name + (try hws_file_digest(archive))
-                packages.insert(name, archive)
-            }
+        for name in required {
+            let archive = hws_archive("libkeel_rt_" + name + "_" + arch + "_pic.a", arch, compiler_dir, runtime_dir)
+            if archive == "" { modular = false; break }
+            packages.insert(name, archive)
         }
     }
+    if !modular { packages.clear() }
+    let core = if modular { micro } else { hws_archive("libkeel_rt_core_" + arch + ".a", arch, compiler_dir, runtime_dir) }
+    if core == "" { return Err(missing) }
+    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
+        (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    for name in required {
+        if let Some(archive) = packages.get(name) {
+            material = material + name + (try hws_file_digest(archive))
+        }
+    }
+    if math != "" { material = material + "math" + (try hws_file_digest(math)) }
     complete = true
-    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages, std_root: host_std_root() })
+    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages,
+        math: math, std_root: host_std_root() })
 }
 
 fn hws_runtime_package(base: HwsBaseInputs, name: String) -> HwsPackage {
@@ -422,18 +433,18 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     visiting.insert(name, true)
     defer { let _removed = visiting.remove(name) }
     let primary = try hws_standard_source(base.std_root, name)
-    let dir = path_dirname(primary)
+    let dir = host_path_dirname(primary)
     let files = Vec[String].new()
     defer files.destroy()
     let relative = if name == HWS_STD_CORE { "internal/rt" }
-        else { replace_all(build_text_slice(name, 4, name.len), ".", "/") }
-    if dir == path_join(base.std_root, relative) { try hps_list_names(dir, files) }
-    else { files.push(path_basename(primary)) }
+        else { replace_all(build_text_slice(name, 4, name.len()), ".", "/") }
+    if dir == host_path_join(base.std_root, relative) { try hps_list_names(dir, files) }
+    else { files.push(host_path_basename(primary)) }
     let mut package = hws_new_package(name)
     let mut complete = false
     defer { if !complete { hws_destroy_package(package) } }
     for file in files {
-        let path = path_join(dir, file)
+        let path = host_path_join(dir, file)
         if !driver_source_file(file) || !hpb_is_file(path) { continue }
         let text = try hws_read(path)
         if build_text_ends(file, ".kova") && hpb_std_reference(text) { continue }
@@ -443,7 +454,7 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
         for line in lines {
             if !build_text_starts(line, "import std.") { continue }
             let mut end = 7
-            while end < line.len {
+            while end < line.len() {
                 let c = build_text_at(line, end)
                 if c == 32 || c == 123 || c == 9 { break }
                 end += 1
@@ -459,6 +470,10 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     for dep in package.eager_imports {
         try hws_standard_package(base, dep, packages, visiting)
         if let Some(provider) = packages.get(dep) { fingerprints.push(provider.semantic_fingerprint) }
+    }
+    if name == "std.mem" && base.packages.contains("gc") {
+        package.eager_imports.push("keel_rt_gc")
+        fingerprints.push(blake3_hex(base.abi + "keel_rt_gc"))
     }
     package.semantic_fingerprint = hws_chunk_key(base.abi, HWS_SIZE_OPT, package.sources, fingerprints)
     packages.insert(name, package)
@@ -491,6 +506,7 @@ pub struct HwsTraceRequest {
     pub symbols: HwsTraceSymbols, pub scratch: String, pub baseline: String,
 }
 pub struct HwsBackend {
+    gc_queue: Option[HostCacheGcQueue] = None,
     pub runtime_dir: String,
     pub verify_sources: Option[fn(HwsVerifyRequest) -> String],
     pub infer_chunk_abi: Option[fn(HwsBuildRequest, HwsChunkPlan) -> Result[HwsAbiEvidence, String]],
@@ -546,7 +562,7 @@ pub fn hws_apply_chunk_abi(mut plan: HwsChunkPlan, evidence: HwsAbiEvidence) -> 
         chunk.key = hws_chunk_key(plan.abi, plan.opt, abi, fingerprints)
         let dot = find_byte_offset(chunk.url, ".", 0) ?? { return Err("invalid WASM chunk URL " + chunk.url) }
         chunk.url = build_text_slice(chunk.url, 0, dot + 1) + hws_short(chunk.key) +
-            build_text_slice(chunk.url, dot + 17, chunk.url.len)
+            build_text_slice(chunk.url, dot + 17, chunk.url.len())
         plan.chunks.index_set(i - 1, chunk)
     }
     return Ok(void)
@@ -563,7 +579,7 @@ fn hws_package_name(path: String, declared: String) -> String {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     let mut i = 0
-    while i < stem.len {
+    while i < stem.len() {
         let byte = build_text_at(stem, i)
         buf_push_byte(out, if hws_alpha(byte) || hws_digit(byte) || byte == 95 { byte } else { 95 })
         i += 1
@@ -581,6 +597,14 @@ fn hws_trace_relative(root: String, path: String) -> String {
     return if hws_project_source(relative) { relative } else { "" }
 }
 
+fn hws_uses_island_abi(kir: String) -> bool {
+    for prefix in ["keel_island_", "keel_foreign_borrow_", "keel_mem_island_",
+                   "keel_mem_gc_import", "keel_mem_gc_release_imports", "kova_external_buffer_"] {
+        if contains(kir, "\nEXT " + prefix) { return true }
+    }
+    return false
+}
+
 fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: HwsTraceSymbols,
     packages: HashMap[String, HwsPackage], owners: HashMap[String, String]) -> Result[String, String] {
     let bad = "cannot resolve Stage-1 WASM package graph"
@@ -590,7 +614,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     defer files.destroy()
     if files.is_empty() { return Err(bad) }
     let input = hps_canonical(request.input)
-    let dir = path_dirname(input)
+    let dir = host_path_dirname(input)
     let visiting = HashMap[String, bool].new()
     defer visiting.destroy()
     try hws_standard_package(base, HWS_STD_CORE, packages, visiting)
@@ -604,7 +628,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
         if hws_is_standard(name) { try hws_standard_package(base, name, packages, visiting) }
         if !packages.contains(name) { packages.insert(name, hws_new_package(name)) }
         let Some(package) = packages.get(name) else { return Err(bad) }
-        let file = path_basename(path)
+        let file = host_path_basename(path)
         if hws_is_standard(name) {
             let mut bundled = false
             for source in package.sources {
@@ -646,6 +670,10 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     let packs = Vec[String].new()
     defer packs.destroy()
     if base.packages.contains("debug") && request.wasm_debug { hpb_unique(packs, "keel_rt_debug") }
+    if base.packages.contains("task") && packages.contains("std.task") { hpb_unique(packs, "keel_rt_task") }
+    if base.packages.contains("gc") && (packages.contains("std.mem") || hws_uses_island_abi(request.kir)) {
+        hpb_unique(packs, "keel_rt_gc")
+    }
     if hws_get(snapshot, "references") != "" {
         let refs = try hws_items(hws_get(snapshot, "references"))
         defer refs.destroy()
@@ -675,17 +703,18 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     defer names.destroy()
     for line in lines {
         if !build_text_starts(line, "; @wasm-package ") { continue }
-        let rest = build_text_slice(line, 16, line.len)
+        let rest = build_text_slice(line, 16, line.len())
         let space = find_byte_offset(rest, " ", 0) ?? { continue }
-        contracts.insert(build_text_slice(rest, 0, space), build_text_slice(rest, space + 1, rest.len))
+        contracts.insert(build_text_slice(rest, 0, space), build_text_slice(rest, space + 1, rest.len()))
     }
     for name in names {
         if hws_is_base(name) { continue }
         let Some(existing) = packages.get(name) else { continue }
         let mut package = existing
-        hws_set_field(package.sources, "@frontend", "stage1.v2", false)
+        hws_set_field(package.sources, "@frontend", "stage1.v3", false)
         if request.wasm_debug { hws_set_field(package.sources, "@wasm-debug", "1", false) }
         for pack in packs { package.eager_imports.push(pack) }
+        if name == "std.crypto" && base.math == "" { return Err("missing WASM archive for " + name) }
         package.semantic_fingerprint = if let Some(hash) = contracts.get(name) {
             blake3_hex(base.abi + hash)
         } else { hws_chunk_key(base.abi, 0, package.sources, empty) }
@@ -721,11 +750,11 @@ pub fn hws_populate_trace_layout(mut symbols: HwsTraceSymbols, plan: HwsChunkPla
 }
 
 fn hws_write_bytes(path: String, bytes: Bytes) -> Result[void, String] {
-    let parent = path_dirname(path)
+    let parent = host_path_dirname(path)
     if !hps_create_directory(parent) { return Err("cannot write `" + path + "`") }
     let fs = BuildCacheFs.open(hps_canonical(parent)) catch { return Err("cannot write `" + path + "`") }
     defer fs.destroy()
-    let file = path_basename(path)
+    let file = host_path_basename(path)
     if fs.is_file(file) {
         if let Ok(existing) = fs.read_bytes(file, bytes.len()) {
             defer existing.destroy()
@@ -735,11 +764,12 @@ fn hws_write_bytes(path: String, bytes: Bytes) -> Result[void, String] {
     return fs.write_bytes_atomic(file, bytes)
 }
 
-fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String]) -> Result[Bytes, String] {
+fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String],
+    queue: Option[HostCacheGcQueue]) -> Result[Bytes, String] {
     let name = request.chunk.package.name
     let cached = try hac_cached_wasm_chunk(hac_cache_layout(root), HacWasmChunk { name: name, key: request.chunk.key },
         HacCacheLock { acquire: hac_lock_file, release: hac_unlock_file },
-        |_chunk: HacWasmChunk| { return linker(request) })
+        |_chunk: HacWasmChunk| { return linker(request) }, queue)
     if unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } != "" {
         let _written = stage1_stderr("[wasm-cache] " + (if cached.hit { "hit " } else { "miss " }) + name + "\n")
     }
@@ -757,37 +787,38 @@ fn hws_static_row(chunk: HwsChunk, bytes: Bytes) -> Result[String, String] {
 fn hws_local_cache(root: String) -> String {
     let configured = hpb_env("LOCAL_CACHE_DIR")
     if configured != "" { return configured }
-    return path_join(root, ".kova-cache")
+    return host_path_join(root, ".kova-cache")
 }
 
 fn hws_output_dir(root: String) -> String {
-    return path_join(root, "kova-out/wasm")
+    return host_path_join(root, "kova-out/wasm")
 }
 
 fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunkPlan, destination: String,
     scratch: String, pack: bool, backend: HwsBackend) -> Result[void, String] {
     let link = backend.link_chunk ?? { return Err("WASM per-package linker is unavailable") }
     let global_cache = build_cas_global_root("", host_os())
-    let local = path_join(hws_local_cache(request.root), "wasm")
+    let local = host_path_join(hws_local_cache(request.root), "wasm")
     let static_rows = Vec[HpsJsonField].new()
     defer static_rows.destroy()
     for name in plan.order {
         let chunk = hws_chunk(plan, name)
         if chunk.external { continue }
         let cache = if chunk.layer == 3 { local } else { global_cache }
-        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch }, link)
+        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch },
+            link, backend.gc_queue)
         defer bytes.destroy()
-        hws_write_bytes(path_join(destination, chunk.url), bytes) catch {
+        hws_write_bytes(host_path_join(destination, chunk.url), bytes) catch {
             return Err("cannot materialize WASM chunk `" + chunk.url + "`")
         }
         if pack { static_rows.push(hws_field(name, try hws_static_row(chunk, bytes))) }
     }
     if request.manifest == "" {
         for file in ["keel-loader.mjs", "keel-wasm-host.mjs"] {
-            let source = path_join(host_source_root(), "std/wasm/loader/" + file)
+            let source = host_path_join(host_source_root(), "std/wasm/loader/" + file)
             let bytes = try hws_read_bytes(source)
             defer bytes.destroy()
-            hws_write_bytes(path_join(destination, file), bytes) catch { return Err("cannot write WASM loader file `" + file + "`") }
+            hws_write_bytes(host_path_join(destination, file), bytes) catch { return Err("cannot write WASM loader file `" + file + "`") }
         }
     }
     if pack {
@@ -795,8 +826,8 @@ fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunk
         let raw = "{\"schema\":\"keel.wasm-static-manifest.v1\",\"target\":" + hws_quote(base.target) +
             ",\"abi_fingerprint\":" + hws_quote(base.abi) + ",\"base_url\":" + hws_quote(request.base_url) +
             ",\"packages\":" + hws_object(static_rows) + "}\n"
-        if !hps_atomic_write(path_join(destination, "keel-base-manifest.json"), raw) { return Err("cannot write keel-base-manifest.json") }
-    } else if !hps_atomic_write(path_join(destination, "importmap.json"), hws_importmap_json(plan)) {
+        if !hps_atomic_write(host_path_join(destination, "keel-base-manifest.json"), raw) { return Err("cannot write keel-base-manifest.json") }
+    } else if !hps_atomic_write(host_path_join(destination, "importmap.json"), hws_importmap_json(plan)) {
         return Err("cannot write WASM importmap.json")
     }
     return Ok(void)
@@ -814,7 +845,7 @@ fn hws_measure_layout(symbols: HwsTraceSymbols, plan: HwsChunkPlan, directory: S
     let mut i = 0
     while i < symbols.packages.len() {
         let mut package = symbols.packages.index_get(i)
-        let path = path_join(directory, hws_chunk(plan, package.name).url)
+        let path = host_path_join(directory, hws_chunk(plan, package.name).url)
         let bytes = try hws_read_bytes(path)
         defer bytes.destroy()
         package.raw_bytes = bytes.len()
@@ -822,8 +853,8 @@ fn hws_measure_layout(symbols: HwsTraceSymbols, plan: HwsChunkPlan, directory: S
         let _updated = symbols.packages.set(i, package)
         i += 1
     }
-    let a = try hws_measure_path(path_join(directory, "keel-loader.mjs"), gzip)
-    let b = try hws_measure_path(path_join(directory, "keel-wasm-host.mjs"), gzip)
+    let a = try hws_measure_path(host_path_join(directory, "keel-loader.mjs"), gzip)
+    let b = try hws_measure_path(host_path_join(directory, "keel-wasm-host.mjs"), gzip)
     if let Some(loader) = a {
         if let Some(host) = b { return Ok(Some(try hws_add_bytes(loader, host))) }
     }
@@ -833,9 +864,9 @@ fn hws_measure_layout(symbols: HwsTraceSymbols, plan: HwsChunkPlan, directory: S
 fn hws_build_trace(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunkPlan,
     mut symbols: HwsTraceSymbols, scratch: String, backend: HwsBackend) -> Result[i64, String] {
     let link = backend.link_trace ?? { return Err("WASM trace instrumentation backend is unavailable") }
-    let baseline = path_join(scratch, "baseline.wasm")
+    let baseline = host_path_join(scratch, "baseline.wasm")
     if request.target == HWS_TARGET && request.libraries == "" {
-        let layout = path_join(scratch, "layout")
+        let layout = host_path_join(scratch, "layout")
         try hws_emit_chunks(request, base, plan, layout, scratch, false, backend)
         symbols.loader_gzip = try hws_measure_layout(symbols, plan, layout, backend.gzip_size)
     }
@@ -888,7 +919,7 @@ fn hws_finish_split(session: HwsSplitSession, chunks: HwsChunkPlan, destination:
             }
             if size < 0 { return Err("missing profiled size for external WASM chunk " + name) }
         } else {
-            let bytes = try hws_read_bytes(path_join(destination, chunk.url))
+            let bytes = try hws_read_bytes(host_path_join(destination, chunk.url))
             defer bytes.destroy()
             size = bytes.len()
         }
@@ -918,7 +949,7 @@ fn hws_compiler() -> String {
 pub fn hws_wasm_build(mut request: HwsBuildRequest, backend: HwsBackend) -> Result[i64, String] {
     if request.kir == "" { return Err("missing Stage-1 KIR for layered WASM") }
     let project_root = if request.root == "" { hps_real(".") } else { request.root }
-    request.root = hps_canonical(if request.root == "" { path_dirname(hps_canonical(request.input)) } else { request.root })
+    request.root = hps_canonical(if request.root == "" { host_path_dirname(hps_canonical(request.input)) } else { request.root })
     if request.output == "" && request.trace { request.output = "a.wasm" }
     let base = try hws_base_inputs(request.target, hws_compiler(), backend.runtime_dir)
     defer base.packages.destroy()
@@ -983,7 +1014,7 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
     runtime.push(HWS_RUNTIME)
     if include == "all" {
         for name in WASM_STD_PACKAGES { try hws_standard_package(base, name, packages, visiting) }
-        for name in ["gc", "debug"] { if base.packages.contains(name) { runtime.push("keel_rt_" + name) } }
+        for name in ["gc", "debug", "task"] { if base.packages.contains(name) { runtime.push("keel_rt_" + name) } }
     } else {
         let names = split_vec(include, ",")
         defer names.destroy()
@@ -992,15 +1023,16 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
             i += 1
             if raw == "" && i == names.len() { break }
             let name = if raw == "core" { HWS_STD_CORE }
-                else if raw == "gc" || raw == "debug" { "keel_rt_" + raw }
+                else if raw == "gc" || raw == "debug" || raw == "task" { "keel_rt_" + raw }
                 else if hws_is_standard("std." + raw) { "std." + raw } else { raw }
             if hws_is_standard(name) { try hws_standard_package(base, name, packages, visiting) }
-            else if name == HWS_RUNTIME || (hws_is_runtime(name) && base.packages.contains(build_text_slice(name, 8, name.len))) {
+            else if name == HWS_RUNTIME || (hws_is_runtime(name) && base.packages.contains(build_text_slice(name, 8, name.len()))) {
                 hpb_unique(runtime, name)
             } else { return Err("unknown or unavailable WASM base package `" + name + "`") }
         }
     }
     if packages.len() != 0 { try hws_standard_package(base, HWS_STD_CORE, packages, visiting) }
+    if packages.contains("std.mem") && base.packages.contains("gc") { hpb_unique(runtime, "keel_rt_gc") }
     for name in runtime { packages.insert(name, hws_runtime_package(base, name)) }
     let inputs = Vec[HwsPackage].new()
     let overlays = Vec[HostProjectOverlay].new()

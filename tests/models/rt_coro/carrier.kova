@@ -1,0 +1,410 @@
+//! Dual-carrier (`Stackless` & `Stackful`) shared 5-phase exit state machine, monotonic
+//! `CleanupContext`, and 3-domain quiescence gates (`ExecutionStorage`, `ParentScopeWrite`,
+//! and `ExternalOperation`) for pure-Kovar `rt.coro` (KOV-631).
+//!
+//! Safety invariants enforced across both stackless frames and stackful stacks:
+//! 1. Single exit funnel: `Running -> ExitIntent -> DrainingCleanup -> Quiescent -> Destroyed`.
+//!    Direct destruction from `Running` or `DrainingCleanup` is rejected (`NotQuiescent`).
+//! 2. `CleanupContext` masks duplicate cancellation signals (`suppressed_cancel_count`) and
+//!    enforces strictly monotonic `cleanup_cursor` steps during cleanup suspension/resumption.
+//! 3. Three distinct quiescence domains:
+//!    - `ExecutionStorage`: requires `phase == Quiescent`, `frame_pins == 0`, `cleanup_remaining == 0`,
+//!      and external operation NOT `InFlight`.
+//!    - `ParentScopeWrite` (`T09`): forbids restoring parent mutable write access while child
+//!      cleanup is pending, child borrow is active, OR parent had a partial move / corruption.
+//!    - `ExternalOperation`: timeout alone (`timed_out != 0`) NEVER allows reclaiming frame/buffer
+//!      memory while an external kernel/FFI op is still `InFlight`; requires `ConfirmedComplete`
+//!      or `ConfirmedOrphaned` ownership handoff first!
+
+package tests.models.rt_coro.carrier
+
+@repr(.u8)
+pub enum CarrierKind {
+    Stackless,
+    Stackful,
+}
+
+@repr(.u8)
+pub enum CarrierPhase {
+    Running,
+    ExitIntent,
+    DrainingCleanup,
+    Quiescent,
+    Destroyed,
+}
+
+@repr(.u8)
+pub enum ExitReason {
+    None,
+    NormalReturn,
+    BusinessError,
+    Canceled,
+    ControlledTrap,
+}
+
+@repr(.u8)
+pub enum ExternalOpState {
+    None,
+    InFlight,
+    ConfirmedComplete,
+    ConfirmedOrphaned,
+}
+
+@repr(.u8)
+pub enum CarrierTransitionStatus {
+    Ok,
+    InvalidPhase,
+    DuplicateExitIgnored,
+    NonMonotonicCleanupCursor,
+    NotQuiescent,
+    ExternalOpStillInFlight,
+    ParentWriteBlocked,
+}
+
+@repr(.c)
+pub struct CleanupContext {
+    pub total_cleanup_steps: u32,
+    pub cleanup_cursor: u32,
+    pub suppressed_cancel_count: u32,
+    pub cancel_masked: u8,
+    pub entered: u8,
+    pub completed: u8,
+    pub reserved_u8: u8,
+}
+
+@repr(.c)
+pub struct CoroCarrierState {
+    pub task_id: u64,
+    pub task_epoch: u64,
+    pub parent_island_id: u64,
+    pub cleanup_ctx: CleanupContext,
+    pub frame_borrow_pins: u32,
+    pub child_active_borrows: u32,
+    pub carrier_kind_code: u8,
+    pub phase_code: u8,
+    pub exit_reason_code: u8,
+    pub ext_op_state_code: u8,
+    pub ext_op_timed_out: u8,
+    pub parent_partial_move: u8,
+    pub reserved_u16: u16,
+}
+
+@repr(.c)
+pub struct CarrierStepOutcome {
+    pub carrier: CoroCarrierState,
+    pub status_code: u8,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_kind_code(kind: CarrierKind) -> u8 {
+    return match kind {
+        CarrierKind.Stackless => builtin.lossy_to[u8](0),
+        CarrierKind.Stackful => builtin.lossy_to[u8](1),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_phase_code(phase: CarrierPhase) -> u8 {
+    return match phase {
+        CarrierPhase.Running => builtin.lossy_to[u8](0),
+        CarrierPhase.ExitIntent => builtin.lossy_to[u8](1),
+        CarrierPhase.DrainingCleanup => builtin.lossy_to[u8](2),
+        CarrierPhase.Quiescent => builtin.lossy_to[u8](3),
+        CarrierPhase.Destroyed => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn exit_reason_code(reason: ExitReason) -> u8 {
+    return match reason {
+        ExitReason.None => builtin.lossy_to[u8](0),
+        ExitReason.NormalReturn => builtin.lossy_to[u8](1),
+        ExitReason.BusinessError => builtin.lossy_to[u8](2),
+        ExitReason.Canceled => builtin.lossy_to[u8](3),
+        ExitReason.ControlledTrap => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn external_op_state_code(state: ExternalOpState) -> u8 {
+    return match state {
+        ExternalOpState.None => builtin.lossy_to[u8](0),
+        ExternalOpState.InFlight => builtin.lossy_to[u8](1),
+        ExternalOpState.ConfirmedComplete => builtin.lossy_to[u8](2),
+        ExternalOpState.ConfirmedOrphaned => builtin.lossy_to[u8](3),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_status_code(status: CarrierTransitionStatus) -> u8 {
+    return match status {
+        CarrierTransitionStatus.Ok => builtin.lossy_to[u8](0),
+        CarrierTransitionStatus.InvalidPhase => builtin.lossy_to[u8](1),
+        CarrierTransitionStatus.DuplicateExitIgnored => builtin.lossy_to[u8](2),
+        CarrierTransitionStatus.NonMonotonicCleanupCursor => builtin.lossy_to[u8](3),
+        CarrierTransitionStatus.NotQuiescent => builtin.lossy_to[u8](4),
+        CarrierTransitionStatus.ExternalOpStillInFlight => builtin.lossy_to[u8](5),
+        CarrierTransitionStatus.ParentWriteBlocked => builtin.lossy_to[u8](6),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_coro_carrier(
+    task_id: u64,
+    task_epoch: u64,
+    parent_island_id: u64,
+    kind: CarrierKind,
+    total_cleanup_steps: u32,
+    child_active_borrows: u32,
+) -> CoroCarrierState {
+    return CoroCarrierState {
+        task_id: task_id,
+        task_epoch: task_epoch,
+        parent_island_id: parent_island_id,
+        cleanup_ctx: CleanupContext {
+            total_cleanup_steps: total_cleanup_steps,
+            cleanup_cursor: builtin.lossy_to[u32](0),
+            suppressed_cancel_count: builtin.lossy_to[u32](0),
+            cancel_masked: builtin.lossy_to[u8](0),
+            entered: builtin.lossy_to[u8](0),
+            completed: if total_cleanup_steps == (builtin.lossy_to[u32](0)) { builtin.lossy_to[u8](1) } else { builtin.lossy_to[u8](0) },
+            reserved_u8: builtin.lossy_to[u8](0),
+        },
+        frame_borrow_pins: builtin.lossy_to[u32](0),
+        child_active_borrows: child_active_borrows,
+        carrier_kind_code: carrier_kind_code(kind),
+        phase_code: carrier_phase_code(CarrierPhase.Running),
+        exit_reason_code: exit_reason_code(ExitReason.None),
+        ext_op_state_code: external_op_state_code(ExternalOpState.None),
+        ext_op_timed_out: builtin.lossy_to[u8](0),
+        parent_partial_move: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_register_external_op_inflight(carrier: CoroCarrierState) -> CoroCarrierState {
+    let mut next = carrier
+    next.ext_op_state_code = external_op_state_code(ExternalOpState.InFlight)
+    next.ext_op_timed_out = builtin.lossy_to[u8](0)
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_mark_external_op_timeout(carrier: CoroCarrierState) -> CoroCarrierState {
+    let mut next = carrier
+    // Timeout records diagnostic timeout state ONLY; `ext_op_state_code` remains `InFlight`!
+    next.ext_op_timed_out = builtin.lossy_to[u8](1)
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_resolve_external_op(
+    carrier: CoroCarrierState,
+    orphaned_to_sink: bool,
+) -> CoroCarrierState {
+    let mut next = carrier
+    next.ext_op_state_code = if orphaned_to_sink {
+        external_op_state_code(ExternalOpState.ConfirmedOrphaned)
+    } else {
+        external_op_state_code(ExternalOpState.ConfirmedComplete)
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_mark_parent_partial_move(carrier: CoroCarrierState) -> CoroCarrierState {
+    let mut next = carrier
+    next.parent_partial_move = builtin.lossy_to[u8](1)
+    return next
+}
+
+// Commits the single immutable `ExitIntent` (`NormalReturn | BusinessError | Canceled | ControlledTrap`).
+// Subsequent business cancel signals arriving during `ExitIntent` / `DrainingCleanup` are masked and counted.
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_request_exit(
+    carrier: CoroCarrierState,
+    reason: ExitReason,
+) -> CarrierStepOutcome {
+    if reason == ExitReason.None {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.InvalidPhase),
+        }
+    }
+    let mut next = carrier
+    if next.phase_code == carrier_phase_code(CarrierPhase.Running) {
+        next.phase_code = carrier_phase_code(CarrierPhase.ExitIntent)
+        next.exit_reason_code = exit_reason_code(reason)
+        return CarrierStepOutcome {
+            carrier: next,
+            status_code: carrier_status_code(CarrierTransitionStatus.Ok),
+        }
+    }
+    if reason == ExitReason.Canceled && next.cleanup_ctx.cancel_masked != (builtin.lossy_to[u8](0)) {
+        next.cleanup_ctx.suppressed_cancel_count =
+        next.cleanup_ctx.suppressed_cancel_count + (builtin.lossy_to[u32](1))
+    }
+    return CarrierStepOutcome {
+        carrier: next,
+        status_code: carrier_status_code(CarrierTransitionStatus.DuplicateExitIgnored),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_begin_cleanup_drain(carrier: CoroCarrierState) -> CarrierStepOutcome {
+    if carrier.phase_code != carrier_phase_code(CarrierPhase.ExitIntent) {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.InvalidPhase),
+        }
+    }
+    let mut next = carrier
+    next.phase_code = carrier_phase_code(CarrierPhase.DrainingCleanup)
+    next.cleanup_ctx.entered = builtin.lossy_to[u8](1)
+    next.cleanup_ctx.cancel_masked = builtin.lossy_to[u8](1)
+    if next.cleanup_ctx.total_cleanup_steps == (builtin.lossy_to[u32](0)) {
+        next.cleanup_ctx.completed = builtin.lossy_to[u8](1)
+        next.child_active_borrows = builtin.lossy_to[u32](0)
+    }
+    return CarrierStepOutcome {
+        carrier: next,
+        status_code: carrier_status_code(CarrierTransitionStatus.Ok),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_advance_cleanup_step(
+    carrier: CoroCarrierState,
+    target_cursor: u32,
+) -> CarrierStepOutcome {
+    if carrier.phase_code != carrier_phase_code(CarrierPhase.DrainingCleanup) {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.InvalidPhase),
+        }
+    }
+    if target_cursor <= carrier.cleanup_ctx.cleanup_cursor ||
+    target_cursor > carrier.cleanup_ctx.total_cleanup_steps {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.NonMonotonicCleanupCursor),
+        }
+    }
+    let mut next = carrier
+    next.cleanup_ctx.cleanup_cursor = target_cursor
+    if target_cursor == next.cleanup_ctx.total_cleanup_steps {
+        next.cleanup_ctx.completed = builtin.lossy_to[u8](1)
+        next.child_active_borrows = builtin.lossy_to[u32](0)
+    }
+    return CarrierStepOutcome {
+        carrier: next,
+        status_code: carrier_status_code(CarrierTransitionStatus.Ok),
+    }
+}
+
+// Quiescence Domain 1: External Operation Quiescence (timeout NEVER substitutes for completion/orphan!).
+@pure
+@no_alloc
+@no_suspend
+pub fn is_external_operation_quiescent(carrier: CoroCarrierState) -> bool {
+    return carrier.ext_op_state_code != external_op_state_code(ExternalOpState.InFlight)
+}
+
+// Quiescence Domain 2 (`T09`): Parent Scope / Island Write-Access Restoration Quiescence.
+@pure
+@no_alloc
+@no_suspend
+pub fn is_parent_scope_write_quiescent(carrier: CoroCarrierState) -> bool {
+    return carrier.cleanup_ctx.completed != (builtin.lossy_to[u8](0)) &&
+    carrier.child_active_borrows == (builtin.lossy_to[u32](0)) &&
+    carrier.parent_partial_move == (builtin.lossy_to[u8](0)) &&
+    is_external_operation_quiescent(carrier)
+}
+
+// Quiescence Domain 3: Execution Storage (stackless frame / stackful stack) Reclamation Quiescence.
+@pure
+@no_alloc
+@no_suspend
+pub fn is_execution_storage_quiescent(carrier: CoroCarrierState) -> bool {
+    return carrier.cleanup_ctx.completed != (builtin.lossy_to[u8](0)) &&
+    carrier.frame_borrow_pins == (builtin.lossy_to[u32](0)) &&
+    carrier.child_active_borrows == (builtin.lossy_to[u32](0)) &&
+    is_external_operation_quiescent(carrier)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_try_reach_quiescent(carrier: CoroCarrierState) -> CarrierStepOutcome {
+    if carrier.phase_code != carrier_phase_code(CarrierPhase.DrainingCleanup) {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.InvalidPhase),
+        }
+    }
+    if !is_external_operation_quiescent(carrier) {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.ExternalOpStillInFlight),
+        }
+    }
+    if !is_execution_storage_quiescent(carrier) {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.NotQuiescent),
+        }
+    }
+    let mut next = carrier
+    next.phase_code = carrier_phase_code(CarrierPhase.Quiescent)
+    return CarrierStepOutcome {
+        carrier: next,
+        status_code: carrier_status_code(CarrierTransitionStatus.Ok),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn carrier_try_destroy_storage(carrier: CoroCarrierState) -> CarrierStepOutcome {
+    if carrier.phase_code != carrier_phase_code(CarrierPhase.Quiescent) ||
+    !is_execution_storage_quiescent(carrier) {
+        return CarrierStepOutcome {
+            carrier: carrier,
+            status_code: carrier_status_code(CarrierTransitionStatus.NotQuiescent),
+        }
+    }
+    let mut next = carrier
+    next.phase_code = carrier_phase_code(CarrierPhase.Destroyed)
+    next.task_epoch = next.task_epoch + (builtin.lossy_to[u64](1))
+    return CarrierStepOutcome {
+        carrier: next,
+        status_code: carrier_status_code(CarrierTransitionStatus.Ok),
+    }
+}

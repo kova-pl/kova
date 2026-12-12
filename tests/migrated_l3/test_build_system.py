@@ -81,12 +81,13 @@ def discard_cached_checkout(path: Path) -> None:
 class Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="keel-build-py-")
-        self.work = Path(self.tmp.name)
+        self.work = Path(self.tmp.name).resolve()
         self.env = {
             **os.environ,
             "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global-cache"),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),
             "KEEL_GLOBAL_CACHE": "1",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
             "PYTHONDONTWRITEBYTECODE": "1",
             "HOME": str(self.work / "home"),
             "XDG_CACHE_HOME": str(self.work / "home" / ".cache"),
@@ -238,6 +239,18 @@ class FetchTests(Case):
         write(lib / "src" / "math.kova", "package lib.math\n")
         write(self.work / "nested" / "mod.kova", 'Mod {name: "nested"}')
         return app, lib
+
+    @unittest.skipUnless(os.name == "nt", "Windows cache directory casing")
+    def test_path_project_accepts_cache_leaf_case_mismatch(self) -> None:
+        app, _ = self.path_project()
+        write(app / "src" / "main.kova", "package app\nfn main() -> i64 { 0 }\n")
+        cache = self.work / "Global-Cache"
+        cache.mkdir()
+        env = {**self.env, "KOVA_CACHE_DIR": str(self.work / "GLOBAL-CACHE")}
+        self.ok(["fetch", app], env=env)
+        self.ok(["check", app], env=env)
+        info = json.loads(self.ok(["cache", "info", "--format=json"], env=env).stdout)
+        self.assertEqual(Path(info["global_cache"]).name, cache.name)
 
     def test_path_fetch_writes_deterministic_lock(self) -> None:
         # test_fetch_path_dependencies: success plus "relative path dependency
@@ -418,22 +431,76 @@ class GitFetchTests(Case):
         self.assertEqual(read(self.app / "kova.lock"), updated)
 
     def test_git_fetch_rejects_symlinked_cache_leaf(self) -> None:
-        # test_fetch_git_dependencies: symlinked cache leaf with and without
-        # trailing slash reports "symbolic link".
         self.ok(["fetch", self.app])
         target = self.work / "cache-target"
         link = self.work / "cache-link"
         target.mkdir()
         try:
-            link.symlink_to(target)
+            link.symlink_to(target, target_is_directory=True)
         except (OSError, NotImplementedError):
             self.skipTest("host does not permit directory symlinks")
-        for value in (str(link), str(link) + "/"):
+        for value in (str(link), str(link) + "/", str(link) + "/."):
             env = {k: v for k, v in self.env.items() if k not in ("KEEL_GLOBAL_CACHE_DIR", "KEEL_GLOBAL_CACHE")}
             env["KEEL_CACHE_DIR"] = value
             result = self.invoke(["fetch", self.app], env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("symbolic link", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink and parent resolution")
+    def test_git_fetch_and_cas_resolve_parent_before_checking_leaf(self) -> None:
+        parent = self.work / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        ancestor = self.work / "ancestor"
+        ancestor.symlink_to(child, target_is_directory=True)
+        lexical_cache = self.work / "cache"
+        lexical_cache.mkdir()
+        cache = parent / "cache"
+        target = self.work / "target"
+        target.mkdir()
+        cache.symlink_to(target, target_is_directory=True)
+        configured = ancestor / ".." / "cache"
+        env = {**self.env, "KOVA_CACHE_DIR": str(configured)}
+        for args in (["fetch", self.app], ["cache", "info", "--format=json"]):
+            result = self.invoke(args, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symbolic link", result.stderr)
+        self.assertEqual(list(target.iterdir()), [])
+
+        cache.unlink()
+        self.ok(["fetch", self.app], env=env)
+        digest = self.entries(self.app)[0]["hash"][7:]
+        self.assertTrue((cache / "p" / digest[:2] / digest / "mod.kova").is_file())
+        self.assertEqual(list(lexical_cache.iterdir()), [])
+        info = json.loads(self.ok(["cache", "info", "--format=json"], env=env).stdout)
+        self.assertEqual(Path(info["global_cache"]), cache)
+        self.ok(["fetch", self.app, "--offline"], env=env)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink and parent resolution")
+    def test_git_fetch_and_cas_reject_unresolvable_parent(self) -> None:
+        dangling = self.work / "dangling"
+        dangling.symlink_to(self.work / "missing", target_is_directory=True)
+        for ancestor in (self.work / "missing", dangling):
+            for suffix in ("cache", "cache/nested"):
+                configured = ancestor / ".." / suffix
+                env = {**self.env, "KOVA_CACHE_DIR": str(configured)}
+                for args in (["fetch", self.app], ["cache", "info", "--format=json"]):
+                    with self.subTest(path=configured, command=args[0]):
+                        result = self.invoke(args, env=env)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("cannot resolve parent directory in cache path", result.stderr)
+                        self.assertFalse((self.work / "cache").exists())
+
+    def test_git_fetch_creates_missing_cache_directories(self) -> None:
+        for cache in (self.work / "new_cache", self.work / "a" / "b"):
+            with self.subTest(cache=cache):
+                self.assertFalse(cache.exists())
+                env = {**self.env, "KOVA_CACHE_DIR": str(cache)}
+                self.ok(["fetch", self.app], env=env)
+                digest = self.entries(self.app)[0]["hash"][7:]
+                self.assertTrue((cache / "p" / digest[:2] / digest / "mod.kova").is_file())
+                info = json.loads(self.ok(["cache", "info", "--format=json"], env=env).stdout)
+                self.assertEqual(Path(info["global_cache"]), cache)
 
     def test_fetch_publishes_read_only_content_addressed_package(self) -> None:
         self.ok(["fetch", self.app])
@@ -709,9 +776,9 @@ import std.build.{Build}
 enum Backend { local, remote }
 pub fn build(mut b: Build) -> void {
     let tls = b.option[bool]("tls", "Enable TLS", false)
-    let workers = b.option[i64]("workers", "Worker count") orelse 4
+    let workers = b.option[i64]("workers", "Worker count") ?? 4
     let label = b.option[String]("label", "Package label", "test")
-    let backend = b.option[Backend]("backend", "Backend") orelse .local
+    let backend = b.option[Backend]("backend", "Backend") ?? .local
     let target = b.standard_target()
     let srv = b.add_exe(name: "options", root: b.path("src/main.kova"), target: target)
     let cfg = b.add_options()
@@ -745,7 +812,7 @@ pub fn build(mut b: Build) -> void {
             ("escape", 'pub fn build(mut b: Build) -> void { b.path("../outside") }'),
             ("system", 'pub fn build(mut b: Build) -> void { b.add_system_cmd(["echo"]) }'),
             ("command", 'pub fn build(mut b: Build) -> void { b.add_system_cmd("echo") }'),
-            ("typed", 'pub fn build(mut b: Build) -> void { let t = b.option[bool]("t", "x") orelse "bad" }'),
+            ("typed", 'pub fn build(mut b: Build) -> void { let t = b.option[bool]("t", "x") ?? "bad" }'),
         ]
         for name, script in cases:
             write(root / "build.kova", f"package build\n{script}\n")
@@ -776,7 +843,7 @@ pub fn build(b: Build) {
         result = self.ok(["test", root])
         self.assertEqual(result.returncode, 0)
 
-    def test_manifest_accepts_legacy_build_script_forms(self) -> None:
+    def test_manifest_accepts_grouped_build_script_forms(self) -> None:
         # test_build_graph: "typed legacy bindings and grouped syntax must
         # preserve their values" and inferred options.  The public build runs
         # the legacy script and produces the artifact.
@@ -784,11 +851,11 @@ pub fn build(b: Build) {
         write(root / "build.kova", """
 //! Build the legacy options.
 package build
-lazy import std.build.{Build as Builder}
+import std.build.{Build as Builder}
 enum Flavor { dev(), release }
-pub comptime fn build(own mut b: (i64),) -> (void) {
-    using let mut label: String = "before"
-    label = if true { "build" ++ "-label" } else { "other" }
+pub comptime fn build(move mut b: (i64),) -> (void) {
+    let mut label: String = "before"
+    label = if true { "build" + "-label" } else { "other" }
     const signed = -0x8_0
     if false { let value = missing[0].another }
     b
@@ -798,6 +865,9 @@ pub comptime fn build(own mut b: (i64),) -> (void) {
         output = self.work / "legacy-build-bin"
         result = self.ok(["build", root, "-o", output])
         self.assertTrue(output.is_file())
+        native = Path(self.env["KEEL_LOCAL_CACHE_DIR"]) / "native"
+        self.assertTrue(native.is_dir())
+        self.assertEqual(list(native.glob(".keel-*")), [])
 
     def test_build_flow_uses_public_check_and_diagnostics(self) -> None:
         # test_options/test_phase0_option_values: invalid build-script options
@@ -807,8 +877,8 @@ pub comptime fn build(own mut b: (i64),) -> (void) {
 package build
 enum Backend { local, remote }
 pub fn build(mut b: Build) -> void {
-    let workers = b.option[i64]("workers", "Worker count") orelse 4
-    let backend = b.option[Backend]("backend", "Backend") orelse .local
+    let workers = b.option[i64]("workers", "Worker count") ?? 4
+    let backend = b.option[Backend]("backend", "Backend") ?? .local
 }
 """)
         result = self.invoke(["build", root, "-Dworkers=1ab"])

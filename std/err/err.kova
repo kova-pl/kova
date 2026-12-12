@@ -8,64 +8,14 @@ import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
 extern "C" fn memmove(dst: i64, src: String, bytes: usize) -> String
 
-pub struct ErrReport {
-    pub code: String,
-    pub message: String,
-    pub context_text: String,
-}
-
-@pure
-@no_alloc
-pub fn err_new(code: String, msg: String) -> ErrReport {
-    return ErrReport { code: code, message: msg, context_text: "" }
-}
-
-impl ErrReport {
-    @pure
-    pub fn with_ctx(self, key: String, val: String) -> ErrReport {
-        let entry = key + "=" + val
-        let context_text = if self.context_text == "" { entry } else { self.context_text + ", " + entry }
-        return ErrReport { code: self.code, message: self.message, context_text: context_text }
-    }
-
-    @pure
-    pub fn render(self) -> String {
-        let text = "[" + self.code + "] " + self.message
-        if self.context_text == "" {
-            return text
-        }
-        return text + " (" + self.context_text + ")"
-    }
-}
-
-// The success arm forwards the payload without assembling any context.
-@pure
-pub fn map_ctx[T](move res: Result[T, ErrReport], key: String, val: String) -> Result[T, ErrReport] {
-    return match res {
-        Ok(_) => res,
-        Err(report) => Err(report.with_ctx(key, val)),
-    }
-}
-
 pub trait ErrorDisplay {
     pub fn error_code(self) -> String
     pub fn error_message(self) -> String
 }
 
-impl ErrorDisplay for ErrReport {
-    pub fn error_code(self) -> String {
-        return self.code
-    }
-
-    pub fn error_message(self) -> String {
-        return self.message
-    }
-}
-
 extern "C" fn keel_cold_err_new(code: String, message: String, site_id: u32) -> i64
-extern "C" fn keel_cold_err_from_report(code: String, message: String, fields: String, site_id: u32) -> i64
 extern "C" fn keel_cold_err_context(handle: i64, code: String, message: String, site_id: u32) -> i64
-extern "C" fn keel_cold_err_aggregate(code: String, message: String, site_id: u32, children: i64, count: usize) -> i64
+extern "C" fn keel_cold_err_aggregate(code: String, message: String, site_id: u32, children: *const i64, count: usize) -> i64
 extern "C" fn keel_cold_err_with_field(handle: i64, key: String, value: String, opaque: bool) -> i64
 extern "C" fn keel_cold_err_same_packet(left: i64, right: i64) -> bool
 extern "C" fn keel_cold_err_pin_packet(handle: i64) -> bool
@@ -151,12 +101,13 @@ impl PendingColdCauses {
             if first { view.destroy() }
         }
     }
-
-    // A successful aggregate call has taken ownership of every packet.
-    fn transfer(move self) -> void {}
 }
 
 impl AnyError {
+    pub fn new(message: String) -> AnyError {
+        return AnyError.msg(message)
+    }
+
     pub fn msg(message: String) -> AnyError {
         return AnyError.__msg_at(message, 0)
     }
@@ -168,17 +119,6 @@ impl AnyError {
     // Stage-1 appends a numeric source site to direct calls.
     fn __coded_at(code: String, message: String, site_id: u32) -> AnyError {
         return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message, site_id) }) }
-    }
-
-    pub fn from_report(report: ErrReport) -> AnyError {
-        return AnyError.__from_report_at(report, 0)
-    }
-
-    fn __from_report_at(report: ErrReport, site_id: u32) -> AnyError {
-        // Preserve flattened legacy fields verbatim, including embedded commas.
-        return AnyError {
-            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text, site_id) }),
-        }
     }
 
     pub fn context(self, message: String) -> AnyError {
@@ -207,7 +147,9 @@ impl AnyError {
     }
 
     fn __aggregate_at(code: String, message: String, move children: []AnyError, site_id: u32) -> AnyError {
-        using let causes = PendingColdCauses { views: children }
+        let causes = PendingColdCauses { views: children }
+        let mut transferred = false
+        errdefer { if !transferred { causes.destroy() } }
         let count = children.len()
         let mut address = 0
         if count > 0 {
@@ -219,9 +161,12 @@ impl AnyError {
         for i in 0..count {
             unsafe { ptr_store[i64](address, i, children[i].handle.raw()) }
         }
-        let handle = unsafe { keel_cold_err_aggregate(code, message, site_id, address, builtin.lossy_to[usize](count)) }
+        let handle = unsafe {
+            let handles = ptr.from_addr[*const i64](builtin.lossy_to[usize](address))
+            keel_cold_err_aggregate(code, message, site_id, handles, builtin.lossy_to[usize](count))
+        }
         assert_msg(handle != 0, "cold error aggregation failed")
-        causes.transfer()
+        transferred = true
         return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(handle) }
     }
 
@@ -250,6 +195,7 @@ impl AnyError {
         unsafe { keel_cold_err_unpin_packet(self.handle.raw()) }
     }
 
+    @internal
     pub fn __unpin_and_destroy(move self) -> void {
         let handle = self.handle.raw()
         unsafe { keel_cold_err_unpin_packet(handle) }
@@ -266,9 +212,11 @@ impl AnyError {
     }
 
     // Runtime bridges transfer ownership of the cold packet.
+    @internal
     pub fn __take_raw(move self) -> i64 { return self.handle.raw() }
 
     // Calling this bridge requires unsafe. The handle must own a live packet.
+    @internal
     pub fn __adopt_raw() -> extern "C" fn(i64) -> AnyError {
         let adopt: extern "C" fn(i64) -> AnyError = |handle: i64| {
             return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(handle) }
@@ -348,6 +296,7 @@ pub enum TrapAction {
     Abort,
 }
 
+@internal
 pub fn trap_action_code(action: TrapAction) -> i64 {
     return match action {
         TrapAction.IsolateTask => 0,
@@ -408,9 +357,12 @@ pub struct ServiceErrMgr {
 }
 
 impl ServiceErrMgr {
-    pub fn create() -> ServiceErrMgr {
+    pub fn new() -> ServiceErrMgr {
         return ServiceErrMgr { state: OpaqueHandle[ErrMgrState].from_raw(new_err_state()) }
     }
+
+    @doc(hidden)
+    pub fn create() -> ServiceErrMgr { return ServiceErrMgr.new() }
 
     pub fn destroy(self) -> void {
         let state = err_mgr_state(self.state.raw())
@@ -447,9 +399,12 @@ pub struct StrictErrMgr {
 }
 
 impl StrictErrMgr {
-    pub fn create() -> StrictErrMgr {
+    pub fn new() -> StrictErrMgr {
         return StrictErrMgr { state: OpaqueHandle[ErrMgrState].from_raw(new_err_state()) }
     }
+
+    @doc(hidden)
+    pub fn create() -> StrictErrMgr { return StrictErrMgr.new() }
 
     pub fn destroy(self) -> void {
         let state = err_mgr_state(self.state.raw())
@@ -477,32 +432,6 @@ impl ErrorManager for StrictErrMgr {
     pub fn last_trap(self) -> String {
         return err_mgr_state(self.state.raw()).last
     }
-}
-
-struct ErrMgrBridge {
-    manager: dyn ErrorManager,
-}
-
-fn err_trap_dispatch(bridge_address: i64, kind: String, message: String, holding_shared_lock: i64) -> i64 {
-    let bridge = unsafe { ptr_load[ErrMgrBridge](bridge_address, 0) }
-    let action = bridge.manager.on_trap(message)
-    return trap_action_code(action)
-}
-
-pub fn __open_error_manager(manager: dyn ErrorManager) -> i64 {
-    let address = __alloc_state(sizeof[ErrMgrBridge]())
-    assert_eq(if address != 0 { 1 } else { 0 }, 1)
-    unsafe { ptr_store[ErrMgrBridge](address, 0, ErrMgrBridge { manager: manager }) }
-    return address
-}
-
-pub fn __close_error_manager(bridge_address: i64) -> void {
-    __free_state(bridge_address)
-}
-
-pub fn __trap_dispatch(bridge_address: i64, kind: String, message: String,
-    holding_shared_lock: i64) -> i64 {
-    return err_trap_dispatch(bridge_address, kind, message, holding_shared_lock)
 }
 
 pub enum TrapKind {
@@ -560,7 +489,7 @@ impl ErrorManagerV1 for StrictErrMgr {
 @repr(.c)
 struct NativeTrapInfo {
     kind: i32,
-    message: *u8,
+    message: *const u8,
     pcs: [8]usize,
     pc_count: u32,
     holding_shared_lock: bool,
@@ -600,37 +529,19 @@ impl[T] IsolationBody for IsolationCall[T] {
     }
 }
 
-const ISOLATION_FRAME: Key[i64] = Key[i64] {}
-
 fn invoke_isolation_frame(address: i64) -> i64 {
     let body = unsafe { ptr_load[dyn IsolationBody](address, 0) }
     return body.run()
 }
 
-fn invoke_scoped_isolation_frame() -> i64 {
-    let address = context.get(ISOLATION_FRAME) ?? 0
-    return invoke_isolation_frame(address)
-}
-
-// The bootstrap callable is a thin function pointer. The public compiler's
-// native callable takes a hidden environment before any explicit arguments.
 fn call_isolated(frame: i64, trap: i64) -> bool {
-    let callback = __alloc_state(sizeof[fn(i64) -> i64]())
+    let callback = __alloc_state(sizeof[extern "C" fn(i64) -> i64]())
     assert_msg(callback != 0, "cannot allocate isolation callback")
     defer __free_state(callback)
-    if sizeof[fn(i64) -> i64]() == sizeof[i64]() {
-        let entry: fn(i64) -> i64 = invoke_isolation_frame
-        unsafe { ptr_store[fn(i64) -> i64](callback, 0, entry) }
-        let code = unsafe { ptr_load[i64](callback, 0) }
-        return unsafe { keel_rt_isolate_call(code, frame, 0, 0, 0, trap) }
-    }
-    let entry: fn() -> i64 = invoke_scoped_isolation_frame
-    unsafe { ptr_store[fn() -> i64](callback, 0, entry) }
+    let entry: extern "C" fn(i64) -> i64 = |address: i64| { return invoke_isolation_frame(address) }
+    unsafe { ptr_store[extern "C" fn(i64) -> i64](callback, 0, entry) }
     let code = unsafe { ptr_load[i64](callback, 0) }
-    with (ISOLATION_FRAME: frame) {
-        return unsafe { keel_rt_isolate_call(code, 0, 0, 0, 0, trap) }
-    }
-    return false
+    return unsafe { keel_rt_isolate_call(code, frame, 0, 0, 0, trap) }
 }
 
 // The runtime restores execution state and runs registered cleanups before

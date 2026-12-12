@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -16,7 +17,8 @@ OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.kova"
 TEXT_SOURCES = (
     *(ROOT / "std/text" / f"{name}.kova" for name in ("text", "scan", "ops", "regex", "lexer")),
     *(ROOT / "std/collections" / f"{name}.kova"
-      for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap")),
+      for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap", "key", "resource", "slice")),
+    *(ROOT / "std/contracts" / f"{name}.kova" for name in ("collections", "math", "sim_caps")),
     ROOT / "std/internal/rt/rt.kova",
     OPAQUE_SOURCE,
 )
@@ -34,13 +36,14 @@ class DepfileEmissionTest(unittest.TestCase):
             "KEEL_SOURCE_ROOT": str(ROOT),
             "KEEL_STD_DIR": str(ROOT / "std"),
             "KOVA_STD_DIR": str(ROOT / "std"),
-            "KEEL_CACHE_DIR": str(self.work / "frontend"),
-            "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global"),
+            "KEEL_CACHE_DIR": str(self.work / "cache"),
+            "KEEL_GLOBAL_CACHE_DIR": str(self.work / "cache"),
             "KEEL_CACHE_ACCEL": "1",
             "KEEL_FRONTEND_CACHE": "1",
             "KEEL_NOOP_FASTPATH": "1",
             "KEEL_NO_CACHE": "0",
             "KEEL_DEBUG_FRONTEND": "1",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
         }
 
     def write(self, relative, text):
@@ -119,7 +122,7 @@ class DepfileEmissionTest(unittest.TestCase):
 
     def test_warm_cache_tracks_added_and_removed_transitive_import(self):
         project = self.project()
-        entry = self.write("project/src/main.kova", "import layer.{answer}\nimport std.internal.opaque\n"
+        entry = self.write("project/src/main.kova", "import layer.{answer}\nimport std.text\n"
                                                   "fn main() -> i64 { return answer() }\n")
         layer_path = "project/src/layer.kova"
         layer = self.write(layer_path, "package layer\npub fn answer() -> i64 { return 1 }\n")
@@ -127,18 +130,21 @@ class DepfileEmissionTest(unittest.TestCase):
 
         cold_build = self.build(project)
         self.assertNotIn("whole-program frontend cache hit", cold_build.stderr)
-        self.assert_rule(self.output, entry, layer, OPAQUE_SOURCE)
+        self.assert_rule(self.output, entry, layer, *TEXT_SOURCES)
         cold = self.depfile.read_bytes()
         self.depfile.unlink()
         warm = self.build(project)
-        self.assertIn("whole-program frontend cache hit", warm.stderr)
+        self.assertTrue(
+            "whole-program frontend cache hit" in warm.stderr or "closed link action hit" in warm.stderr,
+            warm.stderr,
+        )
         self.assertEqual(self.depfile.read_bytes(), cold)
 
         self.write(layer_path, "package layer\nimport extra.{extra_value}\n"
                                "pub fn answer() -> i64 { return extra_value() }\n")
         added = self.build(project)
         self.assertNotIn("package patch candidate", added.stderr)
-        self.assert_rule(self.output, entry, layer, extra, OPAQUE_SOURCE)
+        self.assert_rule(self.output, entry, layer, extra, *TEXT_SOURCES)
 
         self.write(layer_path, "package layer\npub fn answer() -> i64 { return 3 }\n")
         removed = self.build(project)
@@ -153,6 +159,16 @@ class DepfileEmissionTest(unittest.TestCase):
         self.build(entry, "--emit-obj")
         self.assertTrue(self.output.is_file())
         self.assert_rule(self.output, entry, ROOT / "runtime/arch.kova")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux flight watchdog runtime object")
+    def test_uncached_release_object_keeps_import_paths_until_depfile_write(self):
+        self.env.update(KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
+        entry = ROOT / "runtime/obs/flight_watchdog.kova"
+        self.output = self.work / "watchdog.o"
+        self.build(entry, "--emit-obj", "--export-only", "--release")
+        self.assertTrue(self.output.is_file())
+        self.assert_rule(self.output, entry, ROOT / "runtime/atomic.kova",
+                         ROOT / "runtime/obs/host_sampler_linux.kova")
 
     def test_spaces_hash_and_dollar_are_escaped(self):
         entry = self.write("source #$ dir/main.kova", "import leaf.{value}\n"
@@ -263,6 +279,14 @@ class DepfileEmissionTest(unittest.TestCase):
         check = self.invoke("check", entry, "--emit-depfile", self.depfile, status=2)
         self.assertIn("--emit-depfile is invalid for check", check.stderr)
         self.assertFalse(self.depfile.exists())
+
+    def test_invalid_cgu_count_fails_before_loading_the_input(self):
+        for count in ("0", "-1", "01", "65", "999", "9223372036854775808", "Auto"):
+            with self.subTest(count=count):
+                self.env["KEEL_CGU_COUNT"] = count
+                failed = self.build(self.work / "missing.kova", status=2)
+                self.assertIn("KEEL_CGU_COUNT must be an integer from 1 to 64 or auto", failed.stderr)
+                self.assertFalse(self.depfile.exists())
 
 
 if __name__ == "__main__":

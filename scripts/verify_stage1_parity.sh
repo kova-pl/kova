@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|golden|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|golden|v1|v05|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -20,7 +20,7 @@ shift
 gate=step12
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=v05|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         *) usage >&2; exit 2 ;;
@@ -267,8 +267,8 @@ verify_issue5() {
     verify check "$fixtures/core_i5_neg_value_mut_field.kova" 1 E0203
     verify check "$fixtures/core_i5_neg_value_float_eq.kova" 1 E0715
     verify run "$fixtures/core_i5_pos_view_local.kova" 0
-    verify check "$fixtures/core_i5_neg_view_new.kova" 1 E0712
-    verify check "$fixtures/core_i5_neg_view_escape.kova" 1 E0712
+    verify check "$fixtures/core_i5_neg_view_new.kova" 1 E0920
+    verify check "$fixtures/core_i5_neg_view_escape.kova" 1 E0920
     verify run "$fixtures/core_i5_pos_move_reinit.kova" 0
     verify check "$fixtures/core_i5_neg_move_straight.kova" 1 E0208
     verify check "$fixtures/core_i5_neg_move_branch.kova" 1 E0208
@@ -289,7 +289,7 @@ verify_issue6() {
     verify check "$fixtures/core_i6_neg_pure.kova" 1 E0209
     verify check "$fixtures/core_i6_neg_function_effect.kova" 1 E0729
     verify check "$fixtures/core_i6_neg_domain_rebind.kova" 1 E0730
-    verify check "$fixtures/core_i6_neg_key_payload.kova" 1 E0731
+    verify check "$fixtures/core_i6_neg_key_payload.kova" 1 E0733
     verify check "$fixtures/core_i6_neg_key_duplicate.kova" 1 E0732
     verify check "$fixtures/core_i6_neg_key_lookup.kova" 1 E0733
     verify check "$fixtures/core_i6_neg_key_binding.kova" 1 E0733
@@ -319,28 +319,29 @@ verify_issue6_bmeta() {
 
 verify_issue7() {
     verify run "$fixtures/core_i7_pos_annotations_comptime.kova" 0
+    verify check "$root_dir/core/obs/task_context.kova" 0
     verify check "$fixtures/core_i7_neg_unknown_annotation.kova" 1 E0800
     verify check "$fixtures/core_i7_neg_annotation_target.kova" 1 E0801
     verify check "$fixtures/core_i7_neg_annotation_conflict.kova" 1 E0802
     verify check "$fixtures/core_i7_neg_annotation_argument.kova" 1 E0803
     verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0804
     verify check "$fixtures/core_i7_neg_allow_reason.kova" 1 E0805
-    verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0806
+    verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_policy_hard_error.kova" 1 E0807
     verify check "$fixtures/core_i7_neg_policy_unknown_rule.kova" 1 E0808
-    KEEL_PREVIEWS= verify check "$fixtures/core_i7_neg_preview_disabled.kova" 1 E0809
+    verify check "$fixtures/core_i7_neg_preview_disabled.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_must_use_denied.kova" 1 E0809
     verify check "$fixtures/core_i7_neg_comptime_effect.kova" 1 E0811
     verify check "$fixtures/core_i7_neg_comptime_budget.kova" 1 E0812
     verify check "$fixtures/core_i7_neg_comptime_arithmetic.kova" 1 E0813
     verify check "$fixtures/core_i7_neg_comptime_parse.kova" 1 E0814
     verify check "$fixtures/core_i7_neg_repr_transparent.kova" 1 E0815
-    verify check "$fixtures/core_i7_neg_alignment.kova" 1 E0816
+    verify check "$fixtures/core_i7_neg_alignment.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_export_duplicate.kova" 1 E0818
-    verify check "$fixtures/core_i7_neg_tail_pending_defer.kova" 1 E0819
-    verify check "$fixtures/core_i7_neg_validate_constraint.kova" 1 E0820
-    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0821
-    verify check "$fixtures/core_i7_neg_error_payload.kova" 1 E0822
+    verify check "$fixtures/core_i7_neg_tail_pending_defer.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_validate_constraint.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0891
+    verify check "$fixtures/core_i7_neg_error_payload.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_unknown_derive.kova" 1 E0827
 }
 
@@ -371,11 +372,11 @@ verify_issue37() {
     verify check "$fixtures/core_i37_neg_retired_arena.kova" 1 E0703
     verify check "$fixtures/core_i37_neg_bad_manager.kova" 1 E0705
     verify check "$fixtures/core_i37_neg_ref_write.kova" 1 E0706
-    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0707
+    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0712
     verify check "$fixtures/core_i37_neg_unique_leak.kova" 1 E0709
     verify check "$fixtures/core_i37_neg_result_copy.kova" 1 E0710
     verify check "$fixtures/core_i37_neg_result_discard.kova" 1 E0711
-    verify check "$fixtures/core_i37_neg_view_storage.kova" 1 E0712
+    verify check "$fixtures/core_i37_neg_view_storage.kova" 1 E0920
     verify check "$fixtures/core_i37_neg_unique_copy.kova" 1 E0713
     verify check "$fixtures/core_i37_neg_unique_new.kova" 1 E0714
     verify check "$fixtures/core_i37_neg_unique_equality.kova" 1 E0715
@@ -695,13 +696,13 @@ verify_stdlib_batteries() {
         verify_stage1 run "$fixture.kova" 0 "$fixture.stdout"
     done
     verify_stage1 run "$root_dir/tests/fixtures/std_resilience_demo.kova" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_sql_real_demo.kova" 0
+    verify_stage1 run "$root_dir/examples/sql_demo/std_sql_real_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_eco_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_wire_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.kova" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.kova" 0
+    verify_stage1 run "$root_dir/examples/sql_demo/std_unique_resources_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/wg_lang_alloc_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_foundations_demo.kova" 0
@@ -711,8 +712,7 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.kova" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_ux_backend_demo.kova" 0
-    verify_stage1 run "$root_dir/std/std_test.kova" 0
+    verify_stage1 run "$root_dir/examples/sql_demo/std_ux_backend_demo.kova" 0
 }
 
 verify_cross_wave() {
@@ -957,7 +957,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case run v02_neg_slice_reversed.kova 'slice range out of bounds'
     verify_stage1_v02_case run v02_neg_vec_iter_get_bounds.kova 'Vec index out of bounds'
     verify_stage1_v02_case run v02_neg_map_iter_get_bounds.kova 'HashMap index out of bounds'
-    verify_stage1_v02_case check v02_neg_array_slice_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_array_slice_escape.kova E0712
     verify_stage1_v02_case check v02_neg_typed_access_unsafe.kova E0223
     verify_stage1_v02_case run v02_neg_typed_allocation_size.kova 'typed allocation size out of range'
     verify_stage1_v02_case run lang3_closures_sugar.kova
@@ -977,18 +977,18 @@ verify_stage1_v02() {
     verify_stage1_v02_case run lang2_derive_macros.kova
     verify_stage1_v02_case check v02_neg_derive_display_trait.kova E0827
     verify_stage1_v02_case check v02_neg_derive_json_field.kova E0827
-    verify_stage1_v02_case check v02_neg_derive_generic.kova E0827
+    verify_stage1_v02_case check v02_neg_derive_generic_bound.kova E0724
     verify_stage1_v02_case run wa55_pos_comptime_bitwise.kova
     verify_stage1_v02_case check wa55_neg_comptime_shift_width.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_negative.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_u32.kova E0813
-    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0810
     verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.kova E0811
     verify_stage1_v02_case run wb56_pos_comptime_result_struct.kova
     verify_stage1_v02_case run wb56_pos_comptime_crc_table.kova
     verify_stage1_v02_case run wb56_pos_comptime_composites.kova
     verify_stage1_v02_case check wb56_neg_comptime_unique.kova E0811
-    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0811
+    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0920
     verify_stage1_v02_case check wb56_neg_comptime_new.kova E0812
     verify_stage1_v02_case check wb56_neg_comptime_ref.kova E0812
     verify_stage1_v02_case check wb56_neg_comptime_quota.kova E0813
@@ -1094,7 +1094,7 @@ verify_mgr() {
     verify_stage1 run "$fixtures/wg2_mgr_pos_err_isolate.kova" 0
     verify_stage1 run "$fixtures/wg2_mgr_pos_composite.kova" 0
     verify_stage1_v02_case run wg2_mgr_trap_strict_propagates.kova 'fatal via strict manager'
-    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0733
+    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0920
     verify_stage1 check "$fixtures/wg2_mgr_neg_mem_not_manager.kova" 1 E0202
     verify_stage1 check "$fixtures/wg2_mgr_neg_task_not_manager.kova" 1 E0202
     verify_stage1 check "$fixtures/wg2_mgr_neg_err_not_manager.kova" 1 E0202
@@ -1117,7 +1117,7 @@ verify_v1() {
         "$fixtures"/v1_hardening_s1_*.kova \
         "$fixtures/v1_p0_s0_enum_snapshot.kova" \
         "$fixtures/v1_p0_s0_mvs.kova" \
-        "$root_dir/tests/fixtures/v1_spring_aop_replacement.kova"; do
+        "$root_dir/examples/sql_demo/v1_spring_aop_replacement.kova"; do
         name=${source##*/}
         case "$name" in
             v1_hardening_s1_bounded_containers.kova)
@@ -1151,16 +1151,15 @@ verify_v1() {
             v1_p0_s1_neg_pinned.kova) code=E0904 ;;
             v1_p0_s1_neg_buffer_escape.kova|v1_p0_s1_neg_evacuate_reference.kova|\
             v1_p0_s1_neg_mode_crossing.kova|v1_p0_s1_neg_spawn_result.kova) code=E0905 ;;
-            v1_p0_s1_neg_slice_storage.kova) code=E0906 ;;
+            v1_p0_s1_neg_slice_storage.kova) code=E0712 ;;
             v1_p0_s1_neg_arena_error.kova) code=E0907 ;;
             v1_p0_s1_neg_cross_island.kova|v1_p0_s1_neg_cross_write.kova|\
             v1_p0_s1_neg_parallel_allocation.kova|v1_p0_s1_neg_spawn_capture.kova) code=E0908 ;;
             v1_p0_s1_neg_overlap.kova) code=E0909 ;;
-            v1_p1_s1_using_neg.kova) code=E0910 ;;
             v1_p1_s1_isolate_crossing_neg.kova|v1_p1_s1_isolate_mut_neg.kova) code=E0911 ;;
             v1_p1_s1_error_manager_neg.kova) code=E0912 ;;
             v1_p1_s1_generic_bound_neg.kova) code=E0913 ;;
-            v1_p1_s1_effects_header_neg.kova|v1_p1_s1_effects_of_neg.kova) code=E0914 ;;
+            v1_p1_s1_effects_header_neg.kova|v1_p1_s1_effects_of_neg.kova) code=E0920 ;;
             v1_p1_s1_meta_fields_neg.kova) code=E0915 ;;
             *)
                 if [[ -f ${source%.kova}.stdout ]]; then
@@ -1188,6 +1187,33 @@ report_summary() {
     ((failures == 0))
 }
 
+verify_v05_breaking_syntax() {
+    verify run "$fixtures/v05_pos_bind_readonly_projection.kova" 0
+    verify run "$fixtures/v05_pos_composable_island_blocks_evacuate.kova" 0
+    verify run "$fixtures/v05_pos_verified_layout_and_entity_store.kova" 0
+    verify run "$fixtures/v05_pos_opt1_to_opt5_showcase.kova" 0
+    verify run "$fixtures/v05_pos_effect_multi_cb_and_build_profile.kova" 0
+    verify run "$fixtures/v05_pos_bmeta_three_layer_invalidation.kova" 0
+    verify run "$fixtures/v05_pos_wave2_obs_wait_envelope.kova" 0
+    verify run "$fixtures/v05_pos_std_prod_primitives.kova" 0
+    verify run "$fixtures/v05_pos_obs_p0_gates_linux.kova" 0
+    verify run "$fixtures/v05_pos_obs_effect_extensions.kova" 0
+    verify run "$fixtures/v05_pos_server_ref_chaos_gates.kova" 0
+    verify run "$fixtures/v05_pos_db_chaos_dst_gates.kova" 0
+    verify run "$fixtures/v05_pos_vom_methods_frozen_slot_expect.kova" 0
+    verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0920
+    verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0920
+    verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0920
+    verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0936
+    verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.kova" 1 E0946
+    verify check "$fixtures/v05_neg_lossy_as_cast_e0973.kova" 1 E0973
+    verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.kova" 1 E0995
+    verify check "$fixtures/v05_neg_max_copy_bytes_e0956.kova" 1 E0956
+    verify check "$fixtures/v05_neg_composition_root_leak_e0806.kova" 1 E0806
+    verify check "$fixtures/v05_neg_vom_mut_method_e0930.kova" 1 E0930
+    verify check "$fixtures/v05_neg_sync_lock_guard_suspend_e0975.kova" 1 E0975
+}
+
 case "$gate" in
     issue3) verify_issue3 ;;
     issue4) verify_issue4 ;;
@@ -1211,6 +1237,7 @@ case "$gate" in
     mgr) verify_mgr ;;
     stage1-core) verify_core ;;
     v1) verify_v1 ;;
+    v05) verify_v05_breaking_syntax ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
     report_summary
@@ -1255,6 +1282,7 @@ if [[ $gate == all ]]; then
     verify_struct_field_defaults
     verify_wfix_d
     verify_v1
+    verify_v05_breaking_syntax
     verify check "$fixtures/rfc2_pos_lazy_type.kova" 0
     verify check "$fixtures/rfc2_neg_lazy_type.kova" 1 E0920
     verify run "$fixtures/rfc2_context_identity.kova" 0

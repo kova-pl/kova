@@ -1,0 +1,233 @@
+//! W-Time (KOV-1318-ext / KOV-1323-ext): Canonical strong-typed `Duration` & `MonoInstant`
+//! with tiered OS PAL minimum 1-tick non-zero lower-bound clamping.
+//! Eliminates `500ns / 1e6 -> 0` `epoll_wait(0)` 100% CPU empty-spin livelocks (Ceph v18.2.7 class)
+//! while avoiding the 20x sub-millisecond tail-latency trap (`50us -> 1ms`) via `epoll_pwait2` /
+//! `futex` / `io_uring` `timespec` nanosecond clamping.
+
+package std.time
+
+import std.contracts.math.{requires, ensures, complexity}
+
+import std.internal.rt.{keel_monotonic_now_ns}
+
+pub const PAL_TIER_TIMESPEC_NS: u8 = 1
+pub const PAL_TIER_TIMESPEC_US: u8 = 2
+pub const PAL_TIER_LEGACY_MS: u8 = 3
+
+@repr(.c)
+pub struct PalTimespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+@repr(.transparent)
+pub struct MonoInstant {
+    pub mono_ns: i64,
+}
+
+// Durations store signed nanoseconds. Unit constructors trap on overflow.
+// Conversion to coarser units truncates toward zero; OS PAL timeout conversion
+// enforces tiered minimum 1-tick non-zero lower-bound clamping for `as_nanos() > 0`.
+pub struct Duration {
+    pub nanos: i64,
+}
+
+impl Duration {
+    @no_alloc
+    @no_suspend
+    pub fn new(nanos: i64) -> Duration {
+        return Duration.from_nanos(nanos)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn zero() -> Duration {
+        return Duration { nanos: 0 }
+    }
+
+    @ensures(expr: "result.nanos == nanos")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_alloc
+    @no_suspend
+    pub fn from_ns(nanos: i64) -> Duration {
+        return Duration { nanos: nanos }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_nanos(nanos: i64) -> Duration {
+        return Duration { nanos: nanos }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_micros(micros: i64) -> Duration {
+        return Duration.from_ns(micros * 1000)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_ms(millis: i64) -> Duration {
+        return Duration.from_ns(millis * 1000000)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_millis(millis: i64) -> Duration {
+        return Duration.from_ns(millis * 1000000)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_secs(seconds: i64) -> Duration {
+        return Duration.from_ns(seconds * 1000000000)
+    }
+
+    @requires(expr: "self.nanos >= -4611686018427387903 && self.nanos <= 4611686018427387903 && other.nanos >= -4611686018427387903 && other.nanos <= 4611686018427387903")
+    @ensures(expr: "result.nanos == self.nanos + other.nanos")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_alloc
+    @no_suspend
+    pub fn add(self, other: Duration) -> Duration {
+        return Duration.from_ns(self.nanos + other.nanos)
+    }
+
+    @requires(expr: "self.nanos >= -4611686018427387903 && self.nanos <= 4611686018427387903 && other.nanos >= -4611686018427387903 && other.nanos <= 4611686018427387903")
+    @ensures(expr: "result.nanos == self.nanos - other.nanos")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_alloc
+    @no_suspend
+    pub fn sub(self, other: Duration) -> Duration {
+        return Duration.from_ns(self.nanos - other.nanos)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn mul(self, factor: i64) -> Duration {
+        return Duration.from_ns(self.nanos * factor)
+    }
+
+    @ensures(expr: "result == self.nanos")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_alloc
+    @no_suspend
+    pub fn as_ns(self) -> i64 {
+        return self.nanos
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_nanos(self) -> i64 {
+        return self.nanos
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_micros(self) -> i64 {
+        return self.nanos / 1000
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_ms(self) -> i64 {
+        return self.nanos / 1000000
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_millis(self) -> i64 {
+        return self.nanos / 1000000
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_secs(self) -> i64 {
+        return self.nanos / 1000000000
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_secs_f64(self) -> f64 {
+        return builtin.lossy_to[f64](self.nanos) / 1000000000.0
+    }
+
+    // Tier 1 (Linux `epoll_pwait2` / `futex` / `io_uring`): nanosecond `timespec` with 1ns floor for `nanos > 0`.
+    @no_alloc
+    @no_suspend
+    pub fn to_pal_timespec_clamped(self) -> PalTimespec {
+        if self.nanos <= 0 {
+            return PalTimespec { tv_sec: 0, tv_nsec: 0 }
+        }
+        let clamped_ns = if self.nanos < 1 { 1 } else { self.nanos }
+        return PalTimespec {
+            tv_sec: clamped_ns / 1000000000,
+            tv_nsec: clamped_ns % 1000000000,
+        }
+    }
+
+    // Tier 2 (microsecond PAL interfaces): ceiling-clamped to `>= 1 us` whenever `nanos > 0`.
+    @no_alloc
+    @no_suspend
+    pub fn to_pal_micros_clamped(self) -> i64 {
+        if self.nanos <= 0 { return 0 }
+        let rem = if (self.nanos % 1000) != 0 { 1 } else { 0 }
+        let us = (self.nanos / 1000) + rem
+        return if us < 1 { 1 } else { us }
+    }
+
+    // Tier 3 (legacy millisecond `epoll_wait` / `WSAPoll` fallback ONLY when `epoll_pwait2` is absent):
+    // ceiling-clamped to `>= 1 ms` whenever `nanos > 0` so positive sub-ms timeouts NEVER become `0`.
+    @no_alloc
+    @no_suspend
+    pub fn to_pal_legacy_millis_clamped(self) -> i32 {
+        if self.nanos <= 0 { return 0 }
+        let rem = if (self.nanos % 1000000) != 0 { 1 } else { 0 }
+        let ms = (self.nanos / 1000000) + rem
+        let clamped = if ms < 1 { 1 } else { if ms > 2147483647 { 2147483647 } else { ms } }
+        return builtin.lossy_to[i32](clamped)
+    }
+}
+
+impl MonoInstant {
+    @no_alloc
+    @no_suspend
+    pub fn new(mono_ns: i64) -> MonoInstant {
+        return MonoInstant { mono_ns: mono_ns }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_raw_ns(mono_ns: i64) -> MonoInstant { return MonoInstant.new(mono_ns) }
+
+    pub fn now() -> MonoInstant {
+        return MonoInstant { mono_ns: unsafe { keel_monotonic_now_ns() } }
+    }
+
+    // Monotonic high-water clamp against virtualized clocksource step-back (RabbitMQ BEAM class).
+    @no_alloc
+    @no_suspend
+    pub fn clamp_monotonic(self, floor: MonoInstant) -> (MonoInstant, bool) {
+        if self.mono_ns < floor.mono_ns {
+            return (floor, true)
+        }
+        return (self, false)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn saturating_duration_since(self, earlier: MonoInstant) -> Duration {
+        if self.mono_ns <= earlier.mono_ns {
+            return Duration { nanos: 0 }
+        }
+        let delta = builtin.bitcast[u64](self.mono_ns).wrapping_sub(builtin.bitcast[u64](earlier.mono_ns))
+        let max_i64: u64 = 9223372036854775807
+        let capped = if delta > max_i64 { max_i64 } else { delta }
+        return Duration { nanos: builtin.lossy_to[i64](capped) }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn remaining_until(self, deadline: MonoInstant) -> Duration {
+        return deadline.saturating_duration_since(self)
+    }
+}

@@ -1,8 +1,8 @@
 # RT-9 verification
 
-The embedded SQL engine now lives in `std/sql/`. It keeps the prepared
+The embedded SQL engine lives in `examples/sql_demo/`. It keeps the prepared
 statement API, native-thread transaction ownership, and the KSL1 journal
-format. Errors are returned through `SqlRuntimeErr.message`. The migration
+format. Errors are returned through `SqlErr.message()`. The migration
 uses existing platform file and synchronization calls and adds zero C helpers.
 
 ## C runtime LOC

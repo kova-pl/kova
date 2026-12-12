@@ -1,0 +1,233 @@
+//! Verified columnar layout, external release authorization, and owned buffer import.
+
+package std.sys.verified_frame
+
+import std.mem.{BufferBuilder, SharedBuffer}
+import std.internal.rt.{string_byte_at}
+
+extern "C" fn kova_external_buffer_claim() -> u64
+extern "C" fn kova_external_buffer_take_claim(claim: u64) -> bool
+
+pub enum FrameVerifyErr {
+    TruncatedHeader,
+    MisalignedPayload,
+    OutOfBoundsColumn,
+    MutableExternalMappingForbidden,
+    CapsuleAlreadyReleased,
+    InvalidExternalRange,
+    ExternalBufferAllocationFailed,
+}
+
+// German-style 16-byte string view: 4B len + 4B inline prefix + 8B payload/offset token.
+pub struct StringView16 {
+    pub length: u32,
+    pub prefix4: u32,
+    pub block_id_or_inline8: u64,
+}
+
+impl StringView16 {
+    @inline(always)
+    @pure
+    pub fn is_inline(self) -> bool {
+        return self.length <= 12
+    }
+
+    @inline(always)
+    @pure
+    pub fn fast_prefix_matches(self, expected_len: u32, expected_prefix4: u32) -> bool {
+        return self.length == expected_len && self.prefix4 == expected_prefix4
+    }
+
+    pub fn from_str(text: String) -> StringView16 {
+        let n = text.len()
+        let mut p4: u32 = 0
+        let lim4 = if n < 4 { n } else { 4 }
+        let mut i: i64 = 0
+        while i < lim4 {
+            let b = builtin.truncate[u32](string_byte_at(text, i))
+            p4 = p4 | (b << builtin.truncate[u32](i * 8))
+            i += 1
+        }
+        let mut tail8: u64 = 0
+        if n <= 12 {
+            let mut j: i64 = 4
+            while j < n {
+                let b8 = builtin.lossy_to[u64](string_byte_at(text, j))
+                tail8 = tail8 | (b8 << builtin.lossy_to[u64]((j - 4) * 8))
+                j += 1
+            }
+        }
+        return StringView16 {
+            length: builtin.truncate[u32](n),
+            prefix4: p4,
+            block_id_or_inline8: tail8,
+        }
+    }
+}
+
+// Validated immutable frame handle carrying proven range, alignment, and keepalive witnesses.
+pub struct ValidatedFrame {
+    pub alloc_id: u64,
+    pub byte_len: usize,
+    pub base_alignment: usize,
+    pub schema_version: u32,
+}
+
+impl ValidatedFrame {
+    pub fn validate(alloc_id: u64, byte_len: usize, base_alignment: usize, schema_version: u32) -> Result[ValidatedFrame, FrameVerifyErr] {
+        if byte_len < 16 { return Err(FrameVerifyErr.TruncatedHeader) }
+        if base_alignment < 8 || (base_alignment & (base_alignment - 1)) != 0 {
+            return Err(FrameVerifyErr.MisalignedPayload)
+        }
+        return Ok(ValidatedFrame {
+            alloc_id: alloc_id,
+            byte_len: byte_len,
+            base_alignment: base_alignment,
+            schema_version: schema_version,
+        })
+    }
+
+    pub fn verify_column_window(self, byte_offset: usize, elem_count: usize, elem_size: usize, elem_align: usize) -> Result[usize, FrameVerifyErr] {
+        if elem_align == 0 || self.base_alignment < elem_align || (byte_offset % elem_align) != 0 {
+            return Err(FrameVerifyErr.MisalignedPayload)
+        }
+        let Some(span_bytes) = elem_count.checked_mul(elem_size) else {
+            return Err(FrameVerifyErr.OutOfBoundsColumn)
+        }
+        let Some(end_offset) = byte_offset.checked_add(span_bytes) else {
+            return Err(FrameVerifyErr.OutOfBoundsColumn)
+        }
+        if end_offset > self.byte_len {
+            return Err(FrameVerifyErr.OutOfBoundsColumn)
+        }
+        return Ok(span_bytes)
+    }
+
+    @inline(always)
+    pub fn read_element_verified[T](self, base_addr: i64, byte_offset: usize, index: usize) -> Result[T, FrameVerifyErr] {
+        let elem_size = builtin.lossy_to[usize](sizeof[T]())
+        let elem_align = builtin.lossy_to[usize](alignof[T]())
+        let _span = try self.verify_column_window(byte_offset, index + 1, elem_size, elem_align)
+        let col_addr = base_addr + builtin.lossy_to[i64](byte_offset)
+        return Ok(unsafe { ptr_load_verified_invariant[T](col_addr, builtin.lossy_to[i64](index)) })
+    }
+}
+
+pub const EXT_CAPSULE_ACTIVE: i32 = 1
+pub const EXT_CAPSULE_RELEASED: i32 = 2
+
+// Release authorization or ownership of an immutable Arrow buffer or mapping.
+@unique
+pub struct ExternalBufferCapsule {
+    byte_len: usize,
+    base: *const u8,
+    release_cookie: u64,
+    release_callback: fn(u64) -> void,
+    claim: u64, // Zero for authorization-only tokens.
+}
+
+fn discard_capsule_cookie(_cookie: u64) -> void {}
+
+impl ExternalBufferCapsule {
+    /// Mint a linear release authorization for immutable metadata. The issuer
+    /// must create one token per resource lifetime and reclaim the allocation
+    /// only after release_once returns Ok(true). Cookies are caller metadata.
+    pub fn import_immutable(release_cookie: u64, byte_len: usize, is_writable_shared_mmap: bool) -> Result[ExternalBufferCapsule, FrameVerifyErr] {
+        if is_writable_shared_mmap {
+            return Err(FrameVerifyErr.MutableExternalMappingForbidden)
+        }
+        return Ok(ExternalBufferCapsule {
+            base: unsafe { ptr.from_addr[*const u8](0) },
+            release_cookie: release_cookie,
+            release_callback: discard_capsule_cookie,
+            byte_len: byte_len,
+            claim: 0,
+        })
+    }
+
+    // The FFI adapter supplies a live, initialized immutable range for this
+    // claim. Ownership of the callback obligation transfers on entry, even
+    // when admission fails. The callback must release the range and return.
+    pub fn from_owned(base: *const u8, byte_len: usize, is_writable_shared_mmap: bool,
+                      release_cookie: u64, release_callback: fn(u64) -> void) -> Result[ExternalBufferCapsule, FrameVerifyErr] {
+        // E0948: a writable shared mmap can change behind immutable readers.
+        if is_writable_shared_mmap {
+            release_callback(release_cookie)
+            return Err(FrameVerifyErr.MutableExternalMappingForbidden)
+        }
+        let address = builtin.addr(base)
+        if (byte_len != 0 && address == 0) || address.checked_add(byte_len).is_none() ||
+            builtin.to[u64](byte_len) > 9223372036854775743 {
+            release_callback(release_cookie)
+            return Err(FrameVerifyErr.InvalidExternalRange)
+        }
+        let claim = unsafe { kova_external_buffer_claim() }
+        if claim == 0 {
+            release_callback(release_cookie)
+            return Err(FrameVerifyErr.ExternalBufferAllocationFailed)
+        }
+        return Ok(ExternalBufferCapsule {
+            base: base,
+            release_cookie: release_cookie,
+            release_callback: release_callback,
+            byte_len: byte_len,
+            claim: claim,
+        })
+    }
+
+    pub fn len(self) -> usize { return self.byte_len }
+
+    /// Consume the capsule, granting permission for an authorization token or
+    /// invoking the release callback exactly once for an owned buffer.
+    pub fn release_once(move self) -> Result[bool, FrameVerifyErr] {
+        let ExternalBufferCapsule { release_cookie, release_callback, claim, .. } = move self
+        if claim == 0 {
+            return Ok(true)
+        }
+        if !unsafe { kova_external_buffer_take_claim(claim) } {
+            return Err(FrameVerifyErr.CapsuleAlreadyReleased)
+        }
+        release_callback(release_cookie)
+        return Ok(true)
+    }
+
+    pub fn release(move self) -> void {
+        assert_msg((move self).release_once() catch { false }, "E0982: external buffer capsule already released")
+    }
+
+    /// Release an owned buffer or discard an unused authorization token.
+    pub fn destroy(move self) -> void {
+        (move self).release()
+    }
+
+    pub fn into_shared_buffer(move self) -> Result[SharedBuffer[u8], FrameVerifyErr] {
+        let ExternalBufferCapsule { base, byte_len, release_cookie, release_callback, claim } = move self
+        if claim == 0 {
+            return Err(FrameVerifyErr.InvalidExternalRange)
+        }
+        if !unsafe { kova_external_buffer_take_claim(claim) } {
+            return Err(FrameVerifyErr.CapsuleAlreadyReleased)
+        }
+        defer release_callback(release_cookie)
+
+        // SharedBuffer can thaw its slab into writable storage. Copy into a
+        // normal owned slab before releasing the immutable foreign range.
+        let length = builtin.lossy_to[i64](byte_len)
+        let address = builtin.lossy_to[i64](builtin.addr(base))
+        let mut builder = BufferBuilder[u8].create(claim, 0, length, 64) catch {
+            return Err(FrameVerifyErr.ExternalBufferAllocationFailed)
+        }
+        let mut i: i64 = 0
+        while i < length {
+            let byte = unsafe { ptr_load[u8](address, i) }
+            builder.write_next(byte) catch {
+                (move builder).destroy()
+                return Err(FrameVerifyErr.ExternalBufferAllocationFailed)
+            }
+            i += 1
+        }
+        let block = (move builder).finish() catch { return Err(FrameVerifyErr.ExternalBufferAllocationFailed) }
+        let shared = (move block).freeze() catch { return Err(FrameVerifyErr.ExternalBufferAllocationFailed) }
+        return Ok(move shared)
+    }
+}

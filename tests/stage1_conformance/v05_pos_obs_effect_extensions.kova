@@ -1,0 +1,115 @@
+package conformance.v05_pos_obs_effect_extensions
+
+import std.sync.{SyncRwLockWriteGuard}
+import std.time.{Duration, MonoInstant}
+import std.contracts.sim_caps.{ClockCap, RngCap, check_scalar_invariant_oob}
+import std.mem.{OwnerResourceLedger, SUB_BUCKET_DATA, SUB_BUCKET_FILTER}
+import std.net.{
+    TcpSlowpathInfo,
+    classify_tcp_slowpath_evidence,
+    NET_DIAG_TRIGGER_UNEXPECTED_EOF,
+    NET_DIAG_TRIGGER_EADDRNOTAVAIL,
+    NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE,
+    NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED,
+}
+
+@no_alloc
+@no_suspend
+fn acquire_demo_guard() -> SyncRwLockWriteGuard {
+    return SyncRwLockWriteGuard { lock_id: 1, owner_task_id_gen: 1, active: true }
+}
+
+@no_alloc
+@no_suspend
+fn release_demo_guard(g: SyncRwLockWriteGuard) -> i64 {
+    return if g.active { 1 } else { 0 }
+}
+
+fn suspendable_step(v: i64) -> i64 {
+    return v + 1
+}
+
+fn verify_guard_lexical_and_early_release() -> i64 {
+    let mut acc: i64 = 0
+    {
+        let g1 = acquire_demo_guard()
+        acc += if g1.active { 1 } else { 0 }
+    }
+    // `g1` exited lexical block: calling suspendable function here must succeed without E0975.
+    acc = suspendable_step(acc)
+
+    let g2 = acquire_demo_guard()
+    acc += release_demo_guard(move g2)
+    // `g2` moved/released early: calling suspendable function here must also succeed without E0975.
+    acc = suspendable_step(acc)
+    return acc // ((0 + 1) + 1 + 1) + 1 = 4
+}
+
+@no_alloc
+@no_suspend
+fn verify_extensions_contract() -> i64 {
+    // 1. W-Time tiered minimum 1-tick clamping (`500ns` -> `500ns` timespec, `1us`, `1ms` fallback)
+    let sub_us = Duration.from_nanos(500)
+    let ts = sub_us.to_pal_timespec_clamped()
+    let us = sub_us.to_pal_micros_clamped()
+    let ms = builtin.to[i64](sub_us.to_pal_legacy_millis_clamped())
+    let t0 = MonoInstant.from_raw_ns(1000)
+    let t1 = MonoInstant.from_raw_ns(1500)
+    let rem = t0.remaining_until(t1).as_nanos()
+
+    // 2. ClockCap / RngCap transparent handles + scalar `@invariant` fast path
+    let ccap = ClockCap.from_sim_chaos(42)
+    let rcap = RngCap.from_sim_chaos(42)
+    let inv_ok = check_scalar_invariant_oob(true, 101, 202, ccap.chaos_handle, rcap.chaos_handle, 10, 20)
+    let inv_score: i64 = if inv_ok.triggered { 0 } else { 10 }
+
+    // 3. S-SubBucket 16-slot fixed accounting & unattributed off-heap gap
+    let mut initial = OwnerResourceLedger.create(7)
+    let (mut with_data, _) = initial.register_foreign_sub_bucket(1024, 1, SUB_BUCKET_DATA)
+    let (ledger, _) = with_data.register_foreign_sub_bucket(4096, 2, SUB_BUCKET_FILTER)
+    let gap = ledger.unattributed_offheap_gap_bytes(6120)
+
+    // 4. S-NetSlow Keep-Alive late FIN race vs ephemeral source-port exhaustion
+    let fin_race = classify_tcp_slowpath_evidence(TcpSlowpathInfo {
+        trigger_kind: NET_DIAG_TRIGGER_UNEXPECTED_EOF,
+        os_errno: 0,
+        conn_idle_ms: 4900,
+        reuse_count: 8,
+        tcp_state: 8,
+        rtt_us: 120,
+        rttvar_us: 20,
+        snd_cwnd: 10,
+        total_retrans: 0,
+        lost_packets: 0,
+        local_port: 42000,
+        classification: 0,
+    })
+    let port_exh = classify_tcp_slowpath_evidence(TcpSlowpathInfo {
+        trigger_kind: NET_DIAG_TRIGGER_EADDRNOTAVAIL,
+        os_errno: 99,
+        conn_idle_ms: 0,
+        reuse_count: 0,
+        tcp_state: 0,
+        rtt_us: 0,
+        rttvar_us: 0,
+        snd_cwnd: 0,
+        total_retrans: 0,
+        lost_packets: 0,
+        local_port: 0,
+        classification: 0,
+    })
+    let net_ok: i64 = if fin_race == NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE &&
+        port_exh == NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED {
+        100
+    } else {
+        0
+    }
+
+    // 500 + 1 + 1 + 500 + 10 + 1000 + 100 = 2112
+    return ts.tv_nsec + us + ms + rem + inv_score + gap + net_ok
+}
+
+fn main() -> i64 {
+    print_i64(verify_extensions_contract() + verify_guard_lexical_and_early_release())
+    return 0
+}

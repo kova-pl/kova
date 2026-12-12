@@ -1,4 +1,4 @@
-import std.sync.{Channel, ChannelOf, SyncErr}
+import std.sync.{Channel, SyncErr}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 import std.testing.sim.{SimUniverse}
 
@@ -7,8 +7,8 @@ struct Item {
     checksum: i64,
 }
 
-fn publish(channel: ChannelOf[Item], sequence: i64) {
-    using let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+fn publish(channel: Channel[Item], sequence: i64) {
+    let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
     cancel_current()
     permit.send(Item { sequence: sequence, checksum: sequence * 7 })
 }
@@ -17,7 +17,7 @@ fn publish(channel: ChannelOf[Item], sequence: i64) {
 fn seeded_cancellation_fuzz() -> void {
     let sim = SimUniverse.create(82, 0)
     defer sim.destroy()
-    let channel = ChannelOf[Item].create(1)
+    let channel = Channel[Item].create(1)
     defer channel.destroy()
     let manager = TaskMgr.local(0)
     defer manager.destroy()
@@ -30,7 +30,8 @@ fn seeded_cancellation_fuzz() -> void {
                 cancel_current()
                 assert(match channel.reserve() { Err(SyncErr.Canceled) => true, _ => false })
             } else if decision == 1 {
-                using let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+                let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+                defer permit.abort()
                 cancel_current()
             } else if decision == 2 {
                 let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
@@ -56,16 +57,16 @@ fn seeded_cancellation_fuzz() -> void {
 
 @test("permit deadline and close")
 fn permit_deadline_and_close() -> void {
-    let channel = ChannelOf[Item].create(2)
+    let channel = Channel[Item].create(2)
     defer channel.destroy()
-    using let first = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
-    let second = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    let first = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    let second = channel.reserve() catch { first.abort(); assert_msg(false, "reserve failed"); return }
     assert(match channel.reserve_deadline(monotonic_now_ns() + 1000000) {
         Err(SyncErr.TimedOut) => true,
         _ => false,
     })
     second.abort()
-    channel.send(Item { sequence: 1, checksum: 7 }) catch { assert_msg(false, "send failed"); return }
+    channel.send(Item { sequence: 1, checksum: 7 }) catch { first.abort(); assert_msg(false, "send failed"); return }
     channel.close()
     assert(match channel.reserve() { Err(SyncErr.Closed) => true, _ => false })
     first.send(Item { sequence: 2, checksum: 14 })
@@ -76,7 +77,7 @@ fn permit_deadline_and_close() -> void {
 
 @test("rendezvous permit")
 fn rendezvous_permit() -> void {
-    let channel = ChannelOf[i64].create(0)
+    let channel = Channel[i64].create(0)
     defer channel.destroy()
     let manager = TaskMgr.local(0)
     defer manager.destroy()
@@ -91,7 +92,7 @@ fn rendezvous_permit() -> void {
 }
 
 fn check_reserved_rendezvous(commit: bool) {
-    let channel = ChannelOf[i64].create(0)
+    let channel = Channel[i64].create(0)
     defer channel.destroy()
     let admitted = Channel.create(1)
     defer admitted.destroy()
@@ -108,9 +109,9 @@ fn check_reserved_rendezvous(commit: bool) {
         if commit { assert_eq(channel.recv() catch { assert(false); return }, 7) }
     }) catch { assert(false); return }
     manager.spawn(move || {
-        using let permit = channel.reserve() catch { assert(false); return }
-        admitted.send(1) catch { assert(false); return }
-        let _ = attempted.recv() catch { assert(false); return }
+        let permit = channel.reserve() catch { assert(false); return }
+        admitted.send(1) catch { permit.abort(); assert(false); return }
+        let _ = attempted.recv() catch { permit.abort(); assert(false); return }
         assert(match completed.try_recv() { None => true, Some(_) => false })
         if commit { permit.send(42) } else { permit.abort() }
     }) catch { assert(false); return }
@@ -136,7 +137,7 @@ fn aborting_a_rendezvous_permit_wakes_the_ordinary_sender_and_receiver() -> void
 
 @test("an ordinary send can match a different receiver while a permit is held")
 fn an_ordinary_send_can_match_a_different_receiver_while_a_permit_is_held() -> void {
-    let channel = ChannelOf[i64].create(0)
+    let channel = Channel[i64].create(0)
     defer channel.destroy()
     let admitted = Channel.create(1)
     defer admitted.destroy()
@@ -149,9 +150,9 @@ fn an_ordinary_send_can_match_a_different_receiver_while_a_permit_is_held() -> v
         assert_eq(channel.recv() catch { assert(false); return }, 42)
     }) catch { assert(false); return }
     manager.spawn(move || {
-        using let permit = channel.reserve() catch { assert(false); return }
-        admitted.send(1) catch { assert(false); return }
-        let _ = paired.recv() catch { assert(false); return }
+        let permit = channel.reserve() catch { assert(false); return }
+        admitted.send(1) catch { permit.abort(); assert(false); return }
+        let _ = paired.recv() catch { permit.abort(); assert(false); return }
         permit.send(42)
     }) catch { assert(false); return }
     manager.spawn(move || {
@@ -167,7 +168,7 @@ fn an_ordinary_send_can_match_a_different_receiver_while_a_permit_is_held() -> v
 
 @test("cancellation removes a queued reservation")
 fn cancellation_removes_a_queued_reservation() -> void {
-    let channel = ChannelOf[i64].create(1)
+    let channel = Channel[i64].create(1)
     defer channel.destroy()
     channel.send(41) catch { assert_msg(false, "send failed"); return }
     let manager = TaskMgr.local(0)
@@ -189,14 +190,14 @@ fn cancellation_removes_a_queued_reservation() -> void {
     assert_eq(channel.try_recv() ?? -1, 42)
 }
 
-@align(64)
+@repr(align: 64)
 struct AlignedItem {
     value: i64,
 }
 
 @test("permit supports over-aligned payloads")
 fn permit_supports_over_aligned_payloads() -> void {
-    let channel = ChannelOf[AlignedItem].create(1)
+    let channel = Channel[AlignedItem].create(1)
     defer channel.destroy()
     let permit = channel.reserve() catch { assert(false); return }
     permit.send(AlignedItem { value: 42 })

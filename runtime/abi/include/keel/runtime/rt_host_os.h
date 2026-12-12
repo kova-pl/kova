@@ -17,6 +17,9 @@ int keel_rt_host_errno(void);
 const char *keel_rt_host_executable(void);
 const char *keel_rt_host_stdout_path(void);
 const char *keel_rt_host_realpath(const char *path);
+/* Resolve an entry beneath a canonical parent without following its leaf.
+ * Return an empty string if unavailable and set is_link for links or reparse points. */
+const char *keel_rt_host_resolve_leaf(const char *path, int32_t *is_link);
 int64_t keel_rt_host_file_stamp(const char *path);
 int64_t keel_rt_host_file_size(const char *path);
 /* Read an immutable file snapshot. On success, view receives the address and
@@ -97,6 +100,10 @@ uintptr_t keel_rt_host_environ(void);
  * or -1 when the process could not be started or waited for. */
 int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
                            uintptr_t envp);
+/* Same status contract, with child stdout and stderr discarded. */
+int64_t keel_rt_host_spawn_quiet(const char *path, const char *cwd, uintptr_t argv,
+                                 uintptr_t envp);
+int64_t keel_rt_host_spawn_background(const char *path, uintptr_t argv, uintptr_t envp);
 
 int64_t keel_rt_host_read(int fd, void *bytes, int64_t count);
 int64_t keel_rt_host_write(int fd, const char *text, int64_t count);
@@ -105,6 +112,10 @@ void keel_rt_host_binary_stdio(void);
 float keel_rt_host_strtof(const char *text);
 double keel_rt_host_strtod(const char *text);
 double keel_rt_host_scalbn(double value, int exponent);
+
+int64_t keel_rt_host_cpu_count(void);
+int64_t keel_rt_host_total_memory_bytes(void);
+int64_t keel_rt_host_avail_memory_bytes(void);
 
 #ifdef __cplusplus
 }

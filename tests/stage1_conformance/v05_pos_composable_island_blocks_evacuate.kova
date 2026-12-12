@@ -1,0 +1,64 @@
+package conformance.v05_pos_mem
+
+import std.mem.{Block, BlockErr, BudgetArenaMgr, BufferBuilder, GenPool64Mgr, MutIsland, SharedBuffer}
+
+struct SummaryDto {
+    score: i64,
+}
+
+fn run_blocks() -> Result[i64, BlockErr] {
+    let mut builder = try BufferBuilder[i64].create(1, 7, 4, 64)
+    for value in [10, 20, 30, 40] {
+        builder.write_next(value) catch error {
+            (move builder).destroy()
+            return Err(error)
+        }
+    }
+    let block: Block[i64] = try (move builder).finish()
+    let shared: SharedBuffer[i64] = try (move block).freeze()
+    let sub: SharedBuffer[i64] = shared.slice(1, 2) catch error {
+        let _ = (move shared).release()
+        return Err(error)
+    }
+    let v0 = sub.get(0) catch error {
+        let _ = (move sub).release()
+        let _ = (move shared).release()
+        return Err(error)
+    }
+    let v1 = sub.get(1) catch error {
+        let _ = (move sub).release()
+        let _ = (move shared).release()
+        return Err(error)
+    }
+    let _ = (move sub).release()
+    let thawed: Block[i64] = (move shared).try_thaw() catch original {
+        (move original).destroy()
+        return Err(BlockErr.SharedThawForbidden)
+    }
+    (move thawed).destroy()
+    return Ok(v0 + v1)
+}
+
+fn main() -> i64 {
+    let island = MutIsland[i64].create_with_budget(65536, 40)
+    island.with_mut(|root: ref mut i64| -> void {
+        *root = *root + 2
+    })
+    let frozen = freeze(move island)
+    let mut sum: i64 = 0
+    frozen.with_ref(|root: ref i64| -> void {
+        sum = *root
+    })
+    frozen.destroy()
+
+    let pool = GenPool64Mgr.create(1, 128, 8)
+    defer unsafe { pool.destroy() }
+    let evacuated = with (mem: pool) {
+        let dto = SummaryDto { score: 8 }
+        pool.evacuate(dto)
+    }
+
+    let block_sum = run_blocks() catch _ { return 1 }
+    print_i64(sum + evacuated.score + block_sum)
+    return 0
+}

@@ -1,0 +1,190 @@
+//! Top-level `rt.coro` subsystem entry: 4-path $O(1)$-native-stack trampoline stepper,
+//! thin hardware context-switch dispatchers, and `rt.obs.events` task lifecycle hooks (KOV-631).
+//!
+//! Eliminates unbounded C-stack recursion across all 4 async control paths:
+//!   1. `Start`         (initial frame/coro poll)
+//!   2. `Resume`        (wake/poll continuation)
+//!   3. `Completion`    (symmetric tail handoff to awaiting parent/waiter)
+//!   4. `CancelDestroy` (iterative cleanup drain & frame/stack destruction)
+
+package tests.models.rt_coro
+
+import rt.arch.{kovar_coro_switch_native}
+import tests.models.rt_coro.carrier.{
+    CoroCarrierState, is_execution_storage_quiescent, is_parent_scope_write_quiescent,
+}
+import rt.obs.events.{
+    PrivacyClass, RtSemanticEvent, SemanticEventFamily, SemanticEventOp, make_semantic_event,
+}
+import rt.sys.mod.{HostOsKind}
+
+@repr(.u8)
+pub enum TrampolinePath {
+    None,
+    Start,
+    Resume,
+    Completion,
+    CancelDestroy,
+}
+
+@repr(.c)
+pub struct TrampolineItem {
+    pub task_id: u64,
+    pub task_epoch: u64,
+    pub next_chain_depth: u32,
+    pub path_code: u8,
+    pub active: u8,
+    pub reserved_u16: u16,
+}
+
+@repr(.c)
+pub struct TrampolineLoopStats {
+    pub total_steps_executed: u64,
+    pub start_steps: u64,
+    pub resume_steps: u64,
+    pub completion_steps: u64,
+    pub cancel_destroy_steps: u64,
+    pub max_native_frame_depth: u32,
+    pub remaining_chain_depth: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn trampoline_path_code(path: TrampolinePath) -> u8 {
+    return match path {
+        TrampolinePath.None => builtin.lossy_to[u8](0),
+        TrampolinePath.Start => builtin.lossy_to[u8](1),
+        TrampolinePath.Resume => builtin.lossy_to[u8](2),
+        TrampolinePath.Completion => builtin.lossy_to[u8](3),
+        TrampolinePath.CancelDestroy => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cycle_next_path(code: u8) -> u8 {
+    if code == (builtin.lossy_to[u8](1)) { return builtin.lossy_to[u8](2) }
+    if code == (builtin.lossy_to[u8](2)) { return builtin.lossy_to[u8](3) }
+    if code == (builtin.lossy_to[u8](3)) { return builtin.lossy_to[u8](4) }
+    return builtin.lossy_to[u8](1)
+}
+
+// Executes an arbitrarily deep logical tail-continuation chain iteratively inside a single
+// flat `while` loop (`max_native_frame_depth == 1`), cycling across Start / Resume / Completion / CancelDestroy.
+@pure
+@no_alloc
+@no_suspend
+pub fn run_trampoline_tail_chain(
+    initial_item: TrampolineItem,
+    budget_steps: u32,
+) -> TrampolineLoopStats {
+    let mut cur = initial_item
+    let mut stats = TrampolineLoopStats {
+        total_steps_executed: builtin.lossy_to[u64](0),
+        start_steps: builtin.lossy_to[u64](0),
+        resume_steps: builtin.lossy_to[u64](0),
+        completion_steps: builtin.lossy_to[u64](0),
+        cancel_destroy_steps: builtin.lossy_to[u64](0),
+        max_native_frame_depth: builtin.lossy_to[u32](0),
+        remaining_chain_depth: cur.next_chain_depth,
+    }
+    if cur.active == (builtin.lossy_to[u8](0)) || budget_steps == (builtin.lossy_to[u32](0)) {
+        return stats
+    }
+
+    // Iterative trampoline frame depth is strictly 1 (no recursive self-calls).
+    let active_native_depth: u32 = builtin.lossy_to[u32](1)
+    let mut executed: u32 = builtin.lossy_to[u32](0)
+
+    while cur.active != (builtin.lossy_to[u8](0)) && executed < budget_steps {
+        if active_native_depth > stats.max_native_frame_depth {
+            stats.max_native_frame_depth = active_native_depth
+        }
+        stats.total_steps_executed = stats.total_steps_executed + (builtin.lossy_to[u64](1))
+        if cur.path_code == (builtin.lossy_to[u8](1)) {
+            stats.start_steps = stats.start_steps + (builtin.lossy_to[u64](1))
+        } else if cur.path_code == (builtin.lossy_to[u8](2)) {
+            stats.resume_steps = stats.resume_steps + (builtin.lossy_to[u64](1))
+        } else if cur.path_code == (builtin.lossy_to[u8](3)) {
+            stats.completion_steps = stats.completion_steps + (builtin.lossy_to[u64](1))
+        } else if cur.path_code == (builtin.lossy_to[u8](4)) {
+            stats.cancel_destroy_steps = stats.cancel_destroy_steps + (builtin.lossy_to[u64](1))
+        }
+
+        if cur.next_chain_depth > (builtin.lossy_to[u32](0)) {
+            cur.next_chain_depth = cur.next_chain_depth - (builtin.lossy_to[u32](1))
+            cur.task_id = cur.task_id + (builtin.lossy_to[u64](1))
+            cur.path_code = cycle_next_path(cur.path_code)
+        } else {
+            cur.active = builtin.lossy_to[u8](0)
+        }
+        executed = executed + (builtin.lossy_to[u32](1))
+    }
+
+    stats.remaining_chain_depth = cur.next_chain_depth
+    return stats
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn coro_can_reclaim_storage(carrier: CoroCarrierState) -> bool {
+    return is_execution_storage_quiescent(carrier)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn coro_can_restore_parent_write(carrier: CoroCarrierState) -> bool {
+    return is_parent_scope_write_quiescent(carrier)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_coro_lifecycle_event(
+    seq: u64,
+    mono_ns: u64,
+    worker_id: u16,
+    op: SemanticEventOp,
+    carrier: CoroCarrierState,
+) -> RtSemanticEvent {
+    return make_semantic_event(
+        seq,
+        mono_ns,
+        builtin.lossy_to[u32](200),
+        worker_id,
+        SemanticEventFamily.TaskLifecycle,
+        op,
+        PrivacyClass.SafeMetadata,
+        builtin.lossy_to[u32](1),
+        carrier.task_id,
+        carrier.task_epoch,
+        carrier.parent_island_id,
+        carrier.cleanup_ctx.cleanup_cursor as u64,
+    )
+}
+
+// Thin `@no_alloc @no_suspend` hardware stackful switch dispatcher across all 4 Tier-1 targets.
+@no_alloc
+@no_suspend
+@io
+pub fn switch_stackful_context(
+    os: HostOsKind,
+    arm64: bool,
+    from_ctx_addr: usize,
+    to_ctx_addr: usize,
+) -> void {
+    if from_ctx_addr == (builtin.lossy_to[usize](0)) || to_ctx_addr == (builtin.lossy_to[usize](0)) {
+        return
+    }
+    let abi: i64 = match os {
+        .Windows => { if arm64 { 0 } else { 4 } }
+        .Linux => { if arm64 { 2 } else { 1 } }
+        .MacOs => { if arm64 { 3 } else { 0 } }
+        _ => { 0 }
+    }
+    unsafe { kovar_coro_switch_native(abi, from_ctx_addr, to_ctx_addr) }
+}

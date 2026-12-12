@@ -4,11 +4,74 @@ import runtime_abi
 import fmt_rules
 import state
 import annotations
+import std.text.{contains}
+
+fn syntax_migration_message(rule: String) -> String {
+    if rule == "bind" { return "`bind[T](...)` is retired; use `T { ... }`" }
+    if rule == "string" { return "`string` and `str` type aliases are retired; use `String`" }
+    if rule == "pointer" { return "unqualified raw pointer `*T` is retired; use `*const T`" }
+    if rule == "own" { return "`own` is retired; use `move` to transfer ownership" }
+    if rule == "len" { return "built-in `.len` property is retired; use `.len()`" }
+    if rule == "extern" { return "lowercase C ABI is retired; use `extern \"C\"`" }
+    if rule == "header" { return "`[hdr:N] T` is retired; use an explicit header field in a struct" }
+    if rule == "tick" {
+        return "`tick(ms)` is retired; use `tick_ns(builtin.to[i64](ms).saturating_mul(1000000))` for signed durations or widen to `u64` for unsigned durations"
+    }
+    if rule == "lazy" { return "`lazy import` is retired; use `import`" }
+    if rule == "option" { return "`Option.unwrap_or(default)` is retired; use `option ?? default`" }
+    if rule == "result" { return "`Result.unwrap_or(default)` is retired; use `result catch { default }`" }
+    if rule == "with" { return "positional `with` is retired; use `with (mem: manager)` for an arena or the corresponding `task:` or `err:` slot" }
+    if rule == "fields" { return "legacy field reflection syntax is retired; use `meta.fields(comptime T)`" }
+    if rule == "export" { return "named export aliases are retired; use `@export(\"symbol\")`" }
+    return "annotation argument `key=value` is retired; use `key: value`"
+}
+
+fn report_syntax_migration(st: CompilerState, pos: i64, rule: String) {
+    report_error_at(st, pos, "E0920", syntax_migration_message(rule))
+}
+
+fn source_scalar_type(st: CompilerState, pos: i64, name: String) -> i64 {
+    if name == "string" || name == "str" { report_syntax_migration(st, pos, "string") }
+    return scalar_type(name)
+}
+
+fn skip_retired_call_arguments(st: CompilerState) {
+    let end = migration_after_pair(st, cur_pos(st) - 1, TOK_LPAREN, TOK_RPAREN)
+    if end >= 0 { set_pos(st, end) }
+}
+
+fn internal_annotation_repair(name: String) -> String {
+    if name == "forbid" { return "use `@deny(RULE)` to promote a lint" }
+    if name == "effects_of" { return "use explicit effect annotations on the callback type" }
+    if name == "wire_tag" || name == "wire_tombstone" { return "use an explicit wire codec" }
+    if name == "validate" || name == "invariant" || name == "requires" || name == "ensures" {
+        return "use an explicit validation function"
+    }
+    if name == "view" { return "use an immutable value binding" }
+    if name == "bench" || name == "fuzz" { return "use `@test` for the test entry point" }
+    return "remove `@" + name + "`"
+}
+
+fn check_public_annotation(st: CompilerState, pos: i64) {
+    let name = token_text(st, pos)
+    let parenthesized = ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN
+    let legacy_contract = token_text(st, pos + 2) == "expr" && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON
+    if parenthesized && (name == "aspect" || (hir_contract_annotation(name) && !legacy_contract)) { return }
+    if ivec_get(st.tok_kinds, pos + 1) == TOK_DOT || name == "no_sanitize" || name == "thread_local" || !internal_annotation(name) { return }
+    if name == "align" {
+        let alignment = if parenthesized && ivec_get(st.tok_kinds, pos + 2) == TOK_INT &&
+            ivec_get(st.tok_kinds, pos + 3) == TOK_RPAREN { token_text(st, pos + 2) } else { "N" }
+        report_error_at(st, pos, "E0920", "`@align` is retired in application source; use `@repr(align: " + alignment + ")`")
+        return
+    }
+    report_error_at(st, pos, "E0920",
+        "`@" + name + "` is retired in application source; " + internal_annotation_repair(name))
+}
 
 // Legacy syntax migration diagnostics and token repair.
 // Run once per freshly lexed file, before semantic passes can stop at the
 // first invalid declaration. Keep tokens intact for formatter/parser recovery.
-fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
+fn check_migration_syntax(st: CompilerState, first: i64, source: String, bundled: bool) {
     let saved = cur_pos(st)
     let scopes = ivec_new()
     let arrowless_returns = ivec_new()
@@ -20,6 +83,7 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
         let kind = ivec_get(st.tok_kinds, pos)
         let word = token_text(st, pos)
         let in_enum = depth > 0 && ivec_get(scopes, depth - 1) == 1
+        if kind == TOK_AT && !bundled { check_public_annotation(st, pos + 1) }
         if kind == TOK_AT && pos >= annotation_end {
             let next = migration_annotation_prefix(st, pos, source, in_enum)
             // Visit arguments too: retired operators inside annotation values
@@ -30,13 +94,7 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
         if kind == TOK_BANG && migration_error_union(st, pos, first, arrowless_returns, in_enum) {
             report_error_at(st, pos, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
         } else if kind == TOK_CONCAT {
-            // The pinned recipe producers still generate concatenation with
-            // `++`. Canonicalize those internal tokens while source files
-            // receive the migration error. String literal contents stay intact.
-            if migration_recipe_source(svec_get(st.tok_files, pos)) {
-                ivec_set(st.tok_kinds, pos, TOK_PLUS)
-                svec_set(st.tok_texts, pos, "+")
-            } else { message = "string concatenation `++` is retired; use `+`" }
+            message = "string concatenation `++` is retired; use `+`"
         } else if kind == TOK_COLON_COLON {
             message = "static member separator `::` is retired; use `.`"
         } else if kind == TOK_ORELSE {
@@ -47,6 +105,28 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
             depth > 0 && ivec_get(scopes, depth - 1) == 2 && migration_receive_arm(st, pos, first) {
             message = "select receive pipe bindings are retired; use `value = recv(channel) => { ... }`"
         } else if kind == TOK_IDENT {
+            if word == "extern" && ivec_get(st.tok_kinds, pos + 1) == TOK_STR &&
+                token_text(st, pos + 1) == "c" && !metadata_declaration(st, pos) {
+                report_syntax_migration(st, pos + 1, "extern")
+            }
+            if migration_legacy_fields(st, pos, word) {
+                report_syntax_migration(st, pos, "fields")
+            }
+            if word == "hdr" && ivec_get(st.tok_kinds, pos - 1) == TOK_LBRACKET &&
+                ivec_get(st.tok_kinds, pos + 1) == TOK_COLON {
+                report_syntax_migration(st, pos, "header")
+            }
+            if (word == "Key" && ivec_get(st.tok_kinds, pos + 1) == TOK_LBRACKET) ||
+                (word == "context" && ivec_get(st.tok_kinds, pos + 1) == 46 && token_text(st, pos + 2) == "get") {
+                report_error_at(st, pos, "E0733",
+                    "dynamic context `Key[T]` and `context.get` were removed; use std.task.Local for metadata or pass a capability explicitly")
+            }
+            if word == "import" && token_text(st, pos + 1) == "std" &&
+                ivec_get(st.tok_kinds, pos + 2) == 46 &&
+                (token_text(st, pos + 3) == "ctx" || token_text(st, pos + 3) == "context") {
+                report_error_at(st, pos, "E0733",
+                    "dynamic context imports were removed; use std.task.Local for metadata or pass a capability explicitly")
+            }
             if word == "fn" {
                 let start = migration_function_return(st, pos)
                 if start >= 0 { let _return = ivec_push(arrowless_returns, start) }
@@ -196,9 +276,18 @@ fn migration_error_union(st: CompilerState, bang: i64, first: i64, returns: i64,
     return false
 }
 
-fn migration_recipe_source(file: String) -> bool {
-    return file == "<JSON derive support>" ||
-        (str_at(file, str_len(file) - 1) == TOK_RPAREN && suspend_contains(file, " (derived "))
+fn migration_legacy_fields(st: CompilerState, pos: i64, name: String) -> bool {
+    if name != "fields" && name != "fields_of" { return false }
+    let next = ivec_get(st.tok_kinds, pos + 1)
+    let member = ivec_get(st.tok_kinds, pos - 1) == TOK_DOT
+    let meta = member && token_text(st, pos - 2) == "meta" &&
+        (ivec_get(st.tok_kinds, pos - 3) != TOK_DOT || token_text(st, pos - 4) == "std")
+    if name == "fields" { return meta && next == TOK_LBRACKET }
+    if token_text(st, pos - 1) == "fn" || (member && !meta) { return false }
+    if next == TOK_LPAREN { return token_text(st, pos + 2) == "comptime" }
+    if next != TOK_LBRACKET { return false }
+    let end = migration_after_pair(st, pos + 1, TOK_LBRACKET, TOK_RBRACKET)
+    return end >= 0 && ivec_get(st.tok_kinds, end) == TOK_LPAREN
 }
 
 fn migration_function_return(st: CompilerState, function: i64) -> i64 {
@@ -327,7 +416,7 @@ fn migration_annotation_prefix(st: CompilerState, first: i64, source: String, in
         if name == "value" {
             report_error_at(st, at + 1, "E0700", "`@value` is retired; structs and enums are pure values by default")
         } else if name == "context_value" {
-            report_error_at(st, at + 1, "E0702", "`@context_value` is retired; use `Key[T]`")
+            report_error_at(st, at + 1, "E0702", "`@context_value` is retired; pass a capability explicitly")
         } else if name == "may_suspend" {
             report_error_at(st, at + 1, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
         }
@@ -360,13 +449,7 @@ fn migration_annotation_prefix(st: CompilerState, first: i64, source: String, in
 }
 
 fn suspend_contains(s: String, needle: String) -> bool {
-    if str_len(needle) == 0 { return true }
-    let mut i: i64 = 0
-    while i + str_len(needle) <= str_len(s) {
-        if str_eq(str_slice(s, i, i + str_len(needle)), needle) { return true }
-        i += 1
-    }
-    return false
+    return contains(s, needle)
 }
 
 fn metadata_declaration(st: CompilerState, pos: i64) -> bool {

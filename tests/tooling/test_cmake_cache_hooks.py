@@ -51,6 +51,21 @@ with tempfile.TemporaryDirectory() as directory:
     source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+if "--emit-depfile" in arguments:
+    depfile = Path(arguments[arguments.index("--emit-depfile") + 1])
+    depfile.parent.mkdir(parents=True, exist_ok=True)
+
+    def escape_path(path):
+        return "".join(
+            "\\\\" + character if character in " \\t#:\\\\" else
+            "$$" if character == "$" else character
+            for character in path.as_posix()
+        )
+
+    depfile.write_text(
+        f"{escape_path(output)}: {escape_path(Path(arguments[1]))}\\n",
+        encoding="utf-8",
+    )
 """
 
 
@@ -180,9 +195,50 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 self.assertIn("libkova_rt_core.a", public)
                 self.assertNotIn("--link-object", public)
 
+    def test_runtime_depfiles_require_a_writable_compiler(self):
+        objects = ["obs_c_abi_exports", "mem_c_abi_exports"]
+        if platform.system() == "Linux":
+            objects.extend(["obs_flight_recorder", "obs_flight_watchdog"])
+        extension = "obj" if os.name == "nt" else "o"
+        compiler = self.fake_compiler(self.work)
+        for mode, option in (
+            ("seed", "-DKEEL_BOOTSTRAP_FROM_SEED=ON"),
+            ("prebuilt", f"-DKOVA_PREBUILT_COMPILER={compiler}"),
+            ("cached", f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}"),
+        ):
+            build = self.work / mode
+            self.configure(build, option, "-DKOVA_USE_EXACT_DEPFILE=ON")
+            for name in objects:
+                with self.subTest(mode=mode, name=name):
+                    target = f"kova_rt/{name}.{extension}"
+                    commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                    compile_line = commands.stdout.splitlines()[-1]
+                    self.assertEqual("--emit-depfile" in compile_line, mode == "cached")
+                    self.assertEqual("rewrite_kova_depfile.py" in compile_line, mode == "cached")
+                    if mode != "cached":
+                        query = self.command("ninja", "-C", build, "-t", "query", target)
+                        self.assertIn("runtime/atomic.kova", query.stdout.replace("\\", "/"))
+
+    def test_prebuilt_stage0_leaves_runtime_exports_to_stage1(self):
+        build = self.work / "prebuilt"
+        self.configure(build, f"-DKOVA_PREBUILT_COMPILER={self.fake_compiler(self.work)}",
+                       "-DKEEL_CACHE_STAGE1_OBJECTS=ON")
+        commands = self.command("ninja", "-C", build, "-t", "commands", "kova_rt_core")
+        lines = commands.stdout.replace("\\", "/").splitlines()
+        for source in ("os/c_abi_exports", "debug/c_abi_exports", "host/os_c_abi_exports",
+                       "fs/c_abi_exports", "host/cache_c_abi_exports"):
+            with self.subTest(source=source):
+                builds = [line for line in lines if f"runtime/{source}.kova" in line and "--emit-obj" in line]
+                self.assertEqual(len(builds), 1)
+                self.assertIn("stage1-bin/kova-bootstrap", builds[0])
+                self.assertIn(f"KEEL_SOURCE_ROOT={ROOT.as_posix()}", builds[0])
+
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
+        seed_context = "keel_seed_context_compat"
+        stage1_target = f"stage1-bin/kova{suffix}"
+        bootstrap_target = f"stage1-bin/kova-bootstrap{suffix}"
         for cache_objects in ("ON", "OFF"):
             with self.subTest(cache_objects=cache_objects):
                 build = self.work / cache_objects
@@ -194,17 +250,43 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 rsp = (build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
                 self.assertRegex(rsp.replace("\\", "/"), r"/libkeel_rt\.a|keel_rt\.lib")
                 self.assertNotIn(archive, rsp)
+                self.assertNotIn(seed_context, rsp)
                 bootstrap = self.command(
-                    "ninja", "-C", build, "-t", "commands", f"stage1-bin/kova{suffix}",
+                    "ninja", "-C", build, "-t", "commands", bootstrap_target,
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
+                self.assertIn(seed_context, bootstrap.splitlines()[-1])
+                stage1 = self.command(
+                    "ninja", "-C", build, "-t", "commands", stage1_target,
+                ).stdout
+                self.assertIn(archive, stage1.splitlines()[-1])
+                self.assertIn(seed_context, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
                         query = self.command("ninja", "-C", build, "-t", "query", target).stdout
                         self.assertIn(f"\n    {archive}\n", query)
                         commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                        if output == "stage1-test-harness/stage1-tests":
+                            compile_commands = [
+                                line.replace("\\", "/") for line in commands.stdout.splitlines()
+                                if "stage1_test_harness.kova" in line and "--self-link" in line
+                            ]
+                            self.assertEqual(len(compile_commands), 1)
+                            compile_command = compile_commands[0]
+                            self.assertIn("--checkout-imports", compile_command)
+                            for name, value in (
+                                ("KEEL_SOURCE_ROOT", ROOT), ("KEEL_INSTALLED_ROOT", ROOT),
+                                ("KEEL_STD_DIR", ROOT / "std"), ("KOVA_STD_DIR", ROOT / "std"),
+                            ):
+                                self.assertIn(f"{name}={value.as_posix()}", compile_command)
+                            staged = (build / "stage1-test-harness/sources").as_posix()
+                            self.assertIn(f"{staged}/compiler/stage1_test_harness.kova", compile_command)
+                            self.assertNotIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
+                            self.assertNotIn(f"KEEL_STD_DIR={staged}/std", compile_command)
+                            self.assertNotIn(f"KOVA_STD_DIR={staged}/std", compile_command)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
+                        self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":
                             self.assertRegex(
                                 link, r"--link-object .*@.*keel_backend_libs\.rsp.*?/libkova_rt_core\.a",
@@ -226,8 +308,25 @@ class CMakeCacheHooksTests(unittest.TestCase):
         for archive in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
             with self.subTest(archive=archive):
                 query = self.command("ninja", "-C", build, "-t", "query", archive).stdout
-                for leaf in ("keel_rt_arch.o", "keel_rt_atomic.o"):
-                    self.assertIn(f"\n    {leaf}\n", query)
+                self.assertIn("\n    keel_rt_arch.o\n", query)
+                # KOV-1432 lowers atomics inline in LLVM.
+                self.assertNotIn("keel_rt_atomic.o", query)
+
+        for target in ("kova_runtime_native_sanitizers", "kova_rt_arena_dma_reclaim_sanitizers"):
+            with self.subTest(target=target):
+                commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                link = commands.stdout.splitlines()[-1]
+                if platform.system() == "Linux":
+                    self.assertRegex(
+                        link, r"--start-group\b.*libkeel_rt_native_sanitizers\.a\b"
+                        r".*libkova_rt_core\.a\b.*--end-group\b",
+                    )
+                else:
+                    self.assertNotIn("--start-group", link)
+                    self.assertRegex(
+                        link, r"libkeel_rt_native_sanitizers\.a\b.*libkova_rt_core\.a\b"
+                        r".*libkeel_rt_native_sanitizers\.a\b",
+                    )
 
     @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
     def test_windows_stage1_link_commands_expand_crt(self):
@@ -255,6 +354,28 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         for argument in arguments:
                             self.assertIn(argument, lines[0])
 
+    def test_makefiles_backend_response_omits_seed_stub_objects(self):
+        target = self.work / "CMakeFiles" / "kova-seed-boot.dir"
+        target.mkdir(parents=True)
+        sources = sorted((ROOT / "bootstrap").glob("seed_*_stubs.c"))
+        self.assertTrue(sources)
+        for extension in ("o", "obj"):
+            with self.subTest(extension=extension):
+                stubs = [f"CMakeFiles/kova-seed-boot.dir/bootstrap/{source.name}.{extension}"
+                         for source in sources]
+                (target / "link.txt").write_text(
+                    f"cc {' '.join(stubs)} -o kova-seed-boot libkeel_rt.a\n", encoding="utf-8",
+                )
+                self.command(
+                    sys.executable, ROOT / "scripts/gen_backend_rsp.py", self.work,
+                    "--msvc-runtime=MultiThreaded",
+                )
+                response = (self.work / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+                for source in sources:
+                    with self.subTest(source=source.name):
+                        self.assertNotIn(f"{source.name}.{extension}", response)
+                self.assertIn("libkeel_rt.a", response)
+
     def test_backend_response_rejects_unexpanded_generator_expressions(self):
         script = ROOT / "scripts/gen_backend_rsp.py"
         rsp = self.work / "keel_backend_libs.rsp"
@@ -276,7 +397,68 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIn("Unexpanded generator expression in", result.stderr)
 
-    def test_prebuilt_backend_requires_defined_host_shims(self):
+    def test_static_compiler_only_rejects_shared_backend_response(self):
+        rsp = self.work / "backend.rsp"
+        nested = self.work / "nested backend.rsp"
+        # Satisfy the host-shim check before testing static link policy.
+        _, current = self.build_host_shim_archives()
+        valid_backend = f'"{current}"\n'
+        options = ["-DKEEL_BOOTSTRAP_FROM_SEED=OFF", f"-DKOVA_BOOTSTRAP={sys.executable}",
+                   f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}"]
+        if sys.platform.startswith("linux"):
+            sysroot = self.work / "musl"
+            (sysroot / "lib").mkdir(parents=True)
+            for name in ("libc.a", "crt1.o"):
+                (sysroot / "lib" / name).touch()
+            options.extend(("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON", f"-DKOVA_MUSL_SYSROOT={sysroot}"))
+        for mode, library in (("KOVA_STATIC_DIST", "libkeel_llvm_bridge.dylib"),
+                              ("KOVA_STATIC_TOOLCHAIN", "libLLVM.so.23.1")):
+            with self.subTest(mode=mode):
+                entry = f'"{self.work / library}"\n'
+                if mode == "KOVA_STATIC_TOOLCHAIN":
+                    nested.write_text(entry, encoding="utf-8")
+                    entry = f'"@{nested}"\n'
+                rsp.write_text(valid_backend + entry, encoding="utf-8")
+                build = self.work / mode
+                result = self.configure(build, *options, f"-D{mode}=ON", succeeds=False)
+                self.assertIn("forbids shared backend input", result.stderr)
+                self.assertIn(library, result.stderr)
+
+                rsp.write_text(valid_backend + f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
+                self.configure(build, *options, f"-D{mode}=ON")
+
+    def test_static_response_rejects_backend_library_flags(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "backend.rsp"
+        nested = self.work / "nested backend.rsp"
+        for flag in (
+            "-lLLVM", "-lLLVM-23", "-lLLVMCore", "-lLLD", "-llldELF",
+            "-lkeel_llvm_bridge", "-l LLVM", "-l keel_llvm_bridge",
+            "-l:libLLVM.so.23", "-l:libkeel_llvm_bridge.dylib",
+            "-l:backend.dll", "-l:backend.tbd",
+        ):
+            for indirect in (False, True):
+                with self.subTest(flag=flag, indirect=indirect):
+                    nested.write_text(flag + "\n", encoding="utf-8")
+                    rsp.write_text(f'"@{nested}"\n' if indirect else flag + "\n", encoding="utf-8")
+                    result = self.command(
+                        sys.executable, script, "--validate-static-response", rsp, succeeds=False,
+                    )
+                    self.assertIn("forbids shared backend input", result.stderr)
+                    self.assertIn(flag.split()[-1], result.stderr)
+
+    def test_static_response_allows_system_and_archive_library_flags(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "backend.rsp"
+        rsp.write_text(
+            "-lSystem -lm -lpthread -ldl -lz -lzstd -lcurses -lncurses "
+            "-lc++ -lstdc++ -lrt -lc -l m "
+            "-l:libLLVM.a -l:libLLD.a -l:libkeel_llvm_bridge.a -l :libLLVM.a\n",
+            encoding="utf-8",
+        )
+        self.command(sys.executable, script, "--validate-static-response", rsp)
+
+    def build_host_shim_archives(self):
         shims = (
             "keel_host_clonefile", "keel_host_file_fileno", "keel_host_fsync",
             "keel_host_hard_link", "keel_host_lstat_raw", "keel_host_pwrite", "keel_host_sha256",
@@ -302,8 +484,10 @@ class CMakeCacheHooksTests(unittest.TestCase):
         fixture = self.work / "archives"
         self.command("cmake", "-S", self.work, "-B", fixture, "-G", "Ninja")
         self.command("cmake", "--build", fixture)
-        legacy, current = (fixture / "archives.txt").read_text(encoding="utf-8").splitlines()
+        return (fixture / "archives.txt").read_text(encoding="utf-8").splitlines()
 
+    def test_prebuilt_backend_requires_defined_host_shims(self):
+        legacy, current = self.build_host_shim_archives()
         compiler = self.work / "bootstrap.py"
         compiler.touch()
         rsp = self.work / "keel_backend_libs.rsp"
@@ -341,6 +525,14 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIn("missing required keel_host_* shims", " ".join(result.stderr.split()))
         self.assertIn("keel_host_hard_link", result.stderr)
+
+        # A build-tree response file names only the C runtime. Self-link
+        # also loads the sibling pure-Kova archive containing the host shims.
+        runtime = self.work / "libkeel_rt.a"
+        shutil.copyfile(legacy, runtime)
+        shutil.copyfile(current, self.work / "libkova_rt_core.a")
+        rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
+        self.configure(self.work / "split", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
 
     def test_prebuilt_backend_shim_archive_formats(self):
         shims = (
@@ -433,24 +625,94 @@ add_dependencies(compiler fixture_object)
 target_compile_definitions(compiler PRIVATE "FIXTURE_OBJECT=\\\"$<TARGET_OBJECTS:fixture_object>\\\"")
 ''', encoding="utf-8")
         (source / "object.c").write_text("int fixture_symbol;\n", encoding="utf-8")
-        (source / "compiler.c").write_text('''\
+        (source / "compiler.c").write_text(r'''
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+
+static int make_parent_directories(const char *path) {
+    char *parent = malloc(strlen(path) + 1);
+    if (!parent) return 1;
+    strcpy(parent, path);
+    for (char *cursor = parent + 1; *cursor; ++cursor) {
+        if (*cursor != '/'
+#ifdef _WIN32
+            && *cursor != '\\'
+#endif
+        ) continue;
+#ifdef _WIN32
+        if (cursor == parent + 2 && parent[1] == ':') continue;
+#endif
+        char separator = *cursor;
+        *cursor = '\0';
+#ifdef _WIN32
+        int result = _mkdir(parent);
+#else
+        int result = mkdir(parent, 0777);
+#endif
+        *cursor = separator;
+        if (result != 0 && errno != EEXIST) {
+            free(parent);
+            return 1;
+        }
+    }
+    free(parent);
+    return 0;
+}
+
+static void escape_path(FILE *output, const char *path) {
+    for (const char *cursor = path; *cursor; ++cursor) {
+        char character = *cursor;
+#ifdef _WIN32
+        if (character == '\\') character = '/';
+        if (character == ':' && cursor == path + 1) {
+            fputc(character, output);
+            continue;
+        }
+#endif
+        if (strchr(" \t#:\\", character)) fputc('\\', output);
+        if (character == '$') fputc('$', output);
+        fputc(character, output);
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc < 4 || strcmp(argv[1], "build") != 0) return 1;
+    const char *output_path = NULL;
+    const char *depfile_path = NULL;
     for (int i = 2; i + 1 < argc; ++i) {
-        if (strcmp(argv[i], "-o") != 0) continue;
-        FILE *input = fopen(FIXTURE_OBJECT, "rb");
-        FILE *output = fopen(argv[i + 1], "wb");
-        if (!input || !output) return 1;
-        int byte;
-        while ((byte = fgetc(input)) != EOF) {
-            if (fputc(byte, output) == EOF) return 1;
-        }
-        return ferror(input) || fclose(output) != 0;
+        if (strcmp(argv[i], "-o") == 0) output_path = argv[++i];
+        else if (strcmp(argv[i], "--emit-depfile") == 0) depfile_path = argv[++i];
     }
-    return 1;
+    if (!output_path || make_parent_directories(output_path)) return 1;
+    FILE *input = fopen(FIXTURE_OBJECT, "rb");
+    FILE *output = fopen(output_path, "wb");
+    if (!input || !output) return 1;
+    int byte;
+    while ((byte = fgetc(input)) != EOF) {
+        if (fputc(byte, output) == EOF) return 1;
+    }
+    int failed = ferror(input);
+    failed |= fclose(input) != 0;
+    failed |= fclose(output) != 0;
+    if (failed) return 1;
+    if (depfile_path) {
+        if (make_parent_directories(depfile_path)) return 1;
+        FILE *depfile = fopen(depfile_path, "wb");
+        if (!depfile) return 1;
+        escape_path(depfile, output_path);
+        fputs(": ", depfile);
+        escape_path(depfile, argv[2]);
+        fputc('\n', depfile);
+        failed = ferror(depfile);
+        failed |= fclose(depfile) != 0;
+    }
+    return failed;
 }
 ''', encoding="utf-8")
         build = self.work / "compiler build"

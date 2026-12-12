@@ -424,6 +424,17 @@ class NativeKeysTests(RepositoryFixture):
         self.write(helper.STAGE1_ENTRY, "import compiler\nimport std.bytes\nimport rt.mem.arena\n")
         self.write("std/bytes.kova", "package std.bytes\n")
         self.write("runtime/mem/arena.kova", "package rt.mem.arena\n")
+        self.write("runtime/mem/island.kova", "package rt.mem.island\nimport rt.mem.foreign_borrows\n")
+        self.write(
+            "runtime/mem/arena_core.kova",
+            "package rt.mem.arena_core\nimport rt.mem.arena_pool\nimport rt.mem.arena_observation\n",
+        )
+        for module in ("arena_pool", "arena_observation", "system_allocator", "perf_counters"):
+            self.write(f"runtime/mem/{module}.kova", f"package rt.mem.{module}\n")
+        self.write("runtime/fs/c_abi_exports.kova", "package rt.fs.c_abi_exports\nimport rt.fs.walk\n")
+        self.write("runtime/fs/walk.kova", "package rt.fs.walk\n")
+        self.write("runtime/debug/c_abi_exports.kova", "package rt.debug.c_abi_exports\nimport rt.debug.packet\n")
+        self.write("runtime/debug/packet.kova", "package rt.debug.packet\n")
 
         def key(*args, **changes):
             return self.native_keys(
@@ -443,7 +454,15 @@ class NativeKeysTests(RepositoryFixture):
         for path in (
             "compiler/compiler.kova", "compiler/asset.txt", "std/bytes.kova",
             "runtime/mem/arena.kova", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
-            "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt.h",
+            "runtime/mem/foreign_borrows.kova", "runtime/mem/arena_core.kova",
+            "runtime/mem/arena_pool.kova", "runtime/mem/arena_observation.kova",
+            "runtime/mem/system_allocator.kova", "runtime/mem/perf_counters.kova",
+            "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+            "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
+            "runtime/fs/walk.kova", "runtime/host/cache_c_abi_exports.kova",
+            "bootstrap/seed_debug_os_stubs.c",
+            "runtime/debug/packet.kova", "runtime/os/c_abi_exports.kova", "runtime/host/os_c_abi_exports.kova",
+            "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",
         ):
@@ -486,10 +505,28 @@ class NativeKeysTests(RepositoryFixture):
         self.write("bootstrap/stage1_seed.bc", b"new seed")
         self.assertNotEqual(key("seed"), seed)
         self.assertEqual(key("stage0"), stage0)
+        (self.root / "bootstrap/stage1_seed.bc").unlink()
+        self.write("bootstrap/SEED_MANIFEST.txt", "bitcode_sha256=" + "a" * 64 + "\n")
+        manifest_seed = key("seed")
+        self.write("bootstrap/SEED_MANIFEST.txt", "bitcode_sha256=" + "b" * 64 + "\n")
+        self.assertNotEqual(key("seed"), manifest_seed)
         lock = self.lock_document()
         lock["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
         self.write("bootstrap.lock", json.dumps(lock))
         self.assertNotEqual(key("stage0"), stage0)
+
+    def test_stage0_preparation_invalidates_stage1_objects_and_executable(self):
+        sdk = self.make_sdk()
+        args = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment()
+        baseline = self.native_keys(*args, environment=environment)
+        for path in ("cmake/prepare_stage0_std.py", "bootstrap/stage0_atomic.kova"):
+            with self.subTest(path=path):
+                self.write(path, "stage0 source preparation changed\n")
+                changed = self.native_keys(*args, environment=environment)
+                for key in ("stage1_objects_action_key", "stage1_exe_action_key"):
+                    self.assertNotEqual(changed[key], baseline[key])
+                baseline = changed
 
     def test_shared_bridge_key_tracks_bridge_and_link_configuration(self):
         sdk = self.make_sdk()
@@ -506,6 +543,7 @@ class NativeKeysTests(RepositoryFixture):
         for path in (
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "compiler/backend/llvm/bridge/llvm_bridge.h",
+            "runtime/native/hotpatch_reloc_core.h",
             "cmake/KeelSharedLlvmBridge.cmake",
             "cmake/keel_llvm_bridge.def",
             "cmake/keel_llvm_bridge.exports",
