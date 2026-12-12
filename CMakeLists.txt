@@ -864,6 +864,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_core_pal.c
     runtime/native/rt_coro.c
     runtime/native/rt_carrier.c
+    runtime/native/rt_obs_log_pal.c
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_keel_abi.c
@@ -2180,6 +2181,7 @@ endforeach()
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
+list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/log_exports.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -3868,6 +3870,14 @@ keel_add_runtime_test(debug)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub keel_rt_obs_stub)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
+if(UNIX)
+    add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
+    target_link_libraries(kova_obs_log_export_tests PRIVATE kova_rt_core keel_rt kova_rt_core keel_rt)
+    keel_enable_warnings(kova_obs_log_export_tests)
+    add_test(NAME kova_obs_log_export_tests COMMAND kova_obs_log_export_tests)
+    set_tests_properties(kova_obs_log_export_tests PROPERTIES TIMEOUT 30)
+    add_dependencies(kova_rt_obs_stub_tests kova_obs_log_export_tests)
+endif()
 if(TARGET kova_flight_recorder_tests)
     add_dependencies(kova_rt_obs_stub_tests kova_flight_recorder_tests)
 endif()
