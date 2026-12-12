@@ -2445,12 +2445,16 @@ else()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
         set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}" "${_keel_runtime-core_cache_manifest}")
         set(rewrite)
-        if(KOVA_USE_EXACT_DEPFILE)
+        set(depfile_arg)
+        set(depfile_keyword)
+        # The seed-linked intermediate compiler only provides FS reads.
+        # Track the full source set until the final compiler can write depfiles.
+        if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_seed_fs_cache_inputs)
             set(source_deps "${piece}" "${_keel_rewrite_depfile}" "${_keel_runtime-core_cache_manifest}")
             set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
                 ${_kova_rt_source_membership_args} "${object}.d" "${object}")
+            keel_depfile_args("${object}.d")
         endif()
-        keel_depfile_args("${object}.d")
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${piece}"
