@@ -401,6 +401,46 @@ fn main() -> i64 {
                     self.assertRegex(ir, rf"\bcall\b[^\n]*@{symbol}\(")
                 self.check("run", source, optimization)
 
+    def compile_c_fixture(self, fixture):
+        if os.name == "nt":
+            object_file = fixture.with_suffix(".obj")
+            # Let Keel's linker select the CRT.
+            command = ["cl", "/nologo", "/std:c11", "/Zl", "/c", fixture, f"/Fo{object_file}"]
+        else:
+            object_file = fixture.with_suffix(".o")
+            command = ["cc", "-std=c11", "-c", fixture, "-o", object_file]
+        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        return object_file
+
+    def test_fieldless_enum_abi(self):
+        fixture = self.write("enum.c", """#include <stdint.h>
+enum Mode { Read, Write };
+enum Mode choose_mode(enum Mode mode) { return mode == Write ? Read : Write; }
+uint8_t choose_byte(uint8_t tag) { return tag == 1 ? 0 : 1; }
+""")
+        object_file = self.compile_c_fixture(fixture)
+        source = self.write("enum.kova", """
+@repr(.c)
+enum Mode { Read, Write }
+@repr(.u8)
+enum ByteTag { First, Second }
+extern "C" fn choose_mode(mode: Mode) -> Mode
+extern "C" fn choose_byte(tag: ByteTag) -> ByteTag
+fn main() -> i64 {
+    unsafe {
+        assert(choose_mode(Mode.Write) == Mode.Read)
+        assert(choose_mode(Mode.Read) == Mode.Write)
+        assert(choose_byte(ByteTag.Second) == ByteTag.First)
+        assert(choose_byte(ByteTag.First) == ByteTag.Second)
+    }
+    return 0
+}
+""")
+        for optimization in ("-O0", "-O3"):
+            with self.subTest(optimization=optimization):
+                self.check("run", source, optimization, f"--link-lib={object_file}")
+
     def test_native_pointer_ownership(self):
         fixture = self.write("native-pointer.c", """#include <stdbool.h>
 #include <stdint.h>
@@ -429,16 +469,7 @@ bool ffi_release_verified(void) {
     return releases == 1 && released_allocation;
 }
 """)
-        if os.name == "nt":
-            object_file = self.root / "native-pointer.obj"
-            # Let Keel's linker select the CRT.
-            command = ["cl", "/nologo", "/std:c11", "/Zl", "/c", fixture, f"/Fo{object_file}"]
-        else:
-            object_file = self.root / "native-pointer.o"
-            command = ["cc", "-std=c11", "-c", fixture, "-o", object_file]
-        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-
+        object_file = self.compile_c_fixture(fixture)
         source = self.write("native-pointer.kova", """extern "C" fn strchr(s: String, byte: i32) -> *const u8
 extern "C" fn ffi_allocate(size: usize) -> *mut i64
 extern "C" fn ffi_release(ptr: *mut void)

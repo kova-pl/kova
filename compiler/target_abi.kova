@@ -7,6 +7,15 @@ import std.text.{contains, ends_with}
 
 // Source-level C interfaces and their LLVM signatures.
 
+fn lil_c_enum_tag(m: LilLowerer, ty: String) -> Result[String, String] {
+    let info = m.types.get(ty) ?? { return Err("unknown foreign enum " + ty) }
+    let tag = lil_enum_tag(info)
+    if (info.tag != "c" && info.tag != tag) || (try lil_enum_size(m, info, 0)) != 0 {
+        return Err("foreign enum requires a fixed representation and no payload: " + ty)
+    }
+    return Ok(tag)
+}
+
 fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
     if lil_is_text(ty) { return Ok("ptr") }
     if str_starts_with(ty, "struct:") {
@@ -14,7 +23,7 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
         if info.kind != "STRUCT_C" { return Err("foreign record lacks repr(c): " + ty) }
         return lil_type(m, ty)
     }
-    if str_starts_with(ty, "enum:") || str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
+    if str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
        str_starts_with(ty, "slice:") || str_starts_with(ty, "closure:") {
         return Err("foreign aggregate ABI requires an adapter for " + ty)
     }
@@ -172,6 +181,10 @@ fn lil_math_call(b: LilBody, name: String, ty: String, args: String, count: i64)
 }
 
 fn lil_c_vararg(b: LilBody, v: LilValue) -> Result[LilValue, String] {
+    if str_starts_with(v.ty, "enum:") {
+        let tag = try lil_c_enum_tag(b.module, v.ty)
+        return lil_c_vararg(b, try lil_extract(b, v, tag, "0"))
+    }
     let bits = lil_integer_bits(b.module, v.ty)
     if v.ty == "f32" { return lil_cast(b, v, "f64") }
     if bits > 0 && bits < 32 { return lil_cast(b, v, "i32") }
@@ -239,13 +252,14 @@ fn lil_foreign_declare(m: LilLowerer, f: LilFunction, name: String) -> Result[vo
 
 struct LilAbiPiece { llvm: String, offset: i64, size: i64 }
 struct LilAbiLeaf { llvm: String, offset: i64, size: i64, align: i64 }
-struct LilAbiArg { mode: LilAbiPass, extend: String, layout: LilLayout }
+struct LilAbiArg { mode: LilAbiPass, extend: String, layout: LilLayout, enum_tag: String = "" }
 
 fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLeaf], limit: i64) -> Result[void, String] {
     let metric = try lil_layout(m, ty, 0)
     if metric.size == 0 { return Ok(void) }
     if !str_starts_with(ty, "struct:") {
-        leaves.push(LilAbiLeaf { llvm: try lil_type(m, ty), offset: offset, size: metric.size, align: metric.align })
+        let scalar = if str_starts_with(ty, "enum:") { try lil_c_enum_tag(m, ty) } else { ty }
+        leaves.push(LilAbiLeaf { llvm: try lil_type(m, scalar), offset: offset, size: metric.size, align: metric.align })
         return Ok(void)
     }
     let info = m.types.get(ty) ?? { return Err("unknown C ABI record " + ty) }
@@ -372,6 +386,11 @@ fn lil_c_sysv_record(layout: LilLayout, result: bool, leaves: Vec[LilAbiLeaf],
 
 fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> Result[LilAbiArg, String] {
     let family = lil_c_target(m.options.target)
+    if str_starts_with(ty, "enum:") {
+        let tag = try lil_c_enum_tag(m, ty)
+        let scalar = try lil_c_abi(m, tag, result, regs, pieces)
+        return Ok(LilAbiArg { enum_tag: tag, ..scalar })
+    }
     let llvm = try lil_c_type(m, ty)
     let word_size = lil_pointer_bits(m) / 8
     let layout = if lil_is_text(ty) { LilLayout { size: word_size, align: word_size } }
@@ -532,6 +551,11 @@ fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] 
 
 fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
                     arguments: Vec[String]) -> Result[void, String] {
+    if abi.enum_tag != "" {
+        let tag = try lil_extract(b, value, abi.enum_tag, "0")
+        arguments.push(lil_c_param(pieces.index_get(0).llvm, abi, true) + " " + tag.ir)
+        return Ok(void)
+    }
     let llvm = try lil_type(b.module, value.ty)
     if abi.mode != LilAbiPass.Direct {
         let alignment = lil_c_arg_align(b.module, abi)
@@ -552,6 +576,9 @@ fn lil_foreign_result(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbi
     if ret == "void" {
         lil_instruction(b, call)
         return Ok(LilValue { ty: ty, ir: "zeroinitializer" })
+    }
+    if abi.enum_tag != "" {
+        return lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, lil_value(b, abi.enum_tag, call), "0")
     }
     let value = lil_value(b, ty, call)
     if ret == (try lil_type(b.module, ty)) { return Ok(value) }
@@ -664,6 +691,10 @@ fn lil_export_arg(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiec
         signature.push("ptr " + base)
         return lil_from_cstr(b, LilValue { ty: "ptr:u8", ir: base }, ty)
     }
+    if abi.enum_tag != "" {
+        signature.push(lil_c_param(first.llvm, abi, true) + " " + base)
+        return lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, LilValue { ty: abi.enum_tag, ir: base }, "0")
+    }
     if pieces.len() == 1 && first.llvm == llvm {
         signature.push(lil_c_param(llvm, abi, true) + " " + base)
         return Ok(LilValue { ty: ty, ir: base })
@@ -682,6 +713,9 @@ fn lil_export_ret(b: LilBody, value: LilValue, ret: String, abi: LilAbiArg, piec
     if abi.mode == LilAbiPass.Sret {
         try lil_store(b, LilPlace { ty: value.ty, ptr: "%result", alignment: abi.layout.align }, value)
         lil_terminate(b, "ret void")
+    } else if abi.enum_tag != "" {
+        let tag = try lil_extract(b, value, abi.enum_tag, "0")
+        lil_terminate(b, "ret " + ret + " " + tag.ir)
     } else if lil_is_text(value.ty) {
         let address = try lil_slice_parts(b, value)
         lil_terminate(b, "ret ptr " + address.ptr)
