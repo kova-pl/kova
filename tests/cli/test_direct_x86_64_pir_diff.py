@@ -63,6 +63,21 @@ ENDFN
 FN int_then_float i64 guard:i64 value:struct:FloatField
 RET (bin + (var guard) (cast i64 (field (var value) x 0)))
 ENDFN
+FN saturating_sub_u8 u8 a:u8 b:u8
+RET (intop saturating_sub (var a) (var b))
+ENDFN
+FN scalar_char char code:u32
+RET (cast char (var code))
+ENDFN
+FN negated_f64_bits u64 value:f64
+RET (bitcast u64 (un - (var value)))
+ENDFN
+FN to_u64 u64 value:f64
+RET (cast u64 (var value))
+ENDFN
+FN to_i8 i8 value:f32
+RET (cast i8 (var value))
+ENDFN
 ; @loc 0 5 1 pub
 FN message str
 ; @loc 0 6 5
@@ -257,6 +272,12 @@ struct three_bytes { uint8_t a, b, c; };
 struct float_field { float x; };
 int64_t keel_fn_small_then_int(struct three_bytes, int64_t);
 int64_t keel_fn_int_then_float(int64_t, struct float_field);
+uint8_t keel_fn_saturating_sub_u8(uint8_t, uint8_t);
+uint32_t keel_fn_scalar_char(uint32_t);
+uint64_t keel_fn_negated_f64_bits(double);
+uint64_t keel_fn_to_u64(double);
+int8_t keel_fn_to_i8(float);
+static int expect_trap;
 
 // These are the only runtime hooks used by the fixture.
 void *keel_arena_alloc(void *manager, int64_t size) {
@@ -266,14 +287,27 @@ void *keel_arena_alloc(void *manager, int64_t size) {
     return result;
 }
 void keel_trap_with_kind(int kind, const char *message) {
+    if (expect_trap) exit(77);
     fprintf(stderr, "unexpected trap %d: %s\\n", kind, message);
     abort();
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        expect_trap = 1;
+        if (strcmp(argv[1], "surrogate") == 0) keel_fn_scalar_char(0xD800);
+        if (strcmp(argv[1], "unsigned-overflow") == 0) keel_fn_to_u64(0x1p64);
+        if (strcmp(argv[1], "signed-overflow") == 0) keel_fn_to_i8(-129.0f);
+        return 1;
+    }
     const struct string_value string = keel_fn_message();
     if (string.length != 24 || memcmp(string.data, "abcdefghijklmnopqrstuvwx", 24)) return 1;
     if (keel_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
     if (keel_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
+    if (keel_fn_saturating_sub_u8(0, 1) != 0) return 4;
+    if (keel_fn_scalar_char(0xD7FF) != 0xD7FF || keel_fn_scalar_char(0xE000) != 0xE000) return 5;
+    if (keel_fn_negated_f64_bits(0.0) != UINT64_C(0x8000000000000000)) return 6;
+    if (keel_fn_to_u64(0x1.8p63) != UINT64_C(0xC000000000000000) ||
+        keel_fn_to_u64(-0.5) != 0 || keel_fn_to_i8(-128.75f) != -128) return 7;
     printf("%lld %lld %lld\\n", (long long)keel_fn_entry(-1),
            (long long)keel_fn_entry(7), (long long)keel_fn_entry(3));
     return 0;
@@ -306,14 +340,14 @@ class CompilerTest(unittest.TestCase):
         cls.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_PIR_DIFF_DIR=str(cls.directory))
 
     @classmethod
-    def command(cls, *args, env=None, read=False):
+    def command(cls, *args, env=None, read=False, status=0):
         log = cls.directory / "command.log"
         with log.open("wb") as output:
             result = subprocess.run(
                 args, cwd=cls.directory, env=cls.env if env is None else env,
                 stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
             )
-        if result.returncode:
+        if result.returncode != status:
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
             raise AssertionError(f"{args} exited {result.returncode}\n{tail}")
         return log.read_text(errors="replace") if read else ""
@@ -421,6 +455,19 @@ class DirectPirDifferential(CompilerTest):
             self.objdump, "--disassemble-symbols=keel_fn_int_then_float", obj, read=True,
         )
         self.assertRegex(sse, r"\bmovss\s+%xmm0,\s*-\w+\(%rbp\)")
+
+    def test_numeric_parity_x86_instructions(self):
+        obj = self.direct("pir")
+        for name, expected in (
+            ("saturating_sub_u8", r"movabsq?\s+\$0x?0?,\s*%rax"),
+            ("scalar_char", r"\$(?:0xd800|55296)\b"),
+            ("negated_f64_bits", r"\bxorps\b"),
+            ("to_u64", r"\bsubsd\b"),
+            ("to_i8", r"\bjae?\b"),
+        ):
+            with self.subTest(name=name):
+                code = self.command(self.objdump, f"--disassemble-symbols=keel_fn_{name}", obj, read=True)
+                self.assertRegex(code, expected)
 
     def test_mutation_through_prepublication_alias_rejects_both_consumers(self):
         for action in ("mutate-encode", "mutate-direct"):
@@ -531,10 +578,34 @@ class DirectPirDifferential(CompilerTest):
             binary = self.directory / route
             self.command(cc, harness, obj, "-o", binary)
             results.append(self.command(binary, read=True).strip())
+            for mode in ("surrogate", "unsigned-overflow", "signed-overflow"):
+                self.command(binary, mode, status=77)
         self.assertEqual(results, ["64 94 86"] * 3)
 
 
 class DirectSmokeFixtures(CompilerTest):
+    def test_struct_string_equality_falls_back_to_value_comparison(self):
+        source = self.directory / "string_equality.kova"
+        source.write_text("""\
+struct Label { text: String }
+pub fn labels_equal(left: Label, right: Label) -> bool { return left == right }
+fn main() -> i64 {
+    let left = Label { text: "direct equality" }
+    let right = Label { text: "direct " + "equality" }
+    if labels_equal(left, right) { return 0 }
+    return 1
+}
+""", encoding="utf-8")
+        obj = self.directory / "string_equality.o"
+        command = (self.compiler, "build", source, "--emit-obj", f"--target={LINUX}", "-o", obj)
+        diagnostic = self.command(*command, "--backend=direct-strict", status=1, read=True)
+        self.assertIn("direct-strict backend failed: direct_x86_64 aggregate equality", diagnostic)
+        self.command(*command, "--backend=direct")
+        self.assertIn(b"keel_str_value_eq", obj.read_bytes())
+        if platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"):
+            self.command(self.compiler, "run", source, "--backend=direct")
+        self.command(self.compiler, "run", source, "--backend=llvm")
+
     def run_fixture(self, name):
         fixture = ROOT / "tests" / "stage1_conformance" / f"x86_64_direct_{name}_test.kova"
         source = self.directory / fixture.name
