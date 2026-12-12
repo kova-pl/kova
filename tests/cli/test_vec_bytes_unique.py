@@ -1,0 +1,59 @@
+"""W-04 conformance against the compiler and stdlib in this checkout."""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+COMPILER = os.environ.get("KOVA", ROOT / "build/kova")
+
+
+class VecBytesTests(unittest.TestCase):
+    def compile(self, command, path):
+        return subprocess.run(
+            [COMPILER, command, path], cwd=ROOT, timeout=280,
+            capture_output=True, text=True,
+            env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT),
+                     KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std")),
+        )
+
+    def test_capacity_storage_and_recursive_drops(self):
+        run = self.compile("run", "tests/fixtures/vec_bytes_unique.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        # clear, popped owner, explicit destroy, nested drop, then stored and
+        # rejected values. Repeated or missing releases must fail the test.
+        self.assertEqual(run.stdout.splitlines(),
+                         [f"drop {n}" for n in (2, 1, 4, 5, 3, 6, 8, 7)])
+
+    def test_mutation_and_consumption_are_checked(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            path = Path(directory) / "owner.kova"
+            for constructor, mutation in (("Vec[i64].new()", "push(1)"),
+                                          ("Bytes.new()", "reserve(1)")):
+                for body, code in ((f"v.{mutation}", "E0203"),
+                                   ("v.destroy()\n    v.destroy()", "E0208")):
+                    with self.subTest(constructor=constructor, body=body):
+                        path.write_text("import std.collections\nimport std.bytes\n"
+                                        f"fn main() {{\n    let v = {constructor}\n    {body}\n}}\n")
+                        run = self.compile("check", path.relative_to(ROOT))
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertIn(code, run.stdout + run.stderr)
+
+    def test_shadow_methods_retired(self):
+        deleted = {"try_owned_with_capacity", "try_clone_owned", "owned_with_capacity",
+                   "owned_from_str", "slice_owned", "recv_owned_bytes"}
+        for path in (ROOT / "std").rglob("*.kova"):
+            methods = set(re.findall(r"^\s*pub fn (\w+)\b", path.read_text(), re.M))
+            self.assertFalse(deleted & methods, path)
+        self.assertIn("pub fn slice_copy(", (ROOT / "std/bytes/bytes.kova").read_text())
+        self.assertIn("pub fn from_owned(", (ROOT / "std/sys/verified_frame.kova").read_text())
+        for file in ("net/tcp", "tls/tls"):
+            source = (ROOT / "std" / (file + ".kova")).read_text()
+            recv = source.split("pub fn recv_bytes(", 1)[1].split("\n    }", 1)[0]
+            self.assertIn("Bytes.try_with_capacity(max_bytes)", recv)
+            self.assertLess(recv.index("OutOfMemory"), recv.index("_recv_buffer("))
+            self.assertIn("data.set_len(count)", recv)

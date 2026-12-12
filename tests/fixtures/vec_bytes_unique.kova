@@ -1,0 +1,188 @@
+// W-04 executable ownership and capacity contract.
+import std.collections
+import std.bytes
+import std.mem
+
+@unique
+struct Ticket { id: i64 }
+
+impl Ticket {
+    fn destroy(move self) { println(f"drop {self.id}") }
+}
+
+@no_alloc
+fn empty_vec() -> Vec[i64] { return Vec[i64].new() }
+
+@no_alloc
+fn empty_bytes() -> Bytes { return Bytes.new() }
+
+fn global_storage() {
+    assert(sizeof[Bytes]() == 24)
+    assert(sizeof[Vec[i64]]() == 24)
+    let arena = ArenaMgr.new(4096)
+    with (mem: arena) {
+        let before = arena.used()
+        let mut v = empty_vec()
+        let mut b = empty_bytes()
+        assert(v.capacity() == 0 && v.is_empty())
+        assert(b.capacity() == 0 && b.is_empty())
+        assert(b.runtime_handle() == 0)
+        assert(v.as_slice().len() == 0 && b.as_slice().len() == 0)
+        assert(!v.is_arena_backed() && !b.is_arena_backed())
+        v.reserve(16)
+        b.reserve(32)
+        assert(v.capacity() >= 16 && b.capacity() >= 32)
+        assert(arena.used() == before)
+        b.destroy()
+        v.destroy()
+    }
+    arena.destroy()
+}
+
+fn vector_capacity() {
+    assert(Vec[i64].try_with_capacity(-1).is_err())
+    let mut v = Vec[i64].with_capacity(4)
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    v.reserve_total(4)
+    assert(v.capacity() == 4)
+    v.reserve(4)
+    assert(v.capacity() >= 7 && v.len() == 3)
+    let cap = v.capacity()
+    let zero: usize = 0
+    assert(v.try_reserve(~zero).is_err())
+    assert(v.try_reserve_total(~zero).is_err())
+    assert(v.capacity() == cap && v.len() == 3)
+    let mut s = v.as_mut_slice()
+    s[1] = 42
+    assert(v.as_slice()[1] == 42)
+    assert(v.swap_remove(0) == Some(1))
+    assert(v.as_slice()[0] == 3)
+    assert(v.pop() == Some(42))
+    v.clear()
+    assert(v.pop().is_none() && v.capacity() == cap)
+}
+
+fn byte_capacity() {
+    assert(Bytes.try_with_capacity(-1).is_err())
+    let mut b = Bytes.with_capacity(4)
+    b.append_str("abc") catch { assert(false) }
+    b.reserve_total(4)
+    assert(b.capacity() == 4)
+    b.reserve(4)
+    assert(b.capacity() >= 7 && b.len() == 3)
+    let cap = b.capacity()
+    let zero: usize = 0
+    assert(b.try_reserve(~zero).is_err())
+    assert(b.try_reserve_total(~zero).is_err())
+    assert(b.capacity() == cap && b.len() == 3)
+    let mut s = b.as_mut_slice()
+    s[0] = 120
+    assert(b.as_slice()[0] == 120)
+    let copy = b.slice_copy(0, 3) catch { assert(false); return }
+    assert(copy.eq(b.as_slice()))
+    assert(b.swap_remove(0) == Some(120))
+    assert(b.as_slice()[0] == 99)
+    assert(b.pop() == Some(98))
+    b.clear()
+    assert(b.pop().is_none() && b.capacity() == cap)
+    let text = copy.to_str() catch { assert(false); return }
+    assert(text == "xbc")
+    b.append_bytes(copy.as_slice()) catch { assert(false) }
+    assert(copy.eq(b.as_slice()))
+    b.push_byte(255) catch { assert(false) }
+    assert(b.to_str().is_err())
+}
+
+fn custom_storage() {
+    let q = QuotaArenaMgr.new(4096)
+    let mut v = Vec[i64].new_in(q)
+    let mut b = Bytes.with_capacity_in(4, q)
+    let before = q.used_bytes()
+    v.push(1)
+    b.push_byte(42) catch { assert(false) }
+    b.reserve(16)
+    assert(q.used_bytes() > before)
+    assert(v.is_arena_backed() && b.is_arena_backed())
+    assert(v.try_reserve(8192).is_err())
+    assert(b.try_reserve(8192).is_err())
+    assert(v.as_slice()[0] == 1 && b.as_slice()[0] == 42)
+    b.destroy()
+    v.destroy()
+    unsafe { q.destroy() }
+
+    let arena = ArenaMgr.new(4096)
+    let budget = BudgetArenaMgr.new(4096)
+    let pool = PoolMgr.new(256, 8)
+    let generations = GenPool64Mgr.new(256, 8)
+    let a = Bytes.with_capacity_in(5, arena)
+    let c = Vec[i64].with_capacity_in(3, budget)
+    let d = Bytes.with_capacity_in(10, pool)
+    let e = Vec[i64].with_capacity_in(4, generations)
+    assert(a.capacity() == 5 && c.capacity() == 3 && d.capacity() == 10 && e.capacity() == 4)
+    a.destroy()
+    c.destroy()
+    d.destroy()
+    e.destroy()
+    arena.destroy()
+    unsafe {
+        budget.destroy()
+        pool.destroy()
+        generations.destroy()
+    }
+}
+
+fn tickets() -> Vec[Ticket] {
+    let mut v = Vec[Ticket].new()
+    v.push(Ticket { id: 1 })
+    v.push(Ticket { id: 2 })
+    v.clear()
+    v.push(Ticket { id: 3 })
+    v.try_push(Ticket { id: 4 }) catch { assert(false) }
+    let popped = v.pop()
+    assert(v.len() == 1)
+    return v
+}
+
+fn owners() {
+    let mut outer = Vec[Vec[Ticket]].new()
+    outer.push(tickets())
+    assert(outer.len() == 1)
+    let mut nested = Vec[Bytes].new()
+    nested.push(Bytes.with_capacity(16))
+    nested.push(Bytes.with_capacity(32))
+    assert(nested.len() == 2)
+    nested.clear()
+    let mut explicit = Vec[Ticket].new()
+    explicit.push(Ticket { id: 5 })
+    explicit.destroy()
+}
+
+fn rejection() {
+    let mgr = QuotaArenaMgr.new(128)
+    let mut v = Vec[Ticket].with_capacity_in(1, mgr)
+    v.push(Ticket { id: 6 })
+    let full = v.push_reserved(Ticket { id: 7 })
+    assert(full.is_err())
+    assert(v.try_reserve_total(8192).is_err())
+    assert(v.len() == 1 && v.capacity() == 1)
+    v.destroy()
+    unsafe { mgr.destroy() }
+
+    let tiny = QuotaArenaMgr.new(1)
+    let mut empty = Vec[Ticket].new_in(tiny)
+    let rejected = empty.try_push(Ticket { id: 8 })
+    assert(rejected.is_err() && empty.is_empty())
+    empty.destroy()
+    unsafe { tiny.destroy() }
+}
+
+fn main() {
+    global_storage()
+    vector_capacity()
+    byte_capacity()
+    custom_storage()
+    owners()
+    rejection()
+}
