@@ -3825,7 +3825,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_add_migrated_l3_test(relocated_crypto
         "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${_keel_std_crypto_ed25519}"
-        "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>")
+        "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>"
+        "$<TARGET_FILE:kova_rt_core>")
     add_test(NAME kova_build_system_native COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py"
         "${_keel_public_exe}" "${_keel_stage1_test_exe}")
