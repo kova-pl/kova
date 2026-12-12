@@ -1,0 +1,325 @@
+package rt.host.cache
+
+import rt.fs.atomic.{Temporary, discard, keel_pal_fs_chmod, publish, temp_name}
+import rt.fs.beneath.{CREATE, EXCLUSIVE, WRITE, info, keel_pal_fs_close, keel_pal_fs_sync, regular}
+import rt.fs.file.{transfer}
+import rt.fs.root.{acquire_handle, release_handle}
+import rt.fs.views.{
+    BUSY, DENIED, FS_WRITE, INVALID, OK, OTHER, PathView, c_path, free, keel_cap_require, load,
+    malloc, memcpy, store, strlen,
+}
+import rt.fs.walk.{Walk, mkdir_all, walk, walk_close}
+
+fn rotate(value: u32, bits: u32) -> u32 {
+    return (value >> bits) | (value << (32 - bits))
+}
+
+fn compress(state: [8]u32, block: [64]u8) -> [8]u32 {
+    let rounds: [64]u32 = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+        0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+        0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+        0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+    let mut words: [64]u32 = [0; 64]
+    for i in 0..16 {
+        let word = i * 4
+        let a = builtin.to[u32](block[word])
+        let b = builtin.to[u32](block[word + 1])
+        let c = builtin.to[u32](block[word + 2])
+        let d = builtin.to[u32](block[word + 3])
+        words[i] = (a << 24) | (b << 16) | (c << 8) | d
+    }
+    for i in 16..64 {
+        let x = words[i - 15]
+        let y = words[i - 2]
+        let s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >> 3)
+        let s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >> 10)
+        words[i] = words[i - 16].wrapping_add(s0).wrapping_add(words[i - 7]).wrapping_add(s1)
+    }
+
+    let mut a = state[0]
+    let mut b = state[1]
+    let mut c = state[2]
+    let mut d = state[3]
+    let mut e = state[4]
+    let mut f = state[5]
+    let mut g = state[6]
+    let mut h = state[7]
+    for i in 0..64 {
+        let s1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
+        let choose = (e & f) ^ (~e & g)
+        let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(rounds[i]).wrapping_add(words[i])
+        let s0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0.wrapping_add(majority)
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
+    }
+    return [
+        state[0].wrapping_add(a), state[1].wrapping_add(b),
+        state[2].wrapping_add(c), state[3].wrapping_add(d),
+        state[4].wrapping_add(e), state[5].wrapping_add(f),
+        state[6].wrapping_add(g), state[7].wrapping_add(h),
+    ]
+}
+
+pub fn sha256(data: usize, length: u32, output: usize) -> usize {
+    let mut state: [8]u32 = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]
+    let size = builtin.to[usize](length)
+    let mut offset: usize = 0
+    let mut block: [64]u8 = [0; 64]
+    while size - offset >= 64 {
+        for i in 0..64 {
+            block[i] = unsafe { *ptr.from_addr[*const u8](data + offset + builtin.lossy_to[usize](i)) }
+        }
+        state = compress(state, block)
+        offset += 64
+    }
+
+    let remaining = builtin.lossy_to[i64](size - offset)
+    block = [0; 64]
+    for i in 0..remaining {
+        block[i] = unsafe { *ptr.from_addr[*const u8](data + offset + builtin.lossy_to[usize](i)) }
+    }
+    block[remaining] = 0x80
+    if remaining >= 56 {
+        state = compress(state, block)
+        block = [0; 64]
+    }
+    let bits = builtin.to[u64](length) * 8
+    for i in 0..8 {
+        block[63 - i] = builtin.lossy_to[u8](bits >> builtin.lossy_to[u64](8 * i))
+    }
+    state = compress(state, block)
+
+    for i in 0..8 {
+        let word = state[i]
+        let dest = builtin.lossy_to[i64](output) + i * 4
+        unsafe {
+            ptr_store[u8](dest, 0, builtin.lossy_to[u8](word >> 24))
+            ptr_store[u8](dest, 1, builtin.lossy_to[u8](word >> 16))
+            ptr_store[u8](dest, 2, builtin.lossy_to[u8](word >> 8))
+            ptr_store[u8](dest, 3, builtin.lossy_to[u8](word))
+        }
+    }
+    return output
+}
+
+extern "C" fn keel_bytes_len(bytes: i64) -> i64
+extern "C" fn keel_bytes_data(bytes: i64) -> usize
+extern "C" fn keel_os_pid() -> i64
+extern "C" fn strchr(text: String, byte: i32) -> usize
+extern "C" fn memmove(dst: usize, src: usize, size: usize) -> usize
+
+fn decimal(out: usize, value: u64) -> usize {
+    let mut digits: [20]u8 = [0; 20]
+    let mut size = 0
+    let mut remaining = value
+    while true {
+        digits[size] = 48 + builtin.lossy_to[u8](remaining % 10)
+        size += 1
+        remaining /= 10
+        if remaining == 0 { break }
+    }
+    for i in 0..size { store[u8](out + builtin.lossy_to[usize](i), digits[size - 1 - i]) }
+    return builtin.lossy_to[usize](size)
+}
+
+fn stage_name(name: usize, digest: usize) -> bool {
+    let random = name + 96
+    if !temp_name(random, 16) { return false }
+    unsafe { let _ = memcpy(name, digest, 64) }
+    store[u8](name + 64, 46)
+    let pid = unsafe { keel_os_pid() }
+    let size = decimal(name + 65, builtin.lossy_to[u64](pid))
+    let suffix = name + 65 + size
+    store[u8](suffix, 46)
+    store[u8](suffix + 1, 48)
+    store[u8](suffix + 2, 46)
+    unsafe { let _ = memmove(suffix + 3, random + 6, 16) }
+    store[u8](suffix + 19, 46)
+    store[u8](suffix + 20, 116)
+    store[u8](suffix + 21, 109)
+    store[u8](suffix + 22, 112)
+    store[u8](suffix + 23, 0)
+    return true
+}
+
+fn open_stage(stage: Walk, name: usize, digest: usize) -> i64 {
+    for _ in 0..16 {
+        if !stage_name(name, digest) { return -builtin.to[i64](OTHER) }
+        let fd = regular(stage.root, stage.parent, stage.relative, stage.leaf, name, WRITE | CREATE | EXCLUSIVE)
+        if fd != -builtin.to[i64](BUSY) { return fd }
+    }
+    return -builtin.to[i64](BUSY)
+}
+
+fn valid_digest(digest: usize) -> bool {
+    if digest == 0 || unsafe { strlen(digest) } != 64 { return false }
+    for i in 0..64 {
+        let byte = load[u8](digest + builtin.lossy_to[usize](i))
+        if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
+    }
+    return true
+}
+
+pub fn publish_blob(id: i64, path: usize, digest: usize, bytes: i64) -> i32 {
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    if path == 0 || !valid_digest(digest) { return INVALID }
+    if bytes == 0 { return OTHER }
+    let size = unsafe { keel_bytes_len(bytes) }
+    let data = unsafe { keel_bytes_data(bytes) }
+    if size < 0 || (size > 0 && data == 0) { return OTHER }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let target = walk(fs, c_path(path), false, true) catch error { return error }
+    defer walk_close(target)
+    let stage_path = unsafe { strchr("cas/v2/tmp/stage", 99) }
+    let stage_dir = PathView { address: stage_path, size: 10 }
+    let ready = mkdir_all(fs, stage_dir)
+    if ready != OK { return ready }
+    let stage = walk(fs, c_path(stage_path), false, false) catch error { return error }
+    defer walk_close(stage)
+
+    let name = unsafe { malloc(128) }
+    if name == 0 { return OTHER }
+    defer unsafe { free(name) }
+    let fd = open_stage(stage, name, digest)
+    if fd < 0 { return builtin.lossy_to[i32](-fd) }
+    let file = Temporary { fd: fd, name: name }
+    let mut status = transfer(fd, 0, data, builtin.lossy_to[usize](size), true, 0)
+    if status == OK { status = unsafe { keel_pal_fs_chmod(fd, 292) } }
+    if status == OK { status = unsafe { keel_pal_fs_sync(fd, 0) } }
+    if status == OK { status = publish(stage, file, target, true) }
+    if status != OK {
+        unsafe { let _ = keel_pal_fs_chmod(fd, 384) }
+        let _ = discard(stage, file)
+    }
+    let closed = unsafe { keel_pal_fs_close(fd) }
+    if status != OK { return status }
+    if closed != OK { return closed }
+    return unsafe { keel_pal_fs_sync(target.parent, 3) }
+}
+
+@repr(.c)
+struct HostStat {
+    device: u64,
+    inode: u64,
+    size: i64,
+    modified: i64,
+    changed: i64,
+    mode: u32,
+}
+
+@cfg(target_os: "macos")
+extern "C" fn __error() -> usize
+@cfg(target_os: "linux")
+extern "C" fn __errno_location() -> usize
+@cfg(target_os: "windows")
+extern "C" fn _errno() -> usize
+
+@cfg(target_os: "macos")
+fn nosys() -> i32 {
+    store[i32](unsafe { __error() }, 78)
+    return -1
+}
+@cfg(target_os: "linux")
+fn nosys() -> i32 {
+    store[i32](unsafe { __errno_location() }, 38)
+    return -1
+}
+@cfg(target_os: "windows")
+fn nosys() -> i32 {
+    store[i32](unsafe { _errno() }, 40)
+    return -1
+}
+
+@cfg(target_os: "windows")
+pub fn lstat_raw(_path: usize, _output: usize) -> i32 { return nosys() }
+@cfg(target_os: "macos")
+pub fn lstat_raw(path: usize, output: usize) -> i32 { return posix_stat(path, output) }
+@cfg(target_os: "linux")
+pub fn lstat_raw(path: usize, output: usize) -> i32 { return posix_stat(path, output) }
+
+fn posix_stat(path: usize, output: usize) -> i32 {
+    let details = info(-1, path)
+    if details.kind < 0 { return -1 }
+    let size = builtin.lossy_to[i64](details.size)
+    store[HostStat](output, HostStat { device: details.device, inode: details.inode, size: size,
+        modified: details.modified, changed: details.changed, mode: details.mode })
+    return 0
+}
+
+extern "C" fn link(source: usize, destination: usize) -> i32
+extern "C" fn CreateHardLinkA(destination: usize, source: usize, reserved: usize) -> i32
+extern "C" fn clonefile(source: usize, destination: usize, flags: u32) -> i32
+extern "C" fn fileno(file: i64) -> i32
+extern "C" fn _fileno(file: i64) -> i32
+extern "C" fn pwrite(fd: i32, bytes: usize, size: usize, offset: i64) -> i64
+extern "C" fn fsync(fd: i32) -> i32
+extern "C" fn _commit(fd: i32) -> i32
+
+@cfg(target_os: "windows")
+pub fn hard_link(source: usize, destination: usize) -> i32 {
+    return if unsafe { CreateHardLinkA(destination, source, 0) } != 0 { 0 } else { -1 }
+}
+@cfg(target_os: "macos")
+pub fn hard_link(source: usize, destination: usize) -> i32 { return unsafe { link(source, destination) } }
+@cfg(target_os: "linux")
+pub fn hard_link(source: usize, destination: usize) -> i32 { return unsafe { link(source, destination) } }
+
+@cfg(target_os: "macos")
+pub fn host_clone(source: usize, destination: usize, flags: i32) -> i32 {
+    return unsafe { clonefile(source, destination, builtin.lossy_to[u32](flags)) }
+}
+@cfg(target_os: "linux")
+pub fn host_clone(_source: usize, _destination: usize, _flags: i32) -> i32 { return nosys() }
+@cfg(target_os: "windows")
+pub fn host_clone(_source: usize, _destination: usize, _flags: i32) -> i32 { return nosys() }
+
+@cfg(target_os: "macos")
+pub fn file_fileno(file: i64) -> i32 { return unsafe { fileno(file) } }
+@cfg(target_os: "linux")
+pub fn file_fileno(file: i64) -> i32 { return unsafe { fileno(file) } }
+@cfg(target_os: "windows")
+pub fn file_fileno(file: i64) -> i32 { return unsafe { _fileno(file) } }
+
+@cfg(target_os: "macos")
+pub fn positional_write(fd: i32, bytes: usize, size: usize, offset: i64) -> i64 {
+    return unsafe { pwrite(fd, bytes, size, offset) }
+}
+@cfg(target_os: "linux")
+pub fn positional_write(fd: i32, bytes: usize, size: usize, offset: i64) -> i64 {
+    return unsafe { pwrite(fd, bytes, size, offset) }
+}
+@cfg(target_os: "windows")
+pub fn positional_write(_fd: i32, _bytes: usize, _size: usize, _offset: i64) -> i64 { return builtin.to[i64](nosys()) }
+
+@cfg(target_os: "macos")
+pub fn flush(fd: i32) -> i32 { return unsafe { fsync(fd) } }
+@cfg(target_os: "linux")
+pub fn flush(fd: i32) -> i32 { return unsafe { fsync(fd) } }
+@cfg(target_os: "windows")
+pub fn flush(fd: i32) -> i32 { return unsafe { _commit(fd) } }

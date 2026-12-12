@@ -1,13 +1,14 @@
 //! Construct cold-error views and keep their strings inside packet storage.
 package rt.err.cold_records
 
-import rt.err.cold_layout.{KovaColdErrorField, KovaColdErrorFrame, KovaColdErrorPacket, KovaColdErrorPrefix, KovaColdErrorView, kova_cold_empty_text, kova_cold_first, kova_cold_view}
+import rt.err.cold_layout.{KOVA_COLD_OOM, KovaColdErrorField, KovaColdErrorFrame, KovaColdErrorPacket, KovaColdErrorPrefix, KovaColdErrorView, kova_cold_empty_text, kova_cold_first, kova_cold_view}
 
 extern "C" fn keel_str_address(text: String) -> i64
 extern "C" fn keel_trap(message: String)
 extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
 extern "C" fn strlen(address: usize) -> usize
-extern "C" fn kova_cold_allocate_record(packet: *mut void, size: usize) -> usize
+extern "C" fn kova_cold_try_record(packet: *mut void, size: usize) -> usize
+extern "C" fn kova_cold_out_of_memory() -> i64
 
 @repr(.c)
 struct KovaColdFieldRecord {
@@ -53,8 +54,8 @@ fn kova_cold_from_report(code: *const u8, message: *const u8, context_text: *con
         if prefix_size == 0 { return 0 }
         let size = kova_cold_record_size(prefix_size, code_size, message_size)
         if size == 0 { return 0 }
-        let address = kova_cold_allocate_record(ptr.from_addr[*mut void](0), size)
-        if address == 0 { return 0 }
+        let address = kova_cold_try_record(ptr.from_addr[*mut void](0), size)
+        if address == 0 { return kova_cold_out_of_memory() }
         let root = ptr.from_addr[*mut KovaColdErrorView](address)
         let handle = builtin.lossy_to[i64](address)
         let frame = kova_cold_first(handle)
@@ -95,8 +96,10 @@ fn kova_cold_new(code: *const u8, message: *const u8, site_id: u32) -> i64 {
 @export("keel_cold_err_context")
 fn kova_cold_context(handle: i64, code: *const u8, message: *const u8, site_id: u32) -> i64 {
     if handle == 0 { return kova_cold_new(code, message, site_id) }
+    if handle == KOVA_COLD_OOM { return handle }
     unsafe {
-        let prior = *kova_cold_view(handle)
+        let prior = kova_cold_view(handle)
+        let prefix = (*prior).prefix
         let code_address = kova_cold_text_address(code)
         let message_address = kova_cold_text_address(message)
         let code_size = strlen(code_address) + 1
@@ -104,19 +107,20 @@ fn kova_cold_context(handle: i64, code: *const u8, message: *const u8, site_id: 
         let view_size = sizeof[KovaColdErrorView]() as usize
         let size = kova_cold_record_size(view_size, code_size, message_size)
         if size == 0 { return 0 }
-        if prior.prefix.depth == 9223372036854775807 {
+        if prefix.depth == 9223372036854775807 {
             keel_trap("cold error depth overflow")
             return 0
         }
-        let address = kova_cold_allocate_record(prior.prefix.packet, size)
-        if address == 0 { return 0 }
+        let address = kova_cold_try_record(prefix.packet, size)
+        // The input and any other views still own the same packet.
+        if address == 0 { return handle }
         let view = ptr.from_addr[*mut KovaColdErrorView](address)
         let text = address + view_size
         *view = KovaColdErrorView {
             prefix: KovaColdErrorPrefix {
-                packet: prior.prefix.packet, depth: prior.prefix.depth + 1,
-                last_leaf_depth: prior.prefix.last_leaf_depth + 1,
-                first_leaf: prior.prefix.first_leaf, last_leaf: prior.prefix.last_leaf,
+                packet: prefix.packet, depth: prefix.depth + 1,
+                last_leaf_depth: prefix.last_leaf_depth + 1,
+                first_leaf: prefix.first_leaf, last_leaf: prefix.last_leaf,
             },
             frame: KovaColdErrorFrame {
                 next: kova_cold_first(handle), step: 1, fields: ptr.from_addr[*const KovaColdErrorField](0),
@@ -125,7 +129,7 @@ fn kova_cold_context(handle: i64, code: *const u8, message: *const u8, site_id: 
                 site_id: site_id, next_task_cause: false,
             },
             formatted: ptr.from_addr[*const u8](0), json: ptr.from_addr[*const u8](0),
-            cause_count: prior.cause_count, next_cause: 0,
+            cause_count: (*prior).cause_count, next_cause: 0,
         }
         return builtin.lossy_to[i64](address)
     }
@@ -133,7 +137,7 @@ fn kova_cold_context(handle: i64, code: *const u8, message: *const u8, site_id: 
 
 @export("keel_cold_err_with_field")
 fn kova_cold_with_field(handle: i64, key: *const u8, value: *const u8, opaque: bool) -> i64 {
-    if handle == 0 { return 0 }
+    if handle == 0 || handle == KOVA_COLD_OOM { return handle }
     unsafe {
         let key_address = kova_cold_text_address(key)
         let value_address = if opaque {
@@ -144,25 +148,28 @@ fn kova_cold_with_field(handle: i64, key: *const u8, value: *const u8, opaque: b
         let record_size = sizeof[KovaColdFieldRecord]() as usize
         let size = kova_cold_record_size(record_size, key_size, value_size)
         if size == 0 { return 0 }
-        let mut view = *kova_cold_view(handle)
-        let address = kova_cold_allocate_record(view.prefix.packet, size)
-        if address == 0 { return 0 }
+        let prior = kova_cold_view(handle)
+        let mut prefix = (*prior).prefix
+        let address = kova_cold_try_record(prefix.packet, size)
+        if address == 0 { return handle }
         let new_handle = builtin.lossy_to[i64](address)
         let text = address + record_size
+        let mut frame = (*prior).frame
         let field = KovaColdErrorField {
-            next: view.frame.fields, opaque: opaque,
+            next: frame.fields, opaque: opaque,
             key: kova_cold_copy_text(text, key_address, key_size),
             value: kova_cold_copy_text(text + key_size, value_address, value_size),
         }
-        view.formatted = ptr.from_addr[*const u8](0)
-        view.json = ptr.from_addr[*const u8](0)
-        view.next_cause = 0
-        if builtin.addr(view.prefix.last_leaf) == builtin.addr(kova_cold_first(handle)) {
-            let frame = kova_cold_first(new_handle)
-            view.prefix.first_leaf = frame
-            view.prefix.last_leaf = frame
+        if builtin.addr(prefix.last_leaf) == builtin.addr(kova_cold_first(handle)) {
+            let leaf = kova_cold_first(new_handle)
+            prefix.first_leaf = leaf
+            prefix.last_leaf = leaf
         }
-        view.frame.fields = ptr.from_addr[*const KovaColdErrorField](address + sizeof[KovaColdErrorView]() as usize)
+        frame.fields = ptr.from_addr[*const KovaColdErrorField](address + sizeof[KovaColdErrorView]() as usize)
+        let view = KovaColdErrorView {
+            prefix: prefix, frame: frame, formatted: ptr.from_addr[*const u8](0), json: ptr.from_addr[*const u8](0),
+            cause_count: (*prior).cause_count, next_cause: 0,
+        }
         let record = ptr.from_addr[*mut KovaColdFieldRecord](address)
         *record = KovaColdFieldRecord { view: view, field: field }
         return new_handle

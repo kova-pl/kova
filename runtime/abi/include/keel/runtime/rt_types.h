@@ -101,13 +101,13 @@ const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b);
 /* A cold error owns a packet independent of all memory scopes. Context and
  * fields return immutable views of the same packet. Free the packet exactly
  * once through any view after the last use of every view and borrowed string.
- * Access and edits to a packet must be serialized by its owner. */
+ * Concurrent rendering and pinning require a live packet. Serialize edits and release. */
 typedef int64_t keel_cold_err_t;
 keel_cold_err_t keel_cold_err_new(const char* code, const char* msg, uint32_t site_id);
 keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context, uint32_t site_id);
 keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg, uint32_t site_id);
 /* On success, preserves each nonzero child view in order and transfers its
- * packet once. On failure the caller still owns the children. */
+ * packet once. An OUT_OF_MEMORY result releases the children instead. */
 keel_cold_err_t keel_cold_err_aggregate(const char* code, const char* msg, uint32_t site_id,
                                        const keel_cold_err_t* children, size_t count);
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
