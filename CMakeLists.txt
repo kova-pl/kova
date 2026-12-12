@@ -869,6 +869,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_keel_abi.c
     runtime/native/rt_keel_dispatch.c
     runtime/native/rt_io.c
+    runtime/native/kova_pal_io.c
     runtime/native/rt_net_public.c
     runtime/native/rt_tls_dyn.c
     runtime/native/kova_pal_tls.c
@@ -1643,6 +1644,13 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_include_directories(keel_seed_cancel_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_cancel_inputs "$<TARGET_OBJECTS:keel_seed_cancel_stubs>")
     endif()
+    set(_keel_seed_io_inputs)
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        add_library(keel_seed_io_stubs OBJECT runtime/native/kova_pal_io.c)
+        target_include_directories(keel_seed_io_stubs PRIVATE runtime/abi/include)
+        target_compile_definitions(keel_seed_io_stubs PRIVATE KOVA_SEED_IO_STUBS=1)
+        set(_keel_seed_io_inputs "$<TARGET_OBJECTS:keel_seed_io_stubs>")
+    endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
         # The portable seed imports the capability ABI before it can emit the Kova core.
         add_library(keel_bootstrap_wait_core STATIC
@@ -1651,6 +1659,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_cold_inputs}
             ${_keel_seed_mem_inputs}
             ${_keel_seed_cancel_inputs}
+            ${_keel_seed_io_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
             ${_kova_seed_type_sources})
@@ -1658,7 +1667,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
-        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_mem_inputs})
+        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_mem_inputs} ${_keel_seed_io_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
