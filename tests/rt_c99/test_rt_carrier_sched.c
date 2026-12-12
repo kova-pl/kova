@@ -275,7 +275,8 @@ static void test_stack_pool(void) {
     keel_stack_release(&pool, stack); keel_stack_t* reused = keel_stack_acquire(&pool); CHECK(reused == stack); keel_stack_release(&pool, reused);
     keel_stack_stats_t stats = keel_stack_pool_stats(&pool); CHECK(stats.total_allocated == 1 && stats.pool_reused == 1 &&
             stats.live_stacks == 0 && stats.cached_stacks == 1);
-    keel_stack_pool_destroy(&pool); CHECK(!pool.head && pool.stats.live_stacks == 0 && pool.stats.cached_stacks == 0);
+    keel_stack_pool_destroy(&pool); CHECK(!pool.quota.head && pool.quota.stats.live_stacks == 0 &&
+                                          pool.quota.stats.cached_stacks == 0);
 }
 #if defined(__linux__)
 static size_t linux_mapping_count(void) {
