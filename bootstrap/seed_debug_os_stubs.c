@@ -30,34 +30,29 @@ static const char* take_text(char* raw, bool path) {
     char* out = keel_rt_alloc_cstr(len);
     if (out) memcpy(out, text, len + 1);
     free(raw);
-    return out;
+    return out ? out : "";
 }
 
 const char* keel_rt_host_executable(void) {
-    const char* path = take_text(kova_pal_host_executable(), true);
-    return path ? path : "";
+    return take_text(kova_pal_host_executable(), true);
 }
 
 const char* keel_rt_host_stdout_path(void) {
-    const char* path = take_text(kova_pal_host_stdout_path(), true);
-    return path ? path : "";
+    return take_text(kova_pal_host_stdout_path(), true);
 }
 
 const char* keel_rt_host_realpath(const char* path) {
-    const char* resolved = take_text(kova_pal_host_realpath(path), true);
-    return resolved ? resolved : "";
+    return take_text(kova_pal_host_realpath(path), true);
 }
 
 const char* keel_rt_host_resolve_leaf(const char* path, int32_t* is_link) {
-    const char* resolved = take_text(kova_pal_host_resolve_leaf(path, is_link), true);
-    return resolved ? resolved : "";
+    return take_text(kova_pal_host_resolve_leaf(path, is_link), true);
 }
 
 const char* keel_rt_host_dir_next(int64_t directory, int64_t* kind) {
     const char* name = take_text(kova_pal_host_dir_next(directory, kind), false);
-    if (name) return name;
-    *kind = -1;
-    return "";
+    if (!*name && *kind > 0) *kind = -1;
+    return name;
 }
 
 int32_t keel_rt_host_frozen_read(const char* path, int64_t limit, int64_t map_threshold,

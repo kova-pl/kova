@@ -5,6 +5,7 @@ package std.net
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{ByteBuffer, Bytes}
+import std.mem.{UnsafeCell}
 import std.sync.{CoMutex}
 import std.internal.rt.{string_base}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
@@ -296,33 +297,52 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, N
     return Err(NetErr.IoFailed)
 }
 
+extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
+
 struct ConnPoolSlot {
     fd: i64,
-    next: []mut ConnPoolSlot,
+    next: *mut ConnPoolSlot,
 }
 
 struct ConnPoolState {
-    idle: []mut ConnPoolSlot,
-    unused: []mut ConnPoolSlot,
+    idle: *mut ConnPoolSlot,
+    unused: *mut ConnPoolSlot,
     idle_count: i64,
     evicted_count: i64,
     closed: bool,
 }
 
+fn allocate_pool_slot(entry: ConnPoolSlot) -> *mut ConnPoolSlot {
+    let slot = unsafe {
+        builtin.ptr_cast[*mut ConnPoolSlot](keel_mem_cell_alloc(sizeof[ConnPoolSlot](), alignof[ConnPoolSlot]()))
+    }
+    unsafe { *slot = entry }
+    return slot
+}
+
+fn recycle_pool_slot(mut state: ConnPoolState, slot: *mut ConnPoolSlot) -> ConnPoolState {
+    unsafe { *slot = ConnPoolSlot { fd: -1, next: state.unused } }
+    state.unused = slot
+    state.idle_count -= 1
+    return state
+}
+
 // Dedicate each pool to one peer and protocol. Acquiring transfers the
 // stream to the caller. Releasing transfers it back; copied handles must
 // be discarded. Pool operations are serialized. Close after users quiesce.
+// Keep the pool and its slots in memory scopes that outlive those operations.
 pub struct ConnPool {
     max_idle: i64,
     gate: CoMutex,
-    state: []mut ConnPoolState,
+    state: UnsafeCell[ConnPoolState],
 }
 
 impl ConnPool {
     pub fn new(max_idle: i64) -> ConnPool {
-        let state: []mut ConnPoolState = [ConnPoolState {
-            idle: [], unused: [], idle_count: 0, evicted_count: 0, closed: false,
-        }]
+        let empty = unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }
+        let state = UnsafeCell[ConnPoolState].new(ConnPoolState {
+            idle: empty, unused: empty, idle_count: 0, evicted_count: 0, closed: false,
+        })
         return ConnPool {
             max_idle: if max_idle < 0 { 0 } else { max_idle },
             gate: CoMutex.create(),
@@ -336,113 +356,120 @@ impl ConnPool {
     pub fn acquire(self) -> Option[TcpStream] {
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state[0].closed { return None }
-        let first = self.state[0].idle
-        if first.len() == 0 { return None }
-        let fd = first[0].fd
-        self.state[0].idle = first[0].next
-        self.recycle(first)
-        return Some(TcpStream { fd: fd })
+        let mut state = self.state.get()
+        if state.closed || unsafe { builtin.addr(state.idle) } == 0 { return None }
+        let first = state.idle
+        let entry = unsafe { *first }
+        state.idle = entry.next
+        self.state.set(recycle_pool_slot(state, first))
+        return Some(TcpStream { fd: entry.fd })
     }
 
     pub fn release(self, mut stream: TcpStream) -> void {
         if stream.fd < 0 { return }
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state[0].closed {
+        let mut state = self.state.get()
+        if state.closed {
             stream.close()
             return
         }
-        let mut cursor = self.state[0].idle
-        while cursor.len() > 0 {
-            if cursor[0].fd == stream.fd { return }
-            cursor = cursor[0].next
+        let mut cursor = state.idle
+        while unsafe { builtin.addr(cursor) } != 0 {
+            let entry = unsafe { *cursor }
+            if entry.fd == stream.fd { return }
+            cursor = entry.next
         }
-        if self.state[0].idle_count >= self.max_idle {
+        if state.idle_count >= self.max_idle {
             self.evict(stream)
             return
         }
-        let mut slot = self.state[0].unused
-        if slot.len() == 0 {
-            slot = [ConnPoolSlot { fd: stream.fd, next: [] }]
+        let entry = ConnPoolSlot { fd: stream.fd, next: state.idle }
+        let mut slot = state.unused
+        if unsafe { builtin.addr(slot) } == 0 {
+            slot = allocate_pool_slot(entry)
         } else {
-            self.state[0].unused = slot[0].next
-            slot[0].fd = stream.fd
+            let unused = unsafe { *slot }
+            state.unused = unused.next
+            unsafe { *slot = entry }
         }
-        slot[0].next = self.state[0].idle
-        self.state[0].idle = slot
-        self.state[0].idle_count += 1
+        state.idle = slot
+        state.idle_count += 1
+        self.state.set(state)
     }
 
     pub fn release_poisoned(self, mut stream: TcpStream) -> void {
         if stream.fd < 0 { return }
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state[0].closed {
+        let mut state = self.state.get()
+        if state.closed {
             stream.close()
             return
         }
-        let mut previous: []mut ConnPoolSlot = []
-        let mut cursor = self.state[0].idle
-        while cursor.len() > 0 {
-            if cursor[0].fd == stream.fd {
-                if previous.len() == 0 {
-                    self.state[0].idle = cursor[0].next
+        let mut previous = unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }
+        let mut cursor = state.idle
+        while unsafe { builtin.addr(cursor) } != 0 {
+            let entry = unsafe { *cursor }
+            if entry.fd == stream.fd {
+                if unsafe { builtin.addr(previous) } == 0 {
+                    state.idle = entry.next
                 } else {
-                    previous[0].next = cursor[0].next
+                    let mut prior = unsafe { *previous }
+                    prior.next = entry.next
+                    unsafe { *previous = prior }
                 }
-                self.recycle(cursor)
+                self.state.set(recycle_pool_slot(state, cursor))
                 break
             }
             previous = cursor
-            cursor = cursor[0].next
+            cursor = entry.next
         }
         self.evict(stream)
     }
 
-    fn recycle(self, slot: []mut ConnPoolSlot) -> void {
-        slot[0].fd = -1
-        slot[0].next = self.state[0].unused
-        self.state[0].unused = slot
-        self.state[0].idle_count -= 1
-    }
-
     fn evict(self, mut stream: TcpStream) -> void {
         stream.close()
-        if self.state[0].evicted_count < 9223372036854775807 {
-            self.state[0].evicted_count += 1
+        let mut state = self.state.get()
+        if state.evicted_count < 9223372036854775807 {
+            state.evicted_count += 1
+            self.state.set(state)
         }
     }
 
     pub fn idle_count(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state[0].closed { return 0 }
-        return self.state[0].idle_count
+        let state = self.state.get()
+        if state.closed { return 0 }
+        return state.idle_count
     }
 
     // Counts poisoned streams and streams dropped because the idle pool was full.
     pub fn evicted_count(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state[0].closed { return self.state[0].evicted_count }
-        return self.state[0].evicted_count
+        return self.state.get().evicted_count
     }
 
     pub fn close(self) -> void {
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state[0].closed { return }
-        let mut cursor = self.state[0].idle
-        while cursor.len() > 0 {
-            let mut stream = TcpStream { fd: cursor[0].fd }
+        let mut state = self.state.get()
+        if state.closed { return }
+        let mut cursor = state.idle
+        while unsafe { builtin.addr(cursor) } != 0 {
+            let entry = unsafe { *cursor }
+            let mut stream = TcpStream { fd: entry.fd }
             stream.close()
-            cursor = cursor[0].next
+            cursor = entry.next
         }
-        self.state[0].closed = true
-        self.state[0].idle = []
-        self.state[0].unused = []
-        self.state[0].idle_count = 0
+        state.closed = true
+        let empty = unsafe { ptr.from_addr[*mut ConnPoolSlot](0) }
+        state.idle = empty
+        state.unused = empty
+        state.idle_count = 0
+        self.state.set(state)
     }
 
     // Releases the pool mutex. Call only after close() and after every task
