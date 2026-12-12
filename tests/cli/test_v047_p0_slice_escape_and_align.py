@@ -64,6 +64,16 @@ fn store(arena: ArenaMgr) {
 """)
         self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_struct_parameter_cannot_outlive_call_in_caller_storage(self):
+        for target, place in (("Holder", "target.w"), ("Wrap", "*target")):
+            with self.subTest(place=place):
+                source = self.kova.source("store_parameter.kova", f"""\
+struct Wrap {{ s: []u8 }}
+struct Holder {{ w: Wrap }}
+fn stash(target: ref mut {target}, input: Wrap) {{ {place} = input }}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
     def test_repr_alignment_controls_layout(self):
         source = self.kova.source("repr_alignment.kova", """\
 import std.meta
