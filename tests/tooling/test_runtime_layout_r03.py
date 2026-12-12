@@ -21,7 +21,7 @@ class RuntimeLayoutTests(unittest.TestCase):
     def test_consolidated_trees_exist(self):
         for relative in (
             "runtime/arch.kova",
-            "runtime/native/rt_mem_arena.c",
+            "runtime/mem/arena_core.kova",
             "runtime/native/keel_rt.c",
             "runtime/native/obs_windows/transport.inc",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",

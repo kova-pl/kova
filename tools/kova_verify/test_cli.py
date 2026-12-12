@@ -7,55 +7,172 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 
 
 CONTRACT = """\
 package verify_smoke
 
-@requires(expr: "x >= 0 && x < 100")
-@ensures(expr: "result > x")
+@pure
+fn in_range(x: i64) -> bool { return x >= 0 && x < 100 }
+
+@requires(in_range(x))
+@ensures(result > old(x))
 pub fn increment(x: i64) -> i64 {
+    let mut cursor = 0
+    @loop_invariant(cursor >= 0 && cursor <= x)
+    while cursor < x { cursor += 1 }
     return BODY
 }
 """
 
 
-def main(compiler):
-    root = Path(__file__).resolve().parents[2]
-    verifier = compiler.with_name("keel-verify")
-    z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
-    if z3 is None:
-        raise SystemExit("Set Z3_BIN or put z3 on PATH")
-    subprocess.run(
-        [compiler, "build", "tools/kova_verify/main.kova", "-o", verifier],
-        cwd=root, check=True, timeout=180,
-    )
+ROOT = Path(__file__).resolve().parents[2]
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 
-    with tempfile.TemporaryDirectory(prefix="keel-verify-test-") as directory:
-        scratch = Path(directory)
-        for body, status, verdict in (("x + 1", 0, "PROVED"), ("x", 1, "REFUTED")):
-            source = scratch / f"{verdict.lower()}.kova"
-            receipt = scratch / f"{verdict.lower()}.json"
-            source.write_text(CONTRACT.replace("BODY", body), encoding="utf-8")
-            result = subprocess.run(
-                [verifier, "verify", source, f"--emit-receipt={receipt}"],
-                env={**os.environ, "KOVA_BIN": str(compiler), "Z3_BIN": z3, "TMPDIR": directory},
-                capture_output=True, text=True, timeout=90,
-            )
-            assert result.returncode == status, (result.returncode, result.stdout, result.stderr)
-            report, = json.loads(receipt.read_text(encoding="utf-8"))["functions"]
-            assert report["qualified_name"].endswith(".increment"), report
-            assert report["verdict"] == verdict and report["total_vcs"] > 0, report
-            assert report["pre"] == ["x >= 0 && x < 100"], report
-            assert report["post"] == ["result > x"], report
-            if verdict == "PROVED":
-                assert report["discharged_vcs"] == report["total_vcs"], report
-            else:
-                assert report["counterexample_model"], report
-            print(f"{verdict} {report['qualified_name']}")
+
+class VerifierCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.z3 = os.environ.get("Z3_BIN") or shutil.which("z3")
+        if cls.z3 is None:
+            raise RuntimeError("Set Z3_BIN or put z3 on PATH")
+        directory = tempfile.TemporaryDirectory(prefix="keel-verify-test-")
+        cls.addClassCleanup(directory.cleanup)
+        cls.scratch = Path(directory.name)
+        cls.verifier = cls.scratch / "keel-verify"
+        subprocess.run(
+            [COMPILER, "build", "tools/kova_verify/main.kova", "-o", cls.verifier],
+            cwd=ROOT, check=True, timeout=180,
+        )
+
+    def verify(self, source_text, *, status, verdict, function):
+        source = self.scratch / "source.kova"
+        receipt = self.scratch / "receipt.json"
+        receipt.unlink(missing_ok=True)
+        source.write_text(source_text, encoding="utf-8")
+        result = subprocess.run(
+            [self.verifier, "verify", source, f"--filter=.{function}", f"--emit-receipt={receipt}"],
+            env={**os.environ, "KOVA_BIN": str(COMPILER), "Z3_BIN": self.z3, "TMPDIR": str(self.scratch)},
+            capture_output=True, text=True, timeout=90,
+        )
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        report, = json.loads(receipt.read_text(encoding="utf-8"))["functions"]
+        self.assertTrue(report["qualified_name"].endswith(f".{function}"), report)
+        self.assertEqual(report["verdict"], verdict, report)
+        self.assertGreater(report["total_vcs"], 0, report)
+        return report
+
+    def test_typed_loop_contract(self):
+        for body, status, verdict in (("cursor + 1", 0, "PROVED"), ("cursor", 1, "REFUTED")):
+            with self.subTest(body=body):
+                report = self.verify(CONTRACT.replace("BODY", body), status=status,
+                                     verdict=verdict, function="increment")
+                self.assertEqual(report["pre"], ["in_range(x)"])
+                self.assertEqual(report["post"], ["result > old(x)"])
+                if verdict == "PROVED":
+                    self.assertEqual(report["discharged_vcs"], report["total_vcs"])
+                else:
+                    self.assertTrue(report["counterexample_model"])
+
+    def test_while_with_unmodeled_loop_jumps_fails_verification(self):
+        for jump, update in (("break", ""), ("continue", "    n += 1\n")):
+            with self.subTest(jump=jump):
+                report = self.verify(f"""\
+package verify_smoke
+
+@ensures(result == 2)
+pub fn target() -> i64 {{
+    let mut n = 0
+    @loop_invariant(n >= 0 && n <= 2)
+    while n < 2 {{
+        n += 1
+        if n == 1 {{ {jump} }}
+{update}    }}
+    return n
+}}
+""", status=1, verdict="CONTRACT_COMPILE_ERROR", function="target")
+                self.assertIn(jump.upper(), report["failure_detail"])
+
+    def test_two_iteration_for_fails_verification(self):
+        report = self.verify("""\
+package verify_smoke
+
+@ensures(result == 1)
+pub fn target() -> i64 {
+    let mut n = 0
+    @loop_invariant(n >= 0 && n <= 2)
+    for i in 0..2 { n += 1 }
+    return n
+}
+""", status=1, verdict="CONTRACT_COMPILE_ERROR", function="target")
+        self.assertIn("FOR", report["failure_detail"])
+
+    def test_callee_requires_checked_when_inlined_and_summarized(self):
+        for body in ("return 7", "let mut n = 6\n    while n < 7 { n += 1 }\n    return n"):
+            for argument, status, verdict in ((1, 0, "PROVED"), (0, 1, "REFUTED")):
+                with self.subTest(body=body, argument=argument):
+                    report = self.verify(f"""\
+package verify_smoke
+
+@requires(x > 0)
+@ensures(result == 7)
+fn callee(x: i64) -> i64 {{
+    {body}
+}}
+
+@ensures(result == 7)
+pub fn target() -> i64 {{ return callee({argument}) }}
+""", status=status, verdict=verdict, function="target")
+                    if status:
+                        self.assertIn("call_precondition", report["failure_detail"])
+
+    def test_callee_contract_translation_errors_fail_verification(self):
+        for clause, body in (
+            ("requires", "return 7"),
+            ("requires", "while false {}\n    return 7"),
+            ("ensures", "while false {}\n    return 7"),
+        ):
+            with self.subTest(clause=clause, body=body):
+                report = self.verify(f"""\
+package verify_smoke
+
+@pure
+fn unsupported(x: i64) -> bool {{
+    if x == 0 {{ return false }}
+    return true
+}}
+
+@{clause}(unsupported(x))
+@ensures(result == 7)
+fn callee(x: i64) -> i64 {{
+    {body}
+}}
+
+@ensures(result == 7)
+pub fn target() -> i64 {{ return callee(0) }}
+""", status=1, verdict="CONTRACT_COMPILE_ERROR", function="target")
+                self.assertIn(f"@{clause}", report["failure_detail"])
+                self.assertIn("unsupported typed contract", report["failure_detail"])
+
+    def test_aspect_wrapper_proves_identity_through_typed_inner(self):
+        self.verify("""\
+package verify_smoke
+
+fn hook() {}
+
+@pure
+comptime fn aspect_factory() -> ComptimeClosure {
+    return static_closure(hook)
+}
+
+@aspect(aspect_factory())
+@ensures(result == x)
+pub fn target(x: i64) -> i64 { return x }
+""", status=0, verdict="PROVED", function="target")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
-    main(Path(sys.argv[1]).resolve())
+    if len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
+        COMPILER = Path(sys.argv.pop()).resolve()
+    unittest.main()

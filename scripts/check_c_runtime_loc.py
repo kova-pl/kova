@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436 retires the C stackless scheduler and virtual-thread ABI.
-DEFAULT_MAX_LINES = 38_574
+# KOV-1436 and KOV-1440 retire C scheduler and memory engine code.
+DEFAULT_MAX_LINES = 36_545
 
 
 def main():

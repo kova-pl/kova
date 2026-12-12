@@ -19,6 +19,8 @@ import value_equality
 import move_flow
 import kinds.{TOK_DERIVE_TYPE, TOK_LBRACE, TOK_DOT, AGG_ENUM}
 import hir_frontend
+import hir_contracts
+import hir_comptime_aspect
 import hir_kir
 import evacuation
 import patterns
@@ -51,6 +53,19 @@ import parser_lower_ops
 
 fn parse_primary(st: CompilerState) -> String {
     let k: i64 = peek_kind(st)
+    if k == TOK_ASPECT_CAPTURE {
+        let pos = cur_pos(st)
+        let value = comptime_load(st, const_decimal_bits(peek_text(st)))
+        advance(st)
+        return comptime_kir(st, pos, value, read_state_cell(st.expected_expr_ty))
+    }
+    if k == TOK_ASPECT_CALLEE {
+        // Only compiler-synthesized tokens carry a fully resolved symbol.
+        let pos = cur_pos(st)
+        let symbol = peek_text(st)
+        set_pos(st, pos + 2)
+        return parse_call(st, pos, symbol, 0, true, false)
+    }
     if branch_hint_start(st) {
         return parse_branch_hint(st)
     }
@@ -88,7 +103,11 @@ fn parse_primary(st: CompilerState) -> String {
         let t: String = peek_text(st)
         advance(st)
         set_last_ty(st, 1)
-        return "(str \"" + t + "\")"
+        let value = "(str \"" + t + "\")"
+        if read_state_cell(st.contract_context) != 0 {
+            return hir_frontend_record(st, value, TY_STRING, HirFrontendValue.Text(t))
+        }
+        return value
     }
     if at_kw(st, "true") {
         advance(st)
@@ -1467,6 +1486,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if compiler_builtin && name == "stack_addr" {
         return parse_runtime_stack_address(st, pos, type_args)
     }
+    if name == "old" && read_state_cell(st.contract_context) != 0 { return parse_contract_old(st, pos) }
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
@@ -1521,6 +1541,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn",
             function_value_type(st, id))
         let flags: i64 = ivec_get(st.fn_flags, id)
+        if comptime_closure_signature(st, ivec_get(st.comptime_signatures, id)) {
+            report_error_at(st, pos, "E0812", "ComptimeClosure cannot escape the annotation evaluator")
+        }
         validate_extern_call(st, pos, flags, name)
         validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
@@ -1832,6 +1855,9 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
 }
 
 fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    if read_state_cell(st.contract_context) != 0 {
+        hir_contract_check_call(st, pos, effect_callable(st, value) - 1)
+    }
     let operands: i64 = operand_list()
     if aggregate_kind(st, ty) == 17 {
         return parse_captured_call(st, pos, ty, value)
@@ -3708,7 +3734,14 @@ fn parse_destructuring_let(st: CompilerState) {
     emit_pattern_bindings(st, group.bindings, selector)
 }
 
-fn parse_for_stmt(st: CompilerState) {
+fn emit_loop_contract(st: CompilerState, subject: i64) {
+    if read_state_cell(st.analysis_site_index) != 0 && !inline_statements(st) &&
+        (annotation_named(st, subject, "loop_invariant") != 0 || annotation_named(st, subject, "invariant") != 0) {
+        emit_line(st, "; @loop-contract " + i64_text(subject))
+    }
+}
+
+fn parse_for_stmt(st: CompilerState, subject: i64) {
     let pair: bool = consume_kind(st, 40)
     let binding_pos: i64 = cur_pos(st)
     if !expect_kind(st, 1, "a loop binding") {
@@ -3767,6 +3800,7 @@ fn parse_for_stmt(st: CompilerState) {
     let loop: i64 = flow_enter_loop(st, head, exit)
     let binding: String = flow_reg_var(st, binding_pos, 0, 0)
     let header: String = binding + " " + svec_get(exprs, 0) + " " + svec_get(exprs, 1) + " " + inclusive
+    emit_loop_contract(st, subject)
     hir_frontend_control(st, "FOR", " " + header, " (for " + header + " (block", binding, inclusive,
         svec_get(exprs, 0), svec_get(exprs, 1))
     let depth: i64 = read_state_cell(st.loop_depth)
@@ -4275,6 +4309,10 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
 }
 
 fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
+    let saved_pos = if st.kir_inline_location_files != 0 { read_state_cell(st.kir_stmt_pos) } else { -1 }
+    defer {
+        if st.kir_inline_location_files != 0 { write_state_cell(st.kir_stmt_pos, saved_pos) }
+    }
     write_state_cell(st.kir_stmt_pos, cur_pos(st))
     if peek_kind(st) != 64 || branch_hint_start(st) {
         return parse_annotated_stmt(st, allow_tail)
@@ -4293,6 +4331,7 @@ fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
     let saved: i64 = read_state_cell(st.policy_scope)
     let first = cur_pos(st)
     write_state_cell(st.policy_scope, annotation_scope(st, first, saved))
+    hir_contracts_check(st, first, TY_VOID, true)
     let value: String = parse_annotated_stmt(st, allow_tail)
     record_lint_policy_range(st, first, cur_pos(st))
     write_state_cell(st.policy_scope, saved)
@@ -4350,6 +4389,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "while condition")
         let exit: i64 = flow_split(st, cond)
         let loop: i64 = flow_enter_loop(st, head, exit)
+        emit_loop_contract(st, first)
         if str_eq(prelude, "") {
             hir_frontend_control(st, "WHILE", " " + cond, " (while " + cond + " (block", "", "", "", cond)
         } else {
@@ -4373,7 +4413,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         return ""
     }
     if consume_kw(st, "for") {
-        parse_for_stmt(st)
+        parse_for_stmt(st, cur_pos(st) - 1)
         set_block_exit(st, false)
         return ""
     }
@@ -4628,6 +4668,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     }
     let _close: bool = expect_kind(st, 125, "`}`")
     if !str_eq(tail, "") {
+        if returning && st.kir_inline_location_files != 0 { write_state_cell(st.kir_stmt_pos, tail_pos) }
         if activation { check_activation_result(st, tail_pos, get_last_ty(st), tail) }
         remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_origin(st, get_last_ty(st), tail)
@@ -5280,9 +5321,35 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     return value
 }
 
-fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex) {
+fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex) {
+    let id = ivec_get(declaration, 0)
+    let entry = function_annotation(st, id, "aspect")
+    if entry == 0 {
+        emit_declaration_body(st, declaration, cgu_bodies, false, false)
+        return
+    }
+    let pos = ivec_get(entry, 0)
+    let signature = ivec_get(declaration, 1)
+    let flags = ivec_get(st.fn_flags, id)
+    if ivec_get(signature, 7) < 0 || has_receiver(st, id) || ivec_get(declaration, 5) != 0 ||
+        has_decl_flag(flags, 1024) {
+        report_error_at(st, pos, "E0812", "@aspect requires an ordinary function definition")
+        return
+    }
+    let Some(closure) = hir_aspect_value(st, entry) else { return }
+    if !hir_aspect_validate(st, declaration, entry, closure) { return }
+    let inner = hir_aspect_inner(st, declaration)
+    if read_state_cell(st.analysis_site_index) != 0 { let _inner = ivec_push(st.analysis_aspect_inners, inner) }
+    let wrapper = hir_aspect_wrapper(st, declaration, ivec_get(inner, 0), closure, pos)
+    emit_declaration_body(st, inner, cgu_bodies, true, false)
+    emit_declaration_body(st, wrapper, cgu_bodies, false, true)
+}
+
+fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex,
+                         aspect_inner: bool, aspect_wrapper: bool) {
     let id: i64 = ivec_get(declaration, 0)
     let declaration_signature: i64 = ivec_get(declaration, 1)
+    if comptime_closure_signature(st, declaration_signature) { return }
     let start: i64 = ivec_get(declaration_signature, 7)
     let ret_ty: i64 = fn_ret(st, id)
     if type_contains_view(st, ret_ty) {
@@ -5346,7 +5413,8 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
     }
-    emit_function_attributes(st, id, start < 0)
+    if aspect_inner { emit_line(st, "ATTR fn " + kir_name + " noinline") }
+    else { emit_function_attributes(st, id, start < 0) }
     if sdk_import && !qualified_package(st, token_package(st, pos)) {
         emit_line(st, "ATTR fn " + kir_name + " package_abi")
     }
@@ -5379,6 +5447,9 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
                 i += 1
             }
             emit_line(st, buf_as_str(shim))
+            if has_decl_flag(effect_mask(ivec_get(st.fn_flags, id)), 1) {
+                emit_line(st, f"ATTR fn {name}.$dyn_mut no_suspend")
+            }
         }
     }
     if start >= 0 {
@@ -5465,6 +5536,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         }
         let old_suspend_scope: i64 = read_state_cell(st.suspend_scope)
         write_state_cell(st.suspend_scope, id)
+        if !aspect_wrapper { hir_contracts_check(st, subject, ret_ty, false) }
         let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
         write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, start))
         if read_state_cell(st.cleanup_addressing) != 0 {
@@ -5490,6 +5562,9 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }
+        if aspect_inner && has_outputs && read_state_cell(st.emit_kir_locs) == 1 {
+            st.kir_inline_location_files = buf_new()
+        }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
         record_lint_policy_range(st, subject, cur_pos(st))
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
@@ -5512,11 +5587,13 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         if captured_body {
             let body: String = end_capture(st, previous)
             write_state_cell(st.inline_mode, mode)
+            if st.kir_inline_location_files != 0 { emit_statements(st, buf_as_str(st.kir_inline_location_files)) }
             let block: String = "EXPR (with_expr void none " + kir_block(setup + body, "") + ")"
             emit_line(st, block)
             emit_line(st, "ENDFN")
             if mutable_receiver {
-                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, setup + body)
+                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, setup + body,
+                    has_decl_flag(effect_mask(ivec_get(st.fn_flags, id)), 1))
             }
             if place_receiver {
                 let header: String = buf_as_str(signature)
@@ -5528,6 +5605,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             if has_outputs {
                 let header = buf_as_str(signature)
                 if place_receiver { emit_line(st, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
+                if aspect_inner { emit_kir_location(st, ivec_get(st.fn_positions, id)) }
                 emit_line(st, "FN " + kir_name + ".$mut" +
                     str_slice(header, 3 + str_len(kir_name), str_len(header)) + outputs)
                 let writeback = " (defer (block" + snapshot + "))"
@@ -5702,20 +5780,23 @@ fn parse_template(st: CompilerState) -> String {
 }
 
 fn parse_invariant_check(st: CompilerState, pos: i64) -> String {
-    let origin: i64 = annotation_small_integer(st, cur_pos(st))
-    let _integer: bool = expect_kind(st, 2, "an invariant source location")
-    let _comma: bool = expect_kind(st, 44, "`,` before invariant condition")
-    let previous: i64 = read_state_cell(st.diagnostic_context)
-    let previous_origin: i64 = read_state_cell(st.diagnostic_origin)
-    write_state_cell(st.diagnostic_context, 2)
-    write_state_cell(st.diagnostic_origin, origin)
-    let value: String = parse_expected(st, 2)
-    let _check: bool = require_type(st, pos, 2, get_last_ty(st), "invariant")
-    let _close: bool = expect_kind(st, 41, "`)` after invariant condition")
-    write_state_cell(st.diagnostic_context, previous)
-    write_state_cell(st.diagnostic_origin, previous_origin)
-    set_last_ty(st, 2)
-    return value
+    let index = annotation_small_integer(st, cur_pos(st))
+    let _integer = expect_kind(st, 2, "an invariant index")
+    let _close = expect_kind(st, 41, "`)` after invariant index")
+    let binding = lookup_var(st, "self")
+    let owner = current_function_owner(st)
+    let declaration = ivec_get(aggregate_entry(st, owner), 0)
+    let records = annotations_at(st, declaration - 1)
+    let entry = ivec_get(records, index)
+    if binding < 0 || var_type(st, binding) != owner || entry == 0 ||
+        annotation_name(entry) != "invariant" || !source_has_extension(svec_get(st.tok_files, pos), " (derived " + recipe_type_name(st, owner) + ")") {
+        report_error_at(st, pos, "E0821", "invalid generated invariant reference")
+        set_last_ty(st, -1)
+        return "(bool 0)"
+    }
+    let value = hir_contract_expression(st, entry, TY_VOID)
+    set_last_ty(st, TY_BOOL)
+    return if value != "" { value } else { "(bool 0)" }
 }
 
 fn parse_meta_descriptor_member(st: CompilerState, pos: i64, index: i64, member: String) -> String {

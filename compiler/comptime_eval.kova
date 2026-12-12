@@ -5,7 +5,7 @@ import runtime_abi
 import state
 import lexer
 import scalar_literals
-import stage1.pir.comptime_pir_vm.{ComptimePir, comptime_pir_new, CT_NAME, CT_BINARY, CT_INDEX, CT_STRUCT, CT_VARIANT, CT_REPEAT}
+import stage1.pir.comptime_pir_vm.{ComptimePir, comptime_pir_new, CT_NAME, CT_BINARY, CT_INDEX, CT_STRUCT, CT_VARIANT, CT_REPEAT, CT_CLOSURE_TYPE, CT_CLOSURE_NODE}
 import stage1.pir.pir_model.{PIR_NONE}
 import stage1.pir.pir_grammar.{PIR_CONST, PIR_CALL, PIR_RETURN, PIR_AGGREGATE}
 import std.collections.{HashSet, Vec}
@@ -416,6 +416,9 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
         }
         if str_eq(first, "true") || str_eq(first, "false") {
             return comptime_bool(str_eq(first, "true"))
+        }
+        if first == "static_closure" && consume_kind(st, TOK_LPAREN) {
+            return comptime_static_closure(vm, frame, pos, enabled, depth)
         }
         if str_eq(first, "void") { return comptime_void() }
         if str_eq(first, "None") {
@@ -1253,6 +1256,41 @@ fn comptime_rotate(vm: ComptimeVM, pos: i64, left: bool, value: ComptimeValue, c
     return comptime_value(ty, builtin.bitcast[i64](rotated & mask), "")
 }
 
+fn comptime_static_closure(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
+                           enabled: bool, depth: i64) -> ComptimeValue {
+    let st = vm.st
+    let target = peek_text(st)
+    if !expect_kind(st, TOK_IDENT, "a named static function in static_closure") { return comptime_void() }
+    let Some(captures) = comptime_frame(vm, pos) else { return comptime_void() }
+    defer comptime_release_frame(vm, captures)
+    let mut count = 0
+    while consume_kind(st, TOK_COMMA) {
+        let value = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        if enabled {
+            if value.ty < 0 || value.result != 0 || value.ty == TY_VOID ||
+                !comptime_pure_type(vm, pos, value.ty) {
+                return comptime_not_allowed(vm, pos, "capture a non-constant value in static_closure")
+            }
+            comptime_bind(vm, pos, captures, "", value, false)
+        }
+        count += 1
+    }
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after static_closure")
+    if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
+    if !vm.aspect { return comptime_not_allowed(vm, pos, "let a ComptimeClosure escape the annotation evaluator") }
+    let module = token_package(st, pos)
+    let name = if qualified_package(st, module) { local_package_name(st, pos, target, false) } else { target }
+    let id = lookup_fn(st, name)
+    let flags = ivec_get(st.fn_flags, id)
+    if id < 0 || is_extern_c(flags) || has_decl_flag(flags, 1024) || has_receiver(st, id) {
+        return comptime_not_allowed(vm, pos, "capture a non-static runtime target in static_closure")
+    }
+    check_function_access(st, pos, id, "reference")
+    let node = comptime_alloc(vm, pos, CT_CLOSURE_NODE, CT_CLOSURE_TYPE, id, count)
+    for i in 0..count { comptime_elem_set(st, node, i, captures.locals.index_get(i).value) }
+    return comptime_plain(CT_CLOSURE_TYPE, id, "", node)
+}
+
 fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, enabled: bool, depth: i64) -> ComptimeValue {
     let st: CompilerState = vm.st
     let Some(arguments) = comptime_frame(vm, pos) else { return comptime_void() }
@@ -1311,6 +1349,11 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
     }
     let first = ivec_get(signature, 7)
     let types = ivec_get(signature, 0)
+    let closure_factory = comptime_closure_signature(st, signature)
+    if closure_factory && (!vm.aspect || !has_decl_flag(flags, 32) || has_decl_flag(flags, DECL_EFFECTS_OF)) {
+        comptime_fail(vm, pos, "E0812", "ComptimeClosure can only be evaluated by @aspect")
+        return comptime_void()
+    }
     if signature == 0 || first < 0 || count != ivec_len(types) {
         return comptime_not_allowed(vm, pos, "call `" + name + "` with these arguments")
     }
@@ -1330,6 +1373,13 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
     let result = comptime_execute_body(vm, callee, depth + 1)
     set_pos(st, saved)
     if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    if closure_factory {
+        if result.ty != CT_CLOSURE_TYPE || result.result != 0 {
+            comptime_fail(vm, pos, "E0812", "aspect factory must return a static ComptimeClosure")
+            return comptime_void()
+        }
+        return result
+    }
     let ty = ivec_get(signature, 6)
     if !comptime_pure_type(vm, pos, ty) { return comptime_void() }
     // Untyped Ok/Err/Some are interpreted by the caller's expected type.
@@ -2299,6 +2349,7 @@ fn comptime_execute_pir(vm: ComptimeVM, frame: ComptimeFrame, pir: ComptimePir, 
 }
 
 fn comptime_execute_body(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> ComptimeValue {
+    if vm.aspect { return comptime_block(vm, frame, true, depth) }
     let st = vm.st
     let first = cur_pos(st)
     if !consume_kind(st, 123) { return comptime_block(vm, frame, true, depth) }

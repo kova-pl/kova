@@ -784,11 +784,20 @@ def stage1_keys(
     if executable_identity is not None:
         if bootstrap not in {"stage0", "seed"}:
             raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
+        # Match the native memory roots in CMake's _kova_rt_subsystem_roots.
+        memory_roots = (
+            "runtime/mem/c_abi_exports.kova",
+            "runtime/mem/island.kova",
+            "runtime/mem/arena_core.kova",
+            "runtime/mem/arena_island.kova",
+            "runtime/mem/system_allocator.kova",
+            "runtime/mem/perf_counters.kova",
+        )
         closure = {
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
             "imports": sources,
             "runtime_abi": tree_hash(root, ("runtime/abi/include", "runtime/arch"), ()),
-            # Includes the compact runtime, observation stub, static TLS and gc_pal.
+            # Includes the compact runtime, observation stub, static TLS and memory PALs.
             "native_runtime": tree_hash(
                 root, ("runtime/native", "runtime/mem"), (),
                 suffixes=NATIVE_SOURCE_SUFFIXES,
@@ -796,10 +805,15 @@ def stage1_keys(
             "native_kova_core": tree_hash(
                 root, ("runtime/core",), (), suffixes=SOURCE_EXTENSIONS,
             ),
+            "native_kova_mem": {
+                path: stage1_import_hash(root, Path(path))
+                for path in memory_roots if (root / path).is_file()
+            },
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
+                "bootstrap/seed_mem_stubs.c",
                 "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),

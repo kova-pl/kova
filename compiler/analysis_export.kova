@@ -38,6 +38,8 @@ struct AnalysisIndex {
 
 fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, callee: i64,
                         call_effects: i64, term: String) {
+    // Annotation terms contribute their symbols when serialized by analysis_annotations.
+    if st.contract_declaration_arena.is_some() { return }
     let scope = current_suspend_scope(st)
     if scope == -1 || last < first { return }
     let index = read_state_cell(st.analysis_site_index)
@@ -79,6 +81,11 @@ fn analysis_index(st: CompilerState, kir: Vec[String], effects: HashMap[String, 
         let name = kir_function_name(st, svec_get(st.fn_names, id))
         sym_index_insert(index.declarations, name, decl)
         i += 1
+    }
+    for j in 0..ivec_len(st.analysis_aspect_inners) {
+        let decl = ivec_get(st.analysis_aspect_inners, j)
+        let name = kir_function_name(st, svec_get(st.fn_names, ivec_get(decl, 0)))
+        sym_index_insert(index.declarations, name, decl)
     }
     i = first_aggregate_type()
     while i < first_aggregate_type() + ivec_len(aggregate_table(st)) {
@@ -275,11 +282,17 @@ fn analysis_annotations(st: CompilerState, index: AnalysisIndex, subject: i64) -
                 bmeta_quote(str_slice(source, first, last)) + "}")
             a += 1
         }
+        let typed = if let Some(value) = st.checked_contracts.get(pos) {
+            let term = buf_new()
+            let form = snapshot_form(value)
+            analysis_term(st, index, term, form, 1, svec_len(form.tokens) - 1)
+            ",\"typed_expr\":" + buf_as_str(term)
+        } else { "" }
         let last = if ivec_get(st.tok_kinds, end) == TOK_RPAREN { end } else { end - 1 }
         let _record = svec_push(out, "{\"name\":" + bmeta_quote(name) +
             ",\"qualified_name\":" + bmeta_quote(analysis_annotation_identity(st, entry)) +
             ",\"span\":" + analysis_span(st, index, pos - 1, last) +
-            ",\"arguments\":[" + bmeta_join(values, ",") + "]}")
+            ",\"arguments\":[" + bmeta_join(values, ",") + "]" + typed + "}")
         i += 1
     }
     return "[" + bmeta_join(out, ",") + "]"
@@ -354,14 +367,28 @@ fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link
     let out = buf_new()
     buf_push_byte(out, 91)
     let mut any = false
+    let mut loop_subject = -1
     for i in ivec_get(range, 0)..ivec_get(range, 1) {
         let line = kir.index_get(i)
+        if str_starts_with(line, "; @loop-contract ") {
+            loop_subject = const_decimal_bits(str_slice(line, 17, str_len(line)))
+        }
         if line == "" || str_at(line, 0) == 59 { continue }
         let form = snapshot_form(line)
         if form.valid {
             if any { buf_push_byte(out, 44) }
             any = true
-            analysis_term(st, index, out, form, 0, svec_len(form.tokens))
+            let opcode = body_token(form, 0)
+            if loop_subject >= 0 && (opcode == "WHILE" || opcode == "FOR") {
+                let stmt = buf_new()
+                analysis_term(st, index, stmt, form, 0, svec_len(form.tokens))
+                let typed = buf_as_str(stmt)
+                buf_push_str(out, str_slice(typed, 0, str_len(typed) - 1) + "," +
+                    analysis_annotations(st, index, loop_subject) + "]")
+                loop_subject = -1
+            } else {
+                analysis_term(st, index, out, form, 0, svec_len(form.tokens))
+            }
         }
     }
     buf_push_byte(out, 93)
@@ -371,7 +398,8 @@ fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link
 fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> String {
     let pos = ivec_get(st.fn_positions, id)
     let owner = ivec_get(sig, 10)
-    let mut name = token_text(st, pos)
+    let source_name = token_text(st, pos)
+    let mut name = if source_has_extension(svec_get(st.fn_names, id), "$inner") { source_name + "$inner" } else { source_name }
     if ivec_len(args) > 0 {
         let types = svec_new()
         let mut i = 0
@@ -505,7 +533,7 @@ fn analysis_type_ref(st: CompilerState, ty: i64) -> String {
 }
 
 fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], id: i64, sig: i64,
-                     name: String, pos: i64, flags: i64, body: bool) -> String {
+                     name: String, pos: i64, flags: i64, body: bool, synthetic: bool) -> String {
     let subject = function_subject(st, pos)
     let start = ivec_get(sig, 7)
     let end = if start < 0 { ivec_get(sig, 9) - 1 } else { analysis_body_end(st, start) }
@@ -523,10 +551,12 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], 
     if id < 0 && start >= 0 { analysis_unlowered_constructs(st, index, start, end, loops, blocks) }
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
+    let display_name = token_text(st, pos) + (if synthetic { "$inner" } else { "" })
     return "{\"qualified_name\":" + bmeta_quote(identity) + ",\"package\":" + bmeta_quote(pkg) +
-        ",\"name\":" + bmeta_quote(token_text(st, pos)) + ",\"link_name\":" + bmeta_quote(name) +
+        ",\"name\":" + bmeta_quote(display_name) + ",\"link_name\":" + bmeta_quote(name) +
         ",\"file\":" + bmeta_quote(svec_get(st.tok_files, pos)) + ",\"span\":" + span +
-        ",\"annotations\":" + analysis_annotations(st, index, subject) +
+        ",\"annotations\":" + (if synthetic { "[]" } else { analysis_annotations(st, index, subject) }) +
+        (if synthetic { ",\"synthetic\":true" } else { "" }) +
         ",\"pub\":" + bmeta_bool(has_decl_flag(flags, 16)) + ",\"is_generic\":" + bmeta_bool(id < 0) +
         ",\"effects\":" + analysis_effects(flags, analysis_effect_mask(st, index, id, name), loops, blocks, ffi) +
         ",\"params\":" + analysis_params(st, index, sig) +
@@ -849,10 +879,10 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: Vec[Stri
         let pos = ivec_get(st.fn_positions, id)
         if pos >= 0 {
             let flags = ivec_get(st.fn_flags, id)
-            // A filtered export supplies implementations for pure helper calls.
-            // Other resolved calls carry their symbol and signature only.
-            let body = sym_index_find(roots, name) < 0 && has_decl_flag(flags, 32)
-            return analysis_function(st, index, kir, id, ivec_get(decl, 1), name, pos, flags, body)
+            // Include generated aspect implementations and pure helpers in filtered exports.
+            let synthetic = source_has_extension(name, "$inner")
+            let body = sym_index_find(roots, name) < 0 && (synthetic || has_decl_flag(flags, 32))
+            return analysis_function(st, index, kir, id, ivec_get(decl, 1), name, pos, flags, body, synthetic)
         }
     }
     let body = analysis_body(st, index, kir, name)
@@ -966,7 +996,7 @@ fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: Vec[Str
             let link = kir_function_name(st, svec_get(st.fn_names, id))
             sym_index_insert(roots, link, id)
             let _fn = svec_push(functions,
-                analysis_function(st, index, kir, id, ivec_get(decl, 1), link, pos, ivec_get(st.fn_flags, id), true))
+                analysis_function(st, index, kir, id, ivec_get(decl, 1), link, pos, ivec_get(st.fn_flags, id), true, false))
         }
         i += 1
     }
@@ -976,7 +1006,7 @@ fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: Vec[Str
         let pos = ivec_get(template, 0)
         if analysis_selected(st, filters, pos, function_subject(st, pos)) {
             let _fn = svec_push(functions, analysis_function(st, index, kir, -1, ivec_get(template, 3),
-                svec_get(st.fn_template_names, i), pos, ivec_get(template, 6), false))
+                svec_get(st.fn_template_names, i), pos, ivec_get(template, 6), false, false))
         }
         i += 1
     }
