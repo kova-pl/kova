@@ -878,6 +878,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_hotpatch.c
     runtime/native/rt_host_cache.c
     runtime/native/rt_os_crypto.c
+    runtime/native/kova_pal_debug_os.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
     ${_keel_wasm_crypto_sources}
@@ -1656,6 +1657,23 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_kova_seed_type_sources})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
+    endif()
+    if(TARGET keel_bootstrap_wait_core AND KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED)
+        # The temporary Stage-1 link precedes kova_rt_core. Compile the
+        # migrated native ABIs with the prebuilt compiler for that link.
+        set(_keel_bootstrap_native_roots runtime/os/c_abi_exports.kova)
+        foreach(piece IN LISTS _keel_bootstrap_native_roots)
+            get_filename_component(directory "${piece}" DIRECTORY)
+            string(REPLACE "/" "_" name "${directory}")
+            set(object "${CMAKE_CURRENT_BINARY_DIR}/${name}_bootstrap${CMAKE_C_OUTPUT_EXTENSION}")
+            add_custom_command(OUTPUT "${object}"
+                COMMAND "${KOVA_BOOTSTRAP}" build "${CMAKE_CURRENT_SOURCE_DIR}/${piece}"
+                    --emit-obj --export-only --release -o "${object}"
+                DEPENDS "${KOVA_BOOTSTRAP}" ${_kova_rt_sources}
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                VERBATIM)
+            target_sources(keel_bootstrap_wait_core PRIVATE "${object}")
+        endforeach()
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_mem_inputs})
