@@ -784,11 +784,14 @@ def stage1_keys(
     if executable_identity is not None:
         if bootstrap not in {"stage0", "seed"}:
             raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
+        # Match the native memory roots in CMake's _kova_rt_subsystem_roots.
         memory_roots = (
             "runtime/mem/c_abi_exports.kova",
             "runtime/mem/island.kova",
-            "runtime/mem/arena_cache.kova",
+            "runtime/mem/arena_core.kova",
             "runtime/mem/arena_island.kova",
+            "runtime/mem/system_allocator.kova",
+            "runtime/mem/perf_counters.kova",
         )
         closure = {
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
