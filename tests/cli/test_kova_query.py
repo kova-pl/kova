@@ -99,21 +99,25 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         field, = (e for e in exports if e.kind == "field")
         self.assertEqual((field.signature, field.file, field.line), ("value: Map[String, T]", "std/sample.kova", 3))
 
-    def test_index_is_reproducible(self):
-        rows, examples = generator.build_rows(ROOT)
-        # Verify the implementation inventory independently of the scanner.
+    def test_scanner_covers_all_std_implementations(self):
+        scanned = set()
         declared = set()
         for path in (ROOT / "std").rglob("*.kova"):
-            masked = generator.mask_keel_source(path.read_text(encoding="utf-8"))
+            source = path.read_text(encoding="utf-8")
+            masked = generator.mask_keel_source(source)
+            exports, _ = generator.scan_exports(source, masked, path.relative_to(ROOT).as_posix())
+            scanned.update((e.file, e.trait, e.owner) for e in exports if e.trait and e.owner != e.trait)
             for trait, owner in re.findall(r"(?m)^impl(?:\[[^\n]*?\])?\s+(\w+)\s+for\s+(\w+)", masked):
                 declared.add((path.relative_to(ROOT).as_posix(), trait, owner))
-        indexed = {(row["file"], row["trait"], row["owner"])
-                   for key, methods in rows.items() if key.startswith("i:") for row in methods}
-        self.assertEqual(indexed, declared)
+        self.assertEqual(scanned, declared)
+
+    def test_index_is_reproducible(self):
+        rows, examples = generator.build_rows(ROOT)
+        self.assertNotIn("i:std.err.isolationbody.isolationcall", rows)
         self.assertNotIn("e:contextlayout.write_record", rows)
         version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
         first = generator.index_bytes(rows, version)
-        for name in (b"KeyDependencies", b"CoMutex"):
+        for name in (b"KeyDependencies", b"CoMutex", b"IsolationBody", b"IsolationCall"):
             self.assertFalse(name in first, name)
         self.assertEqual(first, generator.index_bytes(dict(reversed(list(rows.items()))), version))
         if BIN.is_file():

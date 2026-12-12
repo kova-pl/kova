@@ -432,6 +432,7 @@ def build_rows(root):
             if export.kind in TYPE_KINDS:
                 owners[export.name].add(module)
 
+    traits = {export.name for _, export in declarations.values() if export.kind == "trait"}
     members = defaultdict(list)
     for module, export in entries:
         if not export.owner:
@@ -441,19 +442,15 @@ def build_rows(root):
         candidates = owners.get(export.owner, set())
         if module not in candidates and len(candidates) == 1:
             module, = candidates
-        primitive = export.owner in BUILTINS and export.trait in owners
-        public = module in candidates or primitive
-        if not public and not export.trait:
+        if export.trait and export.trait not in traits:
+            continue
+        primitive = export.owner in BUILTINS and bool(export.trait)
+        if module not in candidates and not primitive:
             continue
         row = result(module, export, imported=export.trait if primitive else export.owner)
-        # Keep the implementation inventory separate from public lookups.
-        # A private implementor has no import and must never be suggested.
         if export.trait and export.owner != export.trait:
             key = f"i:{module}.{export.trait}.{export.owner}".lower()
             implementations[key].append(row)
-        if not public:
-            row["import"] = None
-            continue
         symbol = f"{module}.{export.owner}"
         members[symbol].append(export)
         short = f"{export.owner}.{export.name}"
