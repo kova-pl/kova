@@ -2194,13 +2194,14 @@ endif()
 set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_index.py")
 set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
 set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
-list(JOIN _keel_std_sources "\n" _kova_query_sources)
+set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources})
+list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_examples}"
     COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
-    DEPENDS "${_kova_query_script}" ${_keel_std_sources}
+    DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
         scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
         contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"

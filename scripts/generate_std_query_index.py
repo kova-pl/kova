@@ -3,28 +3,30 @@
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
 import tempfile
 
 from audit_std_core_boundaries import keel_imports, mask_keel_source
-from generate_std_capability_index import PACKAGE_LINE, PRIVATE_NAMESPACE, import_paths, signatures_in_module
+from generate_std_capability_index import import_paths, signatures_in_module
 
 
 CARD_LIMIT = 450
-RESULT_LIMIT = 5
-SCHEMA_VERSION = 1
-PRIVATE_NAME = re.compile(r"\b_\w*")
+SCHEMA_VERSION = 2
+PACKAGE_LINE = re.compile(r"(?m)^package\s+((?:std|x)(?:\.[A-Za-z_]\w*)+)[ \t]*$")
+PRIVATE_NAME = re.compile(r"\b_\w*\b(?!\s*:)")
 # The compiler reserves std.contracts alongside std.internal for trusted sources.
 PRIVATE_CONTRACT = re.compile(r"\bstd\.contracts\b")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
     r"\b(?P<kind>fn|const|struct|enum|trait|type)\s+(?P<name>[A-Za-z_]\w*)"
+    r"|\bpub\s+(?P<field>[A-Za-z_]\w*)\s*:"
     r"|\bimpl\b|[^\s]"
 )
-IMPL = re.compile(r"([A-Za-z_]\w*)(?:\s*\[[^\]]*\])?\s*\{")
+IDENTIFIER = re.compile(r"\s*([A-Za-z_]\w*)\s*")
 VERSION = re.compile(r'fn stage1_version\(\) -> String \{ return "([^"]+)" \}')
 ALIASES = {
     "thread": "std.task.TaskMgr",
@@ -87,6 +89,9 @@ class Export:
     name: str
     kind: str
     signature: str
+    trait: str = ""
+    file: str = ""
+    line: int = 1
 
 
 def compact(text):
@@ -94,7 +99,7 @@ def compact(text):
 
 
 def public_text(text):
-    return not (PRIVATE_NAME.search(text) or PRIVATE_NAMESPACE.search(text) or PRIVATE_CONTRACT.search(text)
+    return not (PRIVATE_NAME.search(text) or re.search(r"\bstd\.internal\b", text) or PRIVATE_CONTRACT.search(text)
                 or re.search(r'\bextern\s+"C"', text) or "@internal" in text)
 
 
@@ -112,9 +117,9 @@ def balanced_end(text, start):
     return len(text)
 
 
-def signature_stop(text, start):
+def signature_stop(text, start, stops="{};"):
     index = start
-    while index < len(text) and text[index] not in "{};":
+    while index < len(text) and text[index] not in stops:
         if text[index] in "([":
             index = balanced_end(text, index)
         elif text[index] == "\n":
@@ -127,7 +132,7 @@ def signature_stop(text, start):
     return index
 
 
-def enum_variants(source, masked, start, owner):
+def enum_variants(source, masked, start, owner, file):
     end = balanced_end(masked, start) - 1
     index = start + 1
     internal = False
@@ -140,7 +145,9 @@ def enum_variants(source, masked, start, owner):
             internal |= match[0] == "@internal"
             suffix = re.match(r"\s*\(", masked[index:end])
             if suffix:
-                index = balanced_end(masked, index + suffix.end() - 1)
+                stop = balanced_end(masked, index + suffix.end() - 1)
+                internal |= match[0] == "@doc" and masked[index + suffix.end():stop - 1].strip() == "hidden"
+                index = stop
             continue
         name_match = re.match(r"[A-Za-z_]\w*", masked[match.start():end])
         if not name_match:
@@ -151,8 +158,8 @@ def enum_variants(source, masked, start, owner):
         if suffix:
             index = balanced_end(masked, index + suffix.end() - 1)
         signature = compact(source[match.start():index])
-        if not internal and public_text(signature):
-            yield Export(owner, name, "variant", signature)
+        if not internal and not name.startswith("_") and public_text(signature):
+            yield Export(owner, name, "variant", signature, file=file, line=source.count("\n", 0, match.start()) + 1)
         internal = False
         # A discriminant can contain identifiers that are not variant names.
         discriminant = re.match(r"[ \t]*=[^,\n}]*", masked[index:end])
@@ -160,17 +167,40 @@ def enum_variants(source, masked, start, owner):
             index += discriminant.end()
 
 
-def scan_exports(source, masked):
+def impl_scope(masked, index):
+    # Skip balanced type arguments on the binder, trait and target separately.
+    def skip_args(offset):
+        args = re.compile(r"\s*\[").match(masked, offset)
+        return balanced_end(masked, args.end() - 1) if args else offset
+
+    name = IDENTIFIER.match(masked, skip_args(index))
+    if not name:
+        return None
+    index = skip_args(name.end())
+    trait = ""
+    target = re.compile(r"\s*for\b").match(masked, index)
+    if target:
+        trait = name[1]
+        name = IDENTIFIER.match(masked, target.end())
+        if not name:
+            return None
+        index = skip_args(name.end())
+    body = re.compile(r"\s*\{").match(masked, index)
+    if body:
+        return name[1], trait, body.end()
+
+
+def scan_exports(source, masked, file=""):
     index = 0
     internal = False
     hidden = False
     forbidden = set()
     exports = set()
-    scopes = []
+    owner = trait = ""
+    fields = False
     while match := TOKEN.search(masked, index):
         index = match.end()
-        visible_scope = not scopes or (len(scopes) == 1 and scopes[0])
-        if match["attribute"] and visible_scope:
+        if match["attribute"]:
             internal |= match[0] == "@internal"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
@@ -178,48 +208,68 @@ def scan_exports(source, masked):
                 hidden |= match[0] == "@doc" and masked[index + suffix.end():end - 1].strip() == "hidden"
                 index = end
             continue
-        if match[0] == "impl" and not scopes:
-            index += len(masked[index:]) - len(masked[index:].lstrip())
-            if masked[index:index + 1] == "[":
-                index = balanced_end(masked, index)
-                index += len(masked[index:]) - len(masked[index:].lstrip())
-            impl = IMPL.match(masked, index)
-            if impl:
-                scopes.append(impl[1] if not internal else "")
-                index = impl.end()
+        if match[0] == "impl" and not owner:
+            scope = impl_scope(masked, index)
+            if scope and not (internal or hidden):
+                owner, trait, index = scope
         elif match[0] == "{":
-            scopes.append("")
-        elif match[0] == "}" and scopes:
-            scopes.pop()
-        elif match["kind"] and visible_scope:
+            # Skip function bodies and any non-public declaration as a unit.
+            index = balanced_end(masked, match.start())
+        elif match[0] == "}":
+            owner = trait = ""
+            fields = False
+        elif match["field"] and fields:
+            end = signature_stop(masked, index, "{},;")
+            signature = compact(source[match.start():end]).removeprefix("pub ")
+            if not internal and not hidden and not match["field"].startswith("_") and public_text(signature):
+                exports.add(Export(owner, match["field"], "field", signature, "", file,
+                                   source.count("\n", 0, match.start()) + 1))
+            index = end
+        elif match["kind"]:
             kind, name = match["kind"], match["name"]
-            owner = scopes[-1] if scopes else ""
             visibility = (match["visibility"] or "").split()
             external = "extern" in visibility
-            if not owner and (internal or external):
+            if not owner and (internal or external or hidden):
                 forbidden.add(name)
             end = signature_stop(masked, index)
             signature = compact(source[match.start():end])
             if kind == "const":
                 signature = signature.split("=", 1)[0].rstrip()
-            if ("pub" in visibility and not external and not internal and not hidden
-                    and public_text(signature) and (not owner or kind == "fn")):
-                if owner:
-                    signature = signature.removeprefix("pub fn ")
-                exports.add(Export(owner, name, "method" if owner else kind, signature))
-                if kind == "enum" and masked[end:end + 1] == "{":
-                    exports.update(enum_variants(source, masked, end, name))
             index = end
+            if (("pub" in visibility or trait) and not external and not internal and not hidden
+                    and not name.startswith("_") and public_text(signature) and (not owner or kind == "fn")):
+                if owner:
+                    signature = signature.removeprefix("pub ").removeprefix("fn ")
+                exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
+                                   source.count("\n", 0, match.start()) + 1))
+                if masked[end:end + 1] == "{":
+                    if kind == "enum":
+                        exports.update(enum_variants(source, masked, end, name, file))
+                    elif kind in {"struct", "trait"}:
+                        fields = kind == "struct"
+                        owner, trait = name, "" if fields else name
+                        index += 1
         internal = False
         hidden = False
     return exports, forbidden
+
+
+def restricted_bindings(masked):
+    names = set()
+    for module, items in re.findall(r"\bimport\s+([\w.]+)\.\s*\{([^}]*)\}", masked):
+        if not public_text(module):
+            for item in items.split(","):
+                if item.strip():
+                    names.add(item.split()[-1])  # Local name, including "Type as Alias".
+    return names
 
 
 def scan_std(root):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     sources, modules = {}, {}
     forbidden = defaultdict(set)
-    for path in sorted((root / "std").rglob("*.kova")):
+    restricted = {}
+    for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
         relative = path.relative_to(root)
         package = ".".join(relative.parts[:2])
         if package not in policy["packages"] or not public_text(package):
@@ -229,17 +279,18 @@ def scan_std(root):
         declared = PACKAGE_LINE.search(masked)
         if not declared or not public_text(declared[1]):
             continue
-        exports, hidden = scan_exports(source, masked)
+        exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)
+        restricted[relative] = restricted_bindings(masked)
         sources[relative] = (declared[1], exports, keel_imports(source))
         for module in import_paths(relative):
             if public_text(module) and (module not in modules or len(relative.parts) > len(modules[module].parts)):
                 modules[module] = relative
-    for package, exports, _ in sources.values():
-        excluded = forbidden[package]
+    for relative, (package, exports, _) in sources.items():
+        excluded = forbidden[package] | restricted[relative]
         exports.difference_update({
             e for e in exports
-            if e.owner in excluded or e.name in excluded
+            if e.owner in excluded or e.trait in excluded or e.name in excluded
             or excluded.intersection(re.findall(r"[A-Za-z_]\w*", e.signature))
         })
     return sources, modules
@@ -282,46 +333,69 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+TYPE_KINDS = {"struct", "enum", "trait", "type"}
+BUILTINS = set("String bool i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64".split())
+PRIORITY = [
+    "std.collections.Vec", "std.collections.HashMap", "std.collections.HashSet", "std.collections.Deque",
+    "std.json.JsonBuilder", "std.json.JsonCursor", "std.http.HttpClient", "std.http.HttpResponse",
+    "std.regex.RxRegex",
+]
+HINTS = {
+    "string": "std.text", "option": "std.collections.Vec.get", "result": "std.err.AnyError",
+    "box": "std.collections.cmap.swap_box.SwapBox", "rwlock": "std.sync.rwlock.RwLock", "duration": "std.time.Duration",
+    "path": "std.path.components.PathBuf", "command": "std.os.Command", "vec.lenght": "Vec.len",
+}
+
+
 def type_card(symbol, export, members, import_line, example=None, preferred=""):
-    by_name = {member.name: member for member in members}
+    methods = [m for m in members if m.kind != "field"]
+    fields = [m.signature for m in members if m.kind == "field"]
+    by_name = {member.name: member for member in methods}
     primary = next((by_name[name] for name in FACTORIES if name in by_name), None)
-    clean = [name for name in CLEANUP if name in by_name]
-    example = example or EXAMPLES.get(symbol) or fallback_example(export, members)
-    cleanup = f"Cleanup: defer .{clean[0]}() (`using let` is unavailable)" if clean else None
+    clean = next((name for name in CLEANUP if name in by_name), None)
+    if export.kind != "trait":
+        example = example or EXAMPLES.get(symbol) or fallback_example(export, methods)
     card = {
         "import": import_line,
         "constructor": f"{export.name}.{primary.signature}" if primary else None,
-        "cleanup": cleanup,
-        "members": [],
+        "cleanup": f"Cleanup: defer .{clean}() ('using let' is unavailable)" if clean else None,
         "example": example,
+        "total_members": len(methods),
+        "members": [],
+        "fields": fields[:4],
     }
     order = {name: rank for rank, name in enumerate(PREFERRED_MEMBERS.get(symbol, ()))}
-    candidates = sorted(
-        (member for member in members
-         if member != primary and (member.name == preferred or member.name not in CLEANUP)),
-        key=lambda member: (member.name != preferred, order.get(member.name, len(order)), member.name),
-    )
-    for member in candidates[:3]:
-        card["members"].append(member.signature)
-    # Keep the full constructor and example whenever possible, and abbreviate
-    # long member signatures to searchable names before dropping any member.
-    if len(encoded(card).encode()) > CARD_LIMIT:
-        card["members"] = [member.name for member in candidates[:3]]
-    if len(encoded(card).encode()) > CARD_LIMIT and primary:
-        card["constructor"] = f"{export.name}.{primary.name}(…)"
-    if len(encoded(card).encode()) > CARD_LIMIT:
-        raise ValueError(f"Type-Card for {symbol} exceeds {CARD_LIMIT} bytes")
-    return card
+    candidates = sorted(methods, key=lambda m: (
+        m.name != preferred, m == primary or m.name in CLEANUP, order.get(m.name, len(order)), m.name,
+    ))
+    preview = [m.signature for m in candidates if m != primary and m.name not in CLEANUP]
+    card["members"] = preview[:3]
+    # Trim the preview only. Exact lookups and expanded cards never abbreviate signatures.
+    while len(encoded(card).encode()) > CARD_LIMIT:
+        if card["members"]:
+            card["members"].pop()
+        elif card["fields"]:
+            card["fields"].pop()
+        elif card["constructor"]:
+            card["constructor"] = None
+        else:
+            raise ValueError(f"Type-Card for {symbol} exceeds {CARD_LIMIT} bytes")
+    return card, [m.signature for m in candidates], fields
 
 
-def result(module, export, members, example=None, preferred=""):
-    symbol = f"{module}.{export.name}"
-    import_line = f"import {module}.{{{export.name}}}"
-    row = {"symbol": symbol, "kind": export.kind, "module": module}
-    if export.kind in {"struct", "enum"}:
-        row["card"] = type_card(symbol, export, members, import_line, example, preferred)
+def result(module, export, members=(), example=None, preferred="", imported=None):
+    name = export.owner or export.name
+    symbol = f"{module}.{name}"
+    import_line = f"import {module}.{{{imported or name}}}"
+    row = {"symbol": symbol, "kind": export.kind, "module": module, "scope": module.split(".")[0],
+           "file": export.file, "line": export.line}
+    if export.kind in {"struct", "enum", "trait"}:
+        row["card"], row["_members"], row["_fields"] = type_card(
+            symbol, export, members, import_line, example, preferred)
     else:
         row.update(signature=export.signature, **{"import": import_line})
+        if export.owner:
+            row.update(symbol=f"{symbol}.{export.name}", owner=name, trait=export.trait or None)
     return row
 
 
@@ -330,68 +404,104 @@ def render(row):
     if not card:
         lines = [row["symbol"], row.get("import"), row.get("signature")]
     else:
-        lines = [card["import"], card["constructor"], card["cleanup"], *card["members"], card["example"]]
-        if len(("\n".join(line for line in lines if line) + "\n").encode()) > CARD_LIMIT:
-            raise ValueError(f"Rendered Type-Card for {row['symbol']} exceeds {CARD_LIMIT} bytes")
+        lines = [card["import"], card["constructor"], card["cleanup"], *card["members"],
+                 *card["fields"], card["example"]]
     return "\n".join(line for line in lines if line)
 
 
+def rank(row):
+    symbol = row["symbol"]
+    priority = PRIORITY.index(symbol) if symbol in PRIORITY else len(PRIORITY)
+    return priority, row["kind"] not in TYPE_KINDS, symbol.count("."), symbol
+
+
 def build_rows(root):
-    exact, domains, keywords, summary = (defaultdict(dict) for _ in range(4))
+    exact, domains, keywords, summary, types = (defaultdict(dict) for _ in range(5))
+    implementations = defaultdict(list)
+    suggestions = defaultdict(set)
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
     modules = public_modules(root)
     declarations = {}
+    owners = defaultdict(set)
+    entries = sorted({pair for entries in modules.values() for pair in entries})
+    for module, export in entries:
+        if not export.owner:
+            symbol = f"{module}.{export.name}"
+            declarations[symbol] = (module, export)
+            if export.kind in TYPE_KINDS:
+                owners[export.name].add(module)
+
+    traits = {export.name for _, export in declarations.values() if export.kind == "trait"}
     members = defaultdict(list)
-    for entries in modules.values():
-        for module, export in entries:
-            path = f"{module}.{export.owner or export.name}"
-            if export.owner:
-                if export not in members[path]:
-                    members[path].append(export)
-            else:
-                declarations[path] = (module, export)
+    for module, export in entries:
+        if not export.owner:
+            continue
+        # Extension impls can live outside the type's module. Only attach them
+        # to unambiguous public declarations. Primitives import the trait.
+        candidates = owners.get(export.owner, set())
+        if module not in candidates and len(candidates) == 1:
+            module, = candidates
+        if export.trait and export.trait not in traits:
+            continue
+        primitive = export.owner in BUILTINS and bool(export.trait)
+        if module not in candidates and not primitive:
+            continue
+        row = result(module, export, imported=export.trait if primitive else export.owner)
+        if export.trait and export.owner != export.trait:
+            key = f"i:{module}.{export.trait}.{export.owner}".lower()
+            implementations[key].append(row)
+        symbol = f"{module}.{export.owner}"
+        members[symbol].append(export)
+        short = f"{export.owner}.{export.name}"
+        suggestions[export.owner.lower()].add(short)
+        for key in (row["symbol"], short):
+            exact[key.lower()][row["symbol"], export.trait, export.signature] = row
 
     cards = {symbol: result(module, export, members[symbol])
              for symbol, (module, export) in sorted(declarations.items())}
     for symbol, row in cards.items():
         module, export = declarations[symbol]
+        suggestions[str(len(export.name))].add(export.name)
         for key in (symbol, export.name):
             exact[key.lower()][symbol] = row
+            if export.kind in TYPE_KINDS:
+                types[key.lower()][symbol] = row
         for key in {*words(export.name), " ".join(words(export.name))}:
             keywords[key][symbol] = row
         for member in members[symbol]:
-            member_row = result(module, export, members[symbol], preferred=member.name)
-            for key in (f"{symbol}.{member.name}", f"{export.name}.{member.name}"):
-                exact[key.lower()][symbol] = member_row
             for key in words(member.name):
-                keywords[key].setdefault(symbol, member_row)
+                keywords[key].setdefault(symbol, row)
 
     for module, entries in modules.items():
         paths = sorted({f"{owner}.{e.owner or e.name}" for owner, e in entries} & cards.keys())
         domain_rows = {symbol: cards[symbol] for symbol in paths}
-        domains[module].update(domain_rows)
-        domains[module.removeprefix("std.")].update(domain_rows)
+        package = ".".join(module.split(".")[:2])
+        domains[module.lower()].update(domain_rows)
+        if module.startswith("x."):
+            domains[package].update(domain_rows)
+        else:
+            domains[module.removeprefix("std.").lower()].update(domain_rows)
         for symbol in paths:
             short = declarations[symbol][1].name
-            exact[f"{module}.{short}".lower()][symbol] = cards[symbol]
+            alias = f"{module}.{short}".lower()
+            exact[alias][symbol] = cards[symbol]
+            if cards[symbol]["kind"] in TYPE_KINDS:
+                types[alias][symbol] = cards[symbol]
             for member in members[symbol]:
-                exact[f"{module}.{short}.{member.name}".lower()][symbol] = result(
-                    *declarations[symbol], members[symbol], preferred=member.name
-                )
-        package = ".".join(module.split(".")[:2])
+                key = f"{symbol}.{member.name}".lower()
+                exact[f"{alias}.{member.name.lower()}"].update(exact[key])
         if package in core:
             for key in words(module.removeprefix("std.")):
-                summary[key][package] = {"symbol": package, "kind": "module", "module": package}
+                summary[key][package] = {"symbol": package, "kind": "module", "module": package, "scope": "std"}
 
     for key, matches in keywords.items():
         for row in matches.values():
             package = ".".join(row["module"].split(".")[:2])
-            if package not in core:
-                continue
-            if package not in modules:
-                package = row["module"]
-            summary[key][package] = {"symbol": package, "kind": "module", "module": package}
+            if package in core:
+                if package not in modules:
+                    package = row["module"]
+                summary[key][package] = {"symbol": package, "kind": "module", "module": package, "scope": "std"}
 
     for alias, symbol in ALIASES.items():
         if symbol not in cards:
@@ -404,30 +514,46 @@ def build_rows(root):
         module, export = declarations[symbol]
         exact[word] = {symbol: result(module, export, members[symbol], example, preferred="recv")}
 
-    rows = {}
-    for prefix, table in (("e", exact), ("d", domains), ("a", keywords), ("l", summary)):
+    rows = dict(implementations)
+    for prefix, table in (("e", exact), ("d", domains), ("a", keywords), ("l", summary), ("t", types)):
         for key, results in table.items():
-            ranked = sorted(results.values(), key=lambda row: (
-                row["kind"] not in {"struct", "enum"}, row["symbol"].count("."), row["symbol"]
-            ))
-            rows[f"{prefix}:{key}"] = ranked[:RESULT_LIMIT]
+            if results:
+                rows[f"{prefix}:{key}"] = sorted(results.values(), key=rank)
     examples = {
         (row["card"]["import"], row["card"]["example"])
-        for rows_at_key in rows.values() for row in rows_at_key if "card" in row
+        for rows_at_key in rows.values() for row in rows_at_key if row.get("card", {}).get("example")
     }
+    # Only misses consult these bounded buckets of public spellings.
+    for key, names in suggestions.items():
+        rows["s:" + key] = ",".join(sorted(names))
+    for key, name in HINTS.items():
+        if "e:" + name.lower() not in rows and "d:" + name.lower() not in rows:
+            raise ValueError(f"Unknown suggestion {name}")
+        rows["r:" + key] = name
     return rows, examples
 
 
 def index_bytes(rows, version):
-    # Each sorted directory entry occupies one line. Offsets address the
-    # contents of a record pair, relative to the start of the records array.
+    # Each directory entry occupies one line. Spans address a compact JSON
+    # row and rendered text, with two more arrays for expandable cards.
     payload = bytearray()
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
+        if not re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key):
+            raise ValueError(f"Invalid unescaped ASCII directory key: {key!r}")
+        if isinstance(rows_at_key, str):
+            if not re.fullmatch(r"[A-Za-z0-9_.,]+", rows_at_key):
+                raise ValueError(f"Invalid suggestion list for {key}")
+            directory.append(f'{encoded(key)}:{encoded(rows_at_key)}')
+            continue
         offsets = []
         for row in rows_at_key:
-            record = (encoded(row) + ",\t" + encoded(render(row) + "\n")).encode()
+            public = {k: v for k, v in row.items() if not k.startswith("_")}
+            parts = [public, render(row) + "\n"]
+            if "card" in row:
+                parts.extend((row["_members"], row["_fields"]))
+            record = ",\t".join(map(encoded, parts)).encode()
             if record not in spans:
                 if payload:
                     payload.extend(b",\n")
@@ -438,8 +564,11 @@ def index_bytes(rows, version):
             offsets.append(spans[record])
         directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
     directory_bytes = (",\n".join(directory) + "\n").encode("ascii")
+    digest = hashlib.sha256(directory_bytes)
+    digest.update(payload)
     header = (f'{{"schema_version":{SCHEMA_VERSION},"version":{encoded(version)},'
-              f'"directory_bytes":{len(directory_bytes)},\n"directory":{{\n').encode("ascii")
+              f'"fingerprint":"{digest.hexdigest()[:16]}","directory_bytes":{len(directory_bytes)},'
+              f'"payload_bytes":{len(payload)},\n"directory":{{\n').encode("ascii")
     return header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
 
 

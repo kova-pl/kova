@@ -55,7 +55,7 @@ fn channels() -> void {
             let pair = item catch { assert(false); return }
             pair.first + pair.second
         },
-        tick(0) => -1,
+        tick_ns(0) => -1,
     }
     assert_eq(sum, 42)
 
@@ -224,7 +224,9 @@ class StdlibPre10HygieneTests(unittest.TestCase):
         primary = set()
         for package, exports in self.l0_sources.values():
             for item in exports:
-                if item.kind != "method":
+                # A trait requirement returning Self (e.g. JsonDecode) does
+                # not introduce an inherent factory on the implementing type.
+                if item.kind != "method" or item.trait:
                     continue
                 parameters, _, returned = item.signature.partition(" -> ")
                 if re.search(r"\bself\b", parameters):
