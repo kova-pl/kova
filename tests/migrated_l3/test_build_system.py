@@ -865,6 +865,7 @@ pub comptime fn build(move mut b: (i64),) -> (void) {
         output = self.work / "legacy-build-bin"
         result = self.ok(["build", root, "-o", output])
         self.assertTrue(output.is_file())
+        self.assertEqual(list((root / ".kova-cache/native").glob(".keel-*")), [])
 
     def test_build_flow_uses_public_check_and_diagnostics(self) -> None:
         # test_options/test_phase0_option_values: invalid build-script options
