@@ -7,6 +7,7 @@
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
 #include "rt_sched_home.h"
+#include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "carrier_heartbeat.h"
@@ -32,7 +33,6 @@
 #include <signal.h>
 #include <unistd.h>
 #endif
-
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
