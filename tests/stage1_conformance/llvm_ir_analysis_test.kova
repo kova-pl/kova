@@ -133,6 +133,35 @@ fn analysis_manager_flow() {
     assert_msg(lia_dump_ir(m) == "module <anon>\nfn allocate(owner: ArenaMgr) -> ref Node { /* 1 stmts */ }\nfn main() -> ref Node { /* 7 stmts */ }\n", "IR dump")
 }
 
+fn analysis_ancestor_store() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(LiaType { kind: .Manager, display: "ArenaMgr", mangled: "ArenaMgr" })
+    m.types.push(LiaType { kind: .Ref, display: "ref Node", mangled: "ref:Node" })
+    let create = analysis_node(m, LiaNode { kind: .Call, name: "std.mem.ArenaMgr__create", ty: 0 })
+    let manager = analysis_node(m, LiaNode { kind: .Let, name: "request", a: create })
+    let owner = analysis_var(m, "request")
+    let alloc = analysis_node(m, LiaNode { kind: .New, ty: 1 })
+    let holder = analysis_node(m, LiaNode { kind: .Let, name: "holder", a: alloc })
+    let field = analysis_node(m, LiaNode { kind: .Field, name: "child", a: analysis_var(m, "holder") })
+    let child = analysis_node(m, LiaNode { kind: .New, ty: 1 })
+    let store = analysis_node(m, LiaNode { kind: .Assign, a: field, b: child })
+    let c = analysis_node(m, LiaNode { kind: .Block, items: analysis_ids(m.ids, [store]) })
+    let inner = analysis_node(m, LiaNode { kind: .With, b: owner, c: c })
+    let b = analysis_node(m, LiaNode { kind: .Block, a: inner })
+    let middle = analysis_node(m, LiaNode { kind: .With, b: owner, c: b })
+    let a = analysis_node(m, LiaNode { kind: .Block, items: analysis_ids(m.ids, [holder]), a: middle })
+    let outer = analysis_node(m, LiaNode { kind: .With, b: owner, c: a })
+    let body = analysis_ids(m.ids, [manager, analysis_node(m, LiaNode { kind: .Let, name: "done", a: outer })])
+    m.functions.push(LiaFunction { name: "main", body: body })
+    let policy = Vec[String].new()
+    defer policy.destroy()
+    let result = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(result)
+    assert_eq(result.diagnostics.len(), 1)
+    assert_eq(result.diagnostics.index_get(0).code, "E0241")
+}
+
 fn analysis_context() {
     let m = lia_module_new()
     defer lia_module_destroy(m)
@@ -316,6 +345,7 @@ fn analysis_backend_hints() {
 fn main() -> i32 {
     analysis_last_uses()
     analysis_manager_flow()
+    analysis_ancestor_store()
     analysis_context()
     analysis_cfg()
     analysis_backend_hints()
