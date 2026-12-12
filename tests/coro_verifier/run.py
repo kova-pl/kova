@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,11 +39,21 @@ def harness(compiler, work, opt):
     sources = work / "sources"
     run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.kova")
     env = os.environ.copy()
+    # Run the compiler from the staged distribution so that its bundled
+    # dependencies have the same annotation privileges as an installed SDK.
+    compiler = Path(compiler)
+    staged_bin = sources / "bin"
+    staged_bin.mkdir()
+    staged_compiler = staged_bin / compiler.name
+    shutil.copy2(compiler, staged_compiler)
+    for library in compiler.parent.glob("*llvm_bridge*"):
+        if library.is_file():
+            shutil.copy2(library, staged_bin / library.name)
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"),
                KEEL_CGU_COUNT="2", KEEL_CGU_JOBS="1")
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
-    run(*launch, compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
+    run(*launch, staged_compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
     run(exe, HERE)
 
