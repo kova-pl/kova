@@ -1,6 +1,7 @@
 //! Storage shared by contiguous owners. No allocation consults the active scope.
 package std.internal.buffer
 
+import std.mem.{ArenaMgr, QuotaArenaMgr, BudgetArenaMgr, PoolMgr, GenPool64Mgr, MemManager, __arena_handle}
 import std.internal.allocation.{malloc, free}
 
 @no_suspend
@@ -9,6 +10,59 @@ extern "C" fn keel_mem_scoped_alloc(arena: i64, size: usize, alignment: usize) -
 extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
 
 pub const CUSTOM_MEM_BIT: i64 = 4611686018427387904
+
+// Only trusted providers with non-suspending allocation may back an owner.
+// Store the provider by value in its own domain. In particular, never keep
+// a transient evidence handle from a with (mem: ...) frame.
+pub trait BufferManager {
+    fn buffer_header(self) -> i64
+}
+
+enum KeelMemHeader {
+    Arena(i64),
+    Quota(QuotaArenaMgr),
+    GenPool(GenPool64Mgr),
+    Pool(PoolMgr),
+    Budget(BudgetArenaMgr),
+}
+
+@no_suspend
+fn allocate_in(header: KeelMemHeader, size: i64) -> i64 {
+    return match header {
+        KeelMemHeader.Arena(handle) => unsafe { keel_mem_scoped_alloc(handle, builtin.lossy_to[usize](size), 8) },
+        KeelMemHeader.Quota(mgr) => mgr.alloc_bytes(size, 8),
+        KeelMemHeader.GenPool(mgr) => mgr.alloc_slot_fast(size, 8),
+        KeelMemHeader.Pool(mgr) => mgr.alloc_bytes(size, 8),
+        KeelMemHeader.Budget(mgr) => mgr.alloc_fast_64(size, 8),
+    }
+}
+
+fn store_header(header: KeelMemHeader) -> i64 {
+    let address = allocate_in(header, sizeof[KeelMemHeader]())
+    if address == 0 { return -1 }
+    unsafe { ptr_store[KeelMemHeader](address, 0, header) }
+    return address
+}
+
+impl BufferManager for ArenaMgr {
+    fn buffer_header(self) -> i64 { return store_header(KeelMemHeader.Arena(__arena_handle(self))) }
+}
+
+impl BufferManager for QuotaArenaMgr {
+    fn buffer_header(self) -> i64 { return store_header(KeelMemHeader.Quota(self)) }
+}
+
+impl BufferManager for BudgetArenaMgr {
+    fn buffer_header(self) -> i64 { return store_header(KeelMemHeader.Budget(self)) }
+}
+
+impl BufferManager for PoolMgr {
+    fn buffer_header(self) -> i64 { return store_header(KeelMemHeader.Pool(self)) }
+}
+
+impl BufferManager for GenPool64Mgr {
+    fn buffer_header(self) -> i64 { return store_header(KeelMemHeader.GenPool(self)) }
+}
 
 // Empty custom owners keep the manager in the unused data word. After the
 // first growth it lives immediately before the aligned allocation payload.
@@ -33,10 +87,11 @@ pub fn buffer_limit(stride: i64, alignment: i64) -> i64 {
 // retain the original malloc address in the same prefix as arena identities.
 @no_suspend
 pub fn buffer_alloc(manager: i64, size: i64, alignment: i64) -> i64 {
+    if manager == -1 { return 0 }
     if manager == 0 && alignment <= 8 { return unsafe { malloc(size) } }
     let bytes = size + alignment + 7
     let raw = if manager == 0 { unsafe { malloc(bytes) } } else {
-        unsafe { keel_mem_scoped_alloc(manager, builtin.lossy_to[usize](bytes), 8) }
+        allocate_in(unsafe { ptr_load[KeelMemHeader](manager, 0) }, bytes)
     }
     if raw == 0 { return 0 }
     let data = (raw + alignment + 7) & -alignment
