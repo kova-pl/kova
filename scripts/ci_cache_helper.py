@@ -813,7 +813,7 @@ def stage1_keys(
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
-                "bootstrap/seed_mem_stubs.c",
+                "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c",
                 "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),

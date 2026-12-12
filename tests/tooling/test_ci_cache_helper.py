@@ -454,7 +454,7 @@ class NativeKeysTests(RepositoryFixture):
             "runtime/mem/arena_pool.kova", "runtime/mem/arena_observation.kova",
             "runtime/mem/system_allocator.kova", "runtime/mem/perf_counters.kova",
             "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
-            "bootstrap/seed_mem_stubs.c",
+            "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c",
             "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",

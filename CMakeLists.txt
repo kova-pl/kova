@@ -1646,9 +1646,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     set(_keel_seed_io_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-        add_library(keel_seed_io_stubs OBJECT runtime/native/kova_pal_io.c)
+        add_library(keel_seed_io_stubs OBJECT bootstrap/seed_io_stubs.c)
         target_include_directories(keel_seed_io_stubs PRIVATE runtime/abi/include)
-        target_compile_definitions(keel_seed_io_stubs PRIVATE KOVA_SEED_IO_STUBS=1)
         set(_keel_seed_io_inputs "$<TARGET_OBJECTS:keel_seed_io_stubs>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
@@ -2329,6 +2328,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cold_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_io_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
                 ${_keel_seed_context_source}
