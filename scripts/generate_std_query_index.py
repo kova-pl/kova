@@ -9,22 +9,24 @@ import re
 import tempfile
 
 from audit_std_core_boundaries import keel_imports, mask_keel_source
-from generate_std_capability_index import PACKAGE_LINE, PRIVATE_NAMESPACE, import_paths, signatures_in_module
+from generate_std_capability_index import import_paths, signatures_in_module
 
 
 CARD_LIMIT = 450
 RESULT_LIMIT = 5
 SCHEMA_VERSION = 1
-PRIVATE_NAME = re.compile(r"\b_\w*")
+PACKAGE_LINE = re.compile(r"(?m)^package\s+((?:std|x)(?:\.[A-Za-z_]\w*)+)[ \t]*$")
+PRIVATE_NAME = re.compile(r"\b_\w*\b(?!\s*:)")
 # The compiler reserves std.contracts alongside std.internal for trusted sources.
 PRIVATE_CONTRACT = re.compile(r"\bstd\.contracts\b")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
     r"\b(?P<kind>fn|const|struct|enum|trait|type)\s+(?P<name>[A-Za-z_]\w*)"
+    r"|\bpub\s+(?P<field>[A-Za-z_]\w*)\s*:"
     r"|\bimpl\b|[^\s]"
 )
-IMPL = re.compile(r"([A-Za-z_]\w*)(?:\s*\[[^\]]*\])?\s*\{")
+IDENTIFIER = re.compile(r"\s*([A-Za-z_]\w*)\s*")
 VERSION = re.compile(r'fn stage1_version\(\) -> String \{ return "([^"]+)" \}')
 ALIASES = {
     "thread": "std.task.TaskMgr",
@@ -87,6 +89,9 @@ class Export:
     name: str
     kind: str
     signature: str
+    trait: str = ""
+    file: str = ""
+    line: int = 1
 
 
 def compact(text):
@@ -94,7 +99,7 @@ def compact(text):
 
 
 def public_text(text):
-    return not (PRIVATE_NAME.search(text) or PRIVATE_NAMESPACE.search(text) or PRIVATE_CONTRACT.search(text)
+    return not (PRIVATE_NAME.search(text) or re.search(r"\bstd\.internal\b", text) or PRIVATE_CONTRACT.search(text)
                 or re.search(r'\bextern\s+"C"', text) or "@internal" in text)
 
 
@@ -112,9 +117,9 @@ def balanced_end(text, start):
     return len(text)
 
 
-def signature_stop(text, start):
+def signature_stop(text, start, stops="{};"):
     index = start
-    while index < len(text) and text[index] not in "{};":
+    while index < len(text) and text[index] not in stops:
         if text[index] in "([":
             index = balanced_end(text, index)
         elif text[index] == "\n":
@@ -127,7 +132,7 @@ def signature_stop(text, start):
     return index
 
 
-def enum_variants(source, masked, start, owner):
+def enum_variants(source, masked, start, owner, file):
     end = balanced_end(masked, start) - 1
     index = start + 1
     internal = False
@@ -151,8 +156,8 @@ def enum_variants(source, masked, start, owner):
         if suffix:
             index = balanced_end(masked, index + suffix.end() - 1)
         signature = compact(source[match.start():index])
-        if not internal and public_text(signature):
-            yield Export(owner, name, "variant", signature)
+        if not internal and not name.startswith("_") and public_text(signature):
+            yield Export(owner, name, "variant", signature, file=file, line=source.count("\n", 0, match.start()) + 1)
         internal = False
         # A discriminant can contain identifiers that are not variant names.
         discriminant = re.match(r"[ \t]*=[^,\n}]*", masked[index:end])
@@ -160,17 +165,40 @@ def enum_variants(source, masked, start, owner):
             index += discriminant.end()
 
 
-def scan_exports(source, masked):
+def impl_scope(masked, index):
+    # Skip balanced type arguments on the binder, trait and target separately.
+    def skip_args(offset):
+        args = re.compile(r"\s*\[").match(masked, offset)
+        return balanced_end(masked, args.end() - 1) if args else offset
+
+    name = IDENTIFIER.match(masked, skip_args(index))
+    if not name:
+        return None
+    index = skip_args(name.end())
+    trait = ""
+    target = re.compile(r"\s*for\b").match(masked, index)
+    if target:
+        trait = name[1]
+        name = IDENTIFIER.match(masked, target.end())
+        if not name:
+            return None
+        index = skip_args(name.end())
+    body = re.compile(r"\s*\{").match(masked, index)
+    if body:
+        return name[1], trait, body.end()
+
+
+def scan_exports(source, masked, file=""):
     index = 0
     internal = False
     hidden = False
     forbidden = set()
     exports = set()
-    scopes = []
+    owner = trait = ""
+    fields = False
     while match := TOKEN.search(masked, index):
         index = match.end()
-        visible_scope = not scopes or (len(scopes) == 1 and scopes[0])
-        if match["attribute"] and visible_scope:
+        if match["attribute"]:
             internal |= match[0] == "@internal"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
@@ -178,38 +206,47 @@ def scan_exports(source, masked):
                 hidden |= match[0] == "@doc" and masked[index + suffix.end():end - 1].strip() == "hidden"
                 index = end
             continue
-        if match[0] == "impl" and not scopes:
-            index += len(masked[index:]) - len(masked[index:].lstrip())
-            if masked[index:index + 1] == "[":
-                index = balanced_end(masked, index)
-                index += len(masked[index:]) - len(masked[index:].lstrip())
-            impl = IMPL.match(masked, index)
-            if impl:
-                scopes.append(impl[1] if not internal else "")
-                index = impl.end()
+        if match[0] == "impl" and not owner:
+            scope = impl_scope(masked, index)
+            if scope and not (internal or hidden):
+                owner, trait, index = scope
         elif match[0] == "{":
-            scopes.append("")
-        elif match[0] == "}" and scopes:
-            scopes.pop()
-        elif match["kind"] and visible_scope:
+            # Skip function bodies and any non-public declaration as a unit.
+            index = balanced_end(masked, match.start())
+        elif match[0] == "}":
+            owner = trait = ""
+            fields = False
+        elif match["field"] and fields:
+            end = signature_stop(masked, index, "{},;")
+            signature = compact(source[match.start():end]).removeprefix("pub ")
+            if not internal and not hidden and not match["field"].startswith("_") and public_text(signature):
+                exports.add(Export(owner, match["field"], "field", signature, "", file,
+                                   source.count("\n", 0, match.start()) + 1))
+            index = end
+        elif match["kind"]:
             kind, name = match["kind"], match["name"]
-            owner = scopes[-1] if scopes else ""
             visibility = (match["visibility"] or "").split()
             external = "extern" in visibility
-            if not owner and (internal or external):
+            if not owner and (internal or external or hidden):
                 forbidden.add(name)
             end = signature_stop(masked, index)
             signature = compact(source[match.start():end])
             if kind == "const":
                 signature = signature.split("=", 1)[0].rstrip()
-            if ("pub" in visibility and not external and not internal and not hidden
-                    and public_text(signature) and (not owner or kind == "fn")):
-                if owner:
-                    signature = signature.removeprefix("pub fn ")
-                exports.add(Export(owner, name, "method" if owner else kind, signature))
-                if kind == "enum" and masked[end:end + 1] == "{":
-                    exports.update(enum_variants(source, masked, end, name))
             index = end
+            if (("pub" in visibility or trait) and not external and not internal and not hidden
+                    and not name.startswith("_") and public_text(signature) and (not owner or kind == "fn")):
+                if owner:
+                    signature = signature.removeprefix("pub ").removeprefix("fn ")
+                exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
+                                   source.count("\n", 0, match.start()) + 1))
+                if masked[end:end + 1] == "{":
+                    if kind == "enum":
+                        exports.update(enum_variants(source, masked, end, name, file))
+                    elif kind in {"struct", "trait"}:
+                        fields = kind == "struct"
+                        owner, trait = name, "" if fields else name
+                        index += 1
         internal = False
         hidden = False
     return exports, forbidden
@@ -219,7 +256,7 @@ def scan_std(root):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     sources, modules = {}, {}
     forbidden = defaultdict(set)
-    for path in sorted((root / "std").rglob("*.kova")):
+    for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
         relative = path.relative_to(root)
         package = ".".join(relative.parts[:2])
         if package not in policy["packages"] or not public_text(package):
@@ -229,7 +266,7 @@ def scan_std(root):
         declared = PACKAGE_LINE.search(masked)
         if not declared or not public_text(declared[1]):
             continue
-        exports, hidden = scan_exports(source, masked)
+        exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)
         sources[relative] = (declared[1], exports, keel_imports(source))
         for module in import_paths(relative):
@@ -239,7 +276,7 @@ def scan_std(root):
         excluded = forbidden[package]
         exports.difference_update({
             e for e in exports
-            if e.owner in excluded or e.name in excluded
+            if e.owner in excluded or e.trait in excluded or e.name in excluded
             or excluded.intersection(re.findall(r"[A-Za-z_]\w*", e.signature))
         })
     return sources, modules

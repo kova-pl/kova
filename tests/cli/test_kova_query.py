@@ -79,6 +79,23 @@ impl Visible {
             {("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
         )
 
+    def test_scanner_preserves_fields_traits_and_nested_generics(self):
+        source = """
+pub fn ok(_unused: i64) {}
+pub struct Wrapper[T] { pub value: Map[String, T], private_value: T }
+pub trait Read { fn read(self) -> i64 }
+impl[T] Read for Wrapper[Option[T]] { fn read(self) -> i64 { return 0 } }
+impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
+"""
+        exports, _ = generator.scan_exports(source, generator.mask_keel_source(source), "std/sample.kova")
+        self.assertEqual({(e.owner, e.name, e.trait) for e in exports}, {
+            ("", "ok", ""), ("", "Wrapper", ""), ("Wrapper", "value", ""),
+            ("", "Read", ""), ("Read", "read", "Read"), ("Wrapper", "read", "Read"),
+            ("Wrapper", "unwrap", ""),
+        })
+        field, = (e for e in exports if e.kind == "field")
+        self.assertEqual((field.signature, field.file, field.line), ("value: Map[String, T]", "std/sample.kova", 3))
+
     def test_index_is_reproducible(self):
         rows, examples = generator.build_rows(ROOT)
         version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
