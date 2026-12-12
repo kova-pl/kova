@@ -1,0 +1,171 @@
+// Shared native memory layouts. The public prefixes match rt_mem.h and rt_alloc.h.
+package rt.mem.arena_layout
+
+pub const CHUNK_BYTES: usize = 65536
+pub const SLOT_ALIGN: usize = 64
+pub const BYTE_ALIGN: usize = 16
+pub const LARGE_THRESHOLD: usize = 61440
+pub const POOL_CAP: usize = 64
+pub const RECLAIM_WATERMARK: usize = 16
+pub const POISON: i32 = 221
+pub const TRACK_CHUNK: u32 = 1
+
+pub const RAW: u32 = 0
+pub const ARENA: u32 = 1
+pub const ARENA_LARGE: u32 = 2
+pub const LOCAL_GC: u32 = 3
+pub const LEASED: u32 = 0
+pub const CACHED: u32 = 1
+pub const FROZEN: u32 = 2
+pub const FROZEN_RETURNED: u32 = 3
+pub const PRIVATE: i32 = 0
+pub const PRIVATE_BUSY: i32 = 1
+pub const SHARED: i32 = 2
+pub const SHARED_BUSY: i32 = 3
+pub const RETIRED_CACHED: i32 = 4
+pub const RETIRED_SHARED: i32 = 5
+pub const BOUND: u32 = 1
+pub const PINNED: u32 = 2
+
+@repr(.c)
+pub struct ManagedRef {
+    pub payload: usize,
+    pub generation: u64,
+}
+
+@repr(.c)
+pub struct ChunkPool {
+    pub free_chunks: [64]usize,
+    pub free_count: usize,
+    pub frozen_chunks: [64]usize,
+    pub frozen_count: usize,
+    pub total_allocated: u64,
+    pub total_reused: u64,
+    pub total_frozen: u64,
+    pub owned_chunks: usize,
+    pub checked_out: usize,
+    pub lazy_reclaims: u64,
+    pub closed: bool,
+}
+
+@repr(.c)
+pub struct ChunkRecord {
+    pub base: usize,
+    pub logical_end: u32,
+    pub bump_limit: u32,
+    pub pool: usize,
+    pub state: u32,
+    pub kind: u32,
+    pub hash_next: usize,
+    pub hash_link: usize,
+    pub pool_next: usize,
+    pub pool_link: usize,
+    pub arena_next: usize,
+    pub arena_prev: usize,
+    pub binding: u32,
+    pub arena: usize,
+    pub origin: usize,
+    pub legacy_borrows: usize,
+}
+
+@repr(.c)
+pub struct Chain {
+    pub first: usize,
+    pub last: usize,
+    pub count: usize,
+}
+
+@repr(.c)
+pub struct Header {
+    pub mgr_id: u64,
+    pub generation: u64,
+    pub used_bytes: i64,
+    pub live_objects: i64,
+    pub active_borrows: i32,
+    pub destroyed: bool,
+    pub arena_first_offset: u16,
+    pub island_flags: usize,
+}
+
+@repr(.c)
+pub struct Birth {
+    pub origin_mgr_id: u64,
+    pub pc_stack_id: u32,
+    pub start_offset: u16,
+    pub reserved: u16,
+}
+
+@repr(.c)
+pub struct Arena {
+    pub chunk: usize,
+    pub mgr_id: u64,
+    pub generation: u64,
+    pub budget_bytes: i64,
+}
+
+@repr(.c)
+pub struct Stats {
+    pub used_bytes: i64,
+    pub live_objects: i64,
+    pub active_borrows: i32,
+}
+
+@repr(.c)
+pub struct Lease {
+    pub available: Chain,
+    pub oversized: Chain,
+    pub stats: Stats,
+    pub state: i32,
+    pub refs: usize,
+}
+
+@repr(.c)
+pub struct Manager {
+    pub arena: Arena,
+    pub lease: Lease,
+    pub current: usize,
+    pub owner_id: u64,
+    pub island_flags: u32,
+    pub modal: bool,
+}
+
+@repr(.c)
+pub struct ArenaCache {
+    pub next: usize,
+    pub chunks: [8]usize,
+    pub managers: [8]usize,
+    pub chunk_count: u32,
+    pub manager_count: u32,
+    pub reused: u64,
+    pub next_id: u64,
+    pub ids_left: u32,
+}
+
+pub fn at[T](address: usize) -> *mut T {
+    return unsafe { ptr.from_addr[*mut T](address) }
+}
+
+pub fn zero_chain() -> Chain { return Chain { first: 0, last: 0, count: 0 } }
+
+pub fn align_to(value: usize, alignment: usize) -> usize {
+    return (value + alignment - 1) & ~(alignment - 1)
+}
+
+pub fn contains(base: usize, address: usize) -> bool {
+    let hdr = at[Header](base)
+    return unsafe {
+        address >= base + (*hdr).arena_first_offset as usize &&
+            address - base < (*hdr).used_bytes as usize
+    }
+}
+
+pub fn is_arena(entry: *mut ChunkRecord) -> bool {
+    return unsafe { (*entry).kind == ARENA || (*entry).kind == ARENA_LARGE }
+}
+
+pub fn store[T](address: usize, value: T) {
+    unsafe {
+        let destination = at[T](address)
+        *destination = value
+    }
+}

@@ -283,3 +283,62 @@ fn adopt(parent: usize, child: usize) {
     store[Arena](child, source)
     dispose(child)
 }
+
+extern "C" fn keel_mem_current() -> usize
+extern "C" fn keel_mem_scoped_alloc(arena: usize, bytes: usize, alignment: usize) -> usize
+
+@export("keel_mem_cell_alloc")
+fn cell_alloc(size: i64, alignment: i64) -> usize {
+    let cell = if size >= 0 && alignment > 0 {
+        unsafe { keel_mem_scoped_alloc(keel_mem_current(), size as usize, alignment as usize) }
+    } else { 0 }
+    if cell == 0 { unsafe { keel_trap("UnsafeCell allocation failed") } }
+    return cell
+}
+
+@export("keel_mem_island_arena_create")
+fn create_island(budget: i64) -> usize { return create(budget) }
+
+@export("keel_mem_island_event")
+fn island_event(_island: usize, _event: u32) {}
+
+@export("kova_arena_dma_pin")
+fn dma_pin(_manager: usize, _payload: usize) -> bool { return false }
+
+@export("kova_arena_dma_unpin")
+fn dma_unpin(_manager: usize, _payload: usize) -> bool { return false }
+
+@repr(.c)
+struct DmaCompletion { operation: u64 }
+
+@export("kova_arena_dma_final_completion")
+fn final_completion(operation: u64) -> DmaCompletion { return DmaCompletion { operation: operation } }
+
+@export("keel_mem_gc_next_id")
+fn gc_next_id() -> u64 {
+    // GC IDs occupy the upper half of the generation space on Wasm.
+    return unsafe { keel_resource_next_incarnation() } | 0x8000000000000000
+}
+
+@export("keel_mem_gc_header_size")
+fn gc_header_size() -> usize { return sizeof[Header]() as usize }
+
+@export("keel_mem_gc_acquire_page")
+fn gc_acquire_page(id: u64) -> usize {
+    let page = unsafe { keel_wasm_acquire_pages(1) }
+    if page != 0 {
+        store[Header](page, Header {
+            manager_id: id, generation: id, used: 0, objects: 0, flags: 0, next: 0, pages: 0, origin: 0,
+        })
+    }
+    return page
+}
+
+@export("keel_mem_gc_release_page")
+fn gc_release_page(page: usize) { unsafe { keel_wasm_release_pages(page, 1) } }
+
+@export("keel_mem_gc_poison_enabled")
+fn gc_poison_enabled() -> bool { return false }
+
+@export("keel_mem_gc_record_collection")
+fn gc_record_collection(_reclaimed: u64) {}

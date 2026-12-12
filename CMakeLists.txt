@@ -603,13 +603,11 @@ endif()
 set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_core.c
     runtime/native/rt_wasm_waker.c
-    runtime/native/rt_mem_arena.c
     runtime/native/rt_mem_storage.c
     runtime/native/rt_retry_counter.c
     runtime/native/rt_types_core.c
     runtime/native/rt_stackless.c
 )
-set(_keel_wasm_gc_sources runtime/native/rt_mem_gc_pages.c)
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
 set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
 set(_keel_wasm_err_sources runtime/native/rt_cold_storage_pal.c)
@@ -619,7 +617,7 @@ set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
 set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
 
 # The published runtime provides the native core ABI through kova_rt_core.
-set(_kova_native_micro_sources ${_keel_wasm_micro_sources} runtime/native/rt_perf_counters.c)
+set(_kova_native_micro_sources ${_keel_wasm_micro_sources} runtime/native/rt_perf_counters.c runtime/native/rt_mem_caller.c)
 set(_kova_native_collections_sources ${_keel_wasm_collections_sources})
 set(_kova_native_bytes_sources ${_keel_wasm_bytes_sources})
 set(_kova_native_core_roots
@@ -850,7 +848,6 @@ set(_keel_runtime_link_scope PUBLIC)
 add_library(keel_rt_core_objects OBJECT
     ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
-    ${_keel_wasm_gc_sources}
     ${_kova_native_collections_sources}
     ${_kova_native_bytes_sources}
     ${_keel_wasm_err_sources}
@@ -1640,6 +1637,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_include_directories(keel_seed_cold_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_cold_inputs "$<TARGET_OBJECTS:keel_seed_cold_stubs>")
         add_library(keel_seed_mem_stubs OBJECT bootstrap/seed_mem_stubs.c)
+        target_include_directories(keel_seed_mem_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_mem_inputs "$<TARGET_OBJECTS:keel_seed_mem_stubs>")
         add_library(keel_seed_cancel_stubs OBJECT bootstrap/seed_cancel_stubs.c)
         target_include_directories(keel_seed_cancel_stubs PRIVATE runtime/abi/include runtime/native)
@@ -2035,9 +2033,11 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+                ${_keel_seed_mem_inputs}
                 "${_keel_seed_context_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+                ${_keel_seed_mem_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
@@ -2181,9 +2181,11 @@ keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc
 keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/island")
 keel_source_path(_kova_rt_wasm_arena "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_wasm")
 list(APPEND _kova_rt_subsystem_roots "${_kova_rt_island_exports}")
-keel_source_path(_kova_rt_arena_cache "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_cache")
+keel_source_path(_kova_rt_arena_core "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_core")
 keel_source_path(_kova_rt_arena_island "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_island")
-list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_cache}" "${_kova_rt_arena_island}")
+list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_core}" "${_kova_rt_arena_island}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/system_allocator.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/perf_counters.kova")
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.

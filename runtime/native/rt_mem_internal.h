@@ -3,8 +3,6 @@
 #include "keel/runtime/rt_mem.h"
 
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
-#define KEEL_NATIVE_ARENA_OBS 1
-#include "keel/runtime/rt_obs_stub.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,143 +41,14 @@ bool keel_mem_chunk_birth(keel_managed_ref_t ref, keel_chunk_birth_t* out);
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
-#include <stdlib.h>
-#include <string.h>
-#endif
-
-#if defined(KEEL_WASM_MINIMAL) && !defined(__wasm_atomics__)
-#define KEEL_WASM_LEAN_MEM 1
-#endif
-
-#define ARENA_ALIGNMENT 64
-#define ARENA_BYTE_ALIGNMENT 16
-#define ALIGN_TO(value, alignment) (((value) + (alignment) - 1) & ~((alignment) - 1))
-#define ARENA_START ALIGN_TO(sizeof(keel_chunk_hdr_t), ARENA_ALIGNMENT)
-#define ARENA_LARGE_THRESHOLD (60 * 1024)
-
-static inline bool keel_mem_arena_contains(const keel_chunk_hdr_t* hdr, const void* ptr) {
-    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)hdr;
-#if defined(KEEL_NATIVE_ARENA_OBS)
-    size_t first = hdr->arena_first_offset;
-#else
-    size_t first = ARENA_START;
-#endif
-    return offset >= first && offset < (uintptr_t)hdr->used_bytes;
-}
-
-KEEL_WASM_ABI bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr);
-KEEL_WASM_ABI void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen);
-KEEL_WASM_ABI void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src);
-KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_island_arena_create(int64_t budget_bytes);
-KEEL_WASM_ABI void keel_mem_island_event(void* island, unsigned event);
-
-#if !defined(KEEL_WASM_LEAN_MEM)
-enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };
-enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_LOCAL_GC };
-enum arena_state {
-    ARENA_PRIVATE, ARENA_PRIVATE_BUSY, ARENA_SHARED, ARENA_SHARED_BUSY,
-    ARENA_RETIRED_CACHED, ARENA_RETIRED_SHARED
-};
-enum { ARENA_BOUND = 1, ARENA_PINNED = 2 };
-
-typedef struct arena_lease arena_lease_t;
-typedef struct keel_chunk_record {
-    void* base;
-#if defined(KEEL_NATIVE_ARENA_OBS)
-    /* Translate the unshifted arena boundary into physical coordinates.
-     * The bump limit is the earlier of the logical and physical boundaries. */
-    uint32_t logical_end;
-    uint32_t bump_limit;
-#endif
-#if defined(__wasm__)
-    size_t pages;
-#endif
-    keel_chunk_pool_t* pool;
-    enum chunk_state state;
-    enum chunk_kind kind;
-    struct keel_chunk_record* hash_next;
-    struct keel_chunk_record** hash_link;
-    struct keel_chunk_record* pool_next;
-    struct keel_chunk_record** pool_link;
-    struct keel_chunk_record* arena_next;
-    struct keel_chunk_record* arena_prev;
-    KEEL_RT_ATOMIC(unsigned int) binding;
-    arena_lease_t* arena;
-    arena_lease_t* origin;
-    int8_t* legacy_borrows;
-} chunk_record_t;
-
+typedef struct arena_cache arena_cache_t;
 typedef struct {
-    chunk_record_t* first;
-    chunk_record_t* last;
+    struct keel_chunk_record* first;
+    struct keel_chunk_record* last;
     size_t count;
 } chunk_chain_t;
 
-struct arena_lease {
-    chunk_chain_t available;
-    chunk_chain_t oversized;
-    keel_chunk_mgr_stats_t stats;
-    KEEL_RT_ATOMIC(int) state;
-    /* Shared chunks keep the combined manager and lease alive after dispose. */
-    size_t refs;
-};
-
-typedef struct {
-    keel_chunk_mgr_t public;
-    arena_lease_t lease;
-    chunk_record_t* current;
-    uint64_t owner_id;
-    uint32_t island_flags;
-    bool modal;
-} arena_mgr_t;
-
-#define ARENA_CACHE_CAP 8
-#define ARENA_CACHE_HOT_CHUNKS 4
-#define ARENA_ID_BATCH 256
-
-typedef struct arena_cache {
-    struct arena_cache* next;
-    chunk_record_t* chunks[ARENA_CACHE_CAP];
-    arena_mgr_t* managers[ARENA_CACHE_CAP];
-    KEEL_RT_ATOMIC(unsigned int) chunk_count;
-    unsigned manager_count;
-    KEEL_RT_ATOMIC(uint64_t) reused;
-    uint64_t next_id;
-    unsigned ids_left;
-} arena_cache_t;
-
-extern keel_chunk_pool_t keel_mem_global_chunks;
-extern chunk_chain_t keel_mem_cached_arena_chunks;
-extern arena_cache_t* keel_mem_arena_caches;
-
-void keel_mem_lock_chunks(void);
-void keel_mem_unlock_chunks(void);
-bool keel_mem_sanitize_enabled(void);
-uint64_t keel_mem_next_id(void);
-#if !defined(__wasm__)
-arena_cache_t* kova_mem_create_thread_cache(void);
+void keel_mem_drain_shared_cache(void);
 void kova_mem_destroy_thread_cache(arena_cache_t* cache);
-bool keel_mem_cache_attach(arena_cache_t* cache);
-arena_cache_t** keel_mem_cache_list_slot(void);
-void keel_mem_prepare_cache_drain(unsigned count, uint64_t reused);
 #endif
-arena_cache_t* keel_mem_current_cache(void);
-chunk_record_t* keel_mem_find_chunk(const void* base);
-chunk_record_t* keel_mem_acquire_chunk(keel_chunk_pool_t* pool);
-void keel_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim);
-void keel_mem_detach_chunk(chunk_record_t* entry);
-void keel_mem_delete_chunk(chunk_record_t* entry);
-void keel_mem_delete_first_chunk(chunk_chain_t* chain);
-void keel_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src);
-void keel_mem_release_arena_lease(arena_lease_t* lease);
-keel_chunk_mgr_t* keel_mem_create_chunk_mgr(int64_t budget_bytes, bool modal);
-bool keel_mem_is_arena_chunk(const chunk_record_t* entry);
-enum arena_state keel_mem_admit_arena(arena_lease_t* lease);
-void keel_mem_leave_arena(arena_lease_t* lease, enum arena_state state);
-void keel_mem_publish_arena(arena_lease_t* lease, enum arena_state state);
-bool keel_mem_admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
-                     bool ending, enum arena_state* admitted);
-void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_state state);
-#endif
-
 #endif /* !__cplusplus */

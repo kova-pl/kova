@@ -1,14 +1,10 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "rt_atomic.h"
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
 #include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_perf_counters.h"
-#include "keel/runtime/rt_test.h"
-#include "keel/runtime/rt_types.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -24,44 +20,10 @@
 #endif
 
 #if !defined(KEEL_WASM_MINIMAL)
-static KEEL_RT_ATOMIC(bool) perf_enabled;
-static KEEL_RT_ATOMIC(uint64_t) perf_totals[KEEL_PERF_EVENT_COUNT];
-static KEEL_RT_ATOMIC(uint64_t) perf_frame_peak;
-static KEEL_RT_ATOMIC(uint64_t) perf_heap_alloc_start;
-
-void keel_perf_count(keel_perf_event_t event, uint64_t amount) {
-    if (keel_rt_atomic_load(&perf_enabled, memory_order_relaxed)) {
-        keel_rt_atomic_add(&perf_totals[event], amount, memory_order_relaxed);
-    }
-}
-
-void keel_perf_record_frame_size(size_t bytes) {
-    if (!keel_rt_atomic_load(&perf_enabled, memory_order_relaxed)) return;
-    uint64_t peak = keel_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
-    while (bytes > peak &&
-           !keel_rt_atomic_cas_weak(&perf_frame_peak, &peak, (uint64_t)bytes,
-                                    memory_order_relaxed, memory_order_relaxed)) {}
-}
-
-void keel_perf_counters_reset(void) {
-    for (size_t i = 0; i < KEEL_PERF_EVENT_COUNT; ++i) {
-        keel_rt_atomic_store(&perf_totals[i], 0, memory_order_relaxed);
-    }
-    keel_rt_atomic_store(&perf_frame_peak, 0, memory_order_relaxed);
-    keel_rt_atomic_store(&perf_heap_alloc_start, (uint64_t)keel_rt_audit_alloc_total(), memory_order_relaxed);
-    keel_rt_atomic_store(&perf_enabled, true, memory_order_relaxed);
-}
-
-void keel_perf_counters_snapshot(keel_perf_counters_t* out) {
-#define KEEL_PERF_READ(name) out->name = keel_rt_atomic_load(&perf_totals[KEEL_PERF_##name], memory_order_relaxed);
-    KEEL_PERF_EVENT_TOTALS(KEEL_PERF_READ)
-#undef KEEL_PERF_READ
-    out->stackless_frame_bytes_peak = keel_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
-    out->heap_alloc_total = (uint64_t)keel_rt_audit_alloc_total() -
-        keel_rt_atomic_load(&perf_heap_alloc_start, memory_order_relaxed);
-    out->cold_err_live_final = keel_cold_err_live_count();
-    out->heap_live_bytes_final = keel_rt_audit_live_bytes();
-    out->heap_live_handles_final = keel_rt_audit_live_handles();
+/* Static storage for the native Kova counters. */
+void* keel_perf_storage(void) {
+    static KEEL_RT_ATOMIC(uint64_t) words[KEEL_PERF_EVENT_COUNT + 3];
+    return words;
 }
 
 int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, size_t cap) {
