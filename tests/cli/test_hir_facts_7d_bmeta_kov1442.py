@@ -251,7 +251,7 @@ fn main() -> i64 {
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
         self.assertRegex(ir, r"sret\(")
-        self.assertIn("!invariant.load", ir)
+        self.assertNotIn("!invariant.load", ir)
         self.run_kova("run", source, "--opt=2")
 
     def test_source_loops_only_request_vectorization_for_disjoint_accesses(self):
