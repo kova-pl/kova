@@ -9,6 +9,21 @@
 #include "keel/runtime/rt_tls_dyn.h"
 #include "../../runtime/native/rt_tls_config.h"
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc11-extensions"
+#pragma clang diagnostic ignored "-Wtypedef-redefinition"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+#include "keel/runtime/rt_io.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,16 +68,6 @@
  *   Wire::expect and Wire::send map to expect_frame and send_frame.
  */
 
-/* The rt_io.h and rt_internal.h include chains require C11. Use only their
- * scalar ABI declarations here, plus the response writer and tail symbols. */
-int64_t keel_tcp_listen_loopback(int64_t port_hint);
-int64_t keel_tcp_local_port(int64_t fd);
-int64_t keel_tcp_connect_loopback(int64_t port);
-int64_t keel_tcp_accept(int64_t listen_fd);
-int64_t keel_tcp_send_str(int64_t fd, const char* text);
-int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
-int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek);
-void keel_tcp_close(int64_t fd);
 uint64_t keel_monotonic_now_ns(void);
 const char* keel_http_wire_tail(const char* text, int64_t start);
 int64_t keel_net_dns_burst_for_test(void);
@@ -140,7 +145,8 @@ static void sleep_us(long micros) {
 
 typedef struct {
     int64_t wire;
-    int32_t result;
+    int64_t result;
+    bool scan;
 #ifdef _WIN32
     HANDLE started;
 #else
@@ -160,11 +166,13 @@ static void wait_readable(void* arg) {
     pthread_cond_signal(&state->ready);
     pthread_mutex_unlock(&state->mutex);
 #endif
-    state->result = keel_http_wire_wait_readable(state->wire);
+    state->result = state->scan ? keel_http_wire_scan_begin(state->wire, 0, max_frame)
+                                : keel_http_wire_wait_readable(state->wire);
 }
 
-static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t wire) {
+static void start_wire_wait(worker_t* worker, readiness_t* state, int64_t wire, bool scan) {
     state->wire = wire;
+    state->scan = scan;
 #ifdef _WIN32
     state->started = CreateEventA(NULL, TRUE, FALSE, NULL);
     require(state->started != NULL, "create readiness thread event");
@@ -185,7 +193,11 @@ static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t w
     sleep_us(20000);
 }
 
-static int32_t finish_readiness_wait(worker_t* worker, readiness_t* state) {
+static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t wire) {
+    start_wire_wait(worker, state, wire, false);
+}
+
+static int64_t finish_readiness_wait(worker_t* worker, readiness_t* state) {
     join_worker(worker);
 #ifdef _WIN32
     CloseHandle(state->started);
@@ -588,6 +600,14 @@ static void test_idle_wire_borrows_no_buffer(void) {
     require(keel_http_wire_buffer_capacity(wire) == 0,
             "consumed keep-alive frame returns its buffer immediately");
     require(keel_http_buf_pool_stats().checked_out == 0, "pool has no outstanding buffer after the exchange");
+
+    start_wire_wait(&worker, &waiter, wire, true);
+    require(keel_http_buf_pool_stats().checked_out == 0, "direct scan parks without borrowing a read buffer");
+    require(keel_tcp_send_bytes(peers.client, fixed, sizeof(fixed) - 1) == sizeof(fixed) - 1,
+            "wake blocked direct scan");
+    require(finish_readiness_wait(&worker, &waiter) > 0, "direct scan receives the next request");
+    expect_frame(wire, fixed, 0);
+    require(keel_http_buf_pool_stats().checked_out == 0, "direct scan returns its buffer after consumption");
     keel_http_wire_destroy(wire);
     close_peers(&peers);
 }
@@ -977,14 +997,19 @@ static void test_https(const certs_t* certs, const char* host, const char* ca, b
     const int64_t tls = keel_tls_connect_fd(peers.client, host, ca, deadline);
     if (trusted) {
         require(tls > 0, "verified TLS client handshake");
+        const int64_t fd = peers.client;
         const int64_t wire = open_wire(&peers.client, tls);
         send_frame(wire, request_pipeline);
         expect_frame(wire, HEAD_REPLY, 2);
         expect_frame(wire, NO_CONTENT_REPLY, 1);
         expect_frame(wire, CACHED_REPLY, 1);
         expect_frame(wire, CHUNKED_REPLY, 1);
-        join_worker(&worker);
+        expect_frame(wire, "", 1);
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, KEEL_REACTOR_READ, NULL,
+                                     keel_monotonic_now_ns() + second / 100) == KEEL_IO_WOULD_BLOCK,
+                "HTTP TLS close keeps TCP open for the peer close_notify");
         keel_http_wire_destroy(wire);
+        join_worker(&worker);
     } else {
         require(tls == KEEL_TLS_VERIFICATION_FAILED, "verify client trust and hostname");
         join_worker(&worker);
