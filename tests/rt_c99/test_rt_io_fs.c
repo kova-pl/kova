@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
@@ -800,6 +801,30 @@ static void test_host_cache_digest(void) {
     }
 }
 
+static void test_host_cache_publish(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    int64_t fs = keel_fs_os_open(fixture.root.text);
+    int64_t data = keel_bytes_from_str_owned("cache payload");
+    CHECK(fs > 0 && data > 0);
+    CHECK(keel_fs_os_mkdir_all(fs, "cas/v2/blobs") == KEEL_IO_OK);
+
+    const char* blob = "cas/v2/blobs/record";
+    const char* digest = "0000000000000000000000000000000000000000000000000000000000000000";
+    CHECK(keel_fs_os_cache_publish(fs, blob, "invalid", data) == KEEL_IO_INVALID_PATH);
+    CHECK(keel_fs_os_exists(fs, blob) == 0);
+    CHECK(keel_fs_os_cache_publish(fs, blob, digest, data) == KEEL_IO_OK);
+    CHECK(bounded_read_equals(keel_osfs_as_fs(&fixture.os), blob, "cache payload"));
+    CHECK(keel_fs_os_materialize(fs, blob, fs, "copy", 2, 0644) == -1);
+    CHECK(keel_fs_os_exists(fs, "copy") == 0);
+    CHECK(keel_fs_os_materialize(fs, blob, fs, "copy", 64, 0644) >= 0);
+    CHECK(bounded_read_equals(keel_osfs_as_fs(&fixture.os), "copy", "cache payload"));
+
+    keel_bytes_destroy(data);
+    keel_fs_os_destroy(fs);
+    fs_fixture_destroy(&fixture);
+}
+
 static void test_fs_attenuation(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); const keel_path_view_t path = path_view("file"); const uint8_t value = 42; uint8_t output = 0; size_t count = 0;
     keel_fs_t disk = keel_osfs_as_fs(&fixture.os); CHECK(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_OK); keel_attenuation_cap_t read_only = push_cap(KEEL_CAP_FS_READ);
@@ -1057,7 +1082,8 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_host_cache_digest(); test_fs_os_scalars_and_scoped_strings(); test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
+    test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(__APPLE__) || defined(__linux__)
     test_osfs_root_path_identity();
 #endif

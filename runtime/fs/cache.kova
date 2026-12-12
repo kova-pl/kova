@@ -1,7 +1,7 @@
 package rt.fs.cache
 
 import rt.fs.atomic.{discard, keel_pal_fs_chmod, publish, release_temp, temporary, temporary_clone}
-import rt.fs.beneath.{CREATE, LOCK, READ, Root, TOUCH, UNSUPPORTED, WRITE, close, info, keel_pal_fs_sync}
+import rt.fs.beneath.{CREATE, LOCK, READ, Root, TOUCH, UNSUPPORTED, WRITE, close_fd, info, keel_pal_fs_sync, posix_status}
 import rt.fs.file.{keel_pal_fs_transfer, open_at, open_read, transfer}
 import rt.fs.root.{acquire_handle, release_handle, root_of}
 import rt.fs.views.{
@@ -12,8 +12,19 @@ import rt.fs.walk.{kind, walk, walk_close}
 extern "C" fn keel_bytes_len(bytes: i64) -> i64
 extern "C" fn keel_bytes_data(bytes: i64) -> usize
 extern "C" fn time(out: usize) -> i64
+@cfg(target_os: "windows")
 @no_suspend
 extern "C" fn keel_pal_fs_lock(file: i64, kind: i32) -> i32
+@cfg(target_os: "macos")
+fn keel_pal_fs_lock(file: i64, kind: i32) -> i32 {
+    return posix_status(unsafe { flock(builtin.lossy_to[i32](file), if kind == 0 { 5 } else { 6 }) })
+}
+@cfg(target_os: "linux")
+fn keel_pal_fs_lock(file: i64, kind: i32) -> i32 {
+    return posix_status(unsafe { flock(builtin.lossy_to[i32](file), if kind == 0 { 5 } else { 6 }) })
+}
+@no_suspend
+extern "C" fn flock(fd: i32, operation: i32) -> i32
 @no_suspend
 extern "C" fn keel_pal_fs_touch(file: i64) -> i32
 @no_suspend
@@ -75,7 +86,7 @@ pub fn materialize(from: i64, source: usize, to: i64, path: usize, limit: i64, m
     let input = open_read(source_fs, c_path(source))
     release_handle(source_fs)
     if input < 0 { return -1 }
-    defer close(input)
+    defer close_fd(input)
     let details = info(input, 0)
     if details.kind < 0 || details.size > builtin.lossy_to[u64](limit) { return -1 }
     let target_fs = acquire_handle(to)
@@ -118,7 +129,7 @@ pub fn cache_lock(id: i64, path: usize, exclusive: bool) -> i64 {
     let fd = open_at(location, READ | WRITE | CREATE | LOCK)
     if fd < 0 { return 0 }
     if unsafe { keel_pal_fs_lock(fd, if exclusive { 1 } else { 0 }) } == OK { return lock_id(fd) }
-    close(fd)
+    close_fd(fd)
     return 0
 }
 
@@ -139,7 +150,7 @@ pub fn cache_touch(id: i64, path: usize, debounce: i64) {
     if before.kind != 1 || !stale(before.modified, debounce) { return }
     let fd = open_at(location, READ | TOUCH)
     if fd < 0 { return }
-    defer close(fd)
+    defer close_fd(fd)
     if unsafe { keel_pal_fs_lock(fd, 2) } != OK { return }
     let after = info(fd, 0)
     if after.kind == 1 && stale(after.modified, debounce) {

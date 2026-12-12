@@ -6,7 +6,8 @@ from pathlib import Path
 
 
 # KOV-1440 removed 629 runtime lines in the first phase and 1,400 in the second.
-DEFAULT_MAX_LINES = 38_015
+# KOV-1441 removed another 1,973 lines after counting the FS PAL and seed ABI.
+DEFAULT_MAX_LINES = 36_042
 
 
 def main():

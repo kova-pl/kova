@@ -2,7 +2,7 @@ package rt.fs.stream
 
 import rt.fs.beneath.{
     APPEND, CREATE, DIRECTORY, EXCLUSIVE, NOT_DIR, NOT_FILE, READ, Root, TRUNCATE, WRITE,
-    close, info, keel_pal_fs_close, keel_pal_fs_open_child, keel_pal_fs_sync, open_child,
+    close_fd, info, keel_pal_fs_close, keel_pal_fs_open_child, keel_pal_fs_sync, open_child, posix_errno, posix_status,
 }
 import rt.fs.dir.{scan_names}
 import rt.fs.file.{CHUNK, keel_pal_fs_transfer, valid_range}
@@ -15,8 +15,24 @@ import rt.fs.walk.{walk, walk_close}
 
 @no_suspend
 extern "C" fn keel_pal_fs_append_mode(fd: i64, append: bool) -> i32
+@cfg(target_os: "windows")
 @no_suspend
 extern "C" fn keel_pal_fs_truncate(fd: i64) -> i32
+@no_suspend
+extern "C" fn ftruncate(fd: i32, size: i64) -> i32
+
+@cfg(target_os: "macos")
+fn keel_pal_fs_truncate(fd: i64) -> i32 { return posix_truncate(fd) }
+@cfg(target_os: "linux")
+fn keel_pal_fs_truncate(fd: i64) -> i32 { return posix_truncate(fd) }
+
+fn posix_truncate(fd: i64) -> i32 {
+    let mut status = unsafe { ftruncate(builtin.lossy_to[i32](fd), 0) }
+    while status != 0 && posix_errno() == 4 {
+        status = unsafe { ftruncate(builtin.lossy_to[i32](fd), 0) }
+    }
+    return posix_status(status)
+}
 extern "C" fn keel_bytes_capacity(bytes: i64) -> i64
 extern "C" fn keel_bytes_len(bytes: i64) -> i64
 extern "C" fn keel_bytes_data(bytes: i64) -> usize
@@ -49,19 +65,19 @@ fn open_leaf(job: OpenJob) -> i64 {
     let fd = open_child(location.root, location.parent, location.relative, location.leaf, location.leaf, job.mode)
     if fd < 0 { return fd }
     let details = info(fd, 0)
-    if details.kind < 0 || details.device != location.root.device {
-        close(fd)
+    if details.kind < 0 || details.kind == 3 || details.device != location.root.device {
+        close_fd(fd)
         return if details.kind < 0 { builtin.to[i64](details.kind) } else { -builtin.to[i64](DENIED) }
     }
     if (details.kind != 1 && details.kind != 2) ||
         (details.kind == 2 && (job.mode & (WRITE | CREATE)) != 0) {
-        close(fd)
+        close_fd(fd)
         return -builtin.to[i64](NOT_FILE)
     }
     if (job.mode & TRUNCATE) != 0 {
         let status = unsafe { keel_pal_fs_truncate(fd) }
         if status != OK {
-            close(fd)
+            close_fd(fd)
             return -builtin.to[i64](status)
         }
     }
@@ -84,12 +100,12 @@ fn open_job(address: usize) -> i64 {
     if fd < 0 { return if fd == -builtin.to[i64](BUSY) { -ALREADY_EXISTS } else { fd } }
     let stream = unsafe { malloc(builtin.lossy_to[usize](sizeof[Stream]())) }
     if stream == 0 {
-        close(fd)
+        close_fd(fd)
         return -builtin.to[i64](OTHER)
     }
     let details = info(fd, 0)
     if details.kind < 0 {
-        close(fd)
+        close_fd(fd)
         unsafe { free(stream) }
         return builtin.to[i64](details.kind)
     }

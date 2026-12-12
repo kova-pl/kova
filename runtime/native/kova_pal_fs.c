@@ -16,6 +16,8 @@
 #define FS_THREAD_LOCAL _Thread_local
 #endif
 
+const char *keel_pal_fs_empty(void) { return ""; }
+
 /* Function pointers cannot appear in Kova C-ABI aggregate signatures. */
 uintptr_t *keel_pal_fs_callback_slot(void) {
     static FS_THREAD_LOCAL uintptr_t slot;
@@ -33,7 +35,6 @@ void keel_pal_fs_registry_unlock(void) { keel_wait_gate_unlock(&registry_gate); 
 #if !defined(_WIN32)
 #include <dirent.h>
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -75,8 +76,8 @@ int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) 
     do { fd = openat((int)parent, name, flags(mode), 0600); } while (fd < 0 && errno == EINTR);
     return fd < 0 ? -keel_pal_fs_errno() : fd;
 }
-int64_t keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
 #if defined(__linux__)
+int64_t keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
 #ifndef SYS_openat2
 #define SYS_openat2 437
 #endif
@@ -87,11 +88,8 @@ int64_t keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mo
     while (fd < 0 && errno == EINTR);
     if (fd < 0 && errno == EAGAIN) return -KEEL_IO_PERMISSION_DENIED;
     return fd < 0 ? -keel_pal_fs_errno() : fd;
-#else
-    (void)root; (void)relative; (void)mode;
-    return -PAL_FS_UNSUPPORTED;
-#endif
 }
+#endif
 int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
     struct stat s;
     int status = !name ? fstat((int)fd, &s) : fd < 0 ? lstat(name, &s) :
@@ -108,20 +106,11 @@ int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
         S_ISREG(s.st_mode) ? 1 : S_ISDIR(s.st_mode) ? 2 : S_ISLNK(s.st_mode) ? 3 : 0};
     return KEEL_IO_OK;
 }
-int keel_pal_fs_close(int64_t fd) { return close((int)fd) ? keel_pal_fs_errno() : 0; }
-int keel_pal_fs_getpath(int64_t fd, char path[1024]) {
 #if defined(__APPLE__)
+int keel_pal_fs_getpath(int64_t fd, char path[1024]) {
     return fcntl((int)fd, F_GETPATH, path) ? keel_pal_fs_errno() : 0;
-#else
-    (void)fd; (void)path; return PAL_FS_UNSUPPORTED;
+}
 #endif
-}
-bool keel_pal_fs_path_beneath(int64_t fd, const char *root) {
-    char path[1024];
-    size_t prefix = strlen(root);
-    return !keel_pal_fs_getpath(fd, path) && strncmp(path, root, prefix) == 0 &&
-        (!path[prefix] || path[prefix] == '/' || root[prefix - 1] == '/');
-}
 int keel_pal_fs_sync(int64_t fd, int kind) {
     int result;
 #if defined(__linux__)
@@ -145,48 +134,13 @@ int keel_pal_fs_append_mode(int64_t fd, bool append) {
     do { result = fcntl((int)fd, F_SETFL, desired); } while (result && errno == EINTR);
     return result ? keel_pal_fs_errno() : 0;
 }
-int keel_pal_fs_clone(int64_t fd, int64_t parent, const char *name) {
 #if defined(__APPLE__)
+int keel_pal_fs_clone(int64_t fd, int64_t parent, const char *name) {
     if (!fclonefileat((int)fd, (int)parent, name, CLONE_NOFOLLOW)) return 0;
     if (errno != EXDEV && errno != ENOTSUP && errno != EINVAL && errno != ENOSYS) return keel_pal_fs_errno();
-#else
-    (void)fd; (void)parent; (void)name;
-#endif
     return PAL_FS_UNSUPPORTED;
 }
-int keel_pal_fs_mkdir(int64_t parent, const char *name) {
-    return mkdirat((int)parent, name, 0700) ? keel_pal_fs_errno() : 0;
-}
-int keel_pal_fs_unlink(int64_t parent, const char *name, bool directory) {
-    return unlinkat((int)parent, name, directory ? AT_REMOVEDIR : 0) ? keel_pal_fs_errno() : 0;
-}
-int keel_pal_fs_rename(int64_t file, int64_t source, const char *from,
-                       int64_t parent, const char *to, bool readonly) {
-    (void)file; (void)readonly;
-    return renameat((int)source, from, (int)parent, to) ? keel_pal_fs_errno() : 0;
-}
-int64_t keel_pal_fs_transfer(int64_t file, int64_t offset, void *data, size_t size, int kind) {
-    ssize_t n;
-    do {
-        n = kind == 0 ? pread((int)file, data, size, offset) :
-            kind == 1 ? pwrite((int)file, data, size, offset) : write((int)file, data, size);
-    } while (n < 0 && errno == EINTR);
-    return n < 0 ? -keel_pal_fs_errno() : n;
-}
-int keel_pal_fs_truncate(int64_t fd) {
-    int result;
-    do { result = ftruncate((int)fd, 0); } while (result && errno == EINTR);
-    return result ? keel_pal_fs_errno() : 0;
-}
-int keel_pal_fs_chmod(int64_t fd, int mode) { return fchmod((int)fd, mode) ? keel_pal_fs_errno() : 0; }
-bool keel_pal_fs_entropy(void *bytes, size_t size) {
-#if defined(__APPLE__)
-    arc4random_buf(bytes, size);
-    return true;
-#else
-    return getentropy(bytes, size) == 0;
 #endif
-}
 uintptr_t keel_pal_fs_scan(int64_t file) {
     int fd = (int)keel_pal_fs_open_child(file, ".", PAL_FS_DIR);
     if (fd < 0) return 0;
@@ -207,9 +161,6 @@ const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind) {
     return entry->d_name;
 }
 void keel_pal_fs_scan_close(uintptr_t cursor) { closedir((DIR*)cursor); }
-int keel_pal_fs_lock(int64_t fd, int kind) {
-    return flock((int)fd, LOCK_NB | (kind ? LOCK_EX : LOCK_SH)) ? keel_pal_fs_errno() : 0;
-}
 int keel_pal_fs_touch(int64_t fd) {
     struct timespec times[] = {{0, UTIME_OMIT}, {0, UTIME_NOW}};
     return futimens((int)fd, times) ? keel_pal_fs_errno() : 0;
@@ -219,6 +170,273 @@ int64_t keel_pal_fs_available(int64_t fd) {
     if (fstatvfs((int)fd, &s)) return -1;
     uint64_t block = s.f_frsize ? s.f_frsize : s.f_bsize;
     return block && s.f_bavail > INT64_MAX / block ? INT64_MAX : (int64_t)(s.f_bavail * block);
+}
+#else
+#include <windows.h>
+#include <winternl.h>
+
+#define DIR_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE)
+#define ALL_SHARE (DIR_SHARE | FILE_SHARE_DELETE)
+#define HANDLE_OF(fd) ((HANDLE)(intptr_t)(fd))
+
+typedef NTSTATUS (NTAPI *create_fn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+    PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef NTSTATUS (NTAPI *set_info_fn)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+typedef ULONG (NTAPI *dos_error_fn)(NTSTATUS);
+
+static FARPROC nt_proc(const char *name) { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name); }
+
+static int win_error(DWORD error) {
+    switch (error) {
+        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return KEEL_IO_NOT_FOUND;
+        case ERROR_ACCESS_DENIED: case ERROR_CANT_ACCESS_FILE: case ERROR_SHARING_VIOLATION:
+        case ERROR_DIRECTORY: return KEEL_IO_PERMISSION_DENIED;
+        case ERROR_WRITE_PROTECT: return KEEL_IO_READ_ONLY;
+        case ERROR_INVALID_NAME: case ERROR_FILENAME_EXCED_RANGE: return KEEL_IO_INVALID_PATH;
+        case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return KEEL_IO_WOULD_BLOCK;
+        default: return KEEL_IO_OTHER;
+    }
+}
+
+int keel_pal_fs_errno(void) { return win_error(GetLastError()); }
+static DWORD nt_error(NTSTATUS status) {
+    FARPROC proc = nt_proc("RtlNtStatusToDosError");
+    dos_error_fn convert;
+    memcpy(&convert, &proc, sizeof(convert));
+    return convert ? convert(status) : ERROR_INVALID_FUNCTION;
+}
+
+static DWORD set_info(HANDLE file, void *data, ULONG length, ULONG cls) {
+    FARPROC proc = nt_proc("NtSetInformationFile");
+    set_info_fn set;
+    memcpy(&set, &proc, sizeof(set));
+    if (!set) return ERROR_INVALID_FUNCTION;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status = set(file, &io, data, length, cls);
+    return status >= 0 ? ERROR_SUCCESS : nt_error(status);
+}
+
+static bool unsupported(DWORD error) {
+    return error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_FUNCTION ||
+           error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_LEVEL;
+}
+
+int64_t keel_pal_fs_open_root(const char *path) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!n) return -KEEL_IO_INVALID_PATH;
+    wchar_t *wide = malloc((size_t)n * sizeof(*wide));
+    if (!wide) return -KEEL_IO_OTHER;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, n)) {
+        free(wide);
+        return -KEEL_IO_INVALID_PATH;
+    }
+    HANDLE file = CreateFileW(wide, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, DIR_SHARE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD error = GetLastError();
+    free(wide);
+    return file == INVALID_HANDLE_VALUE ? -win_error(error) : (int64_t)(intptr_t)file;
+}
+
+static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG disposition) {
+    FARPROC proc = nt_proc("NtCreateFile");
+    create_fn create;
+    memcpy(&create, &proc, sizeof(create));
+    if (!create) return -KEEL_IO_OTHER;
+    wchar_t wide[256];
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, 256);
+    if (!n) return -KEEL_IO_INVALID_PATH;
+    UNICODE_STRING relative = {(USHORT)((n - 1) * sizeof(*wide)), (USHORT)(n * sizeof(*wide)), wide};
+    // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE. Each traversed directory is held
+    // without FILE_SHARE_DELETE until the Kova walk finishes.
+    OBJECT_ATTRIBUTES object = {.Length = sizeof(object), .RootDirectory = HANDLE_OF(parent),
+        .ObjectName = &relative, .Attributes = 0x1040};
+    ULONG sharing = (mode & (PAL_FS_DIR | PAL_FS_LOCK)) ? DIR_SHARE : ALL_SHARE;
+    ACCESS_MASK access = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+    if (mode & PAL_FS_READ) access |= FILE_READ_DATA;
+    if (mode & PAL_FS_DIR) access |= FILE_TRAVERSE;
+    if (mode & PAL_FS_WRITE) access |= FILE_WRITE_DATA | FILE_APPEND_DATA;
+    if (mode & (PAL_FS_EXCLUSIVE | PAL_FS_DELETE)) access |= DELETE | FILE_WRITE_ATTRIBUTES;
+    if ((mode & PAL_FS_EXCLUSIVE) && !(mode & PAL_FS_DIR)) sharing = FILE_SHARE_READ;
+    if (mode & PAL_FS_TOUCH) access |= FILE_WRITE_ATTRIBUTES;
+    ULONG options = 0x00200020 | ((mode & PAL_FS_DIR) ? 1 : 0);
+    HANDLE file;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status = create(&file, access, &object, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+        sharing, disposition, options, NULL, 0);
+    if ((ULONG)status == 0xC000050BUL) return -KEEL_IO_PERMISSION_DENIED;
+    return status < 0 ? -win_error(nt_error(status)) : (int64_t)(intptr_t)file;
+}
+
+int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) {
+    if (name[0] == '.' && name[1] == '\0') {
+        HANDLE file = ReOpenFile(HANDLE_OF(parent), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+        return file == INVALID_HANDLE_VALUE ? -keel_pal_fs_errno() : (int64_t)(intptr_t)file;
+    }
+    return nt_child(parent, name, mode, mode & PAL_FS_EXCLUSIVE ? 2 : mode & PAL_FS_CREATE ? 3 : 1);
+}
+
+int keel_pal_fs_close(int64_t fd) { return CloseHandle(HANDLE_OF(fd)) ? 0 : keel_pal_fs_errno(); }
+int keel_pal_fs_mkdir(int64_t parent, const char *name) {
+    int64_t file = nt_child(parent, name, PAL_FS_DIR, 2);
+    return file < 0 ? (int)-file : keel_pal_fs_close(file);
+}
+
+int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
+    int64_t file = name ? nt_child(fd, name, PAL_FS_STAT, 1) : fd;
+    if (file < 0) return (int)-file;
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(HANDLE_OF(file), &info);
+    int error = ok ? 0 : keel_pal_fs_errno();
+    DWORD type = GetFileType(HANDLE_OF(file));
+    if (name) CloseHandle(HANDLE_OF(file));
+    if (!ok) return error;
+    uint64_t modified = ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+    *out = (keel_pal_fs_info){info.dwVolumeSerialNumber,
+        ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow,
+        ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow,
+        (int64_t)(modified - UINT64_C(116444736000000000)) * 100, 0, 0,
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? 3 :
+        type != FILE_TYPE_DISK ? 0 : (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1};
+    return 0;
+}
+
+int keel_pal_fs_unlink(int64_t opened, int64_t parent, const char *name, bool directory) {
+    (void)directory;
+    int64_t file = opened >= 0 ? opened : nt_child(parent, name, PAL_FS_DELETE, 1);
+    if (file < 0) return (int)-file;
+    ULONG flags = 1 | 2 | 16;
+    DWORD error = set_info(HANDLE_OF(file), &flags, sizeof(flags), 64);
+    if (unsupported(error)) {
+        FILE_DISPOSITION_INFO info = {TRUE};
+        error = SetFileInformationByHandle(HANDLE_OF(file), FileDispositionInfo, &info, sizeof(info))
+            ? ERROR_SUCCESS : GetLastError();
+    }
+    if (opened < 0) CloseHandle(HANDLE_OF(file));
+    return error ? win_error(error) : 0;
+}
+
+int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly) {
+    struct { ULONG mode; HANDLE parent; ULONG bytes; wchar_t name[256]; } info = {0};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, to, -1, info.name, 256);
+    if (!n) return KEEL_IO_INVALID_PATH;
+    int64_t opened = file < 0 ? nt_child(source, from, PAL_FS_DELETE, 1) : file;
+    if (opened < 0) return (int)-opened;
+    info.bytes = (ULONG)((n - 1) * sizeof(*info.name));
+    info.mode = 1 | 2 | (readonly ? 64 : 0);
+    info.parent = file >= 0 && source == parent ? NULL : HANDLE_OF(parent);
+    DWORD error = set_info(HANDLE_OF(opened), &info, sizeof(info), 65);
+    if (!info.parent && (error == ERROR_BAD_PATHNAME || unsupported(error))) {
+        info.parent = HANDLE_OF(parent);
+        error = set_info(HANDLE_OF(opened), &info, sizeof(info), 65);
+    }
+    if (unsupported(error)) {
+        info.mode = 1;
+        error = set_info(HANDLE_OF(opened), &info, sizeof(info), 10);
+    }
+    if (file < 0) CloseHandle(HANDLE_OF(opened));
+    return error ? win_error(error) : 0;
+}
+
+int keel_pal_fs_sync(int64_t fd, int kind) {
+    HANDLE file = kind < 2 ? HANDLE_OF(fd) : ReOpenFile(HANDLE_OF(fd), FILE_WRITE_DATA, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (file == INVALID_HANDLE_VALUE) return keel_pal_fs_errno();
+    int status = FlushFileBuffers(file) ? 0 : keel_pal_fs_errno();
+    if (kind >= 2) CloseHandle(file);
+    return status;
+}
+int keel_pal_fs_append_mode(int64_t fd, bool append) { (void)fd; (void)append; return 0; }
+int64_t keel_pal_fs_transfer(int64_t fd, int64_t offset, void *data, size_t size, int kind) {
+    HANDLE file = HANDLE_OF(fd);
+    LARGE_INTEGER pos;
+    pos.QuadPart = offset;
+    if (kind != 2 && !SetFilePointerEx(file, pos, NULL, FILE_BEGIN)) return -keel_pal_fs_errno();
+    OVERLAPPED tail = {0};
+    tail.Offset = tail.OffsetHigh = MAXDWORD;
+    DWORD n;
+    BOOL ok = kind == 0 ? ReadFile(file, data, (DWORD)size, &n, NULL)
+        : WriteFile(file, data, (DWORD)size, &n, kind == 2 ? &tail : NULL);
+    if (!ok) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -keel_pal_fs_errno();
+    return n;
+}
+int keel_pal_fs_truncate(int64_t fd) { return SetEndOfFile(HANDLE_OF(fd)) ? 0 : keel_pal_fs_errno(); }
+int keel_pal_fs_chmod(int64_t fd, int mode) {
+    FILE_BASIC_INFO info = {0};
+    info.FileAttributes = mode & 0200 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
+    return SetFileInformationByHandle(HANDLE_OF(fd), FileBasicInfo, &info, sizeof(info)) ? 0 : keel_pal_fs_errno();
+}
+bool keel_pal_fs_entropy(void *bytes, size_t size) {
+    typedef BOOLEAN (WINAPI *random_fn)(PVOID, ULONG);
+    HMODULE module = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return false;
+    FARPROC proc = GetProcAddress(module, "SystemFunction036");
+    random_fn random;
+    memcpy(&random, &proc, sizeof(random));
+    bool ok = random && random(bytes, (ULONG)size);
+    FreeLibrary(module);
+    return ok;
+}
+
+typedef struct {
+    HANDLE file;
+    FILE_INFO_BY_HANDLE_CLASS query;
+    size_t next;
+    char name[1024];
+    _Alignas(FILE_ID_BOTH_DIR_INFO) unsigned char data[16384];
+} scan_t;
+
+uintptr_t keel_pal_fs_scan(int64_t fd) {
+    scan_t *scan = calloc(1, sizeof(*scan));
+    if (!scan) return 0;
+    scan->file = ReOpenFile(HANDLE_OF(fd), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    scan->query = FileIdBothDirectoryRestartInfo;
+    if (scan->file != INVALID_HANDLE_VALUE) return (uintptr_t)scan;
+    free(scan);
+    return 0;
+}
+
+const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind) {
+    scan_t *scan = (scan_t*)cursor;
+    if (!scan->next) {
+        if (!GetFileInformationByHandleEx(scan->file, scan->query, scan->data, sizeof(scan->data))) {
+            *kind = GetLastError() == ERROR_NO_MORE_FILES ? 0 : -keel_pal_fs_errno();
+            return NULL;
+        }
+        scan->query = FileIdBothDirectoryInfo;
+    }
+    FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO*)(scan->data + scan->next);
+    scan->next = entry->NextEntryOffset ? scan->next + entry->NextEntryOffset : 0;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry->FileName,
+        (int)(entry->FileNameLength / sizeof(wchar_t)), scan->name, sizeof(scan->name) - 1, NULL, NULL);
+    if (!n) { *kind = -KEEL_IO_INVALID_PATH; return NULL; }
+    scan->name[n] = '\0';
+    *kind = entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? 3 :
+        entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 2 : 1;
+    return scan->name;
+}
+
+void keel_pal_fs_scan_close(uintptr_t cursor) {
+    scan_t *scan = (scan_t*)cursor;
+    CloseHandle(scan->file);
+    free(scan);
+}
+int keel_pal_fs_lock(int64_t fd, int kind) {
+    OVERLAPPED range = {0};
+    if (kind == 2) range.OffsetHigh = 0x40000000;
+    DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (kind ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+    return LockFileEx(HANDLE_OF(fd), flags, 0, kind == 2 ? 1 : MAXDWORD, kind == 2 ? 0 : MAXDWORD, &range)
+        ? 0 : keel_pal_fs_errno();
+}
+int keel_pal_fs_touch(int64_t fd) {
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return SetFileTime(HANDLE_OF(fd), NULL, NULL, &now) ? 0 : keel_pal_fs_errno();
+}
+int64_t keel_pal_fs_available(int64_t fd) {
+    wchar_t path[32768];
+    DWORD n = GetFinalPathNameByHandleW(HANDLE_OF(fd), path, 32768, FILE_NAME_NORMALIZED);
+    ULARGE_INTEGER size;
+    if (!n || n >= 32768 || !GetDiskFreeSpaceExW(path, &size, NULL, NULL)) return -1;
+    return size.QuadPart > INT64_MAX ? INT64_MAX : (int64_t)size.QuadPart;
 }
 #endif
 

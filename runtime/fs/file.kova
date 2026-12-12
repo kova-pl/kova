@@ -1,13 +1,43 @@
 package rt.fs.file
 
-import rt.fs.beneath.{CREATE, NOT_FILE, READ, WRITE, close, info, regular}
+import rt.fs.beneath.{CREATE, NOT_FILE, READ, WRITE, close_fd, info, keel_pal_fs_errno, posix_errno, regular}
 import rt.fs.views.{DENIED, FS_READ, FS_WRITE, INVALID, LIMIT, OK, OTHER, PathView, keel_cap_require, store}
 import rt.fs.walk.{Walk, walk, walk_close}
 
 pub const CHUNK: usize = 1073741824
 
+@cfg(target_os: "windows")
 @no_suspend
 pub extern "C" fn keel_pal_fs_transfer(fd: i64, offset: i64, data: usize, size: usize, kind: i32) -> i64
+
+@no_suspend
+extern "C" fn pread(fd: i32, data: usize, size: usize, offset: i64) -> i64
+@no_suspend
+extern "C" fn pwrite(fd: i32, data: usize, size: usize, offset: i64) -> i64
+@no_suspend
+extern "C" fn write(fd: i32, data: usize, size: usize) -> i64
+
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_transfer(fd: i64, offset: i64, data: usize, size: usize, kind: i32) -> i64 {
+    return posix_transfer(fd, offset, data, size, kind)
+}
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_transfer(fd: i64, offset: i64, data: usize, size: usize, kind: i32) -> i64 {
+    return posix_transfer(fd, offset, data, size, kind)
+}
+
+fn posix_transfer(file: i64, offset: i64, data: usize, size: usize, kind: i32) -> i64 {
+    let fd = builtin.lossy_to[i32](file)
+    while true {
+        let count = if kind == 0 { unsafe { pread(fd, data, size, offset) } }
+            else if kind == 1 { unsafe { pwrite(fd, data, size, offset) } }
+            else { unsafe { write(fd, data, size) } }
+        if count >= 0 { return count }
+        // EINTR is 4 on both POSIX targets.
+        if posix_errno() != 4 { return -builtin.to[i64](unsafe { keel_pal_fs_errno() }) }
+    }
+    return -builtin.to[i64](OTHER)
+}
 
 pub fn valid_range(offset: u64, size: usize) -> bool {
     let limit: u64 = 9223372036854775807
@@ -58,7 +88,7 @@ pub fn read_at(fs: usize, path: PathView, offset: u64, data: usize, size: usize,
     if !valid_range(offset, size) { return LIMIT }
     let fd = open_read(fs, path)
     if fd < 0 { return open_error(fd) }
-    defer close(fd)
+    defer close_fd(fd)
     return transfer(fd, offset, data, size, false, out)
 }
 
@@ -71,7 +101,7 @@ pub fn write_at(fs: usize, path: PathView, offset: u64, data: usize, size: usize
     defer walk_close(location)
     let fd = open_at(location, WRITE | CREATE)
     if fd < 0 { return open_error(fd) }
-    defer close(fd)
+    defer close_fd(fd)
     return transfer(fd, offset, data, size, true, out)
 }
 
@@ -79,7 +109,7 @@ pub fn read_bounded(fs: usize, path: PathView, data: usize, limit: usize, out: u
     if out != 0 { store[usize](out, 0) }
     let fd = open_read(fs, path)
     if fd < 0 { return open_error(fd) }
-    defer close(fd)
+    defer close_fd(fd)
     let details = info(fd, 0)
     if details.kind < 0 { return -details.kind }
     if details.size > builtin.to[u64](limit) || (data != 0 && !valid_range(0, limit)) { return LIMIT }

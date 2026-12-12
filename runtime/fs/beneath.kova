@@ -1,6 +1,6 @@
 package rt.fs.beneath
 
-import rt.fs.views.{DENIED, INVALID, OK, c_path, load, store}
+import rt.fs.views.{DENIED, INVALID, OK, free, load, malloc, store, strlen}
 
 pub const READ: u32 = 1
 pub const WRITE: u32 = 2
@@ -39,30 +39,117 @@ pub struct Root {
 pub extern "C" fn keel_pal_fs_open_root(path: usize) -> i64
 @no_suspend
 pub extern "C" fn keel_pal_fs_open_child(parent: i64, name: usize, mode: u32) -> i64
+@cfg(target_os: "macos")
+fn keel_pal_fs_open_beneath(_root: i64, _relative: usize, _mode: u32) -> i64 { return -builtin.to[i64](UNSUPPORTED) }
+@cfg(target_os: "windows")
+fn keel_pal_fs_open_beneath(_root: i64, _relative: usize, _mode: u32) -> i64 { return -builtin.to[i64](UNSUPPORTED) }
+@cfg(target_os: "linux")
 @no_suspend
 extern "C" fn keel_pal_fs_open_beneath(root: i64, relative: usize, mode: u32) -> i64
 @no_suspend
 pub extern "C" fn keel_pal_fs_info_at(fd: i64, name: usize) -> Info
+@cfg(target_os: "windows")
 @no_suspend
 pub extern "C" fn keel_pal_fs_close(fd: i64) -> i32
+@cfg(target_os: "windows")
+pub fn keel_pal_fs_getpath(_fd: i64, _path: usize) -> i32 { return UNSUPPORTED }
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_getpath(_fd: i64, _path: usize) -> i32 { return UNSUPPORTED }
+@cfg(target_os: "macos")
 @no_suspend
 pub extern "C" fn keel_pal_fs_getpath(fd: i64, path: usize) -> i32
 @no_suspend
-extern "C" fn keel_pal_fs_path_beneath(fd: i64, root: usize) -> bool
-@no_suspend
 pub extern "C" fn keel_pal_fs_sync(fd: i64, kind: i32) -> i32
+@cfg(target_os: "windows")
 @no_suspend
 pub extern "C" fn keel_pal_fs_mkdir(parent: i64, name: usize) -> i32
+@cfg(target_os: "windows")
 @no_suspend
-pub extern "C" fn keel_pal_fs_unlink(parent: i64, name: usize, directory: bool) -> i32
+pub extern "C" fn keel_pal_fs_unlink(opened: i64, parent: i64, name: usize, directory: bool) -> i32
+@cfg(target_os: "windows")
 @no_suspend
 pub extern "C" fn keel_pal_fs_rename(file: i64, source: i64, from: usize, parent: i64, to: usize, readonly: bool) -> i32
+
+
+@no_suspend
+pub extern "C" fn keel_pal_fs_errno() -> i32
+@no_suspend
+extern "C" fn close(fd: i32) -> i32
+@no_suspend
+extern "C" fn mkdirat(parent: i32, name: usize, mode: u32) -> i32
+@no_suspend
+extern "C" fn unlinkat(parent: i32, name: usize, flags: i32) -> i32
+@no_suspend
+extern "C" fn renameat(source: i32, from: usize, parent: i32, to: usize) -> i32
+@no_suspend
+extern "C" fn strncmp(first: usize, second: usize, size: usize) -> i32
+
+pub fn posix_status(status: i32) -> i32 {
+    return if status == 0 { OK } else { unsafe { keel_pal_fs_errno() } }
+}
+
+@cfg(target_os: "macos")
+pub fn posix_errno() -> i32 {
+    return load[i32](unsafe { __error() })
+}
+@cfg(target_os: "linux")
+pub fn posix_errno() -> i32 {
+    return load[i32](unsafe { __errno_location() })
+}
+@cfg(target_os: "windows")
+pub fn posix_errno() -> i32 { return 0 }
+@no_suspend
+extern "C" fn __error() -> usize
+@no_suspend
+extern "C" fn __errno_location() -> usize
+
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_close(fd: i64) -> i32 { return posix_status(unsafe { close(builtin.lossy_to[i32](fd)) }) }
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_close(fd: i64) -> i32 { return posix_status(unsafe { close(builtin.lossy_to[i32](fd)) }) }
+
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_mkdir(parent: i64, name: usize) -> i32 {
+    return posix_status(unsafe { mkdirat(builtin.lossy_to[i32](parent), name, 448) })
+}
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_mkdir(parent: i64, name: usize) -> i32 {
+    return posix_status(unsafe { mkdirat(builtin.lossy_to[i32](parent), name, 448) })
+}
+
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_unlink(_opened: i64, parent: i64, name: usize, directory: bool) -> i32 {
+    return posix_status(unsafe { unlinkat(builtin.lossy_to[i32](parent), name, if directory { 0x80 } else { 0 }) })
+}
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_unlink(_opened: i64, parent: i64, name: usize, directory: bool) -> i32 {
+    return posix_status(unsafe { unlinkat(builtin.lossy_to[i32](parent), name, if directory { 0x200 } else { 0 }) })
+}
+
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_rename(_file: i64, source: i64, from: usize, parent: i64, to: usize, _readonly: bool) -> i32 {
+    return posix_status(unsafe { renameat(builtin.lossy_to[i32](source), from, builtin.lossy_to[i32](parent), to) })
+}
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_rename(_file: i64, source: i64, from: usize, parent: i64, to: usize, _readonly: bool) -> i32 {
+    return posix_status(unsafe { renameat(builtin.lossy_to[i32](source), from, builtin.lossy_to[i32](parent), to) })
+}
+
+pub fn path_beneath(fd: i64, root: usize) -> bool {
+    let path = unsafe { malloc(1024) }
+    if path == 0 { return false }
+    defer { unsafe { free(path) } }
+    let size = unsafe { strlen(root) }
+    if unsafe { keel_pal_fs_getpath(fd, path) != OK || strncmp(path, root, size) != OK } { return false }
+    let separator = load[u8](path + size)
+    return separator == 0 || separator == 47 || load[u8](root + size - 1) == 47
+}
 
 pub fn info(fd: i64, name: usize) -> Info {
     return unsafe { keel_pal_fs_info_at(fd, name) }
 }
 
-pub fn close(fd: i64) { unsafe { let _ = keel_pal_fs_close(fd) } }
+pub fn close_fd(fd: i64) { unsafe { let _ = keel_pal_fs_close(fd) } }
 
 pub fn same_entry(fd: i64, parent: i64, name: usize) -> bool {
     let opened = info(fd, 0)
@@ -72,7 +159,7 @@ pub fn same_entry(fd: i64, parent: i64, name: usize) -> bool {
 
 pub fn check_parent(root: Root, parent: i64, relative: usize, leaf: usize) -> i32 {
     if root.canonical != 0 {
-        return if unsafe { keel_pal_fs_path_beneath(parent, root.canonical) } { OK } else { DENIED }
+        return if path_beneath(parent, root.canonical) { OK } else { DENIED }
     }
     if parent == root.handle { return OK }
     let split = leaf - 1
@@ -82,7 +169,7 @@ pub fn check_parent(root: Root, parent: i64, relative: usize, leaf: usize) -> i3
     store[u8](split, separator)
     if resolved == -builtin.to[i64](UNSUPPORTED) { return OK }
     if resolved < 0 { return DENIED }
-    defer close(resolved)
+    defer close_fd(resolved)
     let live = info(parent, 0)
     let expected = info(resolved, 0)
     return if live.kind == 2 && expected.kind == 2 && live.device == expected.device &&
@@ -106,9 +193,9 @@ pub fn regular(root: Root, parent: i64, relative: usize, leaf: usize, name: usiz
     if fd < 0 { return fd }
     let details = info(fd, 0)
     if details.kind == 1 && details.device == root.device { return fd }
-    close(fd)
+    close_fd(fd)
     if details.kind < 0 { return builtin.to[i64](details.kind) }
-    return if details.device != root.device { -builtin.to[i64](DENIED) } else { -builtin.to[i64](INVALID) }
+    return if details.kind == 3 || details.device != root.device { -builtin.to[i64](DENIED) } else { -builtin.to[i64](INVALID) }
 }
 
 pub fn entry_kind(root: Root, parent: i64, relative: usize, leaf: usize) -> i32 {

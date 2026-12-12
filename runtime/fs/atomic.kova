@@ -1,8 +1,8 @@
 package rt.fs.atomic
 
 import rt.fs.beneath.{
-    CREATE, EXCLUSIVE, READ, WRITE, close, keel_pal_fs_mkdir, keel_pal_fs_rename, keel_pal_fs_sync,
-    keel_pal_fs_unlink, regular, same_entry,
+    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_mkdir, keel_pal_fs_rename, keel_pal_fs_sync,
+    keel_pal_fs_unlink, path_beneath, posix_status, regular, same_entry,
 }
 import rt.fs.file.{transfer, valid_range}
 import rt.fs.root.{acquire_handle, release_handle, root_of}
@@ -13,13 +13,43 @@ import rt.fs.views.{
 }
 import rt.fs.walk.{Walk, confined, kind, walk, walk_close}
 
+@cfg(target_os: "windows")
 @no_suspend
 extern "C" fn keel_pal_fs_entropy(bytes: usize, size: usize) -> bool
+@cfg(target_os: "macos")
+fn keel_pal_fs_entropy(bytes: usize, size: usize) -> bool {
+    unsafe { arc4random_buf(bytes, size) }
+    return true
+}
+@cfg(target_os: "linux")
+fn keel_pal_fs_entropy(bytes: usize, size: usize) -> bool {
+    return unsafe { getentropy(bytes, size) } == 0
+}
+@no_suspend
+extern "C" fn arc4random_buf(bytes: usize, size: usize)
+@no_suspend
+extern "C" fn getentropy(bytes: usize, size: usize) -> i32
 
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_clone(_fd: i64, _parent: i64, _name: usize) -> i32 { return UNSUPPORTED }
+@cfg(target_os: "windows")
+pub fn keel_pal_fs_clone(_fd: i64, _parent: i64, _name: usize) -> i32 { return UNSUPPORTED }
+@cfg(target_os: "macos")
 @no_suspend
 pub extern "C" fn keel_pal_fs_clone(fd: i64, parent: i64, name: usize) -> i32
+@cfg(target_os: "windows")
 @no_suspend
 pub extern "C" fn keel_pal_fs_chmod(fd: i64, mode: i32) -> i32
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_chmod(fd: i64, mode: i32) -> i32 {
+    return posix_status(unsafe { fchmod(builtin.lossy_to[i32](fd), builtin.lossy_to[u16](mode)) })
+}
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_chmod(fd: i64, mode: i32) -> i32 {
+    return posix_status(unsafe { fchmod(builtin.lossy_to[i32](fd), builtin.lossy_to[u16](mode)) })
+}
+@no_suspend
+extern "C" fn fchmod(fd: i32, mode: u16) -> i32
 
 const TEMP_ATTEMPTS: i64 = 16
 const TEMP_DIR_BYTES: usize = 23
@@ -53,7 +83,7 @@ pub fn temp_dir(fs: usize, out: usize, capacity: usize) -> i32 {
     if address == 0 { return CLOSED }
     if out == 0 || capacity < TEMP_DIR_BYTES { return LIMIT }
     let root = load[Root](address)
-    if root.canonical != 0 && !unsafe { keel_pal_fs_path_beneath(root.handle, root.canonical) } { return DENIED }
+    if root.canonical != 0 && !path_beneath(root.handle, root.canonical) { return DENIED }
     for _ in 0..TEMP_ATTEMPTS {
         if !temp_name(out, 16) { return OTHER }
         let status = unsafe { keel_pal_fs_mkdir(root.handle, out) }
@@ -62,8 +92,6 @@ pub fn temp_dir(fs: usize, out: usize, capacity: usize) -> i32 {
     return BUSY
 }
 
-@no_suspend
-extern "C" fn keel_pal_fs_path_beneath(fd: i64, root: usize) -> bool
 
 pub fn temporary(at: Walk, avoid: usize) -> Result[Temporary, i32] {
     let name = unsafe { malloc(TEMP_FILE_BYTES) }
@@ -101,7 +129,7 @@ pub fn temporary_clone(at: Walk, input: i64) -> Result[Temporary, i32] {
         if status == OK {
             let fd = regular(at.root, at.parent, at.relative, at.leaf, name, READ)
             if fd >= 0 { return Ok(Temporary { fd: fd, name: name }) }
-            unsafe { let _ = keel_pal_fs_unlink(at.parent, name, false) }
+            unsafe { let _ = keel_pal_fs_unlink(-1, at.parent, name, false) }
             status = builtin.lossy_to[i32](-fd)
         }
         break
@@ -111,7 +139,7 @@ pub fn temporary_clone(at: Walk, input: i64) -> Result[Temporary, i32] {
 }
 
 pub fn release_temp(temp: Temporary) {
-    close(temp.fd)
+    close_fd(temp.fd)
     unsafe { free(temp.name) }
 }
 
@@ -124,7 +152,7 @@ fn verify_temp(stage: Walk, temp: Temporary) -> i32 {
 pub fn discard(stage: Walk, temp: Temporary) -> i32 {
     let status = verify_temp(stage, temp)
     if status != OK { return status }
-    return unsafe { keel_pal_fs_unlink(stage.parent, temp.name, false) }
+    return unsafe { keel_pal_fs_unlink(temp.fd, stage.parent, temp.name, false) }
 }
 
 pub fn publish(stage: Walk, temp: Temporary, target: Walk, readonly: bool) -> i32 {
