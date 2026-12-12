@@ -3413,6 +3413,7 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
                 write_state_cell(st.expected_expr_ty, left_ty)
             }
             let short_circuit: bool = kind == 15 || kind == 16
+            let lhs_exits = block_exits(st)
             let previous_inline: i64 = read_state_cell(st.inline_mode)
             let mut skipped: i64 = 0
             if short_circuit {
@@ -3429,6 +3430,8 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             let mut true_exit: i64 = -1
             let mut false_exit: i64 = -1
             if short_circuit {
+                // The skipped edge can continue even when the RHS traps.
+                set_block_exit(st, lhs_exits)
                 false_exit = flow_split(st, rhs)
                 true_exit = flow_current(st)
                 if kind == 16 {
@@ -3466,7 +3469,7 @@ fn parse_string_chain(st: CompilerState, initial: String) -> String {
         let kind = peek_kind(st)
         advance(st)
         let raw = parse_binary(st, 10)
-        let value = resolve_numeric(st, raw, 1)
+        let value = coerce_bottom(st, pos, 1, resolve_numeric(st, raw, 1))
         let actual = get_last_ty(st)
         let result = binary_result_type(st, pos, kind, 1, actual)
         let _value = svec_push(values, temporary_value(st, if actual < 0 { 1 } else { actual }, value))
@@ -3545,6 +3548,12 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     return hir_frontend_recover(st, "(orelse " + lhs + " " + handler + ")", payload, "orelse", lhs, "", -1, handler)
 }
 
+fn parse_condition(st: CompilerState, pos: i64, site: String) -> String {
+    let value = parse_expected(st, TY_BOOL)
+    let _bool = require_type(st, pos, TY_BOOL, get_last_ty(st), site)
+    return coerce_bottom(st, pos, TY_BOOL, value)
+}
+
 fn parse_expected(st: CompilerState, ty: i64) -> String {
     return resolve_numeric(st, parse_with_expected(st, ty), ty)
 }
@@ -3567,8 +3576,7 @@ fn parse_if(st: CompilerState, mode: i64) -> String {
         return parse_if_let(st, mode)
     }
     let cond_pos: i64 = cur_pos(st)
-    let cond: String = parse_expected(st, 2)
-    let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "if condition")
+    let cond = parse_condition(st, cond_pos, "if condition")
     if mode != 0 {
         return parse_if_branches(st, cond, mode)
     }
@@ -4424,10 +4432,9 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let perf = read_state_cell(st.perf_lint_sites) != 0
         let prior_condition = read_state_cell(st.perf_lint_condition)
         if perf { write_state_cell(st.perf_lint_condition, current_suspend_scope(st)) }
-        let cond: String = parse_expected(st, 2)
+        let cond = parse_condition(st, cond_pos, "while condition")
         if perf { write_state_cell(st.perf_lint_condition, prior_condition) }
         let prelude: String = end_capture(st, previous)
-        let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "while condition")
         let exit: i64 = flow_split(st, cond)
         let loop: i64 = flow_enter_loop(st, head, exit)
         emit_loop_contract(st, first)
@@ -5723,8 +5730,7 @@ fn parse_branch_hint(st: CompilerState) -> String {
     let name: String = peek_text(st)
     advance(st)
     advance(st)
-    let condition: String = parse_expected(st, 2)
-    let _bool: bool = require_type(st, pos, 2, get_last_ty(st), "branch hint")
+    let condition = parse_condition(st, pos, "branch hint")
     let _close: bool = expect_kind(st, 41, "`)` after branch hint")
     return "(" + name + " " + condition + ")"
 }

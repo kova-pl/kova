@@ -11,6 +11,12 @@ PROGRAM = """package main
 
 struct Boxed { number: i64 }
 
+fn condition() -> i64 { if std.todo("if") { return 1 } return 0 }
+fn looping() { while std.todo("while") {} }
+fn left(b: bool) -> bool { return std.todo("left") || b }
+fn and_rhs(a: bool) -> bool { return a && std.todo("and") }
+fn or_rhs(a: bool) -> bool { return a || std.todo("or") }
+fn addition() -> i32 { return 1 + std.todo("add") }
 fn record() -> Boxed { std.todo("record") }
 fn explicit() -> Result[i64, String] { return std.todo("explicit") }
 fn select_value(ok: bool) -> String {
@@ -21,6 +27,8 @@ fn choose(ok: bool) -> i64 {
     return value
 }
 fn main() -> i64 {
+    assert_eq(and_rhs(false), false)
+    assert_eq(or_rhs(true), true)
     assert_eq(select_value(true), "ready")
     assert_eq(choose(false), 7)
     let message = "unfinished main"
