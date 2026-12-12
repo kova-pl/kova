@@ -56,8 +56,11 @@ uint64_t keel_monotonic_now_ns(void) {
 
 HOTPATCH_EXERCISE = """
 from pathlib import Path
+import fcntl
 import os
 import select
+import socket as sockets
+import struct
 import subprocess
 import time
 
@@ -102,6 +105,15 @@ def expect(child, byte):
     actual = child.stdout.read(1)
     assert actual == byte, (byte, actual, child.poll())
 
+# A starter must respect ownership even before bind has reached listen.
+with open("patch.sock.lock", "a+") as lock, sockets.socket(sockets.AF_UNIX) as bound:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    bound.bind(str(socket))
+    inode = socket.stat().st_ino
+    conflict = subprocess.run(["./initial"], input=b"", capture_output=True, timeout=10)
+    assert conflict.returncode > 0 and socket.stat().st_ino == inode, conflict
+socket.unlink()
+
 with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as crashed:
     try:
         expect(crashed, b"A")
@@ -118,9 +130,19 @@ with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PI
         expect(child, b"A")
         assert socket.is_socket()
         inode = socket.stat().st_ino
-        conflict = subprocess.run(["./initial"], input=b"", capture_output=True, timeout=10)
-        assert conflict.returncode > 0 and conflict.stdout == b"", conflict
-        assert b"hotpatch:" in conflict.stderr and b"patch.sock" in conflict.stderr, conflict
+        with sockets.socket(sockets.AF_UNIX) as client:
+            client.settimeout(5)
+            client.connect(str(socket))
+            client.sendall(struct.pack("<IHHIQQQ", 0x50484C4B, 2, 0, 24, 4096, 4096, 0))
+            status, slab, base = struct.unpack("<IIQ", client.recv(16, sockets.MSG_WAITALL))
+            assert status == 0 and slab and base and mapping(child.pid, base)
+            conflict = subprocess.run(["./initial"], input=b"", capture_output=True, timeout=10)
+            assert conflict.returncode > 0 and conflict.stdout == b"", conflict
+            assert b"hotpatch:" in conflict.stderr and b"patch.sock" in conflict.stderr, conflict
+            assert not select.select([client], [], [], 0.3)[0], "active client was disconnected"
+            assert mapping(child.pid, base), "in-flight slab was rolled back"
+            client.sendall(struct.pack("<IHHI", 0x50484C4B, 1, 0, 0))
+            assert len(client.recv(4, sockets.MSG_WAITALL)) == 4
         assert socket.is_socket() and socket.stat().st_ino == inode
         first = publish("patch1.o", 1, child.pid)
         advance()
