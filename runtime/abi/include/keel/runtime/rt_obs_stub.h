@@ -8,13 +8,13 @@
 #ifdef __cplusplus
 #include <atomic>
 #define KEEL_OBS_ATOMIC(T) std::atomic<T>
+#define KEEL_OBS_STATIC_ASSERT static_assert
 extern "C" {
 #else
-#include <assert.h>
+#define KEEL_OBS_STATIC_ASSERT _Static_assert
 #include <stdalign.h>
 #define KEEL_OBS_ATOMIC(T) _Atomic(T)
 #endif
-
 #define KEEL_OBS_WIRE_MAGIC 0x53424F4Bu
 #define KEEL_OBS_WIRE_VERSION 1u
 #define KEEL_OBS_WIRE_MAX_PAYLOAD 65536u
@@ -463,7 +463,7 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
 typedef struct keel_err_breadcrumbs_16b {
     uint32_t sites[4];
 } keel_err_breadcrumbs_16b_t;
-static_assert(sizeof(keel_err_breadcrumbs_16b_t) == 16, "W-Err SiteID[4] ring must be 16B");
+KEEL_OBS_STATIC_ASSERT(sizeof(keel_err_breadcrumbs_16b_t) == 16, "W-Err SiteID[4] ring must be 16B");
 
 /* R-Boot (KOV-1314-ext): Exact 512-byte BootContractHeaderV1 for second-0 -O0 & quota self-check. */
 typedef struct keel_boot_contract_header_v1 {
@@ -490,7 +490,7 @@ typedef struct keel_boot_contract_header_v1 {
     uint64_t required_min_fds;
     uint8_t reserved_pad[512 - 112];
 } keel_boot_contract_header_v1_t;
-static_assert(sizeof(keel_boot_contract_header_v1_t) == 512, "BootContractHeaderV1 must be 512B");
+KEEL_OBS_STATIC_ASSERT(sizeof(keel_boot_contract_header_v1_t) == 512, "BootContractHeaderV1 must be 512B");
 
 /* R-Spin (KOV-1315-ext): 128-byte dual-cache-line isolated CarrierHeartbeatSlot.
  * Updated by owning Carrier via single-writer plain load+add + relaxed store (never lock xaddq). */
@@ -506,7 +506,7 @@ typedef struct keel_carrier_heartbeat_128b {
     uint32_t carrier_id;
     uint8_t pad_to_128[128 - 64];
 } keel_carrier_heartbeat_128b_t;
-static_assert(sizeof(keel_carrier_heartbeat_128b_t) == 128, "CarrierHeartbeatSlot must be 128B");
+KEEL_OBS_STATIC_ASSERT(sizeof(keel_carrier_heartbeat_128b_t) == 128, "CarrierHeartbeatSlot must be 128B");
 
 typedef struct keel_obs_shm_event64 {
     uint64_t seq;
@@ -519,7 +519,7 @@ typedef struct keel_obs_shm_event64 {
     uint64_t arg1;
     uint64_t arg2;
 } keel_obs_shm_event64_t;
-static_assert(sizeof(keel_obs_shm_event64_t) == 64, "OOB SHM event must be 64B");
+KEEL_OBS_STATIC_ASSERT(sizeof(keel_obs_shm_event64_t) == 64, "OOB SHM event must be 64B");
 
 /* ClockCap/RngCap & @invariant enriched FatalPacketV1 */
 typedef struct keel_obs_shm_fatal_v1 {
@@ -590,8 +590,8 @@ typedef struct keel_obs_shm_header {
 } keel_obs_shm_header_t;
 #undef KEEL_OBS_SHM_PAYLOAD_FIELDS
 
-static_assert(offsetof(keel_obs_shm_header_t, payload) == 512, "SHM v2 payload offset");
-static_assert(sizeof(keel_obs_shm_header_t) == 512 + sizeof(keel_obs_shm_payload_t),
+KEEL_OBS_STATIC_ASSERT(offsetof(keel_obs_shm_header_t, payload) == 512, "SHM v2 payload offset");
+KEEL_OBS_STATIC_ASSERT(sizeof(keel_obs_shm_header_t) == 512 + sizeof(keel_obs_shm_payload_t),
                "SHM v2 size");
 
 int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap);
