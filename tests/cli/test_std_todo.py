@@ -56,6 +56,9 @@ def main():
         for flags in [("--release", "-O0"), ("--release",)]:
             run(compiler, "build", source, *flags, "-o", output, success=False, diagnostic="E1906")
             assert not output.exists()
+        source.write_text('fn main() -> i64 { let x = std.todo("inferred") }')
+        run(compiler, "build", source, "-o", output)
+        run(output, success=False, diagnostic="inferred")
         source.write_text('fn main() -> i64 { return std.todo(123) }')
         run(compiler, "check", source, success=False, diagnostic="E0202")
         source.write_text('fn todo() -> i64 { return 1 }\nfn main() -> i64 { return todo() }')
