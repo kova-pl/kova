@@ -534,7 +534,7 @@ fn main() -> i64 {
         )
         output = self.check("lsp", input=session)
         initialized, shut_down = lsp_responses(output)
-        self.assertEqual(initialized["result"]["serverInfo"], {"name": "kova", "version": "0.4.5"})
+        self.assertEqual(initialized["result"]["serverInfo"], {"name": "kova", "version": "0.4.7"})
         self.assertIs(initialized["result"]["capabilities"]["hoverProvider"], True)
         self.assertEqual(shut_down, {"jsonrpc": "2.0", "id": 2, "result": None})
 

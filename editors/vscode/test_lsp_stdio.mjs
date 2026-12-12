@@ -179,7 +179,7 @@ try {
         workspaceFolders: [{ name: 'lsp demo', uri: rootUri }]
     });
     assert.equal(initialized.serverInfo.name, 'kova');
-    assert.equal(initialized.serverInfo.version, '0.4.5');
+    assert.equal(initialized.serverInfo.version, '0.4.7');
     assert.equal(initialized.capabilities.positionEncoding, 'utf-16');
     const capabilities = initialized.capabilities;
     for (const name of ['hoverProvider', 'definitionProvider', 'referencesProvider', 'documentSymbolProvider',
