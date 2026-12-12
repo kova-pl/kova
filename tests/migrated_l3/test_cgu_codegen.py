@@ -632,12 +632,12 @@ CTX_SLOT other "widget-fp" "widget.slot"
         changed_exe, changed, _ = self.build(mutated, "mutated")
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
-        if sys.platform == "win32":
-            # Worker startup contributes to the Windows codegen time.
+        if sys.platform == "win32" or os.environ.get("GITHUB_ACTIONS") == "true":
+            # Worker startup and shared runner contention affect wall time.
+            # A one-shard edit must still beat a cold build of this fixture.
             self.assertLess(changed["llvm_codegen_us"], cold["llvm_codegen_us"], (changed, cold))
         else:
-            limit_us = 300_000 if os.environ.get("GITHUB_ACTIONS") == "true" else 180_000
-            self.assertLessEqual(changed["llvm_codegen_us"], limit_us, changed)
+            self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
         changed_run = self.run_binary(changed_exe)
         self.assertEqual(changed_run, self.run_binary(changed_single))
         self.assertNotEqual(changed_run[1], single_run[1])
