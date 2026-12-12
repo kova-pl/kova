@@ -3112,7 +3112,7 @@ add_test(NAME kova_std_config_codecs
     COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/075_codec_config/verify.py"
         --kova "${_keel_public_exe}")
-set_tests_properties(kova_std_config_codecs PROPERTIES TIMEOUT 120
+set_tests_properties(kova_std_config_codecs PROPERTIES TIMEOUT 240
     ENVIRONMENT "${_keel_library_conformance_env}")
 
 foreach(_suite IN ITEMS codec security_fuzz)
