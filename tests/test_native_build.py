@@ -616,10 +616,14 @@ def test_check_without_text_kir(work, env):
     assert timings["kir_materialization_skipped"] is False, timings
     assert kir.read_text().startswith("KIR 2\n")
 
-    built = run([compiler, "build", source, "--timings", "--format=json",
-                 "-o", work / "check-kir-program"], work, env)
-    timings = json.loads(built.stdout.splitlines()[-1])
-    assert timings["kir_materialization_skipped"] is False, timings
+    # Direct PIR builds also avoid text KIR unless the caller requests it.
+    program = work / "check-kir-program"
+    build = [compiler, "build", source, "--timings", "--format=json", "-o", program]
+    for flags, skipped in (([], True), (with_kir, False)):
+        built = run([*build, *flags], work, env)
+        timings = json.loads(built.stdout.splitlines()[-1])
+        assert timings["kir_materialization_skipped"] is skipped, timings
+        run([program], work, env)
 
     metadata = [compiler, "check", source, "--emit-bmeta"]
     assert run(metadata, work, env).stdout == run([*metadata, *with_kir], work, env).stdout
@@ -870,6 +874,8 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1",
            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled"}
+    env.pop("KEEL_GLOBAL_CACHE_DIR", None)
+    env.pop("KOVA_CACHE_DIR", None)
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
