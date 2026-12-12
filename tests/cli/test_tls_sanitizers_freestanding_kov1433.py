@@ -20,6 +20,7 @@ class Kov1433Tests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.work = Path(directory.name)
         self.compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        self.runtime = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build")).resolve() / "libkeel_rt.a"
 
     def run_command(self, *args, status=0, env=None):
         # Keep complete output available for IR/JSON assertions and report
@@ -109,7 +110,7 @@ int main(void) {
         obj = self.work / "tls.o"
         executable = self.work / "tls"
         self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
-        self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
+        self.run_command(clang, "-pthread", driver, obj, self.runtime, "-o", executable)
         self.run_command(executable)
 
     def test_native_tls_destructors_span_multiple_chunks(self):
@@ -169,7 +170,7 @@ int main(void) {
         obj = self.work / "tls.o"
         executable = self.work / "tls"
         self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
-        self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
+        self.run_command(clang, "-pthread", driver, obj, self.runtime, "-o", executable)
         self.run_command(executable)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX thread exit and signal status")
@@ -288,7 +289,7 @@ int main(void) { exercise_tls(); return 0; }
         obj = self.work / "tls.o"
         executable = self.work / "tls"
         self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
-        self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
+        self.run_command(clang, "-pthread", driver, obj, self.runtime, "-o", executable)
         stdout, _ = self.run_command(executable)
         self.assertEqual(stdout, "20\n10\n")
 
