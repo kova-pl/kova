@@ -115,6 +115,12 @@ elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KE
 else()
     project(kova VERSION 0.4.7 LANGUAGES C CXX)
 endif()
+# Atomic-bearing runtime headers are also compiled by bootstrap and test
+# targets that do not use keel_enable_warnings. Enable C11 atomics for every
+# MSVC C compilation, including targets with an older C_STANDARD setting.
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/std:c11> $<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
+endif()
 include(cmake/kova_local_bootstrap_cache.cmake)
 get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _keel_build_type)
@@ -253,7 +259,7 @@ function(keel_enable_warnings target)
     if(MSVC)
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8>
-            $<$<COMPILE_LANGUAGE:C>:/W3 /utf-8 /experimental:c11atomics>
+            $<$<COMPILE_LANGUAGE:C>:/W3 /utf-8>
         )
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -1020,7 +1026,7 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
     if(WIN32)
         target_compile_definitions(${runtime_objects} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         if(MSVC)
-            target_compile_options(${runtime_objects} PRIVATE /utf-8 /experimental:c11atomics)
+            target_compile_options(${runtime_objects} PRIVATE /utf-8)
         endif()
     endif()
 endforeach()
@@ -2001,6 +2007,10 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
     # file. Build only the private compatibility archive for the staged code.
     if(_keel_compiler_only)
         enable_language(C)
+        # The compiler-only project enables C after the initial project setup.
+        if(MSVC)
+            add_compile_options($<$<COMPILE_LANGUAGE:C>:/std:c11> $<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
+        endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
             set(_keel_rt_atomic_flags -mno-outline-atomics)
         endif()
@@ -2010,9 +2020,6 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
     set_target_properties(keel_seed_context_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
     target_compile_options(keel_seed_context_compat PRIVATE ${_keel_rt_atomic_flags})
-    if(MSVC)
-        target_compile_options(keel_seed_context_compat PRIVATE /experimental:c11atomics)
-    endif()
     keel_enable_warnings(keel_seed_context_compat)
     set(_keel_seed_context_lib "$<TARGET_FILE:keel_seed_context_compat>")
     set(_keel_seed_context_option "--link-lib=${_keel_seed_context_lib}")
