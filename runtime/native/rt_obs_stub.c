@@ -218,15 +218,6 @@ typedef struct {
 
 _Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t), "contiguous frame");
 
-bool keel_obs_wire_version_valid(const keel_obs_wire_hdr_t *hdr);
-bool keel_obs_wire_request_fields_valid(const keel_obs_wire_hdr_t *hdr);
-size_t keel_obs_wire_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid);
-
-/* Shared with the Windows TLS PAL. */
-#define obs_wire_version_valid keel_obs_wire_version_valid
-#define obs_request_fields_valid keel_obs_wire_request_fields_valid
-#define obs_reply keel_obs_wire_reply
-
 #if !defined(_WIN32)
 static bool peer_matches(int fd, uid_t expected) {
 #if defined(__linux__)

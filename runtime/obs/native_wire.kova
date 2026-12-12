@@ -22,6 +22,18 @@ pub struct UdsOps {
 
 const HEADER_BYTES: i64 = 32
 
+type TlsStep = extern "C" fn(*mut u8, u32) -> i32
+type TlsTransfer = extern "C" fn(*mut u8, i64, usize, bool) -> i64
+
+@repr(.c)
+pub struct TlsOps {
+    now: extern "C" fn() -> u64,
+    step: TlsStep,
+    peer: extern "C" fn(*mut u8, *const u8) -> bool,
+    transfer: TlsTransfer,
+    wait: extern "C" fn(*mut u8, usize, i32, u64) -> bool,
+}
+
 fn header_at(address: i64) -> NativeWireHeader {
     return unsafe { ptr_load[NativeWireHeader](address, 0) }
 }
@@ -66,6 +78,56 @@ pub fn native_serve(stub: i64, fd: i32, frame: i64, transfer: SocketTransfer) ->
         crc_valid(frame, body, request.crc32)
     let size = native_reply(stub, frame, valid)
     return if unsafe { transfer(fd, frame, size, true, true) } == builtin.lossy_to[i64](size) { 0 } else { -1 }
+}
+
+fn tls_transfer(ops: TlsOps, ssl: *mut u8, fd: usize, mut address: i64, mut length: usize,
+    writing: bool, expires: u64) -> bool {
+    let now = ops.now
+    let transfer = ops.transfer
+    let wait = ops.wait
+    while length > 0 && unsafe { now() } < expires {
+        let result = unsafe { transfer(ssl, address, length, writing) }
+        if result >= 0 {
+            let count = builtin.lossy_to[usize](result)
+            if count == 0 || count > length { return false }
+            address += builtin.lossy_to[i64](count)
+            length -= count
+        } else if !unsafe { wait(ssl, fd, builtin.lossy_to[i32](result + 1), expires) } { return false }
+    }
+    return length == 0
+}
+
+pub fn native_tls_serve(stub: i64, frame: i64, ops: TlsOps, ssl: *mut u8, fd: usize,
+    peer_name: *const u8, expires: u64) -> i32 {
+    let now = ops.now
+    let step = ops.step
+    let peer = ops.peer
+    let wait = ops.wait
+    while true {
+        if unsafe { now() } >= expires { return -1 }
+        let status = unsafe { step(ssl, 0) }
+        if status == 1 { break }
+        if !unsafe { wait(ssl, fd, status, expires) } { return -1 }
+    }
+    if !unsafe { peer(ssl, peer_name) } || !tls_transfer(ops, ssl, fd, frame, NATIVE_HEADER_BYTES, false, expires) {
+        return -1
+    }
+    let request = header_at(frame)
+    let body = frame + HEADER_BYTES
+    if !native_wire_version_valid(request) || !native_request_fields_valid(request) ||
+        request.payload_len > NATIVE_PAYLOAD_BYTES ||
+        !tls_transfer(ops, ssl, fd, body, builtin.to[usize](request.payload_len), false, expires) ||
+        !crc_valid(frame, body, request.crc32) { return -1 }
+    let reply_size = native_reply(stub, frame, true)
+    if !tls_transfer(ops, ssl, fd, frame, reply_size, true, expires) { return -1 }
+
+    // Finish both close_notify phases inside the original connection budget.
+    while unsafe { now() } < expires {
+        let status = unsafe { step(ssl, 1) }
+        if status == 1 { return 0 }
+        if status < 0 && !unsafe { wait(ssl, fd, status, expires) } { break }
+    }
+    return -1
 }
 
 fn now() -> u64 { return unsafe { keel_obs_pal_now(0) } }
