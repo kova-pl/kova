@@ -112,20 +112,20 @@ enum Choice { Hit(i32), Miss }
 
 fn slice_length(values: []u8) -> i64 { return values.len() }
 
-@export(symbol: "answer")
+@export("answer")
 fn answer() -> i32 {
     let value = Defaults {}
     let choice = Choice.Hit(value.value + 25)
     return match choice { Choice.Hit(n) => n, Choice.Miss => 0 }
 }
 
-@export(symbol: "length")
+@export("length")
 fn length() -> i64 {
     let bytes: []u8 = []
     return slice_length(bytes)
 }
 
-@export(symbol: "word")
+@export("word")
 fn word(x: usize) -> usize { return x }
 """
 
