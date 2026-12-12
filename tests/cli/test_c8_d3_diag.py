@@ -101,6 +101,36 @@ fn leak(input: []u8) -> []u8 {
         assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
 
 
+def test_string_bytes_place(kova):
+    source = kova.source("bytes_place.kova", """
+fn main() -> i64 {
+    let mut s = "abc"
+    if true {
+        let view = s.as_bytes()
+        assert_eq(view[1], 98)
+    }
+    s = "longer than twelve bytes"
+    assert_eq(s.as_bytes().len(), 24)
+    return 0
+}
+""")
+    kova.run("run", "--sanitize=mem", source)
+    for statement in ('s = "x"', 'let other = move s', 'replace(mut s)'):
+        source = kova.source("invalidated.kova", """
+fn replace(mut s: String) { s = "x" }
+fn bad() -> u8 {
+    let mut s = "abc"
+    let view = s.as_bytes()
+    """ + statement + """
+    return view[0]
+}
+""")
+        assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
+    for expr in ('"temp".as_bytes()', 's.as_bytes()'):
+        source = kova.source("escape.kova", "fn bad(s: String) -> []u8 { return " + expr + " }")
+        assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
+
+
 def test_scalar_parameter_copies(kova):
     source = kova.source("scalar_parameter_copies.kova", """
 struct Payload { value: i64 }
@@ -169,6 +199,7 @@ if __name__ == "__main__":
         test_d3_repairs(compiler)
         test_aggregate_parameter_returns(compiler)
         test_slice_input_union(compiler)
+        test_string_bytes_place(compiler)
         test_scalar_parameter_copies(compiler)
         test_rule_cards(compiler)
         test_capsule_moves(compiler)

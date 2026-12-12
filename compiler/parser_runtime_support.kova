@@ -404,9 +404,44 @@ fn install_string_method_support(st: CompilerState) {
     collect_signatures(st, start, ivec_new())
 }
 
+// Like a .$place receiver, the source must stay addressable. Even a
+// by-value String parameter has its own inline bytes in this frame.
+fn string_bytes_place(st: CompilerState, pos: i64, receiver: String) -> String {
+    let binding = operand_binding(st, receiver, false)
+    if binding < 0 {
+        report_error_at(st, pos, "E0712", "as_bytes() requires a named String place")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut active = read_state_cell(st.receiver_loans)
+    while active != 0 {
+        if ivec_get(ivec_get(active, 1), 0) == binding {
+            report_error_at(st, pos, "E0712", "cannot borrow bytes of a mutably borrowed String")
+        }
+        active = ivec_get(active, 0)
+    }
+    let loan = ivec_new()
+    let _parent = ivec_push(loan, read_state_cell(st.string_loans))
+    let _owner = ivec_push(loan, binding)
+    write_state_cell(st.string_loans, loan)
+    let ty = slice_type(st, pos, scalar_type("u8"), false)
+    let args = svec_new()
+    let _source = svec_push(args, receiver)
+    let zero = hir_frontend_index_literal(st, 0)
+    let end = hir_frontend_length(st, "(SLICE_LEN " + receiver + ")", receiver)
+    let _start = svec_push(args, zero)
+    let _end = svec_push(args, end)
+    let range = "(SLICE_RANGE " + receiver + " " + zero + " " + end + ")"
+    let view = temporary_value(st, ty, hir_frontend_operand_form(st, range, ty, "SLICE_RANGE", args))
+    remember_placement_origin(st, view, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
+    set_last_ty(st, ty)
+    return view
+}
+
 fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
     let previous = read_state_cell(st.receiver_loans)
     if projection == 0 { return previous }
+    check_string_write(st, ivec_get(projection, 0), pos)
     let mut loan = previous
     while loan != 0 {
         verify_receiver_projections(st, ivec_get(loan, 1), projection, pos)
