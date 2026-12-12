@@ -120,6 +120,32 @@ fn main() -> i64 {
                                             capture_output=True, text=True, timeout=240)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_mut_field_and_reference_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "alias.kova")
+            for params, args in (("mut n: i64, r: ref mut Row", "mut r.x, r"),
+                                 ("r: ref mut Row, mut n: i64", "r, mut r.x")):
+                for opt in (0, 2):
+                    with self.subTest(args=args, opt=opt):
+                        source.write_text(f"""package sample
+struct Row {{ x: i64 }}
+fn update({params}) -> i64 {{ n += 1; return r.x }}
+fn probe(r: ref mut Row) -> i64 {{ return update({args}) }}
+""")
+                        cmd = [COMPILER, "build", source, "--emit-obj", f"--opt={opt}",
+                               "-o", source.with_suffix(".o")]
+                        bad = subprocess.run(cmd, timeout=240, capture_output=True, text=True)
+                        self.assertNotEqual(bad.returncode, 0)
+                        self.assertIn("E0943", bad.stderr)
+                        if opt == 0:
+                            source.write_text(source.read_text().replace("return update", "let mut x: i64 = 0; return update")
+                                              .replace("mut r.x", "mut x"))
+                            good = subprocess.run([*cmd, "--emit-llvm"], timeout=240, capture_output=True, text=True)
+                            self.assertEqual(good.returncode, 0, good.stderr)
+                            header = next(line for line in good.stdout.splitlines()
+                                          if line.startswith("define ") and "update.$mut" in line)
+                            self.assertNotIn("noalias", header)
+
     def test_mut_entry_borrows_one_pointer_per_place(self):
         program = """package sample
 pub fn add(mut left: i64, mut right: i64, delta: i64) {

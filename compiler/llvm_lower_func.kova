@@ -32,12 +32,27 @@ fn lil_dps_sret_candidate(m: LilLowerer, f: LilFunction, uses: i64) -> Result[bo
     return Ok(layout.size > 16)
 }
 
+// A copied aggregate, callable or pointer can still reach borrowed storage.
+// Only retain exclusivity for signatures made entirely of scalar places/values.
+fn lil_scalar_places(m: LilLowerer, f: LilFunction) -> Result[bool, String] {
+    let mut at = lil_arg(m, f.header, 2)
+    while at >= 0 && at < lil_next(m, f.header) {
+        if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
+        let param = try lil_parameter(m, at, f.imported)
+        let ty = if str_starts_with(param.name, "$scoped_mut.") { lil_inner(param.ty) } else { param.ty }
+        if lil_integer_bits(m, ty) == 0 && ty != "f32" && ty != "f64" { return Ok(false) }
+        at = param.next
+    }
+    return Ok(true)
+}
+
 fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, String] {
     let arguments = Vec[String].new()
     defer arguments.destroy()
     if f.dps_sret {
         arguments.push(try lil_dps_sret_attr(m, f.ty, names))
     }
+    let exclusive = !contains(f.symbol, ".$mut") || (try lil_scalar_places(m, f))
     let hidden_arguments = arguments.len()
     let mut at = lil_arg(m, f.header, 2)
     while at >= 0 && at < lil_next(m, f.header) {
@@ -46,14 +61,16 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, S
         let index = arguments.len() - hidden_arguments
         let is_mut_self_ptr = index == 0 && f.borrowed
         let ty = if is_mut_self_ptr {
-            mvs_borrowed_mut_self_llvm_ty(lil_alignment(m, param.ty))
+            if exclusive { mvs_borrowed_mut_self_llvm_ty(lil_alignment(m, param.ty)) } else { "ptr nonnull nocapture" }
         } else if lil_legacy_trap_parameter(f, index) {
             "ptr"
         } else {
             let byval = try lil_wasm_byval(m, param.ty)
             if byval != "" { byval } else { try lil_type(m, param.ty) }
         }
-        let ref_attrs = if str_starts_with(param.name, "$scoped_mut.") { " noalias nocapture nonnull" }
+        let ref_attrs = if str_starts_with(param.name, "$scoped_mut.") {
+            if exclusive { " noalias nocapture nonnull" } else { " nocapture nonnull" }
+        }
             else if is_mut_self_ptr { "" }
             else { mvs_ref_param_llvm_attrs(param.ty, f.attrs) }
         let name = if names { " %" + lil_quote(param.name + "." + i64_text(index)) } else { "" }
