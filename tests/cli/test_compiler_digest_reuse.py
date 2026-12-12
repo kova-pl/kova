@@ -184,7 +184,7 @@ __attribute__((constructor)) static void swap_compiler(void) {
                 cache = self.root / f"cache-{kind}"
                 env = {
                     **self.env, "KEEL_GLOBAL_CACHE_DIR": str(cache),
-                    "KEEL_LLVM_BRIDGE_WORKER_EXE": str(COMPILER), preload: str(shim),
+                    "KOVA_LLVM_BRIDGE_WORKER_EXE": str(COMPILER), preload: str(shim),
                     "KOVA_TEST_SWAP_PATH": str(swapped), "KOVA_TEST_SWAP_BACKUP": str(backup),
                     "KOVA_TEST_SWAP_REPLACEMENT": str(substitute),
                 }
