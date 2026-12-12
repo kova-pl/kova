@@ -33,6 +33,15 @@ typedef enum {
     KEEL_FLIGHT_MUTEX_RETIRE,
     KEEL_FLIGHT_MUTEX_RELEASE,
 } keel_flight_mutex_action_t;
+typedef struct flight_mutex_owner {
+    const void* lock;
+    uint64_t task;
+    struct flight_mutex_owner* next;
+} flight_mutex_owner_t;
+_Static_assert(offsetof(flight_mutex_owner_t, next) == sizeof(uintptr_t) + sizeof(uint64_t), "flight mutex owner layout");
+bool keel_obs_flight_update_mutex_owner(flight_mutex_owner_t** owners, const void* lock,
+                                        uint64_t task, keel_flight_mutex_action_t action,
+                                        keel_obs_shm_lock_edge_t* edge);
 void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_action_t action);
 void keel_obs_record_err_site(uint32_t site_id);
 

@@ -5,6 +5,7 @@
 #endif
 #include "../runtime/native/flight_recorder.h"
 #include "../runtime/native/flight_watchdog_pal.h"
+#include <stdlib.h>
 
 uint32_t keel_obs_flight_boot_flags(uint8_t opt_level, bool shared, int64_t mem_max, int64_t mem_cap,
                                    int64_t cpu_quota, int64_t cpu_period, uint32_t carriers,
@@ -94,6 +95,33 @@ void keel_obs_flight_update_edges(uint32_t *count, keel_obs_shm_lock_edge_t *edg
             }
         }
     }
+}
+
+bool keel_obs_flight_update_mutex_owner(flight_mutex_owner_t** owners, const void* lock,
+                                        uint64_t task, keel_flight_mutex_action_t action,
+                                        keel_obs_shm_lock_edge_t* edge) {
+    uintptr_t address = (uintptr_t)lock;
+    flight_mutex_owner_t** link = &owners[((address >> 4) ^ (address >> 12)) % 64];
+    while (*link && (*link)->lock != lock) link = &(*link)->next;
+    if (action == KEEL_FLIGHT_MUTEX_ACQUIRE) {
+        if (!*link) {
+            *link = malloc(sizeof(**link));
+            if (*link) **link = (flight_mutex_owner_t){.lock = lock};
+        }
+        if (*link) (*link)->task = task;
+        return false;
+    }
+    if (!*link) return false;
+    if (action == KEEL_FLIGHT_MUTEX_RELEASE) {
+        flight_mutex_owner_t* owner = *link;
+        *link = owner->next;
+        free(owner);
+        *edge = (keel_obs_shm_lock_edge_t){0};
+    } else {
+        *edge = (keel_obs_shm_lock_edge_t){.valid = 1u, .resource_id = (uint32_t)(address ^ (address >> 32)),
+            .owner_task_id_gen = action == KEEL_FLIGHT_MUTEX_WAIT ? (*link)->task : 0, .waiter_task_id_gen = task};
+    }
+    return true;
 }
 
 void keel_obs_flight_allocator_totals(const uint64_t *active, const uint64_t *resident, size_t count,

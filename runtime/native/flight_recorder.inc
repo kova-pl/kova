@@ -21,12 +21,6 @@ static uint64_t flight_monotonic_now(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
-typedef struct flight_mutex_owner {
-    const void* lock;
-    uint64_t task;
-    struct flight_mutex_owner* next;
-} flight_mutex_owner_t;
-
 typedef struct flight_writer {
     keel_obs_shm_oob_handle_t* handle;
     uint64_t cursor;
@@ -471,34 +465,9 @@ void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_
     if (!keel_obs_flight_lock_tracking()) return;
     pthread_mutex_lock(&flight_lock);
     flight_writer_t* writer = process_flight_writer;
-    if (writer) {
-        // CoMutex keeps its one-byte C ABI. Track ownership out of band only
-        // while the process recorder is active.
-        uint64_t address = (uintptr_t)lock;
-        size_t bucket = ((address >> 4) ^ (address >> 12)) % 64;
-        flight_mutex_owner_t** entry = &writer->mutex_owners[bucket];
-        while (*entry && (*entry)->lock != lock) entry = &(*entry)->next;
-        if (action == KEEL_FLIGHT_MUTEX_ACQUIRE) {
-            if (!*entry) {
-                *entry = malloc(sizeof(**entry));
-                if (*entry) **entry = (flight_mutex_owner_t){.lock = lock};
-            }
-            if (*entry) (*entry)->task = task;
-        } else if (action == KEEL_FLIGHT_MUTEX_RELEASE) {
-            if (*entry) {
-                flight_mutex_owner_t* held = *entry;
-                *entry = held->next;
-                free(held);
-                flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){0});
-            }
-        } else if (*entry) {
-            const uint64_t owner = action == KEEL_FLIGHT_MUTEX_WAIT ? (*entry)->task : 0;
-            flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){
-                .valid = 1u, .resource_id = (uint32_t)(address ^ (address >> 32)),
-                .owner_task_id_gen = owner, .waiter_task_id_gen = task,
-            });
-        }
-    }
+    keel_obs_shm_lock_edge_t edge;
+    if (writer && keel_obs_flight_update_mutex_owner(writer->mutex_owners, lock, task, action, &edge))
+        flight_update_lock_edges(writer, lock, edge);
     pthread_mutex_unlock(&flight_lock);
 }
 

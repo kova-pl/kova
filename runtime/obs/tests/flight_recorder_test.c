@@ -157,7 +157,8 @@ static void* remove_mutex_edges(void* arg) {
 }
 
 static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
-    const unsigned char locks[2] = {0};
+    // Exercise two owners in the same hash bucket.
+    _Alignas(16) const unsigned char locks[2] = {0};
     atomic_flag* guards[] = {&flight_fatal_busy, &flight_process_fatal_busy};
     const keel_flight_mutex_action_t actions[] = {KEEL_FLIGHT_MUTEX_RETIRE, KEEL_FLIGHT_MUTEX_RELEASE};
     for (unsigned guard = 0; guard < 2; ++guard) {
