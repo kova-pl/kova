@@ -52,7 +52,9 @@ fn target_case() {}
 
 test "legacy case" { assert(true) }
 
-@requires(x >= 0)
+fn unrestricted(x: i64) -> i64 { return x }
+
+@requires(x >= 0 && x >= -1)
 @ensures(result >= 0 && result <= 10)
 fn bounded(x: i64) -> i64 { return x }
 
@@ -171,7 +173,8 @@ def check_ratchet(compiler, directory, environment):
         (BASE.replace(" && result <= 10", ""), "@ensures"),
         (BASE.replace("fn bounded(x: i64) -> i64 { return x }", "fn renamed_bounded(x: i64) -> i64 { return x }"),
          "@ensures on fn ratchet_fixture::bounded"),
-        (BASE.replace("@requires(x >= 0)", "@requires(x >= -1)"), "@requires"),
+        (BASE.replace("fn unrestricted", "@requires(x > 0)\nfn unrestricted"), "@requires on fn ratchet_fixture::unrestricted"),
+        (BASE.replace("x >= -1)", "x >= -1 && x <= 10)"), "@requires on fn ratchet_fixture::bounded"),
         (BASE.replace("@invariant(self.value >= 0)\n", ""), "@invariant"),
         (BASE + extra_unsafe, "net increase in unsafe"),
         (BASE + "\n@allow(unused_binding)\nfn silenced() {}\n", "net increase in @allow"),
@@ -179,6 +182,15 @@ def check_ratchet(compiler, directory, environment):
     ):
         source.write_text(change)
         check(*explicit, expected=evidence)
+
+    for change in (
+        BASE.replace(" && x >= -1", ""),
+        BASE.replace("@requires(x >= 0 && x >= -1)\n", ""),
+        BASE + "\n@requires(x > 0)\nfn fresh(x: i64) -> i64 { return x }\n",
+        BASE.replace("fn bounded", "@ensures(result == x)\nfn bounded"),
+    ):
+        source.write_text(change)
+        check(*explicit)
 
     source.unlink()
     check(*explicit, expected="deleted_case")

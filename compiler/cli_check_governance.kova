@@ -130,6 +130,7 @@ struct GovEscapes { unsafe_count: i64, allow_count: i64, }
 struct GovTest { todo: bool, targets: HashSet[String], }
 struct GovSource {
     tests: HashMap[String, Vec[GovTest]],
+    functions: HashSet[String],
     contracts: Vec[GovContract],
     acknowledgements: HashSet[String],
     escapes: GovEscapes,
@@ -137,6 +138,8 @@ struct GovSource {
 
 fn gov_source_destroy(source: GovSource) {
     let tests = source.tests
+    let functions = source.functions
+    functions.destroy()
     let contracts = source.contracts
     let acknowledgements = source.acknowledgements
     for entry in tests {
@@ -230,6 +233,7 @@ fn gov_record_test(st: CompilerState, source: GovSource, subject: String, todo: 
 }
 
 fn gov_record_declaration(st: CompilerState, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
+    if fn_decl { let _added = source.functions.insert(subject) }
     for entry in records {
         let annotation = annotation_name(entry)
         if fn_decl && annotation == "test" {
@@ -317,7 +321,7 @@ fn gov_collect_members(st: CompilerState, source: GovSource, owner: String, star
 }
 
 fn gov_source(text: String, path: String) -> GovSource {
-    let mut source = GovSource { tests: HashMap[String, Vec[GovTest]].new(), contracts: Vec[GovContract].new(),
+    let mut source = GovSource { functions: HashSet[String].create(), tests: HashMap[String, Vec[GovTest]].new(), contracts: Vec[GovContract].new(),
         acknowledgements: HashSet[String].create(), escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
     let st = st_new(false)
@@ -384,18 +388,27 @@ fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[
             hps_gov_finding(findings, "E1905", path, "removed or renamed " + entry.key)
         }
     }
+    // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
-        let mut retained = false
-        for current in after.contracts {
-            if current.subject == old.subject && current.annotation == old.annotation && current.predicate == old.predicate {
-                retained = true
-                break
-            }
-        }
-        if !retained {
+        if old.annotation != "requires" && !gov_has_term(after.contracts, old) {
             hps_gov_finding(findings, "E1905", path, "removed or changed @" + old.annotation + " on " + old.subject)
         }
     }
+    for current in after.contracts {
+        if current.annotation == "requires" && before.functions.contains(current.subject) &&
+            !gov_has_term(before.contracts, current) {
+            hps_gov_finding(findings, "E1905", path, "added or changed @requires on " + current.subject)
+        }
+    }
+}
+
+fn gov_has_term(contracts: Vec[GovContract], term: GovContract) -> bool {
+    for candidate in contracts {
+        if candidate.subject == term.subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
+            return true
+        }
+    }
+    return false
 }
 
 struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
