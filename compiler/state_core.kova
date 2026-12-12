@@ -10,6 +10,7 @@ import snapshot_forms
 import kir_lines
 import host_test_runner.{TestTodoCase}
 import std.collections.{HashMap, Vec}
+import std.mem.{ArenaMgr}
 import rt_pkg_policy.{is_rt_package_name}
 
 // Expression parsers use -1 after a diagnostic. Type lookup also still
@@ -181,6 +182,7 @@ struct CompilerState {
     source_files: i64,
     kir_source_paths: HashMap[String, String],
     analysis_site_index: StateCell,
+    analysis_aspect_inners: i64,
     analysis_sites: Vec[AnalysisSite],
     perf_lint_sites: StateCell,
     perf_lint_condition: StateCell,
@@ -188,6 +190,7 @@ struct CompilerState {
     emit_cgu_sources: bool,
     cgu_emission_scopes: Vec[CguEmissionScope],
     kir_stmt_pos: StateCell,
+    kir_inline_location_files: i64 = 0,
     snapshot_file_records: i64,
     snapshot_impls: i64,
     snapshot_references: i64,
@@ -255,6 +258,10 @@ struct CompilerState {
     annotation_name_pass: StateCell,
     target_config: i64,
     diagnostic_context: StateCell,
+    contract_context: StateCell,
+    contract_result_binding: StateCell,
+    contract_declaration_arena: Option[ArenaMgr] = None,
+    checked_contracts: HashMap[i64, String],
     diagnostic_origin: StateCell,
     suppress_diagnostics: StateCell,
     pattern_runtime: i64,
@@ -454,6 +461,12 @@ fn sym_index_new() -> i64 {
     let _patterns: i64 = ivec_push(index, 0)
     sym_index_fill(index, 16)
     return index
+}
+
+fn copy_number_row(row: i64) -> i64 {
+    let copy = ivec_new()
+    for i in 0..ivec_len(row) { let _item = ivec_push(copy, ivec_get(row, i)) }
+    return copy
 }
 
 fn sym_index_rehash(index: i64, capacity: i64) {
@@ -706,6 +719,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         source_files: svec_new(),
         kir_source_paths: HashMap[String, String].new(),
         analysis_site_index: new_state_cell(0),
+        analysis_aspect_inners: ivec_new(),
         perf_lint_sites: new_state_cell(0),
         perf_lint_condition: new_state_cell(-1),
         analysis_sites: Vec[AnalysisSite].new(),
@@ -773,6 +787,9 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         annotation_name_pass: new_state_cell(0),
         target_config: svec_new(),
         diagnostic_context: new_state_cell(0),
+        contract_context: new_state_cell(0),
+        contract_result_binding: new_state_cell(-1),
+        checked_contracts: HashMap[i64, String].create(),
         diagnostic_origin: new_state_cell(-1),
         suppress_diagnostics: new_state_cell(0),
         pattern_runtime: svec_new(),
@@ -933,6 +950,7 @@ fn inline_statements(st: CompilerState) -> bool {
 
 fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
     if inline_statements(st) {
+        if st.kir_inline_location_files != 0 { emit_kir_location(st, read_state_cell(st.kir_stmt_pos)) }
         buf_push_str(read_state_cell(st.kir_buf), " (" + form + args + ")")
     } else {
         emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
@@ -942,6 +960,9 @@ fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
 
 fn emit_control(st: CompilerState, directive: String, inline_form: String) {
     if inline_statements(st) {
+        if st.kir_inline_location_files != 0 && str_starts_with(inline_form, " (") {
+            emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
+        }
         buf_push_str(read_state_cell(st.kir_buf), inline_form)
     } else {
         emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
@@ -985,11 +1006,21 @@ fn emit_kir_location(st: CompilerState, pos: i64) {
 }
 
 fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
-    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || inline_statements(st) { return }
+    let inline = inline_statements(st)
+    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || (inline && st.kir_inline_location_files == 0) { return }
     let display = svec_get(st.tok_files, pos)
     let file = st.kir_source_paths.get(display) ?? display
     let known: i64 = svec_len(st.source_files)
     let id: i64 = kir_source_file_id(st, file)
+    if inline {
+        if id == known {
+            buf_push_str(st.kir_inline_location_files, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
+            buf_push_byte(st.kir_inline_location_files, 10)
+        }
+        buf_push_str(read_state_cell(st.kir_buf), " (@loc " + i64_text(id) + " " +
+            i64_text(token_line(st, pos)) + " " + i64_text(ivec_get(st.tok_cols, pos)) + ")")
+        return
+    }
     if id == known {
         emit_line(st, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
     }

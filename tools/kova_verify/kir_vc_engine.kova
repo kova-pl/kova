@@ -26,13 +26,18 @@ import contract_smt.{
     word_data_region_expr, word_slot_addr_expr,
 }
 
+pub struct ContractClause {
+    pub source: String,
+    typed_expr: i64 = -1,
+}
+
 pub struct FnContracts {
     pub has_contracts: bool,
     pub is_trusted: bool,
     pub trusted_reason: String,
-    pub requires_exprs: Vec[String],
-    pub ensures_exprs: Vec[String],
-    pub loop_invs: Vec[String],
+    pub requires_exprs: Vec[ContractClause],
+    pub ensures_exprs: Vec[ContractClause],
+    pub loop_invs: Vec[ContractClause],
     pub decreases_expr: String,
     pub model_invs: Vec[String],
     pub proves_facts: Vec[String],
@@ -105,6 +110,9 @@ struct VcCtx {
     contracts: FnContracts,
     inline_depth: i64,
     buffer_widths: Vec[BufferWidth],
+    errors: Vec[String],
+    contract_old: Option[SymEnv] = None,
+    contract_depth: i64 = 0,
 }
 
 fn vc_next_id(ctx: VcCtx, slot: i64) -> i64 {
@@ -151,7 +159,7 @@ fn smt_not(a: String) -> String {
 fn sanitize_smt_sym(raw: String) -> String {
     let mut out = ""
     let mut i = 0
-    while i < raw.len {
+    while i < raw.len() {
         let b = str_byte(raw, i)
         if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
             out = out + str_sub(raw, i, i + 1)
@@ -166,14 +174,14 @@ fn sanitize_smt_sym(raw: String) -> String {
 fn ann_short_name(raw_name: String) -> String {
     let mut last_dot = -1
     let mut i = 0
-    while i < raw_name.len {
+    while i < raw_name.len() {
         if str_byte(raw_name, i) == 46 {
             last_dot = i
         }
         i += 1
     }
     if last_dot >= 0 {
-        return str_sub(raw_name, last_dot + 1, raw_name.len)
+        return str_sub(raw_name, last_dot + 1, raw_name.len())
     }
     return raw_name
 }
@@ -187,9 +195,29 @@ fn ann_first_str_arg(a: JsonArena, ann_node: i64) -> String {
     return strip_outer_quotes(j_get_str(a, arg0, "source"))
 }
 
+fn contract_argument(a: JsonArena, annotation: i64) -> ContractClause {
+    let expr = j_get(a, annotation, "typed_expr")
+    return ContractClause {
+        source: ann_first_str_arg(a, annotation),
+        typed_expr: if j_kind(a, expr) == J_ARR { expr } else { -1 },
+    }
+}
+
+fn split_contract_clause(clause: ContractClause, postcondition: bool) -> Vec[ContractClause] {
+    let parts = Vec[ContractClause].create()
+    if clause.typed_expr >= 0 {
+        parts.push(clause)
+        return parts
+    }
+    let sources = if postcondition { split_contract_goal_clauses(clause.source) }
+        else { split_top_level_conjuncts(clause.source) }
+    for source in sources { parts.push(ContractClause { source: source }) }
+    return parts
+}
+
 fn parse_dec_i64(raw: String) -> i64 {
     let t = strip_outer_quotes(raw)
-    if t.len == 0 { return 0 }
+    if t.len() == 0 { return 0 }
     let mut i = 0
     let mut neg = false
     if str_byte(t, 0) == 45 {
@@ -197,7 +225,7 @@ fn parse_dec_i64(raw: String) -> i64 {
         i = 1
     }
     let mut acc: i64 = 0
-    while i < t.len {
+    while i < t.len() {
         let b = str_byte(t, i)
         if b < 48 || b > 57 { break }
         acc = acc * 10 + (b - 48)
@@ -211,9 +239,9 @@ pub fn extract_fn_contracts(a: JsonArena, fn_node: i64) -> FnContracts {
         has_contracts: false,
         is_trusted: false,
         trusted_reason: "",
-        requires_exprs: Vec[String].create(),
-        ensures_exprs: Vec[String].create(),
-        loop_invs: Vec[String].create(),
+        requires_exprs: Vec[ContractClause].create(),
+        ensures_exprs: Vec[ContractClause].create(),
+        loop_invs: Vec[ContractClause].create(),
         decreases_expr: "",
         model_invs: Vec[String].create(),
         proves_facts: Vec[String].create(),
@@ -229,13 +257,18 @@ pub fn extract_fn_contracts(a: JsonArena, fn_node: i64) -> FnContracts {
         let ann = j_at(a, anns, i)
         let nm = ann_short_name(j_get_str(a, ann, "name"))
         if nm == "requires" {
-            c.requires_exprs.push(ann_first_str_arg(a, ann))
+            c.requires_exprs.push(contract_argument(a, ann))
             c.has_contracts = true
         } else if nm == "ensures" {
-            c.ensures_exprs.push(ann_first_str_arg(a, ann))
+            c.ensures_exprs.push(contract_argument(a, ann))
+            c.has_contracts = true
+        } else if nm == "invariant" {
+            let expr = contract_argument(a, ann)
+            c.requires_exprs.push(expr)
+            c.ensures_exprs.push(expr)
             c.has_contracts = true
         } else if nm == "loop_invariant" {
-            c.loop_invs.push(ann_first_str_arg(a, ann))
+            c.loop_invs.push(contract_argument(a, ann))
             c.has_contracts = true
         } else if nm == "decreases" {
             c.decreases_expr = ann_first_str_arg(a, ann)
@@ -282,7 +315,7 @@ pub fn extract_fn_contracts(a: JsonArena, fn_node: i64) -> FnContracts {
 fn find_struct_node(a: JsonArena, type_ref: String) -> i64 {
     let structs = j_get(a, a.root, "structs")
     let short_name = if str_has_prefix(type_ref, "struct:") {
-        str_sub(type_ref, 7, type_ref.len)
+        str_sub(type_ref, 7, type_ref.len())
     } else {
         type_ref
     }
@@ -307,7 +340,29 @@ fn find_fn_by_link_name(a: JsonArena, link_name: String) -> i64 {
         }
         i += 1
     }
+    let symbols = j_get(a, a.root, "symbols")
+    for si in 0..j_len(a, symbols) {
+        let symbol = j_at(a, symbols, si)
+        if j_get_str(a, symbol, "link_name") == link_name && j_get_str(a, symbol, "return_type_ref") != "" {
+            return symbol
+        }
+    }
     return -1
+}
+
+// Scan nested expression blocks as well as the flat statement stream.
+fn unsupported_loop_control(a: JsonArena, node: i64) -> String {
+    if j_kind(a, node) != J_ARR { return "" }
+    let tag = j_str(a, j_at(a, node, 0))
+    if tag == "BREAK" || tag == "break" || tag == "CONTINUE" || tag == "continue" ||
+        tag == "FOR" || tag == "for" || tag == "while" {
+        return "unsupported loop control in verification: " + tag
+    }
+    for i in 0..j_len(a, node) {
+        let error = unsupported_loop_control(a, j_at(a, node, i))
+        if error != "" { return error }
+    }
+    return ""
 }
 
 fn collect_struct_model_invariants(a: JsonArena, type_ref: String, out: Vec[String]) -> void {
@@ -326,33 +381,33 @@ fn collect_struct_model_invariants(a: JsonArena, type_ref: String, out: Vec[Stri
 
 fn split_res_type_ref(ty_ref: String) -> Vec[String] {
     let parts = Vec[String].create()
-    let body = str_sub(ty_ref, 4, ty_ref.len)
+    let body = str_sub(ty_ref, 4, ty_ref.len())
     let prefixes = Vec[String].create()
     prefixes.push("struct:")
     prefixes.push("enum:")
     prefixes.push("opt:")
     prefixes.push("ptr:")
     let mut idx = 0
-    while idx < body.len {
-        let rest = str_sub(body, idx, body.len)
+    while idx < body.len() {
+        let rest = str_sub(body, idx, body.len())
         let mut matched_prefix = false
         let mut pi = 0
         while pi < prefixes.len() {
             let pfx = prefixes.index_get(pi)
             if str_has_prefix(rest, pfx) {
-                idx += pfx.len
+                idx += pfx.len()
                 matched_prefix = true
                 break
             }
             pi += 1
         }
         if !matched_prefix {
-            while idx < body.len && str_byte(body, idx) != 58 {
+            while idx < body.len() && str_byte(body, idx) != 58 {
                 idx += 1
             }
-            if idx < body.len && str_byte(body, idx) == 58 {
+            if idx < body.len() && str_byte(body, idx) == 58 {
                 parts.push(str_sub(body, 0, idx))
-                parts.push(str_sub(body, idx + 1, body.len))
+                parts.push(str_sub(body, idx + 1, body.len()))
                 return parts
             }
         }
@@ -376,7 +431,7 @@ fn declare_fresh_value(ctx: VcCtx, env: SymEnv, logical_path: String, smt_prefix
         return v
     }
     if str_has_prefix(ty_ref, "opt:") {
-        let inner_ty = str_sub(ty_ref, 4, ty_ref.len)
+        let inner_ty = str_sub(ty_ref, 4, ty_ref.len())
         let _is_some = declare_fresh_value(ctx, env, logical_path + ".is_some", smt_prefix, "bool", depth + 1)
         let _val = declare_fresh_value(ctx, env, logical_path + ".value", smt_prefix, inner_ty, depth + 1)
         let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
@@ -409,7 +464,7 @@ fn declare_fresh_value(ctx: VcCtx, env: SymEnv, logical_path: String, smt_prefix
         sym_env_set(env, logical_path, marker)
         return marker
     }
-    let _len_v = declare_fresh_value(ctx, env, logical_path + ".len", smt_prefix, "i64", depth + 1)
+    let _len_v = declare_fresh_value(ctx, env, logical_path + ".len()", smt_prefix, "i64", depth + 1)
     let id_v = declare_fresh_value(ctx, env, logical_path, smt_prefix, "i64", depth + 1)
     return id_v
 }
@@ -530,12 +585,12 @@ fn merge_two_envs(ctx: VcCtx, cond_expr: String, then_env: SymEnv, else_env: Sym
 
 
 fn sexpr_end(s: String, open_pos: i64) -> i64 {
-    if open_pos < 0 || open_pos >= s.len || str_byte(s, open_pos) != 40 {
+    if open_pos < 0 || open_pos >= s.len() || str_byte(s, open_pos) != 40 {
         return -1
     }
     let mut depth: i64 = 0
     let mut i = open_pos
-    while i < s.len {
+    while i < s.len() {
         let b = str_byte(s, i)
         if b == 40 {
             depth += 1
@@ -555,16 +610,16 @@ fn is_ident_boundary(b: i64) -> bool {
 }
 
 fn subst_smt_token(s: String, var_name: String, repl: String) -> String {
-    if var_name.len == 0 || !str_contains(s, var_name) {
+    if var_name.len() == 0 || !str_contains(s, var_name) {
         return s
     }
     let mut out = ""
     let mut last: i64 = 0
     let mut i: i64 = 0
-    while i + var_name.len <= s.len {
+    while i + var_name.len() <= s.len() {
         let prev_ok = i == 0 || is_ident_boundary(str_byte(s, i - 1))
-        let next_pos = i + var_name.len
-        let next_ok = next_pos == s.len || is_ident_boundary(str_byte(s, next_pos))
+        let next_pos = i + var_name.len()
+        let next_ok = next_pos == s.len() || is_ident_boundary(str_byte(s, next_pos))
         if prev_ok && next_ok && str_sub(s, i, next_pos) == var_name {
             out = out + str_sub(s, last, i) + repl
             i = next_pos
@@ -573,13 +628,13 @@ fn subst_smt_token(s: String, var_name: String, repl: String) -> String {
         }
         i += 1
     }
-    out = out + str_sub(s, last, s.len)
+    out = out + str_sub(s, last, s.len())
     return out
 }
 
 fn push_unique_witness(ws: Vec[String], cand: String) -> void {
     let t = str_trim(cand)
-    if t.len == 0 || str_contains(t, "q_") || ws.len() >= 12 {
+    if t.len() == 0 || str_contains(t, "q_") || ws.len() >= 12 {
         return
     }
     let mut i = 0
@@ -591,10 +646,10 @@ fn push_unique_witness(ws: Vec[String], cand: String) -> void {
 }
 
 fn smt_arg_end(s: String, start: i64) -> i64 {
-    if start >= s.len { return -1 }
+    if start >= s.len() { return -1 }
     if str_byte(s, start) == 40 { return sexpr_end(s, start) }
     let mut end = start
-    while end < s.len && !is_ident_boundary(str_byte(s, end)) {
+    while end < s.len() && !is_ident_boundary(str_byte(s, end)) {
         end += 1
     }
     return end
@@ -604,13 +659,13 @@ fn collect_slot_index_witnesses(s: String, ws: Vec[String]) -> void {
     let heap_key = "(concat "
     let word_slot = " (_ bv20 64))) "
     let mut i: i64 = 0
-    while i < s.len && ws.len() < 12 {
+    while i < s.len() && ws.len() < 12 {
         let mut arg_start: i64 = -1
-        if i + heap_key.len < s.len && str_sub(s, i, i + heap_key.len) == heap_key {
-            let handle_end = smt_arg_end(s, i + heap_key.len)
+        if i + heap_key.len() < s.len() && str_sub(s, i, i + heap_key.len()) == heap_key {
+            let handle_end = smt_arg_end(s, i + heap_key.len())
             if handle_end > 0 { arg_start = handle_end + 1 }
-        } else if i + word_slot.len < s.len && str_sub(s, i, i + word_slot.len) == word_slot {
-            arg_start = i + word_slot.len
+        } else if i + word_slot.len() < s.len() && str_sub(s, i, i + word_slot.len()) == word_slot {
+            arg_start = i + word_slot.len()
         }
         if arg_start > 0 {
             let arg_end = smt_arg_end(s, arg_start)
@@ -626,21 +681,21 @@ fn parse_forall_bv64(s: String) -> Vec[String] {
     let res = Vec[String].create()
     let pfx = "(forall (("
     let mid = " (_ BitVec 64))) "
-    if !str_has_prefix(s, pfx) || s.len < pfx.len + mid.len + 3 {
+    if !str_has_prefix(s, pfx) || s.len() < pfx.len() + mid.len() + 3 {
         return res
     }
-    let mut v_end = pfx.len
-    while v_end < s.len && str_byte(s, v_end) != 32 {
+    let mut v_end = pfx.len()
+    while v_end < s.len() && str_byte(s, v_end) != 32 {
         v_end += 1
     }
-    if v_end + mid.len >= s.len || str_sub(s, v_end, v_end + mid.len) != mid {
+    if v_end + mid.len() >= s.len() || str_sub(s, v_end, v_end + mid.len()) != mid {
         return res
     }
-    if sexpr_end(s, 0) != s.len {
+    if sexpr_end(s, 0) != s.len() {
         return res
     }
-    let qvar = str_sub(s, pfx.len, v_end)
-    let body = str_trim(str_sub(s, v_end + mid.len, s.len - 1))
+    let qvar = str_sub(s, pfx.len(), v_end)
+    let body = str_trim(str_sub(s, v_end + mid.len(), s.len() - 1))
     res.push(qvar)
     res.push(body)
     return res
@@ -654,10 +709,10 @@ fn instantiate_positive_foralls_in_pc(pc: String, witnesses: Vec[String]) -> Str
     let mut i: i64 = 0
     let mut not_markers = Vec[i64].create()
     let mut depth: i64 = 0
-    while i < pc.len {
+    while i < pc.len() {
         let b = str_byte(pc, i)
         if b == 40 {
-            if not_markers.len() == 0 && i + 10 < pc.len && str_sub(pc, i, i + 10) == "(forall ((" {
+            if not_markers.len() == 0 && i + 10 < pc.len() && str_sub(pc, i, i + 10) == "(forall ((" {
                 let fend = sexpr_end(pc, i)
                 if fend > i {
                     let fexpr = str_sub(pc, i, fend)
@@ -678,7 +733,7 @@ fn instantiate_positive_foralls_in_pc(pc: String, witnesses: Vec[String]) -> Str
                 }
             }
             depth += 1
-            if i + 5 < pc.len && str_sub(pc, i, i + 5) == "(not " {
+            if i + 5 < pc.len() && str_sub(pc, i, i + 5) == "(not " {
                 not_markers.push(depth)
             }
         } else if b == 41 {
@@ -697,19 +752,19 @@ fn build_skolemized_fast_negation(ctx: VcCtx, pc: String, safe_cond: String) -> 
     let trimmed = str_trim(safe_cond)
     let mut prem = "true"
     let mut ftarget = trimmed
-    if str_has_prefix(trimmed, "(=> ") && sexpr_end(trimmed, 0) == trimmed.len {
+    if str_has_prefix(trimmed, "(=> ") && sexpr_end(trimmed, 0) == trimmed.len() {
         let mut p_start: i64 = 4
-        while p_start < trimmed.len && str_byte(trimmed, p_start) == 32 { p_start += 1 }
+        while p_start < trimmed.len() && str_byte(trimmed, p_start) == 32 { p_start += 1 }
         let mut p_end: i64 = -1
-        if p_start < trimmed.len && str_byte(trimmed, p_start) == 40 {
+        if p_start < trimmed.len() && str_byte(trimmed, p_start) == 40 {
             p_end = sexpr_end(trimmed, p_start)
         } else {
             p_end = p_start
-            while p_end < trimmed.len && str_byte(trimmed, p_end) != 32 { p_end += 1 }
+            while p_end < trimmed.len() && str_byte(trimmed, p_end) != 32 { p_end += 1 }
         }
-        if p_end > p_start && p_end < trimmed.len - 1 {
+        if p_end > p_start && p_end < trimmed.len() - 1 {
             prem = str_trim(str_sub(trimmed, p_start, p_end))
-            ftarget = str_trim(str_sub(trimmed, p_end, trimmed.len - 1))
+            ftarget = str_trim(str_sub(trimmed, p_end, trimmed.len() - 1))
         }
     }
     let parsed = parse_forall_bv64(ftarget)
@@ -743,7 +798,7 @@ fn emit_safety_vc(ctx: VcCtx, pc: String, kind: String, label: String, safe_cond
     }
     let full_neg = smt_and(pc, smt_not(safe_cond))
     let fast_neg = build_skolemized_fast_negation(ctx, pc, safe_cond)
-    if fast_neg.len > 0 && !str_contains(fast_neg, "(forall ") && !str_contains(fast_neg, "(exists ") {
+    if fast_neg.len() > 0 && !str_contains(fast_neg, "(forall ") && !str_contains(fast_neg, "(exists ") {
         ctx.obligations.push(VcObligation {
             kind: kind,
             label: label,
@@ -1212,30 +1267,52 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let callee_params = j_get(a, callee_node, "params")
         let callee_effects = j_get(a, callee_node, "effects")
         let callee_kir = j_get(a, callee_node, "kir_body")
+        let has_call_contract = callee_contracts.requires_exprs.len() > 0 || callee_contracts.ensures_exprs.len() > 0
+        if has_call_contract && j_len(a, callee_params) != arg_vals.len() {
+            ctx.errors.push("cannot bind arguments to the contract of " + link_name)
+            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
+        }
+
+        let callee_env = sym_env_new()
+        sym_env_set(callee_env, "__heap_len", smt_array_expr(get_heap_expr(env, "__heap_len", "heap_len_0"), "arr_i64"))
+        sym_env_set(callee_env, "__heap_cap", smt_array_expr(get_heap_expr(env, "__heap_cap", "heap_cap_0"), "arr_i64"))
+        sym_env_set(callee_env, "__heap_alive", smt_array_expr(get_heap_expr(env, "__heap_alive", "heap_alive_0"), "arr_bool"))
+        sym_env_set(callee_env, "__heap_mem", smt_array_expr(get_heap_expr(env, "__heap_mem", "heap_mem_0"), "arr_i64"))
+        sym_env_set(callee_env, "__heap_init", smt_array_expr(get_heap_expr(env, "__heap_init", "heap_init_0"), "arr_bool"))
+        sym_env_set(callee_env, "__heap_ptr", smt_array_expr(get_heap_expr(env, "__heap_ptr", "heap_ptr_0"), "arr_i64"))
+        sym_env_set(callee_env, "__word_cap", smt_array_expr(get_heap_expr(env, "__word_cap", "word_cap_0"), "arr_i64"))
+        sym_env_set(callee_env, "__word_alive", smt_array_expr(get_heap_expr(env, "__word_alive", "word_alive_0"), "arr_bool"))
+        sym_env_set(callee_env, "__word_mem", smt_array_expr(get_heap_expr(env, "__word_mem", "word_mem_0"), "arr_i64"))
+        sym_env_set(callee_env, "__word_init", smt_array_expr(get_heap_expr(env, "__word_init", "word_init_0"), "arr_bool"))
+        let mut pi = 0
+        while pi < j_len(a, callee_params) && pi < arg_vals.len() {
+            let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
+            let av = arg_vals.index_get(pi)
+            if av.bits == 0 && !av.is_bool && !av.is_array && av.expr != "" {
+                sym_env_copy_prefix(callee_env, env, pname, av.expr)
+                sym_env_set(callee_env, pname, SmtVal { expr: pname, ty: av.ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" })
+            } else {
+                sym_env_set(callee_env, pname, av)
+            }
+            pi += 1
+        }
+
+        let call_old = sym_env_clone(callee_env)
+        for rq in callee_contracts.requires_exprs {
+            let rq_v = compile_vc_contract(ctx, rq, callee_env, call_old, meta_i64(), pc) catch error {
+                ctx.errors.push("callee " + link_name + " @requires(" + rq.source + "): " + error)
+                return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
+            }
+            emit_safety_vc(ctx, pc, "call_precondition", "callee " + link_name + " @requires: " + rq.source, rq_v.expr)
+            // A summary can constrain only paths where its preconditions hold.
+            pc = smt_and(pc, rq_v.expr)
+        }
 
         if ctx.inline_depth < 4 && !j_get_bool(a, callee_effects, "has_while") && j_kind(a, callee_kir) == J_ARR && j_len(a, callee_kir) > 0 && link_name != j_get_str(a, ctx.fn_node, "link_name") {
-            let callee_env = sym_env_new()
-            sym_env_set(callee_env, "__heap_len", smt_array_expr(get_heap_expr(env, "__heap_len", "heap_len_0"), "arr_i64"))
-            sym_env_set(callee_env, "__heap_cap", smt_array_expr(get_heap_expr(env, "__heap_cap", "heap_cap_0"), "arr_i64"))
-            sym_env_set(callee_env, "__heap_alive", smt_array_expr(get_heap_expr(env, "__heap_alive", "heap_alive_0"), "arr_bool"))
-            sym_env_set(callee_env, "__heap_mem", smt_array_expr(get_heap_expr(env, "__heap_mem", "heap_mem_0"), "arr_i64"))
-            sym_env_set(callee_env, "__heap_init", smt_array_expr(get_heap_expr(env, "__heap_init", "heap_init_0"), "arr_bool"))
-            sym_env_set(callee_env, "__heap_ptr", smt_array_expr(get_heap_expr(env, "__heap_ptr", "heap_ptr_0"), "arr_i64"))
-            sym_env_set(callee_env, "__word_cap", smt_array_expr(get_heap_expr(env, "__word_cap", "word_cap_0"), "arr_i64"))
-            sym_env_set(callee_env, "__word_alive", smt_array_expr(get_heap_expr(env, "__word_alive", "word_alive_0"), "arr_bool"))
-            sym_env_set(callee_env, "__word_mem", smt_array_expr(get_heap_expr(env, "__word_mem", "word_mem_0"), "arr_i64"))
-            sym_env_set(callee_env, "__word_init", smt_array_expr(get_heap_expr(env, "__word_init", "word_init_0"), "arr_bool"))
-            let mut pi = 0
-            while pi < j_len(a, callee_params) && pi < arg_vals.len() {
-                let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
-                let av = arg_vals.index_get(pi)
-                if av.bits == 0 && !av.is_bool && !av.is_array && av.expr != "" {
-                    sym_env_copy_prefix(callee_env, env, pname, av.expr)
-                    sym_env_set(callee_env, pname, SmtVal { expr: pname, ty: av.ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" })
-                } else {
-                    sym_env_set(callee_env, pname, av)
-                }
-                pi += 1
+            let error = unsupported_loop_control(a, callee_kir)
+            if error != "" {
+                ctx.errors.push(link_name + ": " + error)
+                return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
             }
             let sub_ctx = VcCtx {
                 arena: a,
@@ -1249,6 +1326,8 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                 contracts: callee_contracts,
                 inline_depth: ctx.inline_depth + 1,
                 buffer_widths: ctx.buffer_widths,
+                errors: ctx.errors,
+                contract_depth: ctx.contract_depth,
             }
             let sub_exec = exec_kir_stmt_range(sub_ctx, callee_kir, 1, j_len(a, callee_kir), callee_env, pc)
             if sub_exec.fallthrough_pc != "false" && callee_ret_ty == "void" {
@@ -1293,33 +1372,17 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
             return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
         }
 
-        if callee_contracts.requires_exprs.len() > 0 || callee_contracts.ensures_exprs.len() > 0 {
-            let call_env = sym_env_clone(env)
-            let mut pi = 0
-            while pi < j_len(a, callee_params) && pi < arg_vals.len() {
-                let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
-                bind_value_to_path(call_env, pname, arg_vals.index_get(pi))
-                pi += 1
-            }
-            let call_old = sym_env_clone(call_env)
-            let mut rqi = 0
-            while rqi < callee_contracts.requires_exprs.len() {
-                let rq = callee_contracts.requires_exprs.index_get(rqi)
-                if let Ok(rq_v) = compile_contract_expr(rq, call_env, call_old, meta_i64()) {
-                    emit_safety_vc(ctx, pc, "call_precondition", "callee " + link_name + " @requires: " + rq, rq_v.expr)
-                }
-                rqi += 1
-            }
+        if has_call_contract {
             let ret_slot = "$callret." + fmt_i64(vc_next_id(ctx, CNT_AGG))
-            let ret_v = declare_fresh_value(ctx, env, ret_slot, "callret", callee_ret_ty, 0)
-            bind_value_to_path(call_env, "result", ret_v)
-            let mut eni = 0
-            while eni < callee_contracts.ensures_exprs.len() {
-                let en = callee_contracts.ensures_exprs.index_get(eni)
-                if let Ok(en_v) = compile_contract_expr(en, call_env, call_old, meta_i64()) {
-                    ctx.assumptions.push("(=> " + pc + " " + en_v.expr + ")")
+            let ret_v = declare_fresh_value(ctx, callee_env, ret_slot, "callret", callee_ret_ty, 0)
+            sym_env_copy_prefix(env, callee_env, ret_slot, ret_slot)
+            bind_value_to_path(callee_env, "result", ret_v)
+            for en in callee_contracts.ensures_exprs {
+                let en_v = compile_vc_contract(ctx, en, callee_env, call_old, meta_i64(), pc) catch error {
+                    ctx.errors.push("callee " + link_name + " @ensures(" + en.source + "): " + error)
+                    return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
                 }
-                eni += 1
+                ctx.assumptions.push("(=> " + pc + " " + en_v.expr + ")")
             }
             return ExprOut { val: ret_v, env: env, continuing_pc: pc }
         }
@@ -1330,6 +1393,83 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
     return ExprOut { val: fv, env: env, continuing_pc: pc }
 }
 
+// Reject unknown operations before evaluation. The runtime KIR evaluator
+// uses recovery values for unsupported statements, which are unsuitable as
+// contract assumptions.
+fn supported_contract_term(ctx: VcCtx, node: i64, depth: i64) -> bool {
+    let a = ctx.arena
+    if depth >= 128 || j_kind(a, node) != J_ARR { return false }
+    let op = j_str(a, j_at(a, node, 0))
+    if op == "bool" || op == "int" || op == "var" { return true }
+    if op == "scalar" { return resolve_machine_type(j_str(a, j_at(a, node, 1))).is_supported }
+    if op == "bin" {
+        let operator = j_str(a, j_at(a, node, 1))
+        let supported = operator == "&&" || operator == "||" || operator == "==" || operator == "!=" ||
+            operator == "<" || operator == "<=" || operator == ">" || operator == ">=" ||
+            operator == "+" || operator == "-" || operator == "*" || operator == "/" || operator == "%" ||
+            operator == "&" || operator == "|" || operator == "^" || operator == "<<" || operator == ">>"
+        return supported && supported_contract_term(ctx, j_at(a, node, 2), depth + 1) &&
+            supported_contract_term(ctx, j_at(a, node, 3), depth + 1)
+    }
+    if op == "un" {
+        let operator = j_str(a, j_at(a, node, 1))
+        return (operator == "!" || operator == "~" || operator == "-") &&
+            supported_contract_term(ctx, j_at(a, node, 2), depth + 1)
+    }
+    if op == "cast" {
+        return resolve_machine_type(j_str(a, j_at(a, node, 1))).is_supported && supported_contract_term(ctx, j_at(a, node, 2), depth + 1)
+    }
+    if op == "field" || op == "old" {
+        return supported_contract_term(ctx, j_at(a, node, 1), depth + 1)
+    }
+    if op == "call" {
+        let callee = find_fn_by_link_name(a, j_str(a, j_at(a, node, 1)))
+        if callee < 0 || callee == ctx.fn_node || ctx.inline_depth >= 4 { return false }
+        let effects = j_get(a, callee, "effects")
+        if !j_get_bool(a, effects, "is_pure") || j_get_bool(a, effects, "has_while") { return false }
+        let mut nested = ctx
+        nested.fn_node = callee
+        nested.inline_depth += 1
+        if !supported_contract_helper(nested, depth + 1) { return false }
+        for i in 2..j_len(a, node) {
+            if !supported_contract_term(ctx, j_at(a, node, i), depth + 1) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+fn supported_contract_helper(ctx: VcCtx, depth: i64) -> bool {
+    let a = ctx.arena
+    let body = j_get(a, ctx.fn_node, "kir_body")
+    if j_kind(a, body) != J_ARR || j_len(a, body) < 2 { return false }
+    for i in 1..j_len(a, body) {
+        let stmt = j_at(a, body, i)
+        let op = j_str(a, j_at(a, stmt, 0))
+        if op == "ELSE" || op == "ENDIF" { continue }
+        let operand = if op == "LET" { 3 } else {
+            if op == "RET" || op == "IF" { 1 } else { return false }
+        }
+        if !supported_contract_term(ctx, j_at(a, stmt, operand), depth) { return false }
+    }
+    return true
+}
+
+fn compile_vc_contract(ctx: VcCtx, clause: ContractClause, env: SymEnv, old_env: SymEnv,
+                       default_int_meta: TypeMeta, pc: String) -> Result[SmtVal, String] {
+    let node = clause.typed_expr
+    if node < 0 { return compile_contract_expr(clause.source, env, old_env, default_int_meta) }
+    if ctx.contract_depth >= 4 || !supported_contract_term(ctx, node, 0) {
+        return Err("unsupported typed contract expression")
+    }
+    let mut nested = ctx
+    nested.contract_old = Some(old_env)
+    nested.contract_depth += 1
+    let result = eval_kir_expr(nested, node, sym_env_clone(env), pc)
+    if ctx.errors.len() > 0 { return Err(ctx.errors.index_get(0)) }
+    if !result.val.is_bool { return Err("typed contract expression must yield bool") }
+    return Ok(result.val)
+}
 
 fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> ExprOut {
     let a = ctx.arena
@@ -1339,6 +1479,16 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
     let tag = j_str(a, j_at(a, node, 0))
     if tag == "block" {
         return eval_kir_block(ctx, node, start_env, start_pc)
+    }
+    if tag == "old" {
+        if let Some(entry) = ctx.contract_old {
+            let old = eval_kir_expr(ctx, j_at(a, node, 1), sym_env_clone(entry), start_pc)
+            return ExprOut { val: old.val, env: start_env, continuing_pc: old.continuing_pc }
+        }
+    }
+    if tag == "int" {
+        let literal = j_str(a, j_at(a, node, 1))
+        return ExprOut { val: smt_bv_lit_decimal(literal, meta_i64()), env: start_env, continuing_pc: start_pc }
     }
     if tag == "scalar" {
         let ty = j_str(a, j_at(a, node, 1))
@@ -1379,7 +1529,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         let mut idx = 2
         while idx + 1 < j_len(a, node) {
             let raw_f = j_str(a, j_at(a, node, idx))
-            let fname = if str_has_suffix(raw_f, "=") { str_sub(raw_f, 0, raw_f.len - 1) } else { raw_f }
+            let fname = if str_has_suffix(raw_f, "=") { str_sub(raw_f, 0, raw_f.len() - 1) } else { raw_f }
             let fo = eval_kir_expr(ctx, j_at(a, node, idx + 1), env, pc)
             env = fo.env
             pc = fo.continuing_pc
@@ -1398,7 +1548,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         let mut pc = start_pc
         if kind == "none" {
             sym_env_set(env, agg + ".is_some", smt_bool(false))
-            let inner_ty = if str_has_prefix(wrap_ty, "opt:") { str_sub(wrap_ty, 4, wrap_ty.len) } else { "i64" }
+            let inner_ty = if str_has_prefix(wrap_ty, "opt:") { str_sub(wrap_ty, 4, wrap_ty.len()) } else { "i64" }
             let _dummy = declare_fresh_value(ctx, env, agg + ".value", "none_payload", inner_ty, 1)
         } else if kind == "some" {
             sym_env_set(env, agg + ".is_some", smt_bool(true))
@@ -1778,9 +1928,9 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
                     if let Some(is_s) = sym_env_find(arm_env, scrut.expr + ".is_some") {
                         arm_cond = is_s.expr
                     }
-                    let rest = str_sub(pat, 5, pat.len)
+                    let rest = str_sub(pat, 5, pat.len())
                     let mut colon = 0
-                    while colon < rest.len && str_byte(rest, colon) != 58 { colon += 1 }
+                    while colon < rest.len() && str_byte(rest, colon) != 58 { colon += 1 }
                     let bname = str_sub(rest, 0, colon)
                     if bname != "_" && bname != "" {
                         sym_env_copy_prefix(arm_env, arm_env, bname, scrut.expr + ".value")
@@ -1793,9 +1943,9 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
                     if let Some(is_o) = sym_env_find(arm_env, scrut.expr + ".is_ok") {
                         arm_cond = is_o.expr
                     }
-                    let rest = str_sub(pat, 3, pat.len)
+                    let rest = str_sub(pat, 3, pat.len())
                     let mut colon = 0
-                    while colon < rest.len && str_byte(rest, colon) != 58 { colon += 1 }
+                    while colon < rest.len() && str_byte(rest, colon) != 58 { colon += 1 }
                     let bname = str_sub(rest, 0, colon)
                     if bname != "_" && bname != "" {
                         sym_env_copy_prefix(arm_env, arm_env, bname, scrut.expr + ".value")
@@ -1804,17 +1954,17 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
                     if let Some(is_o) = sym_env_find(arm_env, scrut.expr + ".is_ok") {
                         arm_cond = smt_not(is_o.expr)
                     }
-                    let rest = str_sub(pat, 4, pat.len)
+                    let rest = str_sub(pat, 4, pat.len())
                     let mut colon = 0
-                    while colon < rest.len && str_byte(rest, colon) != 58 { colon += 1 }
+                    while colon < rest.len() && str_byte(rest, colon) != 58 { colon += 1 }
                     let bname = str_sub(rest, 0, colon)
                     if bname != "_" && bname != "" {
                         sym_env_copy_prefix(arm_env, arm_env, bname, scrut.expr + ".err")
                     }
                 } else if str_has_prefix(pat, "variant:") {
-                    let mut last_c = pat.len - 1
+                    let mut last_c = pat.len() - 1
                     while last_c > 0 && str_byte(pat, last_c) != 58 { last_c -= 1 }
-                    let disc_s = str_sub(pat, last_c + 1, pat.len)
+                    let disc_s = str_sub(pat, last_c + 1, pat.len())
                     let sv64 = smt_cast_bv(scrut, meta_i64())
                     arm_cond = "(= " + sv64.expr + " (_ bv" + disc_s + " 64))"
                 }
@@ -1984,14 +2134,14 @@ fn loop_body_mutates_kind(a: JsonArena, kir: i64, start_idx: i64, end_idx: i64, 
     return false
 }
 
-fn compile_loop_inv_conj(invs: Vec[String], env: SymEnv, old_env: SymEnv) -> Result[String, String] {
+fn compile_loop_inv_conj(ctx: VcCtx, invs: Vec[ContractClause], env: SymEnv, old_env: SymEnv, pc: String) -> Result[String, String] {
     let mut conj = "true"
     let mut i = 0
     while i < invs.len() {
-        let clauses = split_top_level_conjuncts(invs.index_get(i))
+        let clauses = split_contract_clause(invs.index_get(i), false)
         let mut ci = 0
         while ci < clauses.len() {
-            let iv = try compile_contract_expr(clauses.index_get(ci), env, old_env, meta_i64())
+            let iv = try compile_vc_contract(ctx, clauses.index_get(ci), env, old_env, meta_i64(), pc)
             conj = smt_and(conj, iv.expr)
             ci += 1
         }
@@ -2005,25 +2155,38 @@ fn emit_split_loop_inv_vcs(
     pc: String,
     kind: String,
     prefix_label: String,
-    invs: Vec[String],
+    invs: Vec[ContractClause],
     env: SymEnv,
     old_env: SymEnv,
 ) -> void {
     let mut i = 0
     while i < invs.len() {
-        let clauses = split_top_level_conjuncts(invs.index_get(i))
+        let clauses = split_contract_clause(invs.index_get(i), false)
         let mut ci = 0
         while ci < clauses.len() {
             let ctext = clauses.index_get(ci)
-            let cexpr = match compile_contract_expr(ctext, env, old_env, meta_i64()) {
+            let cexpr = match compile_vc_contract(ctx, ctext, env, old_env, meta_i64(), pc) {
                 Ok(v) => v.expr,
                 Err(_) => "false",
             }
-            emit_safety_vc(ctx, pc, kind, prefix_label + " [" + ctext + "]", cexpr)
+            emit_safety_vc(ctx, pc, kind, prefix_label + " [" + ctext.source + "]", cexpr)
             ci += 1
         }
         i += 1
     }
+}
+
+fn loop_contracts(ctx: VcCtx, annotations: i64) -> Vec[ContractClause] {
+    if j_kind(ctx.arena, annotations) != J_ARR { return ctx.contracts.loop_invs }
+    let clauses = ctx.contracts.loop_invs.clone()
+    for i in 0..j_len(ctx.arena, annotations) {
+        let entry = j_at(ctx.arena, annotations, i)
+        let name = j_get_str(ctx.arena, entry, "name")
+        if name == "loop_invariant" || name == "invariant" {
+            clauses.push(contract_argument(ctx.arena, entry))
+        }
+    }
+    return clauses
 }
 
 fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start_env: SymEnv, start_pc: String) -> StmtExecOut {
@@ -2145,9 +2308,10 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
         } else if tag == "WHILE" {
             let endw = find_matching_endwhile(a, kir, i, end_idx)
             let cond_node = j_at(a, st, 1)
-            if ctx.contracts.loop_invs.len() > 0 {
+            let loop_invs = loop_contracts(ctx, j_at(a, st, 2))
+            if loop_invs.len() > 0 {
                 let old_snap = sym_env_clone(env)
-                emit_split_loop_inv_vcs(ctx, pc, "loop_init", "loop invariant holds on entry", ctx.contracts.loop_invs, env, old_snap)
+                emit_split_loop_inv_vcs(ctx, pc, "loop_init", "loop invariant holds on entry", loop_invs, env, old_snap)
 
                 let havoc_env = sym_env_clone(env)
                 let mods = collect_loop_modified_vars(a, kir, i + 1, endw)
@@ -2205,14 +2369,14 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
                     sym_env_set(havoc_env, "__word_mem", smt_array_expr(wm_sym, "arr_i64"))
                     sym_env_set(havoc_env, "__word_init", smt_array_expr(wi_sym, "arr_bool"))
                 }
-                let inv_havoc = compile_loop_inv_conj(ctx.contracts.loop_invs, havoc_env, old_snap) catch { "false" }
+                let inv_havoc = compile_loop_inv_conj(ctx, loop_invs, havoc_env, old_snap, pc) catch { "false" }
                 let co_h = eval_kir_expr(ctx, cond_node, havoc_env, smt_and(pc, inv_havoc))
                 let cb_h = smt_cast_bv(co_h.val, resolve_machine_type("bool"))
                 let body_pc = smt_and(co_h.continuing_pc, cb_h.expr)
 
                 let mut rank_before = smt_bv_zero(64, true)
                 let mut rank_signed = true
-                let has_rank = ctx.contracts.decreases_expr.len > 0
+                let has_rank = ctx.contracts.decreases_expr.len() > 0
                 if has_rank {
                     if let Ok(rv) = compile_contract_expr(ctx.contracts.decreases_expr, co_h.env, old_snap, meta_i64()) {
                         rank_signed = rv.signed
@@ -2228,7 +2392,7 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
                 let body_out = exec_kir_stmt_range(ctx, kir, i + 1, endw, sym_env_clone(co_h.env), body_pc)
                 if body_out.fallthrough_pc != "false" {
                     emit_split_loop_inv_vcs(ctx, body_out.fallthrough_pc, "loop_consecution",
-                        "loop invariant preserved by iteration", ctx.contracts.loop_invs, body_out.env, old_snap)
+                        "loop invariant preserved by iteration", loop_invs, body_out.env, old_snap)
                     if has_rank {
                         if let Ok(rv2) = compile_contract_expr(ctx.contracts.decreases_expr, body_out.env, old_snap, meta_i64()) {
                             let target_tm = if rank_signed { meta_i64() } else { TypeMeta { canonical: "u64", bits: 64, signed: false, is_bool: false, is_supported: true } }
@@ -2327,6 +2491,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         contracts: contracts,
         inline_depth: 0,
         buffer_widths: Vec[BufferWidth].create(),
+        errors: Vec[String].create(),
     }
 
     let env = sym_env_new()
@@ -2351,11 +2516,11 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     let mut ri = 0
     while ri < contracts.requires_exprs.len() {
         let rexpr = contracts.requires_exprs.index_get(ri)
-        if str_contains(rexpr, "buf_") || str_contains(rexpr, "view_") { vc_mark_heap(ctx) }
-        if str_contains(rexpr, "word_") { vc_mark_word(ctx) }
-        if str_contains(rexpr, "mix_hash") { vc_mark_mix_hash(ctx) }
-        if str_contains(rexpr, "forall_range") || str_contains(rexpr, "exists_range") || str_contains(rexpr, "buf_frame_range") { vc_mark_aufbv(ctx) }
-        let rv = try compile_contract_expr(rexpr, env, old_env, meta_i64())
+        if str_contains(rexpr.source, "buf_") || str_contains(rexpr.source, "view_") { vc_mark_heap(ctx) }
+        if str_contains(rexpr.source, "word_") { vc_mark_word(ctx) }
+        if str_contains(rexpr.source, "mix_hash") { vc_mark_mix_hash(ctx) }
+        if str_contains(rexpr.source, "forall_range") || str_contains(rexpr.source, "exists_range") || str_contains(rexpr.source, "buf_frame_range") { vc_mark_aufbv(ctx) }
+        let rv = try compile_vc_contract(ctx, rexpr, env, old_env, meta_i64(), pre_conj)
         pre_conj = smt_and(pre_conj, rv.expr)
         ri += 1
     }
@@ -2373,7 +2538,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     }
     let mut ei0 = 0
     while ei0 < contracts.ensures_exprs.len() {
-        let e0 = contracts.ensures_exprs.index_get(ei0)
+        let e0 = contracts.ensures_exprs.index_get(ei0).source
         if str_contains(e0, "buf_") || str_contains(e0, "view_") { vc_mark_heap(ctx) }
         if str_contains(e0, "word_") { vc_mark_word(ctx) }
         if str_contains(e0, "mix_hash") { vc_mark_mix_hash(ctx) }
@@ -2382,7 +2547,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     }
     let mut li0 = 0
     while li0 < contracts.loop_invs.len() {
-        let l0 = contracts.loop_invs.index_get(li0)
+        let l0 = contracts.loop_invs.index_get(li0).source
         if str_contains(l0, "buf_") || str_contains(l0, "view_") { vc_mark_heap(ctx) }
         if str_contains(l0, "word_") { vc_mark_word(ctx) }
         if str_contains(l0, "forall_range") || str_contains(l0, "exists_range") || str_contains(l0, "buf_frame_range") { vc_mark_aufbv(ctx) }
@@ -2413,6 +2578,8 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     let kir = j_get(a, fn_node, "kir_body")
     let has_real_kir = j_kind(a, kir) == J_ARR && j_len(a, kir) > 1
     if has_real_kir {
+        let error = unsupported_loop_control(a, kir)
+        if error != "" { return Err(error) }
         let exec_out = exec_kir_stmt_range(ctx, kir, 1, j_len(a, kir), env, pre_conj)
         if exec_out.fallthrough_pc != "false" && ret_ty == "void" {
             let fenv = sym_env_clone(exec_out.env)
@@ -2439,16 +2606,16 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         let mut ei = 0
         while ei < contracts.ensures_exprs.len() {
             let eexpr = contracts.ensures_exprs.index_get(ei)
-            let eclauses = split_contract_goal_clauses(eexpr)
+            let eclauses = split_contract_clause(eexpr, true)
             let mut eci = 0
             while eci < eclauses.len() {
                 let cexpr = eclauses.index_get(eci)
-                let ev = try compile_contract_expr(cexpr, rp.env, old_env, hint_meta)
+                let ev = try compile_vc_contract(ctx, cexpr, rp.env, old_env, hint_meta, rp.pc)
                 emit_safety_vc(
                     ctx,
                     rp.pc,
                     "ensures_postcondition",
-                    "@ensures(" + cexpr + ") [return path #" + fmt_i64(rpi) + "]",
+                    "@ensures(" + cexpr.source + ") [return path #" + fmt_i64(rpi) + "]",
                     ev.expr,
                 )
                 eci += 1
@@ -2457,6 +2624,8 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         }
         rpi += 1
     }
+
+    if ctx.errors.len() > 0 { return Err(ctx.errors.index_get(0)) }
 
     let uses_heap = counters.index_get(CNT_HEAP_USED) != 0
     let uses_word = counters.index_get(CNT_WORD_USED) != 0

@@ -395,8 +395,13 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
         if !arrow {
             report_error_at(st, return_pos, "E0701", "insert `->` before the explicit return type")
         }
-        ret_ty = parse_type(st)
-        record_type_reference_span(st, return_pos, cur_pos(st))
+        if !external && owner == -1 && at_kw(st, "ComptimeClosure") &&
+            token_text(st, name_pos - 2) == "comptime" {
+            advance(st)
+        } else {
+            ret_ty = parse_type(st)
+            record_type_reference_span(st, return_pos, cur_pos(st))
+        }
     }
     let return_end: i64 = cur_pos(st)
     let mut start: i64 = -1
@@ -660,6 +665,10 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
     if signature == 0 {
         return false
     }
+    if comptime_closure_signature(st, signature) {
+        report_error_at(st, name_pos, "E0812", "ComptimeClosure factories require a concrete signature")
+        return false
+    }
     if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
         report_error_at(st, name_pos, "E0200", "duplicate function definition `" + name + "`")
         return false
@@ -684,6 +693,10 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
 }
 
 fn register_signature(st: CompilerState, name_pos: i64, name: String, signature: i64, parameters: i64, args: i64, depth: i64, flags: i64) -> i64 {
+    if comptime_closure_signature(st, signature) &&
+        (!has_decl_flag(flags, 32) || has_decl_flag(flags, DECL_IO) || has_decl_flag(flags, DECL_EFFECTS_OF)) {
+        report_error_at(st, name_pos, "E0812", "ComptimeClosure factories require a stateless @pure comptime function")
+    }
     check_error_manager_decide(st, read_state_cell(st.active_trait), name_pos, flags)
     let effect_param = declared_effect_parameter(st, name_pos, signature)
     ivec_set(signature, SIGNATURE_EFFECT_PARAM, effect_param)
