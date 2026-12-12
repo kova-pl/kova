@@ -2,23 +2,22 @@
 
 import argparse
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
 import re
 import tempfile
 
+from std_visibility import PRIVATE_STD
 from audit_std_core_boundaries import keel_imports, mask_keel_source
-from generate_std_capability_index import import_paths, signatures_in_module
+from generate_std_capability_index import EXPERIMENTAL_PACKAGE, import_paths, signatures_in_module
 
 
 CARD_LIMIT = 450
 SCHEMA_VERSION = 2
 PACKAGE_LINE = re.compile(r"(?m)^package\s+((?:std|x)(?:\.[A-Za-z_]\w*)+)[ \t]*$")
 PRIVATE_NAME = re.compile(r"\b_\w*\b(?!\s*:)")
-# The compiler reserves std.contracts alongside std.internal for trusted sources.
-PRIVATE_CONTRACT = re.compile(r"\bstd\.contracts\b")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
@@ -92,6 +91,7 @@ class Export:
     trait: str = ""
     file: str = ""
     line: int = 1
+    experimental: bool = False
 
 
 def compact(text):
@@ -99,7 +99,7 @@ def compact(text):
 
 
 def public_text(text):
-    return not (PRIVATE_NAME.search(text) or re.search(r"\bstd\.internal\b", text) or PRIVATE_CONTRACT.search(text)
+    return not (PRIVATE_NAME.search(text) or PRIVATE_STD.search(text)
                 or re.search(r'\bextern\s+"C"', text) or "@internal" in text)
 
 
@@ -194,6 +194,7 @@ def scan_exports(source, masked, file=""):
     index = 0
     internal = False
     hidden = False
+    experimental = False
     forbidden = set()
     exports = set()
     owner = trait = ""
@@ -202,6 +203,7 @@ def scan_exports(source, masked, file=""):
         index = match.end()
         if match["attribute"]:
             internal |= match[0] == "@internal"
+            experimental |= match[0] == "@experimental"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
                 end = balanced_end(masked, index + suffix.end() - 1)
@@ -241,7 +243,7 @@ def scan_exports(source, masked, file=""):
                 if owner:
                     signature = signature.removeprefix("pub ").removeprefix("fn ")
                 exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
-                                   source.count("\n", 0, match.start()) + 1))
+                                   source.count("\n", 0, match.start()) + 1, experimental))
                 if masked[end:end + 1] == "{":
                     if kind == "enum":
                         exports.update(enum_variants(source, masked, end, name, file))
@@ -251,6 +253,7 @@ def scan_exports(source, masked, file=""):
                         index += 1
         internal = False
         hidden = False
+        experimental = False
     return exports, forbidden
 
 
@@ -264,11 +267,12 @@ def restricted_bindings(masked):
     return names
 
 
-def scan_std(root):
+def scan_std(root, experimental_modules=None):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     sources, modules = {}, {}
     forbidden = defaultdict(set)
     restricted = {}
+    experimental_packages = set()
     for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
         relative = path.relative_to(root)
         package = ".".join(relative.parts[:2])
@@ -279,6 +283,8 @@ def scan_std(root):
         declared = PACKAGE_LINE.search(masked)
         if not declared or not public_text(declared[1]):
             continue
+        if EXPERIMENTAL_PACKAGE.search(masked):
+            experimental_packages.add(declared[1])
         exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)
         restricted[relative] = restricted_bindings(masked)
@@ -293,11 +299,16 @@ def scan_std(root):
             if e.owner in excluded or e.trait in excluded or e.name in excluded
             or excluded.intersection(re.findall(r"[A-Za-z_]\w*", e.signature))
         })
+        if package in experimental_packages:
+            sources[relative] = (package, {replace(e, experimental=True) for e in exports}, sources[relative][2])
+    if experimental_modules is not None:
+        experimental_modules.update(module for module, path in modules.items()
+                                    if sources[path][0] in experimental_packages)
     return sources, modules
 
 
-def public_modules(root):
-    sources, modules = scan_std(root)
+def public_modules(root, experimental_modules=None):
+    sources, modules = scan_std(root, experimental_modules)
     exports = {}
     canonical = {}
     for module, entry in sorted(modules.items(), key=lambda item: (item[0].count("."), item[0])):
@@ -388,6 +399,7 @@ def result(module, export, members=(), example=None, preferred="", imported=None
     symbol = f"{module}.{name}"
     import_line = f"import {module}.{{{imported or name}}}"
     row = {"symbol": symbol, "kind": export.kind, "module": module, "scope": module.split(".")[0],
+           "stability": "x" if module.startswith("x.") else "experimental" if export.experimental else "stable",
            "file": export.file, "line": export.line}
     if export.kind in {"struct", "enum", "trait"}:
         row["card"], row["_members"], row["_fields"] = type_card(
@@ -421,7 +433,8 @@ def build_rows(root):
     suggestions = defaultdict(set)
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
-    modules = public_modules(root)
+    experimental_modules = set()
+    modules = public_modules(root, experimental_modules)
     declarations = {}
     owners = defaultdict(set)
     entries = sorted({pair for entries in modules.values() for pair in entries})
@@ -447,6 +460,9 @@ def build_rows(root):
         primitive = export.owner in BUILTINS and bool(export.trait)
         if module not in candidates and not primitive:
             continue
+        parent = declarations.get(f"{module}.{export.owner}")
+        if parent and parent[1].experimental:
+            export = replace(export, experimental=True)
         row = result(module, export, imported=export.trait if primitive else export.owner)
         if export.trait and export.owner != export.trait:
             key = f"i:{module}.{export.trait}.{export.owner}".lower()
@@ -473,6 +489,10 @@ def build_rows(root):
             for key in words(member.name):
                 keywords[key].setdefault(symbol, row)
 
+    def module_row(package):
+        return {"symbol": package, "kind": "module", "module": package, "scope": "std",
+                "stability": "experimental" if package in experimental_modules else "stable"}
+
     for module, entries in modules.items():
         paths = sorted({f"{owner}.{e.owner or e.name}" for owner, e in entries} & cards.keys())
         domain_rows = {symbol: cards[symbol] for symbol in paths}
@@ -493,7 +513,7 @@ def build_rows(root):
                 exact[f"{alias}.{member.name.lower()}"].update(exact[key])
         if package in core:
             for key in words(module.removeprefix("std.")):
-                summary[key][package] = {"symbol": package, "kind": "module", "module": package, "scope": "std"}
+                summary[key][package] = module_row(package)
 
     for key, matches in keywords.items():
         for row in matches.values():
@@ -501,7 +521,7 @@ def build_rows(root):
             if package in core:
                 if package not in modules:
                     package = row["module"]
-                summary[key][package] = {"symbol": package, "kind": "module", "module": package, "scope": "std"}
+                summary[key][package] = module_row(package)
 
     for alias, symbol in ALIASES.items():
         if symbol not in cards:

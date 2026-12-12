@@ -20,7 +20,7 @@ def link_source(source, destination):
 def strip_visibility_annotations(text):
     # The portable seed predates these visibility annotations. The current
     # compiler reads the original standard library and enforces them there.
-    return re.sub(r"(?m)^[ \t]*@(?:doc\(hidden\)|internal)[ \t]*\n", "", text)
+    return re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text)
 
 
 def stage_std_source(source, destination):

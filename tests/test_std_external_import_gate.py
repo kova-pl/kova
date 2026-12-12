@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check public std imports and reserved std.contracts from an external consumer."""
+"""Check public std imports and reserved modules from an external consumer."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -10,15 +10,19 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from std_visibility import PRIVATE_STD
+
 IMPORT_TIMEOUT_SECONDS = 180
 PACKAGE = re.compile(
     r"package[ \t\r\n]+(std(?:[ \t\r\n]*\.[ \t\r\n]*[A-Za-z_][A-Za-z_0-9]*)+)"
     r"[ \t]*(?=$|[\r\n;]|//|/\*)",
 )
-HEADER_TRIVIA = re.compile(r"[ \t\r\n;]+|//[^\r\n]*|/\*")
+HEADER_TRIVIA = re.compile(r'@experimental\s*\(\s*reason\s*:\s*"(?:[^"\\]|\\.)*"\s*\)|[ \t\r\n;]+|//[^\r\n]*|/\*')
 BLOCK_COMMENT = re.compile(r"/\*|\*/")
 EXPORT = re.compile(
     r'^pub[ \t]+(?:extern[ \t]+"[^"]+"[ \t]+)?'
@@ -239,9 +243,9 @@ def main():
             symbol = min(exports)
             workspace = consumer / package
             workspace.mkdir()
-            # Keep the reserved contracts in the inventory and check that the
+            # Keep the reserved modules in the inventory and check that the
             # staged compiler enforces the same boundary as the checkout.
-            reserved = package == "std.contracts" or package.startswith("std.contracts.")
+            reserved = bool(PRIVATE_STD.match(package))
             failure = check_import(staged_compiler, workspace, distribution, package, symbol, env, reserved=reserved)
             if failure is not None:
                 return f"FAIL {package}.{{{symbol}}} {failure}", 0, 0

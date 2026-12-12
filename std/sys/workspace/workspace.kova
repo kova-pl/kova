@@ -101,6 +101,9 @@ pub struct BuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
     pub paths: Vec[String], pub capabilities: Vec[String], pub dependencies: Vec[String], pub links_native: String,
     pub deps: Vec[ManifestDependency], pub build_deps: Vec[ManifestDependency], pub dev_deps: Vec[ManifestDependency],
+    pub capability_record: String = "",
+    pub edition: String = "",
+    pub allow_experimental: Vec[String],
     pub lint: Option[ManifestLint] = None,
     pub has_explicit_version: bool = false,
     pub publish: bool = true,
@@ -125,7 +128,7 @@ pub struct ModKovaManifest {
 // A bounded, data-only reader: no lexer/compiler dependency and no evaluation.
 // The temporary flat tree owns its vectors. Typed outputs own separate vectors.
 fn manifest_vec_destroy[T](values: Vec[T]) -> void { values.destroy() }
-pub struct ManifestNode { pub kind: i64, pub text: String, pub offset: i64, pub keys: Vec[String], pub children: Vec[i64], }
+pub struct ManifestNode { pub end: i64 = 0, pub kind: i64, pub text: String, pub offset: i64, pub keys: Vec[String], pub children: Vec[i64], }
 pub struct ManifestReader { pub source: String, pub file: String, pub position: Vec[i64], pub nodes: Vec[ManifestNode], }
 pub fn manifest_reader(source: String, file: String) -> ManifestReader {
     let position = Vec[i64].new(); position.push(0)
@@ -234,9 +237,8 @@ pub fn manifest_value(r: ManifestReader, depth: i64) -> Result[i64, String] {
     if c == 123 || c == 91 {
         let record = c == 123; let close = if record { 125 } else { 93 }
         manifest_advance(r, 1); let id = manifest_node(r, if record { 0 } else { 1 }, "", start)
-        let node = r.nodes.index_get(id)
-        if try manifest_take(r, close) { return Ok(id) }
-        let mut done = false
+        let mut node = r.nodes.index_get(id)
+        let mut done = try manifest_take(r, close)
         while !done {
             if record {
                 let key = try manifest_word(r); let mut i = 0
@@ -250,6 +252,8 @@ pub fn manifest_value(r: ManifestReader, depth: i64) -> Result[i64, String] {
             if try manifest_take(r, close) { done = true }
             else { try manifest_expect(r, 44, ","); if try manifest_take(r, close) { done = true } }
         }
+        node.end = manifest_pos(r)
+        r.nodes.set(id, node)
         return Ok(id)
     }
     if c == 34 { let text = try manifest_string(r); return Ok(manifest_node(r, 2, text, start)) }
@@ -549,10 +553,11 @@ fn manifest_dependencies(r: ManifestReader, id: i64, refs: i64) -> Result[Vec[Ma
 }
 pub fn manifest_new() -> BuildManifest {
     return BuildManifest { name: "", version: "0.1.0", fingerprint: 0, min_keel_version: "0.1.0", paths: Vec[String].new(),
-        capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
+        allow_experimental: Vec[String].new(), capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
         build_deps: Vec[ManifestDependency].new(), dev_deps: Vec[ManifestDependency].new() }
 }
 pub fn build_manifest_destroy(m: BuildManifest) -> void {
+    manifest_vec_destroy(m.allow_experimental)
     manifest_vec_destroy(m.paths); manifest_vec_destroy(m.capabilities); manifest_vec_destroy(m.dependencies)
     if let Some(lint) = m.lint { manifest_lint_destroy(lint) }
     manifest_deps_destroy(m.deps); manifest_deps_destroy(m.build_deps); manifest_deps_destroy(m.dev_deps)
@@ -598,6 +603,80 @@ fn manifest_lint(r: ManifestReader, id: i64) -> Result[ManifestLint, String] {
     return Ok(lint)
 }
 
+fn manifest_experimental_module(text: String) -> bool {
+    if !build_text_starts(text, "std.") && !build_text_starts(text, "x.") { return false }
+    let mut start = 0
+    let mut i = 0
+    while i <= build_text_len(text) {
+        if i == build_text_len(text) || build_text_at(text, i) == 46 {
+            if !manifest_name_valid(manifest_text_slice(text, start, i)) { return false }
+            start = i + 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn manifest_capability_block(r: ManifestReader, node: ManifestNode) -> Result[String, String] {
+    let mut record = "{"
+    let mut i = 0
+    while i < node.keys.len() {
+        let key = node.keys.index_get(i)
+        let child = node.children.index_get(i)
+        let value = r.nodes.index_get(child)
+        if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" + key + "|") {
+            return Err(manifest_error(r, value.offset, "unknown capability " + key))
+        }
+        record = record + key + ": "
+        if value.kind != 4 {
+            let scopes = try manifest_strings(r, child, false, false, false)
+            scopes.destroy()
+            record = record + manifest_text_slice(r.source, value.offset, value.end)
+        } else { record = record + value.text }
+        record = record + ","
+        i += 1
+    }
+    return Ok(record + "}")
+}
+
+// Additional assignments and the reserved table belong to the preceding Mod.
+// Feed them through the same duplicate checks and static values as record fields.
+fn manifest_settings(r: ManifestReader, id: i64) -> Result[void, String] {
+    let mut node = r.nodes.index_get(id)
+    let mut table = false
+    let mut end = manifest_pos(r)
+    try manifest_skip(r)
+    while manifest_at(r, 0) == 91 || manifest_letter(manifest_at(r, 0)) {
+        let start = manifest_pos(r)
+        let header = try manifest_take(r, 91)
+        let key = try manifest_word(r)
+        if header {
+            if table || key != "capabilities" { return Err(manifest_error(r, start, "invalid or duplicate capabilities table")) }
+            try manifest_expect(r, 93, "]")
+        } else if !table && key != "kova_version" && key != "edition" && key != "allow_experimental" {
+            r.position.set(0, start)
+            break
+        }
+        for existing in node.keys {
+            if existing == key { return Err(manifest_error(r, start, "duplicate field " + key)) }
+        }
+        node.keys.push(key)
+        if header {
+            let block = manifest_node(r, 0, "", start)
+            node.children.push(block)
+            node = r.nodes.index_get(block)
+            table = true
+        } else {
+            try manifest_expect(r, 61, "=")
+            node.children.push(try manifest_value(r, 1))
+        }
+        end = manifest_pos(r)
+        try manifest_skip(r)
+    }
+    r.position.set(0, end)
+    return Ok(void)
+}
+
 pub fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildManifest, String] {
     let n = try manifest_require(r, id, 0, "package record"); let mut m = manifest_new()
     m.record_start = n.offset
@@ -609,7 +688,23 @@ pub fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildMa
         if key == "name" { m.name = try manifest_text(r, child) }
         else if key == "version" { m.version = try manifest_version(r, child); m.has_explicit_version = true }
         else if key == "publish" && refs != 0 { m.publish = (try manifest_require(r, child, 4, "boolean literal")).text == "true" }
-        else if key == "kova" { m.min_keel_version = try manifest_version(r, child); has_kova_version = true }
+        else if key == "kova" || key == "kova_version" {
+            if has_kova_version { return Err(manifest_error(r, n.offset, "duplicate kova_version")) }
+            m.min_keel_version = try manifest_version(r, child)
+            has_kova_version = true
+        }
+        else if key == "edition" {
+            m.edition = try manifest_text(r, child)
+            if m.edition != "0.5" && m.edition != "0.5.0" { return Err(manifest_error(r, n.offset, "unsupported edition")) }
+        }
+        else if key == "allow_experimental" {
+            let modules = try manifest_strings(r, child, false, false, false)
+            manifest_vec_destroy(m.allow_experimental)
+            m.allow_experimental = modules
+            for module in modules {
+                if !manifest_experimental_module(module) { return Err(manifest_error(r, n.offset, "invalid experimental module " + module)) }
+            }
+        }
         else if key == "keel" { let version = try manifest_version(r, child)
             if !has_kova_version { m.min_keel_version = version } }
         else if key == "fingerprint" {
@@ -625,6 +720,8 @@ pub fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildMa
         else if key == "links_native" {
             let v = r.nodes.index_get(child)
             if v.kind == 7 { m.links_native = "" } else if v.kind == 8 { m.links_native = v.text } else { m.links_native = try manifest_text(r, child) }
+        } else if key == "capabilities" && r.nodes.index_get(child).kind == 0 {
+            m.capability_record = try manifest_capability_block(r, r.nodes.index_get(child))
         } else if key == "capabilities" {
             let list = try manifest_require(r, child, 1, "capabilities array"); let mut j = 0
             while j < list.children.len() {
@@ -878,6 +975,7 @@ pub fn parse_mod_kova(source: String) -> Result[ModKovaManifest, String] {
         let id = try manifest_value(r, 0)
         if is_mod {
             if out.package.is_some() { return Err(manifest_error(r, manifest_pos(r), "duplicate Mod declaration")) }
+            try manifest_settings(r, id)
             out.package = Some(try manifest_package(r, id, 1))
         } else {
             if out.workspace.is_some() { return Err(manifest_error(r, manifest_pos(r), "duplicate Workspace declaration")) }

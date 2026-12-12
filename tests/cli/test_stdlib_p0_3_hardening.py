@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from test_diag_agent_format import Compiler
+from bundled_sdk import stage_sdk
 
 
 TOKENS = [
@@ -20,8 +21,11 @@ TOKENS = [
 
 @pytest.mark.parametrize("type_name,module,constructor", TOKENS, ids=[token[0] for token in TOKENS])
 @pytest.mark.parametrize("mode,code", [("copy", "E0713"), ("lost", "E0709"), ("moved", "E0208")])
-def test_authorization_token_ownership(tmp_path, type_name, module, constructor, mode, code):
-    kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+def test_authorization_token_ownership(tmp_path, type_name, module, constructor, mode, code, monkeypatch):
+    binary, std, env = stage_sdk(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    kova = Compiler(binary, std)
     if mode == "copy":
         body = ["    let duplicate = token", "    token.destroy()", "    duplicate.destroy()"]
         line, column, expression = 5, 21, "token"

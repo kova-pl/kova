@@ -424,7 +424,7 @@ fn internal_source_file(file: String) -> bool {
     // Import resolution permits a standard library override. Internal access
     // follows canonical compiler distribution paths.
     for dir in ["std", "core", "runtime", "compiler", "rt", "stage1", "x",
-                "tests/conformance", "tests/models", "tests/stage1_conformance", "tests/std_math",
+                "tests/workspace", "tests/conformance", "tests/models", "tests/stage1_conformance", "tests/std_math",
                 "tests/dwu", "tests/issues", "tests/migrated_l3", "tests/fixtures"] {
         if str_starts_with(real, host_path_join(distribution, dir) + "/") { return true }
     }
@@ -443,7 +443,7 @@ fn distribution_annotation_source(file: String) -> bool {
     }
     for distribution in [checkout, host_executable_distribution(executable)] {
         if distribution == "" { continue }
-        for dir in ["std", "core", "runtime"] {
+        for dir in ["std", "core", "runtime", "x"] {
             if str_starts_with(real, host_path_join(distribution, dir) + "/") { return true }
         }
     }
@@ -726,6 +726,7 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     let _attributes = ivec_push(st.module_package_attributes, attributes)
     if distribution_source {
         let _source = ivec_push(st.distribution_source_modules, module)
+        inherit_package_stability(st, project, file, package_name)
     }
     let trusted = from_overlay == 0 && origin != 1 && internal_source_file(file)
     let _trusted = ivec_push(st.internal_source_modules, if trusted { 1 } else { 0 })
@@ -870,6 +871,7 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
         paths: svec_new(), loaded: ivec_new(), starts: starts, project: project,
         path_index: sym_index_new(), source_mappings: mappings,
     }
+    initialize_experimental_policy(st, driver_find_project_root(file))
     let leaf = path_relative(root, file)
     let logical_name = if from_stdin { "stdin" } else { source_module_name(leaf) }
     // A one-package patch only needs the changed package plus the packages it
@@ -929,6 +931,48 @@ fn source_package_header(st: CompilerState, source: String, file: String, requir
         advance(st)
     }
     return name
+}
+
+// A direct import can load only a leaf file. Probe the trusted package
+// entry without importing its declarations or retaining tokens from the probe.
+fn inherit_package_stability(st: CompilerState, project: i64, file: String, owner: String) {
+    if (!str_starts_with(owner, "std.") && !str_starts_with(owner, "x.")) ||
+        sym_index_find(st.experimental_packages, owner) >= 0 { return }
+    let directory = host_path_dirname(file)
+    let base = host_path_join(directory, host_path_basename(directory))
+    for extension in [".kova", ".bmeta"] {
+        let entry = canonical_file(base + extension)
+        if entry == "" { continue }
+        if entry == file || !distribution_annotation_source(entry) ||
+            unsafe { host_source_origin(project, entry) } == 1 { return }
+        host_record_loaded_source(project, entry)
+        if read_state_cell(st.frontend_caching) != 0 {
+            host_frontend_record_dependency(st.frontend, file, entry)
+        }
+        let mut source = host_read_source(entry)
+        if !contains(source, "experimental") { return }
+        let probe = st_new(false)
+        write_state_cell(probe.suppress_diagnostics, 1)
+        if extension == ".bmeta" { source = bmeta_module_source(probe, source, entry, owner, "") }
+        if source_package_header(probe, source, entry, false) != owner { return }
+        set_pos(probe, 0)
+        skip_semis(probe)
+        while consume_kind(probe, TOK_AT) {
+            let annotation = read_annotation(probe)
+            if annotation_name(annotation) != "experimental" { continue }
+            let args = annotation_arguments(probe, annotation)
+            let reason = annotation_argument_named(probe, args, "reason")
+            if ivec_len(args) == 1 && annotation_string_argument(probe, reason) {
+                let text = token_text(probe, ivec_get(reason, 1))
+                if !annotation_blank(text) {
+                    let marker = svec_push(st.experimental_reasons, template_text(text)) + 1
+                    sym_index_insert(st.experimental_packages, owner, marker)
+                }
+            }
+            return
+        }
+        return
+    }
 }
 
 fn load_package_siblings(st: CompilerState, loader: ProgramLoader, root: String) -> bool {
