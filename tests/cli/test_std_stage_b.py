@@ -174,6 +174,23 @@ class StageBSdkTests(unittest.TestCase):
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
 
             generic = root / "std/sdk_generic/sdk_generic.kova"
+            generic_row = records["packages"]["std.sdk_generic"]
+            companion = generation / generic_row["comptime"]
+            original_companion = companion.read_bytes()
+            assert b"\n" in original_companion
+            # Preserve the metadata fingerprint prefix while changing the body.
+            companion.write_bytes(original_companion + b"\n// tampered\n")
+            kova.run(*command)
+            dependencies = depfile.read_text()
+            assert str(generic.resolve()) in dependencies
+            assert str((generation / generic_row["archive"]).resolve()) not in dependencies
+            if not wasm:
+                subprocess.run([output], check=True, capture_output=True, timeout=30)
+            companion.unlink()
+            kova.run(*command)
+            assert str((generation / generic_row["archive"]).resolve()) not in depfile.read_text()
+            companion.write_bytes(original_companion)
+
             generic.write_text(generic.read_text().replace("return 1", "return 2"))
             kova.run(*command)
             dependencies = depfile.read_text()
