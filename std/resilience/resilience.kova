@@ -137,7 +137,7 @@ pub struct CircuitBreaker {
     failure_threshold: i64,
     open_duration_ns: i64,
     admission_id: i64, // Reserved to preserve the value-handle layout.
-    // State, failures, opening time, trip cause, admission task and watermark.
+    // State and a bounded admission table share the breaker-owned backing block.
     words: CacheWordStorage,
 }
 
@@ -147,7 +147,7 @@ impl CircuitBreaker {
             failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
             open_duration_ns: if open_duration_ns > 0 { open_duration_ns } else { 0 },
             admission_id: 0,
-            words: CacheWordStorage.create(10),
+            words: CacheWordStorage.create(40),
         }
     }
 
@@ -177,13 +177,41 @@ impl CircuitBreaker {
     }
 
     fn remember_admission(self) -> void {
-        self.words.store(7, builtin.bitcast[i64](unsafe { keel_task_causal_occurrence_id() }))
-        self.words.store(8, builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
-        self.words.store(9, 1)
+        let tid = builtin.bitcast[i64](unsafe { keel_task_causal_task_id() })
+        let index = self.admission_index(tid)
+        if index >= 0 { self.remove_admission(index) }
+        if self.words.load(7) == 16 { self.remove_admission(0) }
+        let count = self.words.load(7)
+        self.words.store(8 + count * 2, tid)
+        self.words.store(9 + count * 2, builtin.bitcast[i64](unsafe { keel_task_causal_occurrence_id() }))
+        self.words.store(7, count + 1)
+    }
+
+    // Entries are ordered oldest first; refreshing an admission moves it to the end.
+    fn admission_index(self, tid: i64) -> i64 {
+        for i in 0..self.words.load(7) {
+            if self.words.load(8 + i * 2) == tid { return i }
+        }
+        return -1
+    }
+
+    fn remove_admission(self, index: i64) -> void {
+        let count = self.words.load(7)
+        for i in index..(count - 1) {
+            self.words.store(8 + i * 2, self.words.load(10 + i * 2))
+            self.words.store(9 + i * 2, self.words.load(11 + i * 2))
+        }
+        self.words.store(7, count - 1)
+    }
+
+    fn release_admission(self) -> void {
+        let index = self.admission_index(builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
+        if index >= 0 { self.remove_admission(index) }
+        else if self.words.load(7) > 0 { self.remove_admission(0) }
     }
 
     pub fn record_success(self) -> void {
-        self.words.store(9, 0)
+        self.release_admission()
         let state = self.state()
         if state == CircuitState.Open { return }
         if state == CircuitState.HalfOpen {
@@ -191,7 +219,6 @@ impl CircuitBreaker {
             self.words.store(4, 0)
             self.words.store(5, 0)
             self.words.store(6, 0)
-            self.words.store(7, 0)
         }
         self.words.store(0, 0)
         self.words.store(1, 0)
@@ -209,10 +236,10 @@ impl CircuitBreaker {
 
     /// Use a failure observed by the admitting task after admission, or record a new trip cause.
     pub fn record_failure(self, now_ns: i64) -> void {
-        let same_task = self.words.load(9) != 0 &&
-            builtin.bitcast[u64](self.words.load(8)) == unsafe { keel_task_causal_task_id() }
-        let watermark = if same_task { builtin.bitcast[u64](self.words.load(7)) } else { 0 }
-        self.words.store(9, 0)
+        let index = self.admission_index(builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
+        let watermark = if index >= 0 { builtin.bitcast[u64](self.words.load(9 + index * 2)) } else { 0 }
+        if index >= 0 { self.remove_admission(index) }
+        else if self.words.load(7) > 0 { self.remove_admission(0) }
         let cause = current_failure_cause()
         let own_rejection = cause.cause_tag == CAUSE_CIRCUIT_OPEN &&
             current_failure_related_occurrence_id() == builtin.bitcast[u64](self.words.load(3))
@@ -224,7 +251,7 @@ impl CircuitBreaker {
 
     /// Use the admitted operation's captured cause even if other errors intervened.
     pub fn record_failure_with_cause(self, now_ns: i64, cause: FailureCause) -> void {
-        self.words.store(9, 0)
+        self.release_admission()
         self.finish_failure(now_ns, cause)
     }
 
@@ -236,7 +263,7 @@ impl CircuitBreaker {
                 self.words.store(1, failures)
                 if failures < self.failure_threshold { return }
             },
-            CircuitState.HalfOpen => { self.words.store(7, 0) },
+            CircuitState.HalfOpen => {},
         }
         let trip = if cause.occurrence_id == 0 {
             record_failure_cause(CIRCUIT_TRIP_SITE, CAUSE_CIRCUIT_TRIPPED)

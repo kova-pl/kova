@@ -8,7 +8,7 @@ import std.resilience.{
     CAUSE_CIRCUIT_OPEN, CAUSE_CIRCUIT_TRIPPED, CircuitBreaker, CircuitState, RetryPolicy,
     current_failure_cause, current_failure_related_occurrence_id, record_failure_cause, retry_sync, retry_with_budget,
 }
-import std.sync.{Completion}
+import std.sync.{Channel, Completion}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 extern "C" fn keel_coro_yield()
@@ -170,7 +170,8 @@ fn interleave_closed_requests(record_new_cause: bool) {
             assert_msg(trip.site_id == cause.site_id && trip.occurrence_id == cause.occurrence_id,
                 "the trip must retain the failing request's breadcrumb")
         } else {
-            assert(trip.occurrence_id == earlier.occurrence_id)
+            assert(trip.occurrence_id > earlier.occurrence_id)
+            assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
         }
     }).is_ok())
     assert(manager.spawn(move || {
@@ -188,7 +189,7 @@ fn test_closed_requests_keep_trip_cause() {
     interleave_closed_requests(true)
 }
 
-@test("a cleared admission leaves a subsequent failure unadmitted")
+@test("an overlapping success preserves the pre-admission watermark")
 fn test_closed_request_ignores_pre_admission_cause() {
     interleave_closed_requests(false)
 }
@@ -251,6 +252,10 @@ fn test_cross_task_breaker_outcomes() {
     defer admitted.destroy()
     let finished = Completion.create()
     defer finished.destroy()
+    let requests = Channel[i64].create(1)
+    defer requests.destroy()
+    let responses = Channel[i64].create(1)
+    defer responses.destroy()
     let manager = TaskMgr.local(2)
     defer manager.destroy()
     let deadline = monotonic_now_ns() + 5000000000
@@ -264,6 +269,11 @@ fn test_cross_task_breaker_outcomes() {
         }
         admitted.complete()
         assert(finished.wait_until(deadline).is_ok())
+        for i in 0..64 {
+            assert(breaker.allow(i))
+            assert(requests.send(i).is_ok())
+            assert(responses.recv().is_ok())
+        }
         assert_eq(unsafe { keel_task_causal_test_admission_count() }, before)
     }).is_ok())
     assert(manager.spawn(move || {
@@ -274,6 +284,11 @@ fn test_cross_task_breaker_outcomes() {
         failure_breaker.record_failure(1001)
         assert(failure_breaker.trip_cause().occurrence_id == cause.occurrence_id)
         finished.complete()
+        for i in 0..64 {
+            assert(requests.recv().is_ok())
+            breaker.record_success()
+            assert(responses.send(i).is_ok())
+        }
     }).is_ok())
     assert(manager.join(deadline))
 }
