@@ -11,6 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+    void* task;
+    _Atomic size_t claimed;
+} sl_wait_target_t;
+
 /* Kova owns the record and queues. Keep C-owned storage in the same
  * allocation so that the scheduler needs no additional task allocations. */
 typedef struct {
@@ -34,7 +39,7 @@ typedef struct {
     keel_async_slab_t slab;
     keel_wait_op_t wait;
     keel_carrier_wait_node_t node;
-    void* wait_owner;
+    sl_wait_target_t wake_target;
 } sl_task_platform_t;
 
 typedef struct {
@@ -98,7 +103,8 @@ void* kova_sl_task_alloc(size_t bytes) {
     sl_task_platform_t* platform = (void*)((char*)view + offset);
     platform->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     platform->task_local = keel_task_local_retain(*keel_task_local_current());
-    platform->wait_owner = view;
+    platform->wake_target.task = view;
+    atomic_init(&platform->wake_target.claimed, 0);
     keel_async_slab_init(&platform->slab, KEEL_ASYNC_FRAME_LIMIT);
     view->platform = platform;
     view->slab = &platform->slab;
@@ -119,10 +125,19 @@ void kova_sl_task_free(sl_task_view_t* view) {
 
 extern void kova_sl_wait_wake(void* task, int32_t status);
 
-static void sl_wait_noop(keel_wake_target_t* target) { (void)target; }
+static void sl_wait_retain(keel_wake_target_t* target) {
+    sl_wait_target_t* wake = (void*)target;
+    atomic_fetch_add_explicit(&wake->claimed, 1, memory_order_relaxed);
+}
+
+static void sl_wait_release(keel_wake_target_t* target) {
+    sl_wait_target_t* wake = (void*)target;
+    atomic_fetch_sub_explicit(&wake->claimed, 1, memory_order_release);
+}
 
 static void sl_wait_wake(keel_wake_target_t* target) {
-    sl_task_view_t* view = *(void**)target;
+    sl_wait_target_t* wake = (void*)target;
+    sl_task_view_t* view = wake->task;
     keel_wait_gate_lock(&view->wait->gate);
     keel_wait_outcome_t outcome = keel_wait_op_outcome(view->wait);
     keel_wait_gate_unlock(&view->wait->gate);
@@ -130,10 +145,17 @@ static void sl_wait_wake(keel_wake_target_t* target) {
 }
 
 void kova_sl_wait_reset(sl_task_view_t* view) {
-    static const keel_wake_ops_t ops = {sl_wait_noop, sl_wait_noop, sl_wait_wake};
+    static const keel_wake_ops_t ops = {sl_wait_retain, sl_wait_release, sl_wait_wake};
     keel_wait_op_reset(view->wait);
-    view->wait->waker = (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wait_owner, &ops};
+    view->wait->waker = (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wake_target, &ops};
     *view->node = (keel_carrier_wait_node_t){0};
+}
+
+void kova_sl_wait_drain(sl_task_view_t* view) {
+    /* The channel waiter is already unregistered. A claimed wake can still
+     * hold the task and take the scheduler gate until delivery finishes. */
+    while (atomic_load_explicit(&view->platform->wake_target.claimed, memory_order_acquire) != 0)
+        keel_wait_spin_yield();
 }
 
 _Static_assert(sizeof(keel_heartbeat_snapshot_t) == 40, "Kova heartbeat storage");

@@ -45,6 +45,8 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include "keel/runtime/rt_internal.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
@@ -762,6 +764,86 @@ static void pause_millisecond(void) {
     nanosleep(&delay, NULL);
 }
 
+void keel_wait_op_reset(keel_wait_op_t* op);
+
+typedef struct {
+    keel_sl_sched_t* sched;
+    keel_mpmc_chan_t* channel;
+    keel_atomic_i64_t wake_blocked, release_wake, destroying, destroyed;
+} channel_wake_race;
+
+static void ignore_test_wake_ref(keel_wake_target_t* target) { (void)target; }
+
+static void hold_channel_wake(keel_wake_target_t* target) {
+    channel_wake_race* race = (void*)target;
+    keel_atomic_i64_store(&race->wake_blocked, 1, KEEL_MEM_RELEASE);
+    while (!keel_atomic_i64_load(&race->release_wake, KEEL_MEM_ACQUIRE)) pause_millisecond();
+}
+
+static void* close_wake_race_channel(void* arg) {
+    channel_wake_race* race = arg;
+    keel_mpmc_chan_close(race->channel);
+    return NULL;
+}
+
+static void* destroy_wake_race_scheduler(void* arg) {
+    channel_wake_race* race = arg;
+    keel_atomic_i64_store(&race->destroying, 1, KEEL_MEM_RELEASE);
+    keel_sl_sched_destroy(race->sched);
+    keel_atomic_i64_store(&race->destroyed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void test_scheduler_destroy_waits_for_claimed_channel_wake(void) {
+    channel_wake_race race = {0};
+    race.channel = keel_mpmc_chan_create(0);
+    race.sched = keel_sl_sched_create(1, 0);
+    require(race.channel && race.sched, "channel wake race setup failed");
+
+    /* Close claims and retires both receivers before delivering their wakes.
+     * The first receiver holds delivery of the stackless receiver's wake. */
+    static const keel_wake_ops_t ops = {
+        ignore_test_wake_ref, ignore_test_wake_ref, hold_channel_wake};
+    keel_wait_op_t op = {0};
+    keel_wait_op_reset(&op);
+    op.waker = (keel_carrier_waker_t){(keel_wake_target_t*)&race, &ops};
+    keel_carrier_wait_node_t node = {0};
+    keel_wait_status_t status = 0;
+    int64_t received = 0;
+    require(!keel_mpmc_chan_wait_op_arm_recv(race.channel, &op, &node, &received, &status),
+            "wake barrier receiver must register");
+
+    int cleaned = 0;
+    channel_parked_coro* task = malloc(sizeof(*task));
+    require(task != NULL, "channel wake race task allocation failed");
+    *task = (channel_parked_coro){
+        channel_parked_coro_resume, channel_parked_coro_destroy, race.channel, 0, &cleaned};
+    const int64_t suspends = keel_sl_global_stats().suspends;
+    require(keel_sl_sched_spawn(race.sched, coro_entry, task) == KEEL_SPAWN_OK, "wake race spawn");
+    const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (keel_sl_global_stats().suspends == suspends && keel_monotonic_now_ns() < deadline)
+        pause_millisecond();
+    require(keel_sl_global_stats().suspends > suspends, "stackless receiver did not register");
+
+    pthread_t closer, destroyer;
+    require(pthread_create(&closer, NULL, close_wake_race_channel, &race) == 0, "start channel close");
+    while (!keel_atomic_i64_load(&race.wake_blocked, KEEL_MEM_ACQUIRE) && keel_monotonic_now_ns() < deadline)
+        pause_millisecond();
+    require(keel_atomic_i64_load(&race.wake_blocked, KEEL_MEM_ACQUIRE), "channel close did not claim the batch");
+    require(pthread_create(&destroyer, NULL, destroy_wake_race_scheduler, &race) == 0, "start scheduler destroy");
+    while (!keel_atomic_i64_load(&race.destroying, KEEL_MEM_ACQUIRE) && keel_monotonic_now_ns() < deadline)
+        pause_millisecond();
+    require(keel_atomic_i64_load(&race.destroying, KEEL_MEM_ACQUIRE), "scheduler destroy did not start");
+    for (int i = 0; i < 20; ++i) pause_millisecond();
+    require(!keel_atomic_i64_load(&race.destroyed, KEEL_MEM_ACQUIRE),
+            "scheduler destroy must wait for the claimed channel wake");
+    keel_atomic_i64_store(&race.release_wake, 1, KEEL_MEM_RELEASE);
+    require(pthread_join(closer, NULL) == 0, "join channel close");
+    require(pthread_join(destroyer, NULL) == 0, "join scheduler destroy");
+    require(cleaned == 1, "claimed wake teardown must destroy the coroutine once");
+    keel_mpmc_chan_destroy(race.channel);
+}
+
 static void* trigger_cancel(void* token) {
     keel_cancel_trigger(token);
     return NULL;
@@ -1157,6 +1239,7 @@ int main(int argc, char** argv) {
     test_reactor_sleep_results();
     test_ten_thousand_sleeping_tasks();
 #if !defined(_WIN32)
+    test_scheduler_destroy_waits_for_claimed_channel_wake();
     test_reactor_sleep_concurrent_cancel();
     test_reactor_timer_callback_cancels_token();
 #endif

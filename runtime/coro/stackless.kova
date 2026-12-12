@@ -93,6 +93,7 @@ extern "C" fn kova_sl_task_free(task: usize)
 extern "C" fn kova_sl_worker_start(workers: usize, index: usize, entry: SlWorker, arg: usize) -> bool
 extern "C" fn kova_sl_worker_join(workers: usize, index: usize)
 extern "C" fn kova_sl_wait_reset(task: usize)
+extern "C" fn kova_sl_wait_drain(task: usize)
 extern "C" fn kova_sl_perf_suspend()
 extern "C" fn kova_sl_perf_fallback()
 extern "C" fn kova_sl_heartbeat_enter(now: u64, frame: usize, previous: usize)
@@ -281,7 +282,10 @@ fn sl_move_due(sched: usize, now: u64) {
 }
 
 fn sl_complete(sched: usize, task: usize) {
-    unsafe { keel_async_slab_destroy(sl_read[usize](task, T_SLAB)) }
+    unsafe {
+        kova_sl_wait_drain(task)
+        keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
+    }
     atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
     atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
     sl_lock(sched)
@@ -384,6 +388,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
             keel_mpmc_chan_wait_op_cancel_recv(sl_read[i64](task, T_WAIT_CHANNEL),
                 sl_read[usize](task, T_WAIT_OP), sl_read[usize](task, T_WAIT_NODE))
         }
+        kova_sl_wait_drain(task)
         let previous = sl_current()
         let envelope = sl_bind(task)
         sl_drop_handle(task)
