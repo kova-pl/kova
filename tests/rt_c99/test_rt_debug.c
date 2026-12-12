@@ -544,6 +544,22 @@ static void capture_virtual(void* arg) {
 typedef uint8_t wire_v1_t[KEEL_CRASH_PACKET_WIRE_SIZE];
 typedef uint8_t wire_v2_t[KEEL_CRASH_PACKET_V2_WIRE_SIZE];
 
+extern uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle);
+extern uint64_t keel_sim_cap_rng_next_u64(uint64_t chaos_handle);
+
+static void test_sim_rng_transcript(void) {
+    keel_sim_chaos_t chaos;
+    keel_sim_chaos_init(&chaos, 42);
+    const uint64_t handle = (uint64_t)(uintptr_t)&chaos;
+    require(keel_sim_cap_clock_now_ns(handle) == UINT64_C(1000001000), "wrong simulated clock");
+    require(keel_sim_cap_rng_next_u64(handle) == UINT64_C(0xbdd732262feb6e95),
+            "wrong first simulated RNG value");
+    require(keel_sim_cap_rng_next_u64(handle) == UINT64_C(0x28efe333b266f103),
+            "wrong second simulated RNG value");
+    require(keel_sim_chaos_replay_hash(&chaos) == UINT64_C(0x151c13b3369c733d),
+            "simulated RNG changed the fixed-seed transcript");
+}
+
 typedef char wire_v2_size_is_4740[sizeof(wire_v2_t) == 4740 ? 1 : -1];
 
 static void replace_checksum(uint8_t* wire, size_t size) {
@@ -1043,6 +1059,7 @@ int main(int argc, char** argv) {
     test_wire(&virtual_packet);
     test_images_and_v2();
     test_v2_golden_wire();
+    test_sim_rng_transcript();
 #if !defined(_WIN32)
     test_crash_handlers();
     test_competing_crashes();
