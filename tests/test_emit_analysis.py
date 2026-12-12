@@ -530,9 +530,15 @@ def check_project_layout_validation(temp):
     source, = [source for source in report["sources"] if source["package"] == "x.example"]
     assert source["path"] == "x/example.kova" and not source.get("from_bundled"), source
 
-    module.write_text("package x.example\npub struct Window { items: []i64 }\n")
+    module.write_text("""package x.example
+pub struct Window { items: []i64 }
+pub fn leak() -> Window {
+    let items: [2]i64 = [1, 2]
+    return Window { items: items[..] }
+}
+""")
     diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["diagnostics"]
-    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0906", "x/example.kova")]
+    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", "x/example.kova")]
 
 
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:
