@@ -490,14 +490,15 @@ fn read_held(value: Held) -> i64 {
 def check_profile_cli(compiler, work):
     program = """package app.main
 
-pub fn build_batch(items: i64) -> String {
-    let mut text = ""
+struct Item { value: i64 }
+pub fn build_batch(items: i64) -> Option[ref Item] {
+    let mut last: Option[ref Item] = None
     let mut i = 0
     while i < items {
-        text = text + "x"
+        last = Some(new Item { value: i })
         i = i + 1
     }
-    return text
+    return last
 }
 """
     write(work / "mod.kova", 'Mod {name: "app"}\n')
@@ -509,7 +510,7 @@ pub fn build_batch(items: i64) -> String {
     site = manifest["sites"][0]
     site["symbol"] = "app.main.build_batch"
     site["virtual_file"] = "/keel-ws/app/src/main.kova"
-    site["line"] = 7
+    site["line"] = 8
 
     def write_profile(build_id, site_id):
         write(profile_path, json.dumps({
