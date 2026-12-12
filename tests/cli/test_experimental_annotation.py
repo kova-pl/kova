@@ -140,3 +140,12 @@ def test_direct_submodule_inherits_package_stability(consumer, sdk):
     finally:
         leaf.unlink(missing_ok=True)
         meta.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("command", ["check", "lint"])
+@pytest.mark.parametrize("reason", ['"migration" + "pending"', '"  "', '""', '42'])
+def test_malformed_allow_cannot_acknowledge_experimental(consumer, command, reason):
+    _, run = consumer
+    items = run(CALL.format(f"@allow(experimental, reason: {reason})\n"), command)
+    assert {"W0113", "W1205"} <= set(codes(items)), items
+    assert all(item.get("ack_status") != "acked_inline" for item in items)
