@@ -255,3 +255,13 @@ fn main() {
 fn f(items: Vec[Ticket]) { let copy = items.METHOD() }
 """.replace("METHOD", method))
                 self.assertIn("E0713", self.diagnostic_codes(source))
+
+    def test_nested_element_move_is_rejected(self):
+        source = self.source("nested.kova", self.RESOURCE + """
+fn f() {
+    let items: [1]Pair = [Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }]
+    let t = move items[0].first
+    t.destroy()
+}
+""")
+        self.assertIn("E0713", self.diagnostic_codes(source))
