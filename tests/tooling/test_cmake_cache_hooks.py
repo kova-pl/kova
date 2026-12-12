@@ -274,8 +274,9 @@ class CMakeCacheHooksTests(unittest.TestCase):
         for archive in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
             with self.subTest(archive=archive):
                 query = self.command("ninja", "-C", build, "-t", "query", archive).stdout
-                for leaf in ("keel_rt_arch.o", "keel_rt_atomic.o"):
-                    self.assertIn(f"\n    {leaf}\n", query)
+                self.assertIn("\n    keel_rt_arch.o\n", query)
+                # KOV-1432 lowers atomics inline in LLVM.
+                self.assertNotIn("keel_rt_atomic.o", query)
 
     @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
     def test_windows_stage1_link_commands_expand_crt(self):
