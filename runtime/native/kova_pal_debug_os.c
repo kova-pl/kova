@@ -9,12 +9,16 @@
 #endif
 
 #include "keel/runtime/rt_os_crypto.h"
+#include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
 #include <inttypes.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -438,3 +442,587 @@ bool kova_pal_bcrypt_random(uint8_t* out, size_t len) {
     return true;
 }
 #endif
+
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#elif defined(__linux__)
+#include <link.h>
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+extern const unsigned char __ehdr_start[];
+#endif
+
+/* Records become immutable after the release publication of their slot. */
+static struct {
+    atomic_bool ready;
+    keel_debug_image_record_t record;
+} debug_images[KEEL_CRASH_MAX_IMAGES];
+static atomic_uint debug_image_next;
+
+uint32_t kova_pal_debug_image_reserve(void) {
+    unsigned next = atomic_load_explicit(&debug_image_next, memory_order_relaxed);
+    while (next < KEEL_CRASH_MAX_IMAGES &&
+           !atomic_compare_exchange_weak_explicit(&debug_image_next, &next, next + 1,
+                                                   memory_order_relaxed, memory_order_relaxed)) {}
+    return next;
+}
+
+keel_debug_image_record_t* kova_pal_debug_image_slot(uint32_t slot) {
+    return &debug_images[slot].record;
+}
+
+void kova_pal_debug_image_commit(uint32_t slot) {
+    atomic_store_explicit(&debug_images[slot].ready, true, memory_order_release);
+}
+
+const keel_debug_image_record_t* kova_pal_debug_image_record(uint32_t slot) {
+    return atomic_load_explicit(&debug_images[slot].ready, memory_order_acquire)
+        ? &debug_images[slot].record : NULL;
+}
+
+/* Leave room for runtime/manual registrations after loader discovery. */
+#define KEEL_DEBUG_DISCOVERY_IMAGES (KEEL_CRASH_MAX_IMAGES - 8)
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT) && (defined(__APPLE__) || defined(__linux__))
+static const char* discovery_image_name(const char* path) {
+    /* Keep a usable symbol-store name even if a long worktree path does
+     * not fit in the frozen record. */
+    if (strlen(path) < KEEL_DEBUG_IMAGE_NAME_SIZE) return path;
+    const char* basename = strrchr(path, '/');
+    return basename && basename[1] ? basename + 1 : path;
+}
+#endif
+
+#if defined(__APPLE__) || defined(__linux__)
+static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
+    static const char digits[] = "0123456789abcdef";
+    if (size == 0) return;
+    size_t used = 0;
+    for (size_t index = 0; index < count && used + 2 < size; ++index) {
+        out[used++] = digits[bytes[index] >> 4];
+        out[used++] = digits[bytes[index] & 0x0f];
+    }
+    out[used] = '\0';
+}
+
+/* Use the same ELF range checks in the Linux loader and the native C tests. */
+typedef struct {
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t filesz;
+    uint64_t memsz;
+} elf_file_mapping_t;
+
+static bool elf_file_range_vaddr(const elf_file_mapping_t* load, uint64_t offset,
+                                 uint64_t size, uint64_t* vaddr) {
+    if (offset < load->offset || load->filesz > load->memsz ||
+        load->filesz > UINT64_MAX - load->offset || load->filesz > UINT64_MAX - load->vaddr)
+        return false;
+
+    const uint64_t delta = offset - load->offset;
+    if (delta > load->filesz || size > load->filesz - delta) return false;
+    *vaddr = load->vaddr + delta;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_t* note,
+                                       const elf_file_mapping_t* load, bool readable) {
+    uint64_t vaddr;
+    if (!readable || !note->filesz || note->filesz > note->memsz ||
+        !elf_file_range_vaddr(load, note->offset, note->filesz, &vaddr) || vaddr != note->vaddr ||
+        vaddr > UINTPTR_MAX - slide)
+        return NULL;
+
+    if (load->memsz > UINT64_MAX - load->vaddr ||
+        note->memsz > load->memsz - (vaddr - load->vaddr))
+        return NULL;
+
+    const uintptr_t address = slide + (uintptr_t)vaddr;
+    if (note->memsz > UINTPTR_MAX - address) return NULL;
+    return (const uint8_t*)address;
+}
+
+__attribute__((visibility("hidden")))
+bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t phnum, size_t phent,
+                                  const elf_file_mapping_t* load, uintptr_t* slide) {
+    if (!phnum || !phent || phnum > SIZE_MAX / phent) return false;
+
+    uint64_t vaddr;
+    if (!elf_file_range_vaddr(load, phoff, phnum * phent, &vaddr) || vaddr > phdr_addr)
+        return false;
+
+    *slide = phdr_addr - (uintptr_t)vaddr;
+    return true;
+}
+
+static bool elf_note_aligned_end(size_t start, uint32_t length, size_t alignment,
+                                 size_t remaining, size_t* end) {
+    if (length > remaining - start) return false;
+    const size_t unaligned_end = start + length;
+    const size_t padding = (alignment - unaligned_end % alignment) % alignment;
+    if (padding > remaining - unaligned_end) return false;
+    *end = unaligned_end + padding;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+void keel_debug_elf_note_build_id(const uint8_t* note, size_t remaining, uint64_t segment_align,
+                                  char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]) {
+    if (segment_align != 0 && segment_align != 1 && segment_align != 4 && segment_align != 8)
+        return;
+    const size_t alignment = segment_align == 8 ? 8 : 4;
+    const uint32_t gnu_build_id = 3; /* NT_GNU_BUILD_ID */
+
+    /* ELF note headers contain three native-endian words in both ELF classes. */
+    uint32_t header[3];
+    while (remaining >= sizeof(header)) {
+        memcpy(header, note, sizeof(header));
+        const uint32_t namesz = header[0], descsz = header[1], type = header[2];
+        size_t desc, next;
+        /* Both offsets are aligned relative to the start of this note. */
+        if (!elf_note_aligned_end(sizeof(header), namesz, alignment, remaining, &desc) ||
+            !elf_note_aligned_end(desc, descsz, alignment, remaining, &next))
+            break;
+        if (type == gnu_build_id && namesz == 4 && memcmp(note + sizeof(header), "GNU", 4) == 0 &&
+            descsz <= (KEEL_DEBUG_IMAGE_BUILD_ID_SIZE - 1) / 2)
+            hex_bytes(build_id, KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, note + desc, descsz);
+        note += next;
+        remaining -= next;
+    }
+}
+
+#endif
+
+#if defined(__APPLE__)
+static void scan_macho_image(const struct mach_header* header, const char* path, uint32_t flags) {
+    if (!header) return;
+    const bool is64 = header->magic == MH_MAGIC_64;
+    const size_t command_bytes = is64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header);
+    const uint8_t* base = (const uint8_t*)header;
+    uint64_t text_vmaddr = 0;
+    uint64_t high = 0;
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    const uint32_t count = header->ncmds;
+    const uint8_t* cursor = base + command_bytes;
+    for (uint32_t index = 0; index < count; ++index) {
+        const struct load_command* command = (const struct load_command*)cursor;
+        if (!command->cmdsize) break;
+        if (is64 && command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* segment = (const struct segment_command_64*)command;
+            if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0)
+                text_vmaddr = segment->vmaddr;
+            if (segment->vmaddr + segment->vmsize > high) high = segment->vmaddr + segment->vmsize;
+        } else if (!is64 && command->cmd == LC_SEGMENT) {
+            const struct segment_command* segment = (const struct segment_command*)command;
+            if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0)
+                text_vmaddr = segment->vmaddr;
+            if (segment->vmaddr + segment->vmsize > high) high = segment->vmaddr + segment->vmsize;
+        } else if (command->cmd == LC_UUID) {
+            const struct uuid_command* uuid = (const struct uuid_command*)command;
+            hex_bytes(build_id, sizeof(build_id), uuid->uuid, sizeof(uuid->uuid));
+        }
+        cursor += command->cmdsize;
+    }
+    const uintptr_t runtime_base = (uintptr_t)header;
+    const uint64_t slide = text_vmaddr < runtime_base ? runtime_base - text_vmaddr : 0;
+    const uint64_t size = high > text_vmaddr ? high - text_vmaddr : 0;
+    const char* name = path && *path ? path : "<image>";
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    name = discovery_image_name(name);
+#endif
+    (void)kova_debug_publish_image(name, runtime_base, size, slide, build_id, flags);
+}
+
+static void discover_images(void) {
+    uint32_t count = _dyld_image_count();
+    if (count > KEEL_DEBUG_DISCOVERY_IMAGES) count = KEEL_DEBUG_DISCOVERY_IMAGES;
+    for (uint32_t index = 0; index < count; ++index) {
+        scan_macho_image(_dyld_get_image_header(index), _dyld_get_image_name(index),
+                         index == 0 ? KEEL_DEBUG_IMAGE_MAIN : 0);
+    }
+}
+#elif defined(__linux__)
+static elf_file_mapping_t elf_file_mapping(const ElfW(Phdr)* header) {
+    return (elf_file_mapping_t){header->p_offset, header->p_vaddr,
+                                header->p_filesz, header->p_memsz};
+}
+
+static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t slide,
+                              const char* name, bool main) {
+    uint64_t low = UINT64_MAX;
+    uint64_t high = 0;
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    for (size_t index = 0; index < phnum; ++index) {
+        const ElfW(Phdr)* header = &phdr[index];
+        if (header->p_type == PT_LOAD) {
+            const uint64_t start = slide + header->p_vaddr;
+            const uint64_t end = start + header->p_memsz;
+            if (start < low) low = start;
+            if (end > high) high = end;
+        } else if (header->p_type == PT_NOTE) {
+            const elf_file_mapping_t note_mapping = elf_file_mapping(header);
+            const uint8_t* note = NULL;
+            for (size_t load_index = 0; load_index < phnum; ++load_index) {
+                const ElfW(Phdr)* segment = &phdr[load_index];
+                if (segment->p_type != PT_LOAD) continue;
+                const elf_file_mapping_t load = elf_file_mapping(segment);
+                note = keel_debug_elf_note_data(slide, &note_mapping, &load,
+                                                (segment->p_flags & PF_R) != 0);
+                if (note) break;
+            }
+            if (note) keel_debug_elf_note_build_id(note, header->p_filesz, header->p_align, build_id);
+        }
+    }
+    if (low == UINT64_MAX || high <= low) return false;
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    char path[PATH_MAX];
+#else
+    char path[KEEL_DEBUG_IMAGE_NAME_SIZE];
+#endif
+    if (main) {
+        const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (length > 0) {
+            path[length] = '\0';
+            name = path;
+        } else {
+            name = "<main>";
+        }
+    }
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    name = discovery_image_name(name);
+#endif
+    return kova_debug_publish_image(name, low, high - low, slide, build_id,
+                         main ? KEEL_DEBUG_IMAGE_MAIN : 0) != 0;
+}
+
+typedef struct {
+    const ElfW(Phdr)* main_phdr;
+    uint32_t count;
+    bool main_registered;
+} elf_discovery_t;
+
+static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data) {
+    (void)info_size;
+    elf_discovery_t* discovery = data;
+    const bool main = !info->dlpi_name || !*info->dlpi_name;
+    /* musl can report the executable with a nonempty name. Let the auxv
+     * fallback register it once with the main-image flag. */
+    if (!main && info->dlpi_phdr == discovery->main_phdr) return 0;
+    const uint32_t limit = KEEL_DEBUG_DISCOVERY_IMAGES - (!main && !discovery->main_registered);
+    if (discovery->count >= limit) return 1;
+    if (publish_elf_image(info->dlpi_phdr, info->dlpi_phnum, info->dlpi_addr, info->dlpi_name, main)) {
+        ++discovery->count;
+        discovery->main_registered |= main;
+    }
+    return 0;
+}
+
+static void discover_images(void) {
+    const uintptr_t phdr_addr = getauxval(AT_PHDR);
+    const ElfW(Phdr)* phdr = (const ElfW(Phdr)*)phdr_addr;
+    elf_discovery_t discovery = { .main_phdr = phdr };
+    (void)dl_iterate_phdr(discover_phdr, &discovery);
+    if (discovery.main_registered || !phdr || getauxval(AT_PHENT) != sizeof(*phdr)) return;
+
+    const size_t phnum = getauxval(AT_PHNUM);
+    if (phnum > (UINTPTR_MAX - phdr_addr) / sizeof(*phdr)) return;
+    for (size_t index = 0; index < phnum; ++index) {
+        if (phdr[index].p_type != PT_PHDR || phdr[index].p_vaddr > phdr_addr) continue;
+        (void)publish_elf_image(phdr, phnum, phdr_addr - phdr[index].p_vaddr, NULL, true);
+        return;
+    }
+
+    /* Without PT_PHDR, the table and the ELF header can have different
+     * file-to-memory translations. Use the load that maps the whole table. */
+    const ElfW(Ehdr)* ehdr = (const ElfW(Ehdr)*)__ehdr_start;
+    for (size_t index = 0; index < phnum; ++index) {
+        if (phdr[index].p_type != PT_LOAD) continue;
+        const elf_file_mapping_t load = elf_file_mapping(&phdr[index]);
+        uintptr_t slide;
+        if (!keel_debug_elf_phdr_load_bias(phdr_addr, ehdr->e_phoff, phnum, sizeof(*phdr),
+                                          &load, &slide))
+            continue;
+        (void)publish_elf_image(phdr, phnum, slide, NULL, true);
+        return;
+    }
+}
+#elif defined(_WIN32)
+static INIT_ONCE image_discovery_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK discover_images(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once;
+    (void)arg;
+    (void)context;
+    const HMODULE module = GetModuleHandleW(NULL);
+    if (!module) return TRUE;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)module;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return TRUE;
+    const IMAGE_NT_HEADERS* pe = (const IMAGE_NT_HEADERS*)((const uint8_t*)dos + dos->e_lfanew);
+    if (pe->Signature != IMAGE_NT_SIGNATURE || !pe->OptionalHeader.SizeOfImage) return TRUE;
+
+    char path[MAX_PATH];
+    const DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
+    const char* name = "<main>";
+    if (length > 0 && length < MAX_PATH) {
+        name = path;
+        if (length >= KEEL_DEBUG_IMAGE_NAME_SIZE) {
+            const char* basename = strrchr(path, '\\');
+            if (basename && basename[1]) name = basename + 1;
+        }
+    }
+    (void)kova_debug_publish_image(name, (uintptr_t)module, pe->OptionalHeader.SizeOfImage, 0, NULL,
+                        KEEL_DEBUG_IMAGE_MAIN);
+    return TRUE;
+}
+#else
+static void discover_images(void) {}
+#endif
+
+#if !defined(_WIN32)
+static pthread_once_t image_discovery_once = PTHREAD_ONCE_INIT;
+#endif
+
+void kova_pal_debug_discover_images(void) {
+#if defined(_WIN32)
+    (void)InitOnceExecuteOnce(&image_discovery_once, discover_images, NULL, NULL);
+#else
+    (void)pthread_once(&image_discovery_once, discover_images);
+#endif
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) {
+    kova_pal_debug_discover_images();
+}
+#endif
+
+
+#if defined(__GNUC__) && !defined(_WIN32)
+typedef struct { uintptr_t previous, return_pc; } debug_frame_t;
+
+static bool in_stack(uintptr_t frame, uintptr_t low, uintptr_t high) {
+    return frame >= low && frame <= high && high - frame >= sizeof(debug_frame_t) &&
+           frame % _Alignof(debug_frame_t) == 0;
+}
+
+uint64_t kova_pal_debug_report_pc(uintptr_t pc) {
+#if defined(__arm64e__)
+    return (uintptr_t)__builtin_ptrauth_strip((void*)pc, 0);
+#else
+    return pc;
+#endif
+}
+
+bool kova_pal_debug_read_frame(void* buffer, uintptr_t frame, uintptr_t low, uintptr_t high) {
+    debug_frame_t* out = buffer;
+    if (high && !in_stack(frame, low, high)) return false;
+#if defined(__linux__)
+    if (!high) {
+        /* Native Linux stack queries can allocate (especially for main).
+         * A kernel copy stops at unreadable memory without faulting here. */
+        struct iovec local = {out, sizeof(*out)};
+        struct iovec remote = {(void*)frame, sizeof(*out)};
+        return syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL) ==
+               (ssize_t)sizeof(*out);
+    }
+#else
+    if (!high) return false;
+#endif
+    memcpy(out, (const void*)frame, sizeof(*out));
+    return true;
+}
+
+#else
+uint64_t kova_pal_debug_report_pc(uintptr_t pc) { return pc; }
+bool kova_pal_debug_read_frame(void* buffer, uintptr_t frame, uintptr_t low, uintptr_t high) {
+    (void)buffer; (void)frame; (void)low; (void)high;
+    return false;
+}
+#endif
+
+uint64_t kova_pal_debug_thread_id(void) {
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    if (pthread_threadid_np(NULL, &tid) == 0) return tid;
+#elif defined(__linux__)
+    return (uint64_t)syscall(SYS_gettid);
+#endif
+#if !defined(__linux__)
+    keel_os_thread_id_t native = keel_os_thread_id();
+    uint64_t raw = 0;
+    _Static_assert(sizeof(native) <= sizeof(raw), "unsupported thread ID width");
+    memcpy(&raw, &native, sizeof(native));
+    return raw;
+#endif
+}
+
+#if defined(__GNUC__) && !defined(_WIN32)
+bool kova_pal_debug_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* high) {
+    keel_machine_ctx_t stack;
+    stack.stack_bytes = 0;
+#if defined(__APPLE__)
+    pthread_t self = pthread_self();
+    *high = (uintptr_t)pthread_get_stackaddr_np(self);
+    *low = *high - pthread_get_stacksize_np(self);
+    /* The original pthread stack stays the same when a virtual stack runs.
+     * Avoid even touching runtime TLS on a cold native thread. */
+    if (!in_stack(frame, *low, *high)) keel_carrier_copy_stack_bounds(&stack);
+#elif defined(__linux__)
+    /* The statically linked Linux runtime has loader-initialized TLS. */
+    keel_carrier_copy_stack_bounds(&stack);
+#endif
+    (void)frame;
+    if (!stack.stack_bytes) return false;
+    *low = (uintptr_t)stack.stack_bottom;
+    *high = *low + stack.stack_bytes;
+    return true;
+}
+#endif
+
+#if !defined(_WIN32)
+static bool start_symbolizer(char* const argv[], const int fds[2], pid_t* pid) {
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return false;
+    int err = posix_spawn_file_actions_addclose(&actions, fds[0]);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    if (!err && fds[1] != STDOUT_FILENO) err = posix_spawn_file_actions_addclose(&actions, fds[1]);
+    if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+#if defined(__APPLE__)
+    char** env = *_NSGetEnviron();
+#else
+    char** env = environ;
+#endif
+    if (!err) err = posix_spawnp(pid, argv[0], &actions, NULL, argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    return err == 0;
+}
+
+static bool read_symbolizer(char* const argv[], char* result, size_t size) {
+    int fds[2];
+    if (pipe(fds)) return false;
+
+    pid_t pid;
+    bool started = fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+                   fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0 &&
+                   start_symbolizer(argv, fds, &pid);
+    close(fds[1]);
+    if (!started) {
+        close(fds[0]);
+        return false;
+    }
+
+    size_t used = 0;
+    char chunk[256];
+    ssize_t n;
+    do {
+        n = read(fds[0], chunk, sizeof(chunk));
+        if (n > 0) {
+            size_t space = size - 1 - used;
+            size_t copied = (size_t)n < space ? (size_t)n : space;
+            memcpy(result + used, chunk, copied);
+            used += copied;
+        }
+    } while (n > 0 || (n < 0 && errno == EINTR));
+    close(fds[0]);
+
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (n < 0 || waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+
+    while (used && (result[used - 1] == '\n' || result[used - 1] == '\r')) --used;
+    result[used] = '\0';
+    return used && strncmp(result, "??", 2) != 0 && strncmp(result, "0x", 2) != 0;
+}
+
+bool kova_pal_debug_offline(const char* path, uint64_t base, uint64_t pc, char* out, size_t size) {
+    /* Return addresses refer to the instruction after the call. Resolve a
+     * byte inside the call so DWARF can report the call site. */
+    uint64_t address = pc > base ? pc - 1 : pc;
+    char addr[2 + 16 + 1];
+#if defined(__APPLE__)
+#if defined(__aarch64__)
+    char arch[] = "arm64";
+#else
+    char arch[] = "x86_64";
+#endif
+    char load[sizeof(addr)];
+    snprintf(load, sizeof(load), "0x%" PRIx64, base);
+    snprintf(addr, sizeof(addr), "0x%" PRIx64, address);
+    char* argv[] = {"atos", "-arch", arch, "-o", (char*)path, "-l", load, addr, NULL};
+#else
+    snprintf(addr, sizeof(addr), "0x%" PRIx64, address - base);
+    char* argv[] = {"llvm-symbolizer", "--relative-address", "--no-inlines", "--pretty-print",
+                    "--obj", (char*)path, addr, NULL};
+#endif
+    return read_symbolizer(argv, out, size);
+}
+#endif
+
+
+#if defined(_WIN32)
+bool kova_pal_debug_offline(const char* path, uint64_t base, uint64_t pc, char* out, size_t size) {
+    (void)path; (void)base; (void)pc; (void)out; (void)size;
+    return false;
+}
+#endif
+
+bool kova_pal_debug_live(uint64_t pc, uintptr_t addresses[3]) {
+#if defined(_WIN32)
+    (void)pc;
+    (void)addresses;
+    return false;
+#else
+    Dl_info info;
+    if (pc > UINTPTR_MAX || !dladdr((void*)(uintptr_t)pc, &info)) return false;
+    addresses[0] = (uintptr_t)info.dli_fname;
+    addresses[1] = (uintptr_t)info.dli_sname;
+    addresses[2] = (uintptr_t)info.dli_fbase;
+    return true;
+#endif
+}
+
+uint32_t kova_pal_debug_symbol_flags(void) {
+#if defined(_WIN32)
+    return 1;
+#elif defined(__linux__)
+    kova_pal_debug_discover_images();
+    return 2;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__linux__)
+#include "keel/runtime/rt_obs_stub.h"
+#pragma weak keel_obs_record_global_invariant_fatal
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
+                                  uint64_t chaos_seed, uint64_t transcript_hash,
+                                  uint64_t lhs_val, uint64_t rhs_val) {
+#if defined(__linux__)
+    if (keel_obs_record_global_invariant_fatal) {
+        keel_obs_record_global_invariant_fatal(site_id, build_id_fold32, chaos_seed,
+                                              transcript_hash, lhs_val, rhs_val);
+    }
+#else
+    (void)site_id;
+    (void)build_id_fold32;
+    (void)chaos_seed;
+    (void)transcript_hash;
+    (void)lhs_val;
+    (void)rhs_val;
+#endif
+}
