@@ -3004,6 +3004,26 @@ set_tests_properties(kova_direct_x86_64_pir_diff kova_direct_x86_64_smoke PROPER
     TIMEOUT 600
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR}")
 
+foreach(_suite IN ITEMS
+    std_stage_b
+    comptime_pir_vm_kov1488
+    hir_facts_7d_bmeta_kov1442
+    compiler_and_lint_memory_budget
+    tls_sanitizers_freestanding_kov1433
+    contract_ensures_and_comptime_hof
+    progressive_lint_phase2_cfg
+    pir_scc_e0912_and_sema_json
+    llvm_zero_ll_bootstrap)
+    add_test(NAME kova_${_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
+    set_tests_properties(kova_${_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+        TIMEOUT 300)
+endforeach()
+set_tests_properties(kova_progressive_lint_phase2_cfg kova_llvm_zero_ll_bootstrap
+    PROPERTIES TIMEOUT 1200)
+
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
     add_test(NAME kova_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test

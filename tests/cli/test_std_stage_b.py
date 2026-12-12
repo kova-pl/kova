@@ -1,6 +1,7 @@
 """Check SDK packaging and native/Wasm output isolation."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from test_diag_agent_format import Compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from precompile_std import SDK_ABI, publish, write_archive
+from precompile_std import SDK_ABI, publish, seal_generation, write_archive
 
 
 def sdk_tool(key, fallback):
@@ -97,16 +98,23 @@ class StageBSdkTests(unittest.TestCase):
                 assert all(item.isfile() and item.mtime == 0 for item in package.getmembers())
                 assert len(package.extractfile("index/std_capability_index.json").read()) <= 550
                 assert b"JsonCursor.expect_eof" in package.extractfile("index/std/std.json.txt").read()
-                records = json.load(package.extractfile(f"{cache}/packages.json"))
+                manifest = package.extractfile(f"{cache}/packages.json").read()
+                records = json.loads(manifest)
+                generation = f"{cache}/generations/{hashlib.sha256(manifest).hexdigest()}"
+                assert package.extractfile(f"{generation}/packages.json").read() == manifest
                 assert records["target"] == triple
                 assert records["abi"] == SDK_ABI
                 assert {"std.archive.tar", "std.http", "std.decimal"} <= records["packages"].keys()
                 for name, row in records["packages"].items():
-                    metadata = json.load(package.extractfile(f"{cache}/{row['bmeta']}"))
+                    metadata = json.load(package.extractfile(f"{generation}/{row['bmeta']}"))
                     assert metadata["version"] in (1, 2) and metadata["fingerprint"]
-                    assert package.extractfile(f"{cache}/{row['archive']}").read(8) == b"!<arch>\n", name
+                    archive_bytes = package.extractfile(f"{generation}/{row['archive']}").read()
+                    assert archive_bytes.startswith(b"!<arch>\n"), name
+                    assert hashlib.sha256(archive_bytes).hexdigest() == row["archive_sha256"], name
                     if "comptime" in row:
-                        assert package.getmember(f"{cache}/{row['comptime']}").size > 0
+                        companion = package.extractfile(f"{generation}/{row['comptime']}").read()
+                        assert companion
+                        assert hashlib.sha256(companion).hexdigest() == row["comptime_sha256"], name
 
     def test_consumer_links_precompiled_sdk(self):
         for target in (native_sdk_target(), "wasm32-unknown-unknown"):
@@ -117,7 +125,8 @@ class StageBSdkTests(unittest.TestCase):
         kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(strict=True), root)
         packages = {
             "sdk_ready": "pub fn answer() -> i64 { return 41 }\n",
-            "sdk_generic": "pub fn identity[T](value: T) -> T { return value }\n"
+            "sdk_generic": "pub comptime fn width(value: i64) -> i64 { return value }\n"
+                           "pub fn identity[T](value: T) -> T { return value }\n"
                            "pub fn one() -> i64 { return 1 }\n",
             "sdk_uncached": "pub fn zero() -> i64 { return 0 }\n",
         }
@@ -129,16 +138,19 @@ class StageBSdkTests(unittest.TestCase):
             module = root / "std" / name
             module.mkdir(parents=True)
             (module / f"{name}.kova").write_text(f"package std.{name}\n{body}")
-        result = subprocess.run([
+        precompile = [
             sys.executable, "-B", ROOT / "scripts/precompile_std.py", "--root", root, "--out", root,
             "--target", target, "--kova", kova.executable,
             "--ar", sdk_tool("KEEL_WASM_AR", "ar"), "--clang", sdk_tool("KEEL_WASM_CLANG", "clang"),
             "--package", "std.sdk_ready", "--package", "std.sdk_generic",
-        ], capture_output=True, timeout=90)
+        ]
+        result = subprocess.run(precompile, capture_output=True, timeout=90)
         assert result.returncode == 0, result.stderr.decode()
         cache = root / "std/cache" / target
         manifest = cache / "packages.json"
-        records = json.loads(manifest.read_text())
+        manifest_bytes = manifest.read_bytes()
+        records = json.loads(manifest_bytes)
+        generation = cache / "generations" / hashlib.sha256(manifest_bytes).hexdigest()
         ready = root / "std/sdk_ready/sdk_ready.kova"
         fallback_source = ready.read_text()
         ready.unlink()
@@ -155,7 +167,8 @@ class StageBSdkTests(unittest.TestCase):
             kova.run(*command)
             dependencies = depfile.read_text()
             for name, row in records["packages"].items():
-                assert row["bmeta"] in dependencies and row["archive"] in dependencies, name
+                assert str((generation / row["bmeta"]).resolve()) in dependencies, name
+                assert str((generation / row["archive"]).resolve()) in dependencies, name
             assert "sdk_generic.kova" in dependencies and "sdk_uncached.kova" in dependencies
             assert "sdk_ready.kova" not in dependencies
             if wasm:
@@ -164,6 +177,23 @@ class StageBSdkTests(unittest.TestCase):
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
 
             generic = root / "std/sdk_generic/sdk_generic.kova"
+            generic_row = records["packages"]["std.sdk_generic"]
+            companion = generation / generic_row["comptime"]
+            original_companion = companion.read_bytes()
+            assert b"\n" in original_companion
+            # Preserve the metadata fingerprint prefix while changing the body.
+            companion.write_bytes(original_companion + b"\n// tampered\n")
+            kova.run(*command)
+            dependencies = depfile.read_text()
+            assert str(generic.resolve()) in dependencies
+            assert str((generation / generic_row["archive"]).resolve()) not in dependencies
+            if not wasm:
+                subprocess.run([output], check=True, capture_output=True, timeout=30)
+            companion.unlink()
+            kova.run(*command)
+            assert str((generation / generic_row["archive"]).resolve()) not in depfile.read_text()
+            companion.write_bytes(original_companion)
+
             generic.write_text(generic.read_text().replace("return 1", "return 2"))
             kova.run(*command)
             dependencies = depfile.read_text()
@@ -173,10 +203,42 @@ class StageBSdkTests(unittest.TestCase):
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 1
 
-            ready.write_text(fallback_source)
+            # A linker holding the paths from the first build can still open
+            # exactly the bytes it validated after another SDK is published.
+            row = records["packages"]["std.sdk_ready"]
+            original_archive = generation / row["archive"]
+            original_bytes = original_archive.read_bytes()
+            assert hashlib.sha256(original_bytes).hexdigest() == row["archive_sha256"]
+            ready.write_text(fallback_source.replace("return 41", "return 43"))
+            result = subprocess.run(precompile, capture_output=True, timeout=90)
+            assert result.returncode == 0, result.stderr.decode()
+            new_manifest = manifest.read_bytes()
+            new_generation = cache / "generations" / hashlib.sha256(new_manifest).hexdigest()
+            new_archive = new_generation / row["archive"]
+            assert new_generation != generation
+            assert new_archive.read_bytes() != original_bytes
+            assert original_archive.read_bytes() == original_bytes
+            assert (generation / "packages.json").read_bytes() == manifest_bytes
+            kova.run(*command)
+            assert str(new_archive.resolve()) in depfile.read_text()
+
+            # Swap in a well-formed archive with the wrong digest.
+            new_archive.write_bytes(original_bytes)
+            kova.run(*command)
+            dependencies = depfile.read_text()
+            assert "sdk_ready.kova" in dependencies
+            assert str(new_archive.resolve()) not in dependencies
+            if not wasm:
+                result = subprocess.run([output], capture_output=True, timeout=30)
+                assert result.returncode == 3
+
             for key, value in (("abi", -1), ("target", "different-target-abi")):
                 with self.subTest(mismatch=key):
-                    manifest.write_text(json.dumps({**records, key: value}))
+                    changed = json.dumps({**records, key: value}).encode()
+                    wrong_generation = cache / "generations" / hashlib.sha256(changed).hexdigest()
+                    wrong_generation.mkdir()
+                    (wrong_generation / manifest.name).write_bytes(changed)
+                    manifest.write_bytes(changed)
                     kova.run(*command)
                     dependencies = depfile.read_text()
                     assert "sdk_ready.kova" in dependencies and "/cache/" not in dependencies
@@ -199,12 +261,13 @@ class StageBSdkTests(unittest.TestCase):
                 cache = root / label / relative
                 cache.mkdir(parents=True)
                 (cache / "packages.json").write_text(label)
+                generation = seal_generation(cache)
                 archive = root / label / "sdk.tar.gz"
                 write_archive(archive, cache, index, triple)
-                return cache, archive
+                return cache, archive, generation
 
-            first_cache, first_archive = stage("first")
-            second_cache, second_archive = stage("second")
+            first_cache, first_archive, first_generation = stage("first")
+            second_cache, second_archive, second_generation = stage("second")
             first_locked = Event()
             release_first = Event()
             second_started = Event()
@@ -235,6 +298,11 @@ class StageBSdkTests(unittest.TestCase):
                 first.result()
                 second.result()
             assert (final_cache / "packages.json").read_text() == "second"
+            assert (final_cache / "generations" / first_generation.name / "packages.json").read_text() == "first"
+            second_manifest = f"{relative.as_posix()}/generations/{second_generation.name}/packages.json"
             with tarfile.open(final_archive) as sdk:
                 assert sdk.extractfile(f"{relative.as_posix()}/packages.json").read() == b"second"
-                assert sdk.getnames() == ["index/std_capability_index.json", f"{relative.as_posix()}/packages.json"]
+                assert sdk.extractfile(second_manifest).read() == b"second"
+                assert sdk.getnames() == [
+                    "index/std_capability_index.json", second_manifest, f"{relative.as_posix()}/packages.json",
+                ]

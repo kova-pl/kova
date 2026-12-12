@@ -14,6 +14,7 @@ import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, p
 import build_engine
 import build_fetch
 import build_script
+import host_cache_accel
 import std.collections.{Vec, HashSet}
 import std.bytes.{Bytes}
 import std.mem.{malloc, free}
@@ -811,7 +812,7 @@ pub fn host_std_root() -> String {
     return ""
 }
 
-const STD_SDK_ABI: String = "1"
+const STD_SDK_ABI: String = "2"
 
 struct HpbStdSdk {
     directory: String,
@@ -848,15 +849,19 @@ fn host_std_sdk_directory(target: String, libc: String) -> String {
     let root = host_std_root()
     if root == "" { return "" }
     let directory = host_path_join(root, "cache/" + triple)
-    return if hpb_real(directory) == directory &&
-        hpb_is_file(host_path_join(directory, "packages.json")) { directory } else { "" }
+    if hpb_real(directory) != directory { return "" }
+    let manifest = hpb_read(host_path_join(directory, "packages.json"), HPB_FILE_LIMIT) catch { return "" }
+    let generation = host_path_join(directory, "generations/" + host_content_sha256(manifest))
+    return if hpb_real(generation) == generation { generation } else { "" }
 }
 
 fn host_std_sdk_open(directory: String) -> Option[HpbStdSdk] {
     if directory == "" { return None }
     let text = hpb_read(host_path_join(directory, "packages.json"), HPB_FILE_LIMIT) catch { return None }
-    if build_json_raw(text, "abi") != STD_SDK_ABI ||
-        build_json_text(text, "target") != host_path_basename(directory) ||
+    let target = host_path_basename(host_path_dirname(host_path_dirname(directory)))
+    if host_content_sha256(text) != host_path_basename(directory) ||
+        build_json_raw(text, "abi") != STD_SDK_ABI ||
+        build_json_text(text, "target") != target ||
         build_json_text(text, "compiler") != "kova " + stage1_version() + " (stage1 self-hosted)" { return None }
     return Some(HpbStdSdk { directory: directory, packages: build_json_raw(text, "packages") })
 }
@@ -904,6 +909,15 @@ fn host_std_sdk_entry(sdk: HpbStdSdk, name: String, source: String) -> Option[Hp
     if (version != "1" && version != "2") ||
         build_json_text(document, "fingerprint") == "" ||
         host_content_sha256(document) != build_json_text(row, "metadata_sha256") { return None }
+    let sibling = build_text_slice(metadata, 0, metadata.len() - 6) + ".comptime"
+    let companion_name = build_json_text(row, "comptime")
+    let companion_digest = build_json_text(row, "comptime_sha256")
+    if companion_name != "" || companion_digest != "" || hpb_is_file(sibling) {
+        let companion = hpb_std_sdk_file(sdk, row, "comptime")
+        if companion != sibling || companion_digest == "" { return None }
+        let contents = hpb_read(companion, HPB_FILE_LIMIT) catch { return None }
+        if host_content_sha256(contents) != companion_digest { return None }
+    }
     let owner = build_json_text(build_json_raw(document, "summary"), "package")
     if !build_text_starts(owner, "std.") { return None }
     let standalone = build_json_flag(row, "standalone") && owner == name
@@ -914,6 +928,11 @@ fn host_std_sdk_entry(sdk: HpbStdSdk, name: String, source: String) -> Option[Hp
         if !manifest_path_valid(relative, false, false) || source != hpb_real(host_path_join(host_std_root(), relative)) { return None }
         if !hpb_std_sdk_inputs_match(build_json_raw(row, "inputs")) { return None }
     }
+    let fs = hpb_open_parent(archive) catch { return None }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(host_path_basename(archive), HPB_ARTIFACT_LIMIT) catch { return None }
+    defer bytes.destroy()
+    if hca_sha256(bytes) != build_json_text(row, "archive_sha256") { return None }
     return Some(HpbStdSdkEntry { owner: owner, metadata: metadata, archive: archive,
         exports: exports, standalone: standalone })
 }
