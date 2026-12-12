@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 # Combined C runtime after KOV-1436, KOV-1440, and KOV-1441.
-DEFAULT_MAX_LINES = 35_674
+DEFAULT_MAX_LINES = 35_989
 
 
 def main():

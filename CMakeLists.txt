@@ -1645,6 +1645,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     set(_keel_seed_cold_inputs)
     set(_keel_seed_mem_inputs)
     set(_keel_seed_cancel_inputs)
+    set(_keel_seed_sched_inputs)
+    set(_keel_seed_debug_os_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_cold_stubs OBJECT bootstrap/seed_cold_stubs.c)
         target_include_directories(keel_seed_cold_stubs PRIVATE runtime/abi/include)
@@ -1658,6 +1660,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         add_library(keel_seed_sched_stubs OBJECT bootstrap/seed_sched_stubs.c)
         target_include_directories(keel_seed_sched_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_sched_inputs "$<TARGET_OBJECTS:keel_seed_sched_stubs>")
+        if(KEEL_BOOTSTRAP_FROM_SEED)
+            add_library(keel_seed_debug_os_stubs OBJECT bootstrap/seed_debug_os_stubs.c)
+            target_include_directories(keel_seed_debug_os_stubs PRIVATE runtime/abi/include runtime/native)
+            set(_keel_seed_debug_os_inputs "$<TARGET_OBJECTS:keel_seed_debug_os_stubs>")
+        endif()
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
         # The portable seed imports the capability ABI before it can emit the Kova core.
@@ -1668,6 +1675,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_mem_inputs}
             ${_keel_seed_cancel_inputs}
             ${_keel_seed_sched_inputs}
+            ${_keel_seed_debug_os_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
             ${_kova_seed_type_sources})
@@ -1705,7 +1713,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
-        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs})
+        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_debug_os_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
@@ -2080,11 +2088,11 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_debug_os_inputs}
                 "${_keel_seed_context_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_debug_os_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
@@ -2385,6 +2393,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sched_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_debug_os_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
                 ${_keel_seed_context_source}

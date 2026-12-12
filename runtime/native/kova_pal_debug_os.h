@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "keel/runtime/rt_debug.h"
 
@@ -36,3 +37,24 @@ void kova_debug_expand_packet(keel_crash_packet_v2_t* out, const keel_crash_pack
 
 uint64_t kova_pal_debug_thread_id(void);
 bool kova_pal_debug_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* high);
+
+char* kova_pal_host_executable(void);
+char* kova_pal_host_stdout_path(void);
+char* kova_pal_host_realpath(const char* path);
+char* kova_pal_host_resolve_leaf(const char* path, int32_t* is_link);
+char* kova_pal_host_dir_next(int64_t directory, int64_t* kind);
+FILE* kova_pal_host_open_binary(const char* path);
+int64_t kova_pal_host_regular_size(FILE* file);
+int32_t kova_pal_host_windows_seal(const char* path);
+int32_t kova_pal_host_mode(const char* path);
+int32_t kova_pal_host_chmod(const char* path, uint32_t mode);
+int32_t kova_pal_host_setenv(const char* key, const char* value);
+int64_t kova_pal_host_read(int fd, void* bytes, uint32_t count);
+int64_t kova_pal_host_write(int fd, const char* text, uint32_t count);
+intptr_t kova_pal_host_spawn(const char* path, const char* cwd, uintptr_t argv,
+                             uintptr_t envp, int32_t mode);
+int64_t kova_pal_host_wait(intptr_t child);
+void kova_pal_host_reap(intptr_t child);
+int64_t kova_pal_host_total_memory_bytes(void);
+int64_t kova_pal_host_avail_memory_bytes(void);
+void kova_pal_crypto_wipe(uint8_t* bytes, size_t len);
