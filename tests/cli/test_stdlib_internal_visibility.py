@@ -14,7 +14,7 @@ def kova(tmp_path):
 
 
 @pytest.mark.parametrize("module", [
-    "std.internal.task.{is_canceled}", "std.contracts.math", "core.obs",
+    "std.internal.task.{is_canceled}", "std.contracts.math", "std.sys", "std.sys.workspace", "core.obs",
     "core.atomic", "core.obs.task_context",
 ])
 def test_reserved_import(kova, module):

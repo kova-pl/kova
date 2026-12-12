@@ -40,7 +40,10 @@ class CapabilityIndexTests(unittest.TestCase):
         assert "pub fn encode[T: JsonEncode](value: T) -> String\n" in signatures
         assert "JsonCursor.expect_eof(self) -> Result[void, JsonDecodeErr]\n" in signatures
         assert "return " not in signatures
-        assert "std.internal" not in summary.decode() + signatures
+        for private in ("std.internal", "std.sys", "std.contracts"):
+            assert private[4:] not in index["Stable"] + index["Beta"]
+            assert not list((tmp_path / "std").glob(private + ".*"))
+            assert private not in summary.decode() + signatures
         assert not any("internal" in path.name or path.name.startswith("x.") for path in (tmp_path / "std").iterdir())
 
 

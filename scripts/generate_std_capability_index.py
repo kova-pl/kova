@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from std_visibility import PRIVATE_STD, check_compiler_policy
 from audit_std_core_boundaries import keel_imports, mask_keel_source
 
 
@@ -15,7 +16,7 @@ FILE_LIST = "std_capability_files.txt"
 PUBLIC_STABILITIES = {"Stable", "Beta"}
 PACKAGE = r"std(?:\.[A-Za-z_]\w*)+"
 PACKAGE_LINE = re.compile(rf"(?m)^package\s+({PACKAGE})[ \t]*$")
-PRIVATE_NAMESPACE = re.compile(r"\b(?:std\.internal\b|x\.[A-Za-z_]\w*)")
+PRIVATE_NAMESPACE = re.compile(PRIVATE_STD.pattern + r"|\bx\.[A-Za-z_]\w*")
 DECLARATION = re.compile(
     r"\b(?:pub\s+(?:extern\s+)?(fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)"
     r"|impl\b)|[{}]"
@@ -124,6 +125,7 @@ def signatures_in_module(entry, sources, modules):
 
 
 def generate(root, destination):
+    check_compiler_policy()
     manifest = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     policies = {}
     for package, row in manifest["packages"].items():

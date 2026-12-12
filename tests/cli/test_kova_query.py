@@ -327,7 +327,7 @@ class KovaQueryTests(unittest.TestCase):
         self.assertEqual(len(self.query_json("--module", "std.collections", "--limit=9")["results"]), 9)
 
     def test_honest_misses_and_bounded_hints(self):
-        for key in ("std.contracts", "std.contracts.collections", "Vec.create", "std.internal",
+        for key in ("std.sys", "std.sys.workspace", "std.contracts", "std.contracts.collections", "Vec.create", "std.internal",
                     "NoSuchSymbolXYZ", 'extern "C"', "Vec.lenght", "Vec.ln", "Vec.pus"):
             with self.subTest(key=key):
                 answer = self.query_json(key)

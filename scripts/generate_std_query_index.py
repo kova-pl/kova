@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 
+from std_visibility import PRIVATE_STD
 from audit_std_core_boundaries import keel_imports, mask_keel_source
 from generate_std_capability_index import import_paths, signatures_in_module
 
@@ -17,8 +18,6 @@ CARD_LIMIT = 450
 SCHEMA_VERSION = 2
 PACKAGE_LINE = re.compile(r"(?m)^package\s+((?:std|x)(?:\.[A-Za-z_]\w*)+)[ \t]*$")
 PRIVATE_NAME = re.compile(r"\b_\w*\b(?!\s*:)")
-# The compiler reserves std.contracts alongside std.internal for trusted sources.
-PRIVATE_CONTRACT = re.compile(r"\bstd\.contracts\b")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
@@ -99,7 +98,7 @@ def compact(text):
 
 
 def public_text(text):
-    return not (PRIVATE_NAME.search(text) or re.search(r"\bstd\.internal\b", text) or PRIVATE_CONTRACT.search(text)
+    return not (PRIVATE_NAME.search(text) or PRIVATE_STD.search(text)
                 or re.search(r'\bextern\s+"C"', text) or "@internal" in text)
 
 
