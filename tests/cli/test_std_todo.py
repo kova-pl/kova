@@ -64,8 +64,15 @@ def main():
         source.write_text('fn todo() -> i64 { return 1 }\nfn main() -> i64 { return todo() }')
         run(compiler, "build", source, "--release", "-o", output)
 
+        generic = 'fn unused[T](x: T) -> T { std.todo("unused") }\nfn main() -> i64 { return 0 }'
+        source.write_text(generic)
+        run(compiler, "check", source)
+        run(compiler, "build", source, "--release", "-o", output, success=False, diagnostic="E1906")
+        source.write_text('@cfg(target_os: "inactive")\n' + generic)
+        run(compiler, "build", source, "--release", "-o", output)
         (source.parent / "library.kova").write_text("package library\npub fn todo() -> i64 { return 0 }")
         source.write_text("package main\nimport library as std\n"
+                          "fn unused[T](x: T) -> i64 { return std.todo() }\n"
                           "fn main() -> i64 { return std.todo() }")
         run(compiler, "build", source, "--release", "-o", output)
         run(output)

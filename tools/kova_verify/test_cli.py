@@ -64,11 +64,17 @@ class VerifierCliTests(unittest.TestCase):
         return report
 
     def test_incomplete_helper_prevents_proof(self):
+        self.assert_incomplete('fn helper() -> i64 { std.todo("pending") }', "helper()")
+
+    def test_unused_generic_prevents_proof(self):
+        self.assert_incomplete('fn unused[T](x: T) -> T { std.todo("unused") }', "1")
+
+    def assert_incomplete(self, helper, body):
         source = self.scratch / "incomplete.kova"
-        source.write_text("""package verify_smoke
-fn helper() -> i64 { std.todo("pending") }
+        source.write_text(f"""package verify_smoke
+{helper}
 @ensures(result == 1)
-pub fn target() -> i64 { return helper() }
+pub fn target() -> i64 {{ return {body} }}
 """)
         result = subprocess.run(
             [self.verifier, "verify", source, "--filter=.target"],
