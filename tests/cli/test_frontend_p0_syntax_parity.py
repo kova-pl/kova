@@ -8,6 +8,8 @@ import tempfile
 import textwrap
 import unittest
 
+from tests.migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
@@ -20,7 +22,16 @@ class FrontendParityTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="kova-frontend-parity-")
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
+        self.compiler = KOVA
         self.env = {**os.environ, "KEEL_CACHE_DIR": str(self.directory / "cache")}
+
+    def use_bundled_copy_budget(self):
+        distribution = self.directory / "distribution"
+        self.compiler = stage_distribution_compiler(KOVA, distribution)
+        self.directory = distribution / "std"
+        self.directory.mkdir()
+        self.env.update(KEEL_INSTALLED_ROOT=str(distribution),
+                        KEEL_STD_DIR=str(self.directory), KOVA_STD_DIR=str(self.directory))
 
     def source(self, code, name="main.kova"):
         path = self.directory / name
@@ -30,7 +41,7 @@ class FrontendParityTest(unittest.TestCase):
 
     def invoke(self, *args, status=0):
         result = subprocess.run(
-            [str(KOVA), *map(str, args)], cwd=self.directory, env=self.env,
+            [str(self.compiler), *map(str, args)], cwd=self.directory, env=self.env,
             capture_output=True, encoding="utf-8", timeout=120, check=False,
         )
         self.assertEqual(result.returncode, status, f"{args}\n{result.stdout}\n{result.stderr}")
@@ -70,12 +81,10 @@ class FrontendParityTest(unittest.TestCase):
                     }}
                     """))
         self.source("""
-            @qualified_imports
             package dep
             pub enum Choice { Empty, Number(i64) }
             """, "dep.kova")
         self.parity(self.source("""
-            @qualified_imports
             package app
             import dep.{Choice, Choice.Empty as Missing}
             fn f(x: (Choice, i64)) {
@@ -102,28 +111,18 @@ class FrontendParityTest(unittest.TestCase):
                 output = self.invoke("run", path, f"--opt={opt}")
                 self.assertEqual(output.splitlines(), ["array", "array", "empty", "empty"])
 
-    def test_parenthesized_bind_is_read_only(self):
-        for initializer in ("bind[View](a: 1)", "((bind[View](a: 1)))", "(bind[View](a: make_a()))"):
-            with self.subTest(initializer=initializer):
-                self.reject(f"""
-                    struct View {{ a: i64 }}
-                    fn make_a() -> i64 {{ return 1 }}
-                    fn main() {{ let mut v = {initializer}; v.a = 2 }}
-                    """, "E0930")
-        self.reject("""
-            struct View { a: i64 }
-            fn set(mut v: View) { v.a = 2 }
-            fn main() { let v = (bind[View](a: 1)); set(mut v) }
-            """, "E0930")
+    def test_parenthesized_struct_literals(self):
         path = self.source("""
             struct View { a: i64 }
+            fn make_a() -> i64 { return 5 }
             fn main() {
-                let v = (bind[View](a: 1))
-                let mut field = (bind[View](a: 5)).a
+                let v = ((View { a: 1 }))
+                let mut field = (View { a: make_a() }).a
                 field += 1
                 assert_eq(v.a + field, 7)
             }
             """)
+        self.parity(path, "(struct_lit View")
         self.invoke("run", path)
 
     def test_syntax_only_and_ast_parse_current_syntax(self):
@@ -173,6 +172,7 @@ class FrontendParityTest(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "build parity")
 
     def test_shorthand_copy_budget_is_identical_to_explicit_field(self):
+        self.use_bundled_copy_budget()
         for fields in ("big", "big: big"):
             with self.subTest(fields=fields):
                 message = self.reject(self.copy_source("16", fields), "E0956")
@@ -181,6 +181,7 @@ class FrontendParityTest(unittest.TestCase):
         self.invoke("check", self.source(self.copy_source("16", "big: move big")))
 
     def test_tuple_destructuring_copy_budget(self):
+        self.use_bundled_copy_budget()
         for pattern in ("(a, b)", "((a, b))", "(a, b,)"):
             with self.subTest(pattern=pattern):
                 source = f"""
@@ -201,10 +202,11 @@ class FrontendParityTest(unittest.TestCase):
             """
 
     def test_malformed_copy_budget(self):
+        self.use_bundled_copy_budget()
         for argument in ("", "-1", '"16"', "1 + 2", "16, 32", "unknown: 16", "9223372036854775808"):
             with self.subTest(argument=argument):
                 self.reject(self.copy_source(argument, "big: move big"), "E0803")
-        for argument in ("0", "bytes: 3_2", "limit = 32,", "9223372036854775807"):
+        for argument in ("0", "bytes: 3_2", "limit: 32,", "9223372036854775807"):
             with self.subTest(argument=argument):
                 self.invoke("check", self.source(self.copy_source(argument, "big: move big")))
 

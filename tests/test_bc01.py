@@ -7,14 +7,33 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 
 KOVA = Path(sys.argv.pop(1)).resolve()
-ENV = dict(os.environ, KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0")
 
 
 class PackageConformance(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = TemporaryDirectory(prefix="kova-bc01-distribution-")
+        cls.addClassCleanup(directory.cleanup)
+        distribution = Path(directory.name)
+        cls.compiler = stage_distribution_compiler(KOVA, distribution)
+        cls.std = distribution / "std"
+        cls.std.mkdir()
+        cls.env = dict(os.environ, KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0",
+                       KOVA_STD_DIR=str(cls.std), KEEL_STD_DIR=str(cls.std),
+                       KEEL_INSTALLED_ROOT=str(distribution))
+        for build in (KOVA.parent, KOVA.parent.parent):
+            response = build / "keel_backend_libs.rsp"
+            if response.is_file():
+                cls.env.setdefault("KEEL_BACKEND_RSP", str(response))
+                break
+
     def setUp(self):
-        directory = TemporaryDirectory(prefix="kova-bc01-")
+        # Qualified import mode is a compiler distribution feature.
+        directory = TemporaryDirectory(prefix="bc01-", dir=self.std)
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
@@ -26,7 +45,7 @@ class PackageConformance(unittest.TestCase):
 
     def kova(self, *args, error=None, stdout=subprocess.PIPE):
         result = subprocess.run(
-            [KOVA, *args], cwd=self.root, env=ENV,
+            [self.compiler, *args], cwd=self.root, env=self.env,
             text=True, stdout=stdout, stderr=subprocess.PIPE, timeout=120,
         )
         if error is None:
@@ -420,8 +439,8 @@ fn main() {
 """
         path = self.source("main.kova", before)
         preview = subprocess.run(
-            [KOVA, "tidy", "--fix", "main.kova", "--check", "--json"],
-            cwd=self.root, env=ENV, text=True, capture_output=True, timeout=120,
+            [self.compiler, "tidy", "--fix", "main.kova", "--check", "--json"],
+            cwd=self.root, env=self.env, text=True, capture_output=True, timeout=120,
         )
         self.assertEqual(preview.returncode, 1, preview.stderr)
         self.assertTrue(json.loads(preview.stdout)["changed"])
