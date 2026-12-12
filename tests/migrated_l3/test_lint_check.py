@@ -496,12 +496,12 @@ pub fn leak(input: Window) -> Window { input }
         self.assertEqual(acked_document['warning_count'], 0, 'acked findings must leave the default warning list')
         self.assertTrue(baseline_path.is_file(), 'ack must create kova.baseline.json')
         ledger = json.loads(baseline_path.read_text())
-        self.assertEqual(ledger['schema_version'], 1, 'baseline schema_version must be 1')
+        self.assertEqual(ledger['schema_version'], 2, 'baseline schema_version must be 2')
         self.assertEqual(len(ledger['entries']), 1, 'baseline must contain exactly one entry')
         entry = ledger['entries'][0]
         self.assertEqual(entry['id'], finding_id, 'baseline entry must keep the finding id')
         self.assertEqual(entry['rule'], 'W_TAIL_ALLOC_IN_LOOP', 'baseline entry must record the rule')
-        self.assertEqual(entry['file'], 'src/main.kova', 'baseline entry must record the project-relative file')
+        self.assertEqual(entry['rel_file'], 'src/main.kova', 'baseline entry must record the project-relative file')
         self.assertEqual(entry['symbol'], 'build_batch', 'baseline entry must record the enclosing symbol')
         self.assertEqual(entry['status'], 'confirmed_ok', 'baseline entry status must be confirmed_ok')
         self.assertEqual(entry['reason'], 'reviewed safe', 'baseline entry must keep the confirmation reason')
@@ -571,10 +571,10 @@ pub fn leak(input: Window) -> Window { input }
         for entry in ledger['entries']:
             if entry['id'] == first_id:
                 kept_first = True
-                self.assertEqual(entry['file'], 'src/a.kova', 'a.kova entry must stay scoped to src/a.kova')
+                self.assertEqual(entry['rel_file'], 'src/a.kova', 'a.kova entry must stay scoped to src/a.kova')
             if entry['id'] == second_id:
                 kept_second = True
-                self.assertEqual(entry['file'], 'src/b.kova', 'b.kova entry must stay scoped to src/b.kova')
+                self.assertEqual(entry['rel_file'], 'src/b.kova', 'b.kova entry must stay scoped to src/b.kova')
         self.assertTrue(kept_first and kept_second, 'linting a.kova --update-baseline must preserve b.kova entries')
 
     def test_lint_does_not_mutate_source(self):
