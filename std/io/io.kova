@@ -510,7 +510,8 @@ fn progress(count: usize, limit: i64) -> Result[i64, IoErr] {
 }
 
 /// Fill dst or report UnexpectedEof. No allocation or deadline changes.
-/// At most dst.len() calls, each of which may suspend.
+/// At most dst.len() calls. For suspending TCP reads B0 rejects a
+/// slice live across retries. Use read_append with a Bytes owner.
 pub fn read_exact[R: Reader](mut reader: R, dst: []mut u8) -> Result[void, IoErr] {
     let mut offset = 0
     while offset < dst.len() {
@@ -524,7 +525,8 @@ pub fn read_exact[R: Reader](mut reader: R, dst: []mut u8) -> Result[void, IoErr
 }
 
 /// Write all bytes without flushing or allocating. At most src.len()
-/// calls, each of which may suspend. Propagate the first error unchanged.
+/// calls. Propagate the first error unchanged. Use write_buffer for
+/// suspending TCP writes where B0 requires a fresh borrow per retry.
 pub fn write_all[W: Writer](mut writer: W, src: []u8) -> Result[void, IoErr] {
     let mut offset = 0
     while offset < src.len() {
@@ -552,12 +554,16 @@ pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Resu
 
 /// Borrow initialized Bytes for one complete write without cloning.
 pub fn write_buffer[W: Writer](mut writer: W, src: Bytes) -> Result[void, IoErr] {
-    // Reborrow from the live owner on each call. A socket can suspend,
-    // so no short-lived view should be live on the loop back edge.
+    return write_storage(mut writer, builtin.addr(src.as_mut_ptr()), src.len())
+}
+
+// Used only with a live Bytes owner or the copy loop's own scratch array.
+// Reborrow on each call so a suspending writer never retains a slice.
+fn write_storage[W: Writer](mut writer: W, address: usize, length: i64) -> Result[void, IoErr] {
     let mut offset = 0
-    while offset < src.len() {
-        let remaining = src.len() - offset
-        let base = builtin.addr(src.as_mut_ptr()) + builtin.lossy_to[usize](offset)
+    while offset < length {
+        let remaining = length - offset
+        let base = address + builtin.lossy_to[usize](offset)
         let bytes = io_source(base, remaining)
         let count = try writer.write(bytes)
         if count == 0 { return Err(IoErr.WriteZero) }
@@ -643,8 +649,7 @@ fn copy_chunks[R: Reader, W: Writer](mut reader: R, mut writer: W, chunk: i64, l
         let count = try reader.read(target)
         if count == 0 { break }
         let size = try progress(count, want)
-        let prefix = io_source(base, size)
-        try write_all(mut writer, prefix)
+        try write_storage(mut writer, base, size)
         total += size
     }
     try writer.flush()
