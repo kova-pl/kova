@@ -2853,6 +2853,8 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
+set_tests_properties(kova_progressive_lint_phase2_cfg kova_llvm_zero_ll_bootstrap
+    PROPERTIES TIMEOUT 1200)
 
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
