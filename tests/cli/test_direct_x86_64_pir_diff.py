@@ -462,7 +462,7 @@ class DirectPirDifferential(CompilerTest):
     def test_numeric_parity_x86_instructions(self):
         obj = self.direct("pir")
         for name, expected in (
-            ("saturating_sub_u8", r"\bmovabsq?\s+\$(?:0|0x0),\s*%rax"),
+            ("saturating_sub_u8", r"\bje\s+[^\n]+\n[^\n]*\bxorl\s+%eax,\s*%eax"),
             ("scalar_char", r"\$(?:0xd800|55296)\b"),
             ("negated_f64_bits", r"\bxorps\b"),
             ("to_u64", r"\bsubsd\b"),
