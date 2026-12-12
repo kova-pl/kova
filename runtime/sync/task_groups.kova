@@ -9,6 +9,7 @@ import rt.sync.cancel_owner.{kova_cancel_create_owned, kova_cancel_owner_release
 import rt.sync.cancel_registry.{kova_cancel_attach, kova_cancel_detach, kova_cancel_is_canceled, kova_cancel_trigger}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete}
 import rt.sync.storage.{WaitSource}
+import rt.err.cold_layout.{KOVA_COLD_OOM}
 import rt.sync.waiters.{WaitLimits, WAIT_READY, WAIT_PENDING, WAIT_TIMED_OUT, WAIT_CANCELED,
                         NO_ARM, WAITER_OWNER, read, write, source_lock, source_unlock, pump_unlock}
 
@@ -20,7 +21,7 @@ type GroupObserver = extern "C" fn(usize, i32)
 struct TaskGroup {
     drain: WaitSource,
     ws: usize, local: usize, cancel: usize, active: usize, limit: usize,
-    detached: bool, sticky: bool, closing: bool, canceled: bool, failed_fast: bool, has_failure: bool,
+    detached: bool, sticky: bool, closing: bool, canceled: bool, failed_fast: bool, has_failure: bool, failure_oom: bool,
     first_status: i32, first_failure: i64, last_failure: i64,
 }
 
@@ -43,6 +44,7 @@ const GROUP_CLOSING: usize = 82
 const GROUP_CANCELED: usize = 83
 const GROUP_FAILED_FAST: usize = 84
 const GROUP_HAS_FAILURE: usize = 85
+const GROUP_FAILURE_OOM: usize = 86
 const GROUP_FIRST_STATUS: usize = 88
 const GROUP_FIRST_FAILURE: usize = 96
 const GROUP_LAST_FAILURE: usize = 104
@@ -257,10 +259,15 @@ fn scope_cancel_native(scope: usize) { kova_cancel_trigger(read[usize](scope + G
 @export("keel_vthread_scope_record_error")
 fn scope_record_error(scope: usize, error: i64, fail_fast: bool) {
     source_lock(scope)
-    let last = read[i64](scope + GROUP_LAST_FAILURE)
-    if last != 0 { unsafe { keel_cold_err_link_cause(last, error) } }
-    else { write[i64](scope + GROUP_FIRST_FAILURE, error) }
-    write[i64](scope + GROUP_LAST_FAILURE, error)
+    if error == KOVA_COLD_OOM {
+        // The shared sentinel has no writable link. Append it once at join.
+        write[bool](scope + GROUP_FAILURE_OOM, true)
+    } else {
+        let last = read[i64](scope + GROUP_LAST_FAILURE)
+        if last != 0 { unsafe { keel_cold_err_link_cause(last, error) } }
+        else { write[i64](scope + GROUP_FIRST_FAILURE, error) }
+        write[i64](scope + GROUP_LAST_FAILURE, error)
+    }
     write[bool](scope + GROUP_HAS_FAILURE, true)
     let cancel = fail_fast && !read[bool](scope + GROUP_FAILED_FAST)
     if cancel {
@@ -294,14 +301,18 @@ fn scope_join_error(scope: usize) -> i64 {
     source_lock(scope)
     let first = read[i64](scope + GROUP_FIRST_FAILURE)
     let last = read[i64](scope + GROUP_LAST_FAILURE)
+    let oom = read[bool](scope + GROUP_FAILURE_OOM)
     write[i64](scope + GROUP_FIRST_FAILURE, 0)
     write[i64](scope + GROUP_LAST_FAILURE, 0)
+    write[bool](scope + GROUP_FAILURE_OOM, false)
     source_unlock(scope)
     if first != 0 {
-        if first == last { return first }
+        if oom { unsafe { keel_cold_err_link_cause(last, KOVA_COLD_OOM) } }
+        else if first == last { return first }
         // Grouping consumes the detached list, including on allocation failure.
         return unsafe { keel_cold_err_group(first) }
     }
+    if oom { return KOVA_COLD_OOM }
     if status < 0 { return unsafe { keel_cold_err_new("TASK_CANCELED", "task scope canceled", 0) } }
     if status != 0 { return unsafe { keel_cold_err_new("TASK_FAILED", "task scope failed", 0) } }
     return 0
