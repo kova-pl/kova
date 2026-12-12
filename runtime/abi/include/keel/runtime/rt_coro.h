@@ -52,6 +52,8 @@ typedef enum {
     KEEL_SPAWN_OK = 0,
     KEEL_SPAWN_OVERLOADED = 1,
     KEEL_SPAWN_SHUTTING_DOWN = 2,
+    KEEL_SPAWN_TIMED_OUT = 3,
+    KEEL_SPAWN_CANCELED = 4,
 } keel_spawn_err_t;
 
 typedef void (*keel_coro_fn_t)(void* arg);

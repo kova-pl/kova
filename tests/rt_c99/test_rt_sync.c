@@ -1061,15 +1061,15 @@ static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t*
     return 0; }
 static void join_deadline_scope(void* arg) { ScopeDeadlineTest* state = arg;
     keel_vscope_t* scope = keel_vscope_create_local(state->local, NULL, after(second / 5));
-    CHECK(1660, scope && keel_vscope_spawn(scope, deadline_scope_child, arg) == KEEL_SPAWN_OK); CHECK(1661, keel_vscope_join(scope) == -1 && state->cleaned);
+    CHECK(1660, scope && keel_vscope_spawn(scope, deadline_scope_child, arg) == KEEL_SPAWN_OK); CHECK(1661, keel_vscope_join(scope) == -2 && state->cleaned);
     state->joined = true; keel_vscope_destroy(scope); }
 
 static void test_scope_deadlines(void) { LOCAL(1622, local, 0);
     CANCEL_TOKEN(parent, 1); TEST_ATOMIC(int) calls = 0; keel_task_scope_group_t legacy; keel_task_scope_group_init(&legacy, &parent, 0);
     CHECK(1628, keel_task_scope_spawn(&legacy, increment_scope_child, &calls) == -1 && legacy.task_count == 0);
     keel_vscope_t* expired = keel_vscope_create_local(local, &parent, 0);
-    CHECK(1631, expired && keel_vscope_spawn(expired, increment_scope_child, &calls) == KEEL_SPAWN_SHUTTING_DOWN &&
-          keel_vscope_join(expired) == -1 && test_load(&calls) == 0);
+    CHECK(1631, expired && keel_vscope_spawn(expired, increment_scope_child, &calls) == KEEL_SPAWN_TIMED_OUT &&
+          keel_vscope_join(expired) == -2 && test_load(&calls) == 0);
     keel_vscope_destroy(expired); ScopeDeadlineTest test = {.local = local};
     CHECK(1665, keel_local_sched_spawn(local, join_deadline_scope, &test) == KEEL_SPAWN_OK &&
           keel_local_sched_wait_idle(local, after(5 * second)) && test.joined);

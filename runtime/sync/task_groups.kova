@@ -62,6 +62,9 @@ const FRAME_DEADLINE: usize = 32
 const SPAWN_OK: i32 = 0
 const SPAWN_OVERLOADED: i32 = 1
 const SPAWN_SHUTTING_DOWN: i32 = 2
+const SPAWN_TIMED_OUT: i32 = 3
+const SPAWN_CANCELED: i32 = 4
+const JOIN_TIMED_OUT: i32 = -2
 const SWITCH_AFTER_RETURN: i32 = 1
 const CLEANUP_NORMAL: i32 = 0
 const CLEANUP_TASK_SCOPE: i32 = 3
@@ -180,11 +183,17 @@ fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
     source_lock(group)
     let cancel = read[usize](group + GROUP_CANCEL)
     let deadline = kova_cancel_deadline(cancel)
-    if read[bool](group + GROUP_CLOSING) ||
-        (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64)) ||
-        kova_cancel_is_canceled(cancel) {
+    if read[bool](group + GROUP_CLOSING) {
         source_unlock(group)
         return SPAWN_SHUTTING_DOWN
+    }
+    if deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64) {
+        source_unlock(group)
+        return SPAWN_TIMED_OUT
+    }
+    if kova_cancel_is_canceled(cancel) {
+        source_unlock(group)
+        return SPAWN_CANCELED
     }
     let active = read[usize](group + GROUP_ACTIVE)
     let limit = read[usize](group + GROUP_LIMIT)
@@ -283,7 +292,12 @@ fn scope_join_native(scope: usize) -> i32 {
     group_close(scope)
     let cancel = read[usize](scope + GROUP_CANCEL)
     let apply: WaitApply = |arg: usize| { return group_drained(arg) }
-    let status = wait_resource(scope, scope, apply, 0, 0, kova_cancel_deadline(cancel))
+    let deadline = kova_cancel_deadline(cancel)
+    let status = wait_resource(scope, scope, apply, 0, 0, deadline)
+    // A drained scope may report READY even when joined after expiry.
+    // Snapshot before the uninterruptible drain so cleanup cannot change it.
+    let expired = status == WAIT_TIMED_OUT ||
+        (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
     if status == WAIT_TIMED_OUT || status == WAIT_CANCELED {
         kova_cancel_trigger(cancel, 0)
         group_wait(scope)
@@ -291,6 +305,7 @@ fn scope_join_native(scope: usize) -> i32 {
     let first = read[i32](scope + GROUP_FIRST_STATUS)
     if first != 0 { return first }
     if read[bool](scope + GROUP_HAS_FAILURE) { return 1 }
+    if expired { return JOIN_TIMED_OUT }
     if read[bool](scope + GROUP_CANCELED) || kova_cancel_is_canceled(cancel) { return -1 }
     return 0
 }
@@ -313,6 +328,7 @@ fn scope_join_error(scope: usize) -> i64 {
         return unsafe { keel_cold_err_group(first) }
     }
     if oom { return KOVA_COLD_OOM }
+    if status == JOIN_TIMED_OUT { return unsafe { keel_cold_err_new("TASK_TIMEOUT", "task scope timed out", 0) } }
     if status < 0 { return unsafe { keel_cold_err_new("TASK_CANCELED", "task scope canceled", 0) } }
     if status != 0 { return unsafe { keel_cold_err_new("TASK_FAILED", "task scope failed", 0) } }
     return 0
