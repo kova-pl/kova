@@ -1,5 +1,6 @@
 package kova_stage1
 
+import stage1.rt_suspend_contracts.{is_suspend_primitive, kir_mentions_suspend_primitive}
 import llvm_kir_module
 import hir
 import thread_local_verify
@@ -13,11 +14,7 @@ import std.collections.{HashSet, Vec}
 import std.text.{contains}
 
 fn kir_may_suspend(text: String) -> bool {
-    return contains(text, "keel_coro_yield") || contains(text, "keel_io_reactor_") ||
-        contains(text, "keel_sync_chan_") || contains(text, "keel_vthread_") ||
-        contains(text, "keel_mpmc_chan_") || contains(text, "keel_reactor_") ||
-        contains(text, "keel_ffi_offload_blocking") || contains(text, "keel_wasm_require_chunk") ||
-        contains(text, "keel_select_wait") || contains(text, "keel_abi_select_wait") || contains(text, "(SELECT_WAIT_FAIR ") ||
+    return kir_mentions_suspend_primitive(text) || contains(text, "(SELECT_WAIT_FAIR ") ||
         contains(text, " may_suspend") || contains(text, "(INVOKE ") || contains(text, "(dyn_call ")
 }
 
@@ -49,17 +46,17 @@ fn stage1_pir_contracts(st: CompilerState) -> Vec[PirEffectContract] {
         let node = ivec_get(st.fn_effect_nodes, id)
         // Source contract checking assumes unannotated FFI can suspend. PIR
         // suspension follows the lowered calls and explicit KIR annotations.
-        let roots = if node > 0 {
+        let symbol = kir_function_name(st, svec_get(st.fn_names, id))
+        let declared_roots = if node > 0 {
             builtin.bitcast[u64](st.effect_nodes.index_get(node - 1).mask) & ~PIR_EFFECT_SUSPEND
         } else { 0 }
+        let roots = declared_roots | (if is_suspend_primitive(symbol) { PIR_EFFECT_SUSPEND } else { 0 })
         let pos = ivec_get(st.fn_positions, id)
         let forbidden = if pos >= 0 && !bundled_effect_declaration(st, pos) {
             builtin.bitcast[u64](effect_mask(flags)) & (PIR_EFFECT_ALLOC | PIR_EFFECT_SUSPEND)
         } else { 0 }
         if roots != 0 || forbidden != 0 {
-            contracts.push(PirEffectContract {
-                symbol: kir_function_name(st, svec_get(st.fn_names, id)), roots: roots, forbidden: forbidden,
-            })
+            contracts.push(PirEffectContract { symbol: symbol, roots: roots, forbidden: forbidden })
         }
     }
     return contracts

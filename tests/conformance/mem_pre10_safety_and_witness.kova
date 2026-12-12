@@ -1,8 +1,8 @@
 package conformance.mem_pre10
 
 import std.mem.{AnyBitPatternProof, ArenaIsland, ArenaMgr, Be16, Be32, Be64,
-    BitwiseCopyProof, Block, BlockErr, BufferBuilder, FrozenIsland, Le16, Le32, Le64, MutIsland,
-    NoPaddingProof, SharedBuffer, any_bit_pattern_proof, bitwise_copy_proof, no_padding_proof}
+    BitwiseCopyProof, Block, BlockErr, BudgetArenaMgr, BufferBuilder, FrozenIsland, GenPool64Mgr,
+    Le16, Le32, Le64, MutIsland, NoPaddingProof, SharedBuffer, any_bit_pattern_proof, bitwise_copy_proof, no_padding_proof}
 
 @repr(.c)
 @derive(BitwiseCopy, AnyBitPattern, NoPadding)
@@ -229,6 +229,53 @@ fn test_island() {
     final_frozen.destroy()
 }
 
+fn test_budget_arena_fast_bounds() {
+    let arena = BudgetArenaMgr.new(64)
+    defer { unsafe { arena.destroy() } }
+    let first = arena.alloc_fast_64(16, 16)
+    assert(first != 0)
+    assert(arena.alloc_fast_64(32, 64) != 0)
+    assert_eq(arena.alloc_fast_64(48, 16), 0)
+    assert_eq(arena.used_bytes(), 48)
+    assert_eq(arena.alloc_fast_64(-16, 16), 0)
+    assert_eq(arena.alloc_fast_64(1, 3), 0)
+    assert_eq(arena.alloc_fast_64(9223372036854775807, 16), 0)
+    assert_eq(arena.alloc_fast_64(16, 16), first + 16)
+    assert_eq(arena.used_bytes(), 64)
+
+    unsafe { arena.reset() }
+    assert_eq(arena.alloc_fast_64(16, 16), first)
+    assert(arena.alloc_fast_64(1, 64) != 0)
+    assert_eq(arena.alloc_fast_64(32, 32), 0)
+    assert_eq(arena.used_bytes(), 17)
+    unsafe { arena.reset() }
+    assert_eq(arena.alloc_fast_64(64, 64), first)
+}
+
+fn test_gen_pool_fast_bounds() {
+    let pool = GenPool64Mgr.new(65, 2)
+    defer { unsafe { pool.destroy() } }
+    assert_eq(pool.alloc_slot_fast(-1, 64), 0)
+    assert_eq(pool.alloc_slot_fast(1, 3), 0)
+    assert_eq(pool.alloc_slot_fast(1, 0), 0)
+    assert_eq(pool.alloc_slot_fast(129, 64), 0)
+    let first = pool.alloc_slot_fast(65, 64)
+    assert(first != 0)
+    assert_eq(first & 63, 0)
+    assert_eq(pool.alloc_slot_fast(65, 64), first + 128)
+    assert_eq(pool.alloc_slot_fast(1, 1), 0)
+
+    let invalid_size = GenPool64Mgr.new(-1, 1)
+    defer { unsafe { invalid_size.destroy() } }
+    assert_eq(invalid_size.alloc_slot_fast(1, 1), 0)
+    let invalid_stride = GenPool64Mgr.new(9223372036854775807, 1)
+    defer { unsafe { invalid_stride.destroy() } }
+    assert_eq(invalid_stride.alloc_slot_fast(1, 1), 0)
+    let invalid_span = GenPool64Mgr.new(64, 9223372036854775807)
+    defer { unsafe { invalid_span.destroy() } }
+    assert_eq(invalid_span.alloc_slot_fast(1, 1), 0)
+}
+
 fn main() {
     test_witnesses()
     test_invalid_alignment()
@@ -236,5 +283,7 @@ fn main() {
     test_slicing_and_reuse() catch { assert_msg(false, "buffer slicing and reuse conformance failed") }
     test_endian()
     test_island()
+    test_budget_arena_fast_bounds()
+    test_gen_pool_fast_bounds()
     println("std.mem safety and layout witnesses passed")
 }

@@ -233,6 +233,24 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         query = self.command("ninja", "-C", build, "-t", "query", target).stdout
                         self.assertIn(f"\n    {archive}\n", query)
                         commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                        if output == "stage1-test-harness/stage1-tests":
+                            compile_commands = [
+                                line.replace("\\", "/") for line in commands.stdout.splitlines()
+                                if "stage1_test_harness.kova" in line and "--self-link" in line
+                            ]
+                            self.assertEqual(len(compile_commands), 1)
+                            compile_command = compile_commands[0]
+                            self.assertIn("--checkout-imports", compile_command)
+                            for name, value in (
+                                ("KEEL_SOURCE_ROOT", ROOT), ("KEEL_INSTALLED_ROOT", ROOT),
+                                ("KEEL_STD_DIR", ROOT / "std"), ("KOVA_STD_DIR", ROOT / "std"),
+                            ):
+                                self.assertIn(f"{name}={value.as_posix()}", compile_command)
+                            staged = (build / "stage1-test-harness/sources").as_posix()
+                            self.assertIn(f"{staged}/compiler/stage1_test_harness.kova", compile_command)
+                            self.assertNotIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
+                            self.assertNotIn(f"KEEL_STD_DIR={staged}/std", compile_command)
+                            self.assertNotIn(f"KOVA_STD_DIR={staged}/std", compile_command)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
                         self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":
@@ -284,6 +302,28 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         self.assertNotIn("$<", lines[0])
                         for argument in arguments:
                             self.assertIn(argument, lines[0])
+
+    def test_makefiles_backend_response_omits_seed_stub_objects(self):
+        target = self.work / "CMakeFiles" / "kova-seed-boot.dir"
+        target.mkdir(parents=True)
+        sources = sorted((ROOT / "bootstrap").glob("seed_*_stubs.c"))
+        self.assertTrue(sources)
+        for extension in ("o", "obj"):
+            with self.subTest(extension=extension):
+                stubs = [f"CMakeFiles/kova-seed-boot.dir/bootstrap/{source.name}.{extension}"
+                         for source in sources]
+                (target / "link.txt").write_text(
+                    f"cc {' '.join(stubs)} -o kova-seed-boot libkeel_rt.a\n", encoding="utf-8",
+                )
+                self.command(
+                    sys.executable, ROOT / "scripts/gen_backend_rsp.py", self.work,
+                    "--msvc-runtime=MultiThreaded",
+                )
+                response = (self.work / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+                for source in sources:
+                    with self.subTest(source=source.name):
+                        self.assertNotIn(f"{source.name}.{extension}", response)
+                self.assertIn("libkeel_rt.a", response)
 
     def test_backend_response_rejects_unexpanded_generator_expressions(self):
         script = ROOT / "scripts/gen_backend_rsp.py"

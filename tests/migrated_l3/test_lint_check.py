@@ -335,17 +335,27 @@ class LintCheckMigrationTests(unittest.TestCase):
                 os.symlink(configured, alias, target_is_directory=True)
             verify(self.env(KEEL_STD_DIR='../.././std-alias', KEEL_INSTALLED_ROOT=configured_root), relocated)
         user = self.write('configured-std-extra/escape.kova', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
+        borrow = self.write('configured-std-extra/borrow.kova', '''package std.borrow
+pub struct Window { bytes: []u8 }
+pub fn leak(input: Window) -> Window { input }
+''')
         rejected = self.run_check(user, '--format=json', compiler=relocated, cwd=project, env=configured_env)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('E0901', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
-        self.assertIn('E0906', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
+        rejected = self.run_check(borrow, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('E0712', rejected.stdout, 'a std package name outside the selected root must not gain borrow exemptions: ' + rejected.stdout + rejected.stderr)
         if os.name != 'nt':
             os.symlink(user, configured / 'escape.kova')
             escape = self.write('tmp/project/escape.kova', 'package escaped_root_test\nimport std.escape\npub fn main() {}\n')
             escaped = self.run_check(escape, '--format=json', compiler=relocated, cwd=project, env=configured_env)
             self.assertNotEqual(escaped.returncode, 0)
             self.assertIn('E0901', escaped.stdout, 'a symlink escaping std must not gain layout exemptions: ' + escaped.stdout + escaped.stderr)
-            self.assertIn('E0906', escaped.stdout, 'a symlink escaping std must not gain layout exemptions: ' + escaped.stdout + escaped.stderr)
+            os.symlink(borrow, configured / 'borrow.kova')
+            escape.write_text('package escaped_root_test\nimport std.borrow\npub fn main() {}\n')
+            escaped = self.run_check(escape, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+            self.assertNotEqual(escaped.returncode, 0)
+            self.assertIn('E0712', escaped.stdout, 'a symlink escaping std must not gain borrow exemptions: ' + escaped.stdout + escaped.stderr)
 
     def test_stage1_cross_package_generic_static(self):
         """C++ 500-505: cross-package generic static call trusts its trait contract."""
