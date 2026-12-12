@@ -391,8 +391,8 @@ struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
 struct Wrapper { interior: Option[ref mut Node] }
 
-fn update(arena: MutIsland[i64, ArenaMgr], link: bool) -> i64 {
-    return arena.with_mut(|root: ref mut i64| -> i64 {
+fn update(arena: MutIsland[ArenaMgr], link: bool) -> i64 {
+    return arena.with_mut(|root: ref mut ArenaMgr| -> i64 {
         let mut entry = Entry { child: None }
         if link { entry.child = Some(new Node { value: 1 }) }
         else { entry.child = None }
@@ -418,8 +418,8 @@ fn reassign(arena: ArenaMgr, tag_first: bool) -> i64 {
     }
 }
 
-fn reassign_cycle(arena: MutIsland[i64, ArenaMgr], replace: bool) -> bool {
-    return arena.with_mut(|root: ref mut i64| -> bool {
+fn reassign_cycle(arena: MutIsland[ArenaMgr], replace: bool) -> bool {
+    return arena.with_mut(|root: ref mut ArenaMgr| -> bool {
         let mut first = new LinkedNode { child: None }
         let second = new LinkedNode { child: None }
         first.child = Some(first)
@@ -474,7 +474,7 @@ struct Held { interior: Option[ref frozen Node] }
 struct Holder { interior: Option[ref frozen Node] }
 
 fn read_held(value: Held) -> i64 {
-    let holder = new Holder { interior: value.interior }
+    let holder = Holder { interior: value.interior }
     return if holder.interior.is_some() { 1 } else { 0 }
 }
 """)
