@@ -2,7 +2,7 @@
 
 package std.http
 
-import std.collections.{Vec}
+import std.collections.{Deque}
 import std.task.{monotonic_now_ns}
 import std.text
 import std.internal.rt
@@ -37,7 +37,7 @@ struct RouteSelection {
 }
 
 pub struct HttpRouter {
-    routes: Vec[HttpRoute],
+    routes: Deque[HttpRoute],
 }
 
 pub type Router = HttpRouter
@@ -174,21 +174,21 @@ impl HttpRouter {
     // Copy the route table. Its strings and captures must outlive the router.
     // Equally specific routes are tried in registration order.
     pub fn from_routes(routes: []HttpRoute) -> HttpRouter {
-        let owned = Vec[HttpRoute].with_capacity(routes.len())
-        for route in routes { owned.push(route) }
+        let owned = Deque[HttpRoute].with_capacity(routes.len())
+        for route in routes { owned.push_back(route) }
         return HttpRouter { routes: owned }
     }
 
     pub fn create(routes: []HttpRoute) -> HttpRouter { return HttpRouter.from_routes(routes) }
 
     pub fn new() -> HttpRouter {
-        return HttpRouter { routes: Vec[HttpRoute].create() }
+        return HttpRouter { routes: Deque[HttpRoute].create() }
     }
 
     // Routes registered this way use their one-based position as their ID.
     pub fn route(mut self, method: String, pattern: String, handler: HttpHandler) -> void {
         let routes = self.routes
-        routes.push(HttpRoute { method: method, pattern: pattern, id: routes.len() + 1, handler: Some(handler) })
+        routes.push_back(HttpRoute { method: method, pattern: pattern, id: routes.len() + 1, handler: Some(handler) })
     }
 
     pub fn get(mut self, pattern: String, handler: HttpHandler) -> void {
@@ -244,7 +244,7 @@ impl HttpRouter {
     }
 
     // Use dispatch() for routes with an ID and a shared handler.
-    pub fn handle(self, request: HttpRequest) -> RoutedResponse {
+    pub fn handle(self, move request: HttpRequest) -> RoutedResponse {
         let selection = self.select(request.method, request.path)
         let route = selection.matched
         if route.status == 404 {
@@ -254,28 +254,28 @@ impl HttpRouter {
             return RoutedResponse { response: HttpResponse.text(405, "Method Not Allowed"), allow: route.allow() }
         }
         let response = if let Some(handler) = selection.handler {
-            handler(request, route.params) catch { HttpResponse.internal_error("Internal Server Error") }
+            handler(move request, route.params) catch { HttpResponse.internal_error("Internal Server Error") }
         } else {
             HttpResponse.internal_error("Internal Server Error")
         }
-        return RoutedResponse { response: response, allow: "" }
+        return RoutedResponse { response: move response, allow: "" }
     }
 
-    fn dispatch_with_fallback(self, request: HttpRequest, chain: MiddlewareChain, fallback: RouteInvoker) -> RoutedResponse {
+    fn dispatch_with_fallback(self, move request: HttpRequest, chain: MiddlewareChain, fallback: RouteInvoker) -> RoutedResponse {
         let selection = self.select(request.method, request.path)
         let invoker = match selection.handler {
             Some(handler) => RouteInvoker.Closure(handler),
             None => fallback,
         }
-        return chain.run_invoke(request, selection.matched, invoker)
+        return chain.run_invoke(move request, selection.matched, invoker)
     }
 
-    pub fn handle_with_middleware(self, request: HttpRequest, chain: MiddlewareChain) -> RoutedResponse {
-        return self.dispatch_with_fallback(request, chain, RouteInvoker.None)
+    pub fn handle_with_middleware(self, move request: HttpRequest, chain: MiddlewareChain) -> RoutedResponse {
+        return self.dispatch_with_fallback(move request, chain, RouteInvoker.None)
     }
 
-    pub fn dispatch(self, request: HttpRequest, chain: MiddlewareChain, handler: HttpRouteHandler) -> RoutedResponse {
-        return self.dispatch_with_fallback(request, chain, RouteInvoker.Handler(handler))
+    pub fn dispatch(self, move request: HttpRequest, chain: MiddlewareChain, handler: HttpRouteHandler) -> RoutedResponse {
+        return self.dispatch_with_fallback(move request, chain, RouteInvoker.Handler(handler))
     }
 
     pub fn destroy(self) -> void {
@@ -290,6 +290,13 @@ pub struct MiddlewareContext {
 }
 
 impl MiddlewareContext {
+    // Each by-value hook owns its request. Keep the original for recovery
+    // and for after hooks when a before hook returns an early response.
+    fn snapshot(self) -> MiddlewareContext {
+        return MiddlewareContext { request: self.request.snapshot(),
+            request_id: self.request_id, started_ns: self.started_ns }
+    }
+
     pub fn elapsed_ns(self) -> i64 {
         return monotonic_now_ns() - self.started_ns
     }
@@ -318,7 +325,7 @@ enum RouteInvoker {
 }
 
 pub struct MiddlewareChain {
-    hooks: Option[Vec[HttpMiddleware]],
+    hooks: Option[Deque[HttpMiddleware]],
     recover: HttpRecover,
 }
 
@@ -327,9 +334,9 @@ impl MiddlewareChain {
     // After hooks unwind in reverse order, including after early replies.
     pub fn create(hooks: []HttpMiddleware, recover: HttpRecover) -> MiddlewareChain {
         if hooks.len() == 0 { return MiddlewareChain { hooks: None, recover: recover } }
-        let owned = Vec[HttpMiddleware].create()
+        let owned = Deque[HttpMiddleware].create()
         for hook in hooks {
-            owned.push(hook)
+            owned.push_back(hook)
         }
         return MiddlewareChain { hooks: Some(owned), recover: recover }
     }
@@ -338,18 +345,18 @@ impl MiddlewareChain {
         if let Some(hooks) = self.hooks { hooks.destroy() }
     }
 
-    fn run_invoke(self, request: HttpRequest, route: RouteMatch, invoker: RouteInvoker) -> RoutedResponse {
-        let mut state = MiddlewareContext { request: request, request_id: "", started_ns: monotonic_now_ns() }
+    fn run_invoke(self, move request: HttpRequest, route: RouteMatch, invoker: RouteInvoker) -> RoutedResponse {
+        let mut state = MiddlewareContext { request: move request, request_id: "", started_ns: monotonic_now_ns() }
         let recover = self.recover
         let mut index = 0
         let mut reply: Option[HttpResponse] = None
         if let Some(hooks) = self.hooks {
             while index < hooks.len() {
-                let before = hooks.index_get(index).before
+                let before = hooks.iter_get(index).before
                 index += 1
-                match before(state) {
-                    MiddlewareStep.Continue(updated) => { state = updated },
-                    MiddlewareStep.Reply(response) => { reply = Some(response); break },
+                match before(state.snapshot()) {
+                    MiddlewareStep.Continue(move updated) => { state = move updated },
+                    MiddlewareStep.Reply(move response) => { reply = Some(response); break },
                 }
             }
         }
@@ -361,10 +368,10 @@ impl MiddlewareChain {
             } else {
                 match invoker {
                     RouteInvoker.Handler(handler) => {
-                        handler(route, state) catch error { recover(state, error) }
+                        handler(route, state.snapshot()) catch error { recover(state.snapshot(), error) }
                     },
                     RouteInvoker.Closure(handler) => {
-                        handler(state.request, route.params) catch error { recover(state, error) }
+                        handler(state.request.snapshot(), route.params) catch error { recover(state.snapshot(), error) }
                     },
                     RouteInvoker.None => {
                         HttpResponse.text(500, "Internal Server Error")
@@ -375,11 +382,11 @@ impl MiddlewareChain {
         if let Some(hooks) = self.hooks {
             while index > 0 {
                 index -= 1
-                let after = hooks.index_get(index).after
-                response = after(state, response)
+                let after = hooks.iter_get(index).after
+                response = after(state.snapshot(), move response)
             }
         }
         let allow = if route.status == 405 && response.status == 405 { route.allow() } else { "" }
-        return RoutedResponse { response: response, allow: allow }
+        return RoutedResponse { response: move response, allow: allow }
     }
 }

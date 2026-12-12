@@ -137,15 +137,14 @@ pub struct SseStream {
 
 impl SseStream {
     pub fn open(conn: HttpKeepAliveConn, keep_alive: bool) -> Result[SseStream, HttpErr] {
-        let response = HttpResponse.sse("")
-        defer response.body.destroy()
-        return Ok(SseStream { writer: try conn.begin_chunked(response, keep_alive) })
+        let mut response = HttpResponse.sse("")
+        return Ok(SseStream { writer: try conn.begin_chunked(mut response, keep_alive) })
     }
 
     fn send(mut self, text: String) -> Result[void, HttpErr] {
         let bytes = try http_bytes_from_text(text)
         defer bytes.destroy()
-        return self.writer.write_chunk(bytes)
+        return self.writer.write_chunk(bytes.as_slice())
     }
 
     pub fn push(mut self, event: SseEvent) -> Result[void, HttpErr] {
@@ -187,21 +186,21 @@ pub struct SseReader {
 impl SseReader {
     pub fn create(body: HttpBodyReader, max_event_bytes: i64) -> Result[SseReader, HttpErr] {
         if max_event_bytes <= 0 { return Err(HttpErr.MessageTooLarge) }
-        let block = Bytes.with_capacity(4096) catch { return Err(HttpErr.OutOfMemory) }
-        return Ok(SseReader { body: body, block: block, offset: 0, skip_lf: false,
+        let mut block = Bytes.try_with_capacity(4096) catch { return Err(HttpErr.OutOfMemory) }
+        return Ok(SseReader { body: body, block: move block, offset: 0, skip_lf: false,
             max_event_bytes: max_event_bytes, first_line: true })
     }
 
-    fn read_line(mut self, line: Bytes, limit: i64) -> Result[bool, HttpErr] {
+    fn read_line(mut self, mut line: Bytes, limit: i64) -> Result[bool, HttpErr] {
         line.clear()
         while true {
             if self.offset == self.block.len() {
                 self.block.clear()
                 self.offset = 0
-                let count = try self.body.read_block(self.block, 4096)
+                let count = try self.body.read_block(mut self.block, 4096)
                 if count == 0 { return Ok(false) }
             }
-            let address = http_bytes_address(self.block)
+            let address = http_bytes_address(self.block.as_slice())
             if self.skip_lf {
                 self.skip_lf = false
                 if scan_byte(address, self.offset) == 10 { self.offset += 1 }
@@ -215,7 +214,7 @@ impl SseReader {
             }
             let count = self.offset - start
             if count > limit - line.len() { return Err(HttpErr.MessageTooLarge) }
-            try http_append_span(line, address + start, count)
+            try http_append_span(mut line, address + start, count)
             if self.offset < size {
                 self.skip_lf = scan_byte(address, self.offset) == 13
                 self.offset += 1
@@ -228,11 +227,11 @@ impl SseReader {
     // Returns as soon as a blank line dispatches an event, even when the
     // upstream HTTP chunk or the event stream is still open.
     pub fn next_event(mut self) -> Result[Option[SseEvent], HttpErr] {
-        let line = Bytes.create() catch { return Err(HttpErr.OutOfMemory) }
+        let mut line = Bytes.new()
         defer line.destroy()
         let mut pending = SseFields.empty()
         let mut remaining = self.max_event_bytes
-        while try self.read_line(line, remaining) {
+        while try self.read_line(mut line, remaining) {
             let mut text = line.to_str() catch { return Err(HttpErr.Malformed) }
             if self.first_line {
                 self.first_line = false
@@ -250,7 +249,7 @@ impl SseReader {
         return Ok(None)
     }
 
-    pub fn destroy(self) -> void { self.block.destroy() }
+    pub fn destroy(move self) -> void { self.block.destroy() }
 }
 
 fn sse_parse_retry(value: String) -> Option[i64] {
@@ -312,7 +311,7 @@ impl SseFields {
 
 // Parse a complete event-stream body, dropping any unterminated final event.
 pub fn sse_parse(raw: String) -> Vec[SseEvent] {
-    let events = Vec[SseEvent].create()
+    let mut events = Vec[SseEvent].new()
     let mut pending = SseFields.empty()
     let mut position = 0
     while let Some(line) = sse_line_at(raw, position) {

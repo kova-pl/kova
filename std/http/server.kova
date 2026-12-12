@@ -3,12 +3,13 @@
 package std.http
 
 import std.net
+import std.sync.{LockSlot}
 import std.obs.trace.{TraceParent, TraceState, trace_id, span_id, parse_traceparent, format_traceparent, parse_tracestate, format_tracestate}
 import std.obs.logging.task_fields.{TaskLogFields}
 import std.time.{Deadline}
 import std.task.{TaskMgr, TaskScope, SpawnErr, monotonic_now_ns, scope}
-import std.obs.{LogFields, with_log_fields}
-import std.crypto.{random_hex}
+import std.obs.fields.{LogFields, with_log_fields}
+import std.crypto.random.{random_hex}
 import std.collections.{Vec}
 import std.tls
 import std.mem.{ArenaMgr}
@@ -26,9 +27,9 @@ pub struct HttpConn {
 }
 
 impl HttpConn {
-    pub fn respond(self, response: HttpResponse) -> Result[void, HttpErr] {
+    pub fn respond(self, mut response: HttpResponse) -> Result[void, HttpErr] {
         defer self.conn.close()
-        return self.conn.respond(response, false)
+        return self.conn.respond(mut response, false)
     }
 
     pub fn close(mut self) -> void {
@@ -101,11 +102,11 @@ impl HttpServer {
             conn.close()
             return Err(error)
         }
-        let Some(request) = next else {
+        let Some(move request) = next else {
             conn.close()
             return Err(HttpErr.Incomplete)
         }
-        return Ok(HttpConn { request: request, conn: conn })
+        return Ok(HttpConn { request: move request, conn: conn })
     }
 
     pub fn close(mut self) -> void {
@@ -237,11 +238,17 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
     return config
 }
 
-fn http_dispatch[Ctx](manager: TaskMgr, request: HttpRequest, trace: Option[HttpTraceContext],
+fn http_dispatch[Ctx](manager: TaskMgr, move request: HttpRequest, trace: Option[HttpTraceContext],
     handler: HttpServeHandler[Ctx], ctx: Ctx) -> HttpResponse {
+    // The scoped callbacks are copyable. Transfer the request exactly once.
+    let pending = LockSlot[Option[HttpRequest]].new(Some(move request))
+    defer pending.destroy()
     return http_with_trace[HttpResponse](trace, || {
         return scope[HttpResponse](manager, Deadline.none(), |children: TaskScope| {
-            return handler(request, ctx, RequestScope { tasks: children, trace: trace }) catch {
+            let Some(move incoming) = pending.replace(None) else {
+                return HttpResponse.internal_error("request already dispatched")
+            }
+            return handler(move incoming, ctx, RequestScope { tasks: children, trace: trace }) catch {
                 HttpResponse.internal_error("Internal Server Error")
             }
         }) catch { HttpResponse.internal_error("Internal Server Error") }
@@ -257,10 +264,11 @@ fn http_serve_exchange[Ctx](conn: HttpKeepAliveConn, manager: TaskMgr, handler: 
     defer arena.destroy()
     with (mem: arena) {
         let next = conn.next_request() catch { return false }
-        let Some(request) = next else { return false }
+        let Some(move request) = next else { return false }
         let trace = http_request_trace(request.headers)
-        let response = http_dispatch(manager, request, trace, handler, ctx)
-        conn.respond(http_trace_response(response, trace), true) catch { return false }
+        let response = http_dispatch(manager, move request, trace, handler, ctx)
+        let mut traced = http_trace_response(move response, trace)
+        conn.respond(mut traced, true) catch { return false }
     }
     return true
 }
@@ -382,7 +390,8 @@ fn http_trace_request_headers(headers: String) -> String {
     return output
 }
 
-fn http_trace_response(mut response: HttpResponse, trace: Option[HttpTraceContext]) -> HttpResponse {
+fn http_trace_response(move original: HttpResponse, trace: Option[HttpTraceContext]) -> HttpResponse {
+    let mut response = move original
     let Some(ctx) = trace else { return response }
     if header_value(response.headers, "traceparent") == None {
         let wire = format_traceparent(ctx.parent) catch { return response }
@@ -398,7 +407,7 @@ fn http_trace_response(mut response: HttpResponse, trace: Option[HttpTraceContex
 fn http_query_decode(text: String) -> Option[String] {
     if !contains(text, "%") && !contains(text, "+") { return Some(text) }
     let size = byte_len(text)
-    let output = Bytes.with_capacity(size) catch { return None }
+    let mut output = Bytes.try_with_capacity(size) catch { return None }
     defer output.destroy()
     let mut pos = 0
     while pos < size {
@@ -470,11 +479,11 @@ pub fn header_value(headers: String, name: String) -> Option[String] {
 }
 
 pub fn header_values(headers: String, name: String) -> Vec[String] {
-    let values = Vec[String].with_capacity(1)
+    let mut values = Vec[String].with_capacity(1)
     let mut offset = 0
     while let Some(field) = find_http_header(headers, name, offset) {
-        values.push(field.value)
         offset = field.next
+        values.push(field.value)
     }
     return values
 }

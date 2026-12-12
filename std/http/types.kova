@@ -117,6 +117,15 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    fn snapshot(self) -> HttpRequest {
+        let body = self.body.slice_copy(0, self.body.len()) catch {
+            assert_msg(false, "cannot snapshot HTTP request")
+            Bytes.new()
+        }
+        return HttpRequest { method: self.method, path: self.path, query: self.query,
+            headers: self.headers, body: move body }
+    }
+
     pub fn body_text(self) -> Result[String, HttpErr] {
         return Ok(self.body.to_str() catch { return Err(HttpErr.Malformed) })
     }
@@ -146,8 +155,8 @@ pub fn text_response(status: i64, body: String) -> HttpResponse {
 }
 
 impl HttpResponse {
-    pub fn binary(status: i64, content_type: String, body: Bytes) -> HttpResponse {
-        return HttpResponse { status: status, content_type: content_type, headers: "", body: body }
+    pub fn binary(status: i64, content_type: String, move body: Bytes) -> HttpResponse {
+        return HttpResponse { status: status, content_type: content_type, headers: "", body: move body }
     }
 
     pub fn body_text(self) -> Result[String, HttpErr] {
@@ -207,10 +216,10 @@ impl HttpResponse {
         }
         let headers = self.headers + name + ": " + value + "\r\n"
         if byte_len(headers) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
-        return Ok(HttpResponse { status: self.status, content_type: self.content_type, headers: headers, body: self.body })
+        return Ok(HttpResponse { status: self.status, content_type: self.content_type, headers: headers, body: self.body.slice_copy(0, self.body.len()) catch { return Err(HttpErr.OutOfMemory) } })
     }
 
-    pub fn with_header(self, name: String, value: String) -> HttpResponse {
+    pub fn with_header(move self, name: String, value: String) -> HttpResponse {
         return self.try_with_header(name, value) catch { self }
     }
 }
@@ -510,14 +519,14 @@ pub struct RoutedResponse {
 }
 
 
-fn http_bytes_address(bytes: Bytes) -> i64 {
-    return builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr()))
+fn http_bytes_address(bytes: []u8) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(bytes.as_ptr()))
 }
 
-fn http_append_span(dst: Bytes, address: i64, count: i64) -> Result[void, HttpErr] {
+fn http_append_span(mut dst: Bytes, address: i64, count: i64) -> Result[void, HttpErr] {
     if count == 0 { return Ok(void) }
     let end = dst.len()
-    dst.reserve(count) catch { return Err(HttpErr.OutOfMemory) }
+    dst.try_reserve(builtin.lossy_to[usize](count)) catch { return Err(HttpErr.OutOfMemory) }
     unsafe {
         let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)),
             ptr.from_addr[*const u8](builtin.lossy_to[usize](address)), builtin.lossy_to[usize](count))
@@ -527,8 +536,8 @@ fn http_append_span(dst: Bytes, address: i64, count: i64) -> Result[void, HttpEr
 }
 
 fn http_copy_bytes(address: i64, count: i64) -> Result[Bytes, HttpErr] {
-    let bytes = Bytes.with_capacity(count) catch { return Err(HttpErr.OutOfMemory) }
-    http_append_span(bytes, address, count) catch error {
+    let mut bytes = Bytes.try_with_capacity(count) catch { return Err(HttpErr.OutOfMemory) }
+    http_append_span(mut bytes, address, count) catch error {
         bytes.destroy()
         return Err(error)
     }
