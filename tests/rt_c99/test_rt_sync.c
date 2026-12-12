@@ -744,24 +744,105 @@ static void test_comutex_contention(void) { WS(1363, ws, 4);
     for (int i = 0; i < 4; ++i) SPAWN_WS(1369, ws, increment_under_mutex, &counter);
     keel_os_thread_join(first); keel_os_thread_join(second_thread); CHECK(1373, keel_ws_sched_wait_idle(ws, after(5 * second)) && counter.count == 3000);
     keel_ws_sched_destroy(ws); }
-typedef struct { keel_once_t once; keel_completion_t started, parked; TEST_ATOMIC(int) calls; int published; } OnceRetry;
+typedef struct {
+    keel_once_t once;
+    keel_once_map_t* map;
+    keel_completion_t started, parked;
+    TEST_ATOMIC(int) calls;
+    int published;
+    bool trap;
+} OnceRetry;
 static bool initialize_once(void* arg) { OnceRetry* retry = arg;
     if (test_fetch_add(&retry->calls, 1) == 0) {
         keel_completion_signal(&retry->started); WAIT_EVENT(1390, &retry->parked, after(second));
+        if (retry->trap) keel_trap("once leader trapped");
         return false; }
     retry->published = 42;
     return true; }
+static int64_t load_once_map(int64_t key, void* arg) {
+    CHECK(0, initialize_once(arg));
+    return key + 1;
+}
+static int64_t run_once_retry(void* arg) {
+    OnceRetry* retry = arg;
+    if (!retry->map) return keel_once_call(&retry->once, initialize_once, retry, NULL, after(second));
+    int64_t value = 0;
+    const keel_wait_status_t result = keel_once_map_get_wait(
+        retry->map, 41, load_once_map, retry, &value, NULL, after(second));
+    CHECK(0, result != KEEL_WAIT_OK || value == 42);
+    return result;
+}
 static void retry_once(void* arg) { OnceRetry* retry = arg;
     WAIT_EVENT(1400, &retry->started, after(second)); observe_park(&retry->parked);
-    CHECK(1402, keel_once_call(&retry->once, initialize_once, retry, NULL, after(second)) == KEEL_WAIT_OK && retry->published == 42); observe_park(NULL); }
+    CHECK(1402, run_once_retry(retry) == KEEL_WAIT_OK && retry->published == 42); observe_park(NULL); }
 static void lead_once(void* arg) { OnceRetry* retry = arg;
-    CHECK(1415, keel_once_call(&retry->once, initialize_once, retry, NULL, after(second)) == KEEL_SYNC_WAIT_INIT_FAILED); }
-static void test_once_retry(void) { OnceRetry retry = {0};
+    if (retry->trap) {
+        keel_trap_info_t info = {0};
+        CHECK(0, !keel_rt_isolate_call(run_once_retry, retry, NULL, NULL, NULL, &info));
+        CHECK(0, strcmp(info.message, "once leader trapped") == 0);
+    } else {
+        CHECK(1415, run_once_retry(retry) == KEEL_SYNC_WAIT_INIT_FAILED);
+    }
+}
+static void test_once_retry(bool trap, bool use_map) {
+    OnceRetry retry = {.trap = trap};
+    if (use_map) {
+        retry.map = keel_once_map_create();
+        CHECK(0, retry.map);
+    }
     keel_once_init(&retry.once); LOCAL(1413, local, 0); keel_os_thread_t leader = start_thread(lead_once, &retry); SPAWN_LOCAL(1418, local, retry_once, &retry);
     LOCAL_IDLE(1419, local, after(5 * second)); keel_os_thread_join(leader);
-    CHECK(1421, keel_once_call(&retry.once, initialize_once, &retry, NULL, 0) == KEEL_WAIT_OK && test_load(&retry.calls) == 2 &&
+    CHECK(1421, run_once_retry(&retry) == KEEL_WAIT_OK && test_load(&retry.calls) == 2 &&
           retry.published == 42);
+    keel_once_map_destroy(retry.map);
     keel_local_sched_destroy(local); }
+
+typedef struct {
+    keel_cleanup_node_t node;
+    int calls, cleanups;
+} OnceLiveCleanup;
+
+static void run_once_live_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    OnceLiveCleanup* test = arg;
+    CHECK(0, reason == KEEL_CLEANUP_NORMAL);
+    ++test->cleanups;
+}
+
+static bool initialize_with_live_cleanup(void* arg) {
+    OnceLiveCleanup* test = arg;
+    ++test->calls;
+    keel_cleanup_push(&test->node, KEEL_CLEANUP_KIND_DEFER, run_once_live_cleanup, test);
+    return true;
+}
+
+static int64_t load_with_live_cleanup(int64_t key, void* arg) {
+    initialize_with_live_cleanup(arg);
+    return key + 1;
+}
+
+static void test_once_live_cleanup(bool use_map) {
+    OnceLiveCleanup test = {0};
+    keel_cleanup_node_t* mark = keel_cleanup_top();
+    keel_once_t once;
+    keel_once_init(&once);
+    keel_once_map_t* map = use_map ? keel_once_map_create() : NULL;
+    CHECK(0, !use_map || map);
+    for (int i = 0; i < 2; ++i) {
+        if (use_map) {
+            int64_t value = 0;
+            CHECK(0, keel_once_map_get_wait(map, 41, load_with_live_cleanup, &test, &value,
+                                           NULL, 0) == KEEL_WAIT_OK && value == 42);
+        } else {
+            CHECK(0, keel_once_call(&once, initialize_with_live_cleanup, &test, NULL, 0) == KEEL_WAIT_OK);
+        }
+        CHECK(0, keel_cleanup_top() == &test.node && test.node.prev == mark);
+        CHECK(0, test.calls == 1 && test.cleanups == 0);
+    }
+    keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+    CHECK(0, keel_cleanup_top() == mark && test.cleanups == 1);
+    keel_once_map_destroy(map);
+}
+
 typedef struct { keel_singleflight_t flight; keel_once_map_t* map; bool legacy_follower; keel_completion_t started, parked; TEST_ATOMIC(int) calls; } FlightTest;
 static int64_t load_flight(int64_t key, void* arg) { FlightTest* test = arg;
     if (test_fetch_add(&test->calls, 1) == 0) {
@@ -1483,7 +1564,10 @@ int main(void) {
     test_ordered_select_explicit_deadline(); test_tick_free_expired_scope_cancel(); test_abi_select_pre_ready();
     test_abi_select_inline_fast_path(); test_abi_select_inline_ex_channel_fast_path(); test_abi_select_closed();
     test_abi_select_ticks(); test_abi_select_cancellation(); test_abi_select_cross_carrier();
-    test_channel_families(); test_lock_handoffs(); test_comutex_contention(); test_once_retry(); test_singleflight_and_once_map();
+    test_channel_families(); test_lock_handoffs(); test_comutex_contention();
+    test_once_retry(false, false); test_once_retry(true, false); test_once_retry(true, true);
+    test_once_live_cleanup(false); test_once_live_cleanup(true);
+    test_singleflight_and_once_map();
     test_suspended_singleflight(false); test_suspended_singleflight(true);
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
     test_legacy_scope_outcomes(); test_canceled_scope_join_error();
