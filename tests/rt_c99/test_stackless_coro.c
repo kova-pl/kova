@@ -844,6 +844,44 @@ static void test_scheduler_destroy_waits_for_claimed_channel_wake(void) {
     keel_mpmc_chan_destroy(race.channel);
 }
 
+typedef struct {
+    int64_t manager;
+    keel_atomic_i64_t start;
+    int64_t spawn_status;
+    int completed;
+} manager_spawn_race;
+
+static void* complete_manager_stackless_task(void* arg) {
+    manager_spawn_race* race = arg;
+    ++race->completed;
+    return NULL;
+}
+
+static void spawn_first_manager_stackless_task(void* arg) {
+    manager_spawn_race* race = arg;
+    while (!keel_atomic_i64_load(&race->start, KEEL_MEM_ACQUIRE)) sched_yield();
+    race->spawn_status = keel_vthread_spawn_stackless(
+        race->manager, complete_manager_stackless_task, race);
+}
+
+static void test_manager_destroy_races_first_stackless_spawn(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    for (int i = 0; i < 64; ++i) {
+        manager_spawn_race race = {.manager = keel_vthread_isolated_create(1, 0), .spawn_status = -1};
+        require(race.manager != 0, "spawn race manager creation failed");
+        /* This managed task keeps the manager alive until the spawn returns. */
+        require(keel_vthread_spawn_native(race.manager, spawn_first_manager_stackless_task, &race)
+                    == KEEL_SPAWN_OK, "spawn race native task");
+        keel_atomic_i64_store(&race.start, 1, KEEL_MEM_RELEASE);
+        keel_vthread_destroy(race.manager);
+        require((race.spawn_status == KEEL_SPAWN_OK && race.completed == 1) ||
+                (race.spawn_status == KEEL_SPAWN_SHUTTING_DOWN && race.completed == 0),
+                "first stackless spawn must drain or reject at shutdown (status=%" PRId64 ", completed=%d)",
+                race.spawn_status, race.completed);
+    }
+    require(keel_sl_global_stats().active == active, "first stackless spawn leaked an active task");
+}
+
 static void* trigger_cancel(void* token) {
     keel_cancel_trigger(token);
     return NULL;
@@ -1240,6 +1278,7 @@ int main(int argc, char** argv) {
     test_ten_thousand_sleeping_tasks();
 #if !defined(_WIN32)
     test_scheduler_destroy_waits_for_claimed_channel_wake();
+    test_manager_destroy_races_first_stackless_spawn();
     test_reactor_sleep_concurrent_cancel();
     test_reactor_timer_callback_cancels_token();
 #endif

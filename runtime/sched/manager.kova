@@ -133,14 +133,15 @@ fn isolated_create(workers: i64, max_tasks: i64) -> i64 {
 @export("keel_vthread_local_create")
 fn local_create(max_tasks: i64) -> i64 { return manager_create(0, max_tasks, false) }
 
-fn manager_enable_stackless(manager: usize) -> usize {
-    if manager_closing(manager) { return 0 }
-    let mut sl = manager_stackless(manager)
-    if sl != 0 { return sl }
+fn manager_lock_stackless() -> usize {
     let gate = unsafe { kova_vthread_stackless_gate() }
     while atomic_exchange_u32(gate, 1) != 0 {}
-    sl = atomic_load_usize(manager + M_STACKLESS, .Relaxed)
-    if sl == 0 && !atomic_load_bool(manager + M_SHUTDOWN, .Relaxed) {
+    return gate
+}
+
+fn manager_enable_stackless_locked(manager: usize) -> usize {
+    let mut sl = manager_stackless(manager)
+    if sl == 0 {
         let cap = manager_read[usize](manager, M_MAX_TASKS)
         sl = unsafe {
             if manager_isolated(manager) { keel_sl_sched_create(manager_read[usize](manager, M_WORKERS), cap) }
@@ -148,7 +149,6 @@ fn manager_enable_stackless(manager: usize) -> usize {
         }
         if sl != 0 { atomic_store_usize(manager + M_STACKLESS, sl, .Release) }
     }
-    atomic_store_u32(gate, 0, .Release)
     return sl
 }
 
@@ -191,8 +191,10 @@ fn manager_now() -> i64 {
 fn manager_destroy(handle: i64) {
     let manager = builtin.lossy_to[usize](handle)
     if manager == 0 { return }
+    let gate = manager_lock_stackless()
     atomic_store_bool(manager + M_SHUTDOWN, true, .Release)
     let sl = atomic_exchange_usize(manager + M_STACKLESS, 0)
+    atomic_store_u32(gate, 0, .Release)
     unsafe {
         if sl != 0 {
             while !manager_drained(manager, sl, manager_now().wrapping_add(1000000)) {}
@@ -267,10 +269,16 @@ fn manager_spawn_native(handle: i64, entry: usize, arg: usize) -> i64 {
 @export("keel_vthread_spawn_stackless")
 fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
     let manager = builtin.lossy_to[usize](handle)
-    if manager == 0 || entry == 0 || manager_closing(manager) { return SHUTTING_DOWN }
-    let sl = manager_enable_stackless(manager)
-    if sl == 0 { return OVERLOADED }
-    return unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64
+    if manager == 0 || entry == 0 { return SHUTTING_DOWN }
+    // Keep the scheduler attached through admission. Destroy drains it after
+    // closing this gate to further submissions and detaching the scheduler.
+    let gate = manager_lock_stackless()
+    let status = if manager_closing(manager) { SHUTTING_DOWN } else {
+        let sl = manager_enable_stackless_locked(manager)
+        if sl == 0 { OVERLOADED } else { unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64 }
+    }
+    atomic_store_u32(gate, 0, .Release)
+    return status
 }
 
 fn run_permit(address: usize) {
