@@ -1,7 +1,23 @@
 #include "../runtime/native/rt_sched_deque.h"
+#include "../runtime/native/rt_sched_home.h"
 #include "../runtime/native/rt_sched_park.h"
 #include "keel/runtime/rt_coro.h"
-#include "keel/runtime/rt_internal.h"
+#include <stdlib.h>
+
+/* Bootstrap compiler tasks use dedicated stacks until the Kova runtime links. */
+bool kova_home_stack_enabled(void) { return false; }
+
+int32_t kova_home_stack_prepare(kova_home_stack_t* state, keel_exec_rec_t* rec,
+                               keel_stack_pool_t* pool, void* home, bool worker_home) {
+    (void)state; (void)rec; (void)pool; (void)home; (void)worker_home;
+    abort();
+}
+
+bool kova_home_stack_return(kova_home_stack_t* state, keel_exec_rec_t* rec,
+                           keel_stack_pool_t* pool, bool was_shared) {
+    (void)state; (void)rec; (void)pool; (void)was_shared;
+    abort();
+}
 
 /* The bootstrap compiler can fall back to the scheduler injection queue
  * before it has compiled the Kova runtime archive. */

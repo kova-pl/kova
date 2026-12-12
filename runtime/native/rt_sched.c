@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_stackless.h"
 #include "rt_sched_deque.h"
+#include "rt_sched_home.h"
 #include "rt_sched_park.h"
 #include "rt_stackless_internal.h"
 
@@ -124,14 +125,7 @@ typedef struct {
      * pinned owner. Never polled directly, so an unavailable stack cannot
      * turn the worker into a spin loop. */
     ready_queue_t waiting;
-    /* Lazily acquired fixed-VA execution stack for freeze mode. */
-    keel_stack_t* shared_stack;
-    /* The task currently holding shared_stack across a nonterminal return.
-     * While set, other tasks must not be bound or thawed onto that stack. */
-    keel_exec_rec_t* shared_busy;
-    /* Tasks frozen against shared_stack. Promotion is refused while nonzero
-     * so the stack can never be lost to a sibling that still references it. */
-    size_t frozen_count;
+    kova_home_stack_t home_stack;
     keel_ws_worker_stats_t stats;
     _Atomic uint64_t dispatch_count;
     /* One L1-hot handoff slot. Only the owning worker publishes into it;
@@ -183,9 +177,7 @@ struct ready_sched {
     keel_stack_pool_t stacks;
     keel_exec_cache_t local_fibers;
     keel_sim_chaos_t* chaos;
-    keel_stack_t* local_shared_stack;
-    keel_exec_rec_t* local_shared_busy;
-    size_t local_frozen_count;
+    kova_home_stack_t local_home_stack;
     ws_worker_t* workers;
     keel_sched_obs_worker_t* local_obs;
     _Atomic uint32_t obs_query_epoch;
@@ -680,7 +672,7 @@ static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
             fputs("keel: slab stacks take precedence over coroutine freeze\n", stderr);
         }
     }
-    sched->freeze_enabled = enabled && !sched->stacks.slab && !sched->chaos;
+    sched->freeze_enabled = enabled && !sched->stacks.slab && !sched->chaos && kova_home_stack_enabled();
 #else
     (void)enabled;
     sched->freeze_enabled = false;
@@ -759,9 +751,9 @@ static void ready_sched_destroy(ready_sched_t* sched) {
         sched->free_tasks = task->next;
         free(task);
     }
-    if (sched->local_shared_stack) {
-        keel_stack_release(&sched->stacks, sched->local_shared_stack);
-        sched->local_shared_stack = NULL;
+    if (sched->local_home_stack.stack) {
+        keel_stack_release(&sched->stacks, sched->local_home_stack.stack);
+        sched->local_home_stack.stack = NULL;
     }
     keel_exec_cache_clear(&sched->local_fibers);
     keel_exec_cache_destroy(&sched->local_fibers);
@@ -1137,55 +1129,20 @@ static void ready_task_complete(ready_sched_t* sched, ready_task_t* task) {
 static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_t* task,
                           keel_machine_ctx_t* machine) {
     keel_exec_rec_t* rec = task->rec;
-    keel_stack_t** shared = worker ? &worker->shared_stack : &sched->local_shared_stack;
+    kova_home_stack_t* home_stack = worker ? &worker->home_stack : &sched->local_home_stack;
     ready_queue_t* frozen_ready = worker ? &worker->frozen_ready : &sched->local_frozen;
     ready_queue_t* waiting = worker ? &worker->waiting : &sched->local_waiting;
-    keel_exec_rec_t** busy = worker ? &worker->shared_busy : &sched->local_shared_busy;
-    size_t* frozen_count = worker ? &worker->frozen_count : &sched->local_frozen_count;
     /* Eligibility is captured at spawn. Toggling the scheduler flag only
      * changes future spawns, so an in-flight deferred task never reaches the
      * dispatcher without a stack. */
     const bool freezable = keel_exec_freezable(rec);
     if (freezable) {
-        if (!keel_exec_home(rec)) {
-            if (*busy) {
-                ready_push(waiting, task, false);
-                return;
-            }
-            if (!*shared) *shared = keel_stack_acquire(&sched->stacks);
-            if (!*shared) {
-                ready_push(frozen_ready, task, false);
-                return;
-            }
-            keel_exec_bind_shared(rec, *shared, worker ? (void*)worker : (void*)sched,
-                                  worker != NULL);
-        } else if (keel_exec_is_frozen(rec)) {
-            if (*busy) {
-                /* The home stack is leased to a task that returned pinned or
-                 * unpromotable. Keep this slice parked until that lease ends
-                 * instead of spinning on an impossible thaw. */
-                ready_push(waiting, task, false);
-                return;
-            }
-            if (!*shared) *shared = keel_stack_acquire(&sched->stacks);
-            if (!*shared) {
-                ready_push(frozen_ready, task, false);
-                return;
-            }
-            if (!keel_exec_thaw(rec, *shared)) {
-                /* Defensive: a stack mismatch means the home stack was lost.
-                 * Park the slice rather than burning the worker on retries. */
-                ready_push(waiting, task, false);
-                return;
-            }
-            if (*frozen_count) --*frozen_count;
-        } else if (keel_exec_on_shared_stack(rec)) {
-            if (*busy && *busy != rec) {
-                ready_push(waiting, task, false);
-                return;
-            }
+        int32_t result = kova_home_stack_prepare(home_stack, rec, &sched->stacks,
+                                                 worker ? (void*)worker : (void*)sched, worker != NULL);
+        if (result != KOVA_HOME_RUN) {
+            ready_push(result == KOVA_HOME_WAIT ? waiting : frozen_ready, task, false);
+            return;
         }
-        if (keel_exec_on_shared_stack(rec)) *busy = rec;
     }
     const bool was_on_shared = freezable && keel_exec_on_shared_stack(rec);
     keel_exec_rec_t* previous_dispatch = dispatching_rec;
@@ -1258,7 +1215,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         }
     }
     if (finished) {
-        if (was_on_shared) *busy = NULL;
+        if (was_on_shared) home_stack->busy = NULL;
         keel_exec_recycle(rec, worker ? &worker->fibers : &sched->local_fibers);
         ready_task_complete(sched, task);
         if (was_on_shared) {
@@ -1266,39 +1223,8 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         }
         return;
     }
-    if (!freezable) return;
-
-    if (was_on_shared && keel_exec_is_frozen(rec)) ++*frozen_count;
-
-    if (!keel_exec_on_shared_stack(rec)) {
-        /* Frozen or promoted: the home stack is no longer occupied. */
-        if (was_on_shared) {
-            *busy = NULL;
-            while ((task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
-        }
-        return;
-    }
-
-    if (*frozen_count == 0) {
-        /* Pinned mid-flight, or the inline freeze copy failed. The task keeps
-         * its fixed-VA stack and the home acquires a fresh one. Safe only when
-         * no frozen sibling still references the old stack. */
-        keel_exec_promote(rec);
-        *busy = NULL;
-        if (*shared) {
-            keel_stack_t* replacement = keel_stack_acquire(&sched->stacks);
-            if (replacement) {
-                *shared = replacement;
-                keel_stack_pool_note_pin_promotion(&sched->stacks);
-            } else {
-                *shared = NULL;
-            }
-        }
+    if (freezable && kova_home_stack_return(home_stack, rec, &sched->stacks, was_on_shared)) {
         while ((task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
-    } else {
-        /* Frozen siblings still point at this stack. Keep it bound to the home
-         * and let the worker run only its owner until the lease is released. */
-        *busy = rec;
     }
 }
 
@@ -1485,7 +1411,7 @@ static void workers_destroy(ready_sched_t* sched, size_t count) {
         keel_exec_cache_clear(&worker->fibers);
         obs_destroy(&worker->obs);
         keel_exec_cache_destroy(&worker->fibers);
-        if (worker->shared_stack) keel_stack_release(&sched->stacks, worker->shared_stack);
+        if (worker->home_stack.stack) keel_stack_release(&sched->stacks, worker->home_stack.stack);
         free(worker->deque.slots);
         keel_os_mutex_destroy(&worker->resumed.gate);
         keel_os_mutex_destroy(&worker->frozen_ready.gate);

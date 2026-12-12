@@ -2170,6 +2170,7 @@ list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 # Keep the generated application entry reference in its own archive member.
 list(APPEND _kova_rt_subsystem_roots
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/home_stack.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
