@@ -112,7 +112,9 @@ class StageBSdkTests(unittest.TestCase):
                     assert archive_bytes.startswith(b"!<arch>\n"), name
                     assert hashlib.sha256(archive_bytes).hexdigest() == row["archive_sha256"], name
                     if "comptime" in row:
-                        assert package.getmember(f"{generation}/{row['comptime']}").size > 0
+                        companion = package.extractfile(f"{generation}/{row['comptime']}").read()
+                        assert companion
+                        assert hashlib.sha256(companion).hexdigest() == row["comptime_sha256"], name
 
     def test_consumer_links_precompiled_sdk(self):
         for target in (native_sdk_target(), "wasm32-unknown-unknown"):
@@ -123,7 +125,8 @@ class StageBSdkTests(unittest.TestCase):
         kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(strict=True), root)
         packages = {
             "sdk_ready": "pub fn answer() -> i64 { return 41 }\n",
-            "sdk_generic": "pub fn identity[T](value: T) -> T { return value }\n"
+            "sdk_generic": "pub comptime fn width(value: i64) -> i64 { return value }\n"
+                           "pub fn identity[T](value: T) -> T { return value }\n"
                            "pub fn one() -> i64 { return 1 }\n",
             "sdk_uncached": "pub fn zero() -> i64 { return 0 }\n",
         }
