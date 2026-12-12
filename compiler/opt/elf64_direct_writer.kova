@@ -3,7 +3,7 @@
 
 package stage1.opt.elf64_direct_writer
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.text.{byte_at}
 
@@ -57,7 +57,7 @@ pub struct ElfExtraSection {
     pub name: String,
     pub flags: u64,
     pub alignment: i64,
-    pub data: ByteBuffer,
+    pub data: Bytes,
     pub relocations: Vec[ElfRelocation],
 }
 
@@ -66,11 +66,11 @@ const SECTION_HEADER_SIZE: i64 = 64
 const SYMBOL_SIZE: i64 = 24
 const RELA_SIZE: i64 = 24
 
-pub fn binary_buffer(capacity: i64) -> Result[ByteBuffer, ElfError] {
+pub fn binary_buffer(capacity: i64) -> Result[Bytes, ElfError] {
     return Ok(Bytes.owned_with_capacity(capacity) catch { return Err(ElfError.OutOfMemory) })
 }
 
-pub fn binary_zeroes(out: ByteBuffer, count: i64) -> Result[void, ElfError] {
+pub fn binary_zeroes(out: Bytes, count: i64) -> Result[void, ElfError] {
     let start = out.len()
     if count < 0 || count > 9223372036854775807 - start { return Err(ElfError.TooLarge) }
     out.reserve(count) catch { return Err(ElfError.OutOfMemory) }
@@ -79,7 +79,7 @@ pub fn binary_zeroes(out: ByteBuffer, count: i64) -> Result[void, ElfError] {
     return Ok(void)
 }
 
-pub fn binary_patch_le(out: ByteBuffer, offset: i64, value: u64, width: i64) {
+pub fn binary_patch_le(out: Bytes, offset: i64, value: u64, width: i64) {
     assert_msg(width >= 1 && width <= 8 && offset >= 0 && offset <= out.len() - width,
         "binary field out of bounds")
     let mut remaining = value
@@ -91,7 +91,7 @@ pub fn binary_patch_le(out: ByteBuffer, offset: i64, value: u64, width: i64) {
     }
 }
 
-pub fn binary_le(out: ByteBuffer, value: u64, width: i64) -> Result[void, ElfError] {
+pub fn binary_le(out: Bytes, value: u64, width: i64) -> Result[void, ElfError] {
     let offset = out.len()
     try binary_zeroes(out, width)
     binary_patch_le(out, offset, value, width)
@@ -108,13 +108,13 @@ pub fn binary_name_valid(name: String) -> bool {
     return true
 }
 
-pub fn binary_cstring(out: ByteBuffer, name: String) -> Result[void, ElfError] {
+pub fn binary_cstring(out: Bytes, name: String) -> Result[void, ElfError] {
     out.append_str(name) catch { return Err(ElfError.OutOfMemory) }
     out.push_byte(0) catch { return Err(ElfError.OutOfMemory) }
     return Ok(void)
 }
 
-fn append_string(table: ByteBuffer, name: String) -> Result[u64, ElfError] {
+fn append_string(table: Bytes, name: String) -> Result[u64, ElfError] {
     if table.len() > 4294967295 - name.len() - 1 { return Err(ElfError.TooLarge) }
     let offset = builtin.lossy_to[u64](table.len())
     try binary_cstring(table, name)
@@ -127,16 +127,16 @@ struct SectionRef {
 }
 
 struct Sections {
-    out: ByteBuffer,
-    headers: ByteBuffer,
-    names: ByteBuffer,
+    out: Bytes,
+    headers: Bytes,
+    names: Bytes,
     by_name: HashMap[String, SectionRef],
 }
 
 impl Sections {
     fn count(self) -> u64 { return builtin.lossy_to[u64](self.headers.len() / SECTION_HEADER_SIZE) }
 
-    fn add(self, name: String, kind: u64, flags: u64, alignment: i64, data: ByteBuffer,
+    fn add(self, name: String, kind: u64, flags: u64, alignment: i64, data: Bytes,
         link: u64, info: u64, entry_size: u64) -> Result[void, ElfError] {
         if self.by_name.contains(name) { return Err(ElfError.DuplicateSection) }
         if alignment <= 0 || (alignment & (alignment - 1)) != 0 { return Err(ElfError.InvalidSection) }
@@ -161,7 +161,7 @@ impl Sections {
     }
 }
 
-fn append_symbol(table: ByteBuffer, name: u64, info: u64, section: u64, value: u64, size: u64) -> Result[void, ElfError] {
+fn append_symbol(table: Bytes, name: u64, info: u64, section: u64, value: u64, size: u64) -> Result[void, ElfError] {
     let at = table.len()
     if at / SYMBOL_SIZE >= 4294967295 { return Err(ElfError.TooLarge) }
     try binary_zeroes(table, SYMBOL_SIZE)
@@ -210,9 +210,9 @@ fn append_relocations(sections: Sections, machine: ElfMachine, name: String, rel
     return sections.add(".rela" + name, 4, 0x40, 8, data, symtab_index, section.index, 24)
 }
 
-pub fn build_elf64_relocatable(machine: ElfMachine, source: String, text: ByteBuffer,
+pub fn build_elf64_relocatable(machine: ElfMachine, source: String, text: Bytes,
     definitions: Vec[ElfSymbol], externals: Vec[String], text_relocations: Vec[ElfRelocation],
-    extras: Vec[ElfExtraSection]) -> Result[ByteBuffer, ElfError] {
+    extras: Vec[ElfExtraSection]) -> Result[Bytes, ElfError] {
     let out = try binary_buffer(ELF_HEADER_SIZE)
     encode_elf(out, machine, source, text, definitions, externals, text_relocations, extras) catch error {
         out.destroy()
@@ -221,7 +221,7 @@ pub fn build_elf64_relocatable(machine: ElfMachine, source: String, text: ByteBu
     return Ok(out)
 }
 
-fn encode_elf(out: ByteBuffer, machine: ElfMachine, source: String, text: ByteBuffer,
+fn encode_elf(out: Bytes, machine: ElfMachine, source: String, text: Bytes,
     definitions: Vec[ElfSymbol], externals: Vec[String], text_relocations: Vec[ElfRelocation],
     extras: Vec[ElfExtraSection]) -> Result[void, ElfError] {
     if !binary_name_valid(source) { return Err(ElfError.InvalidName) }

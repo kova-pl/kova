@@ -4,7 +4,7 @@
 
 package stage1.opt.wasm32_direct_emitter
 
-import std.bytes.{ByteBuffer, BytesErr}
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{HashSet, Vec}
 
 const TABLE_NAME: String = "__indirect_function_table"
@@ -28,7 +28,7 @@ pub struct WasmFunction {
     pub locals: Vec[WasmLocalGroup],
     // Lowered instructions, including nested block ends. The emitter appends
     // the function's outer end. The engine validates the instruction stream.
-    pub instructions: ByteBuffer,
+    pub instructions: Bytes,
     pub table_slot: Option[u32],
 }
 
@@ -47,7 +47,7 @@ pub enum WasmEmitError {
     Buffer(BytesErr),
 }
 
-pub fn write_uleb128(out: ByteBuffer, value: u32) -> Result[void, BytesErr] {
+pub fn write_uleb128(out: Bytes, value: u32) -> Result[void, BytesErr] {
     let mut rest = value
     while rest >= 128 {
         try out.push_byte(builtin.truncate[u8](rest & 127) | 128)
@@ -56,7 +56,7 @@ pub fn write_uleb128(out: ByteBuffer, value: u32) -> Result[void, BytesErr] {
     return out.push_byte(builtin.truncate[u8](rest))
 }
 
-pub fn write_sleb128(out: ByteBuffer, value: i64) -> Result[void, BytesErr] {
+pub fn write_sleb128(out: Bytes, value: i64) -> Result[void, BytesErr] {
     let mut rest = value
     while true {
         let byte = builtin.truncate[u8](rest & 127)
@@ -78,17 +78,17 @@ pub enum WasmInstruction {
     I64Add, I64Sub, I64Mul, I64And, I64Or, I64Xor,
 }
 
-fn write_indexed(out: ByteBuffer, opcode: u8, index: u32) -> Result[void, BytesErr] {
+fn write_indexed(out: Bytes, opcode: u8, index: u32) -> Result[void, BytesErr] {
     try out.push_byte(opcode)
     return write_uleb128(out, index)
 }
 
-fn write_memory_op(out: ByteBuffer, opcode: u8, alignment: u32, offset: u32) -> Result[void, BytesErr] {
+fn write_memory_op(out: Bytes, opcode: u8, alignment: u32, offset: u32) -> Result[void, BytesErr] {
     try write_indexed(out, opcode, alignment)
     return write_uleb128(out, offset)
 }
 
-pub fn write_wasm_instruction(out: ByteBuffer, instruction: WasmInstruction) -> Result[void, BytesErr] {
+pub fn write_wasm_instruction(out: Bytes, instruction: WasmInstruction) -> Result[void, BytesErr] {
     match instruction {
         .Branch(index) => { return write_indexed(out, 0x0c, index) },
         .BranchIf(index) => { return write_indexed(out, 0x0d, index) },
@@ -196,24 +196,24 @@ fn validate_module(functions: Vec[WasmFunction], env: WasmEnvironment) -> Result
     return Ok(ModuleCounts { exports: names.len(), elements: slots.len() })
 }
 
-fn write_size(out: ByteBuffer, size: i64) -> Result[void, BytesErr] {
+fn write_size(out: Bytes, size: i64) -> Result[void, BytesErr] {
     if size > MAX_U32 { return Err(BytesErr.InvalidCapacity) }
     return write_uleb128(out, builtin.truncate[u32](size))
 }
 
-fn write_name(out: ByteBuffer, name: String) -> Result[void, BytesErr] {
+fn write_name(out: Bytes, name: String) -> Result[void, BytesErr] {
     try write_size(out, name.len())
     return out.append_str(name)
 }
 
-fn write_types(out: ByteBuffer, types: Vec[WasmValueType]) -> Result[void, BytesErr] {
+fn write_types(out: Bytes, types: Vec[WasmValueType]) -> Result[void, BytesErr] {
     try write_size(out, types.len())
     for ty in types { try out.push_byte(type_byte(ty)) }
     return Ok(void)
 }
 
 // Reuse scratch storage for metadata sections.
-fn write_section(out: ByteBuffer, id: u8, payload: ByteBuffer) -> Result[void, BytesErr] {
+fn write_section(out: Bytes, id: u8, payload: Bytes) -> Result[void, BytesErr] {
     try out.push_byte(id)
     try write_size(out, payload.len())
     try out.append_bytes(payload)
@@ -221,11 +221,11 @@ fn write_section(out: ByteBuffer, id: u8, payload: ByteBuffer) -> Result[void, B
     return Ok(void)
 }
 
-fn write_limits(out: ByteBuffer, minimum: u32) -> Result[void, BytesErr] {
+fn write_limits(out: Bytes, minimum: u32) -> Result[void, BytesErr] {
     return write_indexed(out, 0, minimum)
 }
 
-fn write_environment(out: ByteBuffer, section: ByteBuffer, env: WasmEnvironment) -> Result[void, BytesErr] {
+fn write_environment(out: Bytes, section: Bytes, env: WasmEnvironment) -> Result[void, BytesErr] {
     if env.import_shared {
         try section.push_byte(2)
         try write_name(section, "env")
@@ -248,7 +248,7 @@ fn write_environment(out: ByteBuffer, section: ByteBuffer, env: WasmEnvironment)
     return write_section(out, 5, section)
 }
 
-fn write_export(out: ByteBuffer, name: String, kind: u8, index: i64) -> Result[void, BytesErr] {
+fn write_export(out: Bytes, name: String, kind: u8, index: i64) -> Result[void, BytesErr] {
     try write_name(out, name)
     try out.push_byte(kind)
     return write_size(out, index)
@@ -272,7 +272,7 @@ fn body_size(function: WasmFunction) -> i64 {
 
 // Measure lengths from metadata and stream each instruction buffer directly
 // into the module. Function bodies need no section-sized staging allocation.
-fn write_code(out: ByteBuffer, functions: Vec[WasmFunction]) -> Result[void, BytesErr] {
+fn write_code(out: Bytes, functions: Vec[WasmFunction]) -> Result[void, BytesErr] {
     let mut section_size = leb_size(functions.len())
     for function in functions {
         let size = body_size(function)
@@ -296,7 +296,7 @@ fn write_code(out: ByteBuffer, functions: Vec[WasmFunction]) -> Result[void, Byt
     return Ok(void)
 }
 
-fn encode_module(out: ByteBuffer, functions: Vec[WasmFunction], extra_types: Vec[WasmFuncType],
+fn encode_module(out: Bytes, functions: Vec[WasmFunction], extra_types: Vec[WasmFuncType],
                  env: WasmEnvironment, counts: ModuleCounts) -> Result[void, BytesErr] {
     let types = Vec[WasmFuncType].new()
     defer types.destroy()
@@ -308,7 +308,7 @@ fn encode_module(out: ByteBuffer, functions: Vec[WasmFunction], extra_types: Vec
     for byte in [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00] {
         try out.push_byte(builtin.truncate[u8](byte))
     }
-    let section = try ByteBuffer.create()
+    let section = try Bytes.create()
     defer section.destroy()
     if !types.is_empty() {
         try write_size(section, types.len())
@@ -358,9 +358,9 @@ fn encode_module(out: ByteBuffer, functions: Vec[WasmFunction], extra_types: Vec
 
 // Inputs are borrowed for the call. The caller destroys the returned module.
 pub fn emit_wasm32_module(functions: Vec[WasmFunction], extra_types: Vec[WasmFuncType],
-                          env: WasmEnvironment) -> Result[ByteBuffer, WasmEmitError] {
+                          env: WasmEnvironment) -> Result[Bytes, WasmEmitError] {
     let counts = try validate_module(functions, env)
-    let out = ByteBuffer.owned_with_capacity(256) catch error { return Err(WasmEmitError.Buffer(error)) }
+    let out = Bytes.owned_with_capacity(256) catch error { return Err(WasmEmitError.Buffer(error)) }
     encode_module(out, functions, extra_types, env, counts) catch error {
         out.destroy()
         return Err(WasmEmitError.Buffer(error))
@@ -368,7 +368,7 @@ pub fn emit_wasm32_module(functions: Vec[WasmFunction], extra_types: Vec[WasmFun
     return Ok(out)
 }
 
-pub fn emit_wasm32_patch(function: WasmFunction, slot: u32, env: WasmEnvironment) -> Result[ByteBuffer, WasmEmitError] {
+pub fn emit_wasm32_patch(function: WasmFunction, slot: u32, env: WasmEnvironment) -> Result[Bytes, WasmEmitError] {
     let functions = Vec[WasmFunction].new()
     defer functions.destroy()
     let extra_types = Vec[WasmFuncType].new()

@@ -2,7 +2,7 @@
 
 package std.compress
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_len}
 
@@ -13,7 +13,7 @@ pub enum TarEntryKind {
 
 pub struct TarArchiveEntry {
     pub path: String,
-    pub data: ByteBuffer,
+    pub data: Bytes,
     pub mode: i64,
     pub mtime: i64,
     pub kind: TarEntryKind,
@@ -25,7 +25,7 @@ impl TarArchiveEntry {
     }
 }
 
-fn tar_write_zeros(out: ByteBuffer, count: i64) -> Result[void, CompressErr] {
+fn tar_write_zeros(out: Bytes, count: i64) -> Result[void, CompressErr] {
     if count <= 0 {
         return Ok(void)
     }
@@ -38,7 +38,7 @@ fn tar_write_zeros(out: ByteBuffer, count: i64) -> Result[void, CompressErr] {
     return Ok(void)
 }
 
-fn tar_write_padded_str(out: ByteBuffer, text: String, width: i64) -> Result[void, CompressErr] {
+fn tar_write_padded_str(out: Bytes, text: String, width: i64) -> Result[void, CompressErr] {
     let raw = Bytes.from_str(text) catch { return Err(CompressErr.InvalidText) }
     defer raw.destroy()
     let copy_len = if raw.len() < width { raw.len() } else { width }
@@ -46,7 +46,7 @@ fn tar_write_padded_str(out: ByteBuffer, text: String, width: i64) -> Result[voi
     return tar_write_zeros(out, width - copy_len)
 }
 
-fn tar_write_octal_field(out: ByteBuffer, mut value: i64, digits: i64) -> Result[void, CompressErr] {
+fn tar_write_octal_field(out: Bytes, mut value: i64, digits: i64) -> Result[void, CompressErr] {
     let buf = vec_i64_zeros(digits)
     defer buf.destroy()
     let mut i = digits - 1
@@ -63,7 +63,7 @@ fn tar_write_octal_field(out: ByteBuffer, mut value: i64, digits: i64) -> Result
     return buf_push_i64(out, 0)
 }
 
-fn tar_header_checksum_at(buf: ByteBuffer, hdr_offset: i64) -> i64 {
+fn tar_header_checksum_at(buf: Bytes, hdr_offset: i64) -> i64 {
     let mut sum = 0
     let mut i = 0
     while i < 512 {
@@ -79,7 +79,7 @@ fn tar_header_checksum_at(buf: ByteBuffer, hdr_offset: i64) -> i64 {
 }
 
 fn tar_emit_raw_ustar_header(
-    out: ByteBuffer,
+    out: Bytes,
     name: String,
     prefix: String,
     mode: i64,
@@ -128,7 +128,7 @@ fn tar_emit_raw_ustar_header(
     return Ok(void)
 }
 
-fn tar_format_pax_record(key: String, val: String) -> Result[ByteBuffer, CompressErr] {
+fn tar_format_pax_record(key: String, val: String) -> Result[Bytes, CompressErr] {
     let body = " " + key + "=" + val + "\n"
     let body_len = byte_len(body)
     // Self-referential decimal length `<len> <key>=<val>\n`
@@ -211,7 +211,7 @@ fn tar_is_ascii_only(text: String) -> bool {
 }
 
 pub struct TarWriter {
-    out: ByteBuffer,
+    out: Bytes,
     closed_archive: bool,
 }
 
@@ -220,7 +220,7 @@ impl TarWriter {
         return Ok(TarWriter { out: try buf_new_cap(1024), closed_archive: false })
     }
 
-    pub fn add_file(mut self, path: String, data: ByteBuffer, mode: i64, mtime: i64) -> Result[TarWriter, CompressErr] {
+    pub fn add_file(mut self, path: String, data: Bytes, mode: i64, mtime: i64) -> Result[TarWriter, CompressErr] {
         if self.closed_archive {
             return Err(CompressErr.Malformed)
         }
@@ -283,7 +283,7 @@ impl TarWriter {
         return Ok(self)
     }
 
-    pub fn finish(mut self) -> Result[ByteBuffer, CompressErr] {
+    pub fn finish(mut self) -> Result[Bytes, CompressErr] {
         if !self.closed_archive {
             try tar_write_zeros(self.out, 1024)
             self.closed_archive = true
@@ -296,7 +296,7 @@ impl TarWriter {
     }
 }
 
-fn tar_block_is_zero(buf: ByteBuffer, offset: i64) -> bool {
+fn tar_block_is_zero(buf: Bytes, offset: i64) -> bool {
     let mut i = 0
     while i < 512 {
         if u8_to_i64(buf.at(offset + i) ?? to_u8(0)) != 0 {
@@ -307,7 +307,7 @@ fn tar_block_is_zero(buf: ByteBuffer, offset: i64) -> bool {
     return true
 }
 
-fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result[i64, CompressErr] {
+fn tar_parse_octal_or_base256(buf: Bytes, start: i64, width: i64) -> Result[i64, CompressErr] {
     let first_byte = u8_to_i64(buf.at(start) ?? to_u8(0))
     if (first_byte & 0x80) != 0 {
         // POSIX/GNU base-256 big-endian non-negative integer
@@ -355,7 +355,7 @@ fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result
     return Ok(val)
 }
 
-fn tar_extract_header_bytes(buf: ByteBuffer, start: i64, width: i64) -> Result[ByteBuffer, CompressErr] {
+fn tar_extract_header_bytes(buf: Bytes, start: i64, width: i64) -> Result[Bytes, CompressErr] {
     let mut stop = start
     let end = start + width
     while stop < end && u8_to_i64(buf.at(stop) ?? to_u8(0)) != 0 {
@@ -368,12 +368,12 @@ fn tar_extract_header_bytes(buf: ByteBuffer, start: i64, width: i64) -> Result[B
 // Parses PAX extended header `<len> <key>=<value>\n` records, extracting `path`
 // and `size` overrides and rejecting `linkpath` traversal or malformed records.
 fn tar_parse_pax_records(
-    buf: ByteBuffer,
+    buf: Bytes,
     start: i64,
     end: i64,
-) -> Result[(Option[ByteBuffer], i64), CompressErr] {
+) -> Result[(Option[Bytes], i64), CompressErr] {
     let mut pos = start
-    let mut path_override: Option[ByteBuffer] = None
+    let mut path_override: Option[Bytes] = None
     let mut size_override = -1
     while pos < end {
         let rec_start = pos
@@ -446,7 +446,7 @@ fn tar_parse_pax_records(
 }
 
 pub struct TarReader {
-    archive: ByteBuffer,
+    archive: Bytes,
     pos: i64,
     entries_read: i64,
     bytes_unpacked: i64,
@@ -454,7 +454,7 @@ pub struct TarReader {
 }
 
 impl TarReader {
-    pub fn open(archive: ByteBuffer) -> Result[TarReader, CompressErr] {
+    pub fn open(archive: Bytes) -> Result[TarReader, CompressErr] {
         if archive.len() < 1024 || archive.len() % 512 != 0 {
             return Err(CompressErr.Malformed)
         }
@@ -471,7 +471,7 @@ impl TarReader {
         if self.finished {
             return Ok((self, None))
         }
-        let mut pax_path_opt: Option[ByteBuffer] = None
+        let mut pax_path_opt: Option[Bytes] = None
         let mut pax_size = -1
 
         while self.pos < self.archive.len() {
@@ -649,7 +649,7 @@ impl TarReader {
 }
 
 pub fn tar_unpack_all_bytes(
-    archive: ByteBuffer,
+    archive: Bytes,
     limits: DecompressLimits,
 ) -> Result[Vec[TarArchiveEntry], CompressErr] {
     let mut reader = try TarReader.open(archive)

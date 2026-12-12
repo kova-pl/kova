@@ -1,13 +1,13 @@
 //! Bounded RFC 1951 raw Deflate block codec for Kova.
 //!
-//! The core API consumes and returns binary `ByteString`/`ByteBuffer` values.
+//! The core API consumes and returns binary `ByteString`/`Bytes` values.
 //! Hex entry points are provided because bootstrap `String` values are
 //! NUL-terminated, while Deflate payloads are arbitrary octets.
 
 @experimental(reason: "Streaming codecs and buffer contracts may change")
 package std.compress.deflate
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode}
 
@@ -331,13 +331,13 @@ struct CompressedState {
 }
 
 struct BitWriter {
-    output: ByteBuffer,
+    output: Bytes,
     bits: u64,
     count: i64,
 }
 
 impl BitWriter {
-    fn create(output: ByteBuffer) -> BitWriter {
+    fn create(output: Bytes) -> BitWriter {
         return BitWriter { output: output, bits: 0, count: 0 }
     }
 
@@ -668,7 +668,7 @@ fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: Huff
     return Ok(writer)
 }
 
-fn encode_fixed_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+fn encode_fixed_impl(input: ByteString, output: Bytes) -> Result[void, DeflateErr] {
     let literal = try fixed_literal_encoder()
     let distance = try fixed_distance_encoder()
     let mut writer = BitWriter.create(output)
@@ -678,7 +678,7 @@ fn encode_fixed_impl(input: ByteString, output: ByteBuffer) -> Result[void, Defl
     return writer.finish()
 }
 
-pub fn encode_fixed(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+pub fn encode_fixed(input: ByteString) -> Result[Bytes, DeflateErr] {
     let mut output = Bytes.try_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
     match encode_fixed_impl(input, output) {
         Ok(_) => { return Ok(output) },
@@ -735,7 +735,7 @@ fn dynamic_code_length_lengths() -> [288]i64 {
     return lengths
 }
 
-fn encode_dynamic_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+fn encode_dynamic_impl(input: ByteString, output: Bytes) -> Result[void, DeflateErr] {
     let literal_lengths = dynamic_literal_lengths()
     let distance_lengths = dynamic_distance_lengths()
     let code_lengths = dynamic_code_length_lengths()
@@ -776,7 +776,7 @@ fn encode_dynamic_impl(input: ByteString, output: ByteBuffer) -> Result[void, De
     return writer.finish()
 }
 
-pub fn encode_dynamic(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+pub fn encode_dynamic(input: ByteString) -> Result[Bytes, DeflateErr] {
     let mut output = Bytes.try_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
     match encode_dynamic_impl(input, output) {
         Ok(_) => { return Ok(output) },
@@ -794,7 +794,7 @@ pub fn encode_dynamic_hex(data: String) -> Result[String, DeflateErr] {
 }
 
 // Choose fixed blocks for small payloads and dynamic blocks otherwise.
-pub fn encode(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+pub fn encode(input: ByteString) -> Result[Bytes, DeflateErr] {
     if input.len() < 512 {
         return encode_fixed(input)
     }
@@ -828,7 +828,7 @@ fn write_stored_block(mut writer: BitWriter, input: ByteString, offset: i64, cou
     return Ok(writer)
 }
 
-fn encode_stored_chunked_impl(input: ByteString, output: ByteBuffer, chunk_bytes: i64)
+fn encode_stored_chunked_impl(input: ByteString, output: Bytes, chunk_bytes: i64)
 -> Result[void, DeflateErr] {
     let mut writer = BitWriter.create(output)
     let size = input.len()
@@ -847,7 +847,7 @@ fn encode_stored_chunked_impl(input: ByteString, output: ByteBuffer, chunk_bytes
 }
 
 /// Emit one or more stored blocks. The final block carries BFINAL=1.
-pub fn encode_stored(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+pub fn encode_stored(input: ByteString) -> Result[Bytes, DeflateErr] {
     return encode_stored_chunked(input, 65535)
 }
 
@@ -855,7 +855,7 @@ pub fn encode_stored(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
 pub fn encode_stored_chunked(
     input: ByteString,
     chunk_bytes: i64,
-) -> Result[ByteBuffer, DeflateErr] {
+) -> Result[Bytes, DeflateErr] {
     if chunk_bytes <= 0 || chunk_bytes > 65535 {
         return Err(DeflateErr.InvalidArgument)
     }
@@ -869,7 +869,7 @@ pub fn encode_stored_chunked(
     }
 }
 
-fn inflate_stored(mut reader: BitReader, output: ByteBuffer, max_output: i64)
+fn inflate_stored(mut reader: BitReader, output: Bytes, max_output: i64)
 -> Result[BitReader, DeflateErr] {
     reader.align_byte()
     let low = try reader.read_bits(8)
@@ -1001,7 +1001,7 @@ fn inflate_dynamic(reader: BitReader) -> Result[CompressedState, DeflateErr] {
     return Ok(CompressedState { reader: input, literal: literal, distance: distance })
 }
 
-fn inflate_compressed(mut state: CompressedState, output: ByteBuffer, max_output: i64)
+fn inflate_compressed(mut state: CompressedState, output: Bytes, max_output: i64)
 -> Result[BitReader, DeflateErr] {
     while true {
         let mut symbol = -1
@@ -1083,7 +1083,7 @@ fn inflate_compressed(mut state: CompressedState, output: ByteBuffer, max_output
     return Err(DeflateErr.Truncated)
 }
 
-fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
+fn inflate_stream(reader: BitReader, output: Bytes, max_output: i64)
 -> Result[void, DeflateErr] {
     let mut input = reader
     let mut final = false
@@ -1113,7 +1113,7 @@ fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
 }
 
 /// Decode exactly one raw Deflate stream and reject bytes after BFINAL.
-pub fn decode(input: ByteString, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+pub fn decode(input: ByteString, max_output: i64) -> Result[Bytes, DeflateErr] {
     if max_output < 0 {
         return Err(DeflateErr.InvalidArgument)
     }
@@ -1128,7 +1128,7 @@ pub fn decode(input: ByteString, max_output: i64) -> Result[ByteBuffer, DeflateE
     }
 }
 
-pub fn decode_hex_bounded(encoded_hex: String, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+pub fn decode_hex_bounded(encoded_hex: String, max_output: i64) -> Result[Bytes, DeflateErr] {
     let input = hex_decode(encoded_hex) catch { return Err(DeflateErr.InvalidArgument) }
     return decode(input, max_output)
 }
