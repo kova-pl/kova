@@ -50,8 +50,10 @@ def harness(compiler, work, opt):
         if library.is_file():
             shutil.copy2(library, staged_bin / library.name)
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
-               KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"),
-               KEEL_CGU_COUNT="2", KEEL_CGU_JOBS="1")
+               KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"))
+    # Keep the low-memory defaults unless the runner supplies its own budget.
+    env.setdefault("KEEL_CGU_COUNT", "2")
+    env.setdefault("KEEL_CGU_JOBS", "1")
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
     run(*launch, staged_compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
