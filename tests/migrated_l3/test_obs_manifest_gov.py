@@ -301,7 +301,7 @@ fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
 fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
-extern "c" fn opaque() -> i64
+extern "C" fn opaque() -> i64
 fn invoke_opaque() -> i64 { return unsafe { opaque() } }
 fn main() -> i64 { return 0 }
 """
@@ -391,8 +391,8 @@ struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
 struct Wrapper { interior: Option[ref mut Node] }
 
-fn update(arena: MutIsland[i64, ArenaMgr], link: bool) -> i64 {
-    return arena.with_mut(|root: ref mut i64| -> i64 {
+fn update(arena: MutIsland[ArenaMgr], link: bool) -> i64 {
+    return arena.with_mut(|root: ref mut ArenaMgr| -> i64 {
         let mut entry = Entry { child: None }
         if link { entry.child = Some(new Node { value: 1 }) }
         else { entry.child = None }
@@ -418,8 +418,8 @@ fn reassign(arena: ArenaMgr, tag_first: bool) -> i64 {
     }
 }
 
-fn reassign_cycle(arena: MutIsland[i64, ArenaMgr], replace: bool) -> bool {
-    return arena.with_mut(|root: ref mut i64| -> bool {
+fn reassign_cycle(arena: MutIsland[ArenaMgr], replace: bool) -> bool {
+    return arena.with_mut(|root: ref mut ArenaMgr| -> bool {
         let mut first = new LinkedNode { child: None }
         let second = new LinkedNode { child: None }
         first.child = Some(first)
@@ -474,7 +474,7 @@ struct Held { interior: Option[ref frozen Node] }
 struct Holder { interior: Option[ref frozen Node] }
 
 fn read_held(value: Held) -> i64 {
-    let holder = new Holder { interior: value.interior }
+    let holder = Holder { interior: value.interior }
     return if holder.interior.is_some() { 1 } else { 0 }
 }
 """)
@@ -492,14 +492,15 @@ fn read_held(value: Held) -> i64 {
 def check_profile_cli(compiler, work):
     program = """package app.main
 
-pub fn build_batch(items: i64) -> String {
-    let mut text = ""
+pub fn build_batch(items: i64) -> i64 {
+    let mut total = 0
     let mut i = 0
     while i < items {
-        text = text + "x"
+        let batch = [i, i + 1]
+        total += batch[0]
         i = i + 1
     }
-    return text
+    return total
 }
 """
     write(work / "mod.kova", 'Mod {name: "app"}\n')
@@ -771,7 +772,7 @@ def check_manifest_cli(compiler, work):
 def check_evidence_cli(compiler, work):
     write(work / "test-evidence.kova", """import std.os.{env_get}
 
-extern "c" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_write_file(path: String, content: String) -> i64
 
 @test("large evidence")
 fn large_evidence() -> void {

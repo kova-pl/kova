@@ -1,4 +1,6 @@
-// Linux PAL. All file reads and getrusage calls run on the watchdog thread.
+// Linux PAL for watchdog threads and kernel samples.
+#include "flight_watchdog_pal.h"
+
 static bool flight_read_cgroup_path(char* out, size_t cap) {
     FILE* file = fopen("/proc/self/cgroup", "re");
     if (!file) return false;
@@ -61,12 +63,7 @@ static bool flight_read_psi(const char* group, const char* name, const char* key
     return false;
 }
 
-static uint64_t flight_usage_delta(long current, long previous) {
-    return current >= previous && previous >= 0 ? (uint64_t)(current - previous) : 0u;
-}
-
-static void flight_sample_pressure(keel_flight_pressure_t* pressure, struct rusage* previous,
-                                   bool* have_previous) {
+static bool flight_sample_pressure(keel_flight_pressure_sample_t *sample) {
     char group[1100], buf[128], quota[32], memory[32];
     int64_t cpu_quota = -1, mem_max = -1;
     long long cpu_period = -1;
@@ -81,79 +78,56 @@ static void flight_sample_pressure(keel_flight_pressure_t* pressure, struct rusa
         flight_read_cgroup_file(group, "memory.max", buf, sizeof(buf)) &&
         sscanf(buf, "%31s", memory) == 1 && flight_parse_limit(memory, &mem_max) &&
         flight_read_psi(group, "io.pressure", "full", &io_full);
-    struct rusage usage;
-    bool have_usage = getrusage(RUSAGE_SELF, &usage) == 0;
-    uint64_t nivcsw = 0, majflt = 0, minflt = 0;
-    if (have_usage && *have_previous) {
-        nivcsw = flight_usage_delta(usage.ru_nivcsw, previous->ru_nivcsw);
-        majflt = flight_usage_delta(usage.ru_majflt, previous->ru_majflt);
-        minflt = flight_usage_delta(usage.ru_minflt, previous->ru_minflt);
-    }
-    if (have_usage) *previous = usage;
-    *have_previous = have_usage;
-
-    uint64_t seq = atomic_load_explicit(&pressure->sequence, memory_order_relaxed);
-    atomic_store_explicit(&pressure->sequence, seq + 1u, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&pressure->cpu_quota_us, cpu_quota, memory_order_relaxed);
-    atomic_store_explicit(&pressure->cpu_period_us, (int64_t)cpu_period, memory_order_relaxed);
-    atomic_store_explicit(&pressure->mem_max_bytes, mem_max, memory_order_relaxed);
-    atomic_store_explicit(&pressure->nivcsw_delta, nivcsw, memory_order_relaxed);
-    atomic_store_explicit(&pressure->majflt_delta, majflt, memory_order_relaxed);
-    atomic_store_explicit(&pressure->minflt_delta, minflt, memory_order_relaxed);
-    atomic_store_explicit(&pressure->cpu_some_bps, cpu_some, memory_order_relaxed);
-    atomic_store_explicit(&pressure->cpu_full_bps, cpu_full, memory_order_relaxed);
-    atomic_store_explicit(&pressure->io_full_bps, io_full, memory_order_relaxed);
-    atomic_store_explicit(&pressure->available, available && have_usage, memory_order_relaxed);
-    atomic_store_explicit(&pressure->sequence, seq + 2u, memory_order_release);
+    struct rusage usage = {0};
+    const bool have_usage = getrusage(RUSAGE_SELF, &usage) == 0;
+    *sample = (keel_flight_pressure_sample_t){
+        .cpu_quota = cpu_quota, .cpu_period = (int64_t)cpu_period, .mem_max = mem_max,
+        .nivcsw = usage.ru_nivcsw,
+        .majflt = usage.ru_majflt,
+        .minflt = usage.ru_minflt,
+        .cpu_some = cpu_some, .io_full = io_full, .available = available && have_usage, .cpu_full = cpu_full,
+    };
+    return have_usage;
 }
 
-static unsigned flight_classify(keel_heartbeat_snapshot_t hb, uint64_t now, uint64_t last_tick,
-                                const keel_flight_pressure_t* pressure) {
-    // Require at least 25% CPU PSI avg10 before attributing a stall to host pressure.
-    const uint32_t preemption_threshold_bps = 2500u;
-    if (now > last_tick && now - last_tick > 50000000u) return 4u;
-    if (!hb.active) return 0u;
-    if (!hb.since || now <= hb.since || now - hb.since < 5000000u) return 1u;
-    if (atomic_load_explicit(&pressure->cpu_some_bps, memory_order_relaxed) >= preemption_threshold_bps ||
-        atomic_load_explicit(&pressure->cpu_full_bps, memory_order_relaxed) >= preemption_threshold_bps) return 3u;
-    return 2u;
-}
+_Static_assert(offsetof(keel_flight_pressure_t, cpu_quota_us) == 8 &&
+               offsetof(keel_flight_pressure_t, nivcsw_delta) == 32 &&
+               offsetof(keel_flight_pressure_t, cpu_some_bps) == 56 &&
+               offsetof(keel_flight_pressure_t, cpu_full_bps) == 68 &&
+               sizeof(keel_flight_pressure_sample_t) == 64, "watchdog pressure layout");
 
 static pthread_t flight_watchdog_thread;
 static int flight_watchdog_wake = -1;
 static _Atomic bool flight_watchdog_stopping;
 
-static void* flight_watchdog_main(void* arg) {
-    keel_obs_shm_header_t* hdr = arg;
-    keel_flight_watchdog_t* watchdog = (void*)((char*)hdr + sizeof(*hdr));
-    struct rusage previous = {0};
-    bool have_previous = false;
-    uint64_t last_tick = flight_monotonic_now();
-    uint64_t last_sample = 0;
+static bool flight_watchdog_wait(void) {
     struct pollfd wake = {.fd = flight_watchdog_wake, .events = POLLIN};
     while (!atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire)) {
-        int ready = poll(&wake, 1, 8);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready != 0) break;
-        if (atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire)) break;
-        uint64_t now = flight_monotonic_now();
-        for (unsigned i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i) {
-            keel_heartbeat_snapshot_t hb;
-            uint64_t seq;
-            if (keel_flight_read_heartbeat(hdr, i, &hb, &seq)) {
-                keel_flight_carrier_state_t* state = &watchdog->carriers[i];
-                unsigned classification = flight_classify(hb, now, last_tick, &watchdog->pressure);
-                atomic_store_explicit(&state->watchdog_sample, (seq << 3) | classification,
-                                      memory_order_release);
-            }
-        }
-        last_tick = now;
-        if (now - last_sample >= 500000000u) {
-            flight_sample_pressure(&watchdog->pressure, &previous, &have_previous);
-            last_sample = now;
-        }
+        const int ready = poll(&wake, 1, 8);
+        if (ready == 0) return !atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire);
+        if (ready >= 0 || errno != EINTR) break;
     }
+    return false;
+}
+
+static uintptr_t flight_watchdog_heartbeat(const keel_obs_shm_header_t* hdr, uint32_t carrier,
+                                            keel_flight_heartbeat_sample_t* sample) {
+    keel_heartbeat_snapshot_t hb;
+    if (!keel_flight_read_heartbeat(hdr, carrier, &hb, &sample->sequence)) return 0;
+    sample->since = hb.since;
+    sample->active = hb.active;
+    return (uintptr_t)&keel_flight_watchdog(hdr)->carriers[carrier].watchdog_sample;
+}
+
+static void* flight_watchdog_main(void* arg) {
+    const keel_obs_shm_header_t* hdr = arg;
+    static const keel_flight_watchdog_ops_t ops = {
+        flight_monotonic_now, flight_watchdog_wait, flight_sample_pressure, flight_watchdog_heartbeat,
+    };
+    keel_flight_pressure_sample_t sample;
+    keel_flight_heartbeat_sample_t heartbeat;
+    keel_obs_flight_watchdog_run(hdr, (uintptr_t)&keel_flight_watchdog(hdr)->pressure,
+                                 KEEL_OBS_MAX_CARRIERS, &ops, &sample, &heartbeat);
     return NULL;
 }
 

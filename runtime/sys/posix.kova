@@ -37,6 +37,10 @@ pub enum PosixSyscallOp {
     Kqueue,
     Kevent64,
     Read,
+    Flock,
+    Pread,
+    Lseek,
+    Ftruncate,
 }
 
 @repr(.c)
@@ -88,6 +92,10 @@ pub fn posix_syscall_number(os: HostOsKind, arm64: bool, op: PosixSyscallOp) -> 
                     .ParkWake => { return 98 }
                     .Kqueue | .Kevent64 => { return -1 }
                     .Read => { return 63 }
+                    .Flock => { return 32 }
+                    .Pread => { return 67 }
+                    .Lseek => { return 62 }
+                    .Ftruncate => { return 46 }
                 }
             }
             match op {
@@ -111,6 +119,10 @@ pub fn posix_syscall_number(os: HostOsKind, arm64: bool, op: PosixSyscallOp) -> 
                 .ParkWake => { return 202 }
                 .Kqueue | .Kevent64 => { return -1 }
                 .Read => { return 0 }
+                .Flock => { return 73 }
+                .Pread => { return 17 }
+                .Lseek => { return 8 }
+                .Ftruncate => { return 77 }
             }
         }
         _ => {
@@ -178,6 +190,22 @@ extern "C" fn write(fd: i32, buf: usize, len: usize) -> i64
 @no_alloc
 @no_suspend
 extern "C" fn fsync(fd: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn flock(fd: i32, operation: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn pread(fd: i32, buf: usize, len: usize, offset: i64) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn ftruncate(fd: i32, length: i64) -> i32
 
 @no_alloc
 @no_suspend
@@ -271,6 +299,10 @@ fn dispatch_darwin_posix(
             .Kqueue => kqueue() as i64,
             .Kevent64 => kevent64(fd, a1 as usize, a2 as i32, a3 as usize, a4 as i32, 0, a5 as usize) as i64,
             .Read => read(fd, a1 as usize, a2 as usize),
+            .Flock => flock(fd, a1 as i32) as i64,
+            .Pread => pread(fd, a1 as usize, a2 as usize, a3),
+            .Lseek => lseek(fd, a1, a2 as i32),
+            .Ftruncate => ftruncate(fd, a1) as i64,
         }
     }
     return darwin_libc_result(result)
@@ -356,6 +388,19 @@ pub fn dispatch_target_syscall7(
     if nr < 0 {
         // ENOSYS = 38 on Linux / 78 on Darwin; surface canonical ENOSYS(38) when unsupported.
         return sys_err(38 as i32)
+    }
+    if os == HostOsKind.MacOs && arm64 {
+        // The audit writer uses Darwin BSD syscall numbers. Keep the
+        // supported file operations on libSystem's stable ABI.
+        let bsd_class: i64 = 0x2000000
+        let op: PosixSyscallOp = match nr - bsd_class {
+            131 => .Flock,
+            153 => .Pread,
+            199 => .Lseek,
+            201 => .Ftruncate,
+            _ => { return sys_err(38) },
+        }
+        return dispatch_darwin_posix(op, a0, a1, a2, a3, a4, a5)
     }
     let abi: i64 = match os {
         .Linux => { if arm64 { 2 } else { 1 } }

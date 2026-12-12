@@ -373,6 +373,10 @@ void keel_obs_destroy(keel_obs_stub_t *stub);
 void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id);
 keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
                                      keel_obs_event_rec_t event);
+/* Tick and emit a generation-1 event with {tag, worker, 1} fields. Map the
+ * worker to a ring only when a lease is active. */
+keel_obs_emit_result_t keel_obs_emit_tagged(keel_obs_stub_t *stub, int64_t worker,
+                                           int64_t tag, uint32_t site_id);
 
 /* Supply an independent deployment pressure sample each health window.
  * Exhausted worker slices add to the sample. Socket requests cannot supply it. */
