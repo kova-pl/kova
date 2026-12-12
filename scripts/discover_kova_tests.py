@@ -24,6 +24,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SUITES = (
     "tests/conformance",
+    "tests/dwu/044",
+    "std/cache/s3fifo",
     "tests/std_compress",
     "tests/std_units",
     "tests/dev_cache",
