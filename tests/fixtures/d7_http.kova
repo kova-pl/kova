@@ -1,0 +1,28 @@
+import std.http.{HttpServer, HttpClientConn, HttpTimeouts, HttpErr}
+import std.task.{TaskMgr, TaskScope, cancel_current}
+import std.time.{Duration, Deadline}
+
+fn canceled_read(manager: TaskMgr) -> Result[void, HttpErr] {
+    let mut server = try HttpServer.bind_loopback()
+    defer server.close()
+    let client = try HttpClientConn.connect_loopback(server.port())
+    defer client.close()
+    let conn = try server.accept_conn()
+    defer conn.close()
+    conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
+    let group = TaskScope.new(manager, Deadline.after(Duration.from_ms(3000)))
+    defer group.destroy()
+    assert(group.spawn(move || {
+        cancel_current()
+        assert(match conn.next_request() { Err(HttpErr.Canceled) => true, _ => false })
+    }).is_ok())
+    assert(group.join().is_ok())
+    assert(match try conn.next_request() { None => true, Some(_) => false })
+    return Ok(void)
+}
+
+fn main() {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(canceled_read(manager).is_ok())
+}
