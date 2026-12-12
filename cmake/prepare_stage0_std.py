@@ -28,6 +28,14 @@ def stage_std_source(source, destination):
         shutil.copy2(source, destination)
         return
     text = source.read_text(encoding="utf-8")
+    # The seed understands the original keel_str_t field but lacks slice.as_ptr().
+    if source.name == "bytes.kova" and source.parent.name == "bytes":
+        text = text.replace("words: [3]u64,", "text: String,").replace(
+            "            let words = snapshot.words[0..3]\n"
+            "            let address = unsafe { builtin.addr(words.as_ptr()) }\n"
+            "            return Ok(unsafe { *ptr.from_addr[*const String](address) })",
+            "            return Ok(snapshot.text)",
+        )
     destination.write_text(strip_visibility_annotations(text), encoding="utf-8")
 
 
