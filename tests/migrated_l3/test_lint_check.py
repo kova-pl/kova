@@ -263,7 +263,13 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertNotIn('unused_imports', warning_rules(json.loads(result.stdout)), 'a member re-exported from a split stdlib module must count as a used import')
         fixtures = ROOT / 'tests/fixtures'
         for name in ('std_http_sse_test_demo.kova', 'std_sync_col_demo.kova', 'std_ux_core_demo.kova'):
-            demo = self.run_lint(fixtures / name, '--format=json', compiler=relocated)
+            source = fixtures / name
+            if name == 'std_sync_col_demo.kova':
+                bundled_fixture = distribution / 'std' / 'test-fixtures' / name
+                bundled_fixture.parent.mkdir()
+                shutil.copy2(source, bundled_fixture)
+                source = bundled_fixture
+            demo = self.run_lint(source, '--format=json', compiler=relocated)
             self.assertEqual(demo.returncode, 0, f'split stdlib demo lint must succeed for {name}: {demo.stdout}{demo.stderr}')
             self.assertNotIn('unused_imports', warning_rules(json.loads(demo.stdout)), f'split stdlib imports in {name} must not be reported as unused')
         backend = self.run_lint(ROOT / 'examples/sql_demo/std_ux_backend_demo.kova', '--format=json', compiler=relocated)
@@ -471,17 +477,14 @@ pub fn leak(input: Window) -> Window { input }
         self.assertEqual(allowed_denied.returncode, 0, 'inline-acked warnings must not fail --deny-warnings')
         main.write_text(ACK_MAIN.replace(TAIL_ALLOCATION, "@allow(W_TAIL_ALLOC_IN_LOOP)\n" + TAIL_ALLOCATION))
         bare = self.run_lint(main, '--format=json')
-        self.assertEqual(bare.returncode, 0, f'bare @allow must remain a warning, not a hard error: {bare.stderr}')
-        bare_rules = warning_rules(json.loads(bare.stdout))
-        self.assertIn('W_ALLOW_MISSING_REASON', bare_rules, 'bare @allow must emit W_ALLOW_MISSING_REASON')
-        self.assertIn('W_TAIL_ALLOC_IN_LOOP', bare_rules, 'bare @allow must not suppress the underlying warning')
-        self.assertEqual(self.run_lint(main, '--deny-warnings').returncode, 1, 'bare @allow findings must still fail --deny-warnings')
+        self.assertEqual(bare.returncode, 1, bare.stdout + bare.stderr)
+        self.assertIn('E0805', {error['code'] for error in json.loads(bare.stdout)['errors']})
 
     def test_baseline_ack_workflow(self):
         """C++ 704-794: ack ledger fields, deny/show behavior, and regressions."""
         self.write_ack_project()
         main = self.path('src/main.kova')
-        baseline_path = self.path('keel.baseline.json')
+        baseline_path = self.path('kova.baseline.json')
         initial = self.run_lint(main, '--format=json')
         initial_document = json.loads(initial.stdout)
         finding_id = find_warning(initial_document, 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
@@ -491,7 +494,7 @@ pub fn leak(input: Window) -> Window { input }
         acked_document = json.loads(acked.stdout)
         self.assertEqual(acked_document['acked_count'], 1, 'ack must report one acknowledged finding')
         self.assertEqual(acked_document['warning_count'], 0, 'acked findings must leave the default warning list')
-        self.assertTrue(baseline_path.is_file(), 'ack must create keel.baseline.json')
+        self.assertTrue(baseline_path.is_file(), 'ack must create kova.baseline.json')
         ledger = json.loads(baseline_path.read_text())
         self.assertEqual(ledger['schema_version'], 1, 'baseline schema_version must be 1')
         self.assertEqual(len(ledger['entries']), 1, 'baseline must contain exactly one entry')
@@ -528,7 +531,7 @@ pub fn leak(input: Window) -> Window { input }
         """C++ 795-828: stale baseline reporting and --update-baseline pruning."""
         self.write_ack_project()
         main = self.path('src/main.kova')
-        baseline_path = self.path('keel.baseline.json')
+        baseline_path = self.path('kova.baseline.json')
         initial = self.run_lint(main, '--format=json')
         finding_id = find_warning(json.loads(initial.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
         acknowledged = self.run_lint(main, '--ack', finding_id, '--reason', 'reviewed safe')
@@ -549,7 +552,7 @@ pub fn leak(input: Window) -> Window { input }
         self.write('mod.kova', 'Mod {name: "scoped"}\n')
         first = self.write('src/a.kova', "package scoped.a\n\n" + TAIL_ITEM + TAIL_ALLOCATION)
         second = self.write('src/b.kova', "package scoped.b\n\n" + TAIL_ITEM + TAIL_ALLOCATION)
-        baseline_path = self.path('keel.baseline.json')
+        baseline_path = self.path('kova.baseline.json')
         first_lint = self.run_lint(first, '--format=json')
         second_lint = self.run_lint(second, '--format=json')
         first_id = find_warning(json.loads(first_lint.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
@@ -636,7 +639,7 @@ pub fn leak(input: Window) -> Window { input }
         error_document = json.loads(errors.stdout)
         self.assertGreaterEqual(error_document['error_count'], 1, 'hard errors must remain in the error list')
         self.assertIn('"E0202"', errors.stdout, '@allow must never suppress a hard E* diagnostic')
-        self.write('keel.baseline.json', '{\n  "schema_version": 1,\n  "entries": [\n    {\n      "id": "000000000001",\n      "rule": "E0202",\n      "file": "src/broken.kova",\n      "symbol": "broken",\n      "status": "confirmed_ok",\n      "reason": "attempt to hide a hard error",\n      "confirmed_at": "2026-11-26"\n    }\n  ]\n}\n')
+        self.write('kova.baseline.json', '{\n  "schema_version": 1,\n  "entries": [\n    {\n      "id": "000000000001",\n      "rule": "E0202",\n      "file": "src/broken.kova",\n      "symbol": "broken",\n      "status": "confirmed_ok",\n      "reason": "attempt to hide a hard error",\n      "confirmed_at": "2026-11-26"\n    }\n  ]\n}\n')
         baseline_errors = self.run_lint(broken, '--format=json')
         self.assertEqual(baseline_errors.returncode, 1, 'a baseline entry must never suppress a hard error')
         self.assertIn('"E0202"', baseline_errors.stdout, 'hard E* diagnostics must survive baseline matching')
@@ -760,10 +763,10 @@ pub fn leak(input: Window) -> Window { input }
         self.assertIn('findings:', human.stdout, 'ai-context human output must stay concise and informative')
         finding_id = large['finding_id']
         self.run_lint(main, '--ack', finding_id, '--reason', 'cold admin path')
-        self.assertTrue(self.path('keel.baseline.json').is_file(), 'acking an ai-context finding must create keel.baseline.json')
+        self.assertTrue(self.path('kova.baseline.json').is_file(), 'acking an ai-context finding must create kova.baseline.json')
         after_ack = self.run_ai_context(main, '--format=json')
         self.assertEqual(after_ack.returncode, 0, f'ai-context after ack must succeed: {after_ack.stderr}')
-        self.assertGreaterEqual(json.loads(after_ack.stdout)['acked_findings_count'], 1, 'ai-context must count findings acknowledged through keel.baseline.json')
+        self.assertGreaterEqual(json.loads(after_ack.stdout)['acked_findings_count'], 1, 'ai-context must count findings acknowledged through kova.baseline.json')
 
     def test_ai_context_ack_argv_quotes_paths(self):
         """C++ 1171-1220: structured ack argv and shell-quoted spaced paths."""
@@ -812,19 +815,15 @@ pub fn leak(input: Window) -> Window { input }
         self.write('mod.kova', 'Mod {name: "annotated"}\n')
         alloc = self.write('src/alloc.kova', 'package demo.alloc\n\nstruct Value { count: i64 }\n\n@no_alloc\npub fn fast() -> ref Value {\n    return new Value { count: 1 }\n}\n')
         alloc_result = self.run_lint(alloc, '--format=json')
-        alloc_warning = find_warning(json.loads(alloc_result.stdout), 'W_ALLOC_IN_NO_ALLOC')
-        self.assertIsNotNone(alloc_warning, 'expected W_ALLOC_IN_NO_ALLOC inside an @no_alloc function: ' + alloc_result.stdout)
-        self.assertEqual(alloc_warning['category'], 'tail_latency', 'allocation in @no_alloc must be a tail_latency finding')
-        self.assertEqual(alloc_warning['suggested_annotation'], '@no_alloc', 'allocation finding must suggest keeping @no_alloc')
+        self.assertEqual(alloc_result.returncode, 1, alloc_result.stdout + alloc_result.stderr)
+        self.assertIn('E0219', {error['code'] for error in json.loads(alloc_result.stdout)['errors']})
         suspend = self.write('src/suspend.kova', 'package demo.suspend\n\nimport std.sync\n\n@no_suspend\npub fn wait(channel: Channel) -> i64 {\n    return channel.recv() catch { return 0 }\n}\n')
         suspend_result = self.run_lint(suspend, '--format=json')
-        suspend_warning = find_warning(json.loads(suspend_result.stdout), 'W_SUSPEND_IN_NO_SUSPEND')
-        self.assertIsNotNone(suspend_warning, 'expected W_SUSPEND_IN_NO_SUSPEND inside @no_suspend: ' + suspend_result.stdout)
-        self.assertEqual(suspend_warning['category'], 'tail_latency', 'suspend in @no_suspend must be a tail_latency finding')
-        self.assertEqual(suspend_warning['suggested_annotation'], '@no_suspend', 'suspend finding must suggest keeping @no_suspend')
+        self.assertEqual(suspend_result.returncode, 1, suspend_result.stdout + suspend_result.stderr)
+        self.assertIn('E0220', {error['code'] for error in json.loads(suspend_result.stdout)['errors']})
         query = self.write('src/query.kova', 'package demo.query\n\n@no_suspend\npub fn query(value: i64) -> i64 {\n    return value * 2\n}\n\n@no_suspend\npub fn caller(value: i64) -> i64 {\n    return query(value)\n}\n')
         quiet_result = self.run_lint(query, '--format=json')
-        self.assertIsNone(find_warning(json.loads(quiet_result.stdout), 'W_SUSPEND_IN_NO_SUSPEND'), 'a @no_suspend callee named like a suspendable operation must not be flagged: ' + quiet_result.stdout)
+        self.assertEqual(quiet_result.returncode, 0, quiet_result.stdout + quiet_result.stderr)
 
     def test_check_recursive_targets(self):
         """C++ 1358-1395: recursive, src/..., and post-`--` target routing."""
