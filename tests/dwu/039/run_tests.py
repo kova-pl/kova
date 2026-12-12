@@ -75,30 +75,30 @@ def render_array(name: str, values: list[int]) -> str:
 
 
 def text_encoder(name: str, length: int) -> str:
-    return f"""fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> String {{
-    let buffer = unsafe {{ keel_buf_new() }}
-    defer {{ unsafe {{ keel_buf_free(buffer) }} }}
+    return f"""fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> Result[String, BytesErr] {{
+    let buffer = try Bytes.new()
+    defer buffer.destroy()
     let mut index = 0
     while index < count {{
         let code = codes[offset + index]
         if code < 128 {{
-            unsafe {{ keel_buf_push_byte(buffer, code) }}
+            try buffer.push_byte(builtin.lossy_to[u8](code))
         }} else if code < 2048 {{
-            unsafe {{ keel_buf_push_byte(buffer, 192 + code / 64) }}
-            unsafe {{ keel_buf_push_byte(buffer, 128 + code % 64) }}
+            try buffer.push_byte(builtin.lossy_to[u8](192 + code / 64))
+            try buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))
         }} else if code < 65536 {{
-            unsafe {{ keel_buf_push_byte(buffer, 224 + code / 4096) }}
-            unsafe {{ keel_buf_push_byte(buffer, 128 + (code / 64) % 64) }}
-            unsafe {{ keel_buf_push_byte(buffer, 128 + code % 64) }}
+            try buffer.push_byte(builtin.lossy_to[u8](224 + code / 4096))
+            try buffer.push_byte(builtin.lossy_to[u8](128 + (code / 64) % 64))
+            try buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))
         }} else {{
-            unsafe {{ keel_buf_push_byte(buffer, 240 + code / 262144) }}
-            unsafe {{ keel_buf_push_byte(buffer, 128 + (code / 4096) % 64) }}
-            unsafe {{ keel_buf_push_byte(buffer, 128 + (code / 64) % 64) }}
-            unsafe {{ keel_buf_push_byte(buffer, 128 + code % 64) }}
+            try buffer.push_byte(builtin.lossy_to[u8](240 + code / 262144))
+            try buffer.push_byte(builtin.lossy_to[u8](128 + (code / 4096) % 64))
+            try buffer.push_byte(builtin.lossy_to[u8](128 + (code / 64) % 64))
+            try buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))
         }}
         index += 1
     }}
-    return unsafe {{ keel_buf_as_str(buffer) }} ++ ""
+    return buffer.to_str()
 }}
 """
 
@@ -162,14 +162,14 @@ def grapheme_fixture(cases: list[tuple[list[int], list[int]]]) -> str:
         ]
     )
     return f"""import std.unicode.text.{{graphemes}}
-import std.internal.rt
+import std.bytes.{{Bytes, BytesErr}}
 
 {arrays}
 {text_encoder("build_text", len(all_codes))}
 fn main() -> i64 {{
     let mut case = 0
     while case < {len(cases)} {{
-        let text = build_text(CODES, CASE_OFFSETS[case], CASE_COUNTS[case])
+        let text = build_text(CODES, CASE_OFFSETS[case], CASE_COUNTS[case]) catch {{ return 15 }}
         let mut cursor = graphemes(text) catch {{
             print_str("grapheme UTF-8 failure at case ")
             print_i64(case)
@@ -262,7 +262,7 @@ def normalization_fixture(
         ]
     )
     return f"""import std.unicode.text.{{nfc, default_nfc_limits}}
-import std.internal.rt
+import std.bytes.{{Bytes, BytesErr}}
 
 {arrays}
 {text_encoder("build_input", len(input_codes))}
@@ -271,7 +271,7 @@ fn main() -> i64 {{
     let limits = default_nfc_limits()
     let mut case = 0
     while case < {len(assertions)} {{
-        let text = build_input(INPUT_CODES, INPUT_OFFSETS[case], INPUT_COUNTS[case])
+        let text = build_input(INPUT_CODES, INPUT_OFFSETS[case], INPUT_COUNTS[case]) catch {{ return 23 }}
         let actual = nfc(text, limits) catch {{
             print_str("NFC failure at case ")
             print_i64(case)
@@ -282,7 +282,7 @@ fn main() -> i64 {{
             EXPECTED_CODES,
             EXPECTED_OFFSETS[case],
             EXPECTED_COUNTS[case],
-        )
+        ) catch {{ return 24 }}
         if actual != expected {{
             print_str("NFC mismatch at case ")
             print_i64(case)
@@ -308,7 +308,7 @@ EDGE_SOURCE = r"""import std.unicode.text.{
     UnicodeTextError,
 }
 import std.text.{byte_slice}
-import std.internal.rt
+import std.fmt.{Buf}
 import std.mem.{ArenaMgr}
 
 extern "C" fn keel_rt_audit_alloc_total() -> i64
@@ -330,15 +330,15 @@ fn scalar(code: i64) -> String {
 }
 
 fn repeated(code: i64, count: i64) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
+    let mut buffer = Buf.new()
+    defer buffer.close()
     let piece = scalar(code)
     let mut index = 0
     while index < count {
-        unsafe { keel_buf_push_str(buffer, piece) }
+        buffer.append(piece)
         index += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return buffer.finish()
 }
 
 fn is_limit(result: Result[String, UnicodeTextError]) -> bool {
@@ -365,7 +365,7 @@ fn is_invalid_nfc(result: Result[String, UnicodeTextError]) -> bool {
 fn check_scalar_budget() -> void {
     let input = repeated(97, 601)
     let before = unsafe { keel_rt_audit_alloc_total() }
-    require(is_limit(nfc_bounded(input, input.len, 0, 0)), "zero scalar budget")
+    require(is_limit(nfc_bounded(input, input.len(), 0, 0)), "zero scalar budget")
     assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
     let empty = nfc_bounded("", 0, 0, 0) catch {
         require(false, "empty input fits zero budget")
@@ -373,16 +373,16 @@ fn check_scalar_budget() -> void {
     }
     require(empty == "", "empty NFC")
 
-    let exact = nfc_bounded(input, input.len, 601, 0) catch {
+    let exact = nfc_bounded(input, input.len(), 601, 0) catch {
         require(false, "workspace grows to the exact scalar budget")
         ""
     }
     require(exact == input, "NFC at scalar budget")
-    require(is_limit(nfc_bounded(input, input.len, 600, 0)), "NFC over scalar budget")
+    require(is_limit(nfc_bounded(input, input.len(), 600, 0)), "NFC over scalar budget")
 
     // Allow the initial workspace header and data, then fail its first growth.
     unsafe { keel_rt_audit_oom_arm(2) }
-    let failed_growth = is_limit(nfc_bounded(input, input.len, 601, 0))
+    let failed_growth = is_limit(nfc_bounded(input, input.len(), 601, 0))
     unsafe { keel_rt_audit_oom_disarm() }
     assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
     require(failed_growth, "workspace growth failure")
@@ -390,13 +390,13 @@ fn check_scalar_budget() -> void {
 
 fn main() -> i64 {
     let acute = scalar(769)
-    let combined = "e" ++ acute
+    let combined = "e" + acute
     let normalized = nfc(combined, default_nfc_limits()) catch { return 31 }
     require(normalized == scalar(233), "canonical precomposed e-acute")
 
     let Some(nul) = encode_scalar_utf8(0) else { return 37 }
     require(nul == "\0", "encode U+0000 as one byte")
-    let with_nul = nfc("\0" ++ combined ++ "\0" ++ combined ++ "\0", default_nfc_limits()) catch {
+    let with_nul = nfc("\0" + combined + "\0" + combined + "\0", default_nfc_limits()) catch {
         return 38
     }
     require(with_nul == "\0é\0é\0", "NFC preserves U+0000 and normalizes text after it")
@@ -406,19 +406,19 @@ fn main() -> i64 {
     require(is_limit(nfc_bounded("abc", 100, 2, 100)), "output scalar limit")
     require(is_limit(nfc_bounded("abc", 100, 100, -1)), "negative combining limit")
     require(
-        is_limit(nfc_bounded("a" ++ repeated(769, 64), 1000, 1000, 63)),
+        is_limit(nfc_bounded("a" + repeated(769, 64), 1000, 1000, 63)),
         "combining run limit",
     )
-    let at_limit = nfc_bounded("a" ++ repeated(769, 64), 1000, 1000, 64) catch {
+    let at_limit = nfc_bounded("a" + repeated(769, 64), 1000, 1000, 64) catch {
         return 32
     }
     require(at_limit != "", "combining run exactly at limit")
     require(
-        is_limit(nfc_bounded("a" ++ repeated(769, 31), 1000, 1000, 30)),
+        is_limit(nfc_bounded("a" + repeated(769, 31), 1000, 1000, 30)),
         "stream-safe run limit",
     )
     require(
-        is_limit(nfc("a" ++ repeated(769, 31), stream_safe_nfc_limits(1000, 1000))),
+        is_limit(nfc("a" + repeated(769, 31), stream_safe_nfc_limits(1000, 1000))),
         "stream-safe helper limit",
     )
 
@@ -434,8 +434,8 @@ fn main() -> i64 {
         Some(_) => { require(false, "empty cursor exhausted") },
     }
 
-    require((grapheme_count("a" ++ acute) catch -1) == 1, "combining cluster")
-    let combining = "a" ++ acute ++ "b"
+    require((grapheme_count("a" + acute) catch -1) == 1, "combining cluster")
+    let combining = "a" + acute + "b"
     let mut cursor = graphemes(combining) catch { return 34 }
     let Some(first) = cursor.next() else { return 35 }
     require(first.cluster.start == 0 && first.cluster.end == 3, "first combining span")
@@ -451,7 +451,7 @@ fn main() -> i64 {
 
     let scratch = ArenaMgr.create(65536)
     let evacuated = with (mem: scratch) {
-        let island_text = "a" ++ acute ++ "b" ++ acute ++ "cdefghijklmnopqrstuvwxyz"
+        let island_text = "a" + acute + "b" + acute + "cdefghijklmnopqrstuvwxyz"
         require(scratch.used() > 0, "cursor input lives in scratch arena")
         let mut island_cursor = graphemes(island_text) catch { return 39 }
         let Some(prefix) = island_cursor.next() else { return 40 }
@@ -466,21 +466,21 @@ fn main() -> i64 {
     )
 
     let zwj = scalar(8205)
-    let family = scalar(128104) ++ zwj ++ scalar(128105) ++ zwj ++ scalar(128103)
+    let family = scalar(128104) + zwj + scalar(128105) + zwj + scalar(128103)
     require((grapheme_count(family) catch -1) == 1, "ZWJ family cluster")
 
-    let flags = scalar(127464) ++ scalar(127475)
+    let flags = scalar(127464) + scalar(127475)
     require((grapheme_count(flags) catch -1) == 1, "regional indicator pair")
-    let three_flags = flags ++ scalar(127465)
+    let three_flags = flags + scalar(127465)
     require((grapheme_count(three_flags) catch -1) == 2, "regional indicator parity")
 
-    let hangul = scalar(4352) ++ scalar(4449) ++ scalar(4519)
+    let hangul = scalar(4352) + scalar(4449) + scalar(4519)
     require((grapheme_count(hangul) catch -1) == 1, "Hangul jamo cluster")
-    require((grapheme_count(scalar(13) ++ scalar(10)) catch -1) == 1, "CRLF cluster")
-    require((grapheme_count(scalar(13) ++ scalar(10) ++ "a") catch -1) == 2, "CRLF break")
-    require((grapheme_count(scalar(1536) ++ "a") catch -1) == 1, "prepend cluster")
+    require((grapheme_count(scalar(13) + scalar(10)) catch -1) == 1, "CRLF cluster")
+    require((grapheme_count(scalar(13) + scalar(10) + "a") catch -1) == 2, "CRLF break")
+    require((grapheme_count(scalar(1536) + "a") catch -1) == 1, "prepend cluster")
     require(
-        (grapheme_count(scalar(2325) ++ scalar(2381) ++ scalar(2325)) catch -1) == 1,
+        (grapheme_count(scalar(2325) + scalar(2381) + scalar(2325)) catch -1) == 1,
         "Indic conjunct",
     )
     return 0
