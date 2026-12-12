@@ -28,6 +28,23 @@ fn leak() -> []u8 {{
 """)
                 self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_mutable_call_result_escape(self):
+        for ty, result in (("[]u8", "input"), ("Wrap", "Wrap { data: input }")):
+            with self.subTest(ty=ty):
+                source = self.kova.source("result.kova", f"""
+struct Wrap {{ data: []u8 }}
+fn pass_through(mut count: i64, input: []u8) -> {ty} {{
+    count += 1
+    return {result}
+}}
+fn leak() -> {ty} {{
+    let mut count = 0
+    let s = "abc"
+    return pass_through(mut count, s.as_bytes())
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
     def test_stack_slice_cannot_escape_inside_struct(self):
         for expression in ("return Wrap { s: items[..] }", "Wrap { s: items[..] }"):
             with self.subTest(expression=expression):
