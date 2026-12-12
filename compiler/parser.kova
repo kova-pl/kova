@@ -507,7 +507,7 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     let actual: i64 = get_last_ty(st)
     let frame = read_state_cell(st.island_frame)
     let origin = island_value_origin(st, actual, payload)
-    flow_value_use(st, payload_pos, payload, actual, 8)
+    flow_value_use(st, payload_pos, payload, actual, if linear_obligation(st, actual) == FLOW_AFFINE { 2 } else { 8 })
     let _comma: bool = consume_kind(st, 44)
     let _close: bool = expect_kind(st, 41, "`)` after the " + name + " payload")
     let mut ty: i64 = expected
@@ -681,6 +681,9 @@ fn parse_slice_literal(st: CompilerState) -> String {
             report_error_at(st, pos, "E0202", "array repeat literals require a fixed array type")
             set_last_ty(st, -1)
             return "(void)"
+        }
+        if count != 1 && type_is_unique(st, element) {
+            report_error_at(st, pos, "E0713", "array repetition requires a copyable element; initialize each owner separately")
         }
         if count != type_component(st, expected, 1) {
             report_error_at(st, pos, "E0202", "array repeat length does not match the array type")
@@ -1162,7 +1165,12 @@ fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
             return save_fixed_array_place(st, pos, places, base_ty, base, svec_get(values, 1))
         }
         emit_operand_preludes(st, pair, -1)
-        return fixed_array_index(st, pos, base_ty, svec_get(values, 0), svec_get(values, 1))
+        let offset = svec_get(values, 1)
+        if type_is_unique(st, type_component(st, base_ty, 0)) && !str_starts_with(offset, "(int ") &&
+            !str_starts_with(offset, "(scalar i64 ") {
+            return fixed_array_index(st, pos, base_ty, svec_get(values, 0), temporary_value(st, 0, offset))
+        }
+        return fixed_array_index(st, pos, base_ty, svec_get(values, 0), offset)
     }
     if places != 0 && aggregate_kind(st, base_ty) == 18 {
         emit_statements(st, svec_get(ivec_get(pair, 1), 1))
@@ -1460,6 +1468,24 @@ fn parse_integer_operation(st: CompilerState, pos: i64, name: String, operands: 
 
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, imported: bool,
               compiler_builtin: bool) -> String {
+    if compiler_builtin && name == "drop_in_place" {
+        let ty = ivec_get(type_args, 0)
+        let start = cur_pos(st)
+        let value = parse_expected(st, ty)
+        let _close = expect_kind(st, 41, "`)` after drop operand")
+        let valid = require_type(st, start, ty, get_last_ty(st), "drop operand")
+        set_last_ty(st, 3)
+        if !valid || ivec_len(type_args) != 1 || ty == 3 {
+            report_error_at(st, pos, "E0202", "drop_in_place[T] requires one value of type T")
+            return "(void)"
+        }
+        if linear_obligation(st, ty) == 1 {
+            report_error_at(st, pos, "E0709", "consume an `@must_use` owner explicitly")
+            return "(void)"
+        }
+        flow_value_use(st, start, value, ty, 2)
+        return drop_in_place(st, pos, ty, value)
+    }
     if compiler_builtin && !is_compiler_builtin(name) {
         let operands: i64 = operand_list()
         let _discard: i64 = collect_arguments(st, name, 0, 0, operands, false)
@@ -1655,7 +1681,7 @@ fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String
         if read_state_cell(st.unsafe_depth) == 0 {
             report_error_at(st, pos, "E0223", "`" + name + "` requires an unsafe block")
         }
-        if type_is_unique(st, ty) || type_contains_view(st, ty) {
+        if (type_is_unique(st, ty) && !affine_slot_access(st, pos)) || type_contains_view(st, ty) {
             report_error_at(st, pos, "E0202", "typed pointer access requires a copyable value")
         }
         let _addr: i64 = ivec_push(params, 0)
@@ -2242,7 +2268,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     if svec_len(ivec_get(operands, 0)) != 0 {
         let signature: i64 = ivec_get(template, 3)
         if receiver_moves(ivec_get(signature, 11), token_text(st, pos)) {
-            flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), ivec_get(ivec_get(operands, 2), 0), 2)
+            flow_argument(st, operands, 0, pos, 2)
         }
     }
     let sent = method_send_operand(st, owner, token_text(st, pos))
@@ -2359,7 +2385,7 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         capture_borrowed_argument(st, arg_pos, operands, expected, true, i, signature_effect_parameter(signature))
         let value = svec_get(ivec_get(operands, 0), i)
         check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), value, i == sent)
-        flow_value_use(st, arg_pos, value, get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
+        flow_argument(st, operands, i, arg_pos, parameter_use(ivec_get(signature, 11), i))
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
         let actual = get_last_ty(st)
@@ -2462,11 +2488,25 @@ fn parse_builtin_method(st: CompilerState, pos: i64, receiver_ty: i64, receiver:
     return ""
 }
 
+// A named receiver remains borrowed. A receive or other rvalue has no
+// binding to clean it up once the tag has been computed.
+fn observe_temporary_tag(st: CompilerState, pos: i64, ty: i64, receiver: String, subject: String, tag: String) -> String {
+    if !type_is_unique(st, ty) || operand_binding(st, receiver, true) >= 0 { return tag }
+    if linear_obligation(st, ty) == 1 {
+        report_error_at(st, pos, "E0709", "cannot discard a strict payload after tag observation")
+        return tag
+    }
+    let observed = temporary_value(st, TY_BOOL, tag)
+    emit_stmt(st, "EXPR", "expr", " " + drop_in_place(st, pos, ty, subject))
+    set_last_ty(st, TY_BOOL)
+    return observed
+}
+
 fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let payload: i64 = option_payload_type(st, ty)
     if payload < 0 { return "" }
     let known: bool = str_eq(name, "is_some") || str_eq(name, "is_none") || str_eq(name, "unwrap_or")
-    if known { flow_value_use(st, pos, receiver, ty, 9) }
+    if known { flow_observe_tag(st, pos, receiver, ty) }
     if str_eq(name, "is_some") || str_eq(name, "is_none") {
         if !parse_no_argument_method(st, pos, name) {
             set_last_ty(st, -1)
@@ -2480,8 +2520,9 @@ fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
             missing = "(bool 1)"
         }
         set_last_ty(st, 2)
-        return "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) + " " +
+        let tag = "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) + " " +
             present + ") (default " + missing + "))"
+        return observe_temporary_tag(st, pos, ty, receiver, subject, tag)
     }
     if name == "unwrap_or" {
         report_syntax_migration(st, pos, "option")
@@ -2551,7 +2592,7 @@ fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
         }
     }
     let known: bool = str_eq(name, "is_ok") || str_eq(name, "is_err") || str_eq(name, "unwrap_or")
-    if known { flow_value_use(st, pos, receiver, ty, 9) }
+    if known { flow_observe_tag(st, pos, receiver, ty) }
     let ok_arm: String = "ok:_:" + ty_to_kir(st, ok)
     let err_arm: String = "err:_:" + ty_to_kir(st, err)
     if str_eq(name, "is_ok") || str_eq(name, "is_err") {
@@ -2567,8 +2608,9 @@ fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
             missing = "(bool 1)"
         }
         set_last_ty(st, 2)
-        return "(match_expr bool " + subject + " (arm " + ok_arm + " " + present + ") (arm " +
+        let tag = "(match_expr bool " + subject + " (arm " + ok_arm + " " + present + ") (arm " +
             err_arm + " " + missing + "))"
+        return observe_temporary_tag(st, pos, ty, receiver, subject, tag)
     }
     if name == "unwrap_or" {
         report_syntax_migration(st, pos, "result")
@@ -2707,6 +2749,11 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if instance && (name == "get" || name == "index_get" || name == "iter_get" || name == "first" ||
+        name == "last" || name == "get_index" || name == "clone" || name == "try_clone_owned" ||
+        name == "extend" || name == "filter" || name == "shrink_to_fit" || name == "shrink_to_fit_observed") && affine_buffer_type(st, owner) && type_is_unique(st, owner) {
+        report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
     }
     let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland")
     let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
@@ -2867,7 +2914,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         place_call = true
     }
     if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
-        flow_value_use(st, pos, receiver, receiver_ty, 2)
+        flow_argument(st, operands, 0, pos, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
     let opaque_field = if id >= 0 && instance && str_eq(name, "with_field") &&
@@ -3020,6 +3067,9 @@ fn parse_container_operand(st: CompilerState, id: i64, index: i64, site: String)
 fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64) -> String {
     let owner: i64 = pointee_type(st, ty)
     let name: String = "index_get"
+    if affine_buffer_type(st, owner) && type_is_unique(st, owner) {
+        report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
+    }
     let id: i64 = container_method(st, pos, receiver, owner, name)
     let valid: bool = validate_container_method(st, pos, id, name, owner, 2)
     advance(st)
@@ -3037,6 +3087,13 @@ fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64)
     return track_scoped_allocation(st, container_call(st, id, receiver, " " + key))
 }
 
+fn mutable_owner_hint(st: CompilerState, value: String) -> String {
+    let binding = operand_binding(st, value, true)
+    if binding < 0 { return "bind the value to a mutable local first" }
+    let owner = token_text(st, ivec_get(st.var_positions, binding))
+    return "declare `let mut " + owner + "` or mark the parameter `mut " + owner + "`"
+}
+
 fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: bool, op: i64) {
     let pos: i64 = cur_pos(st)
     let owner: i64 = pointee_type(st, ty)
@@ -3052,7 +3109,7 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
     check_scoped_borrow_transfer(st, pos, get_last_ty(st), value, false)
     if !valid { return }
     if container_mut_receiver(st, id) && (!writable || ty != owner) {
-        report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver")
+        report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver; " + mutable_owner_hint(st, receiver))
     }
     if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
     check_placement_origin_escape(st, pos, placement_origin(st, get_last_ty(st), value), expression_arena_depth(st, receiver))
@@ -3096,7 +3153,8 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
     let place = read_state_cell(st.projection_place)
     let prelude = svec_get(ivec_get(operands, 1), index)
     if place == 0 || !str_eq(prelude, "") {
-        report_error_at(st, pos, "E0203", "`mut` argument requires a mutable binding or field place")
+        report_error_at(st, pos, "E0203", "`mut` argument requires a mutable binding or field place; " +
+            mutable_owner_hint(st, svec_get(ivec_get(operands, 0), index)))
         return
     }
     let binding = ivec_get(place, 0)
@@ -3173,7 +3231,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         let value = svec_get(values, argc)
         let actual = get_last_ty(st)
         check_scoped_borrow_transfer(st, arg_pos, actual, value, argc == sent)
-        flow_value_use(st, arg_pos, value, actual, parameter_use(moves, argc))
+        flow_argument(st, operands, argc, arg_pos, parameter_use(moves, argc))
         if track {
             let secret = declaration_in_package(st, actual, "std.config", "SecretString")
             let sensitive = end_sensitive_expression(st, enclosing)
@@ -3461,7 +3519,7 @@ fn parse_string_chain(st: CompilerState, initial: String) -> String {
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
     let catching: bool = op == 23
     let base: i64 = var_count(st)
-    if catching {
+    if catching || type_is_unique(st, ty) {
         flow_value_use(st, pos, lhs, ty, 9)
     }
     let success: i64 = flow_split(st, "")
@@ -3499,7 +3557,25 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     let parts: i64 = operand_list()
     let handler_entry = flow_current(st)
     let bytes = if catching { owned_bytes_evidence(st, ty, lhs) } else { -1 }
+    let mut cleanup = ""
+    if catching && type_is_unique(st, error_ty) {
+        if binding == "_" {
+            binding = new_temporary(st)
+            if linear_obligation(st, error_ty) == 1 {
+                report_error_at(st, pos, "E0709", "bind and consume the `@must_use` error")
+            }
+            cleanup = " (expr " + drop_in_place(st, pos, error_ty, "(var " + binding + ")") + ")"
+        } else {
+            let inline = read_state_cell(st.inline_mode)
+            write_state_cell(st.inline_mode, 1)
+            let previous = begin_capture(st)
+            register_affine_drop(st, base)
+            cleanup = end_capture(st, previous)
+            write_state_cell(st.inline_mode, inline)
+        }
+    }
     parse_typed_branch(st, parts, payload, min_prec)
+    if cleanup != "" { svec_set(ivec_get(parts, 1), 0, cleanup + svec_get(ivec_get(parts, 1), 0)) }
     let handler_exits = !flow_reaches_binding_end(st, handler_entry, flow_current(st))
     flow_exit_bindings(st, base, branch_pos)
     flow_join(st, success)
@@ -3603,7 +3679,7 @@ fn parse_if_let(st: CompilerState, mode: i64) -> String {
     let mut flow_condition: String = condition
     if exhaustive { flow_condition = "(bool 1)" }
     if aggregate_kind(st, ty) == 5 {
-        flow_value_use(st, subject_pos, subject_value, ty, 9)
+        flow_observe_tag(st, subject_pos, subject_value, ty)
     }
     // The common branch parser captures binding initialization in the then
     // branch and removes the names before parsing the else branch.
@@ -3715,7 +3791,7 @@ fn parse_destructuring_let(st: CompilerState) {
     }
     set_pos(st, end)
     let missing: String = pattern_group_witness(st, group, ty)
-    if aggregate_kind(st, ty) == 5 { flow_value_use(st, subject_pos, value, ty, 9) }
+    if aggregate_kind(st, ty) == 5 { flow_observe_tag(st, subject_pos, value, ty) }
     let else_pos = cur_pos(st)
     let has_else = consume_kw(st, "else")
     let mut selector: String = "(int 0)"
@@ -4023,7 +4099,7 @@ fn parse_let(st: CompilerState) {
     }
     if str_eq(token_text(st, name_pos), "_") {
         serial_observe_value(st, init, -1)
-        check_discard(st, init_pos, init, ty)
+        init = discard_operand(st, init_pos, init, ty)
         hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
     }
@@ -4056,6 +4132,7 @@ fn parse_let(st: CompilerState) {
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
     hir_frontend_statement(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init, name, ty_to_kir(st, ty), "", "", init)
     emit_cleanup_place(st, binding)
+    register_affine_drop(st, binding)
 }
 
 fn parse_raw_assignment(st: CompilerState, op: i64) {
@@ -4182,7 +4259,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
         let code = if modal_package(st, pos) { "E0902" } else { "E0706" }
         report_error_at(st, pos, code, "cannot mutate through a shared-read `ref`")
     } else if id >= 0 && !writable {
-        report_error_at(st, pos, "E0203", "cannot assign through immutable variable or field `" + name + "`")
+        report_error_at(st, pos, "E0203", "cannot assign through immutable variable or field `" + name +
+            "` — declare `let mut " + name + "` or mark the parameter `mut " + name + "`")
     }
     let ty: i64 = get_last_ty(st)
     let op_pos: i64 = cur_pos(st)
@@ -4263,6 +4341,18 @@ fn parse_assignment(st: CompilerState, op: i64) {
         if error_count(st) == errors {
             check_placement_origin_escape(st, rhs_pos, origin, destination)
         }
+    }
+    let element_obligation = linear_obligation(st, ty)
+    if indexed && !indexed_slice && (element_obligation == FLOW_AFFINE || element_obligation == FLOW_UNIQUE_RESULT) {
+        value = temporary_value(st, ty, value)
+        replace_array_element(st, pos, id, array_places, place, drop_in_place(st, pos, ty, place))
+        if id >= 0 && svec_len(array_places) == 3 && explicit_move(st, rhs_pos) &&
+            rhs == "(ARRAY_GET " + svec_get(array_places, 0) + " " + svec_get(array_places, 1) + ")" {
+            flow_binding_event(st, id, 3, pos)
+        }
+    } else if id >= 0 && !indexed && !through_heap && ivec_get(st.var_drop_plans, id) != 0 && type_is_unique(st, ty) {
+        value = temporary_value(st, ty, value)
+        update_affine_drop(st, id, place, true)
     }
     hir_frontend_statement(st, "SET", "set", " " + place + " " + value, "", "", "", place, value)
     write_fixed_array_places(st, array_places, scoped_place)
@@ -4587,7 +4677,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     }
     expr = resolve_numeric(st, expr, -1)
     serial_observe_value(st, expr, -1)
-    check_discard(st, expr_pos, expr, get_last_ty(st))
+    expr = discard_operand(st, expr_pos, expr, get_last_ty(st))
     if !str_eq(expr, "(void)") {
         hir_frontend_statement(st, "EXPR", "expr", " " + expr, "", "", "", "", expr)
     }
@@ -4637,7 +4727,7 @@ fn parse_while_let(st: CompilerState) {
     if moved {
         flow_value_use(st, subject_pos, subject_value, ty, 2)
     } else if aggregate_kind(st, ty) == 5 {
-        flow_value_use(st, subject_pos, subject_value, ty, 9)
+        flow_observe_tag(st, subject_pos, subject_value, ty)
     }
     activate_pattern_bindings(st, group.bindings, base, false, true)
     emit_pattern_bindings(st, group.bindings, selector)
@@ -5250,12 +5340,24 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             return "(void)"
         }
         flow_match_guard(st, match_flow, guard)
+        // The guard sees a borrow. Only the selected arm disarms the subject
+        // and takes responsibility for the moved bindings.
+        let inline = read_state_cell(st.inline_mode)
+        write_state_cell(st.inline_mode, 1)
+        let previous = begin_capture(st)
         if commit_move {
             flow_value_use(st, subject_pos, scrutinee, ty, 2)
         } else if aggregate_kind(st, ty) == 5 {
-            flow_value_use(st, subject_pos, scrutinee, ty, 9)
+            flow_observe_tag(st, subject_pos, scrutinee, ty)
         }
         activate_pattern_bindings(st, group.bindings, base, false, view == HIR_REF_NONE)
+        if commit_move && view == HIR_REF_NONE {
+            for b in 0..ivec_len(group.bindings) {
+                if ivec_get(ivec_get(group.bindings, b), 2) == PATTERN_BIND_MOVE { register_affine_drop(st, base + b) }
+            }
+        }
+        let arm_setup = end_capture(st, previous)
+        write_state_cell(st.inline_mode, inline)
         let mut i: i64 = 0
         let mut reachable: bool = false
         i = 0
@@ -5275,6 +5377,11 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             missing = pattern_missing(st, coverage, ty)
         }
         parse_branch(st, arms)
+        if arm_setup != "" {
+            let bodies = ivec_get(arms, 1)
+            let arm = svec_len(bodies) - 1
+            svec_set(bodies, arm, arm_setup + svec_get(bodies, arm))
+        }
         if lint_source_rule(st, arm_pos) && !guarded && ivec_len(group.bindings) == 0 {
             lint_identical_match_arm(st, arms, plans, arm_pos)
         }
@@ -5601,10 +5708,17 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 let address = scoped_mut_address(st, pointer, "(var " + binding + ")")
                 local_places = local_places + " (let " + ptr + " " + ty_to_kir(st, pointer) + " " + address + ")"
                 svec_set(st.var_cleanup_places, parameter, ptr)
-            } else if read_state_cell(st.cleanup_addressing) != 0 {
+            } else if read_state_cell(st.cleanup_addressing) != 0 || read_state_cell(st.unwind_defers) != 0 {
                 bind_cleanup_place(st, parameter, parameter == 0 && (mutable_receiver || place_receiver))
             }
         }
+        for parameter in 0..ivec_len(param_types) {
+            if ivec_get(ivec_get(declaration_signature, 11), parameter) != 0 &&
+                !(parameter == 0 && has_receiver(st, id) && token_text(st, ivec_get(st.fn_positions, id)) == "destroy") {
+                register_affine_drop(st, parameter)
+            }
+        }
+        if has_receiver(st, id) { emit_buffer_drops(st, pos, ivec_get(param_types, 0)) }
         let mut_header = if has_mut_entry { mutable_entry_signature(st, id, kir_name, false) } else { "" }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }

@@ -227,6 +227,9 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
     flow_select(st, ivec_get(match_graph, 1))
 }
 
+// Observation satisfies the Result obligation but leaves its payload owned.
+const FLOW_UNIQUE_RESULT: i64 = 7
+const FLOW_AFFINE: i64 = 6
 const FLOW_OWNED_CAPTURE: i64 = 5
 const FLOW_EXIT_UNKNOWN: i64 = -1
 const FLOW_OP_CLEANUP_GAP: i64 = 14
@@ -321,7 +324,9 @@ fn flow_reg_parameter(st: CompilerState, pos: i64, ty: i64, is_mut: i64, moves: 
 
 fn linear_obligation(st: CompilerState, ty: i64) -> i64 {
     if type_is_unique(st, ty) {
-        return 1
+        if type_reaches(st, ty, 9, 0) { return 1 }
+        if aggregate_kind(st, ty) == AGG_RESULT { return FLOW_UNIQUE_RESULT }
+        return FLOW_AFFINE
     }
     if aggregate_kind(st, ty) == 5 {
         return 2
@@ -331,8 +336,10 @@ fn linear_obligation(st: CompilerState, ty: i64) -> i64 {
 
 fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64 {
     let mut start = 0
-    while allow_field && str_eq(str_slice(operand, start, start + 7), "(field ") {
-        start += 7
+    while allow_field {
+        if str_eq(str_slice(operand, start, start + 7), "(field ") { start += 7 }
+        else if str_eq(str_slice(operand, start, start + 11), "(ARRAY_GET ") { start += 11 }
+        else { break }
     }
     let addressed = str_eq(str_slice(operand, start, start + 11), "(un * (var ")
     if addressed { start += 6 }
@@ -365,6 +372,21 @@ fn check_string_write(st: CompilerState, binding: i64, pos: i64) {
 fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
     let binding = operand_binding(st, operand, true)
     check_string_write(st, binding, pos)
+    if binding >= 0 && type_is_unique(st, var_type(st, binding)) {
+        if operand != var_kir_value(st, binding) && linear_obligation(st, var_type(st, binding)) == 1 {
+            report_error_at(st, pos, "E0709", "cannot partially move a strict `@must_use` owner; consume the whole value")
+            return
+        }
+        // The array flag represents a single whole slot, never a subplace.
+        let mut start = 0
+        if str_starts_with(operand, "(ARRAY_GET ") { start = 11 }
+        while str_slice(operand, start, start + 7) == "(field " { start += 7 }
+        if start > 0 && str_slice(operand, start, start + 11) == "(ARRAY_GET " {
+            report_error_at(st, pos, "E0713", "cannot partially move an owned array element; move the whole element first")
+            return
+        }
+    }
+    update_affine_drop(st, binding, operand, false)
     flow_binding_event(st, binding, 2, pos)
 }
 
@@ -377,6 +399,13 @@ fn explicit_move(st: CompilerState, pos: i64) -> bool {
         start += 1
     }
     return str_eq(token_text(st, start), "move")
+}
+
+// Checking a discriminant observes a Result without extracting its payload.
+fn flow_observe_tag(st: CompilerState, pos: i64, value: String, ty: i64) {
+    if aggregate_kind(st, ty) == 5 && !explicit_move(st, pos) {
+        flow_binding_event(st, operand_binding(st, value, true), 9, pos)
+    }
 }
 
 fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64) {
@@ -400,7 +429,9 @@ fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64)
     if use == 2 || (use == 9 && type_is_unique(st, ty)) {
         flow_move_operand(st, pos, value)
     } else if linear_obligation(st, ty) != 0 {
-        flow_binding_event(st, operand_binding(st, value, true), use, pos)
+        let binding = operand_binding(st, value, true)
+        if use == 8 && linear_obligation(st, ty) == FLOW_AFFINE && affine_storage_transfer(st, pos, binding) { return }
+        flow_binding_event(st, binding, use, pos)
     }
 }
 
@@ -669,16 +700,18 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             } else if (op == 6 || op == 7) && moved == 0 {
                 if analysis.obligation == 1 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0709", "live `@unique` resource would be lost")
-                } else if analysis.obligation == 2 {
+                } else if analysis.obligation == 2 || analysis.obligation == FLOW_UNIQUE_RESULT {
                     report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
                 }
+            } else if op == 8 && moved != 1 && analysis.obligation == FLOW_UNIQUE_RESULT {
+                report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` Result payload")
             } else if op == 8 && moved == 0 {
-                if analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
+                if analysis.obligation == FLOW_AFFINE || analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")
                 }
-            } else if op == 9 && moved == 0 && analysis.obligation == 2 {
+            } else if op == 9 && moved == 0 && (analysis.obligation == 2 || analysis.obligation == FLOW_UNIQUE_RESULT) {
                 states = 4
             }
         }
