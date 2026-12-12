@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 # KOV-1436 retires the C stackless scheduler and virtual-thread ABI.
-DEFAULT_MAX_LINES = 38_682
+DEFAULT_MAX_LINES = 38_612
 
 
 def main():

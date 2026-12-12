@@ -5,7 +5,6 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_types.h"
 #include "rt_causal_internal.h"
-#include "rt_sched_sync_internal.h"
 #include "rt_sched_park.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
@@ -1024,97 +1023,25 @@ uint64_t keel_wait_next_token(void) {
     return token;
 }
 
-bool keel_wait_op_init(keel_wait_op_t* op) {
-    keel_wait_op_reset(op);
-    op->waker = keel_coro_arm_waker();
-    if (op->waker.target) return true;
-    keel_wait_gate_destroy(&op->gate);
-    return false;
+_Static_assert(offsetof(keel_wait_op_t, gate) == 0 &&
+               offsetof(keel_wait_op_t, core) == 8 &&
+               offsetof(keel_wait_op_t, token) == 48 &&
+               offsetof(keel_wait_op_t, completed_outcome) == 56 &&
+               offsetof(keel_wait_op_t, winning_arm) == 64 &&
+               offsetof(keel_wait_op_t, result) == 72 &&
+               offsetof(keel_wait_op_t, waker) == 80 &&
+               offsetof(keel_wait_op_t, user) == 96, "Kova carrier wait operation layout");
+
+void kova_wait_op_lock(keel_wait_op_t* op) { keel_wait_gate_lock(&op->gate); }
+void kova_wait_op_unlock(keel_wait_op_t* op) { keel_wait_gate_unlock(&op->gate); }
+
+void kova_wait_op_trap(bool initializing) {
+    keel_rt_fatal_trap(initializing ? "failed to initialize a wait operation"
+                                   : "invalid carrier wait identity");
 }
 
-void keel_wait_op_destroy(keel_wait_op_t* op) {
-    keel_coro_disarm_waker(op->waker);
-    keel_waker_release(op->waker);
-    keel_wait_gate_destroy(&op->gate);
-}
-
-bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource);
-void keel_sched_obs_end_resource_wait(void);
-
-bool keel_wait_op_begin_park(keel_wait_op_t* op) {
-    if (keel_wait_core_park(&op->core, 0, op->token, 0) != KEEL_WAIT_CORE_PARKED) return false;
-    keel_wait_obs_emit(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){.wait_token = op->token});
-    return true;
-}
-
-/* Read under the carrier gate or after retirement publishes the result. */
-keel_wait_outcome_t keel_wait_op_outcome(keel_wait_op_t* op) {
-    switch (keel_wait_core_state(&op->core, 0, op->token, 0)) {
-    case KEEL_WAIT_CORE_IDLE:
-    case KEEL_WAIT_CORE_PARKED: return KEEL_WAIT_PENDING;
-    case KEEL_WAIT_CORE_COMPLETED: return op->completed_outcome;
-    case KEEL_WAIT_CORE_TIMED_OUT: return KEEL_WAIT_TIMED_OUT;
-    case KEEL_WAIT_CORE_CANCELED: return KEEL_WAIT_CANCELED;
-    default: keel_rt_fatal_trap("invalid carrier wait identity");
-    }
-    return KEEL_WAIT_CLOSED;
-}
-
-keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t deadline_ns,
-                                                 bool interruptible, uint16_t kind,
-                                                 const void* resource) {
-    bool parking = keel_wait_op_begin_park(op);
-    bool observed = parking && kind && keel_sched_obs_begin_resource_wait(kind, resource);
-    keel_exec_rec_t* task = parking && interruptible ? keel_task_interruptible_exec() : NULL;
-    bool notified = parking && (interruptible
-        ? keel_coro_park_interruptible(op->waker, deadline_ns)
-        : keel_coro_park_with_waker(op->waker, deadline_ns));
-    /* A wake can arrive before the carrier switches out. It still resolves
-     * the arm, even when the scheduler's READY callback never runs. */
-    if (observed) keel_sched_obs_end_resource_wait();
-
-    keel_wait_gate_lock(&op->gate);
-    if (parking && !notified) {
-        int32_t terminal = keel_task_exec_canceled(task)
-            ? KEEL_WAIT_CORE_CANCELED : KEEL_WAIT_CORE_TIMED_OUT;
-        keel_wait_core_settle(&op->core, 0, op->token, 0, terminal);
-    }
-    keel_wait_outcome_t outcome = keel_wait_op_outcome(op);
-    keel_wait_gate_unlock(&op->gate);
-    return outcome;
-}
-
-keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
-    return keel_wait_op_park_resource(op, deadline_ns, true, 0, NULL);
-}
-
-keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
-                                               size_t arm_index, uintptr_t result) {
-    int32_t terminal;
-    switch (outcome) {
-    case KEEL_WAIT_PENDING: return (keel_carrier_waker_t){0};
-    case KEEL_WAIT_CANCELED: terminal = KEEL_WAIT_CORE_CANCELED; break;
-    case KEEL_WAIT_TIMED_OUT: terminal = KEEL_WAIT_CORE_TIMED_OUT; break;
-    default: terminal = KEEL_WAIT_CORE_COMPLETED; break;
-    }
-    if (!keel_wait_core_settle(&op->core, 0, op->token, 0, terminal))
-        return (keel_carrier_waker_t){0};
-    op->winning_arm = arm_index;
-    op->result = result;
-    if (terminal == KEEL_WAIT_CORE_COMPLETED) op->completed_outcome = outcome;
-    keel_waker_retain(op->waker);
-    return op->waker;
-}
-
-bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
-                               size_t arm_index, uintptr_t result) {
-    keel_wait_gate_lock(&op->gate);
-    keel_carrier_waker_t notification = keel_wait_op_claim_locked(op, outcome, arm_index, result);
-    keel_wait_gate_unlock(&op->gate);
-    bool won = notification.target != NULL;
-    keel_waker_wake(notification);
-    keel_waker_release(notification);
-    return won;
+void kova_wait_obs_park(uint64_t token) {
+    keel_wait_obs_emit(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){.wait_token = token});
 }
 
 static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg,
