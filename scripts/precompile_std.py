@@ -19,7 +19,7 @@ from generate_std_capability_index import FILE_LIST, generate, scan_std, signatu
 
 ROOT = Path(__file__).resolve().parents[1]
 TRIPLE = re.compile(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+){2,}")
-SDK_ABI = 1
+SDK_ABI = 2
 SCALAR_TYPES = {
     "void", "bool", "String", "i8", "i16", "i32", "i64", "isize",
     "u8", "u16", "u32", "u64", "usize", "f32", "f64",
@@ -178,12 +178,14 @@ def precompile(args, root, staging):
             "source": relative.relative_to("std").as_posix(),
             "inputs": inputs,
             "metadata_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(),
+            "archive_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
             "standalone": standalone,
             "exports": {name: True for name in exports},
         }
         companion = metadata.with_suffix(".comptime")
         if companion.is_file():
             row["comptime"] = companion.relative_to(cache).as_posix()
+            row["comptime_sha256"] = hashlib.sha256(companion.read_bytes()).hexdigest()
         packages[name] = row
     (cache / "packages.json").write_text(
         json.dumps({"target": args.target, "abi": SDK_ABI, "compiler": compiler, "packages": packages},
@@ -191,6 +193,18 @@ def precompile(args, root, staging):
         encoding="utf-8", newline="\n",
     )
     return cache, len(packages)
+
+
+def seal_generation(cache):
+    manifest = cache / "packages.json"
+    contents = manifest.read_bytes()
+    payload = [path for path in cache.iterdir() if path != manifest]
+    generation = cache / "generations" / hashlib.sha256(contents).hexdigest()
+    generation.mkdir(parents=True)
+    for path in payload:
+        path.rename(generation / path.name)
+    (generation / manifest.name).write_bytes(contents)
+    return generation
 
 
 def write_archive(output, cache, index, triple):
@@ -236,18 +250,25 @@ def publication_lock(path):
 
 
 def publish(cache, archive, final_cache, final_archive):
+    manifest = final_cache / "packages.json"
     previous = archive.with_name("previous")
+    generation, = (cache / "generations").iterdir()
     with publication_lock(final_cache.parent / f".{final_cache.name}.lock"):
-        if final_cache.exists():
-            final_cache.rename(previous)
+        published = final_cache / "generations" / generation.name
+        published.parent.mkdir(parents=True, exist_ok=True)
+        # A reader may still link this generation after a later publication.
+        if not published.exists():
+            generation.rename(published)
+        if manifest.exists():
+            previous.write_bytes(manifest.read_bytes())
+        (cache / manifest.name).replace(manifest)
         try:
-            cache.rename(final_cache)
             archive.replace(final_archive)
         except OSError:
-            if final_cache.exists():
-                final_cache.rename(cache)
             if previous.exists():
-                previous.rename(final_cache)
+                previous.replace(manifest)
+            else:
+                manifest.unlink()
             raise
 
 
@@ -274,6 +295,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".kova-std-", dir=output) as directory:
             staging = Path(directory)
             cache, count = precompile(args, root, staging)
+            seal_generation(cache)
             index = args.index
             if index is None:
                 index = staging / "index"
