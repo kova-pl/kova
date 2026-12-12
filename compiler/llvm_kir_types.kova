@@ -96,6 +96,8 @@ pub struct LkpFunc {
     pub instruction_start: i64 = 0,
     pub instruction_end: i64 = 0,
     pub source: String = "",
+    pub pir_cache_key: String = "",
+    pub pir_invalidated: bool = false,
     pub location: LkpLocation = LkpLocation {},
     pub source_file: String = "",
     pub cgu_origin: LkpCguOrigin = LkpCguOrigin {},
@@ -172,6 +174,7 @@ pub struct LkpShard {
     pub defines_vtables: bool,
     pub lower_coroutines: bool = false,
     pub module_partition: bool = false,
+    pub invalidated: bool = false,
 }
 
 struct LkpLine {
@@ -394,6 +397,7 @@ pub struct LkpCguOptions {
     pub keep_object: bool = false,
     pub stackless: bool = false,
     pub fingerprint: String = "",
+    pub line_tables: bool = false,
     pub release_nonlto: bool = false,
     pub balance_bodies: bool = false,
     pub coro_groups: Option[Vec[i64]] = None,
@@ -760,7 +764,7 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64
 }
 
 fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identity: String,
-                      declarations: String, release_nonlto: bool, projected: bool) -> String {
+                      declarations: String, options: LkpCguOptions, projected: bool) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe {
@@ -772,19 +776,31 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identit
     while i < module.functions.len() {
         if assigned.index_get(i) == index {
             let f = module.functions.index_get(i)
-            if f.source != "" {
+            if f.pir_cache_key != "" {
+                unsafe { keel_buf_push_str(buffer, "pir " + f.signature.name + " " + f.pir_cache_key + "\n") }
+            } else if f.source != "" {
                 unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
                 let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
-                if release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
+                if options.release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
                 else { lkp_normalize(source, buffer) }
                 unsafe { keel_buf_push_byte(buffer, 10) }
             }
-            if !release_nonlto && (f.location.line != 0 || !f.locations.is_empty()) {
+            if options.line_tables && (f.location.line != 0 || !f.locations.is_empty()) {
                 unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
                 let mut j = 0
                 while j < f.locations.len() {
                     unsafe { keel_buf_push_str(buffer, "stmt-loc " + lkp_cgu_location(module, f.locations.index_get(j), "")) }
                     j += 1
+                }
+            }
+            if options.line_tables {
+                for j in f.instruction_start..f.instruction_end {
+                    let loc = module.instructions.index_get(j).location
+                    if loc.line <= 0 { continue }
+                    unsafe {
+                        keel_buf_push_str(buffer, "inst-loc " + fmt_i64(j - f.instruction_start) + " " +
+                            lkp_cgu_location(module, loc, ""))
+                    }
                 }
             }
         }
@@ -823,13 +839,15 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     let mut total_weight = 0
     let mut main_weight = 0
     let mut main_source = ""
+    let mut has_pir = false
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
         if !f.is_extern {
+            has_pir = has_pir || f.pir_cache_key != ""
             defined += 1
             if options.balance_bodies {
-                let weight = byte_len(f.source)
+                let weight = if f.pir_cache_key == "" { byte_len(f.source) } else { f.instruction_end - f.instruction_start }
                 total_weight += weight
                 if name == "main" { main_weight = weight }
             } else {
@@ -878,6 +896,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             if f.source != "" {
                 let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
                 signatures.push(byte_slice(f.source, 0, end))
+            } else if f.pir_cache_key != "" || f.is_extern {
+                signatures.push(lkp_signature_text(module, f))
             }
         } else if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
         let group = if let Some(affinity) = groups { affinity.index_get(i) } else { -1 }
@@ -904,7 +924,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
                 bucket += 1
             }
             assigned.push(bucket)
-            weight += byte_len(f.source)
+            weight += if f.pir_cache_key == "" { byte_len(f.source) } else { f.instruction_end - f.instruction_start }
             remaining -= 1
             occupied = true
         }
@@ -934,7 +954,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     }
     let declaration_text = lkp_buffer_text(buffer)
     let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
-    let projected = module.cgu_contracts.len() > 0 || per_module || consistent
+    let projected = module.cgu_contracts.len() > 0 || per_module || consistent ||
+        (has_pir && options.fingerprint != "")
     let names = HashMap[String, i64].new()
     defer names.destroy()
     if projected {
@@ -951,16 +972,24 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         } else { fmt_i64(i) + "/" + fmt_i64(count) }
         let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, names, globals) }
             else { declarations }
-        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options.release_nonlto, projected)
+        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options, projected)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
             key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
                   else { blake3_hex(options.fingerprint + locs + key_source) }
         }
+        let symbols = lkp_cgu_symbols(module, assigned, i, count, options)
+        let mut invalidated = false
+        for symbol in symbols {
+            if !symbol.declaration && module.functions.index_get(symbol.function_id).pir_invalidated {
+                invalidated = true
+                break
+            }
+        }
         result.push(LkpShard {
             index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,
-            symbols: lkp_cgu_symbols(module, assigned, i, count, options),
+            symbols: symbols, invalidated: invalidated,
             lower_coroutines: groups.is_some(),
             module_partition: per_module,
         })

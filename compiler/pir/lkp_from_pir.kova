@@ -9,16 +9,16 @@ import stage1.pir.lkp_to_pir.{
     LKP_PIR_BINDING, LKP_PIR_BLOCK_BODY, LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF,
     LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_NUMERIC_WORD, LKP_PIR_SELECT, LKP_PIR_SELECT_FAIR,
     LKP_PIR_STRING, LKP_PIR_TYPE_BASE,
-    LKP_PIR_TYPE_REF, LKP_PIR_WORD, lkp_pir_binary_name, lkp_pir_check_abi,
+    LKP_PIR_WORD, lkp_pir_binary_name, lkp_pir_check_abi,
 }
 import stage1.pir.pir_model.{
-    PirInst, PirOperand, PirPod, PirReadPools, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
+    PirInst, PirModule, PirOperand, PirPod, PirReadPools, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
 }
 import stage1.pir.pir_grammar.{
     PIR_AGGREGATE, PIR_BLOCK, PIR_BRANCH, PIR_CALL, PIR_CALL_RESOLVED, PIR_CONST, PIR_RETURN, PIR_SWITCH,
 }
 import stage1.pir.pir_bytes.{pir_read_word}
-import stage1.pir.pir_validate.{pir_validate}
+import stage1.pir.pir_validate.{pir_validate_lowered}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.encoding.{ByteString}
@@ -142,6 +142,12 @@ fn lkpf_structured_operand(reader: LkpPirReader, op: PirOperand) -> Result[LkpOp
     if op.kind == PIR_VALUE { return lkpf_expr_ref(reader, op) }
     if op.kind != PIR_LITERAL { return Err(lkpf_invalid()) }
     let ty = lkpf_index(op.type_id)
+    if ty >= LKP_PIR_TYPE_BASE {
+        let index = ty - LKP_PIR_TYPE_BASE
+        if index >= reader.module.types.len() { return Err(lkpf_invalid()) }
+        if op.hi == 0 { return Ok(LkpOperand { kind: "type", index: index }) }
+        return Ok(LkpOperand { kind: "binding", index: index, text: try lkpf_text(reader, op, 1) })
+    }
     if ty == LKP_PIR_WORD {
         return Ok(LkpOperand { kind: "word", text: try lkpf_text(reader, op, 0) })
     }
@@ -158,12 +164,10 @@ fn lkpf_structured_operand(reader: LkpPirReader, op: PirOperand) -> Result[LkpOp
     }
     if op.hi < 8 { return Err(lkpf_invalid()) }
     let ref_id = builtin.bitcast[i64](lkpf_word(reader, op, 0, 8))
-    if ty == LKP_PIR_BINDING || ty == LKP_PIR_TYPE_REF {
-        if ref_id < 0 || ref_id >= reader.module.types.len() { return Err(lkpf_invalid()) }
-        return Ok(LkpOperand {
-            kind: if ty == LKP_PIR_BINDING { "binding" } else { "type" },
-            text: if ty == LKP_PIR_BINDING { try lkpf_text(reader, op, 8) } else { "" }, index: ref_id,
-        })
+    if ty == LKP_PIR_BINDING {
+        // Typed HIR can retain a binding name before resolving its type.
+        if ref_id != -1 { return Err(lkpf_invalid()) }
+        return Ok(LkpOperand { kind: "binding", text: try lkpf_text(reader, op, 8) })
     }
     if ty == LKP_PIR_BLOCK_REF { return lkpf_block_ref(reader, ref_id) }
     if ty == LKP_PIR_EXPR_REF { return Ok(LkpOperand { kind: "expr", index: try lkpf_inst_ref(reader, ref_id) }) }
@@ -367,7 +371,10 @@ fn lkpf_read_pod(mut module: LkpModule, pools: PirReadPools, pod: PirPod, functi
         let row = pools.insts.index_get(start + i)
         if row.result_id != PIR_NONE && lkpf_index(row.result_id) != i { return Err(lkpf_invalid()) }
         let id = reader.inst_base + i
-        let node = try lkpf_read_inst(reader, row, module.instructions.index_get(id))
+        let node = lkpf_read_inst(reader, row, module.instructions.index_get(id)) catch error {
+            return Err(error + " in " + f.signature.name + " at instruction " + i64_text(i) +
+                " (opcode " + i64_text(builtin.to[i64](row.opcode)) + ")")
+        }
         module.instructions.index_set(id, node)
     }
     for i in 0..reader.block_count {
@@ -376,6 +383,8 @@ fn lkpf_read_pod(mut module: LkpModule, pools: PirReadPools, pod: PirPod, functi
         try lkpf_read_block(reader, pools.insts.index_get(block_start + 2 * i + 1))
     }
     f.body = reader.block_base
+    f.instruction_start = reader.inst_base
+    f.instruction_end = module.instructions.len()
     f.location = lkpf_location(reader, pod.decl_span_id)
     module.functions.index_set(function_id, f)
     return Ok(void)
@@ -406,8 +415,11 @@ pub fn lkp_from_pir_destroy(module: LkpModule) {
     files.destroy()
 }
 
-pub fn lkp_from_pir(abi_module: LkpModule, pools: PirReadPools) -> Result[LkpModule, String] {
-    pir_validate(pools) catch { return Err(lkpf_invalid()) }
+pub fn lkp_from_pir(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
+    if !pir.is_publishable() { return Err("backend requires verified PIR") }
+    let pools = pir.read_pools()
+    // A verified producer can exceed the untrusted wire format's global word budget.
+    pir_validate_lowered(pools) catch { return Err("invalid verified PIR pools") }
     lkp_pir_check_abi(abi_module, pools) catch { return Err("PIR ABI identity mismatch") }
     let mut module = abi_module
     module.instructions = Vec[LkpInst].new()

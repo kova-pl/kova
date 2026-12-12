@@ -6,9 +6,11 @@ import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct
 import direct_x86_64.dir_lower.{
     DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
     direct_x86_64_windows_target, direct_x86_64_object_for_target,
+    DxHotpatch, direct_x86_64_hotpatch_object, direct_x86_64_hotpatch_body,
 }
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
+import host_artifact_cache
 import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_native_object, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
@@ -57,6 +59,17 @@ import syntax
 import fmt_layout
 import kir_verify
 import kir_verify_borrow
+import kpir_reads
+import stage1.pir.kpir_incremental.{KpirDeclarationRead}
+import llvm_kir_module
+import llvm_lower_types
+import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
+import stage1.pir.pir_model.{PirDigest, PirModule, PirReadPools}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate}
+import std.fmt.{fmt_hex_lower}
+import std.crypto.{blake3_hex}
 import kir_lines
 import driver_main
 import driver_cli
@@ -69,7 +82,7 @@ import driver_stdio
 import build_engine
 import build_fetch
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.mem.{ArenaMgr}
 import std.text.{contains, find_byte_offset, split_vec}
 import kova_s1_frontend
@@ -131,7 +144,9 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     }
     defer live.destroy()
     if !stage1_verify_check_lines(st, live, input, verify_lowering, st.hir_frontend_bodies) { return "" }
-    if opts.analysis_path != "" {
+    if let Some(codegen) = opts.pir_codegen {
+        if !codegen(st, live) { return "" }
+    } else if opts.analysis_path != "" {
         if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
     } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
     return status
@@ -232,7 +247,12 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         // The check verifier needs source anchors, while CGU body hashes are
         // consumed by the frontend cache and code generator.
         st.emit_cgu_sources = false
-        st.omit_frontend_body_kir = opts.header_path == "" && !opts.emit_sema_json
+        st.omit_frontend_body_kir = opts.pir_codegen.is_none() && opts.header_path == "" && !opts.emit_sema_json
+    }
+    if opts.pir_codegen.is_some() {
+        st.kpir_read_capture = Some(KpirReadCapture {
+            rows: Vec[KpirDeclarationRead].new(), seen: HashSet[String].create(), digests: HashMap[String, PirDigest].create(),
+        })
     }
     st.collect_bmeta_cleanup = opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
         st.emit_cgu_sources || opts.wasm_chunks == "layered" || opts.wasm_trace
@@ -453,6 +473,19 @@ fn stage1_direct_x86_64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only
     return ""
 }
 
+fn stage1_direct_hotpatch_symbol(opts: CliOptions, target: String) -> String {
+    if !opts.hotpatch || target != DIRECT_X86_64_LINUX { return "" }
+    return host_hotpatch_symbol("keel_fn_main")
+}
+
+fn stage1_direct_debug_object(opts: CliOptions, kir: String, input: String, target: String) -> Result[Bytes, String] {
+    let symbol = stage1_direct_hotpatch_symbol(opts, target)
+    if symbol == "" { return direct_x86_64_object_for_target(kir, input, target) }
+    return direct_x86_64_hotpatch_object(kir, input, target, DxHotpatch {
+        symbol: symbol, socket: opts.hotpatch_socket, slot: host_hotpatch_slot(),
+    })
+}
+
 fn stage1_direct_x86_64_format_label(target: String) -> String {
     if target == DIRECT_X86_64_WINDOWS { return "x86_64 COFF" }
     return "x86_64 ELF64"
@@ -484,7 +517,7 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
     if opts.backend == "direct" || strict {
         let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, true)
         if direct_target != "" {
-            match direct_x86_64_object_for_target(kir, input, direct_target) {
+            match stage1_direct_debug_object(opts, kir, input, direct_target) {
                 Ok(contents) => {
                     defer contents.destroy()
                     if unsafe { host_create_output_directory(output) } != 0 { return 1 }
@@ -577,6 +610,168 @@ fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: Cl
     return (kir_buf.to_str() catch { return "" }) + ""
 }
 
+fn stage1_pir_build_eligible(command: String, opts: CliOptions) -> bool {
+    return (command == "build" || command == "run" || command == "test") &&
+        opts.backend == "llvm" && frontend_cache_outputs_eligible(opts) &&
+        opts.kir_path == "" && opts.probe == "" && !opts.hotpatch &&
+        unsafe { keel_env_get("KEEL_FRONTEND_CACHE") } != "1"
+}
+
+fn stage1_pir_digest(digest: PirDigest) -> String {
+    return fmt_hex_lower(builtin.bitcast[i64](digest.word0)) + ":" +
+        fmt_hex_lower(builtin.bitcast[i64](digest.word1)) + ":" +
+        fmt_hex_lower(builtin.bitcast[i64](digest.word2)) + ":" +
+        fmt_hex_lower(builtin.bitcast[i64](digest.word3))
+}
+
+const KPIR_CACHE_LIMIT: i64 = 134217728
+
+fn kpir_cache_path(opts: CliOptions, command: String, input: String) -> String {
+    let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || mode == "0" || mode == "false" || mode == "off" {
+        return ""
+    }
+    let canonical = hfc_canonical(input)
+    if canonical == "" { return "" }
+    let key = blake3_hex(command + "\n" + opts.target + "\n" + i64_text(opts.opt_level) + "\n" + canonical)
+    return "kpir/" + key + ".kpir"
+}
+
+fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String, PirDigest],
+                         readers: HashSet[String]) {
+    let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return }
+    defer bytes.destroy()
+    let previous = kpir_decode(bytes) catch { return }
+    defer previous.destroy()
+    let pools = previous.read_pools()
+    let invalidated = HashSet[u32].create()
+    defer invalidated.destroy()
+    kpir_invalidate(pools, current, invalidated) catch { return }
+    for id in invalidated {
+        let pod = pools.pods.index_get(builtin.to[i64](id))
+        let symbol = pir_symbol(pools, pod.symbol_id) catch { continue }
+        let _added = readers.insert(symbol)
+    }
+}
+
+fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) {
+    let data = kpir_encode(pir) catch { return }
+    defer data.destroy()
+    if data.len() > KPIR_CACHE_LIMIT { return }
+    cache.fs.mkdir_all("kpir") catch { return }
+    cache.fs.write_bytes_atomic(path, data) catch {}
+}
+
+fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
+                         trace: bool) -> Result[void, String] {
+    let reads = HashMap[u32, String].create()
+    defer reads.destroy()
+    for read in pools.decl_reads {
+        let name = kpir_declaration_name(pools, read) catch { return Err("invalid PIR declaration read") }
+        let prefix = reads.get(read.pod) ?? ""
+        let _row = reads.insert(read.pod, prefix + "\n" + name + "=" + stage1_pir_digest(read.digest))
+    }
+    let mut pod = 0
+    for i in 0..module.functions.len() {
+        let mut f = module.functions.index_get(i)
+        if f.body < 0 { continue }
+        let dependencies = reads.get(builtin.truncate[u32](pod)) ?? ""
+        f.pir_cache_key = stage1_pir_digest(pools.pods.index_get(pod).body_blake3) + dependencies
+        f.pir_invalidated = invalidated.contains(f.signature.name)
+        if trace && f.pir_invalidated {
+            unsafe { keel_eprintln("kova kpir invalidated " + f.signature.name) }
+        }
+        if trace && dependencies != "" {
+            unsafe { keel_eprintln("kova kpir reads " + f.signature.name + dependencies) }
+        }
+        let _stored = module.functions.set(i, f)
+        pod += 1
+    }
+    return Ok(void)
+}
+
+fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String, opts: CliOptions, command: String,
+                           run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
+    return lkp_with_frontend_body_source[i64]("", Some(forms), st.hir_frontend_bodies,
+        |source: LkpBodySource| -> Result[i64, String] {
+            let pir = try stage1_verify_pir_source(st, source, input, None)
+            defer pir.destroy()
+            let declarations = source.declarations()
+            for i in 0..declarations.functions.len() {
+                let mut f = declarations.functions.index_get(i)
+                if f.is_extern { continue }
+                f.body = 0
+                let _updated = declarations.functions.set(i, f)
+            }
+            let module = try lkp_from_pir(declarations, pir)
+            defer lkp_from_pir_destroy(module)
+            let cache_path = kpir_cache_path(opts, command, input)
+            let cache: Option[BuildCas] = if cache_path != "" {
+                let root = hac_global_cache_root(opts.global_cache_dir)
+                if let Ok(open) = build_cas_open(root) { Some(open) } else { None }
+            } else { None }
+            defer { if let Some(open) = cache { build_cas_close(open) } }
+            let invalidated = HashSet[String].create()
+            defer invalidated.destroy()
+            if let Some(open) = cache {
+                if let Some(reads) = st.kpir_read_capture {
+                    kpir_previous_readers(open, cache_path, reads.digests, invalidated)
+                }
+            }
+            try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1")
+            let nodes = Vec[LilKirNode].new()
+            defer nodes.destroy()
+            let mut tls = false
+            for i in 0..forms.len() {
+                let line = forms.index_get(i)
+                tls = tls || str_starts_with(line, "ATTR fn $tls.")
+                try lil_scan_line(nodes, line, i + 1)
+            }
+            try lil_template_types(nodes)
+            stage_mem_mark(st.trace_memory, "pir_default_codegen")
+            let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: tls })
+            stage_mem_mark(st.trace_memory, "pir_default_codegen_finished")
+            if status == 0 {
+                if let Some(open) = cache {
+                    if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
+                        kpir_save_readers(open, cache_path, pir)
+                    }
+                }
+            }
+            return Ok(status)
+        })
+}
+
+fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
+                             backend: LilBackend, input: String, library_output: i64, release_cgus: bool) -> i64 {
+    let testing = command == "test"
+    let todos = Vec[TestTodoCase].new()
+    defer todos.destroy()
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    let status = Vec[i64].with_capacity(1)
+    defer status.destroy()
+    status.push(1)
+    let mut typed = opts
+    typed.check_without_kir = true
+    typed.pir_codegen = Some(|st: CompilerState, forms: Vec[String]| -> bool {
+        let rc = stage1_with_pir_codegen(st, forms, input, opts, command, |prepared: LilPreparedInput| -> i64 {
+            if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
+            return stage1_finish_target(command, opts, project, index, timings, backend,
+                input, testing, library_output, release_cgus, "", todos, Some(prepared))
+        }) catch message {
+            if error_count(st) == 0 { report_error(st, "E0916", input, 1, 1, message) }
+            return false
+        }
+        let _stored = status.set(0, rc)
+        return true
+    })
+    let emitted = with (mem: arena) {
+        compile_input(input, project, testing, typed, timings, 0, 0, false, Some(todos))
+    }
+    return if emitted == "" { 1 } else { status.index_get(0) }
+}
+
 fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i64, index: i64, timings: i64,
                                backend: LilBackend) -> i64 {
     let input: String = unsafe { host_project_input(project, index) }
@@ -618,6 +813,9 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     if opts.check_without_kir && !opts.verify_llvm && !standard_input_path(input) &&
         frontend_cache_outputs_eligible(opts) && opts.depfile_path == "" {
         return stage1_check_target(input, project, opts, timings)
+    }
+    if stage1_pir_build_eligible(command, opts) {
+        return stage1_compile_pir_target(command, opts, project, index, timings, backend, input, library_output, release_cgus)
     }
     let mut cache_open: i64 = 0
     if opts.std_sdk == "" && !standard_input_path(input) && frontend_cache_eligible(command, opts) {
@@ -669,6 +867,14 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         verify_arena.destroy()
         if !verified { return 1 }
     }
+    return stage1_finish_target(command, opts, project, index, timings, backend,
+        input, testing, library_output, release_cgus, kir, todos, None)
+}
+
+fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
+                        backend: LilBackend, input: String, testing: bool, library_output: i64,
+                        release_cgus: bool, kir: String, todos: Vec[TestTodoCase],
+                        prepared: Option[LilPreparedInput]) -> i64 {
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
     let split_project = opts.wasm_split_project
@@ -722,7 +928,20 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     if opts.header_path != "" && !opts.shared { return stage1_record_depfile_target(0, opts, opts.header_path) }
     if opts.emit_obj {
         let output = if opts.output != "" { opts.output } else { path_stem(input) + ".o" }
-        let status = stage1_emit_native_object(opts, backend, kir, input, output, inspect_ir, timings)
+        let status = if let Some(codegen) = prepared {
+            let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+            if unsafe { host_create_output_directory(output) } != 0 { return 1 }
+            let rc = host_kir_status(lil_backend_emit_native_input(backend, "", Some(codegen), output, LilBackendOptions {
+                libc_mode: opts.libc_mode, target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
+                release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only,
+                sanitizer: opts.object_sanitizer, freestanding_archive: opts.freestanding_archive,
+            }))
+            if timings != 0 {
+                backend_timing_span(opts.build_timings, timings, started)
+                capture_backend_timings(timings, backend)
+            }
+            rc
+        } else { stage1_emit_native_object(opts, backend, kir, input, output, inspect_ir, timings) }
         return stage1_record_depfile_target(status, opts, output)
     }
     let archive: bool = (library_output == 1 || opts.freestanding_archive != "") && !opts.shared
@@ -794,7 +1013,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                 !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") && !shared && !archive &&
                 opts.opt_level == 0 {
                 let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
-                match direct_x86_64_object_for_target(kir, input, direct_target) {
+                match stage1_direct_debug_object(opts, kir, input, direct_target) {
                     Ok(contents) => {
                         defer contents.destroy()
                         let obj_out = if !str_eq(object_path, "") { object_path } else { stage1_direct_object_path(project, output, direct_target) }
@@ -815,7 +1034,9 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                         direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + " + native link)")
                         let finished = unsafe { host_finish_project_build(project, index, output) }
                         if finished == 0 && opts.hotpatch_socket != "" {
-                            host_hotpatch_publish_with_object(output, obj_out, opts.hotpatch_socket)
+                            let symbol = stage1_direct_hotpatch_symbol(opts, direct_target)
+                            let body = if symbol == "" { "" } else { direct_x86_64_hotpatch_body(symbol) }
+                            host_hotpatch_publish_with_object(output, obj_out, opts.hotpatch_socket, body)
                         }
                         return stage1_record_depfile_target(finished, opts, output)
                     },
@@ -845,7 +1066,10 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                 !archive && !shared && !opts.self_link && opts.object_path == "" && !inspect_ir &&
                 !wasm_target(opts.target) && opts.release_symbols != "line-tables",
         }
-        let rc = if opts.wasm_trace {
+        let rc = if let Some(codegen) = prepared {
+            let kind: u32 = if archive { 0 } else if shared { 2 } else if wasm_target(opts.target) { 3 } else { 1 }
+            host_kir_status(lil_backend_build_input(backend, "", Some(codegen), output, options, kind))
+        } else if opts.wasm_trace {
             unsafe { hcd_wasm_trace(hcb_hooks(opts.frontend), codegen_project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir, snapshot) }
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
@@ -865,7 +1089,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         if rc != 0 { return rc }
         let finished = unsafe { host_finish_project_build(project, index, output) }
         if finished == 0 && opts.hotpatch_socket != "" {
-            host_hotpatch_publish_with_object(output, object_path, opts.hotpatch_socket)
+            host_hotpatch_publish_with_object(output, object_path, opts.hotpatch_socket, "")
         }
         return stage1_record_depfile_target(finished, opts, output)
     }
@@ -920,12 +1144,15 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         direct_backend_note(opts, "direct -> llvm (run and test options require LLVM)")
     }
     if !used_direct_run {
-        rc = host_llvm_link(backend, kir, executable, LilBackendOptions {
+        let options = LilBackendOptions {
             libc_mode: opts.libc_mode,
             opt_level: opts.opt_level, keep_object: opts.object_path, libraries: libraries,
             verify_llvm: opts.verify_llvm, require_materialization: inspect_ir || opts.sanitize_mem,
             global_cache_dir: opts.global_cache_dir,
-        }, false, false)
+        }
+        rc = if let Some(codegen) = prepared {
+            host_kir_status(lil_backend_build_input(backend, "", Some(codegen), executable, options, 1))
+        } else { host_llvm_link(backend, kir, executable, options, false, false) }
     }
     if timings != 0 { capture_backend_timings(timings, backend) }
     if rc == 0 {
