@@ -1,0 +1,49 @@
+// The scheduler still owns the virtual address range while a task is frozen.
+// Thaw only onto that same range so stack pointers remain valid.
+package rt.coro.freeze
+
+@repr(.c)
+struct FrozenStack {
+    stack: usize,
+    base: usize,
+    buffer: usize,
+    bytes: usize,
+}
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
+extern "C" fn keel_stack_sp(machine: usize) -> usize
+extern "C" fn keel_stack_usable_low(stack: usize) -> usize
+extern "C" fn keel_stack_usable_top(stack: usize) -> usize
+
+@export("kova_freeze_stack")
+fn freeze_stack(frozen: *mut FrozenStack, stack: usize, machine: usize, red_zone: usize) -> usize {
+    unsafe {
+        if stack == 0 { return 0 }
+        let sp = keel_stack_sp(machine)
+        if sp == 0 { return 0 }
+        let low = keel_stack_usable_low(stack)
+        let top = keel_stack_usable_top(stack)
+        let base = (if sp > low + red_zone { sp - red_zone } else { low }) & ~15
+        if base >= top { return 0 }
+        let bytes = top - base
+        let buffer = malloc(bytes)
+        if buffer == 0 { return 0 }
+        memcpy(buffer, base, bytes)
+        *frozen = FrozenStack { stack: stack, base: base, buffer: buffer, bytes: bytes }
+        return bytes
+    }
+}
+
+@export("kova_thaw_stack")
+fn thaw_stack(frozen: *mut FrozenStack, stack: usize) -> usize {
+    unsafe {
+        let image = *frozen
+        if stack == 0 || image.buffer == 0 || image.stack != stack { return 0 }
+        memcpy(image.base, image.buffer, image.bytes)
+        free(image.buffer)
+        *frozen = FrozenStack { stack: 0, base: 0, buffer: 0, bytes: 0 }
+        return image.bytes
+    }
+}

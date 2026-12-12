@@ -1,0 +1,37 @@
+package rt.sched.dispatch
+
+type DispatchFn = extern "C" fn(*mut void)
+
+extern "C" fn malloc(size: usize) -> *mut DispatchCall
+extern "C" fn free(memory: *mut DispatchCall)
+extern "C" fn keel_fn_keel_vthread_entry(entry: i64, arg: i64)
+extern "C" fn keel_vthread_spawn_native(manager: i64, entry: DispatchFn, arg: *mut void) -> i64
+
+@repr(.c)
+struct DispatchCall {
+    entry: i64,
+    arg: i64,
+}
+
+fn run_entry(opaque: *mut void) {
+    unsafe {
+        let call_ptr = ptr.from_addr[*mut DispatchCall](builtin.addr(opaque))
+        let call = *call_ptr
+        free(call_ptr)
+        keel_fn_keel_vthread_entry(call.entry, call.arg)
+    }
+}
+
+@export("keel_vthread_spawn_dispatch")
+fn spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64 {
+    if manager == 0 { return 2 } // KEEL_SPAWN_SHUTTING_DOWN
+    unsafe {
+        let call = malloc(sizeof[DispatchCall]() as usize)
+        if builtin.addr(call) == 0 { return 1 } // KEEL_SPAWN_OVERLOADED
+        *call = DispatchCall { entry: entry, arg: arg }
+        let callback: DispatchFn = |opaque: *mut void| { run_entry(opaque) }
+        let status = keel_vthread_spawn_native(manager, callback, ptr.from_addr[*mut void](builtin.addr(call)))
+        if status != 0 { free(call) }
+        return status
+    }
+}
