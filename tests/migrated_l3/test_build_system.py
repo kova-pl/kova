@@ -776,9 +776,9 @@ import std.build.{Build}
 enum Backend { local, remote }
 pub fn build(mut b: Build) -> void {
     let tls = b.option[bool]("tls", "Enable TLS", false)
-    let workers = b.option[i64]("workers", "Worker count") orelse 4
+    let workers = b.option[i64]("workers", "Worker count") ?? 4
     let label = b.option[String]("label", "Package label", "test")
-    let backend = b.option[Backend]("backend", "Backend") orelse .local
+    let backend = b.option[Backend]("backend", "Backend") ?? .local
     let target = b.standard_target()
     let srv = b.add_exe(name: "options", root: b.path("src/main.kova"), target: target)
     let cfg = b.add_options()
@@ -812,7 +812,7 @@ pub fn build(mut b: Build) -> void {
             ("escape", 'pub fn build(mut b: Build) -> void { b.path("../outside") }'),
             ("system", 'pub fn build(mut b: Build) -> void { b.add_system_cmd(["echo"]) }'),
             ("command", 'pub fn build(mut b: Build) -> void { b.add_system_cmd("echo") }'),
-            ("typed", 'pub fn build(mut b: Build) -> void { let t = b.option[bool]("t", "x") orelse "bad" }'),
+            ("typed", 'pub fn build(mut b: Build) -> void { let t = b.option[bool]("t", "x") ?? "bad" }'),
         ]
         for name, script in cases:
             write(root / "build.kova", f"package build\n{script}\n")
@@ -843,7 +843,7 @@ pub fn build(b: Build) {
         result = self.ok(["test", root])
         self.assertEqual(result.returncode, 0)
 
-    def test_manifest_accepts_legacy_build_script_forms(self) -> None:
+    def test_manifest_accepts_grouped_build_script_forms(self) -> None:
         # test_build_graph: "typed legacy bindings and grouped syntax must
         # preserve their values" and inferred options.  The public build runs
         # the legacy script and produces the artifact.
@@ -851,11 +851,11 @@ pub fn build(b: Build) {
         write(root / "build.kova", """
 //! Build the legacy options.
 package build
-lazy import std.build.{Build as Builder}
+import std.build.{Build as Builder}
 enum Flavor { dev(), release }
-pub comptime fn build(own mut b: (i64),) -> (void) {
+pub comptime fn build(move mut b: (i64),) -> (void) {
     let mut label: String = "before"
-    label = if true { "build" ++ "-label" } else { "other" }
+    label = if true { "build" + "-label" } else { "other" }
     const signed = -0x8_0
     if false { let value = missing[0].another }
     b
@@ -874,8 +874,8 @@ pub comptime fn build(own mut b: (i64),) -> (void) {
 package build
 enum Backend { local, remote }
 pub fn build(mut b: Build) -> void {
-    let workers = b.option[i64]("workers", "Worker count") orelse 4
-    let backend = b.option[Backend]("backend", "Backend") orelse .local
+    let workers = b.option[i64]("workers", "Worker count") ?? 4
+    let backend = b.option[Backend]("backend", "Backend") ?? .local
 }
 """)
         result = self.invoke(["build", root, "-Dworkers=1ab"])

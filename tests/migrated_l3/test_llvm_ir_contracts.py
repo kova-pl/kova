@@ -17,7 +17,7 @@ SOURCE = """\
 trait Read { fn get(self) -> i64 }
 struct Counter { n: i64 }
 impl Read for Counter { fn get(self) -> i64 { return self.n } }
-extern "c" fn opaque_clobber()
+extern "C" fn opaque_clobber()
 
 fn known_receiver() -> i64 {
     let value: dyn Read = Counter { n: 4 }
@@ -44,7 +44,7 @@ fn empty_slice() -> i64 {
     return slice_accepts_empty(bytes)
 }
 
-@align(16)
+@repr(align: 16)
 struct Fresh { a: i64; b: i64; c: i64; d: i64 }
 fn allocate_unique() -> ref Fresh { return new Fresh { a: 1, b: 2, c: 3, d: 4 } }
 
@@ -278,11 +278,10 @@ def test_aggregate_stack_lifetimes(work, compiler):
         """
 import std.task.{TaskMgr}
 
-extern "c" fn keel_coro_current_stack_limit() -> usize
-extern "c" fn keel_coro_stack_check(frame_bytes: usize) -> void
-extern "c" fn keel_coro_yield() -> void
+extern "C" fn keel_coro_current_stack_limit() -> usize
+extern "C" fn keel_coro_stack_check(frame_bytes: usize) -> void
+extern "C" fn keel_coro_yield() -> void
 
-@inline(.never)
 fn stack_branches(arm: i64, read_at: i64) -> i64 {
     assert(unsafe { keel_coro_current_stack_limit() } != 0)
     unsafe { keel_coro_stack_check(393216) }
@@ -303,10 +302,8 @@ fn stack_branches(arm: i64, read_at: i64) -> i64 {
     return -1
 }
 
-@inline(.never)
 fn return_array(value: i64) -> [4]i64 { return [value; 4] }
 
-@inline(.never)
 fn verify_calls(arm: i64, index: i64, left: String, right: String) -> void {
 """)
     for arm in range(call_branches):
@@ -329,7 +326,6 @@ fn verify_calls(arm: i64, index: i64, left: String, right: String) -> void {
     assert(false)
 }
 
-@inline(.never)
 fn verify_loop(index: i64) -> void {
     for i in 0..6 {
         let original: [16]i64 = [i; 16]
@@ -432,7 +428,6 @@ def main():
         mutation = work / "mutation.kova"
         mutation.write_text("""import std.mem
 struct Payload { value: i64 }
-@inline(.never)
 fn update(target: ref mut Payload) { target.value = 42 }
 fn main() -> i64 {
     let island = MutIsland[Payload, ArenaMgr].create_with_budget(65536, Payload { value: 1 })

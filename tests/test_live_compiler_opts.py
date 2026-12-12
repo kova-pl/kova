@@ -77,7 +77,6 @@ import std.unused_dependency
 @no_suspend
 extern "C" fn keel_eprintln(message: String)
 fn unrelated() { let braces = "{eprintln}" }
-@inline(.never)
 @no_suspend
 @io
 pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
@@ -111,9 +110,7 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
 import std.mem.{MemManager, QuotaArenaMgr}
 @align(32)
 struct Point { x: i64 }
-@inline(.never)
 fn field_read(x: i64) -> i64 { return (new Point { x: x }).x }
-@inline(.never)
 fn reference_return(x: i64) -> ref Point { return new Point { x: x } }
 fn main() {
     assert_eq(field_read(42), 42)
@@ -193,9 +190,7 @@ fn main() {
     def test_shift_or_still_traps_at_zero_width_and_narrowing_overflow(self):
         self.source.write_text("""
 extern "C" fn keel_argc() -> i64
-@inline(.never)
 fn direct(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
-@inline(.never)
 fn narrow(x: u32, k: i64) -> u32 { return (x >> builtin.lossy_to[u32](k)) | (x << builtin.lossy_to[u32](32 - k)) }
 fn main() {
     let argc = unsafe { keel_argc() }

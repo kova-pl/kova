@@ -140,15 +140,15 @@ int objc_value(void) { return (int)[@"Keel" length]; }
 #include <string>
 extern "C" int objcxx_value(void) { return (int)[@"Keel" length] + (int)std::string("c++").size(); }
 """)
-    objc_declarations = 'extern "c" fn objc_value() -> i32\nextern "c" fn objcxx_value() -> i32\n' if apple else ""
+    objc_declarations = 'extern "C" fn objc_value() -> i32\nextern "C" fn objcxx_value() -> i32\n' if apple else ""
     objc_values = " + objc_value() + objcxx_value()" if apple else ""
     write(root / "src/main.kova", f"""
 package project
-extern "c" fn native_value() -> i32
-extern "c" fn cpp_value() -> i32
-extern "c" fn cc_value() -> i32
-extern "c" fn generated() -> i32
-extern "c" fn zlibVersion() -> i64
+extern "C" fn native_value() -> i32
+extern "C" fn cpp_value() -> i32
+extern "C" fn cc_value() -> i32
+extern "C" fn generated() -> i32
+extern "C" fn zlibVersion() -> i64
 {objc_declarations}
 fn main() -> i64 {{
     let version = unsafe {{ zlibVersion() }}
@@ -178,7 +178,7 @@ def test_imported_native_package(work, env):
     package = work / "x/wave_native"
     write(package / "wave_native.kova", """
 package x.wave_native
-extern "c" fn wave_native_value() -> i32
+extern "C" fn wave_native_value() -> i32
 @io
 pub fn value() -> i32 { return unsafe { wave_native_value() } }
 """)
@@ -224,7 +224,7 @@ pub fn build(mut b: Build) -> void {
     write(root / "glue/library.c", "int packaged_value(void) { return 19; }\n")
     write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
     custom_test_source = """
-extern "c" fn native_test_value() -> i32
+extern "C" fn native_test_value() -> i32
 @test("native source on test artifact")
 fn native_source_on_test_artifact() -> void {
     assert_eq(unsafe { native_test_value() } as i64, 23)
@@ -260,7 +260,7 @@ from pathlib import Path
 import sys
 with Path("invocations.txt").open("a") as invocations:
     invocations.write("generate\\n")
-Path(sys.argv[1]).write_text(\'''extern "c" fn generated_value() -> i32
+Path(sys.argv[1]).write_text(\'''extern "C" fn generated_value() -> i32
 fn main() -> i64 { return unsafe { generated_value() } as i64 }
 \''')
 Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
@@ -312,7 +312,7 @@ pub fn build(mut b: Build) -> void {{
 }}
 """)
     write(root / "tools/generator.kova", """
-extern "c" fn tool_value() -> i32
+extern "C" fn tool_value() -> i32
 fn main() -> i64 { return unsafe { tool_value() } as i64 }
 """)
     write(root / "tools/value.c", "int tool_value(void) { return GENERATED_VALUE; }\n")
@@ -352,7 +352,7 @@ pub fn build(mut b: Build) -> void {
 int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; }}
 """)
     shared_test_source = """
-extern "c" fn test_value() -> i32
+extern "C" fn test_value() -> i32
 @test("shared test root")
 fn shared_test_root() -> void {
     assert_eq(unsafe { test_value() } as i64, 0)
@@ -383,7 +383,7 @@ pub fn build(mut b: Build) -> void {
 int test_value(void) { return 23; }
 """)
     explicit_test_source = """
-extern "c" fn test_value() -> i32
+extern "C" fn test_value() -> i32
 @test("explicit native input")
 fn explicit_native_input() -> void {
     assert_eq(unsafe { test_value() } as i64, 23)

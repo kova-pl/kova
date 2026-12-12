@@ -169,7 +169,7 @@ fn main() { print_i64(a.parse() + b.parse()) }
             self.source(f"{name}.kova", f"""\
 @qualified_imports
 package {name}
-pub extern "c" fn external_parse(value: {argument}) -> i64
+pub extern "C" fn external_parse(value: {argument}) -> i64
 """)
         self.source("main.kova", "@qualified_imports\npackage app\nimport a\nimport b\nfn main() {}\n")
         self.kova("check", "main.kova", error="duplicate function definition `external_parse`")

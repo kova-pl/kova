@@ -63,7 +63,7 @@ import std.collections.{Vec}
 import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_buf_free}
 import std.text.{byte_len, byte_slice}
 
-extern "c" fn keel_argv(idx: i64) -> String
+extern "C" fn keel_argv(idx: i64) -> String
 
 fn escaped_quote() -> String {
     let buffer = unsafe { keel_buf_new() }

@@ -200,7 +200,6 @@ CONTEXT = r"""
 fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
 }
-@inline(never)
 @no_suspend
 fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
@@ -210,7 +209,6 @@ fn contextual(limit: i64, seed: i64) -> i64 {
     }
     return acc
 }
-@inline(never)
 @no_suspend
 fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
@@ -287,25 +285,21 @@ fn main() -> i64 {
 
 RESULT_RETURNS = r"""enum Fault { Missing, Denied, }
 
-@inline(.never)
 fn result_leaf(code: i64) -> Result[i64, Fault] {
     if code == 1 { return Err(Fault.Missing) }
     if code == 2 { return Err(Fault.Denied) }
     return Ok(code)
 }
 
-@inline(.never)
 fn result_forward(code: i64) -> Result[i64, Fault] {
     defer println("leave forward")
     return Ok(try result_leaf(code))
 }
 
-@inline(.never)
 fn result_callback(code: i64) -> Result[i64, Fault] {
     return result_forward(code)
 }
 
-@inline(.never)
 fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> Result[i64, Fault] {
     return callback(code)
 }

@@ -989,11 +989,12 @@ pub fn leak(input: Window) -> Window { input }
         self.assertEqual(public_metadata(run(COMPILER)), public_metadata(header), 'private helpers and body effects must preserve L1 contracts and L3 ABI')
         if BOOTSTRAP:
             self.assertEqual(public_metadata(run(BOOTSTRAP)), public_metadata(header))
-        self.write('api.kova', contracts + 'pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n@no_suspend\n@inline(.always)\npub fn process(n: i64) -> i64 { return n }\n')
+        self.write('api.kova', contracts + 'pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n@no_suspend\n@must_use("preserve result")\npub fn process(n: i64) -> i64 { return n }\n')
         changed = run(COMPILER)
         if BOOTSTRAP:
             self.assertEqual(changed, run(BOOTSTRAP), 'Stage-0 and Stage-1 must agree on explicit effects')
-        self.assertIn('"annotations":[{"name":"inline","args":[".","always"]}]', changed, 'explicit header annotations and their arguments must be serialized')
+        process = next(fn for fn in json.loads(changed)['summary']['fns'] if fn['name'] == 'process')
+        self.assertEqual(process['must_use'], 'preserve result')
         self.assertNotEqual(json.loads(changed)['semantic_fingerprint'], json.loads(header)['semantic_fingerprint'], 'an explicit effect annotation must invalidate the package fingerprint')
 
     def test_check_raw_modes(self):

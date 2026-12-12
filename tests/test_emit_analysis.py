@@ -125,7 +125,7 @@ enum Mode { Known, Unknown(i64) }
 struct Scratch { id: i32 }
 struct Irrelevant { token: i64 }
 
-extern "c" fn abs(value: i32) -> i32
+extern "C" fn abs(value: i32) -> i32
 
 @inspect(label: "walk")
 fn walk(record: Record) -> i64 {
@@ -256,19 +256,18 @@ struct Pointer {
     address: * const u8,
     count: usize = 5,
 }
-@repr(.packed)
-@align(8)
+@repr(.packed, align: 8)
 struct Packed {
     one: u8,
     two: i32,
-    @align(4)
+    @repr(align: 4)
     three: i16,
 }
 fn main() {
     print_i64(std.meta.size_of[* const u8]())
 }
 """, newline="\n")
-    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "align", "align")
+    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "repr")
     native = export(source, temp / "native.json")
     host_flag = f"--target={native['target_triple']}"
     binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
@@ -315,7 +314,7 @@ fn main() {
 def check_effects(temp):
     source = temp / "effects.kova"
     source.write_text("""package demo.effects
-extern "c" fn keel_coro_yield()
+extern "C" fn keel_coro_yield()
 
 fn suspend_here() {
     unsafe { keel_coro_yield() }

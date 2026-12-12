@@ -292,7 +292,7 @@ class ExampleExecutionTests(Case):
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('FFI extern "c" + @repr(c) + unsafe passed!', run.stdout)
-        outside_unsafe = self.source('ffi_bad.kova', 'extern "c" fn labs(x: i64) -> i64\nfn main() -> i64 { return labs(-5) }\n')
+        outside_unsafe = self.source('ffi_bad.kova', 'extern "C" fn labs(x: i64) -> i64\nfn main() -> i64 { return labs(-5) }\n')
         self.assertIn('E0224', self.diagnostic_codes(outside_unsafe))
         bad_repr = self.source('repr_bad.kova', '@repr(c)\nstruct BadC { x: Option[i64] }\n')
         self.assertIn('E0225', self.diagnostic_codes(bad_repr))
@@ -307,7 +307,7 @@ class ExampleExecutionTests(Case):
         self.assertEqual(run.stdout, 'isolated: count=200 checksum=20100 spawned=3 completed=3 active=0 migrated=1\nlocal: count=200 checksum=20100 spawned=2 completed=2 active=0\n')
 
 class LlvmContractTests(Case):
-    OPTIMIZATION_FIXTURE = 'fn square(n: i64) -> i64 { return n * n }\nfn main() -> i64 { return square(6) + 6 }\n\nextern "c" fn keel_str_byte_len(text: String) -> i64\n\nfn sum_bytes(text: String) -> i64 {\n    let length = unsafe { keel_str_byte_len(text) }\n    let mut sum = 0\n    for i in 0..length { sum += text[i] as i64 }\n    return sum\n}\n'
+    OPTIMIZATION_FIXTURE = 'fn square(n: i64) -> i64 { return n * n }\nfn main() -> i64 { return square(6) + 6 }\n\nextern "C" fn keel_str_byte_len(text: String) -> i64\n\nfn sum_bytes(text: String) -> i64 {\n    let length = unsafe { keel_str_byte_len(text) }\n    let mut sum = 0\n    for i in 0..length { sum += text[i] as i64 }\n    return sum\n}\n'
 
     def test_optimization_levels_preserve_abi_adapter_and_folding(self) -> None:
         source = self.source('optimization.kova', self.OPTIMIZATION_FIXTURE)
@@ -325,7 +325,7 @@ class LlvmContractTests(Case):
                 self.assertIn('ret i64 42', llvm)
 
     def test_constant_arrays_pool_immutable_storage_and_run(self) -> None:
-        source = self.source('constant_arrays.kova', '@inline(never)\nfn read_at(i: i64) -> i64 {\n    let table: [4]i64 = [13, 22, 17, 91]\n    return table[i]\n}\n@inline(never)\nfn write_at(i: i64, value: i64) -> i64 {\n    let mut table: [4]i64 = [13, 22, 17, 91]\n    table[i] = value\n    return table[0] * 100 + table[1]\n}\nfn main() -> i64 {\n    assert_eq(read_at(1), 22)\n    assert_eq(write_at(1, 11), 1311)\n    assert_eq(write_at(0, 77), 7722)\n    assert_eq(read_at(1), 22)\n    return 0\n}\n')
+        source = self.source('constant_arrays.kova', 'fn read_at(i: i64) -> i64 {\n    let table: [4]i64 = [13, 22, 17, 91]\n    return table[i]\n}\nfn write_at(i: i64, value: i64) -> i64 {\n    let mut table: [4]i64 = [13, 22, 17, 91]\n    table[i] = value\n    return table[0] * 100 + table[1]\n}\nfn main() -> i64 {\n    assert_eq(read_at(1), 22)\n    assert_eq(write_at(1, 11), 1311)\n    assert_eq(write_at(0, 77), 7722)\n    assert_eq(read_at(1), 22)\n    return 0\n}\n')
         debug = self.emit_llvm(source, 0)
         release = self.emit_llvm(source, 3)
         read_debug = self.function_body(debug, 'keel_fn_read_at')
@@ -544,7 +544,7 @@ impl Channel {
 class ProgramExecutionTests(Case):
 
     def test_explicit_aggregate_layout_runs(self) -> None:
-        source = self.source('layout.kova', '@align(32)\n@repr(.packed)\nstruct Packed { left: u8, right: i64 }\nstruct Envelope { flag: u8, body: Packed }\nstruct Fields { first: u8,\n    @align(16)\n    second: u8,\n    third: u8 }\n@repr(.transparent)\nstruct Wrap { value: i64 }\nfn main() -> i64 {\n    assert_eq(sizeof[Packed](), 32)\n    assert_eq(sizeof[Envelope](), 64)\n    assert_eq(sizeof[Fields](), 32)\n    assert_eq(sizeof[Wrap](), 8)\n    let x = Packed { left: 4, right: 123 }\n    let y = new Packed { ..x }\n    assert_eq(y.right, 123)\n    let Fields { first, second, third } = Fields { first: 1, second: 2, third: 3 }\n    assert_eq((first as i64) + (second as i64) + (third as i64), 6)\n    return 0\n}\n')
+        source = self.source('layout.kova', '@repr(.packed, align: 32)\nstruct Packed { left: u8, right: i64 }\nstruct Envelope { flag: u8, body: Packed }\nstruct Fields { first: u8,\n    @repr(align: 16)\n    second: u8,\n    third: u8 }\n@repr(.transparent)\nstruct Wrap { value: i64 }\nfn main() -> i64 {\n    assert_eq(sizeof[Packed](), 32)\n    assert_eq(sizeof[Envelope](), 64)\n    assert_eq(sizeof[Fields](), 32)\n    assert_eq(sizeof[Wrap](), 8)\n    let x = Packed { left: 4, right: 123 }\n    let y = new Packed { ..x }\n    assert_eq(y.right, 123)\n    let Fields { first, second, third } = Fields { first: 1, second: 2, third: 3 }\n    assert_eq((first as i64) + (second as i64) + (third as i64), 6)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual((run.returncode, run.stdout), (0, ''))
 
@@ -627,7 +627,7 @@ class EffectAndOwnershipTests(Case):
             self.assertIn(code, observed, (name, sorted(observed)))
 
     def test_wave1_effect_diagnostics_and_runtime(self) -> None:
-        for index, (code, program) in enumerate((('E0209', 'extern \"C\" fn work()\n@pure\nfn wrapper() { unsafe { work() } }'), ('E0209', '@pure\nfn wrapper() { println("effect") }'), *[('E0209', f'@pure\nfn wrapper() {{ let read = context.{slot} }}') for slot in ('io', 'clock', 'rng', 'fs', 'net')], ('E0219', 'extern \"C\" fn work()\n@no_alloc\nfn f() { unsafe { work() } }'), ('E0219', 'struct S { n: i64 };\n@no_alloc\nfn f() { let r = new S { n: 0 } }'), ('E0219', '@no_alloc\nfn f() { let x = "a" + "b" }'), ('E0220', 'extern \"C\" fn work()\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0220', 'extern "c" fn work();\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0886', 'trait Work { fn work(self) };\n@no_suspend\nfn f(x: dyn Work) { x.work() }'), ('E0220', '@no_suspend\nfn f(work: fn()) { work() }'), ('E0729', 'fn work() {}; fn f() { let cb: @no_suspend fn() = work }'), ('E0729', 'fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }'), ('E0729', 'fn work() {}; fn f() -> @no_alloc fn() { return work }'), ('E0729', '@no_alloc\nfn fast() {}\nfn slow() { let allocated = new 42 }\nfn f() { let mut cb: @no_alloc fn() = fast; cb = slow }'))):
+        for index, (code, program) in enumerate((('E0209', 'extern \"C\" fn work()\n@pure\nfn wrapper() { unsafe { work() } }'), ('E0209', '@pure\nfn wrapper() { println("effect") }'), *[('E0209', f'@pure\nfn wrapper() {{ let read = context.{slot} }}') for slot in ('io', 'clock', 'rng', 'fs', 'net')], ('E0219', 'extern \"C\" fn work()\n@no_alloc\nfn f() { unsafe { work() } }'), ('E0219', 'struct S { n: i64 };\n@no_alloc\nfn f() { let r = new S { n: 0 } }'), ('E0219', '@no_alloc\nfn f() { let x = "a" + "b" }'), ('E0220', 'extern \"C\" fn work()\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0220', 'extern "C" fn work();\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0886', 'trait Work { fn work(self) };\n@no_suspend\nfn f(x: dyn Work) { x.work() }'), ('E0220', '@no_suspend\nfn f(work: fn()) { work() }'), ('E0729', 'fn work() {}; fn f() { let cb: @no_suspend fn() = work }'), ('E0729', 'fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }'), ('E0729', 'fn work() {}; fn f() -> @no_alloc fn() { return work }'), ('E0729', '@no_alloc\nfn fast() {}\nfn slow() { let allocated = new 42 }\nfn f() { let mut cb: @no_alloc fn() = fast; cb = slow }'))):
             self.assert_codes(f'effect-{index}', program + '\n', code)
         source = self.source('effects.kova', '@pure\n@no_alloc\n@no_suspend\nfn plus(n: i64) -> i64 { return n + 1 }\n@no_suspend\nfn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }\nfn main() -> i64 {\n    let callback: @no_suspend fn(i64) -> i64 = plus\n    let weaker: fn(i64) -> i64 = callback\n    assert_eq(run(plus), 42)\n    assert_eq(callback(2), 3)\n    assert_eq(weaker(10), 11)\n    println("effect contracts")\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
@@ -724,9 +724,9 @@ class AnnotationContractTests(Case):
                 self.assertIn('invalid input', '\n'.join((item['message'] for item in report['diagnostics'])))
 
     def test_codegen_annotation_directives_and_rejections(self) -> None:
-        source = self.source('attributes.kova', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@align(32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export(symbol: "point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export(symbol: "float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export(name: "named_export")\nfn named(value: i64) -> i64 { return value }\n@export(abi: "c", symbol: "string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@inline\nfn hint() {}\n@inline(.never)\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@inline(.always)\n@hot\n@export(abi: .c, symbol: "fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
+        source = self.source('attributes.kova', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@repr(align: 32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export(symbol: "point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export(symbol: "float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export(name: "named_export")\nfn named(value: i64) -> i64 { return value }\n@export(abi: "c", symbol: "string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@hot\n@export(abi: .c, symbol: "fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
         llvm = self.check_llvm(source)
-        for directive in ('inlinehint', 'alwaysinline', 'noinline', 'cold', 'hot', '@fast_flag', 'musttail call', 'branch_weights', 'align 32', 'type <{ i8, i64 }>', '@point_roundtrip', '@float_roundtrip', '@positional_export', '@named_export', '@string_abi_export', '%enum.Tiny = type { i8, [0 x i8] }'):
+        for directive in ('cold', 'hot', '@fast_flag', 'musttail call', 'branch_weights', 'align 32', 'type <{ i8, i64 }>', '@point_roundtrip', '@float_roundtrip', '@positional_export', '@named_export', '@string_abi_export', '%enum.Tiny = type { i8, [0 x i8] }'):
             self.assertIn(directive, llvm, directive)
         for index, (code, program) in enumerate((('E0815', '@repr(.transparent)\nstruct Pair { a: i64, b: i64 }'), ('E0817', '@export\nfn f(x: Option[i64]) {}'), ('E0818', '@export(symbol: "same")\nfn f() {}\n@export(symbol: "same")\nfn g() {}'), ('E0817', '@export(name: "a", symbol: "b")\nfn f() {}'), ('E0817', '@export("")\nfn f() {}'), ('E0817', '@export("not-valid")\nfn f() {}'), ('E0818', '@export("dup")\nfn f() {}\n@export("dup")\nfn g() {}'), ('E0819', 'fn f() -> i64 { @must_tail return 1 }'), ('E0819', 'fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }'))):
             path = self.source(f'invalid-attribute-{index}.kova', program + '\n')
@@ -798,7 +798,7 @@ class MetadataContractTests(Case):
                 self.assertEqual(self.diagnostic_codes(consumer), {'E0733'})
 
     def test_annotation_metadata_and_consumer_defaults(self) -> None:
-        source = self.source('producer.kova', 'package producer\n@align(32)\n@repr(.packed)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')
+        source = self.source('producer.kova', 'package producer\n@repr(.packed, align: 32)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')
         first = self.bmeta(source)
         second = self.bmeta(source)
         self.assertEqual(first, second)
@@ -856,7 +856,7 @@ class MetadataContractTests(Case):
 class Phase0CliTests(Case):
 
     def test_option_rejections_and_observability_json(self) -> None:
-        source = self.source('case_test.kova', 'extern "c" fn keel_env_get(name: String) -> String\n\n@test("observability environment")\nfn observability_environment() -> void {\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")\n    assert_msg(unsafe { keel_env_get("KEEL_TRACK_ALLOC") } == "cold_err", "track")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_MEM") } == "1", "sanitize")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_QUARANTINE") } == "1", "quarantine")\n}\n')
+        source = self.source('case_test.kova', 'extern "C" fn keel_env_get(name: String) -> String\n\n@test("observability environment")\nfn observability_environment() -> void {\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")\n    assert_msg(unsafe { keel_env_get("KEEL_TRACK_ALLOC") } == "cold_err", "track")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_MEM") } == "1", "sanitize")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_QUARANTINE") } == "1", "quarantine")\n}\n')
         for index, args in enumerate((['build', source, '--release-symbols=full'], ['test', source, '--seed=18446744073709551616'], ['test', source, '--track-alloc='], ['test', source, '--sanitize=quarantine'])):
             result = self.invoke(args)
             self.assertEqual(result.returncode, 2, f'{args}: {result.stderr}')

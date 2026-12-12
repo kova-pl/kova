@@ -202,7 +202,7 @@ fn use_legacy() -> i64 { legacy() }
         self.assertIn("@double_value", self.check("check", source, "--emit-llvm", "-O3"))
         json.loads(self.check("check", source, "--emit-mgr-graph=json"))
 
-        string_index = self.write("string_index.kova", """extern "c" fn keel_str_byte_len(text: String) -> i64
+        string_index = self.write("string_index.kova", """extern "C" fn keel_str_byte_len(text: String) -> i64
 fn sum_bytes(text: String) -> i64 {
     let length = unsafe { keel_str_byte_len(text) }
     let mut sum = 0
@@ -367,10 +367,9 @@ int main(int argc, char **argv) {
 
     def test_native_libc_pointers(self):
         # Keep the allocation live through -O3 so the native run must link both libc calls.
-        source = self.write("native-libc.kova", """extern "c" fn strchr(s: String, byte: i32) -> *u8
-extern "c" fn malloc(size: usize) -> *mut i64
-extern "c" fn free(ptr: *mut void)
-@inline(.never)
+        source = self.write("native-libc.kova", """extern "C" fn strchr(s: String, byte: i32) -> *u8
+extern "C" fn malloc(size: usize) -> *mut i64
+extern "C" fn free(ptr: *mut void)
 fn increment(memory: *mut i64) -> i64 {
     unsafe {
         *memory += 2
@@ -436,10 +435,10 @@ bool ffi_release_verified(void) {
         result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
-        source = self.write("native-pointer.kova", """extern "c" fn strchr(s: String, byte: i32) -> *u8
-extern "c" fn ffi_allocate(size: usize) -> *mut i64
-extern "c" fn ffi_release(ptr: *mut void)
-extern "c" fn ffi_release_verified() -> bool
+        source = self.write("native-pointer.kova", """extern "C" fn strchr(s: String, byte: i32) -> *u8
+extern "C" fn ffi_allocate(size: usize) -> *mut i64
+extern "C" fn ffi_release(ptr: *mut void)
+extern "C" fn ffi_release_verified() -> bool
 fn main() -> i64 {
     unsafe {
         let byte = strchr("foo", 102)
@@ -461,8 +460,8 @@ fn main() -> i64 {
                 self.check("run", source, optimization, f"--link-lib={object_file}")
 
     def test_extern_c_safety_and_metadata(self):
-        unsafe_calls = self.write("unsafe-calls.kova", """extern "c" fn external()
-extern "c" fn invalid(slice: []u8)
+        unsafe_calls = self.write("unsafe-calls.kova", """extern "C" fn external()
+extern "C" fn invalid(slice: []u8)
 fn direct() { external() }
 fn indirect() { let call = external; call() }
 fn load(p: *i64) -> i64 { *p }
@@ -473,7 +472,7 @@ fn write(p: *i64) { unsafe { *p = 1 } }
             self.assertIn(fragment, diagnostics)
 
         module = self.write("native_module.kova", """package native_module
-pub extern "c" fn imported_native(p: *mut void)
+pub extern "C" fn imported_native(p: *mut void)
 """)
         metadata = self.check("check", module, "--emit-bmeta")
         self.assertIn('"extern_abi":"c"', metadata)
@@ -505,7 +504,7 @@ fn call(p: *mut void) { imported_native(p) }
         self.write("public project/mod.kova", 'Mod {name: "public_project", deps: .{support: .{path: "../support"}}}')
         self.write("public project/src/main.kova", """package public_project
 import support
-extern "c" fn keel_argv(index: i64) -> String
+extern "C" fn keel_argv(index: i64) -> String
 fn main() -> i64 {
     assert_eq(answer(), 42)
     println(unsafe { keel_argv(1) })
@@ -714,8 +713,8 @@ struct Bad {
         self.assertTrue(any(d["code"] == "E0225" and d["line"] == 6 and d["col"] == 5
                             for d in diagnostics), diagnostics)
         unsafe_source = self.write("ffi-unsafe.kova", """
-extern "c" fn external() -> void
-extern "c" fn bad_signature(p: []u8) -> void
+extern "C" fn external() -> void
+extern "C" fn bad_signature(p: []u8) -> void
 fn direct() { external(); }
 fn indirect() { let call = external; call(); }
 fn load(p: *i64) -> i64 { *p }
@@ -735,10 +734,10 @@ pub struct Outer {
     ptr: *mut void
 }
 @repr(.c)
-@align(16)
+@repr(align: 16)
 pub struct Inner { value: f64; enabled: bool }
 @repr(.c)
-@align(2)
+@repr(align: 2)
 pub struct Natural { value: f64 }
 @export(abi: .c, symbol: "read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
@@ -776,7 +775,7 @@ void bar(void* ptr);
 float next(const Foo *foo);
 """)
         external_bindings = self.check("bindgen", external)
-        for fragment in ('pub extern "c" fn foo(a: i32, s: String) -> i64',
+        for fragment in ('pub extern "C" fn foo(a: i32, s: String) -> i64',
                          "fn bar(ptr: *mut void) -> void", "fn next(foo: *Foo) -> f32"):
             self.assertIn(fragment, external_bindings)
         self.check("check", self.write("external.kova", external_bindings))

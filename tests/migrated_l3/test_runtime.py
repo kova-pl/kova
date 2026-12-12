@@ -20,7 +20,7 @@ SUCCESS = "All keel runtime tests passed!"
 KEEL_MAIN = """\
 package runtime_probe
 
-extern "c" fn keel_test_runtime_cases() -> i64
+extern "C" fn keel_test_runtime_cases() -> i64
 
 fn main() -> i64 {
     return unsafe { keel_test_runtime_cases() }

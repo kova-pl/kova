@@ -311,10 +311,10 @@ import std.text.{byte_slice}
 import std.internal.rt
 import std.mem.{ArenaMgr}
 
-extern "c" fn keel_rt_audit_alloc_total() -> i64
-extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
 
 fn require(ok: bool, message: String) -> void {
     if !ok {
