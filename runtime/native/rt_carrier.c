@@ -6,6 +6,7 @@
 #include "keel/runtime/rt_types.h"
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
+#include "rt_sched_home.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "carrier_heartbeat.h"
@@ -354,10 +355,7 @@ struct keel_exec_rec {
     bool home_is_worker;
     int32_t freeze_pin_depth;
     void* home;
-    keel_stack_t* frozen_stack;
-    void* frozen_base;
-    void* frozen_buf;
-    size_t frozen_bytes;
+    kova_frozen_stack_t frozen_image;
     /* Engine-resident wait state for coroutines. External wakers may hold
      * these addresses while the coroutine's own stack is not mapped to it. */
     keel_wait_op_t inline_wait_op;
@@ -1132,12 +1130,9 @@ void keel_exec_promote(keel_exec_rec_t* rec) {
 }
 
 bool keel_exec_thaw(keel_exec_rec_t* rec, keel_stack_t* stack) {
-    if (!rec || !rec->frozen || !stack || rec->frozen_stack != stack) return false;
-    memcpy(rec->frozen_base, rec->frozen_buf, rec->frozen_bytes);
-    free(rec->frozen_buf);
-    size_t bytes = rec->frozen_bytes;
-    rec->frozen_buf = NULL;
-    rec->frozen_bytes = 0;
+    if (!rec || !rec->frozen) return false;
+    size_t bytes = kova_thaw_stack(&rec->frozen_image, stack);
+    if (!bytes) return false;
     rec->frozen = false;
     rec->stack = stack;
     rec->on_shared_stack = true;
@@ -1170,9 +1165,9 @@ void keel_exec_run_thread(keel_exec_rec_t* rec) {
 
 void keel_exec_dispose(keel_exec_rec_t* rec) {
     if (rec->coroutine) {
-        if (rec->frozen_buf) {
-            free(rec->frozen_buf);
-            rec->frozen_buf = NULL;
+        if (rec->frozen_image.buffer) {
+            free(rec->frozen_image.buffer);
+            rec->frozen_image.buffer = NULL;
             rec->frozen = false;
         }
         /* A shared fixed-VA stack stays owned by its home worker until the
@@ -1253,30 +1248,14 @@ void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
  * READY while the copy is in flight. */
 static bool freeze_record(keel_exec_rec_t* rec) {
 #if KEEL_CORO_FREEZE_SUPPORTED
-    if (!rec->stack) return false;
-    void* sp = keel_stack_sp(&rec->machine);
-    if (!sp) return false;
-    uintptr_t low = (uintptr_t)keel_stack_usable_low(rec->stack);
-    uintptr_t top = (uintptr_t)keel_stack_usable_top(rec->stack);
-    uintptr_t start = (uintptr_t)sp;
 #if defined(__x86_64__)
     /* The SysV red zone may hold live locals below the saved stack pointer. */
     const size_t redzone = 128;
 #else
     const size_t redzone = 64;
 #endif
-    start = start > low + redzone ? start - redzone : low;
-    start &= ~(uintptr_t)15;
-    if (start > top) return false;
-    size_t used = (size_t)(top - start);
+    size_t used = kova_freeze_stack(&rec->frozen_image, rec->stack, &rec->machine, redzone);
     if (!used) return false;
-    void* copy = malloc(used);
-    if (!copy) return false;
-    memcpy(copy, (void*)start, used);
-    rec->frozen_stack = rec->stack;
-    rec->frozen_base = (void*)start;
-    rec->frozen_buf = copy;
-    rec->frozen_bytes = used;
     rec->frozen = true;
     rec->stack = NULL;
     rec->on_shared_stack = false;

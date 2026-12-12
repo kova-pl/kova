@@ -13,6 +13,17 @@
 /* Bootstrap compiler tasks use dedicated stacks until the Kova runtime links. */
 bool kova_home_stack_enabled(void) { return false; }
 
+size_t kova_freeze_stack(kova_frozen_stack_t* image, keel_stack_t* stack,
+                         keel_machine_ctx_t* machine, size_t redzone) {
+    (void)image; (void)stack; (void)machine; (void)redzone;
+    return 0;
+}
+
+size_t kova_thaw_stack(kova_frozen_stack_t* image, keel_stack_t* stack) {
+    (void)image; (void)stack;
+    return 0;
+}
+
 int32_t kova_home_stack_prepare(kova_home_stack_t* state, keel_exec_rec_t* rec,
                                keel_stack_pool_t* pool, void* home, bool worker_home) {
     (void)state; (void)rec; (void)pool; (void)home; (void)worker_home;

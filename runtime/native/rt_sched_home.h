@@ -18,4 +18,16 @@ int32_t kova_home_stack_prepare(kova_home_stack_t*, keel_exec_rec_t*,
 bool kova_home_stack_return(kova_home_stack_t*, keel_exec_rec_t*,
                            keel_stack_pool_t*, bool was_shared);
 
+typedef struct {
+    keel_stack_t* stack;
+    void* base;
+    void* buffer;
+    size_t bytes;
+} kova_frozen_stack_t;
+
+_Static_assert(sizeof(kova_frozen_stack_t) == 4 * sizeof(void*), "Kova frozen stack image");
+
+size_t kova_freeze_stack(kova_frozen_stack_t*, keel_stack_t*, keel_machine_ctx_t*, size_t redzone);
+size_t kova_thaw_stack(kova_frozen_stack_t*, keel_stack_t*);
+
 #endif
