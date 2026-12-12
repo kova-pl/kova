@@ -254,10 +254,21 @@ def scan_exports(source, masked, file=""):
     return exports, forbidden
 
 
+def restricted_bindings(masked):
+    names = set()
+    for module, items in re.findall(r"\bimport\s+([\w.]+)\.\s*\{([^}]*)\}", masked):
+        if not public_text(module):
+            for item in items.split(","):
+                if item.strip():
+                    names.add(item.split()[-1])  # Local name, including "Type as Alias".
+    return names
+
+
 def scan_std(root):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     sources, modules = {}, {}
     forbidden = defaultdict(set)
+    restricted = {}
     for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
         relative = path.relative_to(root)
         package = ".".join(relative.parts[:2])
@@ -270,12 +281,13 @@ def scan_std(root):
             continue
         exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)
+        restricted[relative] = restricted_bindings(masked)
         sources[relative] = (declared[1], exports, keel_imports(source))
         for module in import_paths(relative):
             if public_text(module) and (module not in modules or len(relative.parts) > len(modules[module].parts)):
                 modules[module] = relative
-    for package, exports, _ in sources.values():
-        excluded = forbidden[package]
+    for relative, (package, exports, _) in sources.items():
+        excluded = forbidden[package] | restricted[relative]
         exports.difference_update({
             e for e in exports
             if e.owner in excluded or e.trait in excluded or e.name in excluded

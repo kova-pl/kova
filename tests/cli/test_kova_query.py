@@ -44,6 +44,8 @@ class QueryIndexTests(unittest.TestCase):
     def test_surface_filter_handles_attributes_ffi_and_private_owners(self):
         source = """
 package std.sample
+import std.internal.sample.{HiddenType as Restricted}
+pub fn restricted() -> Restricted {}
 // pub fn commented() {}
 @internal
 @note(
@@ -58,6 +60,7 @@ pub fn _private_spelling() {}
 pub fn leaks() -> Secret {}
 pub enum Visible { Ready(i64), @internal Hidden, @doc(hidden) Suppressed, Done, __Ghost }
 impl Visible {
+    pub fn uses(self, value: Restricted) {}
     @internal
     @pure
     pub fn hidden(self) {}
@@ -110,6 +113,8 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         self.assertNotIn("e:contextlayout.write_record", rows)
         version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
         first = generator.index_bytes(rows, version)
+        for name in (b"KeyDependencies", b"CoMutex"):
+            self.assertFalse(name in first, name)
         self.assertEqual(first, generator.index_bytes(dict(reversed(list(rows.items()))), version))
         if BIN.is_file():
             self.assertTrue(first == find_file(INDEX_NAME).read_bytes(),
