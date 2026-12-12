@@ -103,6 +103,16 @@ int TEST_GETADDRINFO(const char* host, const char* service, const struct addrinf
         CHECK(0, pthread_mutex_lock(&lookup_mutex) == 0);
         ++hostname_lookups;
         CHECK(0, pthread_mutex_unlock(&lookup_mutex) == 0);
+        if (hints && strcmp(host, "allowed-mapped.invalid") == 0) {
+            struct addrinfo numeric = *hints;
+            numeric.ai_flags |= AI_NUMERICHOST;
+            return system_lookup("::ffff:127.0.0.1", service, &numeric, addresses);
+        }
+        if (hints && strcmp(host, "blocked-mapped.invalid") == 0) {
+            struct addrinfo numeric = *hints;
+            numeric.ai_flags |= AI_NUMERICHOST;
+            return system_lookup("::ffff:192.0.2.1", service, &numeric, addresses);
+        }
     }
     return system_lookup(host, service, hints, addresses);
 }
@@ -353,6 +363,20 @@ static void test_dns(void) {
     CHECK(259, addresses && (strstr(addresses, "127.0.0.1") || strstr(addresses, "::1")));
     CHECK(261, text_equals(keel_net_resolve_host("", 0), ""));
     CHECK(262, text_equals(keel_net_resolve_host("localhost", 65536), ""));
+#if defined(__APPLE__) || defined(__linux__)
+    keel_net_egress_policy_t policy;
+    const char* rule[] = {"127.0.0.0/8:443"};
+    CHECK(0, keel_net_egress_push_allowlist(&policy, rule, ARRAY_COUNT(rule)));
+    const unsigned before = lookup_count();
+    CHECK(0, !keel_net_egress_check("allowed-mapped.invalid", 443));
+    const char* allowed = keel_net_resolve_host("allowed-mapped.invalid", 443);
+    CHECK(0, allowed && *allowed);
+    free((void*)allowed);
+    CHECK(0, text_equals(keel_net_resolve_host("blocked-mapped.invalid", 443), ""));
+    CHECK(0, text_equals(keel_net_resolve_host("allowed-mapped.invalid", 80), ""));
+    CHECK(0, lookup_count() == before + 2);
+    keel_net_egress_pop(&policy);
+#endif
 }
 
 static void check_denied_hostname_binds(void) {

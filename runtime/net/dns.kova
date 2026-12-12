@@ -14,7 +14,8 @@ pub extern "C" fn kova_pal_net_next(address: usize) -> usize
 pub extern "C" fn freeaddrinfo(address: usize)
 extern "C" fn kova_pal_net_lookup(host: usize, service: usize, udp: bool, numeric: bool) -> usize
 extern "C" fn kova_pal_net_name(address: usize, text: usize, capacity: i32) -> bool
-extern "C" fn kova_pal_net_start_worker(entry: extern "C" fn(usize), context: usize) -> bool
+extern "C" fn keel_os_thread_start(thread: usize, entry: extern "C" fn(usize), context: usize) -> bool
+extern "C" fn keel_os_thread_detach(thread: usize)
 extern "C" fn kova_pal_net_dns_cell() -> usize
 extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
 extern "C" fn keel_os_cond_signal(cond: *mut void)
@@ -146,13 +147,19 @@ fn init() -> usize {
         keel_os_mutex_delete(gate)
         return 0
     }
-    let address = unsafe { calloc(1, (sizeof[Queue]() + sizeof[Cursor]()) as usize + capacity * sizeof[usize]() as usize) }
+    let header = (sizeof[Queue]() + sizeof[Cursor]()) as usize
+    let handle_offset = header + capacity * sizeof[usize]() as usize
+    let address = unsafe { calloc(1, handle_offset + sizeof[usize]() as usize) }
     if address != 0 {
-        write[Queue](address, Queue { gate: gate, available: available, slots: address + (sizeof[Queue]() + sizeof[Cursor]()) as usize,
-            capacity: capacity })
+        write[Queue](address, Queue { gate: gate, available: available, slots: address + header, capacity: capacity })
         let entry: extern "C" fn(usize) = |arg: usize| { worker(unsafe { ptr.from_addr[*mut Queue](arg) }) }
         let mut started: usize = 0
-        while started < workers && unsafe { kova_pal_net_start_worker(entry, address) } { started += 1 }
+        // pthread_t and Win64 HANDLE fit in one native word.
+        let thread = address + handle_offset
+        while started < workers && unsafe { keel_os_thread_start(thread, entry, address) } {
+            unsafe { keel_os_thread_detach(read[usize](thread)) }
+            started += 1
+        }
         if started > 0 { return address }
         unsafe { free(address) }
     }

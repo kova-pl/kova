@@ -140,7 +140,8 @@ static void sleep_us(long micros) {
 
 typedef struct {
     int64_t wire;
-    int32_t result;
+    int64_t result;
+    bool scan;
 #ifdef _WIN32
     HANDLE started;
 #else
@@ -160,11 +161,13 @@ static void wait_readable(void* arg) {
     pthread_cond_signal(&state->ready);
     pthread_mutex_unlock(&state->mutex);
 #endif
-    state->result = keel_http_wire_wait_readable(state->wire);
+    state->result = state->scan ? keel_http_wire_scan_begin(state->wire, 0, max_frame)
+                                : keel_http_wire_wait_readable(state->wire);
 }
 
-static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t wire) {
+static void start_wire_wait(worker_t* worker, readiness_t* state, int64_t wire, bool scan) {
     state->wire = wire;
+    state->scan = scan;
 #ifdef _WIN32
     state->started = CreateEventA(NULL, TRUE, FALSE, NULL);
     require(state->started != NULL, "create readiness thread event");
@@ -185,7 +188,11 @@ static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t w
     sleep_us(20000);
 }
 
-static int32_t finish_readiness_wait(worker_t* worker, readiness_t* state) {
+static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t wire) {
+    start_wire_wait(worker, state, wire, false);
+}
+
+static int64_t finish_readiness_wait(worker_t* worker, readiness_t* state) {
     join_worker(worker);
 #ifdef _WIN32
     CloseHandle(state->started);
@@ -588,6 +595,14 @@ static void test_idle_wire_borrows_no_buffer(void) {
     require(keel_http_wire_buffer_capacity(wire) == 0,
             "consumed keep-alive frame returns its buffer immediately");
     require(keel_http_buf_pool_stats().checked_out == 0, "pool has no outstanding buffer after the exchange");
+
+    start_wire_wait(&worker, &waiter, wire, true);
+    require(keel_http_buf_pool_stats().checked_out == 0, "direct scan parks without borrowing a read buffer");
+    require(keel_tcp_send_bytes(peers.client, fixed, sizeof(fixed) - 1) == sizeof(fixed) - 1,
+            "wake blocked direct scan");
+    require(finish_readiness_wait(&worker, &waiter) > 0, "direct scan receives the next request");
+    expect_frame(wire, fixed, 0);
+    require(keel_http_buf_pool_stats().checked_out == 0, "direct scan returns its buffer after consumption");
     keel_http_wire_destroy(wire);
     close_peers(&peers);
 }

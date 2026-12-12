@@ -1,0 +1,324 @@
+package rt.http.shutdown
+
+import rt.http.pool.{http_read, http_write}
+import rt.mem.allocation.{calloc, free}
+import rt.net.socket.{kova_pal_net_open}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
+
+extern "C" fn keel_cancel_source_init(source: usize)
+extern "C" fn keel_cancel_source_cancel(source: usize)
+extern "C" fn keel_cancel_subscribe(source: usize, notify: extern "C" fn(usize), ctx: usize) -> usize
+extern "C" fn keel_cancel_unsubscribe(subscription: usize)
+extern "C" fn keel_completion_init(done: usize)
+extern "C" fn keel_completion_complete(done: usize)
+extern "C" fn keel_completion_wait(done: usize, cancel: usize, deadline: i64) -> i32
+extern "C" fn kova_pal_http_interrupt(fd: i64, both: bool)
+pub extern "C" fn keel_cancel_current() -> usize
+pub extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+pub extern "C" fn keel_monotonic_now_ns() -> u64
+pub extern "C" fn keel_tcp_close(fd: i64)
+extern "C" fn keel_default_reactor() -> usize
+extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64) -> i32
+
+pub const HTTP_IO_FAILED: i32 = -5
+pub const HTTP_TIMED_OUT: i32 = -4
+pub const WAIT_OK: i32 = 0
+pub const WAIT_PENDING: i32 = 9
+pub const READ_READY: u32 = 1
+pub const WRITE_READY: u32 = 2
+
+const STOP_MUTEX: usize = 0
+const STOP_SOURCE: usize = 8
+const STOP_DRAINED: usize = 192
+const STOP_STATE: usize = 224
+const CANCEL_SIZE: usize = 184
+
+@repr(.c)
+struct ShutdownState {
+    peers: usize,
+    refs: usize,
+    active: i64,
+    deadline: i64,
+    stopping: bool,
+}
+
+@repr(.c)
+struct Peer {
+    owner: usize,
+    next: usize,
+    link: usize,
+    fd: i64,
+    reading: bool,
+    active: bool,
+}
+
+const PEER_NEXT: usize = 8
+const PEER_LINK: usize = 16
+
+pub fn deadline_from(now: u64, duration: u64) -> u64 {
+    if duration == 0 { return 0 }
+    return now.saturating_add(duration)
+}
+
+pub fn deadline_after(duration: u64) -> u64 {
+    return if duration == 0 { 0 } else { deadline_from(unsafe { keel_monotonic_now_ns() }, duration) }
+}
+
+pub fn earlier_deadline(first: u64, second: u64) -> u64 {
+    return if first == 0 || (second != 0 && second < first) { second } else { first }
+}
+
+pub fn wait_socket(fd: i64, events: u32, cancel: usize, deadline: u64) -> i32 {
+    return unsafe { keel_reactor_wait_fd(keel_default_reactor(), fd, events, cancel, deadline) }
+}
+
+pub fn readiness_error(status: i32) -> i32 {
+    return if status == WAIT_PENDING { HTTP_TIMED_OUT } else { HTTP_IO_FAILED }
+}
+
+fn stop_gate(stop: usize) -> *mut void { return http_read[*mut void](stop + STOP_MUTEX) }
+
+fn stop_free(stop: usize) {
+    keel_os_mutex_delete(stop_gate(stop))
+    unsafe { free(stop) }
+}
+
+pub fn shutdown_open() -> usize {
+    let stop = unsafe { calloc(1, STOP_STATE + sizeof[ShutdownState]() as usize) }
+    if stop == 0 { return 0 }
+    let gate = keel_os_mutex_create()
+    if builtin.addr(gate) == 0 {
+        unsafe { free(stop) }
+        return 0
+    }
+    http_write[*mut void](stop + STOP_MUTEX, gate)
+    http_write[ShutdownState](stop + STOP_STATE, ShutdownState { peers: 0, refs: 1, active: 0,
+        deadline: 0, stopping: false })
+    unsafe { keel_cancel_source_init(stop + STOP_SOURCE); keel_completion_init(stop + STOP_DRAINED) }
+    return stop
+}
+
+pub fn shutdown_signal(stop: usize, deadline: i64) {
+    if stop == 0 { return }
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut state = http_read[ShutdownState](stop + STOP_STATE)
+    if state.stopping {
+        unsafe { keel_os_mutex_unlock(gate) }
+        return
+    }
+    state.stopping = true
+    state.deadline = deadline
+    http_write[ShutdownState](stop + STOP_STATE, state)
+    let mut peer = state.peers
+    while peer != 0 {
+        let entry = http_read[Peer](peer)
+        if entry.fd >= 0 && entry.reading && !entry.active {
+            unsafe { kova_pal_http_interrupt(entry.fd, false) }
+        }
+        peer = entry.next
+    }
+    if state.peers == 0 { unsafe { keel_completion_complete(stop + STOP_DRAINED) } }
+    unsafe { keel_os_mutex_unlock(gate); keel_cancel_source_cancel(stop + STOP_SOURCE) }
+}
+
+pub fn shutdown_active(stop: usize) -> i64 {
+    if stop == 0 { return 0 }
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let active = http_read[ShutdownState](stop + STOP_STATE).active
+    unsafe { keel_os_mutex_unlock(gate) }
+    return active
+}
+
+pub fn shutdown_wait(stop: usize) -> i32 {
+    if stop == 0 { return HTTP_IO_FAILED }
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let state = http_read[ShutdownState](stop + STOP_STATE)
+    unsafe { keel_os_mutex_unlock(gate) }
+    if !state.stopping { return HTTP_IO_FAILED }
+    let status = unsafe { keel_completion_wait(stop + STOP_DRAINED, keel_cancel_current(), state.deadline) }
+    if status == 1 { return 0 }
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut peer = http_read[ShutdownState](stop + STOP_STATE).peers
+    while peer != 0 {
+        let entry = http_read[Peer](peer)
+        if entry.fd >= 0 { unsafe { kova_pal_http_interrupt(entry.fd, true) } }
+        peer = entry.next
+    }
+    unsafe { keel_os_mutex_unlock(gate) }
+    return if status == 3 { HTTP_TIMED_OUT } else { HTTP_IO_FAILED }
+}
+
+pub fn shutdown_close(stop: usize) {
+    if stop == 0 { return }
+    shutdown_signal(stop, builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() }))
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut state = http_read[ShutdownState](stop + STOP_STATE)
+    state.refs -= 1
+    http_write[ShutdownState](stop + STOP_STATE, state)
+    unsafe { keel_os_mutex_unlock(gate) }
+    if state.refs == 0 { stop_free(stop) }
+}
+
+fn wait_until_stopped(stop: usize, fd: i64, deadline: u64) -> i32 {
+    let current = unsafe { keel_cancel_current() }
+    let source = stop + STOP_SOURCE
+    if current == 0 { return wait_socket(fd, READ_READY, source, deadline) }
+    // This cancellation record has to outlive both subscriptions. It is kept
+    // separate from the wire's read storage while an idle socket is parked.
+    let either = unsafe { calloc(1, CANCEL_SIZE) }
+    if either == 0 { return -1 }
+    unsafe {
+        keel_cancel_source_init(either)
+        let forward: extern "C" fn(usize) = |arg: usize| { unsafe { keel_cancel_source_cancel(arg) } }
+        let stop_watch = keel_cancel_subscribe(source, forward, either)
+        let task_watch = keel_cancel_subscribe(current, forward, either)
+        let task_deadline = http_read[i64](current + 8)
+        let limit = if task_deadline > 0 { earlier_deadline(deadline, builtin.lossy_to[u64](task_deadline)) } else { deadline }
+        let status = wait_socket(fd, READ_READY, either, limit)
+        keel_cancel_unsubscribe(task_watch)
+        keel_cancel_unsubscribe(stop_watch)
+        free(either)
+        return status
+    }
+}
+
+pub fn shutdown_accept(stop: usize, listener: i64) -> i64 {
+    if stop == 0 || listener < 0 { return HTTP_IO_FAILED as i64 }
+    let peer = unsafe { calloc(1, sizeof[Peer]() as usize) }
+    if peer == 0 { return HTTP_IO_FAILED as i64 }
+    let gate = stop_gate(stop)
+    while true {
+        let ready = wait_until_stopped(stop, listener, 0)
+        unsafe { keel_os_mutex_lock(gate) }
+        let mut state = http_read[ShutdownState](stop + STOP_STATE)
+        // Commit admission under the stop lock after readiness. The PAL only
+        // attempts nonblocking accept here.
+        let fd = if !state.stopping && ready == WAIT_OK { unsafe { kova_pal_net_open(0, false, listener) } } else { HTTP_IO_FAILED as i64 }
+        if fd >= 0 {
+            let entry = Peer { owner: stop, next: state.peers, link: stop + STOP_STATE,
+                fd: fd, reading: true, active: false }
+            http_write[Peer](peer, entry)
+            if entry.next != 0 { http_write[usize](entry.next + PEER_LINK, peer + PEER_NEXT) }
+            state.peers = peer
+            state.refs += 1
+            http_write[ShutdownState](stop + STOP_STATE, state)
+        }
+        unsafe { keel_os_mutex_unlock(gate) }
+        if fd >= 0 { return builtin.lossy_to[i64](peer) }
+        if fd != -1 {
+            unsafe { free(peer) }
+            return if state.stopping { 0 } else { fd }
+        }
+    }
+    return HTTP_IO_FAILED as i64
+}
+
+pub fn peer_fd(peer: usize) -> i64 {
+    return if peer == 0 { -1 } else { http_read[i64](peer + 24) }
+}
+
+pub fn peer_attached(peer: usize) {
+    if peer == 0 { return }
+    let gate = stop_gate(http_read[usize](peer))
+    unsafe { keel_os_mutex_lock(gate) }
+    http_write[bool](peer + 32, false)
+    unsafe { keel_os_mutex_unlock(gate) }
+}
+
+// Withdraw the descriptor before runtime close can let the OS reuse its value.
+pub fn retire_peer(peer: usize) -> u64 {
+    let stop = http_read[usize](peer)
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    http_write[i64](peer + 24, -1)
+    let state = http_read[ShutdownState](stop + STOP_STATE)
+    unsafe { keel_os_mutex_unlock(gate) }
+    return if state.stopping && state.deadline > 0 { builtin.lossy_to[u64](state.deadline) } else { 0 }
+}
+
+pub fn release_peer(peer: usize) {
+    let stop = http_read[usize](peer)
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let entry = http_read[Peer](peer)
+    http_write[usize](entry.link, entry.next)
+    if entry.next != 0 { http_write[usize](entry.next + PEER_LINK, entry.link) }
+
+    let mut state = http_read[ShutdownState](stop + STOP_STATE)
+    if entry.active { state.active -= 1 }
+    if state.stopping && state.peers == 0 { unsafe { keel_completion_complete(stop + STOP_DRAINED) } }
+    state.refs -= 1
+    http_write[ShutdownState](stop + STOP_STATE, state)
+    unsafe { keel_os_mutex_unlock(gate); free(peer) }
+    if state.refs == 0 { stop_free(stop) }
+}
+
+pub fn peer_close(peer: usize) {
+    if peer == 0 { return }
+    let fd = peer_fd(peer)
+    let _ = retire_peer(peer)
+    unsafe { keel_tcp_close(fd) }
+    release_peer(peer)
+}
+
+pub fn peer_claim(peer: usize) -> bool {
+    if peer == 0 { return true }
+    let stop = http_read[usize](peer)
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut entry = http_read[Peer](peer)
+    let mut state = http_read[ShutdownState](stop + STOP_STATE)
+    entry.reading = false
+    let allowed = !state.stopping && !entry.active
+    if allowed {
+        entry.active = true
+        state.active += 1
+        http_write[ShutdownState](stop + STOP_STATE, state)
+    }
+    http_write[Peer](peer, entry)
+    unsafe { keel_os_mutex_unlock(gate) }
+    return allowed
+}
+
+pub fn peer_keep_alive(peer: usize, complete: bool) -> bool {
+    if peer == 0 { return true }
+    let stop = http_read[usize](peer)
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut state = http_read[ShutdownState](stop + STOP_STATE)
+    let keep = !state.stopping
+    // A draining claim remains active until its socket is released.
+    if keep && complete && http_read[bool](peer + 33) {
+        http_write[bool](peer + 33, false)
+        state.active -= 1
+        http_write[ShutdownState](stop + STOP_STATE, state)
+    }
+    unsafe { keel_os_mutex_unlock(gate) }
+    return keep
+}
+
+pub fn peer_prepare_read(peer: usize, fd: i64, buffered: bool, deadline: u64) -> i32 {
+    let stop = http_read[usize](peer)
+    let gate = stop_gate(stop)
+    let mut ready = WAIT_OK
+    if !buffered {
+        unsafe { keel_os_mutex_lock(gate) }
+        let reading = http_read[bool](peer + 32)
+        unsafe { keel_os_mutex_unlock(gate) }
+        if !reading { ready = wait_until_stopped(stop, fd, deadline) }
+    }
+    unsafe { keel_os_mutex_lock(gate) }
+    let state = http_read[ShutdownState](stop + STOP_STATE)
+    let mut status = readiness_error(ready)
+    if state.stopping { status = 0 }
+    else if ready == WAIT_OK && !http_read[bool](peer + 33) {
+        http_write[bool](peer + 32, true)
+        status = 1
+    }
+    unsafe { keel_os_mutex_unlock(gate) }
+    return status
+}

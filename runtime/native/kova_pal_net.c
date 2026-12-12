@@ -11,14 +11,8 @@ const char* keel_net_resolve_host(const char* host, int64_t port) { (void)host; 
 int64_t keel_net_send_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
 int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
 #else
-#if !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#define _DARWIN_C_SOURCE
-#endif
 #include "kova_pal_net.h"
+#include "kova_pal_tls.h"
 #include "keel/runtime/rt_internal.h"
 #include <string.h>
 
@@ -40,11 +34,11 @@ int32_t kova_pal_net_literal(const char* text, uint8_t* bytes) {
 
 int32_t kova_pal_net_address(const struct addrinfo* addr, uint8_t* bytes) {
     if (addr->ai_family == AF_INET && addr->ai_addrlen >= sizeof(struct sockaddr_in)) {
-        memcpy(bytes, &((const struct sockaddr_in*)addr->ai_addr)->sin_addr, 4);
+        if (bytes) memcpy(bytes, &((const struct sockaddr_in*)addr->ai_addr)->sin_addr, 4);
         return 4;
     }
     if (addr->ai_family == AF_INET6 && addr->ai_addrlen >= sizeof(struct sockaddr_in6)) {
-        memcpy(bytes, &((const struct sockaddr_in6*)addr->ai_addr)->sin6_addr, 16);
+        if (bytes) memcpy(bytes, &((const struct sockaddr_in6*)addr->ai_addr)->sin6_addr, 16);
         return 6;
     }
     return 0;
@@ -55,14 +49,20 @@ bool kova_pal_net_name(const struct addrinfo* addr, char* text, int32_t capacity
                        NULL, 0, NI_NUMERICHOST) == 0;
 }
 
-int64_t kova_pal_net_open(const struct addrinfo* addr, bool udp) {
-    if (addr->ai_family != AF_INET && addr->ai_family != AF_INET6) return -1;
-    keel_socket_t fd = socket(addr->ai_family, udp ? SOCK_DGRAM : SOCK_STREAM, addr->ai_protocol);
-    if (fd == KEEL_INVALID_SOCKET) return -1;
+int64_t kova_pal_net_open(const struct addrinfo* addr, bool udp, int64_t listener) {
+    int64_t failure = addr ? -1 : -5;
+    if (addr && !kova_pal_net_address(addr, NULL)) return failure;
+    keel_socket_t fd = addr ? socket(addr->ai_family, udp ? SOCK_DGRAM : SOCK_STREAM, addr->ai_protocol)
+                            : accept((keel_socket_t)listener, NULL, NULL);
+    if (fd == KEEL_INVALID_SOCKET) {
+        int error = socket_error();
+        return error == KOVA_ACCEPT_ABORTED || socket_would_block(error) ||
+               socket_interrupted(error) ? -1 : failure;
+    }
     if (socket_nonblocking(fd) && socket_disable_sigpipe(fd) &&
         (udp || socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY))) return (int64_t)fd;
     socket_close_native(fd);
-    return -1;
+    return failure;
 }
 
 bool kova_pal_net_bind(int64_t handle, const struct addrinfo* addr, bool udp) {
@@ -77,13 +77,12 @@ bool kova_pal_net_connect(int64_t fd, const struct addrinfo* addr) {
     return socket_connect((keel_socket_t)fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen);
 }
 
-int64_t kova_pal_net_local(int64_t fd, const struct addrinfo* addr) {
+int64_t kova_pal_net_local(int64_t fd) {
     struct sockaddr_storage local;
     keel_socklen_t length = sizeof(local);
-    if (fd < 0 || getsockname((keel_socket_t)fd, (struct sockaddr*)&local, &length) != 0 ||
-        (addr && addr->ai_family != local.ss_family)) return -1;
-    if (local.ss_family == AF_INET) return ntohs(((struct sockaddr_in*)&local)->sin_port);
-    if (local.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6*)&local)->sin6_port);
+    if (fd < 0 || getsockname((keel_socket_t)fd, (struct sockaddr*)&local, &length) != 0) return -1;
+    if (local.ss_family == AF_INET) return (4 << 16) | ntohs(((struct sockaddr_in*)&local)->sin_port);
+    if (local.ss_family == AF_INET6) return (6 << 16) | ntohs(((struct sockaddr_in6*)&local)->sin6_port);
     return -1;
 }
 
@@ -92,12 +91,42 @@ int64_t kova_pal_net_send(int64_t fd, const char* data, int32_t length, const st
                             addr ? (keel_socklen_t)addr->ai_addrlen : 0, true);
 }
 
-bool kova_pal_net_start_worker(keel_os_thread_fn_t entry, void* context) {
-    keel_os_thread_t worker;
-    if (!keel_os_thread_start(&worker, entry, context)) return false;
-    keel_os_thread_detach(worker);
-    return true;
+void* kova_pal_net_dns_cell(void) { static _Atomic uintptr_t cell; return &cell; }
+void* kova_pal_http_cell(void) { static _Atomic uintptr_t cell; return &cell; }
+
+void* kova_pal_http_cache_cell(void (*destroy)(void*)) {
+    static KEEL_THREAD_LOCAL uintptr_t cache;
+    if (!cache) keel_tls_register(&cache, destroy);
+    return &cache;
 }
 
-void* kova_pal_net_dns_cell(void) { static _Atomic uintptr_t cell; return &cell; }
+void kova_pal_http_interrupt(int64_t fd, bool both) {
+    shutdown((keel_socket_t)fd, both ? KOVA_SHUT_BOTH : KOVA_SHUT_READ);
+}
+
+static int64_t transfer_result(int64_t count) {
+    if (count >= 0) return count;
+    int error = socket_error();
+    if (socket_would_block(error)) return KOVA_SOCKET_PENDING;
+    return socket_interrupted(error) ? KOVA_SOCKET_INTERRUPTED : KOVA_SOCKET_FAILED;
+}
+
+int64_t kova_pal_http_recv(int64_t fd, char* data, int32_t size) {
+    return transfer_result(recv((keel_socket_t)fd, data, size, KOVA_RECV_FLAGS));
+}
+
+int64_t kova_pal_http_sendv(int64_t fd, const char* head, int32_t head_size,
+                           const char* body, int32_t body_size) {
+    if (!head_size) return transfer_result(send((keel_socket_t)fd, body, body_size, KEEL_SEND_FLAGS));
+    if (!body_size) return transfer_result(send((keel_socket_t)fd, head, head_size, KEEL_SEND_FLAGS));
+#if defined(_WIN32)
+    WSABUF parts[] = {{(ULONG)head_size, (char*)head}, {(ULONG)body_size, (char*)body}};
+    DWORD sent;
+    return transfer_result(WSASend((SOCKET)fd, parts, 2, &sent, 0, NULL, NULL) == 0 ? sent : -INT64_C(1));
+#else
+    struct iovec parts[] = {{(void*)head, (size_t)head_size}, {(void*)body, (size_t)body_size}};
+    struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
+    return transfer_result(sendmsg((keel_socket_t)fd, &message, KEEL_SEND_FLAGS));
+#endif
+}
 #endif
