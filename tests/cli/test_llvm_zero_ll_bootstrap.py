@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_direct_x86_64_pir_diff import CompilerTest, ROOT
+from test_direct_x86_64_pir_diff import CompilerTest, ROOT, tool
 
 
 PIR_MODULE = "kova llvm input: pir-module"
@@ -72,10 +72,10 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
         self.command(output)
 
     def test_five_target_objects_export_the_scalar_c_abi(self):
-        readobj = shutil.which("llvm-readobj")
-        llc = shutil.which("llc")
+        readobj = tool("llvm-readobj")
+        clang = tool("clang")
         self.assertIsNotNone(readobj, "LLVM 23 llvm-readobj is required")
-        self.assertIsNotNone(llc, "LLVM 23 llc is required")
+        self.assertIsNotNone(clang, "LLVM 23 clang is required")
         for triple, magic, machine, flags in TARGETS:
             with self.subTest(triple=triple):
                 output = self.directory / f"{triple}.o"
@@ -100,7 +100,7 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
                     assembly = self.directory / f"{triple}.ll"
                     assembly.write_text(ir, encoding="utf-8")
                     for _ in range(2):
-                        self.command(llc, "-filetype=obj", assembly, "-o", output)
+                        self.command(clang, f"--target={triple}", "-x", "ir", "-c", assembly, "-o", output)
                         artifacts.append(output.read_bytes())
                 self.assertTrue(artifacts[0].startswith(magic))
                 self.assertEqual(*artifacts)
@@ -214,7 +214,8 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
         self.assert_in_memory(log)
 
     def test_stage_two_and_three_are_byte_identical(self):
-        response = self.compiler.parent / "keel_backend_libs.rsp"
+        build_dir = Path(os.environ.get("KOVA_BUILD_DIR", self.compiler.parent))
+        response = build_dir / "keel_backend_libs.rsp"
         self.assertTrue(response.is_file(), f"missing self-link response file {response}")
         # Annotation provenance follows the compiler executable's enclosing
         # checkout. Keep the two stages alongside the current compiler build.
