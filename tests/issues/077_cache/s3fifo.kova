@@ -3,6 +3,7 @@ package issue_077_s3fifo
 import std.cache.s3fifo.{S3FifoCache}
 import std.collections.{HashKey, Vec}
 import std.err.{isolate}
+import std.mem.{ArenaMgr}
 import std.rand.{Rng}
 import std.task.{TaskMgr, monotonic_now_ns}
 
@@ -42,6 +43,14 @@ fn BatchScan_and_skewed_mixed_traffic_retain_more_hot_hits_than_plain_LRU() -> v
     defer cache.destroy()
     let lru = Vec[i64].create()
     defer lru.destroy()
+    // As in the rehash regression, budget temporary weigher captures and
+    // task-local bindings separately from heap-owned cache storage.
+    let scratch = ArenaMgr.new(10000 * 512)
+    defer scratch.destroy()
+    with (mem: scratch) { compare_hits(cache, lru, capacity) }
+}
+
+fn compare_hits(cache: S3FifoCache[i64, i64], lru: Vec[i64], capacity: i64) {
     let mut key = 0
     while key < 40 {
         let _ = cache.get_or_insert(key, key)
@@ -200,31 +209,34 @@ extern "C" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
 extern "C" fn keel_rt_audit_oom_disarm() -> void
 extern "C" fn keel_rt_audit_oom_hits() -> i64
 
-pub struct SameShardKey { id: i64 }
+pub struct SameShardKey { id: i64, fail_after: i64 }
 
 impl HashKey for SameShardKey {
     pub fn hash(self) -> i64 { return 0 }
     pub fn equal(self, other: SameShardKey) -> bool { return self.id == other.id }
 }
 
-fn same_shard_weight(_key: SameShardKey, _value: i64) -> u32 { return 1 }
+fn same_shard_weight(key: SameShardKey, _value: i64) -> u32 {
+    // Arm after task-local and weigher setup, immediately before reservation.
+    if key.fail_after >= 0 { unsafe { keel_rt_audit_oom_arm(key.fail_after) } }
+    return 1
+}
 
 fn fail_admission(cache: S3FifoCache[SameShardKey, i64], key: SameShardKey, fail_after: i64) -> void {
     let attempted = isolate(|| -> i64 {
-        unsafe { keel_rt_audit_oom_arm(fail_after) }
         defer { unsafe { keel_rt_audit_oom_disarm() } }
-        return cache.get_or_insert(key, key.id)
+        return cache.get_or_insert(SameShardKey { id: key.id, fail_after: fail_after }, key.id)
     })
-    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
-    assert(match attempted { Err(_) => true, Ok(_) => false })
+    assert_msg(unsafe { keel_rt_audit_oom_hits() } == 1, f"no allocation failure on key {key.id} after {fail_after}")
+    assert_msg(match attempted { Err(_) => true, Ok(_) => false }, f"failed allocation must trap on key {key.id} after {fail_after}")
 }
 
 @test("resident allocation failure leaves no phantom entry and permits retry")
 fn resident_allocation_failure_leaves_no_phantom_entry_and_permits_retry() -> void {
     let cache = S3FifoCache[SameShardKey, i64].create(1, 1, same_shard_weight)
     defer cache.destroy()
-    let first = SameShardKey { id: 1 }
-    let second = SameShardKey { id: 2 }
+    let first = SameShardKey { id: 1, fail_after: -1 }
+    let second = SameShardKey { id: 2, fail_after: -1 }
 
     // Allow the key-slot allocation, then fail the first resident allocation.
     fail_admission(cache, first, 1)
