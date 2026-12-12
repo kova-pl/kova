@@ -25,7 +25,7 @@ import rt.io.watch.{put,
     keel_os_cond_destroy, keel_os_cond_wait, keel_os_thread_join, keel_os_thread_start,
     keel_waker_release, keel_waker_wake, kova_pal_socket_close,
 }
-import rt.io.poll.{kova_pal_poll_kind, kova_pal_poll_open, kova_pal_poll_close, poll_turn}
+import rt.io.poll.{kova_pal_poll_kind, kova_pal_poll_open, kova_pal_poll_close, poll_storage, poll_turn}
 
 @pure
 @no_alloc
@@ -43,6 +43,17 @@ extern "C" fn kova_pal_io_once(index: i32, initialize: extern "C" fn() -> usize)
 
 @no_suspend
 extern "C" fn kova_pal_cancel_deadline(cancel: usize) -> i64
+
+@no_suspend
+extern "C" fn keel_os_mutex_size() -> usize
+@no_suspend
+extern "C" fn keel_os_cond_size() -> usize
+@no_suspend
+extern "C" fn keel_os_mutex_init(gate: *mut void) -> bool
+@no_suspend
+extern "C" fn keel_os_mutex_destroy(gate: *mut void)
+@no_suspend
+extern "C" fn keel_os_cond_init(cond: *mut void) -> bool
 
 fn shard_at(reactor: usize, index: usize) -> *mut Shard {
     return at[Shard](reactor + sizeof[Reactor]() as usize + index * sizeof[Shard]() as usize)
@@ -80,7 +91,9 @@ pub fn wait_for_users(gate: *mut void, users: *mut usize, drain: *mut Wake) {
 fn driver(address: usize) {
     let shard = at[Shard](address)
     let mut wakes = nil[ReactorWait]()
+    let mut storage = poll_storage()
     let batch = unsafe { builtin.stack_addr(wakes) }
+    let scratch = unsafe { builtin.stack_addr(storage) }
     unsafe {
         let gate = (*shard).gate
         keel_os_mutex_lock(gate)
@@ -92,7 +105,9 @@ fn driver(address: usize) {
             if builtin.addr(*batch) == 0 {
                 let first = (*shard).timers
                 let interval = if builtin.addr(first) != 0 { (*first).deadline - now } else { INFINITE }
-                if !poll_turn(shard, interval, batch) { put[bool](builtin.addr(shard) + SHARD_STOPPING, true) }
+                if !poll_turn(shard, interval, batch, scratch) {
+                    put[bool](builtin.addr(shard) + SHARD_STOPPING, true)
+                }
             }
             keel_os_mutex_unlock(gate)
             wake_waiters(*batch)
@@ -365,26 +380,30 @@ fn cancel_timer(address: usize) {
 
 fn arm_timer(shard: *mut Shard, deadline: u64, status: i32, cb: usize, ctx: usize) -> *mut Timer {
     unsafe {
-        let timer = at[Timer](calloc(1, sizeof[Timer]() as usize))
-        if builtin.addr(timer) == 0 { return timer }
-        let gate = keel_os_mutex_create()
-        if builtin.addr(gate) != 0 {
-            let done = keel_os_cond_create()
-            if builtin.addr(done) != 0 {
-                put[*mut void](builtin.addr(timer) + TIMER_GATE, gate)
-                put[*mut void](builtin.addr(timer) + TIMER_CALLBACK_DONE, done)
-                put[ReactorWait](builtin.addr(timer) + TIMER_WAIT, wait_init(shard, deadline, 0, status))
-                put[usize](builtin.addr(timer) + REACTOR_WAIT_CALLBACK, cb)
-                put[usize](builtin.addr(timer) + REACTOR_WAIT_CONTEXT, ctx)
-                put[usize](builtin.addr(timer) + REACTOR_WAIT_TIMER, builtin.addr(timer))
-                let wait = at[ReactorWait](builtin.addr(timer))
+        // Keep the native mutex and condition in the timer's allocation.
+        let gate_offset = (sizeof[Timer]() as usize + 15) & ~15
+        let done_offset = gate_offset + ((keel_os_mutex_size() + 15) & ~15)
+        let address = calloc(1, done_offset + keel_os_cond_size())
+        let timer = at[Timer](address)
+        if address == 0 { return timer }
+        let gate = at[void](address + gate_offset)
+        if keel_os_mutex_init(gate) {
+            let done = at[void](address + done_offset)
+            if keel_os_cond_init(done) {
+                put[*mut void](address + TIMER_GATE, gate)
+                put[*mut void](address + TIMER_CALLBACK_DONE, done)
+                put[ReactorWait](address + TIMER_WAIT, wait_init(shard, deadline, 0, status))
+                put[usize](address + REACTOR_WAIT_CALLBACK, cb)
+                put[usize](address + REACTOR_WAIT_CONTEXT, ctx)
+                put[usize](address + REACTOR_WAIT_TIMER, address)
+                let wait = at[ReactorWait](address)
                 add_timer(shard, wait)
                 if builtin.addr(wait) == builtin.addr((*shard).timers) { signal(shard) }
                 return timer
             }
-            keel_os_mutex_delete(gate)
+            keel_os_mutex_destroy(gate)
         }
-        free(builtin.addr(timer))
+        free(address)
         return nil[Timer]()
     }
 }

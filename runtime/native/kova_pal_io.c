@@ -196,6 +196,7 @@ bool kova_pal_poll_open(intptr_t handles[3]) {
         bind(receiver, (struct sockaddr*)&address, size) == 0 &&
         getsockname(receiver, (struct sockaddr*)&address, &size) == 0 &&
         connect(sender, (struct sockaddr*)&address, size) == 0 &&
+        getsockname(sender, (struct sockaddr*)&address, &size) == 0 &&
         connect(receiver, (struct sockaddr*)&address, size) == 0 &&
         socket_nonblocking(receiver) && socket_nonblocking(sender)) {
         handles[1] = (intptr_t)receiver;

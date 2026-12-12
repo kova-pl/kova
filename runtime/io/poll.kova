@@ -18,6 +18,18 @@ struct PollEvent { fd: i64, generation: usize, events: u32, status: i32 }
 @repr(.c)
 struct PollChange { fd: i64, generation: usize, events: u32, enabled: u32 }
 
+@repr(.c)
+pub struct PollStorage {
+    events: [256]PollEvent,
+    changes: [64]PollChange,
+}
+
+pub fn poll_storage() -> PollStorage {
+    let event = PollEvent { fd: 0, generation: 0, events: 0, status: 0 }
+    let change = PollChange { fd: 0, generation: 0, events: 0, enabled: 0 }
+    return PollStorage { events: [event; 256], changes: [change; 64] }
+}
+
 @no_suspend
 pub extern "C" fn kova_pal_poll_kind() -> i32
 @no_suspend
@@ -106,14 +118,12 @@ fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> boo
     }
 }
 
-pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> bool {
+pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
+                 storage: *mut PollStorage) -> bool {
     unsafe {
         if (*shard).kind == WSAPOLL { return windows_poll(shard, ns, wakes) }
-        let blank = PollEvent { fd: 0, generation: 0, events: 0, status: 0 }
-        let mut events: [256]PollEvent = [blank; 256]
-        let base = builtin.addr(builtin.stack_addr(events))
-        let mut changes: [64]PollChange = [PollChange { fd: 0, generation: 0, events: 0, enabled: 0 }; 64]
-        let pending = builtin.addr(builtin.stack_addr(changes))
+        let base = builtin.addr(storage)
+        let pending = base + 256 * sizeof[PollEvent]() as usize
         let handles = at[i64](builtin.addr(shard))
         let mut count: i32 = 0
         while builtin.addr((*shard).changes) != 0 && count < 64 {
