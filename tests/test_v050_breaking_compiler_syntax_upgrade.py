@@ -145,7 +145,9 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         prs_src = (ROOT / "compiler/parser_runtime_support.kova").read_text(encoding="utf-8")
         self.assertNotIn("fn parse_bind_projection(", parser_src)
         self.assertIn('report_syntax_migration(st, pos, "bind")', parser_src)
-        self.assertIn('`bind[T](...)` is retired; use `T { ... }`', migration_src)
+        for path in (ROOT / "compiler").rglob("*.kova"):
+            self.assertNotIn("bind[", path.read_text(encoding="utf-8"), str(path))
+        self.assertIn('`bind` construction is retired; use `T { ... }`', migration_src)
         self.assertIn('"E0995"', parser_src)
         self.assertIn("[HIR_VOM_MUTABLE_BIND_FORBIDDEN]", parser_src)
         self.assertIn("if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0)", prs_src)

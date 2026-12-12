@@ -125,19 +125,37 @@ fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBa
     return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(merge.text) })
 }
 
-struct GovContract { subject: String, annotation: String, predicate: String, }
+struct GovContract { path: String, subject: String, annotation: String, predicate: String, }
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
 struct GovTest { todo: bool, targets: HashSet[String], }
-struct GovSource {
-    tests: HashMap[String, Vec[GovTest]],
+struct GovRevision {
+    functions: HashSet[String],
     contracts: Vec[GovContract],
+    approved: HashSet[String],
+}
+struct GovSource {
+    path: String,
+    revision: GovRevision,
+    tests: HashMap[String, Vec[GovTest]],
     acknowledgements: HashSet[String],
     escapes: GovEscapes,
 }
 
+fn gov_revision() -> GovRevision {
+    return GovRevision { functions: HashSet[String].create(), contracts: Vec[GovContract].new(), approved: HashSet[String].create() }
+}
+
+fn gov_revision_destroy(revision: GovRevision) {
+    let functions = revision.functions
+    let contracts = revision.contracts
+    let approved = revision.approved
+    functions.destroy()
+    contracts.destroy()
+    approved.destroy()
+}
+
 fn gov_source_destroy(source: GovSource) {
     let tests = source.tests
-    let contracts = source.contracts
     let acknowledgements = source.acknowledgements
     for entry in tests {
         let variants = entry.value
@@ -148,7 +166,6 @@ fn gov_source_destroy(source: GovSource) {
         variants.destroy()
     }
     tests.destroy()
-    contracts.destroy()
     acknowledgements.destroy()
 }
 
@@ -174,7 +191,7 @@ fn gov_group_close(kind: i64) -> bool {
     return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_TEMPLATE_END
 }
 
-fn gov_contract_terms(st: CompilerState, contracts: Vec[GovContract], subject: String, annotation: String,
+fn gov_contract_terms(st: CompilerState, source: GovSource, subject: String, annotation: String,
     first: i64, end: i64) {
     if first >= end { return }
     let mut depth = 0
@@ -198,12 +215,12 @@ fn gov_contract_terms(st: CompilerState, contracts: Vec[GovContract], subject: S
         pos += 1
     }
     if gov_token(st, first) == TOK_LPAREN && outer_close == end - 1 {
-        gov_contract_terms(st, contracts, subject, annotation, first + 1, end - 1)
+        gov_contract_terms(st, source, subject, annotation, first + 1, end - 1)
     } else if split >= 0 {
-        gov_contract_terms(st, contracts, subject, annotation, first, split)
-        gov_contract_terms(st, contracts, subject, annotation, split + 1, end)
+        gov_contract_terms(st, source, subject, annotation, first, split)
+        gov_contract_terms(st, source, subject, annotation, split + 1, end)
     } else {
-        contracts.push(GovContract { subject: subject, annotation: annotation, predicate: gov_token_key(st, first, end) })
+        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(st, first, end) })
     }
 }
 
@@ -229,14 +246,40 @@ fn gov_record_test(st: CompilerState, source: GovSource, subject: String, todo: 
     variants.push(GovTest { todo: todo, targets: targets })
 }
 
+// cfg_matches accepts four target dimensions. Encode them in a fixed order
+// so repeated annotations, argument order and ':' versus '=' are immaterial.
+fn gov_cfg_suffix(st: CompilerState, records: Vec[i64]) -> String {
+    let mut os = ""
+    let mut arch = ""
+    let mut family = ""
+    let mut width = ""
+    for entry in records {
+        if annotation_name(entry) != "cfg" { continue }
+        let mut pos = ivec_get(entry, 1)
+        while pos + 2 < ivec_get(entry, 2) {
+            let key = token_text(st, pos)
+            let value = gov_token_key(st, pos + 2, pos + 3)
+            if key == "target_os" { os = value }
+            if key == "target_arch" { arch = value }
+            if key == "target_family" { family = value }
+            if key == "pointer_width" { width = value }
+            pos += 4
+        }
+    }
+    if os == "" && arch == "" && family == "" && width == "" { return "" }
+    return f" @cfg({os},{arch},{family},{width})"
+}
+
 fn gov_record_declaration(st: CompilerState, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
+    let variant = subject + gov_cfg_suffix(st, records)
+    if fn_decl { let _added = source.revision.functions.insert(variant) }
     for entry in records {
         let annotation = annotation_name(entry)
         if fn_decl && annotation == "test" {
             gov_record_test(st, source, "@test " + subject, test_todo_reason(st, entry) != "", records)
         }
         if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
-            gov_contract_terms(st, source.contracts, subject, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
+            gov_contract_terms(st, source, variant, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
         }
     }
 }
@@ -277,9 +320,9 @@ fn gov_collect_declarations(st: CompilerState, source: GovSource, owner: String)
             let subject = (if kind == "fn" { "fn " } else { "type " }) + scope + peek_text(st)
             gov_record_declaration(st, source, subject, kind == "fn", records)
             advance(st)
-            if kind == "trait" { gov_collect_members(st, source, scope, start) }
+            if kind == "trait" { gov_collect_members(st, source, scope + gov_cfg_suffix(st, records), start) }
         } else if consume_kw(st, "impl") {
-            gov_collect_members(st, source, scope, start)
+            gov_collect_members(st, source, scope + gov_cfg_suffix(st, records), start)
         } else if owner == "" && at_kw(st, "test") && peek_kind_at(st, 1) == TOK_STR {
             advance(st)
             let subject = "test " + scope + "\"" + peek_text(st) + "\""
@@ -316,8 +359,8 @@ fn gov_collect_members(st: CompilerState, source: GovSource, owner: String, star
     }
 }
 
-fn gov_source(text: String, path: String) -> GovSource {
-    let mut source = GovSource { tests: HashMap[String, Vec[GovTest]].new(), contracts: Vec[GovContract].new(),
+fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
+    let mut source = GovSource { path: path, revision: revision, tests: HashMap[String, Vec[GovTest]].new(),
         acknowledgements: HashSet[String].create(), escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
     let st = st_new(false)
@@ -384,18 +427,104 @@ fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[
             hps_gov_finding(findings, "E1905", path, "removed or renamed " + entry.key)
         }
     }
+}
+
+// Subjects contain normalized cfg suffixes on both members and their owners.
+// Remove those suffixes to recover the declaration identity, and compare all
+// guard pairs: conflicting values on the same dimension prove disjointness.
+fn gov_identity(subject: String) -> String {
+    let mut out = Buf.create()
+    defer out.close()
+    let mut pos = 0
+    while pos < str_len(subject) {
+        if str_starts_with(str_slice(subject, pos, str_len(subject)), " @cfg(") {
+            pos += 6
+            while pos < str_len(subject) && str_at(subject, pos) != 41 { pos += 1 }
+            if pos < str_len(subject) { pos += 1 }
+        } else {
+            out.append(str_slice(subject, pos, pos + 1))
+            pos += 1
+        }
+    }
+    return out.finish()
+}
+
+fn gov_guards_overlap(left: String, right: String) -> bool {
+    if gov_identity(left) != gov_identity(right) { return false }
+    let left_parts = split_vec(left, " @cfg(")
+    let right_parts = split_vec(right, " @cfg(")
+    defer left_parts.destroy()
+    defer right_parts.destroy()
+    let mut i = 1
+    while i < left_parts.len() {
+        let left_part = left_parts.get(i) ?? { break }
+        let left_end = find_byte_offset(left_part, ")", 0) ?? { return true }
+        let left_fields = split_vec(str_slice(left_part, 0, left_end), ",")
+        defer left_fields.destroy()
+        let mut j = 1
+        while j < right_parts.len() {
+            let right_part = right_parts.get(j) ?? { break }
+            let right_end = find_byte_offset(right_part, ")", 0) ?? { return true }
+            let right_fields = split_vec(str_slice(right_part, 0, right_end), ",")
+            defer right_fields.destroy()
+            let mut field = 0
+            while field < 4 {
+                let a = left_fields.get(field) ?? { "" }
+                let b = right_fields.get(field) ?? { "" }
+                if a != "" && b != "" && a != b { return false }
+                field += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: Vec[HpsGovFinding]) {
+    // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
-        let mut retained = false
-        for current in after.contracts {
-            if current.subject == old.subject && current.annotation == old.annotation && current.predicate == old.predicate {
-                retained = true
+        if before.approved.contains(old.path) || old.annotation == "requires" { continue }
+        let mut missing = false
+        let mut overlap = false
+        if before.functions.contains(old.subject) {
+            for subject in after.functions {
+                if !gov_guards_overlap(old.subject, subject) { continue }
+                overlap = true
+                if !gov_has_subject_term(after.contracts, subject, old) { missing = true; break }
+            }
+        }
+        if (!overlap && !gov_has_term(after.contracts, old)) || missing {
+            hps_gov_finding(findings, "E1905", old.path, "removed or changed @" + old.annotation + " on " + old.subject)
+        }
+    }
+    for current in after.contracts {
+        if after.approved.contains(current.path) || current.annotation != "requires" { continue }
+        for subject in before.functions {
+            if gov_guards_overlap(subject, current.subject) && !gov_has_subject_term(before.contracts, subject, current) {
+                hps_gov_finding(findings, "E1905", current.path, "added or changed @requires on " + current.subject)
                 break
             }
         }
-        if !retained {
-            hps_gov_finding(findings, "E1905", path, "removed or changed @" + old.annotation + " on " + old.subject)
+    }
+}
+
+fn gov_has_subject_term(contracts: Vec[GovContract], subject: String, term: GovContract) -> bool {
+    for candidate in contracts {
+        if candidate.subject == subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
+            return true
         }
     }
+    return false
+}
+
+fn gov_has_term(contracts: Vec[GovContract], term: GovContract) -> bool {
+    for candidate in contracts {
+        if candidate.subject == term.subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
+            return true
+        }
+    }
+    return false
 }
 
 struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
@@ -438,6 +567,10 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
     let mut current = old
     let mut acknowledged = old
+    let baseline = gov_revision()
+    let reviewed = gov_revision()
+    defer gov_revision_destroy(baseline)
+    defer gov_revision_destroy(reviewed)
     let mut all_reviewed = true
     for file in files {
         let old_text = if file.in_base {
@@ -446,8 +579,8 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             blob.text
         } else { "" }
         let new_text = if file.in_tree { try hps_gov_evidence(host_path_join(base.root, file.path)) } else { "" }
-        let before = gov_source(old_text, file.path)
-        let after = gov_source(new_text, file.path)
+        let before = gov_source(old_text, file.path, baseline)
+        let after = gov_source(new_text, file.path, reviewed)
         defer gov_source_destroy(before)
         defer gov_source_destroy(after)
         // The trusted acknowledgement digest covers the tracked diff. Git
@@ -462,6 +595,8 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
         current.unsafe_count += after.escapes.unsafe_count
         current.allow_count += after.escapes.allow_count
         if approved {
+            let _old = baseline.approved.insert(file.path)
+            let _new = reviewed.approved.insert(file.path)
             let added_unsafe = after.escapes.unsafe_count - before.escapes.unsafe_count
             let added_allow = after.escapes.allow_count - before.escapes.allow_count
             if added_unsafe > 0 { acknowledged.unsafe_count += added_unsafe }
@@ -470,6 +605,7 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             gov_compare(file.path, before, after, findings)
         }
     }
+    gov_compare_contracts(baseline, reviewed, findings)
     if !all_reviewed || !acknowledge("verification:escape-hatches") {
         gov_escape_finding(findings, "unsafe", old.unsafe_count, current.unsafe_count, acknowledged.unsafe_count)
         gov_escape_finding(findings, "@allow", old.allow_count, current.allow_count, acknowledged.allow_count)

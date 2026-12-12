@@ -592,6 +592,23 @@ pub fn leak(input: Window) -> Window { input }
         if os.name != 'nt':
             self.assertEqual(after_stat.st_ino, before_stat.st_ino, 'lint must not replace the user source inode')
 
+    def test_prefix_syntax_migration_hints(self):
+        source = self.write('main.kova', """package main
+fn legacy(xs: [2]i64, v: Result[i64, String]) -> Result[i64, String] {
+    return Ok(try v)
+}
+fn current(xs: [i64; 2], v: Result[i64, String]) -> Result[i64, String] {
+    return Ok(v?)
+}
+""")
+        for flags in [(), ('--ai-hints',)]:
+            result = self.run_lint(source, *flags, '--format=json')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            hints = [w for w in json.loads(result.stdout)['warnings'] if w['code'] in ('W0113', 'W0114')]
+            self.assertCountEqual([w['code'] for w in hints], ['W0113', 'W0114'] if flags else [])
+            for hint in hints:
+                self.assertIn('[T; N]' if hint['code'] == 'W0113' else 'expr?', hint['ai_hint'])
+
     def test_bare_anyerror_erasure(self):
         """C++ 932-951: only the public bare AnyError boundary is hinted."""
         source = ROOT / 'tests/issues/071_err_tree/boundary.kova'

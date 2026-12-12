@@ -851,6 +851,11 @@ fn binary_result_type(st: CompilerState, pos: i64, kind: i64, left: i64, right: 
     return -1
 }
 
+fn coerce_bottom(st: CompilerState, pos: i64, expected: i64, value: String) -> String {
+    if get_last_ty(st) != TY_NEVER { return value }
+    return coerce_value(st, pos, expected, value, "diverging operand")
+}
+
 fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: i64, rhs: String, prelude: String) -> String {
     let right_ty: i64 = get_last_ty(st)
     if deferred_numeric(left_ty) && deferred_numeric(right_ty) {
@@ -862,11 +867,26 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     }
     let outer_expected: i64 = read_state_cell(st.expected_expr_ty)
     let shift_ctx_lhs: bool = (kind == 256 || kind == 257) && deferred_numeric(left_ty) && is_integer_type(outer_expected)
-    let mut right: String = resolve_numeric(st, rhs, if shift_ctx_lhs { outer_expected } else { left_ty })
+    let right_hint = if shift_ctx_lhs || left_ty == TY_NEVER { outer_expected } else { left_ty }
+    let mut right = resolve_numeric(st, rhs, right_hint)
     let mut right_type: i64 = get_last_ty(st)
     set_last_ty(st, left_ty)
-    let mut left: String = resolve_numeric(st, lhs, if shift_ctx_lhs { outer_expected } else { right_type })
+    let left_hint = if shift_ctx_lhs || right_type == TY_NEVER { outer_expected } else { right_type }
+    let mut left = resolve_numeric(st, lhs, left_hint)
+    // Keep each trap in its operand, including the conditional RHS. When
+    // both operands diverge there is no peer type to infer from.
+    if get_last_ty(st) == TY_NEVER {
+        let fallback = if kind == 15 || kind == 16 { TY_BOOL } else if kind == 17 { 1 }
+            else if is_numeric_type(outer_expected) { outer_expected } else { 0 }
+        left = coerce_bottom(st, pos, if right_type == TY_NEVER { fallback } else { right_type }, left)
+    }
     let mut left_type: i64 = get_last_ty(st)
+    if right_type == TY_NEVER {
+        set_last_ty(st, right_type)
+        right = coerce_bottom(st, pos, left_type, right)
+        right_type = get_last_ty(st)
+        set_last_ty(st, left_type)
+    }
     if shift_ctx_lhs && is_integer_type(left_type) && is_integer_type(right_type) && left_type != right_type {
         right = "(cast " + ty_to_kir(st, left_type) + " " + right + ")"
         right_type = left_type
