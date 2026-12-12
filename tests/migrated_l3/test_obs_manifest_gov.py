@@ -478,15 +478,13 @@ fn read_held(value: Held) -> i64 {
     return if holder.interior.is_some() { 1 } else { 0 }
 }
 """)
-    result = checked([compiler, "check", "by_value.kova", "--emit-sema-json"], cwd=work)
-    snapshot = json.loads(result.stdout)
-    assert snapshot["body_facts_available"] is True, snapshot
+    result = run([compiler, "check", "by_value.kova", "--emit-sema-json"], cwd=work)
+    assert result.returncode == 1, transcript(result)
+    diagnostics = json.loads(result.stdout)["diagnostics"]
     assert any(
-        item["function"] == "by_value.read_held" and item["field"] == "interior"
-        and item["from"] == "manager:Global" and item["to"] == "manager:Unknown"
-        and item["kind"] == "unknown"
-        for item in snapshot["mgr_graph"]["edges"]
-    ), snapshot["mgr_graph"]
+        item["code"] == "E0712" and "longer-lived storage" in item["message"]
+        for item in diagnostics
+    ), diagnostics
 
 
 def check_profile_cli(compiler, work):
