@@ -115,7 +115,7 @@ def signatures_in_module(entry, sources, modules):
         _, exports, imports = sources[path]
         signatures.update(exports)
         for name in imports:
-            if name.startswith("std."):
+            if name.startswith(("std.", "x.")):
                 if name in modules:
                     pending.append(modules[name])
             elif "." not in name:

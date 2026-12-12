@@ -1,17 +1,19 @@
 package kova_stage1
 
 import runtime_abi
+import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
 
-const QUERY_USAGE: String = "Usage: kova query <q> [--json] [--layer=l0|all]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--batch] [--json|--format=json] [--layer=l0|all] [--full] [--limit=N]\n"
 
 struct QueryIndex {
     data: String,
     size: i64,
     version: String,
+    fingerprint: String,
     first_key: i64,
     directory_end: i64,
     payload: i64,
@@ -29,23 +31,52 @@ fn query_delimiter(base: i64, start: i64, end: i64, byte: i64) -> i64 {
     return offset
 }
 
+// Reject signs, overflow and empty fields before using any untrusted offset.
+fn query_number(text: String) -> Option[i64] {
+    let size = str_len(text)
+    if size == 0 || size > 18 { return None }
+    let mut at = 0
+    while at < size {
+        let byte = str_at(text, at)
+        if byte < 48 || byte > 57 { return None }
+        at += 1
+    }
+    return parse_i64(text)
+}
+
 fn query_open(data: String, version: String) -> Option[QueryIndex] {
-    let header = "{\"schema_version\":1,\"version\":\"" + version + "\",\"directory_bytes\":"
+    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"fingerprint\":\""
+    let length_marker = "\",\"directory_bytes\":"
+    let payload_marker = ",\"payload_bytes\":"
     let directory_marker = ",\n\"directory\":{\n"
     let records_marker = "},\n\"records\":[\n"
     let size = str_len(data)
     let start = str_len(header)
-    if size < start || str_slice(data, 0, start) != header { return None }
-    let end = query_delimiter(byte_address(data), start, size, 44)
-    let length = parse_i64(str_slice(data, start, end)) ?? { return None }
-    let first_key = end + str_len(directory_marker)
-    if first_key > size || str_slice(data, end, first_key) != directory_marker { return None }
+    let number = start + 16 + str_len(length_marker)
+    if size <= number || str_slice(data, 0, start) != header ||
+        str_slice(data, start + 16, number) != length_marker { return None }
+    let base = byte_address(data)
+    let mut at = start
+    while at < start + 16 {
+        let byte = query_byte(base, at)
+        if (byte < 48 || byte > 57) && (byte < 97 || byte > 102) { return None }
+        at += 1
+    }
+    let end = query_delimiter(base, number, size, 44)
+    let length = query_number(str_slice(data, number, end)) ?? { return None }
+    let next = end + str_len(payload_marker)
+    if next >= size || str_slice(data, end, next) != payload_marker { return None }
+    let last = query_delimiter(base, next, size, 44)
+    let bytes = query_number(str_slice(data, next, last)) ?? { return None }
+    let first_key = last + str_len(directory_marker)
+    if first_key > size || str_slice(data, last, first_key) != directory_marker { return None }
     if length <= 0 || length > size - first_key { return None }
     let directory_end = first_key + length
     let payload = directory_end + str_len(records_marker)
-    if payload > size || str_slice(data, directory_end, payload) != records_marker { return None }
-    return Some(QueryIndex { data: data, size: size, version: version, first_key: first_key,
-        directory_end: directory_end, payload: payload })
+    if bytes <= 0 || bytes != size - payload - 4 || str_slice(data, size - 4, size) != "\n]}\n" ||
+        str_slice(data, directory_end, payload) != records_marker { return None }
+    return Some(QueryIndex { data: data, size: size, version: version, fingerprint: str_slice(data, start, start + 16),
+        first_key: first_key, directory_end: directory_end, payload: payload })
 }
 
 fn query_key_order(base: i64, start: i64, end: i64, key: String) -> i64 {
@@ -72,139 +103,375 @@ fn query_find(index: QueryIndex, key: String) -> String {
         let end = query_delimiter(base, start, high, 10)
         let key_end = query_delimiter(base, start + 1, end, 34)
         let order = query_key_order(base, start + 1, key_end, key)
-        if order == 0 && key_end + 3 < end {
-            let spans_end = query_delimiter(base, key_end + 3, end, 34)
-            return str_slice(index.data, key_end + 3, spans_end)
+        if order == 0 {
+            if key_end + 3 >= end || str_slice(index.data, key_end, key_end + 3) != "\":\"" { return ":" }
+            let stop = query_delimiter(base, key_end + 3, end, 34)
+            if stop == end || stop == key_end + 3 { return ":" }
+            return str_slice(index.data, key_end + 3, stop)
         }
         if order < 0 { low = end + 1 } else { high = start }
     }
     return ""
 }
 
-fn query_results(index: QueryIndex, key: String, all: bool) -> (String, String) {
-    for prefix in ["e:", "d:", "a:", "l:"] {
-        if prefix == "a:" && !all { continue }
-        let offsets = query_find(index, prefix + key)
-        if offsets != "" {
-            return (if prefix == "l:" { "l0" } else { "l1" }, offsets)
-        }
+fn query_sdk_path(path: String) -> String {
+    let windows = unsafe { keel_rt_host_os() } == "windows"
+    let mut end = str_len(path)
+    let root = if windows && end >= 3 && has_drive_root(path) { 3 } else { 1 }
+    while end > root {
+        let byte = str_at(path, end - 1)
+        if byte != 47 && !(windows && byte == 92) { break }
+        end -= 1
     }
-    return (if all { "l1" } else { "l0" }, "")
+    return str_slice(path, 0, end)
 }
 
 fn query_load(version: String) -> Option[QueryIndex] {
     let executable = unsafe { keel_rt_host_executable() }
-    if executable == "" { return None }
-    let directory = host_path_dirname(executable)
-    let prefix = host_path_dirname(directory)
-    for root in [directory, prefix, host_path_join(prefix, "share/kova")] {
+    let resolved = canonical_file(executable)
+    for path in [executable, resolved] {
+        if path == "" { continue }
+        let directory = host_path_dirname(path)
+        let prefix = host_path_dirname(directory)
+        for root in [directory, prefix, host_path_join(prefix, "share/kova")] {
+            let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
+            return query_open(data, version)
+        }
+        if executable == resolved { break }
+    }
+    // A relocated index-only SDK need not contain a std source tree.
+    let std_dir = query_sdk_path(unsafe { keel_env_get("KOVA_STD_DIR") })
+    for root in [query_sdk_path(unsafe { keel_env_get("KEEL_INSTALLED_ROOT") }), host_installed_root(),
+        if std_dir == "" { "" } else { host_path_dirname(std_dir) }] {
+        if root == "" { continue }
         let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
-        if let Some(index) = query_open(data, version) { return Some(index) }
+        return query_open(data, version)
     }
     return None
 }
 
-fn query_record(index: QueryIndex, span: String) -> Option[(String, String)] {
+struct QueryInput {
+    text: String,
+    selector: String,
+}
+
+struct QueryOptions {
+    json: bool,
+    batch: bool,
+    layer: String,
+    full: bool,
+    limit: i64,
+}
+
+fn query_results(index: QueryIndex, key: String, selector: String, layer: String) -> (String, String) {
+    if layer == "l0" { return ("l0", query_find(index, "l:" + key)) }
+    if selector != "" { return ("l1", query_find(index, selector + key)) }
+    let mut offsets = ""
+    for prefix in ["e:", "d:", "a:"] {
+        if prefix == "a:" && layer != "all" { break }
+        let matches = query_find(index, prefix + key)
+        if matches == "" { continue }
+        if layer != "all" { return ("l1", matches) }
+        if offsets != "" { offsets = offsets + "," }
+        offsets = offsets + matches
+    }
+    if offsets != "" || layer == "all" { return ("l1", offsets) }
+    // Explicit Rosetta hints for absent spellings take precedence over
+    // unrelated module summaries inferred from individual keywords.
+    if query_find(index, "r:" + key) != "" { return ("l1", "") }
+    return ("l0", query_find(index, "l:" + key))
+}
+
+// Follow only paths within two edits. Matching prefixes consume no stack.
+fn query_near(a: String, b: String, start: i64, other: i64, edits: i64) -> bool {
+    let mut i = start
+    let mut j = other
+    let n = str_len(a)
+    let m = str_len(b)
+    if n - i > m - j + edits || m - j > n - i + edits { return false }
+    while i < n && j < m && str_at(a, i) == str_at(b, j) {
+        i += 1
+        j += 1
+    }
+    if i == n || j == m { return true }
+    if edits == 0 { return false }
+    return query_near(a, b, i + 1, j + 1, edits - 1) ||
+        query_near(a, b, i + 1, j, edits - 1) || query_near(a, b, i, j + 1, edits - 1)
+}
+
+fn query_suggestions(index: QueryIndex, key: String, hints: Vec[String]) {
+    if str_len(key) > 128 { return }
+    let alias = query_find(index, "r:" + key)
+    if alias != "" { hints.push(alias); return }
+    let mut dot = str_len(key)
+    while dot > 0 && str_at(key, dot - 1) != 46 { dot -= 1 }
+    let mut start = str_len(key) - 2
+    let mut end = str_len(key) + 2
+    let mut owner = ""
+    if dot > 0 {
+        let mut first = dot - 1
+        while first > 0 && str_at(key, first - 1) != 46 { first -= 1 }
+        owner = str_slice(key, first, dot - 1)
+        if owner == "" { return }
+        start = 0
+        end = 0
+    }
+    let name = if dot == 0 { key } else { owner + "." + str_slice(key, dot, str_len(key)) }
+    let mut bucket = start
+    while bucket <= end {
+        let suffix = if dot == 0 { i64_text(bucket) } else { owner }
+        let names = query_find(index, "s:" + suffix)
+        if names != "" {
+            let spellings = split_vec(names, ",")
+            defer spellings.destroy()
+            for candidate in spellings {
+                if query_near(name, to_lower(candidate), 0, 0, 2) {
+                    hints.push(candidate)
+                    if hints.len() == 5 { return }
+                }
+            }
+        }
+        bucket += 1
+    }
+}
+
+fn query_expand(row: String, record: JsonCursor, limit: i64) -> Option[(String, String)] {
+    let source = JsonCursor.create(row)
+    source.expect_object_start() catch { return None }
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.begin_object()
+    let mut output = ""
+    let mut expanded = false
+    while true {
+        let next = source.next_object_field() catch { return None }
+        let key = next ?? { break }
+        if key != "card" {
+            builder.field_raw(key, source.read_raw_value() catch { return None })
+            continue
+        }
+        expanded = true
+        source.expect_object_start() catch { return None }
+        builder.begin_field_object("card")
+        while true {
+            let field = source.next_object_field() catch { return None }
+            let label = field ?? { break }
+            if label == "members" || label == "fields" {
+                source.skip_value() catch { return None }
+                let present = record.next_array_elem() catch { return None }
+                if !present { return None }
+                record.expect_array_start() catch { return None }
+                builder.begin_field_array(label)
+                let mut count = 0
+                while record.next_array_elem() catch { return None } {
+                    let signature = record.read_string() catch { return None }
+                    if limit == 0 || count < limit {
+                        builder.elem_str(signature)
+                        output = output + signature + "\n"
+                    }
+                    count += 1
+                }
+                builder.end_array()
+            } else if source.peek_byte() == 34 {
+                let value = source.read_string() catch { return None }
+                builder.field_str(label, value)
+                output = output + value + "\n"
+            } else {
+                builder.field_raw(label, source.read_raw_value() catch { return None })
+            }
+        }
+        builder.end_object()
+    }
+    if !expanded { return None }
+    builder.end_object()
+    return Some((builder.finish(), output))
+}
+
+fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Option[(String, String)] {
     let length = str_len(span)
     let colon = query_delimiter(byte_address(span), 0, length, 58)
     if colon == length { return None }
-    let offset = parse_i64(str_slice(span, 0, colon)) ?? { return None }
-    let size = parse_i64(str_slice(span, colon + 1, length)) ?? { return None }
-    let available = index.size - index.payload
-    if offset < 0 || offset >= available || size <= 0 || size > available - offset { return None }
+    let offset = query_number(str_slice(span, 0, colon)) ?? { return None }
+    let size = query_number(str_slice(span, colon + 1, length)) ?? { return None }
+    let available = index.size - 4 - index.payload
+    if offset < 1 || offset >= available || size <= 0 || size >= available - offset { return None }
     let start = index.payload + offset
     let end = start + size
-    let tab = query_delimiter(byte_address(index.data), start, end, 9)
-    if tab <= start || tab == end || query_byte(byte_address(index.data), tab - 1) != 44 { return None }
-    return Some((str_slice(index.data, start, tab - 1), str_slice(index.data, tab + 1, end)))
+    let base = byte_address(index.data)
+    if query_byte(base, start - 1) != 91 || query_byte(base, end) != 93 { return None }
+    let record = JsonCursor.create(str_slice(index.data, start - 1, end + 1))
+    record.expect_array_start() catch { return None }
+    let first = record.next_array_elem() catch { return None }
+    if !first || record.peek_byte() != 123 { return None }
+    let row = record.read_raw_value() catch { return None }
+    let second = record.next_array_elem() catch { return None }
+    if !second { return None }
+    let rendered = record.read_string() catch { return None }
+    let mut result = (row, rendered)
+    if record.peek_byte() == 44 {
+        if options.full || options.limit > 0 {
+            result = query_expand(row, record, options.limit) ?? { return None }
+        } else {
+            for part in [0, 1] {
+                let present = record.next_array_elem() catch { return None }
+                if !present || record.peek_byte() != 91 { return None }
+                record.skip_value() catch { return None }
+            }
+        }
+    }
+    let extra = record.next_array_elem() catch { return None }
+    if extra { return None }
+    record.expect_eof() catch { return None }
+    return Some(result)
 }
 
-fn query_valid_record(record: String) -> bool {
-    let cursor = JsonCursor.create(record)
-    if cursor.peek_byte() != 123 { return false }
-    cursor.skip_value() catch { return false }
-    cursor.expect_eof() catch { return false }
-    return true
+fn query_seen(seen: Vec[String], span: String) -> bool {
+    for previous in seen {
+        if previous == span { return true }
+    }
+    return false
 }
 
-fn query_write(index: QueryIndex, input: String, layer: String, offsets: String, json: bool,
-    out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
-    let mut output = ""
+fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> Option[String] {
+    let key = to_lower(replace_all(input.text, "::", "."))
+    let (layer, offsets) = query_results(index, key, input.selector, options.layer)
     let mut builder = JsonBuilder.create()
     defer builder.close()
-    if json {
-        builder.begin_object()
-        builder.field_i64("schema_version", 1)
+    let mut output = ""
+    builder.begin_object()
+    if !options.batch {
+        builder.field_i64("schema_version", 2)
         builder.field_str("version", index.version)
-        builder.field_str("query", input)
-        builder.field_str("layer", layer)
-        builder.begin_field_array("results")
+        builder.field_str("fingerprint", index.fingerprint)
     }
+    builder.field_str("query", input.text)
+    builder.field_str("layer", layer)
+    builder.begin_field_array("results")
     if offsets != "" {
-        let records = split_vec(offsets, ",")
-        defer records.destroy()
-        for span in records {
-            let (record, card) = query_record(index, span) ?? {
-                let _written = err("kova query: invalid offline index record\n")
-                return 1
-            }
-            if !query_valid_record(record) {
-                let _written = err("kova query: invalid offline index record JSON\n")
-                return 1
-            }
-            if json {
-                builder.elem_raw(record)
+        let spans = split_vec(offsets, ",")
+        defer spans.destroy()
+        let seen = Vec[String].new()
+        defer seen.destroy()
+        let unlimited = input.selector == "d:" || options.full || options.layer == "all"
+        let cap = if options.limit > 0 { options.limit } else if unlimited { spans.len() } else { 5 }
+        for span in spans {
+            if seen.len() >= cap { break }
+            if query_seen(seen, span) { continue }
+            seen.push(span)
+            let (row, rendered) = query_record(index, span, options) ?? { return None }
+            if options.json {
+                builder.elem_raw(row)
             } else {
                 if output != "" { output = output + "\n" }
-                let rendered = JsonCursor.create(card).read_string() catch {
-                    let _written = err("kova query: invalid offline index card\n")
-                    return 1
-                }
                 output = output + rendered
             }
         }
     }
-    if json {
-        builder.end_array()
-        builder.end_object()
-        output = builder.finish() + "\n"
-    } else if output == "" {
-        output = "No results for '" + input + "'\n"
+    builder.end_array()
+    builder.begin_field_array("suggestions")
+    if offsets == "" {
+        let hints = Vec[String].new()
+        defer hints.destroy()
+        query_suggestions(index, key, hints)
+        output = "No results for '" + input.text + "'\n"
+        for hint in hints {
+            builder.elem_str(hint)
+            output = output + "  " + hint + "\n"
+        }
     }
-    return if out(output) { 0 } else { 1 }
+    builder.end_array()
+    builder.end_object()
+    return Some(if options.json { builder.finish() } else { output })
 }
 
-pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
-    let mut input = ""
-    let mut json = false
-    let mut all = false
-    let mut explicit_layer = false
+fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOptions] {
+    let mut options = QueryOptions { json: false, batch: false, layer: "", full: false, limit: 0 }
     let mut at = 2
     while at < argv.len() {
         let arg = argv.index_get(at)
         at += 1
-        if arg == "--help" || arg == "-h" { return if out(QUERY_USAGE) { 0 } else { 1 } }
-        if arg == "--json" && !json {
-            json = true
-        } else if (arg == "--layer=l0" || arg == "--layer=all") && !explicit_layer {
-            all = arg == "--layer=all"
-            explicit_layer = true
-        } else if input == "" && !starts_with(arg, "-") {
-            input = trim(arg)
+        if (arg == "--json" || arg == "--format=json") && !options.json {
+            options.json = true
+        } else if (arg == "--layer=l0" || arg == "--layer=all") && options.layer == "" {
+            options.layer = if arg == "--layer=l0" { "l0" } else { "all" }
+        } else if arg == "--batch" && !options.batch {
+            options.batch = true
+        } else if arg == "--full" && !options.full {
+            options.full = true
+        } else if starts_with(arg, "--limit=") && options.limit == 0 {
+            let limit = query_number(str_slice(arg, 8, str_len(arg))) ?? { return None }
+            if limit == 0 { return None }
+            options.limit = limit
         } else {
-            let _written = err(QUERY_USAGE)
-            return 2
+            let mut selector = ""
+            let mut text = trim(arg)
+            if arg == "--module" || arg == "--type" {
+                if at == argv.len() { return None }
+                selector = if arg == "--module" { "d:" } else { "t:" }
+                text = trim(argv.index_get(at))
+                at += 1
+            }
+            if text == "" || starts_with(text, "-") { return None }
+            inputs.push(QueryInput { text: text, selector: selector })
         }
     }
-    if input == "" {
-        let _written = err(QUERY_USAGE)
-        return 2
+    if inputs.is_empty() { return None }
+    if inputs.len() > 1 { options.batch = true }
+    return Some(options)
+}
+
+fn query_error(message: String, status: i64, json: bool, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if json {
+        let mut builder = JsonBuilder.create()
+        defer builder.close()
+        builder.begin_object()
+        builder.field_i64("schema_version", 2)
+        builder.field_bool("ok", false)
+        builder.field_str("error", trim(message))
+        builder.end_object()
+        return driver_write(builder.finish() + "\n", out, status)
     }
+    return driver_write(message, err, status)
+}
+
+pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut json = false
+    for arg in argv {
+        if arg == "--help" || arg == "-h" { return driver_write(QUERY_USAGE, out, 0) }
+        if arg == "--json" || arg == "--format=json" { json = true }
+    }
+    let inputs = Vec[QueryInput].new()
+    defer inputs.destroy()
+    let options = query_options(argv, inputs) ?? { return query_error(QUERY_USAGE, 2, json, out, err) }
     let index = query_load(version) ?? {
-        let _written = err("kova query: offline index missing or incompatible with kova " + version + "\n")
-        return 1
+        return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, out, err)
     }
-    let key = to_lower(replace_all(input, "::", "."))
-    let (layer, offsets) = query_results(index, key, all)
-    return query_write(index, input, layer, offsets, json, out, err)
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    if json && options.batch {
+        builder.begin_object()
+        builder.field_i64("schema_version", 2)
+        builder.field_str("version", index.version)
+        builder.field_str("fingerprint", index.fingerprint)
+        builder.begin_field_array("queries")
+    }
+    let mut text = ""
+    for input in inputs {
+        let answer = query_answer(index, input, options) ?? {
+            return query_error("kova query: invalid offline index record\n", 1, json, out, err)
+        }
+        if json && options.batch {
+            builder.elem_raw(answer)
+        } else {
+            if text != "" { text = text + "\n" }
+            text = text + answer
+        }
+    }
+    if json && options.batch {
+        builder.end_array()
+        builder.end_object()
+        text = builder.finish()
+    }
+    if json { text = text + "\n" }
+    return driver_write(text, out, 0)
 }
