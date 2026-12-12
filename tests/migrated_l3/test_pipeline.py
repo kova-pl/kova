@@ -675,10 +675,20 @@ class AdditionalContractTests(Case):
             path = self.source(f'placement-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
-    def test_effects_of_diagnostics(self) -> None:
-        for index, (code, program) in enumerate((('E0914', '@effects_of(value)\nfn invalid(value: i64) {}'), ('E0914', '@effects_of(no_such_parameter)\nfn invalid[T](f: fn(T)) {}'), ('E0914', '@effects_of(f)\nfn invalid(mut f: fn()) {}'), ('E0914', '@no_alloc\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_alloc\nfn f() { run(|| { let r = new 42 }) }'), ('E0914', 'extern "C" fn work()\n@no_suspend\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_suspend\nfn f() { run(work) }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { println("independent"); callback() }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@pure\nfn f() { let alias = run; alias(|| {}) }'))):
-            path = self.source(f'effects-of-{index}.kova', program + '\n')
-            self.assertIn(code, self.diagnostic_codes(path), program)
+    def test_callback_effect_diagnostics(self) -> None:
+        cases = (
+            ('E0920', '@effects_of(f)\nfn run(f: fn()) { f() }'),
+            ('E0729', '@no_alloc\nfn run(f: @no_alloc fn()) { f() }\n'
+             'fn allocate() { let value = new 42 }\nfn call() { run(allocate) }'),
+            ('E0729', 'extern "C" fn work()\n@no_suspend\n'
+             'fn run(f: @no_suspend fn()) { f() }\nfn call() { run(work) }'),
+            ('E0209', '@pure\nfn run(f: @pure fn()) { println("independent"); f() }'),
+            ('E0209', '@pure\nfn run(f: fn()) { f() }'),
+        )
+        for index, (code, program) in enumerate(cases):
+            with self.subTest(code=code, program=program):
+                path = self.source(f'callback-effect-{index}.kova', program + '\n')
+                self.assertIn(code, self.diagnostic_codes(path), program)
 
     def test_dynamic_trait_runtime_contract(self) -> None:
         source = self.source('dynamic-traits.kova', 'trait Stable { fn marker(self) -> i64 }\ntrait Counter: Stable {\n    type Item\n    @no_suspend\n    @no_alloc\n    fn current(self) -> Self.Item\n    fn step(mut self, by: Item) -> Self.Item\n}\nstruct IntCounter { n: i64 }\nimpl Stable for IntCounter { fn marker(self) -> i64 { 7 } }\nimpl Counter for IntCounter {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn current(self) -> i64 { self.n }\n    fn step(mut self, by: i64) -> i64 { self.n += by; self.n }\n}\n@no_suspend\n@no_alloc\nfn read(d: dyn Counter[Item = i64]) -> i64 { d.current() }\nfn boxed() -> dyn Counter[Item = i64] { return IntCounter { n: 37 } }\nfn main() {\n    assert_eq(sizeof[dyn Counter[Item = i64]](), 16)\n    assert_eq(sizeof[Option[dyn Counter[Item = i64]]](), 16)\n    let mut d = boxed()\n    assert_eq(d.step(5), 42)\n    assert_eq(read(d), 42)\n    let present: Option[dyn Counter[Item = i64]] = Some(IntCounter { n: 42 })\n    assert_eq(match present { Some(value) => read(value), None => 0 }, 42)\n    let missing: Option[dyn Counter[Item = i64]] = None\n    assert_eq(match missing { Some(value) => read(value), None => 12 }, 12)\n    let choose = missing ?? d\n    assert_eq(read(choose), 42)\n}\n')
