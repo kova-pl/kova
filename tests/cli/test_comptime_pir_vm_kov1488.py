@@ -63,6 +63,28 @@ fn main() -> i64 { return VALUE }
                 fixture = self.source("coalesce_non_option", f"const VALUE: i64 = {operand} ?? 9\n")
                 self.reject(fixture, "E0202", "`??` requires an Option operand")
 
+    def test_option_coalescing_consumes_skipped_descriptor_calls(self):
+        fixture = self.source("skip_descriptor_calls", """\
+@annotation(targets: [.field])
+struct Flag { code: i64 }
+struct Record { @Flag(code: 5) value: i64 }
+comptime fn verify() -> i64 {
+    for f in meta.fields(comptime Record) {
+        let skipped = Some(true) ?? (f.has_attr("missing"))
+        let evaluated = None ?? (f.has_attr("Flag"))
+        let code = Some(7) ?? ((f.attr[Flag]() ?? Flag { code: 0 }).code)
+        if skipped && evaluated { return code }
+    }
+    return 0
+}
+const VALUE: i64 = verify()
+fn main() -> i64 {
+    assert_eq(VALUE, 7)
+    return 0
+}
+""")
+        self.command(self.compiler, "run", fixture)
+
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
 struct T { number: i64 }
