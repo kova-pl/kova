@@ -21,7 +21,7 @@ fn s3fifo_touch(cache: S3FifoCache[i64, i64], key: i64) -> i64 {
 }
 
 // Plain LRU reference policy over the same trace and entry budget.
-fn lru_touch(lru: Vec[i64], key: i64, capacity: i64) -> i64 {
+fn lru_touch(mut lru: Vec[i64], key: i64, capacity: i64) -> i64 {
     let mut i = 0
     while i < lru.len() {
         if lru.index_get(i) == key {
@@ -45,18 +45,18 @@ fn BatchScan_and_skewed_mixed_traffic_retain_more_hot_hits_than_plain_LRU() -> v
     defer scratch.destroy()
     let cache = S3FifoCache[i64, i64].create(capacity, capacity, unit_weight)
     defer cache.destroy()
-    let lru = Vec[i64].create()
+    let mut lru = Vec[i64].new()
     defer lru.destroy()
-    with (mem: scratch) { compare_hits(cache, lru, capacity) }
+    with (mem: scratch) { compare_hits(cache, mut lru, capacity) }
 }
 
-fn compare_hits(cache: S3FifoCache[i64, i64], lru: Vec[i64], capacity: i64) {
+fn compare_hits(cache: S3FifoCache[i64, i64], mut lru: Vec[i64], capacity: i64) {
     let mut key = 0
     while key < 40 {
         let _ = cache.get_or_insert(key, key)
         let _ = cache.get(key)
         let _ = cache.get(key)
-        let _ = lru_touch(lru, key, capacity)
+        let _ = lru_touch(mut lru, key, capacity)
         key += 1
     }
 
@@ -77,13 +77,13 @@ fn compare_hits(cache: S3FifoCache[i64, i64], lru: Vec[i64], capacity: i64) {
         while scan < 300 {
             let cold = 1000 + round * 300 + scan
             let _ = cache.get_or_insert(cold, cold)
-            let _ = lru_touch(lru, cold, capacity)
+            let _ = lru_touch(mut lru, cold, capacity)
             scan += 1
         }
         let mut hot = 0
         while hot < 40 {
             scan_hits += s3fifo_touch(cache, hot)
-            lru_scan_hits += lru_touch(lru, hot, capacity)
+            lru_scan_hits += lru_touch(mut lru, hot, capacity)
             hot += 1
         }
 
@@ -99,9 +99,9 @@ fn compare_hits(cache: S3FifoCache[i64, i64], lru: Vec[i64], capacity: i64) {
             let selected = rank - 1
             let cold = 10000 + round * 300 + mixed
             let _ = cache.get_or_insert(cold, cold)
-            let _ = lru_touch(lru, cold, capacity)
+            let _ = lru_touch(mut lru, cold, capacity)
             mixed_hits += s3fifo_touch(cache, selected)
-            lru_mixed_hits += lru_touch(lru, selected, capacity)
+            lru_mixed_hits += lru_touch(mut lru, selected, capacity)
             mixed += 1
         }
         round += 1
@@ -212,7 +212,9 @@ extern "C" fn keel_rt_audit_oom_hits() -> i64
 pub struct SameShardKey { id: i64, fail_after: i64 }
 
 impl HashKey for SameShardKey {
+    @no_suspend
     pub fn hash(self) -> i64 { return 0 }
+    @no_suspend
     pub fn equal(self, other: SameShardKey) -> bool { return self.id == other.id }
 }
 
@@ -238,8 +240,8 @@ fn resident_allocation_failure_leaves_no_phantom_entry_and_permits_retry() -> vo
     let first = SameShardKey { id: 1, fail_after: -1 }
     let second = SameShardKey { id: 2, fail_after: -1 }
 
-    // Allow the key-slot allocation, then fail the first resident allocation.
-    fail_admission(cache, first, 1)
+    // Key slots are preallocated. Fail the first resident allocation.
+    fail_admission(cache, first, 0)
     assert_eq(cache.usage().entries, 0)
     assert_eq(cache.usage().bytes, 0)
     assert_eq(count_hit(cache.get(first)), 0)

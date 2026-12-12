@@ -1,8 +1,8 @@
 package issue_077_s3fifo_regression
 
 import std.cache.s3fifo.{CacheLoadErr, S3FifoCache}
-import std.collections.{HashKey, Vec}
-import std.sync.{Completion}
+import std.collections.{HashKey}
+import std.sync.{Completion, LockSlot}
 import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
 
 fn byte_weight(_key: i64, value: i64) -> u32 { return builtin.lossy_to[u32](value) }
@@ -151,22 +151,24 @@ fn an_insertion_weigher_can_inspect_usage_and_rejects_a_nested_flight_wait() -> 
 
 pub struct CancelKey {
     id: i64,
-    cancel_after: Option[Vec[i64]],
+    cancel_after: Option[LockSlot[i64]],
 }
 
 impl HashKey for CancelKey {
     @io
+    @no_suspend
     pub fn hash(self) -> i64 {
         if let Some(remaining) = self.cancel_after {
-            let calls = remaining.index_get(0)
+            let calls = remaining.get()
             if calls > 0 {
-                let _ = remaining.set(0, calls - 1)
+                let _ = remaining.replace(calls - 1)
                 if calls == 1 { cancel_current() }
             }
         }
         return self.id
     }
 
+    @no_suspend
     pub fn equal(self, other: CancelKey) -> bool { return self.id == other.id }
 }
 
@@ -176,9 +178,8 @@ fn assert_admission_canceled(result: Result[i64, CacheLoadErr]) -> void {
 }
 
 fn check_admission_cancellation(hash_calls: i64) -> void {
-    let remaining = Vec[i64].with_capacity(1)
+    let remaining = LockSlot[i64].new(0)
     defer remaining.destroy()
-    remaining.push(0)
     let cache = S3FifoCache[CancelKey, i64].create(4, 1, |_key: CancelKey, value: i64| -> u32 {
         return builtin.lossy_to[u32](value)
     })
@@ -200,7 +201,7 @@ fn check_admission_cancellation(hash_calls: i64) -> void {
             // Eviction hashes the resident for lookup and again to find the
             // bucket for removal. Both calls precede the eviction commit.
             // Only the leader touches the resident while the hook is armed.
-            let _ = remaining.set(0, hash_calls)
+            let _ = remaining.replace(hash_calls)
             return Ok(3)
         }))
         assert_msg(is_canceled(), "eviction did not trigger cancellation")

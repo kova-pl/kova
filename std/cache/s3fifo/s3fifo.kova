@@ -3,7 +3,7 @@
 package std.cache.s3fifo
 
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
-import std.collections.{Deque, HashKey, HashMap, HashSeed, HashSet, Vec}
+import std.collections.{Deque, HashKey, HashMap, HashSeed, HashSet}
 import std.sync.{LockSlot, SyncErr}
 import std.task.{__cache_callback_owner, is_canceled}
 import gate
@@ -117,7 +117,7 @@ struct EvictionPolicy[K] {
     gate: CacheGate,
     small: Deque[i64],
     main: Deque[i64],
-    keys: Vec[Option[ResidentKey[K]]],
+    keys: Deque[Option[ResidentKey[K]]],
     free: Deque[i64],
     ghost: Deque[i64],
     history: HashSet[i64],
@@ -143,7 +143,7 @@ impl[K] EvictionPolicy[K] {
             self.ghost.reserve(peak - self.ghost.len()) catch { assert_msg(false, "cannot reserve Ghost") }
             self.history.reserve(small) catch { assert_msg(false, "cannot reserve ghost history") }
         } else if self.free.is_empty() {
-            self.keys.reserve_additional(1) catch { assert_msg(false, "cannot reserve S3-FIFO key") }
+            self.keys.reserve(1) catch { assert_msg(false, "cannot reserve S3-FIFO key") }
         }
     }
 
@@ -164,7 +164,7 @@ impl[K] EvictionPolicy[K] {
     fn enqueue(self, slot: i64, key: ResidentKey[K], to_main: bool) -> void {
         let free = self.free
         if free.pop_front().is_none() {
-            self.keys.push(Some(key))
+            self.keys.push_back(Some(key))
         } else {
             let _ = self.keys.set(slot, Some(key))
         }
@@ -197,14 +197,14 @@ impl[K] EvictionPolicy[K] {
     }
 }
 
-fn destroy_shards[K: HashKey, V](shards: Vec[CacheShard[K, V]]) {
-    for index in 0..shards.len() { shards.index_get(index).destroy() }
+fn destroy_shards[K: HashKey, V](shards: Deque[CacheShard[K, V]]) {
+    for index in 0..shards.len() { shards.iter_get(index).destroy() }
     shards.destroy()
 }
 
 // The backing owns the containers. Handle copies only share its address.
 struct CacheBacking[K, V] {
-    shards: Vec[CacheShard[K, V]],
+    shards: Deque[CacheShard[K, V]],
     policy: EvictionPolicy[K],
 }
 
@@ -236,11 +236,11 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let history = HashSet[i64].create()
         errdefer history.destroy()
         assert_msg(!history.is_arena_backed(), "create S3FifoCache outside a memory scope")
-        // The preallocated vector owns exactly the completed shard prefix.
-        let shards = Vec[CacheShard[K, V]].with_capacity(SHARD_COUNT)
+        // The preallocated queue owns exactly the completed shard prefix.
+        let shards = Deque[CacheShard[K, V]].with_capacity(SHARD_COUNT)
         errdefer destroy_shards[K, V](shards)
         while shards.len() < SHARD_COUNT {
-            shards.push(CacheShard[K, V].create())
+            shards.push_back(CacheShard[K, V].create())
         }
         let gate = CacheGate.create()
         errdefer gate.destroy()
@@ -248,7 +248,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         errdefer small.destroy()
         let main = Deque[i64].new()
         errdefer main.destroy()
-        let keys = Vec[Option[ResidentKey[K]]].create()
+        let keys = Deque[Option[ResidentKey[K]]].create()
         errdefer keys.destroy()
         let free = Deque[i64].new()
         errdefer free.destroy()
@@ -276,7 +276,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
     fn shard(self, hash: i64) -> CacheShard[K, V] {
         // Bucket probing uses low hash bits; route using independent high bits.
-        return unsafe { (*self.backing).shards.index_get((hash >> 60) & (SHARD_COUNT - 1)) }
+        return unsafe { (*self.backing).shards.iter_get((hash >> 60) & (SHARD_COUNT - 1)) }
     }
 
     pub fn get(self, key: K) -> Option[V] {
@@ -365,7 +365,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let policy = unsafe { (*self.backing).policy }
         let small = policy.small
         let slot = small.front() ?? -1
-        let Some(key) = policy.keys.index_get(slot) else {
+        let Some(key) = policy.keys.iter_get(slot) else {
             assert_msg(false, "missing S3-FIFO Small entry")
             return Some(EvictionStep { weight: 0, evicted: false })
         }
@@ -390,7 +390,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let mut visited = 0
         while true {
             let slot = main.front() ?? -1
-            let Some(key) = policy.keys.index_get(slot) else {
+            let Some(key) = policy.keys.iter_get(slot) else {
                 assert_msg(false, "missing S3-FIFO Main entry")
                 return Some(0)
             }
@@ -603,7 +603,7 @@ fn shard_distribution_and_lookup() -> void {
     with (mem: scratch) { fill_shards(cache) }
     let mut shard_index = 0
     while shard_index < SHARD_COUNT {
-        let length = unsafe { (*cache.backing).shards.index_get(shard_index).entries.len() }
+        let length = unsafe { (*cache.backing).shards.iter_get(shard_index).entries.len() }
         assert(length >= 80 && length <= 180)
         shard_index += 1
     }
