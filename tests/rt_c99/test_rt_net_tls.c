@@ -1028,7 +1028,7 @@ static void test_tls_shutdown(bool reply) {
 
 typedef struct {
     int64_t listener;
-    bool tickets_first;
+    bool stale_readiness;
     keel_completion_t send_first;
     keel_completion_t first_sent;
     keel_completion_t send_next;
@@ -1040,13 +1040,14 @@ static void serve_tls_keep_alive(void* arg) {
     const uint64_t until = deadline();
     const int64_t tls = TLS_AT(0, keel_tls_accept_fd_ex(peer, fixture[LEAF], fixture[LEAF_KEY], NULL,
                                                        KEEL_TLS_VERSION_1_3, until));
-    if (server->tickets_first) {
+    if (server->stale_readiness) {
+        CHECK(0, write_tls(tls, "x", 1, until));
         CHECK(0, keel_completion_wait(&server->send_first, NULL, (int64_t)until) == KEEL_WAIT_OK);
     }
     CHECK(0, write_tls(tls, "first", 5, until));
     keel_completion_complete(&server->first_sent);
     CHECK(0, keel_completion_wait(&server->send_next, NULL, (int64_t)until) == KEEL_WAIT_OK);
-    if (server->tickets_first) CHECK(0, write_tls(tls, "secondthird", 11, until));
+    if (server->stale_readiness) CHECK(0, write_tls(tls, "secondthird", 11, until));
     CHECK(0, keel_tls_close(tls, until) == KEEL_TLS_OK);
 }
 
@@ -1067,10 +1068,10 @@ static uint64_t tls_read_buffer_checkouts(void) {
     return stats.total_allocated + stats.total_reused;
 }
 
-static void test_tls_keep_alive_buffer(bool tickets_first) {
+static void test_tls_keep_alive_buffer(bool stale_readiness) {
     tls_keep_alive_server_t server = {
         .listener = SOCKET_AT(0, keel_tcp_listen_addr("127.0.0.1", 0)),
-        .tickets_first = tickets_first,
+        .stale_readiness = stale_readiness,
     };
     keel_completion_init(&server.send_first);
     keel_completion_init(&server.first_sent);
@@ -1081,12 +1082,16 @@ static void test_tls_keep_alive_buffer(bool tickets_first) {
     const int64_t wire = keel_http_wire_try_open(fd, tls, "localhost");
     CHECK(0, wire > 0);
     keel_http_wire_timeouts(wire, 0, UINT64_C(8000000000));
-    if (!tickets_first) {
+    if (!stale_readiness) {
         CHECK(0, keel_completion_wait(&server.first_sent, NULL, (int64_t)deadline()) == KEEL_WAIT_OK);
     }
     CHECK(0, keel_http_wire_wait_readable(wire) == 1);
-    if (tickets_first) {
-        /* The peer sends only TLS 1.3 session tickets until we allow the payload. */
+    if (stale_readiness) {
+        /* Session tickets need not arrive until the first write. Drain a
+         * known record after readiness so the scanner must release its
+         * buffer and park again regardless of the TLS provider. */
+        char byte;
+        CHECK(0, read_tls(tls, &byte, 1, deadline()) && byte == 'x');
         const uint64_t before = tls_read_buffer_checkouts();
         tls_keep_alive_scan_t scan = {.wire = wire};
         keel_completion_init(&scan.started);
@@ -1108,7 +1113,7 @@ static void test_tls_keep_alive_buffer(bool tickets_first) {
     CHECK(0, text_equals(first, "first"));
     free((void*)first);
 
-    if (!tickets_first) {
+    if (!stale_readiness) {
         /* The initial fill consumed the readiness hint. An idle scan must wait
          * out its deadline without even briefly borrowing another buffer. */
         const uint64_t before = tls_read_buffer_checkouts();
