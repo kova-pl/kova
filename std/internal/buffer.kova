@@ -1,0 +1,73 @@
+//! Storage shared by contiguous owners. No allocation consults the active scope.
+package std.internal.buffer
+
+import std.internal.allocation.{malloc, free}
+
+@no_suspend
+extern "C" fn keel_mem_scoped_alloc(arena: i64, size: usize, alignment: usize) -> i64
+@no_suspend
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
+
+pub const CUSTOM_MEM_BIT: i64 = 4611686018427387904
+
+// Empty custom owners keep the manager in the unused data word. After the
+// first growth it lives immediately before the aligned allocation payload.
+@no_alloc
+@no_suspend
+pub fn buffer_manager(data: i64, tagged: i64) -> i64 {
+    if tagged < CUSTOM_MEM_BIT { return 0 }
+    if tagged == CUSTOM_MEM_BIT { return data }
+    return unsafe { ptr_load[i64](data - 8, 0) }
+}
+
+@no_alloc
+@no_suspend
+pub fn buffer_limit(stride: i64, alignment: i64) -> i64 {
+    let zero: usize = 0
+    let max = builtin.to[u64](~zero)
+    let bound = if max < 4611686018427387903 { builtin.bitcast[i64](max) } else { CUSTOM_MEM_BIT - 1 }
+    return (bound - alignment - 8) / stride
+}
+
+// Caller checks buffer_limit before multiplying. Over-aligned heap blocks
+// retain the original malloc address in the same prefix as arena identities.
+@no_suspend
+pub fn buffer_alloc(manager: i64, size: i64, alignment: i64) -> i64 {
+    if manager == 0 && alignment <= 8 { return unsafe { malloc(size) } }
+    let bytes = size + alignment + 7
+    let raw = if manager == 0 { unsafe { malloc(bytes) } } else {
+        unsafe { keel_mem_scoped_alloc(manager, builtin.lossy_to[usize](bytes), 8) }
+    }
+    if raw == 0 { return 0 }
+    let data = (raw + alignment + 7) & -alignment
+    let header = if manager == 0 { raw } else { manager }
+    unsafe { ptr_store[i64](data - 8, 0, header) }
+    return data
+}
+
+@no_suspend
+pub fn buffer_free(data: i64, tagged: i64, alignment: i64) -> void {
+    if tagged == 0 || tagged >= CUSTOM_MEM_BIT { return }
+    let raw = if alignment <= 8 { data } else { unsafe { ptr_load[i64](data - 8, 0) } }
+    unsafe { free(raw) }
+}
+
+@no_suspend
+pub fn buffer_copy(dst: i64, src: i64, size: i64) -> void {
+    if size > 0 {
+        let _ = unsafe { memcpy(ptr.from_addr[*mut u8](builtin.lossy_to[usize](dst)),
+            ptr.from_addr[*const u8](builtin.lossy_to[usize](src)), builtin.lossy_to[usize](size)) }
+    }
+}
+
+// B0 slices are two target-sized words. Load the descriptor by value from
+// the stack. Only the initialized payload is borrowed, never the descriptor.
+@no_alloc
+@no_suspend
+pub fn buffer_slice[T](data: i64, count: i64) -> []mut T {
+    let base = if count == 0 { 0 } else { data }
+    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
+    let header = words[0..2]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
+    return unsafe { ptr_load[[]mut T](address, 0) }
+}
