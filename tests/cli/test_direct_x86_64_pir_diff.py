@@ -371,6 +371,23 @@ class DirectPirDifferential(CompilerTest):
         (cls.directory / "slice.kir").write_text(KIR)
         cls.command(cls.compiler, "build", source, "-o", cls.binary)
 
+    def test_raw_aggregate_equality_rejects_string_fields(self):
+        source = self.directory / "slice.kir"
+        self.addCleanup(source.write_text, KIR)
+        source.write_text('''KIR 2
+STRUCT Label text:str
+FN labels_equal bool left:struct:Label right:struct:Label
+RET (bin == (var left) (var right))
+ENDFN
+''')
+        for route in ("lkp", "pir"):
+            with self.subTest(route=route):
+                diagnostic = self.command(self.binary, env=dict(
+                    self.env, KOVA_PIR_DIFF_ACTION="direct", KOVA_PIR_DIFF_TARGET=LINUX,
+                    KEEL_DIRECT_X86_64_IR=route,
+                ), status=10, read=True)
+                self.assertIn("direct_x86_64 aggregate equality", diagnostic)
+
     def direct(self, route, target=LINUX):
         trace = self.command(self.binary, env=dict(
             self.env, KOVA_PIR_DIFF_ACTION="direct", KOVA_PIR_DIFF_TARGET=target,
@@ -591,7 +608,7 @@ class DirectPirDifferential(CompilerTest):
 
 
 class DirectSmokeFixtures(CompilerTest):
-    def test_struct_string_equality_falls_back_to_value_comparison(self):
+    def test_struct_string_equality_uses_value_comparison(self):
         source = self.directory / "string_equality.kova"
         source.write_text("""\
 struct Label { text: String }
@@ -604,14 +621,15 @@ fn main() -> i64 {
 }
 """, encoding="utf-8")
         obj = self.directory / "string_equality.o"
-        command = (self.compiler, "build", source, "--emit-obj", f"--target={LINUX}", "-o", obj)
-        diagnostic = self.command(*command, "--backend=direct-strict", status=1, read=True)
-        self.assertIn("direct-strict backend failed: direct_x86_64 aggregate equality", diagnostic)
-        self.command(*command, "--backend=direct")
-        self.assertIn(b"keel_str_value_eq", obj.read_bytes())
+        command = (self.compiler, "build", source, "--emit-obj", "-o", obj)
+        self.command(*command, "--backend=direct-strict", f"--target={LINUX}")
+        self.assertTrue(b"keel_str_eq_cstr\0" in obj.read_bytes(), "direct object lacks String equality")
+        self.command(*command, "--backend=llvm")
+        self.assertTrue(b"keel_str_value_eq\0" in obj.read_bytes(), "LLVM object lacks String equality")
         if platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"):
-            self.command(self.compiler, "run", source, "--backend=direct")
-        self.command(self.compiler, "run", source, "--backend=llvm")
+            for backend in ("direct-strict", "llvm"):
+                with self.subTest(backend=backend):
+                    self.command(self.compiler, "run", source, f"--backend={backend}")
 
     def run_fixture(self, name):
         fixture = ROOT / "tests" / "stage1_conformance" / f"x86_64_direct_{name}_test.kova"
