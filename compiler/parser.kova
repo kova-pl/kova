@@ -682,6 +682,9 @@ fn parse_slice_literal(st: CompilerState) -> String {
             set_last_ty(st, -1)
             return "(void)"
         }
+        if count != 1 && type_is_unique(st, element) {
+            report_error_at(st, pos, "E0713", "array repetition requires a copyable element; initialize each owner separately")
+        }
         if count != type_component(st, expected, 1) {
             report_error_at(st, pos, "E0202", "array repeat length does not match the array type")
             set_last_ty(st, -1)
@@ -1162,7 +1165,12 @@ fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
             return save_fixed_array_place(st, pos, places, base_ty, base, svec_get(values, 1))
         }
         emit_operand_preludes(st, pair, -1)
-        return fixed_array_index(st, pos, base_ty, svec_get(values, 0), svec_get(values, 1))
+        let offset = svec_get(values, 1)
+        if type_is_unique(st, type_component(st, base_ty, 0)) && !str_starts_with(offset, "(int ") &&
+            !str_starts_with(offset, "(scalar i64 ") {
+            return fixed_array_index(st, pos, base_ty, svec_get(values, 0), temporary_value(st, 0, offset))
+        }
+        return fixed_array_index(st, pos, base_ty, svec_get(values, 0), offset)
     }
     if places != 0 && aggregate_kind(st, base_ty) == 18 {
         emit_statements(st, svec_get(ivec_get(pair, 1), 1))
@@ -4276,7 +4284,10 @@ fn parse_assignment(st: CompilerState, op: i64) {
             check_placement_origin_escape(st, rhs_pos, origin, destination)
         }
     }
-    if id >= 0 && !indexed && !through_heap && ivec_get(st.var_drop_plans, id) != 0 && type_is_unique(st, ty) {
+    if indexed && !indexed_slice && linear_obligation(st, ty) == FLOW_AFFINE {
+        value = temporary_value(st, ty, value)
+        emit_stmt(st, "EXPR", "expr", " " + drop_in_place(st, pos, ty, place))
+    } else if id >= 0 && !indexed && !through_heap && ivec_get(st.var_drop_plans, id) != 0 && type_is_unique(st, ty) {
         value = temporary_value(st, ty, value)
         update_affine_drop(st, id, place, true)
     }

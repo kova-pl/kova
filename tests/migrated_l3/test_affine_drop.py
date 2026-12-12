@@ -134,3 +134,25 @@ fn main() {
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), ["2", "1", "4", "5", "6", "7", "3"])
+
+    def test_array_move_overwrite_and_deferred_consumer(self):
+        self.assert_drops("""
+fn offset() -> i64 { println("0"); return 1 }
+fn main() {
+    let t = Ticket { n: 1 }
+    defer t.destroy()
+    let mut array: [2]Ticket = [Ticket { n: 2 }, Ticket { n: 3 }]
+    array[1] = Ticket { n: 4 }
+    let item = move array[offset()]
+    item.destroy()
+}
+""", [3, 0, 4, 2, 1])
+
+    def test_no_implicit_array_element_copy(self):
+        source = self.source("copy.kova", self.RESOURCE + """
+fn f() {
+    let items: [1]Ticket = [Ticket { n: 1 }]
+    let copy = items[0]
+}
+""")
+        self.assertIn("E0713", self.diagnostic_codes(source))
