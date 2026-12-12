@@ -868,8 +868,11 @@ fn blank_reason() {
 }
 """)
         denied = self.check("lint", strict, "--format=json", status=1)
-        self.assertEqual(denied.count('"code":"E0809"'), 2, denied)
-        self.assertIn("E0805", denied)
+        errors = json.loads(denied)["errors"]
+        denied_uses = [error["message"] for error in errors if error["code"] == "E0809"]
+        self.assertTrue(any("deprecated function `old`" in item for item in denied_uses), errors)
+        self.assertIn("unused value: keep the result", denied_uses)
+        self.assertIn("E0805", {error["code"] for error in errors})
 
     def test_inspect(self):
         source = self.semantic_tooling_source()
