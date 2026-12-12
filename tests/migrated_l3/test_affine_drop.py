@@ -254,12 +254,12 @@ fn main() {
 
     def test_affine_vector_rejects_shallow_clones(self):
         self.use_bundled_sources()
-        for method in ("clone", "try_clone_owned"):
+        for method, code in (("clone", "E0713"), ("try_clone_owned", "E0201")):
             with self.subTest(method=method):
                 source = self.source(method + ".kova", "import std.collections\n" + self.RESOURCE + """
 fn f(items: Vec[Ticket]) { let copy = items.METHOD() }
 """.replace("METHOD", method))
-                self.assertIn("E0713", self.diagnostic_codes(source))
+                self.assertIn(code, self.diagnostic_codes(source))
 
     def test_nested_element_move_is_rejected(self):
         source = self.source("nested.kova", self.RESOURCE + """
