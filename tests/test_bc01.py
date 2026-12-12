@@ -71,6 +71,41 @@ fn main() { print_i64(input.parse() + one()) }
         sibling.write_text("package app\nfn one() -> i64 { return parse() }\n")
         self.kova("check", "main.kova", error="undefined function")
 
+    def test_public_package_and_file_scope(self):
+        self.source("dep.kova", """@qualified_imports
+package dep
+fn hidden() -> i64 { return 1 }
+pub fn exported() -> i64 { return hidden() }
+""")
+        prefix = "@qualified_imports\npackage app\nimport dep as api\n"
+        self.source("main.kova", prefix + "fn main() -> i64 { return local() + api.exported() }\n")
+        helper = self.source("helper.kova", "package app\nfn local() -> i64 { return 0 }\n")
+        self.kova("check", "main.kova")
+        helper.write_text("package app\nfn local() -> i64 { return api.exported() }\n")
+        self.kova("check", "main.kova", error="undefined")
+        helper.write_text("package app\nfn local() -> i64 { return 0 }\n")
+        self.source("main.kova", prefix + "fn main() -> i64 { return api.hidden() }\n")
+        self.kova("check", "main.kova", error="E0211")
+
+    def test_trait_impl_requires_one_local_owner_and_unique_pair(self):
+        self.source("dep.kova", """@qualified_imports
+package dep
+pub trait ForeignTrait {}
+pub struct ForeignValue {}
+""")
+        prefix = "@qualified_imports\npackage app\nimport dep\ntrait LocalTrait {}\nstruct LocalValue {}\n"
+        valid = "impl LocalTrait for dep.ForeignValue {}\nimpl dep.ForeignTrait for LocalValue {}\n"
+        self.source("main.kova", prefix + valid)
+        self.kova("check", "main.kova")
+        for extra, diagnostic in (
+            ("impl dep.ForeignTrait for dep.ForeignValue {}", "E0720"),
+            ("type Alias = dep.ForeignValue\nimpl dep.ForeignTrait for Alias {}", "E0720"),
+            ("impl dep.ForeignTrait for LocalValue {}", "E0721"),
+        ):
+            with self.subTest(extra=extra):
+                self.source("main.kova", prefix + valid + extra + "\n")
+                self.kova("check", "main.kova", error=diagnostic)
+
     def test_duplicate_import_bindings_require_alias_at_import(self):
         self.source("a/dep.kova", "package a.dep\npub fn first() -> i64 { return 1 }\n")
         self.source("b/dep.kova", "package b.dep\npub fn second() -> i64 { return 2 }\n")
