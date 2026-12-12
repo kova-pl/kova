@@ -37,7 +37,7 @@ verify() {
 
 verify run col_05_slices '' "$@"
 verify run col_05_into_each_mutation_rejected 'collection mutation while iterator is pinned' "$@"
-verify check col_05_projection_escape_rejected 'error[E0707]' "$@"
+verify check col_05_projection_escape_rejected 'error[E0712]' "$@"
 verify run col_05_projection_mutation_rejected 'collection mutation while iterator is pinned' "$@"
 verify run col_10_keys '' "$@"
 verify check col_10_key_effects_rejected 'error[E0724]' "$@"
