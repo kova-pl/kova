@@ -6,6 +6,19 @@
 #include "../runtime/native/flight_recorder.h"
 #include "../runtime/native/flight_watchdog_pal.h"
 
+uint32_t keel_obs_flight_boot_flags(uint8_t opt_level, bool shared, int64_t mem_max, int64_t mem_cap,
+                                   int64_t cpu_quota, int64_t cpu_period, uint32_t carriers,
+                                   uint64_t fd_limit, uint64_t min_fds) {
+    uint32_t flags = 0;
+    if (!opt_level) flags |= KEEL_BOOT_FLAG_DEGRADED_OPT_O0;
+    if (!shared) flags |= KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE;
+    if (mem_max > 0 && mem_cap > mem_max) flags |= KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION;
+    if (fd_limit && min_fds > fd_limit) flags |= KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION;
+    if (cpu_quota > 0 && cpu_period > 0 && ((int64_t)carriers + 1) / 2 > 1 + (cpu_quota - 1) / cpu_period)
+        flags |= KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE;
+    return flags;
+}
+
 static uint64_t usage_delta(int64_t current, int64_t previous) {
     return current >= previous && previous >= 0 ? (uint64_t)(current - previous) : 0;
 }

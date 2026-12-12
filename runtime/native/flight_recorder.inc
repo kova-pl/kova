@@ -168,6 +168,10 @@ static void keel_obs_read_cgroup_cpu_max(int64_t *out_quota_us, int64_t *out_per
     }
 }
 
+uint32_t keel_obs_flight_boot_flags(uint8_t opt_level, bool shared, int64_t mem_max, int64_t mem_cap,
+                                   int64_t cpu_quota, int64_t cpu_period, uint32_t carriers,
+                                   uint64_t fd_limit, uint64_t min_fds);
+
 void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
                                         uint8_t opt_level,
                                         uint8_t recovery_class,
@@ -205,22 +209,9 @@ void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
         boot->rlimit_nofile_soft = (uint64_t)rl.rlim_cur;
     }
 
-    uint32_t flags = 0u;
-    if (opt_level == 0u) flags |= KEEL_BOOT_FLAG_DEGRADED_OPT_O0;
-    if (!is_shared_file) flags |= KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE;
-    if (boot->cgroup_mem_max_bytes > 0 && configured_mem_cap_bytes > boot->cgroup_mem_max_bytes) {
-        flags |= KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION;
-    }
-    if (boot->rlimit_nofile_soft > 0u && required_min_fds > boot->rlimit_nofile_soft) {
-        flags |= KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION;
-    }
-    if (boot->cgroup_cpu_quota_us > 0 && boot->cgroup_cpu_period_us > 0) {
-        int64_t cores = (boot->cgroup_cpu_quota_us + boot->cgroup_cpu_period_us - 1) / boot->cgroup_cpu_period_us;
-        if ((int64_t)configured_carriers > cores * 2) {
-            flags |= KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE;
-        }
-    }
-    boot->boot_flags = flags;
+    boot->boot_flags = keel_obs_flight_boot_flags(opt_level, is_shared_file != 0,
+        boot->cgroup_mem_max_bytes, configured_mem_cap_bytes, boot->cgroup_cpu_quota_us,
+        boot->cgroup_cpu_period_us, configured_carriers, boot->rlimit_nofile_soft, required_min_fds);
 }
 
 static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,

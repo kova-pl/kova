@@ -96,6 +96,18 @@ static void test_watchdog_classification(void) {
     assert(keel_obs_flight_classify(hb.since, hb.active, 6000000, 1000000, (uintptr_t)&pressure) == 3);
 }
 
+static void test_boot_contract_policy(void) {
+    keel_boot_contract_header_v1_t boot;
+    keel_obs_populate_boot_contract_v1(&boot, 0, KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT,
+                                       0, 0, 1024, 1, 0, 0, 0, 512);
+    const uint32_t flags = KEEL_BOOT_FLAG_DEGRADED_OPT_O0 | KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION |
+                           KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE;
+    assert(boot.boot_flags == flags);
+    assert(keel_obs_flight_boot_flags(2, true, -1, 0, 150, 100, 5, 64, 65) ==
+           (KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE | KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION));
+    assert(keel_obs_flight_boot_flags(2, true, -1, 0, INT64_MAX, INT64_MAX, 2, 0, 0) == 0);
+}
+
 static void* close_secondary(void* handle) {
     keel_obs_shm_oob_close(handle);
     return NULL;
@@ -223,6 +235,7 @@ static void test_process_recorder(const char* dir, const char* path) {
 int main(void) {
     test_wait_recorder_lock();
     test_watchdog_classification();
+    test_boot_contract_policy();
     char dir[] = "/tmp/keel-flight-test.XXXXXX";
     assert(mkdtemp(dir));
     char path[sizeof(dir) + 16];

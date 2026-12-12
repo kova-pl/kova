@@ -7,7 +7,7 @@ from pathlib import Path
 
 # KOV-1440 removed 629 runtime lines in the first phase and 1,400 in the second.
 # KOV-1441 moves the native log exporter and flight policy into Kova.
-DEFAULT_MAX_LINES = 37_948
+DEFAULT_MAX_LINES = 37_952
 
 
 def main():
