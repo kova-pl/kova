@@ -2436,10 +2436,13 @@ else()
             set(runtime_opt ${_kova_rt_sync_opt})
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
+        # These roots use Kova's target_os predicates. Keep the OS component
+        # visible to Kova and the versioned deployment component visible to LLVM.
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
            (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
             piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
-            piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi"))
+            piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi" OR
+            piece_name STREQUAL "fs_c_abi_exports" OR piece_name STREQUAL "host_cache_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
