@@ -93,10 +93,7 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
         if i < last && ivec_get(types, index) >= 0 && ivec_get(ivec_get(list, 3), index) == 0 {
             let ty = ivec_get(types, index)
             let value = svec_get(exprs, index)
-            let origin = placement_origin(st, ty, value)
-            let temporary = temporary_value(st, ty, value)
-            remember_placement_origin(st, temporary, origin)
-            svec_set(exprs, index, temporary)
+            svec_set(exprs, index, placement_temporary(st, ty, value))
         }
         i += 1
     }
@@ -364,6 +361,35 @@ fn perf_lint_call(st: CompilerState, pos: i64, params: i64, moves: i64, ret: i64
     perf_lint_record(st, pos, ret, PERF_COPY_RETURN, 0)
 }
 
+// Resolve field bases from the inside out. A reference in the path means
+// the field belongs to referenced storage, not the root binding's scope.
+fn mutable_place_storage_type(st: CompilerState, value: String) -> i64 {
+    if !str_starts_with(value, "(field ") {
+        let binding = operand_binding(st, value, false)
+        return if binding >= 0 { var_type(st, binding) } else { -1 }
+    }
+    let base = field_base_fragment(value)
+    let owner = mutable_place_storage_type(st, base)
+    if owner == -2 || (owner >= 0 && managed_ref_kind(st, owner) != HIR_REF_NONE) { return -2 }
+    if owner < 0 { return -1 }
+    let mut start = str_len(value) - 2
+    while start > 0 && str_at(value, start) != 32 { start -= 1 }
+    let mut index = 0
+    let mut cursor = start + 1
+    while cursor < str_len(value) - 1 {
+        let digit = str_at(value, cursor) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        index = index * 10 + digit
+        cursor += 1
+    }
+    let ty = pointee_type(st, owner)
+    if aggregate_kind(st, ty) == 22 { return type_component(st, ty, index) }
+    if (aggregate_kind(st, ty) == 1 || aggregate_kind(st, ty) == 2) && index < ivec_len(member_types(st, ty)) {
+        return ivec_get(member_types(st, ty), index)
+    }
+    return -1
+}
+
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
     if read_state_cell(st.contract_context) != 0 { hir_contract_check_call(st, pos, id) }
     check_arena_collection(st, pos, get_last_ty(st))
@@ -408,6 +434,13 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
             }
         }
     }
+    // The lowered with_expr exposes only its result temporary. Collect the
+    // possible sources while the original argument places are still intact.
+    let mut argument_origin = 0
+    for argument in 0..ivec_len(types) {
+        let origin = placement_origin(st, ivec_get(types, argument), svec_get(values, argument))
+        argument_origin = merge_placement_origins(argument_origin, origin)
+    }
     // A value argument in a mixed call receives its own private temporary.
     let mut init = ""
     let mut argument_values = ""
@@ -422,6 +455,15 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
             init = init + " (let " + slot + " " + kir + " " + value + ")"
             place = "(var " + slot + ")"
         }
+        // A direct mutable place can retain a borrow from any input.
+        if ivec_get(borrowed, n) != 0 && type_contains_slice_or_ref(st, ty) {
+            let binding = operand_binding(st, value, true)
+            if binding < 0 || mutable_place_storage_type(st, value) == -2 {
+                check_borrowed_storage(st, pos, argument_origin, 0)
+            } else {
+                assign_placement_origin(st, pos, binding, argument_origin)
+            }
+        }
         let arg = if mutable { scoped_mut_address(st, raw_pointer_type(st, pos, ty, true), place) } else { place }
         argument_values = argument_values + " " + arg
     }
@@ -430,6 +472,13 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
     if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, invoke) }
     if result == TY_VOID {
         return "(with_expr void none (block" + init + " (expr " + invoke + ")))"
+    }
+    if type_contains_slice_or_ref(st, result) {
+        let returned = new_temporary(st)
+        let kir = ty_to_kir(st, result)
+        remember_placement_origin(st, "(var " + returned + ")", argument_origin)
+        return "(with_expr " + kir + " none (block" + init + " (let " + returned + " " + kir +
+            " " + invoke + ") (tail (var " + returned + "))))"
     }
     return "(with_expr " + ty_to_kir(st, result) + " none (block" + init + " (tail " + invoke + ")))"
 }

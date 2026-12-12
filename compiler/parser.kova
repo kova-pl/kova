@@ -695,7 +695,7 @@ fn parse_slice_literal(st: CompilerState) -> String {
         }
         coerce_operand(st, items, 0, pos, element, "array repeat")
         emit_operand_preludes(st, items, -1)
-        let repeated: String = temporary_value(st, element, svec_get(ivec_get(items, 0), 0))
+        let repeated: String = placement_temporary(st, element, svec_get(ivec_get(items, 0), 0))
         set_last_ty(st, expected)
         return fixed_array_repeat(st, expected, repeated)
     }
@@ -796,7 +796,7 @@ fn parse_named_variant_arguments(st: CompilerState, pos: i64, target: String, na
         } else {
             flow_value_use(st, expr_pos, value, get_last_ty(st), 8)
             let coerced: String = coerce_value(st, field_pos, expected, value, target + "." + name)
-            svec_set(values, index, temporary_value(st, expected, coerced))
+            svec_set(values, index, placement_temporary(st, expected, coerced))
         }
         if !consume_kind(st, 44) { break }
     }
@@ -2580,6 +2580,13 @@ fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
 }
 
 fn parse_string_method(st: CompilerState, pos: i64, receiver: String, name: String) -> String {
+    if name == "as_bytes" {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        return string_bytes_place(st, pos, receiver)
+    }
     if str_eq(name, "len") {
         if !parse_no_argument_method(st, pos, name) {
             set_last_ty(st, -1)
@@ -4104,6 +4111,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let name: String = peek_text(st)
     advance(st)
     let id: i64 = lookup_var(st, name)
+    check_string_write(st, id, pos)
     flow_capture_assignment(st, id)
     lint_flow_binding_event(st, LINT_FLOW_WRITE, id, pos)
     record_closure_capture(st, id)
@@ -4260,8 +4268,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     write_fixed_array_places(st, array_places, scoped_place)
     if !indexed && id >= 0 && writable && !through_heap {
         let placement = placement_origin(st, get_last_ty(st), rhs)
-        ivec_set(st.var_managers, id, merge_placement_origins(ivec_get(st.var_managers, id), placement))
-        check_placement_origin_escape(st, rhs_pos, placement, ivec_get(st.var_depths, id))
+        assign_placement_origin(st, rhs_pos, id, placement)
         flow_binding_event(st, id, 7, pos)
         if whole_binding { flow_binding_event(st, id, 3, pos) }
     }
@@ -4275,7 +4282,7 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
         report_error_at(st, origin, "E0205", "errdefer is not allowed in an Option-returning function")
     }
     let cleanup = flow_defer_start(st)
-    let native = on_error || read_state_cell(st.unwind_defers) != 0
+    let native = on_error || read_state_cell(st.cleanup_addressing) != 0
     let mode = read_state_cell(st.inline_mode)
     let mut previous = 0
     let perf_condition = read_state_cell(st.perf_lint_condition)
@@ -4654,6 +4661,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     }
     let base: i64 = var_count(st)
     let cleanup_base: i64 = flow_defer_count(st)
+    let string_loans = read_state_cell(st.string_loans)
     let depth: i64 = read_state_cell(st.scope_depth)
     write_state_cell(st.scope_depth, depth + 1)
     let mut tail: String = ""
@@ -4706,6 +4714,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     flow_scope_exit_for(st, cleanup_base, reason)
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     restore_vars(st, base)
+    write_state_cell(st.string_loans, string_loans)
     write_state_cell(st.scope_depth, depth)
     set_block_exit(st, exits)
     if str_eq(tail, "") {
@@ -4870,7 +4879,10 @@ fn parse_with(st: CompilerState) -> String {
                 let _custom_dst = ivec_push(arena_evacuation, evacuation_destination(ambient))
                 let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
                 body_island_memory = 0
-                body_ambient = manager_scope(st, source_raw)
+                // The callback adapter installed by wrap_custom_mem_scope
+                // is destroyed on block exit, even for a caller-owned manager.
+                // Its handle must not be retained by an escaping container.
+                body_ambient = read_state_cell(st.scope_depth) + 1
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
             }

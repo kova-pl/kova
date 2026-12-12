@@ -171,10 +171,17 @@ fn operand_index(order: i64, first: i64) -> i64 {
     return order
 }
 
+fn placement_temporary(st: CompilerState, ty: i64, value: String) -> String {
+    let origin = placement_origin(st, ty, value)
+    let temporary = temporary_value(st, ty, value)
+    remember_placement_origin(st, temporary, origin)
+    return temporary
+}
+
 fn open_slice_receiver(st: CompilerState, base_ty: i64, operands: i64) -> String {
     let base: String = svec_get(ivec_get(operands, 0), 0)
     if aggregate_kind(st, base_ty) == 20 { return base }
-    let receiver: String = temporary_value(st, base_ty, base)
+    let receiver: String = placement_temporary(st, base_ty, base)
     svec_set(ivec_get(operands, 0), 0, receiver)
     return receiver
 }
@@ -404,9 +411,44 @@ fn install_string_method_support(st: CompilerState) {
     collect_signatures(st, start, ivec_new())
 }
 
+// Like a .$place receiver, the source must stay addressable. Even a
+// by-value String parameter has its own inline bytes in this frame.
+fn string_bytes_place(st: CompilerState, pos: i64, receiver: String) -> String {
+    let binding = operand_binding(st, receiver, false)
+    if binding < 0 {
+        report_error_at(st, pos, "E0712", "as_bytes() requires a named String place")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut active = read_state_cell(st.receiver_loans)
+    while active != 0 {
+        if ivec_get(ivec_get(active, 1), 0) == binding {
+            report_error_at(st, pos, "E0712", "cannot borrow bytes of a mutably borrowed String")
+        }
+        active = ivec_get(active, 0)
+    }
+    let loan = ivec_new()
+    let _parent = ivec_push(loan, read_state_cell(st.string_loans))
+    let _owner = ivec_push(loan, binding)
+    write_state_cell(st.string_loans, loan)
+    let ty = slice_type(st, pos, scalar_type("u8"), false)
+    let args = svec_new()
+    let _source = svec_push(args, receiver)
+    let zero = hir_frontend_index_literal(st, 0)
+    let end = hir_frontend_length(st, "(SLICE_LEN " + receiver + ")", receiver)
+    let _start = svec_push(args, zero)
+    let _end = svec_push(args, end)
+    let range = "(SLICE_RANGE " + receiver + " " + zero + " " + end + ")"
+    let view = temporary_value(st, ty, hir_frontend_operand_form(st, range, ty, "SLICE_RANGE", args))
+    remember_placement_origin(st, view, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
+    set_last_ty(st, ty)
+    return view
+}
+
 fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
     let previous = read_state_cell(st.receiver_loans)
     if projection == 0 { return previous }
+    check_string_write(st, ivec_get(projection, 0), pos)
     let mut loan = previous
     while loan != 0 {
         verify_receiver_projections(st, ivec_get(loan, 1), projection, pos)
@@ -472,7 +514,8 @@ const PLACEMENT_PARAMETER: i64 = 3
 fn track_borrowed_parameter(st: CompilerState, pos: i64, ty: i64) {
     // The bundled implementations still use raw views behind their public
     // APIs. Distribution provenance is established by the loader.
-    if !bundled_effect_declaration(st, pos) && type_contains_slice_or_ref(st, ty) {
+    if !bundled_effect_declaration(st, pos) && type_reaches(st, ty, 3, 0) &&
+        type_contains_slice_or_ref(st, ty) {
         ivec_set(st.var_managers, var_count(st) - 1, PLACEMENT_PARAMETER)
     }
 }
@@ -748,6 +791,12 @@ fn placement_result_tail(value: String) -> String {
     return if start >= 0 && end > start { str_slice(value, start, end) } else { "" }
 }
 
+fn assign_placement_origin(st: CompilerState, pos: i64, binding: i64, origin: i64) {
+    check_placement_origin_escape(st, pos, origin, ivec_get(st.var_depths, binding))
+    let prior = ivec_get(st.var_managers, binding)
+    ivec_set(st.var_managers, binding, merge_placement_origins(prior, origin))
+}
+
 fn check_placement_origin_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
     check_arena_escape(st, pos, origin, destination, false)
 }
@@ -839,6 +888,25 @@ fn validate_pending_arena_escapes(st: CompilerState) {
     }
 }
 
+// Caller-owned slice results take the union of the argument origins at
+// each call (placement_origin). References and mutable slices retain the
+// separate ownership rules, including when nested in a record.
+fn input_slice_result(st: CompilerState, ty: i64, depth: i64) -> bool {
+    if depth >= 128 { return false }
+    if aggregate_kind(st, ty) == AGG_SLICE { return !slice_is_mutable(st, ty) }
+    if aggregate_kind(st, ty) != AGG_STRUCT { return false }
+    let fields = member_types(st, ty)
+    let mut found = false
+    for i in 0..ivec_len(fields) {
+        let field = ivec_get(fields, i)
+        if type_contains_slice_or_ref(st, field) {
+            if !input_slice_result(st, field, depth + 1) { return false }
+            found = true
+        }
+    }
+    return found
+}
+
 fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
     // Scoped callback borrows retain the lexical escape diagnostic. Ordinary
     // caller-owned parameter borrows below still use the C8 return diagnostic.
@@ -847,6 +915,11 @@ fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
         return
     }
     let ordinary = unconditional_placement(origin)
+    if ordinary == PLACEMENT_PARAMETER && input_slice_result(st, ty, 0) {
+        // Conditional arena origins must still be discharged.
+        check_placement_origin_escape(st, pos, origin, 0)
+        return
+    }
     let arena = ordinary % 4 == PLACEMENT_ARENA
     let retained = if arena && aggregate_kind(st, ty) == AGG_REF { pointee_type(st, ty) } else { ty }
     if ordinary != 0 && (!arena || placement_scope_depth(ordinary) > 0) && type_contains_slice_or_ref(st, retained) {

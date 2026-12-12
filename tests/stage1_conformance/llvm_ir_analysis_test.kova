@@ -102,7 +102,15 @@ fn analysis_manager_flow() {
     let ret_evacuated = analysis_node(m, LiaNode {
         kind: .Return, a: analysis_node(m, LiaNode { kind: .Evacuate, a: local_ref, ty: 1 }),
     })
-    let body = analysis_ids(m.ids, [manager, local, outer, loop, ret, ret_evacuated])
+    // The same evacuation nested two levels deep still returns a reference
+    // owned by the outer local arena. It cannot be returned to the caller.
+    let copy = analysis_node(m, LiaNode { kind: .Evacuate, a: local_ref, ty: 1 })
+    let inner_block = analysis_node(m, LiaNode { kind: .Block, a: copy })
+    let inner = analysis_node(m, LiaNode { kind: .With, b: manager_ref, c: inner_block })
+    let outer_block = analysis_node(m, LiaNode { kind: .Block, a: inner })
+    let scoped = analysis_node(m, LiaNode { kind: .With, b: manager_ref, c: outer_block })
+    let nested_ret = analysis_node(m, LiaNode { kind: .Return, a: scoped })
+    let body = analysis_ids(m.ids, [manager, local, outer, loop, ret, ret_evacuated, nested_ret])
     m.functions.push(LiaFunction { name: "main", package_name: "example", body: body, return_type: 1 })
 
     let policy = Vec[String].new()
@@ -113,7 +121,8 @@ fn analysis_manager_flow() {
     let edge = result.edges.index_get(0)
     assert_msg(edge.holder_role == "Global" && edge.target_role == "Request" && !edge.is_unknown, "policy roles")
     assert_msg(edge.assignment_chain == "new(request) -> allocate() -> local -> outer.child", "interprocedural assignment chain")
-    assert_eq(result.diagnostics.len(), 2)
+    assert_eq(result.diagnostics.len(), 3)
+    assert_eq(result.diagnostics.index_get(2).code, "E0240")
     let violation = result.diagnostics.index_get(0)
     assert_msg(violation.code == "E0241" && violation.span.offset == 10 && violation.span.length == 10, "store diagnostic span")
     assert_msg(result.diagnostics.index_get(1).code == "E0240", "local arena return after loop join")
@@ -121,7 +130,36 @@ fn analysis_manager_flow() {
     assert_msg(lia_mgr_graph_mermaid(result.edges) == "graph TD\n  Global -->|main.child| Request\n", "Mermaid")
     assert_msg(lia_mgr_graph_json(result.edges) ==
         "{\"edges\":[{\"from\":\"Global\",\"to\":\"Request\",\"fn\":\"main\",\"field\":\"child\",\"kind\":\"may-hold\",\"chain\":\"new(request) -> allocate() -> local -> outer.child\"}]}\n", "JSON")
-    assert_msg(lia_dump_ir(m) == "module <anon>\nfn allocate(owner: ArenaMgr) -> ref Node { /* 1 stmts */ }\nfn main() -> ref Node { /* 6 stmts */ }\n", "IR dump")
+    assert_msg(lia_dump_ir(m) == "module <anon>\nfn allocate(owner: ArenaMgr) -> ref Node { /* 1 stmts */ }\nfn main() -> ref Node { /* 7 stmts */ }\n", "IR dump")
+}
+
+fn analysis_ancestor_store() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(LiaType { kind: .Manager, display: "ArenaMgr", mangled: "ArenaMgr" })
+    m.types.push(LiaType { kind: .Ref, display: "ref Node", mangled: "ref:Node" })
+    let create = analysis_node(m, LiaNode { kind: .Call, name: "std.mem.ArenaMgr__create", ty: 0 })
+    let manager = analysis_node(m, LiaNode { kind: .Let, name: "request", a: create })
+    let owner = analysis_var(m, "request")
+    let alloc = analysis_node(m, LiaNode { kind: .New, ty: 1 })
+    let holder = analysis_node(m, LiaNode { kind: .Let, name: "holder", a: alloc })
+    let field = analysis_node(m, LiaNode { kind: .Field, name: "child", a: analysis_var(m, "holder") })
+    let child = analysis_node(m, LiaNode { kind: .New, ty: 1 })
+    let store = analysis_node(m, LiaNode { kind: .Assign, a: field, b: child })
+    let c = analysis_node(m, LiaNode { kind: .Block, items: analysis_ids(m.ids, [store]) })
+    let inner = analysis_node(m, LiaNode { kind: .With, b: owner, c: c })
+    let b = analysis_node(m, LiaNode { kind: .Block, a: inner })
+    let middle = analysis_node(m, LiaNode { kind: .With, b: owner, c: b })
+    let a = analysis_node(m, LiaNode { kind: .Block, items: analysis_ids(m.ids, [holder]), a: middle })
+    let outer = analysis_node(m, LiaNode { kind: .With, b: owner, c: a })
+    let body = analysis_ids(m.ids, [manager, analysis_node(m, LiaNode { kind: .Let, name: "done", a: outer })])
+    m.functions.push(LiaFunction { name: "main", body: body })
+    let policy = Vec[String].new()
+    defer policy.destroy()
+    let result = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(result)
+    assert_eq(result.diagnostics.len(), 1)
+    assert_eq(result.diagnostics.index_get(0).code, "E0241")
 }
 
 fn analysis_context() {
@@ -307,6 +345,7 @@ fn analysis_backend_hints() {
 fn main() -> i32 {
     analysis_last_uses()
     analysis_manager_flow()
+    analysis_ancestor_store()
     analysis_context()
     analysis_cfg()
     analysis_backend_hints()

@@ -9,6 +9,7 @@ import state
 import annotations
 import annotation_effects
 import const_generics
+import target_layout
 import dyn_traits
 import kinds
 import hir_frontend
@@ -196,6 +197,32 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     if trait_ty >= 0 {
         let slot = find_member_name(trait_assoc_names(st, trait_ty), name)
         if slot >= 0 { return resolve_associated_slot(st, pos, trait_ty, slot) }
+    }
+    if name == "MaybeUninit" && peek_kind(st) == TOK_LBRACKET {
+        advance(st)
+        let inner = parse_type(st)
+        let _close = expect_kind(st, TOK_RBRACKET, "`]` after MaybeUninit element")
+        if inner < 0 { return -1 }
+        if inner == TY_VOID {
+            report_error_at(st, pos, "E0202", "MaybeUninit requires a storage type")
+            return -1
+        }
+        let size = meta_layout_metric(st, pos, inner, 0)
+        if size < 0 { return -1 }
+        let alignment = meta_layout_metric(st, pos, inner, 1)
+        if alignment < 1 { return -1 }
+        let bytes = fixed_array_type(st, pos, size, scalar_type("u8"))
+        if bytes < 0 { return -1 }
+        let parts = ivec_new()
+        let _inner = ivec_push(parts, inner)
+        let _bytes = ivec_push(parts, bytes)
+        let _alignment = ivec_push(parts, alignment)
+        let before = ivec_len(aggregate_table(st))
+        let slot = intern_type(st, pos, AGG_MAYBE_UNINIT, parts)
+        if ivec_len(aggregate_table(st)) > before {
+            let _decl = svec_push(st.closure_structs, maybe_uninit_declaration(st, slot))
+        }
+        return slot
     }
     if str_eq(name, "Option") || str_eq(name, "Result") {
         if !consume_kind(st, TOK_LBRACKET) || peek_kind(st) == TOK_RBRACKET {

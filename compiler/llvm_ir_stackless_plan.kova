@@ -143,7 +143,14 @@ fn lis_plan_root(functions: Vec[LisFunction], plan: LisPlan, root: i64, required
         let index = queue.index_get(at)
         at += 1
         let fnc = functions.index_get(index)
-        if fnc.variadic && (index == root || plan.effects.may.index_get(index)) {
+        // coro.destroy currently frees the frame without replaying its
+        // cleanup stack. Reject required polls and let optional roots stay
+        // stackful until destruction can drain these frames.
+        let suspended = index == root || plan.effects.may.index_get(index)
+        if suspended && contains(fnc.attrs, "keel.has_defer") {
+            return Err("deferred cleanup in `" + fnc.name + "` requires stackful fallback")
+        }
+        if fnc.variadic && suspended {
             return Err("vararg function `" + fnc.name + "` cannot be lowered")
         }
         for b in 0..fnc.blocks.len() {
@@ -155,7 +162,7 @@ fn lis_plan_root(functions: Vec[LisFunction], plan: LisPlan, root: i64, required
                 }
                 let name = call.callee
                 if name == "" { return Err("indirect call in `" + fnc.name + "` has unknown suspension") }
-                if lis_unsupported(name, wasm) {
+                if (suspended && name == "keel_cleanup_push") || lis_unsupported(name, wasm) {
                     return Err("blocking callee `" + name + "` requires stackful fallback")
                 }
                 let child = plan.effects.ids.get(name) ?? -1

@@ -451,6 +451,10 @@ fn valid_layout_alignment(st: CompilerState, start: i64, end: i64) -> bool {
     return alignment >= 1 && alignment <= 4096 && (alignment & (alignment - 1)) == 0
 }
 
+fn enum_repr_mode(mode: String) -> bool {
+    return mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32"
+}
+
 fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
     let alignment = annotation_argument_named(st, args, "align")
     let count = ivec_len(args)
@@ -458,7 +462,7 @@ fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
     let mut representation: i64 = 0
     if count == 2 {
         let other = if ivec_get(args, 0) == alignment { ivec_get(args, 1) } else { ivec_get(args, 0) }
-        if ivec_get(other, 0) >= 0 || annotation_mode(st, other) != "c" { return }
+        if ivec_get(other, 0) >= 0 || !enum_repr_mode(annotation_mode(st, other)) { return }
         representation = layout_annotation_record(ivec_get(entry, 0), other, "repr")
     }
     // The declaration index retains the first read of a prefix. Store the
@@ -473,18 +477,18 @@ fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 
     if target == "struct" {
         if mode == "c" { return 1 }
         if mode == "packed" || mode == "transparent" { return 0 }
-    } else if target == "enum" &&
-        (mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32") {
+    } else if target == "enum" && enum_repr_mode(mode) {
         return 0
     }
 
     if ivec_len(entry) > 4 {
         let representation = ivec_get(entry, 5)
-        if target == "struct" || (target == "field" && representation == 0) {
+        let record = target == "struct" && (representation == 0 || annotation_mode(st, representation) == "c")
+        if record || (target == "enum" && representation != 0) || (target == "field" && representation == 0) {
             let align = ivec_get(entry, 4)
             let start = ivec_get(align, 1)
             if ivec_get(st.tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
-                return if representation == 0 { 0 } else { 1 }
+                return if record && representation != 0 { 1 } else { 0 }
             }
             report_error_at(st, start, "E0815", "alignment must be a power of two in 1..4096")
             return 0

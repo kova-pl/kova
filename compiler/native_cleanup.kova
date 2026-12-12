@@ -83,7 +83,10 @@ fn cleanup_field(word: i64) -> String {
 }
 
 fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
-    if read_state_cell(st.unwind_defers) == 0 || ivec_get(st.tok_kinds, start) != TOK_LBRACE { return 0 }
+    if ivec_get(st.tok_kinds, start) != TOK_LBRACE { return 0 }
+    // An isolate can trap through callees. An errdefer alone only needs
+    // the unwind chain in its own body, including earlier ordinary defers.
+    let trap = read_state_cell(st.unwind_defers) != 0
     let mut pos = start + 1
     let mut depth = 1
     while depth > 0 {
@@ -93,7 +96,7 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
         if kind == TOK_RBRACE { depth -= 1 }
         if kind == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "defer") || str_eq(word, "errdefer") { return 1 }
+            if (trap && str_eq(word, "defer")) || str_eq(word, "errdefer") { return 1 }
         }
         pos += 1
     }
@@ -364,8 +367,7 @@ fn enable_unwind_defers(st: CompilerState) {
     while pos < ivec_len(st.tok_kinds) {
         if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "errdefer") ||
-                isolate_call_prefix(st, pos) > 0 ||
+            if isolate_call_prefix(st, pos) > 0 ||
                 (str_eq(word, "with") && ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN &&
                  str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON) {
                 write_state_cell(st.unwind_defers, 1)

@@ -531,6 +531,24 @@ fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool) -> bool {
     return aggregate_kind(st, ty) != AGG_ARRAY && c_layout_type(st, ty, allow_void, true, 0)
 }
 
+// A fixed discriminant is the entire representation only for fieldless enums.
+fn c_discriminant_bytes(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_ENUM { return 0 }
+    let repr = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "repr")
+    if repr == 0 { return 0 }
+    let mode = annotation_mode(st, repr)
+    if mode != "c" && mode != "u8" && mode != "u16" && mode != "u32" && mode != "u64" { return 0 }
+    let variants = member_types(st, ty)
+    for i in 0..ivec_len(variants) {
+        if ivec_len(ivec_get(variants, i)) != 0 { return 0 }
+    }
+    if ivec_len(variants) == 0 { return 0 }
+    if mode == "u8" { return 1 }
+    if mode == "u16" { return 2 }
+    if mode == "u64" { return 8 }
+    return 4
+}
+
 fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, direct: bool, depth: i64) -> bool {
     if ty < 0 || depth > MAX_C_LAYOUT_DEPTH { return false }
     if ty == TY_VOID { return allow_void }
@@ -544,6 +562,7 @@ fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, direct: bool, dep
         return depth != 0 || !direct || aggregate_kind(st, element) != AGG_C_STRUCT ||
             c_layout_type(st, element, false, false, depth + 1)
     }
+    if c_discriminant_bytes(st, ty) > 0 { return true }
     if (is_integer_type(ty) && configured_integer_bit_width(st, ty) <= 64) || is_float_type(ty) ||
         ty == TY_CHAR || ty == TY_BOOL { return true }
     if c_function_pointer(st, ty) {
