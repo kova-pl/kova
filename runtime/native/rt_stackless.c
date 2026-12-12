@@ -8,6 +8,7 @@
 
 #if !defined(__wasm__)
 #include "rt_causal_internal.h"
+#include "rt_sched_park.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "task_envelope.h"
@@ -31,14 +32,12 @@ struct sl_wait_target {
 
 struct keel_sl_sched {
     keel_os_mutex_t lock;
-    keel_os_cond_t cond;
+    kova_sched_park_t park;
     keel_sl_task_t* ready_head;
     keel_sl_task_t* ready_tail;
     keel_sl_task_t* wait_head;
     keel_sl_task_t* wait_tail;
-    keel_sl_task_t** timers;
-    size_t timer_len;
-    size_t timer_cap;
+    keel_deadline_queue_t timers;
     size_t active;
     size_t spawned;
     size_t completed;
@@ -50,6 +49,7 @@ struct keel_sl_sched {
 };
 
 struct keel_sl_task {
+    keel_timer_node_t timer;
     keel_sl_sched_t* sched;
     keel_sl_entry_fn_t entry;
     void* arg;
@@ -61,7 +61,6 @@ struct keel_sl_task {
     keel_task_local_t* task_local;
     keel_exec_rec_t* carrier;
     uint64_t sleep_deadline;
-    uint64_t wake_ns;
     int64_t last_status;
     int32_t state;
     int rearm_ready;
@@ -327,77 +326,17 @@ static void sl_unlock(keel_sl_sched_t* sched) {
 }
 
 static void sl_signal(keel_sl_sched_t* sched) {
-    keel_os_cond_broadcast(&sched->cond);
+    kova_sched_park_publish(&sched->park, SIZE_MAX);
 }
 
 static void sl_wait_until(keel_sl_sched_t* sched, uint64_t deadline_ns) {
-    if (deadline_ns) {
-        const uint64_t now = keel_monotonic_now_ns();
-        if (deadline_ns <= now) return;
-        // Bound each OS wait to a signed 32-bit millisecond timeout.
-        const uint64_t max_wait_ns = (uint64_t)INT32_MAX * UINT64_C(1000000);
-        if (deadline_ns - now > max_wait_ns) deadline_ns = now + max_wait_ns;
-    }
-    keel_os_cond_wait(&sched->cond, &sched->lock, deadline_ns);
-}
-
-static void heap_swap(keel_sl_sched_t* sched, size_t a, size_t b) {
-    keel_sl_task_t* left = sched->timers[a];
-    keel_sl_task_t* right = sched->timers[b];
-    sched->timers[a] = right;
-    sched->timers[b] = left;
-}
-
-static void heap_sift_up(keel_sl_sched_t* sched, size_t index) {
-    while (index > 0) {
-        size_t parent = (index - 1u) / 2u;
-        if (sched->timers[parent]->wake_ns <= sched->timers[index]->wake_ns) break;
-        heap_swap(sched, parent, index);
-        index = parent;
-    }
-}
-
-static void heap_sift_down(keel_sl_sched_t* sched, size_t index) {
-    for (;;) {
-        size_t left = index * 2u + 1u;
-        size_t right = left + 1u;
-        size_t smallest = index;
-        if (left < sched->timer_len &&
-            sched->timers[left]->wake_ns < sched->timers[smallest]->wake_ns) {
-            smallest = left;
-        }
-        if (right < sched->timer_len &&
-            sched->timers[right]->wake_ns < sched->timers[smallest]->wake_ns) {
-            smallest = right;
-        }
-        if (smallest == index) break;
-        heap_swap(sched, index, smallest);
-        index = smallest;
-    }
-}
-
-static void timer_push(keel_sl_sched_t* sched, keel_sl_task_t* task) {
-    if (sched->timer_len == sched->timer_cap) {
-        size_t next_cap = sched->timer_cap ? sched->timer_cap * 2u : 64u;
-        keel_sl_task_t** next = (keel_sl_task_t**)realloc(sched->timers, next_cap * sizeof(*next));
-        if (!next) keel_rt_fatal_trap("stackless timer table allocation failed");
-        sched->timers = next;
-        sched->timer_cap = next_cap;
-    }
-    size_t index = sched->timer_len++;
-    sched->timers[index] = task;
-    heap_sift_up(sched, index);
-}
-
-static keel_sl_task_t* timer_pop(keel_sl_sched_t* sched) {
-    if (sched->timer_len == 0) return NULL;
-    keel_sl_task_t* task = sched->timers[0];
-    size_t last = --sched->timer_len;
-    if (last > 0) {
-        sched->timers[0] = sched->timers[last];
-        heap_sift_down(sched, 0);
-    }
-    return task;
+    /* Producers hold the same gate, so the epoch can be captured after
+     * checking the ready list and before releasing the gate. */
+    uint32_t epoch = kova_sched_park_begin(&sched->park);
+    sl_unlock(sched);
+    kova_sched_park_wait(&sched->park, epoch, deadline_ns);
+    kova_sched_park_end(&sched->park);
+    sl_lock(sched);
 }
 
 static void ready_push(keel_sl_sched_t* sched, keel_sl_task_t* task) {
@@ -479,14 +418,11 @@ static void sl_wait_op_reset(keel_sl_task_t* task) {
 }
 
 static void move_due_timers(keel_sl_sched_t* sched, uint64_t now) {
-    while (sched->timer_len > 0 && sched->timers[0]->wake_ns <= now) {
-        keel_sl_task_t* task = timer_pop(sched);
-        if (task && task->state == KEEL_SL_PARKED) ready_push(sched, task);
+    keel_timer_node_t* node;
+    while ((node = kova_timer_pop(&sched->timers, now))) {
+        keel_sl_task_t* task = (keel_sl_task_t*)node;
+        if (task->state == KEEL_SL_PARKED) ready_push(sched, task);
     }
-}
-
-static uint64_t next_timer_deadline(keel_sl_sched_t* sched) {
-    return sched->timer_len ? sched->timers[0]->wake_ns : 0;
 }
 
 static void task_release(keel_sl_task_t* task) {
@@ -553,7 +489,7 @@ static void task_run(keel_sl_task_t* task) {
     } else if (task->parked) {
         task->parked = 0;
         task->state = KEEL_SL_PARKED;
-        timer_push(sched, task);
+        kova_timer_insert(&sched->timers, &task->timer, task->sleep_deadline);
     } else {
         /* Defensive: an updated lowering that suspends without arming must
          * not strand the task forever. */
@@ -570,7 +506,7 @@ static void sl_worker_main(void* arg) {
         sl_lock(sched);
         move_due_timers(sched, keel_monotonic_now_ns());
         while (!sched->ready_head && !sched->shutting_down) {
-            sl_wait_until(sched, next_timer_deadline(sched));
+            sl_wait_until(sched, kova_timer_next(&sched->timers));
             move_due_timers(sched, keel_monotonic_now_ns());
         }
         keel_sl_task_t* task = ready_pop(sched);
@@ -588,11 +524,8 @@ static keel_sl_sched_t* sched_create_common(size_t max_tasks, bool local) {
         free(sched);
         return NULL;
     }
-    if (!keel_os_cond_init(&sched->cond)) {
-        keel_os_mutex_destroy(&sched->lock);
-        free(sched);
-        return NULL;
-    }
+    atomic_init(&sched->park.epoch, 0);
+    atomic_init(&sched->park.sleepers, 0);
     sched->max_tasks = max_tasks;
     sched->local = local;
     return sched;
@@ -655,7 +588,7 @@ void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
         sl_lock(sched);
         keel_sl_task_t* task = sched->wait_head;
         if (!task) task = ready_pop(sched);
-        if (!task) task = timer_pop(sched);
+        if (!task) task = (keel_sl_task_t*)kova_timer_pop(&sched->timers, UINT64_MAX);
         if (!task) {
             sl_unlock(sched);
             break;
@@ -667,8 +600,6 @@ void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
         sl_unlock(sched);
         task_destroy_idle(sched, task, wait_armed);
     }
-    free(sched->timers);
-    keel_os_cond_destroy(&sched->cond);
     keel_os_mutex_destroy(&sched->lock);
     free(sched);
 }
@@ -726,7 +657,7 @@ int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline_ns) {
                 task_run(task);
                 continue;
             }
-            uint64_t wake = next_timer_deadline(sched);
+            uint64_t wake = kova_timer_next(&sched->timers);
             if (deadline && (!wake || deadline < wake)) wake = deadline;
             sl_wait_until(sched, wake);
             sl_unlock(sched);
@@ -845,7 +776,6 @@ int32_t keel_sl_sleep_arm(int64_t ns) {
         const uint64_t duration = (uint64_t)ns;
         task->sleep_deadline = duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
     }
-    task->wake_ns = task->sleep_deadline;
     task->parked = 1;
     sl_record_suspend();
     return 0;
