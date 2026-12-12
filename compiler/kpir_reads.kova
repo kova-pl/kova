@@ -1,0 +1,53 @@
+package kova_stage1
+
+import state
+import target_layout
+import comptime_eval
+import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest}
+import stage1.pir.pir_model.{PirDigest}
+import std.collections.{HashMap, HashSet, Vec}
+
+struct KpirReadCapture {
+    rows: Vec[KpirDeclarationRead],
+    seen: HashSet[String],
+    digests: HashMap[String, PirDigest],
+}
+
+fn kpir_capture_read(st: CompilerState, declaration: String, fingerprint: fn() -> String) {
+    let Some(capture) = st.kpir_read_capture else { return }
+    let symbol = st.kpir_read_function
+    if symbol == "" || !capture.seen.insert(symbol + "\n" + declaration) { return }
+    let digest = if let Some(saved) = capture.digests.get(declaration) { saved } else {
+        let computed = kpir_declaration_digest(fingerprint()) catch { return }
+        let _saved = capture.digests.insert(declaration, computed)
+        computed
+    }
+    capture.rows.push(KpirDeclarationRead { function: symbol, declaration: declaration, digest: digest })
+}
+
+fn kpir_capture_constant(st: CompilerState, entry: i64) {
+    if st.kpir_read_function == "" || entry == 0 || ivec_get(entry, 4) != 2 { return }
+    let pos = ivec_get(entry, 0)
+    let declaration = "const " + package_symbol(package_name(st, pos), token_text(st, pos))
+    kpir_capture_read(st, declaration, || {
+        let mut values = st
+        // Computing a fingerprint must not create additional read edges.
+        values.kpir_read_function = ""
+        let value = comptime_load(values, ivec_get(entry, 5))
+        return comptime_kir_value(values, pos, value.ty, value, 0)
+    })
+}
+
+fn kpir_capture_layout(st: CompilerState, root: i64) {
+    if st.kpir_read_function == "" || root < first_aggregate_type() { return }
+    let kind = aggregate_kind(st, root)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return }
+    let declaration = "layout " + aggregate_name(st, root)
+    kpir_capture_read(st, declaration, || {
+        let mut types_st = st
+        types_st.kpir_read_function = ""
+        let types = ivec_new()
+        collect_layout_types(types_st, sym_index_new(), types, root)
+        return target_layout_open(types_st, types).declarations
+    })
+}

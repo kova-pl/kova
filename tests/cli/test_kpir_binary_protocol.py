@@ -231,7 +231,7 @@ class KpirBinaryProtocol(unittest.TestCase):
         padding = content_offset + len(content)
         cases = (
             ("magic", 0, b"X", False, 10),
-            ("version", 4, b"\x02", False, 11),
+            ("version", 4, b"\xff", False, 11),
             ("size", 8, b"\0" * 8, False, 12),
             ("reserved", 28, b"\x01", False, 12),
             ("unaligned section", 72, struct.pack("<Q", pod_offset + 1), True, 12),

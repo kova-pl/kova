@@ -111,6 +111,17 @@ pub struct PirPod {
     pub body_blake3: PirDigest,
 }
 
+// A declaration read identifies its consuming pod and the stable declaration
+// identity in content. The digest covers the declaration's semantic value.
+@repr(.c)
+pub struct PirDeclRead {
+    pub pod: u32,
+    pub start: u32,
+    pub len: u32,
+    pub reserved: u32 = 0,
+    pub digest: PirDigest,
+}
+
 // Typed access to the contiguous pools owned by PirModule.
 pub struct PirPools {
     pub pods: Vec[PirPod],
@@ -122,6 +133,7 @@ pub struct PirPools {
     pub extra_u32_pool: Vec[u32],
     pub files: Vec[PirFile],
     pub content: Bytes,
+    pub decl_reads: Vec[PirDeclRead],
 }
 
 pub struct PirRows[T] {
@@ -159,6 +171,7 @@ pub struct PirReadPools {
     pub extra_u32_pool: PirRows[u32],
     pub files: PirRows[PirFile],
     pub content: PirContent,
+    pub decl_reads: PirRows[PirDeclRead],
 }
 
 // A fixed-width owner handle. Copies alias the pools; destroy once, after
@@ -268,13 +281,13 @@ fn pir_digest_rows[T](mut hash: Xxh3State, scratch: Bytes, rows: Vec[T]) -> Xxh3
 fn pir_pool_digest(pools: PirPools) -> Result[Xxh3Hash128, PirError] {
     let scratch = Bytes.with_capacity(4096) catch { return Err(PirError.OutOfMemory) }
     defer scratch.destroy()
-    let counts: [9]i64 = [
+    let counts: [10]i64 = [
         pools.pods.len(), pools.insts.len(), pools.operands.len(), pools.spans.len(),
-        pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(), pools.files.len(), pools.content.len(),
+        pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(), pools.files.len(), pools.content.len(), pools.decl_reads.len(),
     ]
     let address = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
-    unsafe { ptr_store[[9]i64](address, 0, counts) }
-    scratch.set_len(sizeof[[9]i64]())
+    unsafe { ptr_store[[10]i64](address, 0, counts) }
+    scratch.set_len(sizeof[[10]i64]())
     let mut hash = Xxh3State.new()
     hash.update(ByteString.from_bytes(scratch))
     hash = pir_digest_rows(hash, scratch, pools.pods)
@@ -285,6 +298,7 @@ fn pir_pool_digest(pools: PirPools) -> Result[Xxh3Hash128, PirError] {
     hash = pir_digest_rows(hash, scratch, pools.scopes)
     hash = pir_digest_rows(hash, scratch, pools.extra_u32_pool)
     hash = pir_digest_rows(hash, scratch, pools.files)
+    hash = pir_digest_rows(hash, scratch, pools.decl_reads)
     hash.update(ByteString.from_bytes(pools.content))
     return Ok(hash.digest128())
 }
@@ -364,6 +378,19 @@ fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
         content.destroy()
         return Err(PirError.OutOfMemory)
     }
+    let decl_reads = Vec[PirDeclRead].try_with_capacity(0) catch {
+        files.destroy()
+        extra_u32_pool.destroy()
+        scopes.destroy()
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
     let pools = PirPools {
         pods: pods,
         insts: insts,
@@ -374,6 +401,7 @@ fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
         extra_u32_pool: extra_u32_pool,
         files: files,
         content: content,
+        decl_reads: decl_reads,
     }
     unsafe { ptr_store[PirStorage](storage, 0, PirStorage { pools: pools, ir_arena: arena }) }
     return Ok(PirModule { storage: storage })
@@ -391,6 +419,7 @@ impl PirPools {
             extra_u32_pool: PirRows[u32] { rows: self.extra_u32_pool },
             files: PirRows[PirFile] { rows: self.files },
             content: PirContent { bytes: self.content },
+            decl_reads: PirRows[PirDeclRead] { rows: self.decl_reads },
         }
     }
 
@@ -413,6 +442,8 @@ impl PirPools {
         extra_u32_pool.destroy()
         files.destroy()
         content.destroy()
+        let decl_reads = self.decl_reads
+        decl_reads.destroy()
     }
 }
 
