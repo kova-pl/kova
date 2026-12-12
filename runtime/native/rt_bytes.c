@@ -21,7 +21,6 @@ typedef struct {
 static bytes_t* bytes(int64_t handle) {
     return (bytes_t*)(intptr_t)handle;
 }
-
 static size_t byte_limit(void) {
     return SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX;
 }
@@ -29,15 +28,16 @@ static size_t byte_limit(void) {
 static void* scoped_arena(void) {
     return keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
 }
-
 static int64_t bytes_create(int64_t capacity, void* arena) {
     if (capacity < 0 || (uint64_t)capacity > byte_limit()) return 0;
-    bytes_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
+    size_t offset = (sizeof(bytes_t) + 15) & ~(size_t)15;
+    if (arena && (size_t)capacity > byte_limit() - offset) return 0;
+    bytes_t* buffer = arena ? keel_mem_scoped_alloc(arena, capacity ? offset + (size_t)capacity : sizeof(*buffer), 16)
                             : keel_rt_audit_malloc(sizeof(*buffer));
     if (!buffer) return 0;
     *buffer = (bytes_t){.owner_arena = arena, .arena_backed = arena != NULL};
     if (capacity != 0) {
-        buffer->ptr = arena ? keel_mem_scoped_alloc(arena, (size_t)capacity, 16)
+        buffer->ptr = arena ? (char*)buffer + offset
                             : keel_rt_audit_malloc((size_t)capacity);
         if (!buffer->ptr) {
             if (!arena) keel_rt_audit_free(buffer, sizeof(*buffer));

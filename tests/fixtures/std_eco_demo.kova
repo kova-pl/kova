@@ -154,17 +154,30 @@ fn test_tcp(host: String) -> Result[void, NetErr] {
     defer outgoing.destroy()
     assert_eq(try client.send_bytes(outgoing), outgoing.len())
     // Exhaust the receive allocation, then verify the queued data is intact.
-    let tiny = ArenaMgr.create(16)
+    let tiny = ArenaMgr.create(256)
     defer tiny.destroy()
-    let exhausted = with (mem: tiny) {
-        match server.recv_bytes(4096) {
-            Err(NetErr.OutOfMemory) => true,
-            _ => false,
+    let before = tiny.used()
+    let mut attempts = 0
+    while attempts < 10 {
+        let exhausted = with (mem: tiny) {
+            match server.recv_bytes(4096) {
+                Err(NetErr.OutOfMemory) => true,
+                _ => false,
+            }
+        }
+        require(exhausted && tiny.used() == before, "TCP failed receive must not consume arena capacity")
+        attempts += 1
+    }
+    let retried = with (mem: tiny) {
+        match server.recv_bytes(1) {
+            Ok(chunk) => { let valid = chunk.len() == 1 && chunk.at(0) == Some(0.truncate[u8]()); chunk.destroy(); valid },
+            Err(_) => false,
         }
     }
-    require(exhausted, "TCP recv_bytes must preserve OutOfMemory")
+    require(retried, "TCP same-arena receive retry")
     let incoming = Bytes.create() catch { return Err(NetErr.IoFailed) }
     defer incoming.destroy()
+    incoming.push_byte(0) catch { return Err(NetErr.IoFailed) }
     while incoming.len() < outgoing.len() {
         let chunk = try server.recv_bytes(outgoing.len())
         defer chunk.destroy()
@@ -250,18 +263,27 @@ fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr]
     defer data.destroy()
     assert_eq(try stream.send_bytes(data), data.len())
     // Exhaust the receive allocation, then verify the queued data is intact.
-    let tiny = ArenaMgr.create(16)
+    let tiny = ArenaMgr.create(256)
     defer tiny.destroy()
-    let exhausted = with (mem: tiny) {
-        match stream.recv_bytes(4096) {
-            Err(TlsErr.OutOfMemory) => true,
-            _ => false,
+    let before = tiny.used()
+    let mut attempts = 0
+    while attempts < 10 {
+        let exhausted = with (mem: tiny) {
+            match stream.recv_bytes(4096) {
+                Err(TlsErr.OutOfMemory) => true,
+                _ => false,
+            }
+        }
+        require(exhausted && tiny.used() == before, "TLS failed receive must not consume arena capacity")
+        attempts += 1
+    }
+    let retried = with (mem: tiny) {
+        match stream.recv_bytes(2) {
+            Ok(echo) => { let valid = (echo.to_str() catch { "" }) == "ok"; echo.destroy(); valid },
+            Err(_) => false,
         }
     }
-    require(exhausted, "TLS recv_bytes must preserve OutOfMemory")
-    let echo = try stream.recv_bytes(2)
-    defer echo.destroy()
-    require((echo.to_str() catch { return Err(TlsErr.IoFailed) }) == "ok", "TLS client reply")
+    require(retried, "TLS same-arena receive retry")
     return Ok(void)
 }
 
