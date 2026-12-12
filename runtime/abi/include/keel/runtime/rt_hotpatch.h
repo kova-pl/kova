@@ -105,6 +105,9 @@ uint32_t keel_hp_pin_slot_scc(keel_dev_ctx_t *ctx, uint32_t slot_idx);
 int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id);
 uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx);
 #if defined(__linux__) && defined(__x86_64__)
+struct keel_cleanup_node;
+void keel_hp_direct_push_reader(struct keel_cleanup_node *node, keel_hp_direct_slot_t *slot);
+void keel_hp_direct_pop_reader(struct keel_cleanup_node *node);
 void keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t index,
                           const keel_hp_export_sym_t *exports);
 void keel_hp_direct_stop(void);

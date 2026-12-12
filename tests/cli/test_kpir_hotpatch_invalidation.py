@@ -29,21 +29,58 @@ int main(int argc, char **argv) {
 }
 """
 
-# Cross-link the emitted ELF object with the Linux hotpatch runtime. The
-# compiler's native linker uses the host object format and runtime archive.
+# Supply the unmanaged thread context for the cross-linked compact runtime.
+# The cleanup stack, isolate boundary and register restoration are real.
 HOTPATCH_CROSS_BOOT = """
-void keel_rt_set_args(int argc, char **argv) { (void)argc; (void)argv; }
-void keel_rt_domain_boot(void) {}
-void keel_rt_domain_shutdown(void) {}
+#include "keel/runtime/rt_internal.h"
+#include <stdlib.h>
+#include <time.h>
+
+void __wrap_keel_rt_domain_boot(void) {}
+void __wrap_keel_rt_domain_shutdown(void) {}
+keel_context_frame_t *keel_current_frame(void) { static keel_context_frame_t frame; return &frame; }
+keel_exec_rec_t *keel_carrier_bound(void) { return NULL; }
+keel_cleanup_node_t **keel_carrier_cleanup_slot(keel_exec_rec_t *rec) { (void)rec; abort(); }
+keel_scope_stacks_t *keel_carrier_scopes(keel_exec_rec_t *rec) { (void)rec; abort(); }
+keel_isolation_state_t *keel_carrier_isolation(keel_exec_rec_t *rec) { (void)rec; abort(); }
+keel_cancel_shield_state_t keel_task_shield_state(void) { return (keel_cancel_shield_state_t){0}; }
+void keel_task_restore_shield(keel_cancel_shield_state_t state) { (void)state; }
+void keel_carrier_copy_stack_bounds(keel_machine_ctx_t *stack) { (void)stack; }
+keel_os_thread_id_t keel_os_thread_id(void) { return pthread_self(); }
+uint64_t keel_monotonic_now_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
 """
 
 HOTPATCH_EXERCISE = """
 from pathlib import Path
+import os
 import select
 import subprocess
 import time
 
 socket = Path("patch.sock")
+
+def reader_count(pid):
+    exe = Path("initial").resolve()
+    symbols = subprocess.check_output(["nm", str(exe)], timeout=15, text=True)
+    slot = next(int(row.split()[0], 16) for row in symbols.splitlines()
+                if row.endswith(" kova_direct_hotpatch_slot"))
+    with exe.open("rb") as elf:
+        elf.seek(16)
+        pie = int.from_bytes(elf.read(2), "little") == 3  # ET_DYN
+    if pie:
+        for row in Path(f"/proc/{pid}/maps").read_text().splitlines():
+            fields = row.split(maxsplit=5)
+            if len(fields) == 6 and fields[5] == str(exe) and int(fields[2], 16) == 0:
+                slot += int(fields[0].split("-")[0], 16)
+                break
+        else:
+            raise AssertionError("executable mapping not found")
+    with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+        return int.from_bytes(os.pread(mem.fileno(), 8, slot + 8), "little")
 
 def mapping(pid, address):
     for row in Path(f"/proc/{pid}/maps").read_text().splitlines():
@@ -75,16 +112,19 @@ with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PI
         first = publish("patch1.o", 1, child.pid)
         advance()
         expect(b"P")  # The first patch is executing and waiting on stdin.
+        assert reader_count(child.pid) == 1
         second = publish("patch2.o", 2, child.pid)
         assert second != first
         assert mapping(child.pid, first).startswith("r-x")
         advance()
-        expect(b"B")
+        expect(b"B")  # The isolate boundary recovered the first patch's trap.
+        assert reader_count(child.pid) == 0
         advance()
         expect(b"C")
+        assert reader_count(child.pid) == 0
         deadline = time.monotonic() + 5
         while mapping(child.pid, first):
-            assert time.monotonic() < deadline, "retired slab still mapped after the call returned"
+            assert time.monotonic() < deadline, "retired slab still mapped after trap recovery"
             time.sleep(0.025)
         advance()
         assert child.wait(timeout=10) == 0
@@ -299,6 +339,8 @@ fn main() -> i64 {
 extern "C" fn putchar(value: i32) -> i32
 extern "C" fn fflush(stream: i64) -> i32
 extern "C" fn getchar() -> i32
+extern "C" fn keel_rt_isolate_call(entry: extern "C" fn(i64) -> i64, arg: i64,
+    decide: i64, ctx: i64, result: i64, trap: i64) -> bool
 
 fn mark(value: i64) {{
     unsafe {{
@@ -311,19 +353,27 @@ fn mark(value: i64) {{
 @export("patch_b")
 pub fn b(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {{
     {block}
+    let checked = 1 / (a - {1 if index == 1 else 99})
     let left = a.wrapping_add(b).wrapping_add(c).wrapping_add(d)
     let right = e.wrapping_add(f).wrapping_add(g).wrapping_add(h)
-    return left.wrapping_add(right).wrapping_add({29 + index})
+    return left.wrapping_add(right).wrapping_add({29 + index}).wrapping_add(checked)
 }}
 
-fn call_b() -> i64 {{ return b(1, 2, 3, 4, 5, 6, 7, 8) }}
+fn mark_isolated_b() {{
+    let entry: extern "C" fn(i64) -> i64 = |a: i64| {{
+        mark(b(a, 2, 3, 4, 5, 6, 7, 8))
+        return 0
+    }}
+    let ok = unsafe {{ keel_rt_isolate_call(entry, 1, 0, 0, 0, 0) }}
+    if !ok {{ mark(66) }}
+}}
 
 fn main() -> i64 {{
-    mark(call_b())
+    mark_isolated_b()
     let _ = unsafe {{ getchar() }}
-    mark(call_b())
+    mark_isolated_b()
     let _ = unsafe {{ getchar() }}
-    mark(call_b())
+    mark_isolated_b()
     let _ = unsafe {{ getchar() }}
     return 0
 }}
@@ -341,7 +391,8 @@ fn main() -> i64 {{
         if native:
             cc = shlex.split(os.environ.get("CC", shutil.which("cc") or "cc"))
             self.command(
-                *cc, "-std=c11", "-pthread", "-I", runtime / "abi/include", directory / "publish.c",
+                *cc, "-std=c11", "-pthread", "-ffunction-sections", "-Wl,--gc-sections",
+                "-I", runtime / "abi/include", directory / "publish.c",
                 runtime / "native/rt_hotpatch.c", "-o", directory / "publish",
             )
             env = dict(self.env)
@@ -351,10 +402,14 @@ fn main() -> i64 {{
             (directory / "cross_boot.c").write_text(HOTPATCH_CROSS_BOOT, encoding="utf-8")
             self.command(
                 "docker", "run", "--rm", "--pull=never", "--platform=linux/amd64",
-                "-v", f"{directory}:/work", "-v", f"{runtime}:/runtime:ro", "-w", "/work", image,
+                "-v", f"{directory}:/work", "-v", f"{runtime}:/runtime:ro",
+                "-v", f"{ROOT / 'bootstrap'}:/bootstrap:ro", "-w", "/work", image,
                 "sh", "-ec",
-                "cc -std=c11 -pthread -I/runtime/abi/include -c /runtime/native/rt_hotpatch.c -o hotpatch.o\n"
-                "cc -pthread initial.o cross_boot.c hotpatch.o -o initial\n"
-                "cc -std=c11 -pthread -I/runtime/abi/include publish.c hotpatch.o -o publish\n"
+                "cc -std=gnu11 -pthread -ffunction-sections -fdata-sections -DKEEL_RT_COMPACT=1 "
+                "-I/runtime/abi/include -I/runtime/native -c /runtime/native/rt_hotpatch.c "
+                "/runtime/native/keel_rt.c /runtime/native/rt_stack.c /bootstrap/seed_core_compat.c cross_boot.c\n"
+                "cc -pthread -Wl,--gc-sections,--wrap=keel_rt_domain_boot,--wrap=keel_rt_domain_shutdown "
+                "initial.o cross_boot.o rt_hotpatch.o keel_rt.o rt_stack.o seed_core_compat.o -o initial\n"
+                "cc -std=c11 -pthread -Wl,--gc-sections -I/runtime/abi/include publish.c rt_hotpatch.o -o publish\n"
                 "KEEL_HOTPATCH_SOCKET=patch.sock python3 exercise.py",
             )

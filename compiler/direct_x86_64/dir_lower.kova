@@ -1712,6 +1712,7 @@ fn dx_emit_c_main_entry(
 const DX_HOTPATCH_SLOT: String = "kova_direct_hotpatch_slot"
 const DX_HOTPATCH_SOCKET: String = "kova_direct_hotpatch_socket"
 const DX_HOTPATCH_EXPORTS: String = "kova_direct_hotpatch_exports"
+const DX_HOTPATCH_CLEANUP_BYTES: i64 = 32
 
 pub struct DxHotpatch {
     pub symbol: String = "",
@@ -1729,8 +1730,10 @@ fn dx_hotpatch_readers(enc: X64Encoder, release: bool) {
     x64_mem_modrm(enc, if release { 1 } else { 0 }, R10, 8)
 }
 
-fn dx_emit_hotpatch_entry(enc: X64Encoder, original: i64, stack_bytes: i64, f: LkpFunc,
+fn dx_emit_hotpatch_entry(enc: X64Encoder, frame: DxFrame, original: i64, stack_bytes: i64, f: LkpFunc,
                            file_idx: i64, debug_fns: Vec[DxDebugFn]) {
+    dx_require_extern(frame, "keel_hp_direct_push_reader")
+    dx_require_extern(frame, "keel_hp_direct_pop_reader")
     let unpin = x64_new_label(enc)
     x64_lea_rip_symbol(enc, R10, DX_HOTPATCH_SLOT, 0)
     x64_load_mem(enc, R11, R10, 0, 8, false)
@@ -1741,12 +1744,31 @@ fn dx_emit_hotpatch_entry(enc: X64Encoder, original: i64, stack_bytes: i64, f: L
     x64_cmp_ri(enc, R11, 0, 64)
     x64_jcc(enc, CC_E, unpin)
 
-    // R10/R11 are scratch. Preserve all argument and return registers,
-    // forwarding the SysV stack argument area to the guarded call.
+    // Keep the cleanup node live through the patch call. Reuse the argument
+    // spill area to preserve the result across the normal cleanup call.
+    let node = -DX_HOTPATCH_CLEANUP_BYTES
+    let gprs = [RAX, RDI, RSI, RDX, RCX, R8, R9, R11]
+    let gp_spill = node - 64
+    let fp_spill = gp_spill - 64
     let start = x64_pos(enc)
     x64_push(enc, RBP)
     x64_mov_rr64(enc, RBP, RSP)
-    x64_sub_rsp(enc, dx_align_up(stack_bytes, 16))
+    x64_sub_rsp(enc, dx_align_up(stack_bytes, 16) - fp_spill)
+    let mut i: i64 = 0
+    while i < 8 {
+        x64_store_mem(enc, gprs[i], RBP, gp_spill + i * 8, 8)
+        x64_store_xmm_mem(enc, true, i, RBP, fp_spill + i * 8)
+        i += 1
+    }
+    x64_lea_mem(enc, RDI, RBP, node)
+    x64_mov_rr64(enc, RSI, R10)
+    x64_call_symbol(enc, "keel_hp_direct_push_reader")
+    i = 0
+    while i < 8 {
+        x64_load_mem(enc, gprs[i], RBP, gp_spill + i * 8, 8, false)
+        x64_load_xmm_mem(enc, true, i, RBP, fp_spill + i * 8)
+        i += 1
+    }
     let mut off: i64 = 0
     while off < stack_bytes {
         x64_load_mem(enc, R10, RBP, 16 + off, 8, false)
@@ -1754,8 +1776,16 @@ fn dx_emit_hotpatch_entry(enc: X64Encoder, original: i64, stack_bytes: i64, f: L
         off += 8
     }
     x64_call_reg(enc, R11)
-    x64_lea_rip_symbol(enc, R10, DX_HOTPATCH_SLOT, 0)
-    dx_hotpatch_readers(enc, true)
+    x64_store_mem(enc, RAX, RBP, gp_spill, 8)
+    x64_store_mem(enc, RDX, RBP, gp_spill + 8, 8)
+    x64_store_xmm_mem(enc, true, XMM0, RBP, fp_spill)
+    x64_store_xmm_mem(enc, true, XMM1, RBP, fp_spill + 8)
+    x64_lea_mem(enc, RDI, RBP, node)
+    x64_call_symbol(enc, "keel_hp_direct_pop_reader")
+    x64_load_mem(enc, RAX, RBP, gp_spill, 8, false)
+    x64_load_mem(enc, RDX, RBP, gp_spill + 8, 8, false)
+    x64_load_xmm_mem(enc, true, XMM0, RBP, fp_spill)
+    x64_load_xmm_mem(enc, true, XMM1, RBP, fp_spill + 8)
     let restored = dx_emit_epilogue_restore(enc, DxTargetAbi.SysV)
     debug_fns.push(DxDebugFn {
         source_name: f.signature.name + "$hotpatch_dispatch", linkage_name: dx_fn_symbol(f),
@@ -1991,7 +2021,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         total_cache_hits += dx_cache_hits(cache)
         let fn_size = x64_pos(enc) - fn_start
         let entry_start = if hotpatch { x64_pos(enc) } else { fn_start }
-        if hotpatch { dx_emit_hotpatch_entry(enc, original, incoming_stack_bytes, f, fn_fidx, debug_fns) }
+        if hotpatch { dx_emit_hotpatch_entry(enc, frame, original, incoming_stack_bytes, f, fn_fidx, debug_fns) }
         try x64_resolve_fixups(enc)
         let entry_size = if hotpatch { x64_pos(enc) - entry_start } else { fn_size }
         definitions.push(ElfSymbol { name: sym, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
