@@ -301,7 +301,7 @@ fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
 fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
-extern "c" fn opaque() -> i64
+extern "C" fn opaque() -> i64
 fn invoke_opaque() -> i64 { return unsafe { opaque() } }
 fn main() -> i64 { return 0 }
 """
@@ -391,7 +391,7 @@ struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
 struct Wrapper { interior: Option[ref mut Node] }
 
-fn update(arena: MutIsland[i64, ArenaMgr], link: bool) -> i64 {
+fn update(arena: MutIsland[i64], link: bool) -> i64 {
     return arena.with_mut(|root: ref mut i64| -> i64 {
         let mut entry = Entry { child: None }
         if link { entry.child = Some(new Node { value: 1 }) }
@@ -418,7 +418,7 @@ fn reassign(arena: ArenaMgr, tag_first: bool) -> i64 {
     }
 }
 
-fn reassign_cycle(arena: MutIsland[i64, ArenaMgr], replace: bool) -> bool {
+fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
     return arena.with_mut(|root: ref mut i64| -> bool {
         let mut first = new LinkedNode { child: None }
         let second = new LinkedNode { child: None }
@@ -467,18 +467,21 @@ fn place() -> i64 {
         for item in edges
     ), edges
 
-    write(work / "by_value.kova", """package by_value
+    by_value = """package by_value
 
 struct Node { value: i64 }
 struct Held { interior: Option[ref frozen Node] }
 struct Holder { interior: Option[ref frozen Node] }
 
 fn read_held(value: Held) -> i64 {
-    let holder = new Holder { interior: value.interior }
+    let holder = Holder { interior: value.interior }
     return if holder.interior.is_some() { 1 } else { 0 }
 }
-""")
-    result = checked([compiler, "check", "by_value.kova", "--emit-sema-json"], cwd=work)
+"""
+    source = work / "by_value.kova"
+    command = [compiler, "check", source, "--emit-sema-json"]
+    write(source, by_value)
+    result = checked(command, cwd=work)
     snapshot = json.loads(result.stdout)
     assert snapshot["body_facts_available"] is True, snapshot
     assert any(
@@ -488,18 +491,28 @@ fn read_held(value: Held) -> i64 {
         for item in snapshot["mgr_graph"]["edges"]
     ), snapshot["mgr_graph"]
 
+    write(source, by_value.replace("let holder = Holder", "let holder = new Holder"))
+    result = run(command, cwd=work)
+    assert result.returncode == 1, transcript(result)
+    diagnostics = json.loads(result.stdout)["diagnostics"]
+    assert any(
+        item["code"] == "E0712" and "longer-lived storage" in item["message"]
+        for item in diagnostics
+    ), diagnostics
+
 
 def check_profile_cli(compiler, work):
     program = """package app.main
 
-pub fn build_batch(items: i64) -> String {
-    let mut text = ""
+struct Item { value: i64 }
+pub fn build_batch(items: i64) -> Option[ref Item] {
+    let mut last: Option[ref Item] = None
     let mut i = 0
     while i < items {
-        text = text + "x"
+        last = Some(new Item { value: i })
         i = i + 1
     }
-    return text
+    return last
 }
 """
     write(work / "mod.kova", 'Mod {name: "app"}\n')
@@ -511,7 +524,7 @@ pub fn build_batch(items: i64) -> String {
     site = manifest["sites"][0]
     site["symbol"] = "app.main.build_batch"
     site["virtual_file"] = "/keel-ws/app/src/main.kova"
-    site["line"] = 7
+    site["line"] = 8
 
     def write_profile(build_id, site_id):
         write(profile_path, json.dumps({
@@ -771,7 +784,7 @@ def check_manifest_cli(compiler, work):
 def check_evidence_cli(compiler, work):
     write(work / "test-evidence.kova", """import std.os.{env_get}
 
-extern "c" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_write_file(path: String, content: String) -> i64
 
 @test("large evidence")
 fn large_evidence() -> void {

@@ -7,7 +7,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +20,7 @@ REPO_ROOT = TEST_DIR.parents[2]
 PROPERTY_DIR = REPO_ROOT / "std" / "unicode" / "properties"
 TOOL_DIR = REPO_ROOT / "tools" / "unicode16"
 EXPECTED_DATASET_SHA256 = (
-    "2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515"
+    "f804e03afd0228dc5ed28d353f7ca3bdf373bcd64bf328d5cfa83ebef333152e"
 )
 ENUM_PROPERTIES = (
     "General_Category",
@@ -109,9 +108,6 @@ def check_generated_tables(env: dict[str, str], root: Path) -> None:
         env=env,
     )
     generated = output.read_text("utf-8")
-    # The checked-in table was migrated to the current concatenation syntax
-    # while its generator is still outside this migration's write scope.
-    generated = re.sub(r'" \+\+$', '" +', generated, flags=re.MULTILINE)
     existing = (PROPERTY_DIR / "tables.kova").read_text("utf-8")
     if existing != generated:
         raise AssertionError(
@@ -278,12 +274,12 @@ def render_vectors(tables: Unicode16Tables) -> str:
     add("    match actual {")
     add("        Some(value) => {")
     add("            if value != expected {")
-    add('                eprintln("mismatch: " ++ label)')
+    add('                eprintln("mismatch: " + label)')
     add("                assert_eq(value, expected)")
     add("            }")
     add("        },")
     add("        None => {")
-    add('            eprintln("missing: " ++ label)')
+    add('            eprintln("missing: " + label)')
     add("            assert_msg(false, label)")
     add("        },")
     add("    }")
@@ -293,12 +289,12 @@ def render_vectors(tables: Unicode16Tables) -> str:
     add("    match actual {")
     add("        Some(value) => {")
     add("            if value != expected {")
-    add('                eprintln("mismatch: " ++ label)')
+    add('                eprintln("mismatch: " + label)')
     add("                assert_eq(value, expected)")
     add("            }")
     add("        },")
     add("        None => {")
-    add('            eprintln("missing: " ++ label)')
+    add('            eprintln("missing: " + label)')
     add("            assert_msg(false, label)")
     add("        },")
     add("    }")
@@ -306,7 +302,7 @@ def render_vectors(tables: Unicode16Tables) -> str:
     add()
     add("fn check_bool(actual: bool, expected: bool, label: String) -> void {")
     add("    if actual != expected {")
-    add('        eprintln("mismatch: " ++ label)')
+    add('        eprintln("mismatch: " + label)')
     add("        assert_msg(false, label)")
     add("    }")
     add("}")
@@ -318,12 +314,12 @@ def render_vectors(tables: Unicode16Tables) -> str:
     add("    match range_at(property_name, value, index) {")
     add("        Some(range) => {")
     add("            if range.first != first || range.last != last {")
-    add('                eprintln("mismatch: " ++ label)')
+    add('                eprintln("mismatch: " + label)')
     add("                assert_msg(false, label)")
     add("            }")
     add("        },")
     add("        None => {")
-    add('            eprintln("missing: " ++ label)')
+    add('            eprintln("missing: " + label)')
     add("            assert_msg(false, label)")
     add("        },")
     add("    }")

@@ -1,0 +1,47 @@
+package rt.sched.park
+
+import rt.atomic.{atomic_load_u32, atomic_fetch_add_u32, atomic_fetch_sub_u32, atomic_fence_seq_cst}
+
+extern "C" fn kova_sched_os_wait(word: *const void, current: u32, deadline_ns: u64)
+extern "C" fn kova_sched_os_wake(word: *mut void, count: u32)
+
+const SLEEPERS: usize = 4
+
+@export("kova_sched_park_begin")
+@no_alloc
+@no_suspend
+fn park_begin(park: *mut void) -> u32 {
+    let word = builtin.addr(park)
+    let epoch = atomic_load_u32(word, .Acquire)
+    atomic_fetch_add_u32(word.wrapping_add(SLEEPERS), 1)
+    // Announce the waiter before inspecting the work queues. The publisher
+    // pairs this Store-Load barrier with one after incrementing the epoch.
+    atomic_fence_seq_cst()
+    return epoch
+}
+
+@export("kova_sched_park_end")
+@no_alloc
+@no_suspend
+fn park_end(park: *mut void) {
+    atomic_fetch_sub_u32(builtin.addr(park).wrapping_add(SLEEPERS), 1)
+}
+
+@export("kova_sched_park_wait")
+fn park_wait(park: *const void, epoch: u32, deadline_ns: u64) {
+    if atomic_load_u32(builtin.addr(park), .Acquire) != epoch { return }
+    // The OS compares the word again as it enqueues the sleeper.
+    unsafe { kova_sched_os_wait(park, epoch, deadline_ns) }
+}
+
+@export("kova_sched_park_publish")
+fn park_publish(park: *mut void, count: usize) {
+    let word = builtin.addr(park)
+    atomic_fetch_add_u32(word, 1)
+    atomic_fence_seq_cst()
+    let sleepers = builtin.lossy_to[usize](atomic_load_u32(word.wrapping_add(SLEEPERS), .Acquire))
+    let wake = if count < sleepers { count } else { sleepers }
+    if wake != 0 {
+        unsafe { kova_sched_os_wake(park, builtin.lossy_to[u32](wake)) }
+    }
+}

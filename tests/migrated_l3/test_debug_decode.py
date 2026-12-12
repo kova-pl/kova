@@ -202,9 +202,10 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         if cls.backend_rsp and Path(cls.backend_rsp).is_file():
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
             env["KEEL_BACKEND_RSP"] = str(cls.backend_rsp)
+            work = Path(cls.suite.name)
             # An optimized probe uses the compact runtime, so setting
             # KEEL_CRASH_OUT for the link only affects the executable it builds.
-            cls.probe = build_probe(cls.compiler, Path(cls.suite.name), PROBE, env=env, opt=2)
+            cls.probe = build_probe(cls.compiler, work, PROBE, env=env, opt=2)
 
     @classmethod
     def tearDownClass(cls):

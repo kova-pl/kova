@@ -1,0 +1,225 @@
+package rt.http.pool
+
+import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_load_usize, atomic_store_u32,
+                 kova_atomic_try_acquire_i32, atomic_fetch_add_usize, atomic_fetch_sub_usize,
+                 atomic_load_u64, atomic_fetch_sub_u64, kova_atomic_fetch_add_u64_relaxed}
+import rt.mem.allocation.{calloc, free, realloc}
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn kova_pal_http_cell() -> usize
+extern "C" fn kova_pal_http_cache_cell(destroy: extern "C" fn(usize)) -> usize
+extern "C" fn keel_rt_audit_allow_alloc() -> bool
+pub extern "C" fn keel_rt_audit_resize(old_size: usize, new_size: usize)
+
+pub const BUFFER_SIZE: usize = 16384
+pub const BUCKETS: usize = 256
+const THREAD_CAPACITY: usize = 4
+const GLOBAL_CAPACITY: usize = 64
+
+@repr(.c)
+pub struct PoolStats {
+    pub checked_out: usize,
+    pub thread_cached: usize,
+    pub global_cached: usize,
+    pub total_allocated: u64,
+    pub total_reused: u64,
+}
+
+@repr(.c)
+struct SharedPool {
+    gate: i32,
+    count: u32,
+    checked_out: usize,
+    thread_cached: usize,
+    total_allocated: u64,
+    total_reused: u64,
+    buffers: [64]usize,
+}
+
+@repr(.c)
+struct WireRegistry {
+    gate: i32,
+    next_handle: u64,
+    buckets: [256]usize,
+}
+
+const POOL_COUNT: usize = 4
+const CHECKED_OUT: usize = 8
+const THREAD_CACHED: usize = 16
+const TOTAL_ALLOCATED: usize = 24
+const TOTAL_REUSED: usize = 32
+const POOL_BUFFERS: usize = 40
+
+pub fn http_read[T](address: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](address) }
+}
+
+pub fn http_write[T](address: usize, value: T) {
+    unsafe {
+        let target = ptr.from_addr[*mut T](address)
+        *target = value
+    }
+}
+
+pub fn http_gate_lock(gate: usize) {
+    let mut spins = 0
+    while !kova_atomic_try_acquire_i32(gate, 0, 1, false) {
+        spins += 1
+        if spins == 64 {
+            unsafe { keel_carrier_spin_yield() }
+            spins = 0
+        }
+    }
+}
+
+pub fn http_gate_unlock(gate: usize) { atomic_store_u32(gate, 0, .Release) }
+
+fn shared_pool() -> usize {
+    let cell = unsafe { kova_pal_http_cell() }
+    let existing = atomic_load_usize(cell, .Acquire)
+    if existing != 0 { return existing }
+    let base = unsafe { calloc(1, builtin.lossy_to[usize](sizeof[SharedPool]() + sizeof[WireRegistry]())) }
+    if base == 0 { return 0 }
+    http_write[u64](base + builtin.lossy_to[usize](sizeof[SharedPool]()) + 8, 1)
+    if atomic_cmpxchg_usize_raw(cell, 0, base, 0) { return base }
+    unsafe { free(base) }
+    return atomic_load_usize(cell, .Acquire)
+}
+
+pub fn http_registry() -> usize {
+    let pool = shared_pool()
+    return if pool == 0 { 0 } else { pool + builtin.lossy_to[usize](sizeof[SharedPool]()) }
+}
+
+// Each OS thread owns its cache until the TLS destructor returns its buffers
+// to the shared pool. Threads that only park do not allocate a cache.
+fn thread_cache() -> usize {
+    let destroy: extern "C" fn(usize) = |cell: usize| { destroy_http_cache(cell) }
+    let cell = unsafe { kova_pal_http_cache_cell(destroy) }
+    let mut cache = http_read[usize](cell)
+    if cache == 0 {
+        cache = unsafe { calloc(THREAD_CAPACITY + 1, builtin.lossy_to[usize](sizeof[usize]())) }
+        http_write[usize](cell, cache)
+    }
+    return cache
+}
+
+fn cache_push(cache: usize, data: usize) -> bool {
+    if cache == 0 { return false }
+    let count = http_read[usize](cache)
+    if count == THREAD_CAPACITY { return false }
+    http_write[usize](cache + (1 + count) * builtin.lossy_to[usize](sizeof[usize]()), data)
+    http_write[usize](cache, count + 1)
+    return true
+}
+
+fn cache_pop(cache: usize) -> usize {
+    if cache == 0 { return 0 }
+    let count = http_read[usize](cache)
+    if count == 0 { return 0 }
+    http_write[usize](cache, count - 1)
+    return http_read[usize](cache + count * builtin.lossy_to[usize](sizeof[usize]()))
+}
+
+fn recycle(pool: usize, data: usize) {
+    http_gate_lock(pool)
+    let count = builtin.lossy_to[usize](http_read[u32](pool + POOL_COUNT))
+    let keep = count < GLOBAL_CAPACITY
+    if keep {
+        http_write[usize](pool + POOL_BUFFERS + count * builtin.lossy_to[usize](sizeof[usize]()), data)
+        http_write[u32](pool + POOL_COUNT, builtin.lossy_to[u32](count + 1))
+    }
+    http_gate_unlock(pool)
+    if !keep {
+        unsafe { free(data) }
+        let _ = atomic_fetch_sub_u64(pool + TOTAL_ALLOCATED, 1)
+    }
+}
+
+fn destroy_http_cache(cell: usize) {
+    let cache = http_read[usize](cell)
+    if cache == 0 { return }
+    http_write[usize](cell, 0)
+    let pool = atomic_load_usize(unsafe { kova_pal_http_cell() }, .Acquire)
+    let mut data = cache_pop(cache)
+    while data != 0 {
+        let _ = atomic_fetch_sub_usize(pool + THREAD_CACHED, 1)
+        recycle(pool, data)
+        data = cache_pop(cache)
+    }
+    unsafe { free(cache) }
+}
+
+pub fn http_pool_acquire() -> usize {
+    let pool = shared_pool()
+    if pool == 0 { return 0 }
+    let mut data = cache_pop(thread_cache())
+    if data != 0 {
+        let _ = atomic_fetch_sub_usize(pool + THREAD_CACHED, 1)
+    } else {
+        http_gate_lock(pool)
+        let count = http_read[u32](pool + POOL_COUNT)
+        if count != 0 {
+            let next = count - 1
+            http_write[u32](pool + POOL_COUNT, next)
+            data = http_read[usize](pool + POOL_BUFFERS + builtin.lossy_to[usize](next) * builtin.lossy_to[usize](sizeof[usize]()))
+        }
+        http_gate_unlock(pool)
+    }
+    if data != 0 {
+        let _ = kova_atomic_fetch_add_u64_relaxed(pool + TOTAL_REUSED, 1)
+    } else {
+        if !unsafe { keel_rt_audit_allow_alloc() } { return 0 }
+        data = unsafe { malloc(BUFFER_SIZE) }
+        if data == 0 { return 0 }
+        let _ = kova_atomic_fetch_add_u64_relaxed(pool + TOTAL_ALLOCATED, 1)
+    }
+    let _ = atomic_fetch_add_usize(pool + CHECKED_OUT, 1)
+    return data
+}
+
+pub fn http_pool_release(data: usize) {
+    if data == 0 { return }
+    let pool = shared_pool()
+    let _ = atomic_fetch_sub_usize(pool + CHECKED_OUT, 1)
+    if cache_push(thread_cache(), data) {
+        let _ = atomic_fetch_add_usize(pool + THREAD_CACHED, 1)
+    } else {
+        recycle(pool, data)
+    }
+}
+
+pub fn http_pool_stats() -> PoolStats {
+    let pool = shared_pool()
+    if pool == 0 {
+        return PoolStats { checked_out: 0, thread_cached: 0, global_cached: 0, total_allocated: 0, total_reused: 0 }
+    }
+    http_gate_lock(pool)
+    let count = builtin.lossy_to[usize](http_read[u32](pool + POOL_COUNT))
+    http_gate_unlock(pool)
+    return PoolStats { checked_out: atomic_load_usize(pool + CHECKED_OUT, .Relaxed),
+        thread_cached: atomic_load_usize(pool + THREAD_CACHED, .Relaxed), global_cached: count,
+        total_allocated: atomic_load_u64(pool + TOTAL_ALLOCATED, .Relaxed),
+        total_reused: atomic_load_u64(pool + TOTAL_REUSED, .Relaxed) }
+}
+
+pub fn http_audit_alloc(size: usize) -> usize {
+    if !unsafe { keel_rt_audit_allow_alloc() } { return 0 }
+    let data = unsafe { malloc(size) }
+    if data != 0 { unsafe { keel_rt_audit_resize(0, size) } }
+    return data
+}
+
+pub fn http_audit_grow(data: usize, old: usize, size: usize) -> usize {
+    if !unsafe { keel_rt_audit_allow_alloc() } { return 0 }
+    let next = unsafe { realloc(data, size) }
+    if next != 0 { unsafe { keel_rt_audit_resize(old, size) } }
+    return next
+}
+
+pub fn http_audit_free(data: usize, size: usize) {
+    unsafe { free(data); keel_rt_audit_resize(size, 0) }
+}
+
+pub fn http_audit_may_alloc() -> bool { return unsafe { keel_rt_audit_allow_alloc() } }

@@ -5,9 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1435 removes 1,858 C lines from the sync runtime.
-# Windows CAS publication adds 30 lines for bounded retries and byte validation.
-DEFAULT_MAX_LINES = 40_074
+# Combined C runtime after Waves 4A through 4E.
+DEFAULT_MAX_LINES = 30_876
 
 
 def main():

@@ -51,7 +51,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         flight_recorder = (ROOT / "runtime/native/flight_recorder.inc").read_text()
         flight_watchdog = (ROOT / "runtime/native/flight_watchdog.inc").read_text()
         fatal_core = (ROOT / "runtime/core/fatal.kova").read_text()
-        rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
+        rt_sl = (ROOT / "runtime/native/rt_stackless_pal.c").read_text()
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.kova").read_text()
         wait_core = (ROOT / "runtime/sync/wait_core.kova").read_text()
         wait_abi = (ROOT / "runtime/sync/wait_core_exports.kova").read_text()
@@ -68,7 +68,9 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
 
         # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.kova)
         self.assertIn("keel_sl_heartbeat_flatten_sites", rt_sl)
-        self.assertIn("flight_classify", flight_watchdog)
+        self.assertIn("keel_obs_flight_watchdog_run", flight_watchdog)
+        flight_policy = (ROOT / "runtime/obs/flight_watchdog.kova").read_text()
+        self.assertIn("flight_classify", flight_policy)
         self.assertNotIn("import std.", host_sampler)
         self.assertIn("pub fn classify_worker_stall(", host_sampler)
 
@@ -132,7 +134,9 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         c_units = [
             "runtime/native/rt_debug.c",
             "runtime/native/rt_obs_stub.c",
-            "runtime/native/rt_stackless.c",
+            "runtime/native/rt_async_frame_pal.c",
+            "runtime/native/rt_heartbeat.c",
+            "runtime/native/rt_stackless_pal.c",
             "runtime/native/rt_carrier.c",
             "runtime/native/rt_sched.c",
             "runtime/native/rt_wasm_core.c",

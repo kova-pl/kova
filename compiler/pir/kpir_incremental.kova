@@ -1,0 +1,55 @@
+package stage1.pir.kpir_incremental
+
+import pir_model.{PirDeclRead, PirDigest, PirError, PirPools, PirReadPools, pir_digest_eq}
+import pir_bytes.{pir_blake3}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, HashSet}
+
+pub struct KpirDeclarationRead {
+    pub function: String,
+    pub declaration: String,
+    pub digest: PirDigest,
+}
+
+pub fn kpir_declaration_digest(value: String) -> Result[PirDigest, PirError] {
+    let bytes = Bytes.from_str(value) catch { return Err(PirError.OutOfMemory) }
+    defer bytes.destroy()
+    return pir_blake3(bytes)
+}
+
+pub fn kpir_record_read(pools: PirPools, pod: i64, declaration: String, digest: PirDigest) -> Result[void, PirError] {
+    let start = pools.content.len()
+    pools.content.append_str(declaration) catch { return Err(PirError.OutOfMemory) }
+    let len = pools.content.len() - start
+    if start > 4294967295 || len > 4294967295 || pod < 0 || pod >= pools.pods.len() || len == 0 {
+        return Err(PirError.InvalidRecord)
+    }
+    pools.decl_reads.try_push(PirDeclRead {
+        pod: builtin.truncate[u32](pod), start: builtin.truncate[u32](start),
+        len: builtin.truncate[u32](len), digest: digest,
+    }) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+pub fn kpir_declaration_name(pools: PirReadPools, read: PirDeclRead) -> Result[String, PirError] {
+    let start = builtin.to[i64](read.start)
+    let bytes = pools.content.slice(start, start + builtin.to[i64](read.len)) catch {
+        return Err(PirError.InvalidRecord)
+    }
+    defer bytes.destroy()
+    return Ok(bytes.to_str() catch { return Err(PirError.InvalidRecord) })
+}
+
+// The prior module owns the reverse edges. Compare by declaration identity,
+// since an edit can renumber the operand table and the function pods.
+pub fn kpir_invalidate(previous: PirReadPools, current: HashMap[String, PirDigest],
+                       invalidated: HashSet[u32]) -> Result[void, PirError] {
+    for read in previous.decl_reads {
+        let declaration = try kpir_declaration_name(previous, read)
+        if let Some(digest) = current.get(declaration) {
+            if pir_digest_eq(read.digest, digest) { continue }
+        }
+        let _inserted = invalidated.insert(read.pod)
+    }
+    return Ok(void)
+}

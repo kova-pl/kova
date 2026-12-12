@@ -125,7 +125,7 @@ enum Mode { Known, Unknown(i64) }
 struct Scratch { id: i32 }
 struct Irrelevant { token: i64 }
 
-extern "c" fn abs(value: i32) -> i32
+extern "C" fn abs(value: i32) -> i32
 
 @inspect(label: "walk")
 fn walk(record: Record) -> i64 {
@@ -257,18 +257,19 @@ struct Pointer {
     count: usize = 5,
 }
 @repr(.packed)
-@align(8)
 struct Packed {
     one: u8,
     two: i32,
-    @align(4)
+    @repr(align: 4)
     three: i16,
 }
+@repr(.c, align: 8)
+struct Aligned { small: u8 }
 fn main() {
     print_i64(std.meta.size_of[* const u8]())
 }
 """, newline="\n")
-    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "align", "align")
+    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "repr", "repr")
     native = export(source, temp / "native.json")
     host_flag = f"--target={native['target_triple']}"
     binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
@@ -301,8 +302,10 @@ fn main() {
         assert (pointer["size_bytes"], pointer["align_bytes"]) == (width * 3, width)
         assert [field["offset_bytes"] for field in pointer["fields"]] == [0, width, width * 2]
         assert pointer["fields"][2]["default_bytes_hex"] == "05" + "00" * (width - 1)
+        aligned = table["demo.layout.Aligned"]
+        assert (aligned["size_bytes"], aligned["align_bytes"], aligned["align"]) == (8, 8, 8)
         packed = table["demo.layout.Packed"]
-        assert (packed["size_bytes"], packed["align_bytes"], packed["align"]) == (16, 8, 8)
+        assert (packed["size_bytes"], packed["align_bytes"], packed["align"]) == (12, 4, None)
         assert [(field["offset_bytes"], field["align_bytes"]) for field in packed["fields"]] == [
             (0, 1), (1, 1), (8, 4),
         ]
@@ -315,7 +318,7 @@ fn main() {
 def check_effects(temp):
     source = temp / "effects.kova"
     source.write_text("""package demo.effects
-extern "c" fn keel_coro_yield()
+extern "C" fn keel_coro_yield()
 
 fn suspend_here() {
     unsafe { keel_coro_yield() }
@@ -384,7 +387,7 @@ fn main() -> i64 {
 
 def check_builtin_annotation(temp):
     source = temp / "invalid-annotation.kova"
-    source.write_text("@sync_lock_guard\nfn invalid() {}\n", newline="\n")
+    source.write_text("@unique\nfn invalid() {}\n", newline="\n")
     diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
 
@@ -474,17 +477,21 @@ pub struct entrypoint {}
 
 pub struct Input { pub value: i64 }
 
-@effects_of(transform)
-pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
+@io
+pub fn apply[T](
+    input: Input,
+    transform: fn(i64) -> T,
+) -> T {
     return transform(input.value)
 }
 """
     (temp / "operations.kova").write_text(operations_source, newline="\n")
-    check_declaration_annotation_layout(operations_source, "annotation", "effects_of")
+    check_declaration_annotation_layout(operations_source, "annotation")
     source = temp / "call_graph.kova"
     source.write_text("""package demo.calls
 import operations
 
+@io
 @operations.entrypoint
 fn calculate(seed: i64) -> i64 {
     return apply(Input { value: 42 }, |value: i64| value + seed)
@@ -494,7 +501,8 @@ fn calculate(seed: i64) -> i64 {
     report = export(source, temp / "calls.json", "--analysis-filter=operations.entrypoint")
     entry, = report["functions"]
     assert entry["qualified_name"] == "demo.calls.calculate"
-    annotation, = entry["annotations"]
+    annotation, = [item for item in entry["annotations"]
+                   if item["qualified_name"] == "operations.entrypoint"]
     assert annotation["qualified_name"] == "operations.entrypoint"
     source_bytes = source.read_bytes()
     annotation_literal = b"@operations.entrypoint"
@@ -510,7 +518,7 @@ fn calculate(seed: i64) -> i64 {
     assert source_bytes[span["offset"]:span["end_offset"]] == (
         b"apply(Input { value: 42 }, |value: i64| value + seed)"
     )
-    assert span["line"] == 6 and span["col"] == 12
+    assert span["line"] == 7 and span["col"] == 12
     assert source_bytes.splitlines()[span["line"] - 1][span["col"] - 1:].startswith(b"apply(")
     specialization = symbols[call["link_name"]]
     assert specialization["qualified_name"] == call["callee"] and specialization["package"] == "operations"
@@ -530,9 +538,15 @@ def check_project_layout_validation(temp):
     source, = [source for source in report["sources"] if source["package"] == "x.example"]
     assert source["path"] == "x/example.kova" and not source.get("from_bundled"), source
 
-    module.write_text("package x.example\npub struct Window { items: []i64 }\n")
+    module.write_text("""package x.example
+pub struct Window { items: []i64 }
+pub fn leak() -> Window {
+    let items: [2]i64 = [1, 2]
+    return Window { items: items[..] }
+}
+""")
     diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["diagnostics"]
-    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0906", "x/example.kova")]
+    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", "x/example.kova")]
 
 
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:

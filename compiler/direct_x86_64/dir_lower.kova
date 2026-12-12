@@ -24,7 +24,7 @@ import stage1.opt.coff_x86_64_writer.{
 }
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfExtraSection, ElfMachine,
-    ElfRelocation, ElfSymbol, R_X86_64_64, binary_buffer, binary_zeroes,
+    ElfRelocation, ElfSymbol, R_X86_64_64, binary_buffer, binary_cstring, binary_zeroes,
     build_elf64_relocatable,
 }
 import std.bytes.{ByteBuffer}
@@ -531,10 +531,17 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         }
         if uop == "-" {
             if dx_is_float_kind(vty.kind) {
-                dx_load_xmm_cached(ctx.module, ctx.enc, ctx.cache, val, XMM1)
+                dx_load_xmm_cached(ctx.module, ctx.enc, ctx.cache, val, XMM0)
+                dx_cache_invalidate_gpr(ctx.cache)
                 dx_cache_invalidate_xmm(ctx.cache)
-                x64_xorps(ctx.enc, XMM0, XMM0)
-                x64_fp_arith(ctx.enc, vty.kind == "f64", 0x5C, XMM0, XMM1)
+                if vty.kind == "f64" {
+                    x64_mov_ri64(ctx.enc, RAX, 0x8000000000000000)
+                    x64_movq_xmm_r64(ctx.enc, XMM1, RAX)
+                } else {
+                    x64_mov_ri64(ctx.enc, RAX, 0x80000000)
+                    x64_movd_xmm_r32(ctx.enc, XMM1, RAX)
+                }
+                x64_xorps(ctx.enc, XMM0, XMM1)
                 dx_store_xmm_cached(ctx.module, ctx.enc, ctx.cache, dst, XMM0)
                 return Ok(dst)
             }
@@ -1645,6 +1652,7 @@ fn dx_emit_c_main_entry(
     debug_fns: Vec[DxDebugFn],
     main_fn: LkpFunc,
     main_file_idx: i64,
+    hotpatch: DxHotpatch,
 ) -> Result[void, String] {
     if main_fn.is_extern || main_fn.is_imported || main_fn.signature.params.len() != 0 {
         return Err("main requires a local definition without parameters")
@@ -1669,6 +1677,19 @@ fn dx_emit_c_main_entry(
     x64_sub_rsp(enc, 16 + dx_abi_shadow_bytes(abi))
     x64_call_symbol(enc, "keel_rt_set_args")
     x64_call_symbol(enc, "keel_rt_domain_boot")
+    let shutdown = x64_new_label(enc)
+    if hotpatch.symbol != "" {
+        add_ext("keel_hp_direct_start")
+        add_ext("keel_hp_direct_stop")
+        x64_lea_rip_symbol(enc, RDI, DX_HOTPATCH_SLOT, 0)
+        x64_lea_rip_symbol(enc, RSI, DX_HOTPATCH_SOCKET, 0)
+        x64_mov_ri64(enc, RDX, builtin.to[u64](hotpatch.slot))
+        x64_lea_rip_symbol(enc, RCX, DX_HOTPATCH_EXPORTS, 0)
+        x64_call_symbol(enc, "keel_hp_direct_start")
+        x64_store_mem(enc, RAX, RBP, -8, 4)
+        x64_cmp_ri(enc, RAX, 0, 32)
+        x64_jcc(enc, CC_NE, shutdown)
+    }
     x64_call_symbol(enc, dx_fn_symbol(main_fn))
     let ret_k = module.types.index_get(main_fn.signature.result).kind
     if ret_k == "i64" || ret_k == "i32" {
@@ -1677,6 +1698,8 @@ fn dx_emit_c_main_entry(
         x64_mov_ri64(enc, RAX, 0)
         x64_store_mem(enc, RAX, RBP, -8, 8)
     }
+    if hotpatch.symbol != "" { x64_call_symbol(enc, "keel_hp_direct_stop") }
+    x64_bind_label(enc, shutdown)
     x64_call_symbol(enc, "keel_rt_domain_shutdown")
     x64_load_mem(enc, RAX, RBP, -8, 4, false)
     let restored = dx_emit_epilogue_restore(enc, abi)
@@ -1698,8 +1721,130 @@ fn dx_emit_c_main_entry(
     return Ok(void)
 }
 
+const DX_HOTPATCH_SLOT: String = "kova_direct_hotpatch_slot"
+const DX_HOTPATCH_SOCKET: String = "kova_direct_hotpatch_socket"
+const DX_HOTPATCH_EXPORTS: String = "kova_direct_hotpatch_exports"
+const DX_HOTPATCH_CLEANUP_BYTES: i64 = 32
+
+pub struct DxHotpatch {
+    pub symbol: String = "",
+    pub socket: String = "",
+    pub slot: u32 = 0,
+}
+
+pub fn direct_x86_64_hotpatch_body(symbol: String) -> String { return symbol + "$hotpatch_body" }
+
+fn dx_hotpatch_readers(enc: X64Encoder, release: bool) {
+    // lock incq/decq on keel_hp_direct_slot_t.readers
+    x64_b(enc, 0xf0)
+    x64_rex(enc, true, 0, 0, R10, false)
+    x64_b(enc, 0xff)
+    x64_mem_modrm(enc, if release { 1 } else { 0 }, R10, 8)
+}
+
+fn dx_emit_hotpatch_entry(enc: X64Encoder, frame: DxFrame, original: i64, stack_bytes: i64, f: LkpFunc,
+                           file_idx: i64, debug_fns: Vec[DxDebugFn]) {
+    dx_require_extern(frame, "keel_hp_direct_push_reader")
+    dx_require_extern(frame, "keel_hp_direct_pop_reader")
+    let unpin = x64_new_label(enc)
+    x64_lea_rip_symbol(enc, R10, DX_HOTPATCH_SLOT, 0)
+    x64_load_mem(enc, R11, R10, 0, 8, false)
+    x64_cmp_ri(enc, R11, 0, 64)
+    x64_jcc(enc, CC_E, original)
+    dx_hotpatch_readers(enc, false)
+    x64_load_mem(enc, R11, R10, 0, 8, false)
+    x64_cmp_ri(enc, R11, 0, 64)
+    x64_jcc(enc, CC_E, unpin)
+
+    // Keep the cleanup node live through the patch call. Reuse the argument
+    // spill area to preserve the result across the normal cleanup call.
+    let node = -DX_HOTPATCH_CLEANUP_BYTES
+    let gprs = [RAX, RDI, RSI, RDX, RCX, R8, R9, R11]
+    let gp_spill = node - 64
+    let fp_spill = gp_spill - 64
+    let start = x64_pos(enc)
+    x64_push(enc, RBP)
+    x64_mov_rr64(enc, RBP, RSP)
+    x64_sub_rsp(enc, dx_align_up(stack_bytes, 16) - fp_spill)
+    let mut i: i64 = 0
+    while i < 8 {
+        x64_store_mem(enc, gprs[i], RBP, gp_spill + i * 8, 8)
+        x64_store_xmm_mem(enc, true, i, RBP, fp_spill + i * 8)
+        i += 1
+    }
+    x64_lea_mem(enc, RDI, RBP, node)
+    x64_mov_rr64(enc, RSI, R10)
+    x64_call_symbol(enc, "keel_hp_direct_push_reader")
+    i = 0
+    while i < 8 {
+        x64_load_mem(enc, gprs[i], RBP, gp_spill + i * 8, 8, false)
+        x64_load_xmm_mem(enc, true, i, RBP, fp_spill + i * 8)
+        i += 1
+    }
+    let mut off: i64 = 0
+    while off < stack_bytes {
+        x64_load_mem(enc, R10, RBP, 16 + off, 8, false)
+        x64_store_mem(enc, R10, RSP, off, 8)
+        off += 8
+    }
+    x64_call_reg(enc, R11)
+    x64_store_mem(enc, RAX, RBP, gp_spill, 8)
+    x64_store_mem(enc, RDX, RBP, gp_spill + 8, 8)
+    x64_store_xmm_mem(enc, true, XMM0, RBP, fp_spill)
+    x64_store_xmm_mem(enc, true, XMM1, RBP, fp_spill + 8)
+    x64_lea_mem(enc, RDI, RBP, node)
+    x64_call_symbol(enc, "keel_hp_direct_pop_reader")
+    x64_load_mem(enc, RAX, RBP, gp_spill, 8, false)
+    x64_load_mem(enc, RDX, RBP, gp_spill + 8, 8, false)
+    x64_load_xmm_mem(enc, true, XMM0, RBP, fp_spill)
+    x64_load_xmm_mem(enc, true, XMM1, RBP, fp_spill + 8)
+    let restored = dx_emit_epilogue_restore(enc, DxTargetAbi.SysV)
+    debug_fns.push(DxDebugFn {
+        source_name: f.signature.name + "$hotpatch_dispatch", linkage_name: dx_fn_symbol(f),
+        file_idx: file_idx, decl_line: if f.location.line > 0 { f.location.line } else { 1 },
+        text_offset: start, text_size: x64_pos(enc) - start, frame_restored_at: restored,
+        ret_type_id: f.signature.result, lines: Vec[DxDebugLineRow].new(), locals: Vec[DxLocalInfo].new(),
+    })
+    x64_bind_label(enc, unpin)
+    dx_hotpatch_readers(enc, true)
+    x64_jmp(enc, original)
+}
+
+fn dx_emit_hotpatch_data(data: ByteBuffer, relocations: Vec[ElfRelocation], definitions: Vec[ElfSymbol],
+                          enc: X64Encoder, externs: HashMap[String, i64], hotpatch: DxHotpatch,
+                          has_main: bool) -> Result[void, String] {
+    let slot_start = data.len()
+    binary_zeroes(data, 16) catch { return Err("out of memory in .data hotpatch slot") }
+    definitions.push(ElfSymbol { name: DX_HOTPATCH_SLOT, section: ".data", offset: slot_start, size: 16, kind: ELF_OBJECT })
+    if !has_main { return Ok(void) }
+
+    let emitted = HashMap[String, i64].new()
+    defer emitted.destroy()
+    let table_start = data.len()
+    for relocation in enc.relocs {
+        let name = relocation.target
+        if emitted.len() == 64 { break }
+        if !externs.contains(name) || emitted.contains(name) || byte_len(name) >= 64 { continue }
+        let _new = emitted.insert(name, 1)
+        let offset = data.len()
+        binary_cstring(data, name) catch { return Err("out of memory in hotpatch exports") }
+        binary_zeroes(data, 72 - (data.len() - offset)) catch { return Err("out of memory in hotpatch exports") }
+        relocations.push(ElfRelocation { offset: offset + 64, target: name, kind: R_X86_64_64, addend: 0 })
+    }
+    binary_zeroes(data, 72) catch { return Err("out of memory in hotpatch exports") }
+    definitions.push(ElfSymbol { name: DX_HOTPATCH_EXPORTS, section: ".data", offset: table_start,
+        size: data.len() - table_start, kind: ELF_OBJECT })
+    let path_start = data.len()
+    binary_cstring(data, hotpatch.socket) catch { return Err("out of memory in hotpatch socket path") }
+    definitions.push(ElfSymbol { name: DX_HOTPATCH_SOCKET, section: ".data", offset: path_start,
+        size: data.len() - path_start, kind: ELF_OBJECT })
+    return Ok(void)
+}
+
 fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
-    out_hits: Option[Vec[i64]]) -> Result[ByteBuffer, String] {
+    out_hits: Option[Vec[i64]], hotpatch_options: DxHotpatch) -> Result[ByteBuffer, String] {
+    let hotpatch_symbol = hotpatch_options.symbol
+    if hotpatch_symbol != "" && abi != DxTargetAbi.SysV { return Err("Direct hotpatch requires ELF x86_64") }
     let vtables_by_pair = HashMap[String, String].new()
     defer vtables_by_pair.destroy()
 
@@ -1770,6 +1915,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
     let mut total_cache_hits: i64 = 0
     let mut defined_count: i64 = 0
     let mut main_file_idx: i64 = 0
+    let mut has_hotpatch_entry = false
 
     fi = 0
     while fi < module.functions.len() {
@@ -1779,6 +1925,14 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             continue
         }
         while x64_pos(enc) % 16 != 0 { x64_b(enc, 0x90) }
+        let sym = dx_fn_symbol(f)
+        let hotpatch = hotpatch_symbol != "" && (sym == hotpatch_symbol || f.export_symbol == hotpatch_symbol)
+        let original = if hotpatch { x64_new_label(enc) } else { -1 }
+        if hotpatch {
+            if has_hotpatch_entry { return Err("ambiguous Direct hotpatch symbol " + hotpatch_symbol) }
+            has_hotpatch_entry = true
+            x64_bind_label(enc, original)
+        }
         let fn_start = x64_pos(enc)
 
         let fn_fidx = if f.source_file != "" {
@@ -1840,7 +1994,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         }
 
         // Spill incoming ABI registers BEFORE zeroing `ret_val_slot` (rep stosb clobbers RCX/RDI!).
-        try dx_spill_parameters(module, enc, frame, f)
+        let incoming_stack_bytes = try dx_spill_parameters(module, enc, frame, f)
         if ret_lay.size > 0 {
             dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
         }
@@ -1876,14 +2030,19 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         }
         let restored_at = try dx_emit_epilogue(module, enc, cache, frame, f)
         let _aligned_frame = dx_patch_frame_size(enc, frame)
-        try x64_resolve_fixups(enc)
-
         total_cache_hits += dx_cache_hits(cache)
         let fn_size = x64_pos(enc) - fn_start
-        let sym = dx_fn_symbol(f)
-        definitions.push(ElfSymbol { name: sym, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
+        let entry_start = if hotpatch { x64_pos(enc) } else { fn_start }
+        if hotpatch { dx_emit_hotpatch_entry(enc, frame, original, incoming_stack_bytes, f, fn_fidx, debug_fns) }
+        try x64_resolve_fixups(enc)
+        let entry_size = if hotpatch { x64_pos(enc) - entry_start } else { fn_size }
+        definitions.push(ElfSymbol { name: sym, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
         if f.export_symbol != "" && f.export_symbol != sym {
-            definitions.push(ElfSymbol { name: f.export_symbol, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
+            definitions.push(ElfSymbol { name: f.export_symbol, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
+        }
+        if hotpatch {
+            definitions.push(ElfSymbol { name: direct_x86_64_hotpatch_body(hotpatch_symbol), section: ".text",
+                offset: fn_start, size: fn_size, kind: ELF_FUNC })
         }
         unwind_fns.push(CoffUnwindFn { begin_offset: fn_start, end_offset: fn_start + fn_size })
 
@@ -1953,9 +2112,13 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         while x64_pos(enc) % 16 != 0 { x64_b(enc, 0x90) }
         try dx_emit_c_main_entry(
             abi, module, enc, definitions, unwind_fns, extern_set, externs, debug_fns,
-            module.functions.index_get(main_idx), main_file_idx
+            module.functions.index_get(main_idx), main_file_idx, hotpatch_options
         )
         try x64_resolve_fixups(enc)
+    }
+    if hotpatch_symbol != "" {
+        if !has_hotpatch_entry { return Err("undefined Direct hotpatch symbol " + hotpatch_symbol) }
+        try dx_emit_hotpatch_data(data_buf, data_relocs, definitions, enc, extern_set, hotpatch_options, main_idx >= 0)
     }
 
     let extras = Vec[ElfExtraSection].new()
@@ -2019,12 +2182,12 @@ pub fn direct_x86_64_object_from_pir(abi_module: LkpModule, pir: PirModule, inpu
     let abi = try dx_target_abi_for(target)
     let module = try dx_ingest_verified_pir(abi_module, pir)
     defer lkp_from_pir_destroy(module)
-    return dx_emit_module(module, input, abi, None)
+    return dx_emit_module(module, input, abi, None, DxHotpatch {})
 }
 
 fn dx_ingest_verified_pir(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
-    if !pir.is_publishable() { return Err("direct_x86_64 requires verified PIR") }
-    let module = lkp_from_pir(abi_module, pir.read_pools()) catch message {
+    let module = lkp_from_pir(abi_module, pir) catch message {
+        if message == "backend requires verified PIR" { return Err("direct_x86_64 requires verified PIR") }
         if message == "PIR ABI identity mismatch" { return Err("direct_x86_64 " + message) }
         return Err(message)
     }
@@ -2040,7 +2203,7 @@ struct DxPirAttempt {
     emit_ns: i64 = 0,
 }
 
-fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]]) -> DxPirAttempt {
+fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]], hotpatch: DxHotpatch) -> DxPirAttempt {
     let bridge = dx_pir_now()
     let bridged = lkp_to_pir(module, input)
     let bridge_ns = dx_pir_now() - bridge
@@ -2059,7 +2222,7 @@ fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Opti
 
     let emit = dx_pir_now()
     let mut attempt = DxPirAttempt {
-        object: dx_emit_module(projected, input, abi, out_hits), bridge_ns: bridge_ns, ingest_ns: ingest_ns,
+        object: dx_emit_module(projected, input, abi, out_hits, hotpatch), bridge_ns: bridge_ns, ingest_ns: ingest_ns,
     }
     attempt.emit_ns = dx_pir_now() - emit
     return attempt
@@ -2079,6 +2242,15 @@ pub fn direct_x86_64_object_for_target_with_stats(
     target: String,
     out_hits: Option[Vec[i64]],
 ) -> Result[ByteBuffer, String] {
+    return dx_object_for_target(kir, input, target, out_hits, DxHotpatch {})
+}
+
+pub fn direct_x86_64_hotpatch_object(kir: String, input: String, target: String, hotpatch: DxHotpatch) -> Result[ByteBuffer, String] {
+    return dx_object_for_target(kir, input, target, None, hotpatch)
+}
+
+fn dx_object_for_target(kir: String, input: String, target: String, out_hits: Option[Vec[i64]],
+                        hotpatch: DxHotpatch) -> Result[ByteBuffer, String] {
     let abi = try dx_target_abi_for(target)
     let mode = dx_pir_env("KEEL_DIRECT_X86_64_IR")
     let trace = dx_pir_env("KEEL_DIRECT_X86_64_IR_TIMINGS") == "1"
@@ -2094,7 +2266,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
     let mut ingest_ns: i64 = 0
     let mut emit_ns: i64 = 0
     if mode != "lkp" {
-        let attempt = dx_try_pir(module, input, abi, out_hits)
+        let attempt = dx_try_pir(module, input, abi, out_hits, hotpatch)
         bridge_ns = attempt.bridge_ns
         ingest_ns = attempt.ingest_ns
         emit_ns = attempt.emit_ns
@@ -2111,7 +2283,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
     }
 
     let emit = dx_pir_now()
-    let object = try dx_emit_module(module, input, abi, out_hits)
+    let object = try dx_emit_module(module, input, abi, out_hits, hotpatch)
     if trace {
         dx_pir_log_timings("lkp", parse, parse_ns, bridge_ns, ingest_ns, emit_ns + (dx_pir_now() - emit))
     }

@@ -1,0 +1,327 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#include "rt_mem_internal.h"
+
+/* Kova owns both lists and uses only the low 32 bits as the atomic gate. */
+static struct {
+    union { uintptr_t align; KEEL_RT_ATOMIC(uint32_t) state; } gate;
+    void* head;
+    void* claims;
+} foreign_shards[64];
+
+KEEL_WASM_ABI void* keel_mem_foreign_shards(void) { return foreign_shards; }
+
+KEEL_WASM_ABI void keel_mem_spin_pause(void) {
+#if !defined(__wasm__)
+    keel_wait_spin_pause();
+#endif
+}
+
+#if !defined(__wasm__)
+#include <stdlib.h>
+#include <string.h>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+void* keel_mem_aligned_alloc(size_t alignment, size_t size) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    return aligned_alloc(alignment, size);
+#endif
+}
+
+void keel_mem_aligned_free(void* ptr) {
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
+/* The registered value belongs to the exiting host thread or Windows fiber. */
+static void drain_arena_cache(void);
+
+#if defined(_WIN32)
+static INIT_ONCE cache_once = INIT_ONCE_STATIC_INIT;
+static DWORD cache_key;
+static void CALLBACK exit_thread_cache(void* arg) {
+    /* DeleteFiber can invoke this callback on behalf of a different fiber. */
+    if (FlsGetValue(cache_key) == arg) FlsSetValue(cache_key, NULL);
+    kova_mem_destroy_thread_cache(arg);
+}
+static BOOL CALLBACK create_cache_key(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once; (void)arg; (void)context;
+    cache_key = FlsAlloc(exit_thread_cache);
+    if (cache_key == FLS_OUT_OF_INDEXES) return FALSE;
+    atexit(drain_arena_cache);
+    return TRUE;
+}
+static bool init_cache_key(void) {
+    return InitOnceExecuteOnce(&cache_once, create_cache_key, NULL, NULL) != 0;
+}
+/* FLS keeps the cleanup callback attached to the fiber that owns this cache. */
+arena_cache_t* keel_mem_current_cache(void) {
+    return init_cache_key() ? FlsGetValue(cache_key) : NULL;
+}
+static bool set_cache(arena_cache_t* cache) { return FlsSetValue(cache_key, cache) != 0; }
+#else
+static pthread_once_t cache_once = PTHREAD_ONCE_INIT;
+static pthread_key_t cache_key;
+static bool cache_key_ready;
+static void exit_thread_cache(void* arg) { kova_mem_destroy_thread_cache(arg); }
+static void create_cache_key(void) {
+    cache_key_ready = pthread_key_create(&cache_key, exit_thread_cache) == 0;
+    atexit(drain_arena_cache);
+}
+static bool init_cache_key(void) {
+    return pthread_once(&cache_once, create_cache_key) == 0 && cache_key_ready;
+}
+arena_cache_t* keel_mem_current_cache(void) {
+    return init_cache_key() ? pthread_getspecific(cache_key) : NULL;
+}
+static bool set_cache(arena_cache_t* cache) { return pthread_setspecific(cache_key, cache) == 0; }
+#endif
+
+static void drain_arena_cache(void) {
+    arena_cache_t* cache = keel_mem_current_cache();
+    if (cache && set_cache(NULL)) kova_mem_destroy_thread_cache(cache);
+    keel_mem_drain_shared_cache();
+}
+
+bool keel_mem_cache_attach(arena_cache_t* cache) {
+    return init_cache_key() && set_cache(cache);
+}
+#endif
+
+KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
+    static KEEL_RT_ATOMIC(uint64_t) last_resource_incarnation;
+    uint64_t last = keel_rt_atomic_load(&last_resource_incarnation, memory_order_relaxed);
+    do {
+        if (last == UINT64_MAX) {
+            keel_trap(KEEL_RT_TRAP_TEXT("resource incarnation counter exhausted"));
+        }
+    } while (!keel_rt_atomic_cas_weak(&last_resource_incarnation, &last, last + 1,
+                                     memory_order_relaxed, memory_order_relaxed));
+    return last + 1;
+}
+
+#if !defined(__wasm__)
+#include <inttypes.h>
+#include <stdio.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include "keel/runtime/rt_debug.h"
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#elif !defined(__APPLE__) && !defined(_WIN32)
+#include <unwind.h>
+#endif
+
+/* Storage only. Arena logic and synchronization of these fields live in Kova. */
+keel_chunk_pool_t keel_mem_global_chunks;
+chunk_chain_t keel_mem_cached_arena_chunks;
+arena_cache_t* keel_mem_arena_caches;
+static struct {
+    uintptr_t index[1024];
+    KEEL_RT_ATOMIC(int32_t) sanitize, quarantine;
+    uintptr_t quarantined[8], quarantine_next;
+    KEEL_RT_ATOMIC(uint64_t) next_generation;
+} pool_storage = {.next_generation = 1};
+static struct {
+    KEEL_RT_ATOMIC(uint32_t) mode;
+    KEEL_RT_ATOMIC(int64_t) warn_bytes;
+    KEEL_RT_ATOMIC(uint64_t) stacks[KEEL_MEM_PC_SLOTS][KEEL_MEM_PC_DEPTH];
+} obs_storage = {.warn_bytes = -1};
+static void* dma_pins;
+
+void* keel_mem_pool_storage(void) { return &pool_storage; }
+void* keel_mem_obs_storage(void) { return &obs_storage; }
+void* keel_mem_dma_slot(void) { return &dma_pins; }
+keel_chunk_pool_t* keel_mem_pool_global(void) { return &keel_mem_global_chunks; }
+chunk_chain_t* keel_mem_pool_cached_chain(void) { return &keel_mem_cached_arena_chunks; }
+arena_cache_t** keel_mem_cache_list_slot(void) { return &keel_mem_arena_caches; }
+
+_Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(keel_chunk_hdr_t) == 48 &&
+               sizeof(keel_chunk_birth_t) == 16, "native arena ABI");
+_Static_assert(sizeof(obs_storage) + (sizeof(keel_chunk_birth_t) + sizeof(uint16_t) +
+               2 * sizeof(uint32_t)) * ((1ULL << 30) / KEEL_CHUNK_SIZE) <= 512 * 1024,
+               "arena observation metadata budget");
+
+#if defined(_WIN32)
+static keel_os_mutex_t chunk_gate;
+static INIT_ONCE chunk_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK chunk_gate_init(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once; (void)arg; (void)context;
+    return keel_os_mutex_init(&chunk_gate);
+}
+
+void keel_mem_lock_chunks(void) {
+    if (!InitOnceExecuteOnce(&chunk_once, chunk_gate_init, NULL, NULL)) abort();
+    keel_os_mutex_lock(&chunk_gate);
+}
+#else
+static keel_os_mutex_t chunk_gate = PTHREAD_MUTEX_INITIALIZER;
+
+void keel_mem_lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
+#endif
+
+void keel_mem_unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
+
+void* keel_mem_page_alloc(size_t size) {
+#if defined(_WIN32)
+    /* VirtualAlloc reservations provide the required 64 KiB alignment. */
+    _Static_assert(KEEL_CHUNK_SIZE == 65536, "Windows chunk alignment");
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    return aligned_alloc(KEEL_CHUNK_SIZE, size);
+#endif
+}
+
+void keel_mem_page_free(void* ptr) {
+#if defined(_WIN32)
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    free(ptr);
+#endif
+}
+
+bool keel_mem_page_reclaim(void* base) {
+#if defined(MADV_FREE)
+    return madvise(base, KEEL_CHUNK_SIZE, MADV_FREE) == 0;
+#elif defined(MADV_DONTNEED)
+    return madvise(base, KEEL_CHUNK_SIZE, MADV_DONTNEED) == 0;
+#else
+    (void)base;
+    return false;
+#endif
+}
+
+bool keel_mem_page_protect(void* base, bool protect) {
+#if defined(_WIN32)
+    DWORD old;
+    return VirtualProtect(base, KEEL_CHUNK_SIZE, protect ? PAGE_NOACCESS : PAGE_READWRITE, &old) != 0;
+#else
+    return mprotect(base, KEEL_CHUNK_SIZE, protect ? PROT_NONE : PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+uintptr_t* keel_mem_owner_slot(void) {
+    static KEEL_THREAD_LOCAL uintptr_t owner;
+    return &owner;
+}
+
+uint64_t keel_mem_resident_bytes(void) {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        return info.resident_size;
+#elif defined(__linux__)
+    FILE* statm = fopen("/proc/self/statm", "r");
+    long pages = 0, resident = 0;
+    if (!statm) return 0;
+    int fields = fscanf(statm, "%ld %ld", &pages, &resident);
+    fclose(statm);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (fields == 2 && resident > 0 && page_size > 0) return (uint64_t)resident * (uint64_t)page_size;
+#endif
+    return 0;
+}
+
+uint64_t keel_mem_peak_resident_bytes(void) {
+#if defined(__APPLE__) || defined(__linux__)
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#if defined(__APPLE__)
+        return (uint64_t)usage.ru_maxrss;
+#else
+        return (uint64_t)usage.ru_maxrss * 1024;
+#endif
+    }
+#endif
+    return 0;
+}
+
+void keel_mem_print_warning(int64_t used, int64_t threshold, int64_t budget) {
+    fprintf(stderr, "kova arena high-watermark: peak used_bytes=%" PRId64
+            " budget=%" PRId64 " arena_budget=%" PRId64 "\n", used, threshold, budget);
+}
+
+void keel_mem_print_stage(const char* phase, uint64_t rss, uint64_t peak, int64_t used,
+                          uint64_t bytes, int64_t objects) {
+    fprintf(stderr, "kova stage memory: %s rss_bytes=%" PRIu64 " peak_rss_bytes=%" PRIu64
+            " arena_used_bytes=%" PRId64 " arena_chunk_bytes=%" PRIu64 " arena_allocations=%" PRId64 "\n",
+            phase, rss, peak, used, bytes, objects);
+}
+
+void keel_mem_print_site(const char* phase, unsigned id, uint64_t bytes, size_t chunks, size_t largest) {
+    fprintf(stderr, "kova stage memory site: %s chunk_bytes=%" PRIu64
+            " chunks=%zu largest_large_bump_bytes=%zu stack=", phase, bytes, chunks, largest);
+    uint64_t pcs[KEEL_MEM_PC_DEPTH];
+    if (keel_mem_pc_lookup(id, pcs)) {
+        for (unsigned i = 0; i < KEEL_MEM_PC_DEPTH && pcs[i]; ++i) {
+#if defined(__APPLE__) || defined(__linux__)
+            Dl_info symbol;
+            if (dladdr((const void*)(uintptr_t)(pcs[i] - 1), &symbol) && symbol.dli_sname) {
+                fprintf(stderr, "%s ", symbol.dli_sname);
+                continue;
+            }
+#endif
+            fprintf(stderr, "0x%" PRIx64 " ", pcs[i]);
+        }
+    } else {
+        fputs(id == 0 ? "unattributed" : "census-overflow", stderr);
+    }
+    fputc('\n', stderr);
+}
+
+#if !defined(__APPLE__) && !defined(_WIN32) && !defined(__GLIBC__)
+struct arena_unwind { uint64_t* pcs; unsigned count; };
+static _Unwind_Reason_Code capture_frame(struct _Unwind_Context* ctx, void* arg) {
+    struct arena_unwind* unwind = arg;
+    unsigned frame = unwind->count++;
+    if (frame < 3) return _URC_NO_REASON;
+    unwind->pcs[frame - 3] = _Unwind_GetIP(ctx);
+    return frame + 1 == 3 + KEEL_MEM_PC_DEPTH ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+#endif
+
+uint32_t keel_mem_capture_stack_id(uint64_t caller_pc) {
+    uint64_t pcs[KEEL_MEM_PC_DEPTH] = {0};
+#if defined(_WIN32)
+    void* frames[KEEL_MEM_PC_DEPTH];
+    unsigned count = CaptureStackBackTrace(3, KEEL_MEM_PC_DEPTH, frames, NULL);
+    for (unsigned i = 0; i < count; ++i) pcs[i] = (uintptr_t)frames[i];
+#elif defined(__APPLE__)
+    uint64_t frames[2 + KEEL_MEM_PC_DEPTH] = {0};
+    keel_debug_capture_pcs(frames, 2 + KEEL_MEM_PC_DEPTH);
+    memcpy(pcs, frames + 2, sizeof(pcs));
+#elif defined(__GLIBC__)
+    void* frames[3 + KEEL_MEM_PC_DEPTH];
+    int count = backtrace(frames, 3 + KEEL_MEM_PC_DEPTH);
+    for (int i = 3; i < count; ++i) pcs[i - 3] = (uintptr_t)frames[i];
+#else
+    struct arena_unwind unwind = {pcs, 0};
+    _Unwind_Backtrace(capture_frame, &unwind);
+#endif
+    if (caller_pc) pcs[0] = caller_pc;
+    return keel_mem_pc_intern(pcs);
+}
+#endif
+
+KEEL_WASM_ABI void keel_mem_gc_scrub(void* payload, size_t size) {
+    volatile unsigned char* bytes = payload;
+    for (size_t i = 0; i < size; ++i) bytes[i] = 0;
+}

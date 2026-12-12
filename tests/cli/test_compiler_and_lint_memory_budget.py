@@ -215,6 +215,115 @@ pub fn main() -> i64 {{
             self.assertLess(peaks[2] - peaks[0], 80 * MB, f"lint peak RSS for 2, 8 and 24 files: {peaks}")
             self.assertLess(peaks[2] - peaks[1], 40 * MB, f"lint peak RSS after warmup: {peaks}")
 
+    def test_same_package_directory_lint_shares_source_checks_and_semantic_hints(self):
+        (self.directory / "mod.kova").write_text('Mod {name: "package_batch"}\n', encoding="utf-8")
+        src = self.directory / "src"
+        src.mkdir()
+        count = 24
+        for i in range(count):
+            source = ('package package_batch.unit\n@allow(W0102, reason: "fixture")\n'
+                      f'pub fn value_{i}(n: i64) -> i64 {{ return n + 1 }}\n')
+            source += "".join(
+                f"@pure\n@no_alloc\npub fn payload_{i}_{j}(n: i64) -> i64 {{ return n + {j} }}\n"
+                for j in range(32)
+            )
+            (src / f"part_{i:03}.kova").write_text(source, encoding="utf-8")
+
+        reports = []
+        peaks = []
+        for checked, target in ((1, src / "part_000.kova"), (count, src)):
+            result, peak = self.invoke("lint", "--format=json", "--no-baseline", "--ai-hints",
+                                       target, trace=True)
+            self.assert_exit(result, 0)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["checked"], checked)
+            self.assertEqual(report["errors"], [])
+            # Each origin loads the whole package. Count the file-batch checks
+            # directly so frontend runtime does not obscure repeated scans.
+            checks = sum(match[1] == "lint_file_check" for match in TRACE_LINE.finditer(result.stderr))
+            self.assertEqual(checks, count, f"lint({checked}) file checks")
+            self.assertLess(peak, 250 * MB, f"lint({checked}) peak RSS: {peak:,} bytes")
+            peaks.append(peak)
+            reports.append(report["warnings"])
+
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual([(Path(w["file"]).name, w["symbol"], w["code"]) for w in reports[1]], [
+            (f"part_{i:03}.kova", f"value_{i}", code)
+            for i in range(count) for code in ("W1204", "W1203")
+        ])
+        self.assertLess(peaks[1] - peaks[0], 60 * MB, f"single-origin and directory lint peak RSS: {peaks}")
+
+    def test_cross_file_lint_batches_preserve_order_with_bounded_rss(self):
+        (self.directory / "mod.kova").write_text('Mod {name: "batch_lint"}\n', encoding="utf-8")
+        src = self.directory / "src"
+        src.mkdir()
+        modules = [f"dep_{i:02}" for i in range(6)]
+        expected = []
+        for name in modules:
+            path = src / f"{name}.kova"
+            handle = f"Handle_{name}"
+            method_prefix = f"    pub fn read_{name}(self) -> i64 {{ let "
+            source = f"""package batch_lint.{name}
+struct {handle} {{ id: i64 }}
+impl {handle} {{
+    fn close(move self) {{}}
+{method_prefix}unused_method = 1; return self.id }}
+}}
+fn fallible_{name}() -> Result[i64, i64] {{ return Ok(1) }}
+pub fn cleanup_{name}() -> Result[i64, i64] {{
+    let first = {handle} {{ id: 1 }}
+    let second = {handle} {{ id: 2 }}
+    let result = try fallible_{name}()
+    defer first.close()
+    defer second.close()
+    return Ok(result)
+}}
+pub fn value_{name}() -> i64 {{ return 1 }}
+"""
+            expected.append((str(path), 5, len(method_prefix) + 1, f"read_{name}", "W0102",
+                             "unused variable `unused_method`"))
+            for line, binding in ((9, "first"), (10, "second")):
+                expected.append((str(path), line, 9, f"cleanup_{name}", "W0108",
+                                 f"resource `{binding}` can leave scope without release"))
+            for binding in ("first", "second"):
+                expected.append((str(path), 11, 18, f"cleanup_{name}", "W1003",
+                                 f"register cleanup for `{binding}` before this fallible step"))
+            for i in range(128):
+                binding = f"unused_{i:03}"
+                symbol = f"warning_{name}_{i:03}"
+                line = 17 + i
+                prefix = f"pub fn {symbol}() -> i64 {{ let "
+                source += f"{prefix}{binding} = 1; return 0 }}\n"
+                expected.append((str(path), line, len(prefix) + 1, symbol, "W0102", f"unused variable `{binding}`"))
+            # Processing a finding must not rebuild the file's unrelated tokens.
+            source += "".join(
+                f"pub fn payload_{name}_{i}(value: i64) -> i64 {{ return value + {i} }}\n" for i in range(320)
+            )
+            path.write_text(source, encoding="utf-8")
+
+        roots = [src / f"root_{i}.kova" for i in range(2)]
+        for path, order in zip(roots, (modules, reversed(modules))):
+            imports = "".join(f"import {name}\n" for name in order)
+            calls = " + ".join(f"{name}.value_{name}()" for name in modules)
+            path.write_text(f"package batch_lint.{path.stem}\n{imports}"
+                            f"pub fn main() -> i64 {{ return {calls} }}\n", encoding="utf-8")
+
+        reports = []
+        for paths in (roots, roots[::-1]):
+            result, peak = self.invoke("lint", "--format=json", "--no-baseline", *paths)
+            self.assert_exit(result, 0)
+            self.assertLess(peak, 650 * MB, f"multi-file lint peak RSS: {peak:,} bytes")
+            reports.append(result.stdout)
+        self.assertEqual(reports[0], reports[1])
+        report = json.loads(reports[0])
+        self.assertEqual(report["checked"], len(roots))
+        self.assertEqual(report["errors"], [])
+        actual = [(w["file"], w["line"], w["col"], w["symbol"], w["code"], w["message"]) for w in report["warnings"]]
+        self.assertEqual(len(actual), len(expected))
+        for actual_item, expected_item in zip(actual, expected):
+            self.assertEqual(actual_item, expected_item)
+        self.assertEqual(report["warning_count"], len(expected))
+
 
 if __name__ == "__main__":
     unittest.main()

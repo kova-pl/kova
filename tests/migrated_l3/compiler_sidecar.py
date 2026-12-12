@@ -1,8 +1,17 @@
-"""Stage a compiler's shared LLVM bridge beside a test executable."""
+"""Stage test compilers and their shared LLVM bridge."""
 
 from pathlib import Path
 import shutil
 import sys
+
+
+def stage_distribution_compiler(compiler: Path, root: Path) -> Path:
+    """Copy the executable into the distribution whose sources it will load."""
+    executable = root / "bin" / compiler.name
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(compiler, executable)
+    stage_shared_bridge(compiler, executable)
+    return executable
 
 
 def stage_shared_bridge(compiler: Path, executable: Path) -> Path | None:

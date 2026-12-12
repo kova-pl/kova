@@ -158,6 +158,27 @@ class ProgressiveLintPhase2Tests(CliTest):
         self.assertTrue(any("`_handle`" in item["message"] for item in warnings))
         self.findings(report, "W1003", "late", "late_postfix")
 
+    def test_cleanup_reports_each_resource_at_the_same_fallible_step(self):
+        path = self.source("""
+            struct Handle { id: i64 }
+            impl Handle { fn close(self) {} }
+            fn fallible() -> Result[i64, i64] { return Err(9) }
+
+            pub fn late_cleanup() -> Result[i64, i64] {
+                let first = Handle { id: 1 }
+                let second = Handle { id: 2 }
+                let result = try fallible()
+                defer first.close()
+                defer second.close()
+                return Ok(result)
+            }
+        """)
+        findings = self.findings(self.lint(path), "W1003", "late_cleanup", "late_cleanup")
+        self.assertCountEqual([item["message"] for item in findings], [
+            "register cleanup for `first` before this fallible step",
+            "register cleanup for `second` before this fallible step",
+        ])
+
     def test_owning_pattern_bindings_are_checked_after_guards(self):
         path = self.source("""
             struct Handle { id: i64 }

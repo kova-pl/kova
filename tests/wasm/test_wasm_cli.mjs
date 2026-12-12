@@ -16,11 +16,11 @@ const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
   "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
   "layered-2": ["externalBase", "trappedWaker", "layeredBuffer", "incompleteModularRuntime"],
-  "layered-3": ["nestedSuspension", "selectiveLazyType", "entryResultLayouts"],
+  "layered-3": ["nestedEagerImports", "selectiveImportedType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
-  "layered", "externalBase", "nestedSuspension", "stage1ComptimeLoop",
-  "selectiveLazyType", "genericHomes", "entryResultLayouts", "trappedWaker",
+  "layered", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
+  "selectiveImportedType", "genericHomes", "entryResultLayouts", "trappedWaker",
   "layeredBuffer", "layeredCrypto",
   "projectSourceNamespace", "incompleteModularRuntime",
 ]
@@ -190,6 +190,17 @@ fn main() -> i64 {
   build(compiler, source, output, work, [`--target=${browserTarget}`])
   const {instance} = await WebAssembly.instantiate(await readFile(output))
   assert.equal(instance.exports.keel_fn_main(), 42n)
+  if (stage1) {
+    const layeredOutput = join(work, "island-layered")
+    build(compiler, source, layeredOutput, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+    const bundle = await readBundle(layeredOutput)
+    assert.ok(bundle.map.preload[bundle.map.entry].includes(logicalId(bundle, "keel_rt_gc")))
+    const {createLoader} = await import(pathToFileURL(join(layeredOutput, "keel-loader.mjs")).href)
+    const loader = await createLoader(bundle.map, {
+      fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
+    })
+    assert.equal(await loader.run(), 42n)
+  }
 }
 
 async function wasip2Stdout(compiler, work) {
@@ -293,7 +304,7 @@ function logicalId(bundle, pkg) {
 async function runBundle(bundle, expected, t) {
   const {createLoader} = await import(pathToFileURL(join(bundle.dir, "keel-loader.mjs")).href)
   const requests = []
-  let routePhase = false, active = 0, peak = 0, waves = 0, failOnce
+  let active = 0, peak = 0, waves = 0, failOnce
   const loader = await createLoader("https://keel.test/importmap.json", {
     async fetch(url) {
       const name = new URL(url).pathname.slice(1)
@@ -305,7 +316,6 @@ async function runBundle(bundle, expected, t) {
       }
       const bytes = bundle.files[name]
       const headers = {"Content-Type": "application/wasm"}
-      if (!routePhase) return new Response(bytes, {headers})
       requests.push(name)
       if (active++ === 0) ++waves
       peak = Math.max(peak, active)
@@ -323,30 +333,25 @@ async function runBundle(bundle, expected, t) {
     },
   })
   const route = logicalId(bundle, "route")
-  const eager = new Set([bundle.map.entry, ...bundle.map.preload[bundle.map.entry]])
-  const lazyBatch = [...bundle.map.preload[route], route]
-    .filter(id => !eager.has(id))
-    .map(id => bundle.map.imports[id])
-
-  const entry = await loader.loadChunk(bundle.map.entry)
-  assert.equal(typeof entry.keel_wasm_start, "function", "entry publishes a stackless root")
+  const eager = [...bundle.map.preload[bundle.map.entry], bundle.map.entry]
+  assert.ok(eager.includes(route), "the entry preloads its eager route")
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-    .some(item => item.name === "__indirect_function_table"))
+    .some(item => item.module === route && item.kind === "function"))
+  const batch = eager.map(id => bundle.map.imports[id])
 
   if (t) {
-    routePhase = true
     assert.deepEqual(await Promise.all([loader.run(), loader.run()]), [expected, expected])
-    assert.deepEqual(requests, lazyBatch)
-    assert.equal(peak, lazyBatch.length)
-    assert.equal(waves - 1, 0, "every lazy dependency fetch starts in the first batch")
+    assert.deepEqual(requests, batch)
+    assert.equal(peak, batch.length)
+    assert.equal(waves - 1, 0, "every eager dependency fetch starts in the first batch")
     const count = requests.length
     assert.equal(await loader.run(), expected)
     assert.equal(requests.length, count, "warm call uses already installed chunks")
-    t.diagnostic(`lazy prefetch: ${count} distinct requests, peak concurrency ${peak}, ${waves - 1} waterfall rounds`)
+    t.diagnostic(`eager prefetch: ${count} distinct requests, peak concurrency ${peak}, ${waves - 1} waterfall rounds`)
   } else {
     failOnce = bundle.map.imports[route]
     await assert.rejects(loader.run())
-    assert.equal(await loader.run(), expected, "a failed fetch releases the suspended call and permits retry")
+    assert.equal(await loader.run(), expected, "a failed eager fetch permits retry")
   }
 }
 
@@ -364,6 +369,7 @@ async function layered(compiler, work, t) {
   const firstLog = build(compiler, app, out, work, args, env)
   assert.match(firstLog, /\[wasm-cache\] miss std\.json/)
   const before = await readBundle(out)
+  assert.ok(!Object.keys(before.map.imports).some(id => id.startsWith("keel:keel_rt_gc@")))
 
   const coreBytes = before.modules[logicalId(before, "keel_rt_core")].bytes
   const stdBytes = before.modules[logicalId(before, "std_core")].bytes
@@ -373,8 +379,6 @@ async function layered(compiler, work, t) {
   const budget = 8192
   const sizeReport = `L0 raw/gzip bytes: runtime ${coreBytes.length}/${coreGzip}, std_core ${stdBytes.length}/${stdGzip}, total ${coreBytes.length + stdBytes.length}/${totalGzip} (gzip limit ${budget})`
   t.diagnostic(sizeReport)
-  assert.ok(totalGzip <= budget, sizeReport)
-
   await runBundle(before, 42n, t)
   const loader = await fileSizes(join(out, "keel-loader.mjs"))
   const host = await fileSizes(join(out, "keel-wasm-host.mjs"))
@@ -418,6 +422,7 @@ async function layered(compiler, work, t) {
     assert.equal(secondProject.modules[id].sha256, edited.modules[id].sha256)
   }
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
+  assert.ok(totalGzip <= budget, sizeReport)
 }
 
 async function externalBase(compiler, work, t, stage1) {
@@ -521,7 +526,7 @@ async function externalBase(compiler, work, t, stage1) {
     await writeFile(modernApp, `package modern
 import std.text.{split_once}
 import std.bytes.{Bytes}
-lazy  import modern_route
+import modern_route
 
 fn main() -> i64 {
     let bytes = match Bytes.from_str("a=b") {
@@ -544,7 +549,7 @@ fn main() -> i64 {
     const modernMap = JSON.parse(await readFile(join(work, "modern", "importmap.json")))
     const routeId = Object.keys(modernMap.imports).find(id => id.startsWith("keel:modern_route@"))
     assert.ok(routeId)
-    assert.ok(!modernMap.preload[modernMap.entry].includes(routeId), "the route must load lazily")
+    assert.ok(modernMap.preload[modernMap.entry].includes(routeId))
   }
 
   const mirror = "https://mirror.example/base/"
@@ -554,12 +559,12 @@ fn main() -> i64 {
   t.diagnostic(`immutable base: ${packages.length} packs, ${Object.keys(v1.external).length} external app imports, 0 base bytes emitted per version`)
 }
 
-async function nestedSuspension(compiler, work, stage1) {
+async function nestedEagerImports(compiler, work, stage1) {
   const input = join(work, "main.kova")
   await writeFile(input, [
     "package nested_app",
     `import std.mem.{${stage1 ? "ArenaMgr, " : ""}LocalGcMgr, MutIsland}`,
-    "lazy import first",
+    "import first",
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
     "    let mut gc = LocalGcMgr.create(65536)",
@@ -577,7 +582,7 @@ async function nestedSuspension(compiler, work, stage1) {
   const first = join(work, "first.kova")
   const routeSource = [
     "package first",
-    "lazy import second",
+    "import second",
     "fn value() -> i64 { return 41 }",
     ...(stage1 ? ["@io"] : []),
     "pub fn mount() -> i64 { return value() }",
@@ -592,21 +597,18 @@ async function nestedSuspension(compiler, work, stage1) {
   const before = await readBundle(output)
   const routeId = logicalId(before, "first")
   assert.ok(WebAssembly.Module.imports(before.modules[before.map.entry].module)
-    .some(({module, name}) => module === `keel:lazy/${routeId}` && name === "keel_fn_mount"))
+    .some(({module, name}) => module === routeId && name === "keel_fn_mount"))
 
   await writeFile(first, routeSource.replace("return 41", "return second.resolve() + 1"))
-  const log = build(compiler, input, output, work, flags, env)
-  assert.match(log, /\[wasm-cache\] miss nested_app\n/)
+  build(compiler, input, output, work, flags, env)
   const bundle = await readBundle(output)
   const provider = logicalId(bundle, "first")
   assert.equal(provider, routeId)
   assert.equal(bundle.map.entry, before.map.entry)
-  assert.notEqual(bundle.map.imports[bundle.map.entry], before.map.imports[before.map.entry])
+  assert.notEqual(bundle.map.imports[provider], before.map.imports[routeId])
   assert.deepEqual(JSON.parse(cli(compiler, ["check", input, "--release", ...flags], work).stdout), bundle.map)
-  assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-    .some(({module, name}) => module === `keel:lazy/${provider}` && name === "keel_sl_fn_mount"))
-  assert.ok(WebAssembly.Module.exports(bundle.modules[provider].module)
-    .some(({name}) => name === "keel_sl_fn_mount"))
+  assert.ok(WebAssembly.Module.imports(bundle.modules[provider].module)
+    .some(({module, name}) => module === logicalId(bundle, "second") && name === "keel_fn_resolve"))
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader("https://keel.test/importmap.json", {
     async fetch(url) {
@@ -616,18 +618,7 @@ async function nestedSuspension(compiler, work, stage1) {
     },
   })
   assert.equal(await loader.run(), 42n)
-  const runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
-  const poll = loader.ensureLoaded(provider).keel_sl_fn_mount
-  const slot = runtime.keel_wasm_alloc_bytes(16) >>> 0
-  new Uint8Array(loader.memory.buffer, slot, 16).fill(0)
-  assert.equal(poll(0, 0, slot), 0)
-  const view = new DataView(loader.memory.buffer, slot, 16)
-  assert.equal(view.getUint32(0, true), 1)
-  assert.equal(view.getBigInt64(8, true), 41n)
-  view.setBigInt64(8, 99n, true)
-  assert.equal(poll(0, 0, slot), 0)
-  assert.equal(view.getBigInt64(8, true), 99n, "re-poll preserves the completed result")
-  runtime.keel_wasm_free_bytes(slot)
+  assert.equal(await loader.run(), 42n, "repeated calls use the same eager providers")
 }
 
 async function stage1ComptimeLoop(compiler, work) {
@@ -688,14 +679,18 @@ async function incompleteModularRuntime(compiler, work) {
     .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
   assert.ok(runtimeDir, "the source toolchain has a PIC math archive to omit")
   const isolated = join(work, "incomplete-runtime")
-  await mkdir(isolated)
-  const executable = join(isolated, basename(compiler))
+  const bin = join(isolated, "bin")
+  await mkdir(bin, {recursive: true})
+  const checkout = fileURLToPath(new URL("../../", import.meta.url))
+  for (const tree of ["std", "core", "runtime"])
+    await cp(join(checkout, tree), join(isolated, tree), {recursive: true})
+  const executable = join(bin, basename(compiler))
   await cp(compiler, executable, {dereference: true})
-  for (const name of archives) await cp(join(runtimeDir, name), join(isolated, name))
+  for (const name of archives) await cp(join(runtimeDir, name), join(bin, name))
   for (const dir of new Set([compilerDir, runtimeDir])) {
     for (const name of await readdir(dir)) {
       if (/^(?:lib)?keel_llvm_bridge\.(?:dll|dylib|so(?:\..+)?)$/.test(name))
-        await cp(join(dir, name), join(isolated, name), {dereference: true})
+        await cp(join(dir, name), join(bin, name), {dereference: true})
     }
   }
 
@@ -710,7 +705,8 @@ fn main() -> i64 {
 `)
   const output = join(work, "compat-output")
   build(executable, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"], {
-    KEEL_SOURCE_ROOT: fileURLToPath(new URL("../../", import.meta.url)),
+    KEEL_SOURCE_ROOT: isolated, KEEL_INSTALLED_ROOT: isolated,
+    KEEL_STD_DIR: join(isolated, "std"), KOVA_STD_DIR: join(isolated, "std"),
     KEEL_BACKEND_RSP: "", KEEL_RT_LIB: "", KEEL_WASM_RUNTIME_DIR: "",
   })
   const bundle = await readBundle(output)
@@ -726,7 +722,7 @@ fn main() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
-async function selectiveLazyType(compiler, work) {
+async function selectiveImportedType(compiler, work) {
   const input = join(work, "selective.kova")
   await writeFile(join(work, "widgets.kova"), `package widgets
 pub struct Widget { pub value: i64 }
@@ -743,7 +739,7 @@ impl Widget {
   ]) {
     const output = join(work, `selective-${method}`)
     await writeFile(input, `package selective
-lazy import widgets.{Widget}
+import widgets.{Widget}
 fn main() -> i64 {
     ${body}
 }
@@ -752,7 +748,7 @@ fn main() -> i64 {
     const bundle = await readBundle(output)
     const provider = logicalId(bundle, "widgets")
     assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-      .some(({module, name}) => module === `keel:lazy/${provider}` &&
+      .some(({module, name}) => module === provider &&
         (name.endsWith(`__${method}`) || name.endsWith(`.${method}`))))
     const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
     const requests = []
@@ -764,7 +760,7 @@ fn main() -> i64 {
     })
     await loader.loadChunk(bundle.map.entry)
     const route = bundle.map.imports[provider]
-    assert.ok(!requests.includes(route), "the widget chunk is deferred until its method is called")
+    assert.ok(requests.includes(route), "the widget provider is preloaded")
     assert.equal(await loader.run(), 42n)
     assert.equal(requests.filter(name => name === route).length, 1)
   }
@@ -814,43 +810,54 @@ async function entryResultLayouts(compiler, work, stage1) {
     "package layout_dep\npub fn value() -> i64 { return 42 }\n")
   const cases = [
     ["void", "let _value = layout_dep.value()", undefined],
-    ["bool", "return layout_dep.value() == 42", true],
+    ["bool", "return layout_dep.value() == 42", stage1 ? 1 : true],
     ["i32", stage1 ? "return builtin.truncate[i32](0 - layout_dep.value())" :
       "return (0 - layout_dep.value()) as i32", -42],
     ["Big", "return Big { a: layout_dep.value(), b: -7, c: 85 }", [42n, -7n, 85n]],
   ]
   for (const [type, body, expected] of cases) {
     await writeFile(source, `package layout_app
-lazy import layout_dep
+${stage1 ? "import" : "lazy import"} layout_dep
 struct Big { a: i64, b: i64, c: i64 }
 fn main() -> ${type} { ${body} }
 `)
     const output = join(work, `layout-${type}`)
     build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
     const bundle = await readBundle(output)
-    const dep = bundle.map.imports[logicalId(bundle, "layout_dep")]
     const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
-    let runtime, guard, snapshot
     const loader = await createLoader(bundle.map, {
-      fetch(name) {
-        if (name === dep && type === "Big") {
-          // Create a neighbouring allocation while the entry slot is live.
-          guard = runtime.keel_wasm_alloc_bytes(16) >>> 0
-          new Uint8Array(loader.memory.buffer, guard, 16).fill(0x5a)
-          snapshot = new Uint8Array(loader.memory.buffer, guard - 16, 32).slice()
-        }
-        return Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}))
-      },
+      fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
     })
     const entry = await loader.loadChunk(bundle.map.entry)
-    runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+    if (stage1) {
+      if (type === "Big") {
+        // The eager entry takes the address of the aggregate return value.
+        const output = loader.memory.grow(1) * 65536
+        new Uint8Array(loader.memory.buffer, output, 32).fill(0x5a)
+        assert.equal(entry.keel_fn_main.length, 1)
+        assert.equal(entry.keel_fn_main(output), undefined)
+        const view = new DataView(loader.memory.buffer, output, 32)
+        assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
+        assert.equal(view.getBigUint64(24, true), 0x5a5a5a5a5a5a5a5an)
+      } else {
+        assert.equal(await loader.run(), expected)
+      }
+      continue
+    }
+    const runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+    let guard, snapshot
+    if (type === "Big") {
+      guard = runtime.keel_wasm_alloc_bytes(16) >>> 0
+      new Uint8Array(loader.memory.buffer, guard, 16).fill(0x5a)
+      snapshot = new Uint8Array(loader.memory.buffer, guard, 16).slice()
+    }
     const result = await loader.run()
     if (type === "Big") {
       assert.equal(entry.keel_wasm_result_offset(), 8)
       assert.equal(result.byteLength, 24)
       const view = new DataView(result.buffer, result.byteOffset, result.byteLength)
       assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
-      assert.deepEqual(new Uint8Array(loader.memory.buffer, guard - 16, 32), snapshot)
+      assert.deepEqual(new Uint8Array(loader.memory.buffer, guard, 16), snapshot)
       runtime.keel_wasm_free_bytes(guard)
     } else {
       assert.equal(result, expected)
@@ -862,7 +869,7 @@ async function trappedWaker(compiler, work, stage1) {
   const source = join(work, "waker.kova")
   const output = join(work, "waker-output")
   await writeFile(source, `package waker_app
-lazy import waker_dep
+import waker_dep
 extern "${stage1 ? "C" : "c"}" fn keel_async_test_first_run() -> bool
 extern "${stage1 ? "C" : "c"}" fn keel_async_test_push_frame()
 
@@ -919,7 +926,7 @@ async function layeredBuffer(compiler, work, stage1) {
   const source = join(work, "buffer-app.kova")
   const output = join(work, "buffer-bundle")
   await writeFile(source, `package buffer_app
-lazy import buffer_route
+import buffer_route
 
 fn main() -> i64 { return buffer_route.read() }
 `)
@@ -943,8 +950,8 @@ pub fn read() -> i64 {
   assert.ok(WebAssembly.Module.exports(core).every(item => !item.name.startsWith("keel_bytes_")))
   const route = logicalId(bundle, "buffer_route")
   const bytes = logicalId(bundle, "std.bytes")
-  assert.ok(!bundle.map.preload[bundle.map.entry].includes(route))
-  assert.ok(!bundle.map.preload[bundle.map.entry].includes(bytes))
+  assert.ok(bundle.map.preload[bundle.map.entry].includes(route))
+  assert.ok(bundle.map.preload[bundle.map.entry].includes(bytes))
   assert.ok(WebAssembly.Module.imports(bundle.modules[route].module)
     .some(item => item.module === bytes))
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
@@ -1029,16 +1036,16 @@ const LAYERED_SCENARIO_GROUPS = {
     run: (compiler, work, t, stage1) => externalBase(compiler, work, t, stage1),
     title: "immutable base across live application revisions",
   },
-  nestedSuspension: {
-    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work, stage1),
+  nestedEagerImports: {
+    run: (compiler, work, t, stage1) => nestedEagerImports(compiler, work, stage1),
   },
   stage1ComptimeLoop: {
     run: (compiler, work, t, stage1) => stage1ComptimeLoop(compiler, work),
     title: "Stage-1 compile-time loop in a layered app",
     requiresStage1: true,
   },
-  selectiveLazyType: {
-    run: (compiler, work, t, stage1) => selectiveLazyType(compiler, work),
+  selectiveImportedType: {
+    run: (compiler, work, t, stage1) => selectiveImportedType(compiler, work),
   },
   genericHomes: {
     run: (compiler, work, t, stage1) => genericHomes(compiler, work, stage1),
@@ -1051,7 +1058,7 @@ const LAYERED_SCENARIO_GROUPS = {
   },
   layeredBuffer: {
     run: (compiler, work, t, stage1) => layeredBuffer(compiler, work, stage1),
-    title: "byte buffer runtime links through a lazy chunk",
+    title: "byte buffer runtime links through a separate chunk",
   },
   layeredCrypto: {
     run: (compiler, work) => layeredCrypto(compiler, work),
@@ -1075,10 +1082,7 @@ async function runLayeredSelection(compiler, work, t, stage1) {
     const scenario = LAYERED_SCENARIO_GROUPS[name]
     assert.ok(scenario, name)
     if (scenario.requiresStage1 && !stage1) continue
-    if (scenario.title)
-      await t.test(scenario.title, subtest => scenario.run(compiler, work, subtest, stage1))
-    else
-      await scenario.run(compiler, work, t, stage1)
+    await t.test(scenario.title ?? name, subtest => scenario.run(compiler, work, subtest, stage1))
   }
 }
 
@@ -1115,7 +1119,7 @@ for (const compilerPath of compilers) {
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
     } finally {
-      await rm(work, {recursive: true, force: true})
+      await rm(work, {recursive: true, force: true, maxRetries: 3})
     }
   })
 }

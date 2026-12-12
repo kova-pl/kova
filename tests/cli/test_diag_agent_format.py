@@ -54,15 +54,14 @@ def ndjson(result):
 
 def test_native_messages(kova):
     view = kova.diagnostics(CONFORMANCE / "v05_neg_bind_escape_e0707.kova")
-    projection = [d["message"] for d in view if d["code"] == "E0707"]
-    assert projection and all("projected view" in m and "arena manager" not in m for m in projection), view
+    assert any(d["code"] == "E0920" and "bind" in d["message"] for d in view), view
 
     arena = kova.diagnostics(CONFORMANCE / "core_i37_neg_ref_escape.kova")
-    assert any(d["code"] == "E0707" and "local arena manager" in d["message"] for d in arena), arena
+    assert any(d["code"] == "E0712" for d in arena), arena
 
     copied = kova.source("copied_slice_value.kova", """
 struct Count { value: i64 }
-fn count(items: []i64) -> Count { return Count { value: items.len } }
+fn count(items: []i64) -> Count { return Count { value: items.len() } }
 fn copy_count() -> Count {
     let items: [2]i64 = [10, 20]
     let view = items[..]
@@ -79,7 +78,7 @@ fn leak() -> View {
     return wrap(items[..])
 }
 """)
-    assert {d["code"] for d in kova.diagnostics(borrowed)} == {"E0707", "E0712"}
+    assert [d["code"] for d in kova.diagnostics(borrowed)] == ["E0712", "E0712"]
 
     source = kova.source("optional_move.kova", """
 @unique

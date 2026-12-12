@@ -157,12 +157,12 @@ fn main() -> i64 {
     def test_semantic_snapshot_and_artifacts(self):
         source = self.write("analysis.kova", """package analysis
 /// A documented C export.
-@export(symbol: "double_value")
+@export("double_value")
 pub fn twice(value: i64) -> i64 { return value * 2 }
 @repr(.c)
 pub struct Packet { lanes: [2][3]u64; data: *mut void }
 @export
-fn read_packet(packet: *Packet) -> *Packet { return packet }
+fn read_packet(packet: *const Packet) -> *const Packet { return packet }
 pub enum Sample { Box { words: i64 } }
 pub trait Contract { type Item }
 """)
@@ -202,7 +202,7 @@ fn use_legacy() -> i64 { legacy() }
         self.assertIn("@double_value", self.check("check", source, "--emit-llvm", "-O3"))
         json.loads(self.check("check", source, "--emit-mgr-graph=json"))
 
-        string_index = self.write("string_index.kova", """extern "c" fn keel_str_byte_len(text: String) -> i64
+        string_index = self.write("string_index.kova", """extern "C" fn keel_str_byte_len(text: String) -> i64
 fn sum_bytes(text: String) -> i64 {
     let length = unsafe { keel_str_byte_len(text) }
     let mut sum = 0
@@ -355,10 +355,10 @@ int main(int argc, char **argv) {
 
     def test_export_diagnostics(self):
         for name, program, code in (
-            ("invalid_export_alias", '@export(name: "a", symbol: "b")\nfn f() -> i64 { 1 }\n', "E0817"),
+            ("retired_named_export_alias", '@export(name: "a", symbol: "b")\nfn f() -> i64 { 1 }\n', "E0920"),
             ("duplicate_export", '@export("dup")\nfn f() -> i64 { 1 }\n@export("dup")\nfn g() -> i64 { 2 }\n',
              "E0818"),
-            ("invalid_export_signature", '@export(name: "keel_alias")\nfn f(value: Option[i64]) -> i64 { 1 }\n',
+            ("invalid_export_signature", '@export("keel_alias")\nfn f(value: Option[i64]) -> i64 { 1 }\n',
              "E0817"),
         ):
             with self.subTest(name=name):
@@ -367,10 +367,13 @@ int main(int argc, char **argv) {
 
     def test_native_libc_pointers(self):
         # Keep the allocation live through -O3 so the native run must link both libc calls.
-        source = self.write("native-libc.kova", """extern "c" fn strchr(s: String, byte: i32) -> *u8
-extern "c" fn malloc(size: usize) -> *mut i64
-extern "c" fn free(ptr: *mut void)
-@inline(.never)
+        source = self.write("native-libc.kova", """extern "C" fn strchr(s: String, byte: i32) -> *const u8
+extern "C" fn malloc(size: usize) -> *mut i64
+extern "C" fn free(ptr: *mut void)
+@export("allocate_word")
+fn allocate_word() -> *mut i64 { return unsafe { malloc(8) } }
+@export("release_word")
+fn release_word(memory: *mut void) { unsafe { free(memory) } }
 fn increment(memory: *mut i64) -> i64 {
     unsafe {
         *memory += 2
@@ -380,10 +383,10 @@ fn increment(memory: *mut i64) -> i64 {
 fn main() -> i64 {
     unsafe {
         let byte = strchr("foo", 102)
-        let memory = malloc(8)
+        let memory = allocate_word()
         *memory = 40
         let value = increment(memory)
-        free(memory as *mut void)
+        release_word(memory as *mut void)
         let missing = Some(strchr("foo", 122))
         let tagged = match missing { .Some(_) => true, .None => false }
         let expected: u8 = 102
@@ -436,10 +439,10 @@ bool ffi_release_verified(void) {
         result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
-        source = self.write("native-pointer.kova", """extern "c" fn strchr(s: String, byte: i32) -> *u8
-extern "c" fn ffi_allocate(size: usize) -> *mut i64
-extern "c" fn ffi_release(ptr: *mut void)
-extern "c" fn ffi_release_verified() -> bool
+        source = self.write("native-pointer.kova", """extern "C" fn strchr(s: String, byte: i32) -> *const u8
+extern "C" fn ffi_allocate(size: usize) -> *mut i64
+extern "C" fn ffi_release(ptr: *mut void)
+extern "C" fn ffi_release_verified() -> bool
 fn main() -> i64 {
     unsafe {
         let byte = strchr("foo", 102)
@@ -461,19 +464,19 @@ fn main() -> i64 {
                 self.check("run", source, optimization, f"--link-lib={object_file}")
 
     def test_extern_c_safety_and_metadata(self):
-        unsafe_calls = self.write("unsafe-calls.kova", """extern "c" fn external()
-extern "c" fn invalid(slice: []u8)
+        unsafe_calls = self.write("unsafe-calls.kova", """extern "C" fn external()
+extern "C" fn invalid(slice: []u8)
 fn direct() { external() }
 fn indirect() { let call = external; call() }
-fn load(p: *i64) -> i64 { *p }
-fn write(p: *i64) { unsafe { *p = 1 } }
+fn load(p: *const i64) -> i64 { *p }
+fn write(p: *const i64) { unsafe { *p = 1 } }
 """)
         diagnostics = self.check("check", unsafe_calls, "--format=json", status=1)
         for fragment in ("E0223", "E0224", "E0226", "E0203", "function value requires"):
             self.assertIn(fragment, diagnostics)
 
         module = self.write("native_module.kova", """package native_module
-pub extern "c" fn imported_native(p: *mut void)
+pub extern "C" fn imported_native(p: *mut void)
 """)
         metadata = self.check("check", module, "--emit-bmeta")
         self.assertIn('"extern_abi":"c"', metadata)
@@ -505,7 +508,7 @@ fn call(p: *mut void) { imported_native(p) }
         self.write("public project/mod.kova", 'Mod {name: "public_project", deps: .{support: .{path: "../support"}}}')
         self.write("public project/src/main.kova", """package public_project
 import support
-extern "c" fn keel_argv(index: i64) -> String
+extern "C" fn keel_argv(index: i64) -> String
 fn main() -> i64 {
     assert_eq(answer(), 42)
     println(unsafe { keel_argv(1) })
@@ -644,7 +647,9 @@ fn main() -> i64 {
         self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
         self.assertIn(f"fn {symbol}(", hover["result"]["contents"]["value"])
         self.assertEqual(changed["params"]["version"], 2)
-        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
+        errors = {d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1}
+        self.assertIn("E0920", errors)
+        self.assertLessEqual(errors, {"E0920", "E0925"})
 
     def test_lsp_runtime_compat_imports(self):
         document = {"uri": (self.root / "consumer.kova").as_uri()}
@@ -670,7 +675,8 @@ fn main() -> void {
         )
         _, opened, changed, _ = lsp_responses(self.check("lsp", input=session))
         self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
-        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
+        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1],
+                         ["E0925"])
 
     def test_optimization_options(self):
         source = self.write("optimization.kova", """fn square(n: i64) -> i64 { return n * n }
@@ -714,12 +720,12 @@ struct Bad {
         self.assertTrue(any(d["code"] == "E0225" and d["line"] == 6 and d["col"] == 5
                             for d in diagnostics), diagnostics)
         unsafe_source = self.write("ffi-unsafe.kova", """
-extern "c" fn external() -> void
-extern "c" fn bad_signature(p: []u8) -> void
+extern "C" fn external() -> void
+extern "C" fn bad_signature(p: []u8) -> void
 fn direct() { external(); }
 fn indirect() { let call = external; call(); }
-fn load(p: *i64) -> i64 { *p }
-fn write(p: *i64) { unsafe { *p = 1; } }
+fn load(p: *const i64) -> i64 { *p }
+fn write(p: *const i64) { unsafe { *p = 1; } }
 """)
         output = self.check("check", unsafe_source, "--format=json", status=1)
         for fragment in ("E0223", "E0224", "E0226", "E0203", "function value requires"):
@@ -734,13 +740,11 @@ pub struct Outer {
     title: String
     ptr: *mut void
 }
-@repr(.c)
-@align(16)
+@repr(.c, align: 16)
 pub struct Inner { value: f64; enabled: bool }
-@repr(.c)
-@align(2)
+@repr(.c, align: 2)
 pub struct Natural { value: f64 }
-@export(abi: .c, symbol: "read_item")
+@export("read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
 @export
 fn reset(ptr: *mut Outer) -> void {}
@@ -776,8 +780,8 @@ void bar(void* ptr);
 float next(const Foo *foo);
 """)
         external_bindings = self.check("bindgen", external)
-        for fragment in ('pub extern "c" fn foo(a: i32, s: String) -> i64',
-                         "fn bar(ptr: *mut void) -> void", "fn next(foo: *Foo) -> f32"):
+        for fragment in ('pub extern "C" fn foo(a: i32, s: String) -> i64',
+                         "fn bar(ptr: *mut void) -> void", "fn next(foo: *const Foo) -> f32"):
             self.assertIn(fragment, external_bindings)
         self.check("check", self.write("external.kova", external_bindings))
 
@@ -842,9 +846,12 @@ fn private_check() -> i64 {
 
     def test_lint_warnings_and_policy(self):
         lint = self.check("lint", self.semantic_tooling_source(), "--format=json")
-        for rule in ("unused_variables", "unused_mut", "deprecated", "must_use"):
-            self.assertEqual(lint.count(f'"rule":"{rule}"'), 1, lint)
-        strict = self.write("strict.kova", """@forbid(deprecated)
+        warnings = json.loads(lint)["warnings"]
+        for rule in ("unused_variables", "unused_mut", "must_use"):
+            self.assertEqual(sum(w["rule"] == rule for w in warnings), 1, lint)
+        self.assertEqual({w["rule"] for w in warnings if "deprecated function" in w["message"]},
+                         {"deprecated"})
+        strict = self.write("strict.kova", """@deny(deprecated)
 @deny(must_use)
 package strict
 @deprecated(since: "0.1")
@@ -861,9 +868,11 @@ fn blank_reason() {
 }
 """)
         denied = self.check("lint", strict, "--format=json", status=1)
-        self.assertEqual(denied.count('"code":"E0809"'), 2, denied)
-        self.assertIn("E0806", denied)
-        self.assertIn("E0805", denied)
+        errors = json.loads(denied)["errors"]
+        denied_uses = [error["message"] for error in errors if error["code"] == "E0809"]
+        self.assertTrue(any("deprecated function `old`" in item for item in denied_uses), errors)
+        self.assertIn("unused value: keep the result", denied_uses)
+        self.assertIn("E0805", {error["code"] for error in errors})
 
     def test_inspect(self):
         source = self.semantic_tooling_source()

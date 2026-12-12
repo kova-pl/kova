@@ -267,8 +267,8 @@ verify_issue5() {
     verify check "$fixtures/core_i5_neg_value_mut_field.kova" 1 E0203
     verify check "$fixtures/core_i5_neg_value_float_eq.kova" 1 E0715
     verify run "$fixtures/core_i5_pos_view_local.kova" 0
-    verify check "$fixtures/core_i5_neg_view_new.kova" 1 E0936
-    verify check "$fixtures/core_i5_neg_view_escape.kova" 1 E0936
+    verify check "$fixtures/core_i5_neg_view_new.kova" 1 E0920
+    verify check "$fixtures/core_i5_neg_view_escape.kova" 1 E0920
     verify run "$fixtures/core_i5_pos_move_reinit.kova" 0
     verify check "$fixtures/core_i5_neg_move_straight.kova" 1 E0208
     verify check "$fixtures/core_i5_neg_move_branch.kova" 1 E0208
@@ -340,7 +340,7 @@ verify_issue7() {
     verify check "$fixtures/core_i7_neg_export_duplicate.kova" 1 E0818
     verify check "$fixtures/core_i7_neg_tail_pending_defer.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_validate_constraint.kova" 1 E0920
-    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0891
     verify check "$fixtures/core_i7_neg_error_payload.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_unknown_derive.kova" 1 E0827
 }
@@ -372,11 +372,11 @@ verify_issue37() {
     verify check "$fixtures/core_i37_neg_retired_arena.kova" 1 E0703
     verify check "$fixtures/core_i37_neg_bad_manager.kova" 1 E0705
     verify check "$fixtures/core_i37_neg_ref_write.kova" 1 E0706
-    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0707
+    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0712
     verify check "$fixtures/core_i37_neg_unique_leak.kova" 1 E0709
     verify check "$fixtures/core_i37_neg_result_copy.kova" 1 E0710
     verify check "$fixtures/core_i37_neg_result_discard.kova" 1 E0711
-    verify check "$fixtures/core_i37_neg_view_storage.kova" 1 E0936
+    verify check "$fixtures/core_i37_neg_view_storage.kova" 1 E0920
     verify check "$fixtures/core_i37_neg_unique_copy.kova" 1 E0713
     verify check "$fixtures/core_i37_neg_unique_new.kova" 1 E0714
     verify check "$fixtures/core_i37_neg_unique_equality.kova" 1 E0715
@@ -1151,7 +1151,7 @@ verify_v1() {
             v1_p0_s1_neg_pinned.kova) code=E0904 ;;
             v1_p0_s1_neg_buffer_escape.kova|v1_p0_s1_neg_evacuate_reference.kova|\
             v1_p0_s1_neg_mode_crossing.kova|v1_p0_s1_neg_spawn_result.kova) code=E0905 ;;
-            v1_p0_s1_neg_slice_storage.kova) code=E0906 ;;
+            v1_p0_s1_neg_slice_storage.kova) code=E0712 ;;
             v1_p0_s1_neg_arena_error.kova) code=E0907 ;;
             v1_p0_s1_neg_cross_island.kova|v1_p0_s1_neg_cross_write.kova|\
             v1_p0_s1_neg_parallel_allocation.kova|v1_p0_s1_neg_spawn_capture.kova) code=E0908 ;;
@@ -1159,7 +1159,7 @@ verify_v1() {
             v1_p1_s1_isolate_crossing_neg.kova|v1_p1_s1_isolate_mut_neg.kova) code=E0911 ;;
             v1_p1_s1_error_manager_neg.kova) code=E0912 ;;
             v1_p1_s1_generic_bound_neg.kova) code=E0913 ;;
-            v1_p1_s1_effects_header_neg.kova|v1_p1_s1_effects_of_neg.kova) code=E0914 ;;
+            v1_p1_s1_effects_header_neg.kova|v1_p1_s1_effects_of_neg.kova) code=E0920 ;;
             v1_p1_s1_meta_fields_neg.kova) code=E0915 ;;
             *)
                 if [[ -f ${source%.kova}.stdout ]]; then

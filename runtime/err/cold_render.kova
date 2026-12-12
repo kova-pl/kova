@@ -3,12 +3,14 @@ package rt.err.cold_render
 
 import rt.err.cold_layout.{KovaColdErrorView, KovaColdErrorPrefix, KovaColdErrorFrame,
                            kova_cold_view, kova_cold_first}
+import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_load_usize}
 
 extern "C" fn keel_str_address(text: String) -> i64
 extern "C" fn keel_trap(message: String)
 extern "C" fn keel_str_byte_len(text: String) -> i64
 extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
-extern "C" fn kova_cold_allocate_record(packet: *mut void, size: usize) -> usize
+extern "C" fn kova_cold_try_record(packet: *mut void, size: usize) -> usize
+extern "C" fn kova_cold_out_of_memory() -> i64
 
 struct KovaColdRender {
     data: usize,
@@ -210,20 +212,19 @@ pub fn kova_cold_format(handle: i64, json: bool) -> *const u8 {
     let address = builtin.addr(view) + builtin.lossy_to[usize](cache_offset)
     let cache = address + (if json { builtin.lossy_to[usize](sizeof[*const u8]()) } else { 0 })
     unsafe {
-        let cache_cell = ptr.from_addr[*mut *const u8](cache)
-        let cached = *cache_cell
-        if builtin.addr(cached) != 0 { return cached }
+        let cached = atomic_load_usize(cache, .Acquire)
+        if cached != 0 { return ptr.from_addr[*const u8](cached) }
         let sizing = kova_cold_render(handle, prefix.last_leaf, json, 0)
         if sizing.overflow {
             keel_trap("cold error format overflow")
             return ptr.from_addr[*const u8](empty)
         }
-        let data = kova_cold_allocate_record(prefix.packet, sizing.length + 1)
-        if data == 0 { return ptr.from_addr[*const u8](empty) }
+        let data = kova_cold_try_record(prefix.packet, sizing.length + 1)
+        if data == 0 { return kova_cold_format(kova_cold_out_of_memory(), json) }
         let output = kova_cold_render(handle, prefix.last_leaf, json, data)
         kova_cold_store_byte(data + output.length, 0)
-        let result = ptr.from_addr[*const u8](data)
-        *cache_cell = result
-        return result
+        // A racing buffer remains owned by the packet and is freed with it.
+        if atomic_cmpxchg_usize_raw(cache, 0, data, 0) { return ptr.from_addr[*const u8](data) }
+        return ptr.from_addr[*const u8](atomic_load_usize(cache, .Acquire))
     }
 }

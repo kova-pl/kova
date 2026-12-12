@@ -1,7 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "keel/runtime/rt_internal.h"
+#include "rt_stack_quota.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +58,9 @@ struct keel_stack {
     keel_stack_slab_t* slab;
     bool used;
 };
+
+_Static_assert(offsetof(keel_stack_t, used) == 5 * sizeof(size_t), "Kova stack quota slot layout");
+_Static_assert(offsetof(keel_stack_quota_t, stats) == 2 * sizeof(size_t), "Kova stack quota stats layout");
 
 static _Atomic size_t slab_size_override;
 static KEEL_THREAD_LOCAL uintptr_t current_stack_limit;
@@ -694,8 +697,6 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
 #endif
 
 #if !defined(_WIN32)
-enum { GUARDED_STACK_BATCH = 8 };
-
 static keel_stack_t* stack_create_guarded(size_t count) {
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) return NULL;
@@ -734,8 +735,9 @@ fail:
 }
 #endif
 
-static keel_stack_t* stack_create(void) {
+keel_stack_t* kova_stack_os_create(size_t count) {
 #if defined(_WIN32)
+    if (count != 1) return NULL;
     keel_stack_t* stack = calloc(1, sizeof(*stack));
     if (!stack) return NULL;
     stack->bytes = KEEL_CORO_STACK_SIZE;
@@ -748,11 +750,11 @@ static keel_stack_t* stack_create(void) {
     }
     return stack;
 #else
-    return stack_create_guarded(1);
+    return stack_create_guarded(count);
 #endif
 }
 
-static void stack_destroy(keel_stack_t* stack) {
+void kova_stack_os_destroy(keel_stack_t* stack) {
 #if defined(_WIN32)
     DeleteFiber(stack->base);
 #else
@@ -761,7 +763,7 @@ static void stack_destroy(keel_stack_t* stack) {
     free(stack);
 }
 
-static void stack_reclaim(keel_stack_t* stack) {
+void kova_stack_os_reclaim(keel_stack_t* stack) {
 #if !defined(_WIN32)
     (void)discard_stack_pages(keel_stack_usable_low(stack), stack->bytes - stack->guard);
 #else
@@ -818,10 +820,10 @@ size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool) {
 #endif
     keel_os_mutex_lock(&pool->gate);
     size_t reclaimed = 0;
-    for (keel_stack_t* stack = pool->head; stack; stack = stack->next) {
-        stack_reclaim(stack);
+    for (keel_stack_t* stack = pool->quota.head; stack; stack = stack->next) {
+        kova_stack_os_reclaim(stack);
 #if !defined(_WIN32)
-        if (stack->guard) pool->stats.reclaimed_pages += (stack->bytes - stack->guard) / stack->guard;
+        if (stack->guard) pool->quota.stats.reclaimed_pages += (stack->bytes - stack->guard) / stack->guard;
 #endif
         ++reclaimed;
     }
@@ -832,11 +834,11 @@ size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool) {
 void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes) {
     if (!pool) return;
     keel_os_mutex_lock(&pool->gate);
-    ++pool->stats.freeze_count;
-    ++pool->stats.frozen_live;
-    pool->stats.frozen_bytes_live += bytes;
-    if (pool->stats.frozen_bytes_live > pool->stats.frozen_bytes_peak) {
-        pool->stats.frozen_bytes_peak = pool->stats.frozen_bytes_live;
+    ++pool->quota.stats.freeze_count;
+    ++pool->quota.stats.frozen_live;
+    pool->quota.stats.frozen_bytes_live += bytes;
+    if (pool->quota.stats.frozen_bytes_live > pool->quota.stats.frozen_bytes_peak) {
+        pool->quota.stats.frozen_bytes_peak = pool->quota.stats.frozen_bytes_live;
     }
     keel_os_mutex_unlock(&pool->gate);
 }
@@ -844,24 +846,24 @@ void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes) {
 void keel_stack_pool_note_thaw(keel_stack_pool_t* pool, size_t bytes) {
     if (!pool) return;
     keel_os_mutex_lock(&pool->gate);
-    ++pool->stats.thaw_count;
-    if (pool->stats.frozen_live) --pool->stats.frozen_live;
-    pool->stats.frozen_bytes_live =
-        pool->stats.frozen_bytes_live > bytes ? pool->stats.frozen_bytes_live - bytes : 0;
+    ++pool->quota.stats.thaw_count;
+    if (pool->quota.stats.frozen_live) --pool->quota.stats.frozen_live;
+    pool->quota.stats.frozen_bytes_live =
+        pool->quota.stats.frozen_bytes_live > bytes ? pool->quota.stats.frozen_bytes_live - bytes : 0;
     keel_os_mutex_unlock(&pool->gate);
 }
 
 void keel_stack_pool_note_pin_promotion(keel_stack_pool_t* pool) {
     if (!pool) return;
     keel_os_mutex_lock(&pool->gate);
-    ++pool->stats.pin_promotions;
+    ++pool->quota.stats.pin_promotions;
     keel_os_mutex_unlock(&pool->gate);
 }
 
 void keel_stack_pool_note_reclaim(keel_stack_pool_t* pool, size_t pages) {
     if (!pool || !pages) return;
     keel_os_mutex_lock(&pool->gate);
-    pool->stats.reclaimed_pages += pages;
+    pool->quota.stats.reclaimed_pages += pages;
     keel_os_mutex_unlock(&pool->gate);
 }
 
@@ -889,14 +891,14 @@ void keel_stack_pool_destroy(keel_stack_pool_t* pool) {
         pool->slab = NULL;
     }
 #endif
-    if (pool->stats.live_stacks != 0) abort();
-    while (pool->head) {
-        keel_stack_t* stack = pool->head;
-        pool->head = stack->next;
-        stack_destroy(stack);
+    if (pool->quota.stats.live_stacks != 0) abort();
+    while (pool->quota.head) {
+        keel_stack_t* stack = pool->quota.head;
+        pool->quota.head = stack->next;
+        kova_stack_os_destroy(stack);
     }
-    pool->cached = 0;
-    pool->stats.cached_stacks = 0;
+    pool->quota.cached = 0;
+    pool->quota.stats.cached_stacks = 0;
     keel_os_mutex_destroy(&pool->gate);
 }
 
@@ -914,7 +916,7 @@ keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
     }
 #endif
     keel_os_mutex_lock(&pool->gate);
-    keel_stack_stats_t stats = pool->stats;
+    keel_stack_stats_t stats = pool->quota.stats;
     size_t cached = atomic_load_explicit(&pool->carrier_cached, memory_order_relaxed);
     if (cached > stats.live_stacks) cached = stats.live_stacks;
     stats.live_stacks -= cached;
@@ -934,46 +936,11 @@ keel_coro_slab_stats_t keel_stack_pool_slab_stats(keel_stack_pool_t* pool) {
 }
 
 keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
-    if (!pool) return stack_create();
+    if (!pool) return kova_stack_os_create(1);
 #if !defined(_WIN32)
     if (pool->slab) return slab_acquire(pool->slab);
 #endif
-    keel_os_mutex_lock(&pool->gate);
-    keel_stack_t* stack = pool->head;
-#if !defined(_WIN32)
-    /* Wait for a burst before reserving extra stacks. Unused slots count
-     * against the same idle limit as returned stacks. Each can be unmapped
-     * independently if the pool is full when a task returns it. */
-    if (!stack && pool->capacity >= GUARDED_STACK_BATCH &&
-        pool->stats.live_stacks >= pool->capacity) {
-        stack = stack_create_guarded(GUARDED_STACK_BATCH);
-        if (stack) {
-            pool->cached = GUARDED_STACK_BATCH;
-            pool->stats.total_allocated += GUARDED_STACK_BATCH;
-        }
-    }
-#endif
-    if (stack) {
-        pool->head = stack->next;
-        --pool->cached;
-        pool->stats.cached_stacks = pool->cached;
-        pool->stats.pool_reused += stack->used;
-        stack->used = true;
-        ++pool->stats.live_stacks;
-        keel_os_mutex_unlock(&pool->gate);
-        return stack;
-    }
-    keel_os_mutex_unlock(&pool->gate);
-
-    stack = stack_create();
-    if (stack) {
-        stack->used = true;
-        keel_os_mutex_lock(&pool->gate);
-        ++pool->stats.total_allocated;
-        ++pool->stats.live_stacks;
-        keel_os_mutex_unlock(&pool->gate);
-    }
-    return stack;
+    return kova_stack_quota_acquire(&pool->quota, &pool->gate, pool->capacity);
 }
 
 bool keel_stack_can_cache_locally(const keel_stack_pool_t* pool) {
@@ -987,20 +954,11 @@ bool keel_stack_can_cache_locally(const keel_stack_pool_t* pool) {
 
 static void stack_release_regular(keel_stack_pool_t* pool, keel_stack_t* stack, bool cache) {
     if (pool) {
-        keel_os_mutex_lock(&pool->gate);
-        --pool->stats.live_stacks;
-        if (cache && pool->cached < pool->capacity) {
-            if (pool->cached >= pool->reclaim_watermark) stack_reclaim(stack);
-            stack->next = pool->head;
-            pool->head = stack;
-            ++pool->cached;
-            pool->stats.cached_stacks = pool->cached;
-            keel_os_mutex_unlock(&pool->gate);
-            return;
-        }
-        keel_os_mutex_unlock(&pool->gate);
+        kova_stack_quota_release(&pool->quota, &pool->gate, stack, cache,
+                                 pool->capacity, pool->reclaim_watermark);
+    } else {
+        kova_stack_os_destroy(stack);
     }
-    stack_destroy(stack);
 }
 
 void keel_stack_release_uncached(keel_stack_pool_t* pool, keel_stack_t* stack) {

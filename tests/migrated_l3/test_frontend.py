@@ -523,8 +523,14 @@ fn receive(channel: i64) -> i64 {
             "const OTHER: i64 = 2\n"
             "@unique\n"
             "struct Token { id: i64 }\n"
-            "@domain_entry\n"
-            "fn entry(mgr: ArenaMgr, f: @pure @no_alloc @no_suspend fn(ref Token) -> i64) -> ref Token {\n"
+            "fn entry(\n"
+            "    mgr: ArenaMgr,\n"
+            "    f:\n"
+            "        @pure\n"
+            "        @no_alloc\n"
+            "        @no_suspend\n"
+            "        fn(ref Token) -> i64,\n"
+            ") -> ref Token {\n"
             "    return new(mgr) Token { id: 1 }\n"
             "}\n"
             "fn omitted() {}\n"
@@ -540,7 +546,7 @@ fn receive(channel: i64) -> i64 {
         self.assertIn("(fn entry -> ref Token", result.stdout)
         self.assertIn("(new ", result.stdout)
         formatted = self.fmt(
-            "@no_suspend fn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }"
+            "@no_suspend\nfn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }"
         )
         self.assertIn("-> ref Token { return new(mgr) Token {", formatted)
         # Stage-1 emits only the first retired annotation in a combined file; use
@@ -556,7 +562,7 @@ fn receive(channel: i64) -> i64 {
         # Five arrowless positions, one isolated invocation each.
         for code in (
             "fn old() i64 {}\n",
-            "extern \"c\" fn c_old() void\n",
+            "extern \"C\" fn c_old() void\n",
             "trait Tr { fn m(self) i64 }\n",
             "struct A {}\ntrait Tr { fn m(self) -> i64 }\nimpl Tr for A { fn m(self) i64 {} }\n",
             "type Callback = fn() i64\n",
@@ -816,8 +822,7 @@ class FmtCliTests(FrontendCase):
         self.assertIn(pending.as_posix(), recursive.stdout)
 
     def test_fmt_cli_diff(self) -> None:
-        # test_fmt_cli_diff: --check --diff headers/hunk/old/new, no write;
-        # --diff writes canonical source and prints the hunk; CLI repeats it.
+        # Check mode reports a pending diff. Diff mode previews the same edit.
         path = write(self.root / "diff.kova", "fn sample()->i64{1}\n")
         result = self.invoke(["fmt", "--check", "--diff", path])
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -829,10 +834,13 @@ class FmtCliTests(FrontendCase):
         self.assertIn("+fn sample() -> i64 { 1 }", diff)
         self.assertEqual(read(path), "fn sample()->i64{1}\n")
 
-        write_result = self.invoke(["fmt", "--diff", path])
-        self.assertEqual(write_result.returncode, 0, write_result.stderr)
+        preview = self.invoke(["fmt", "--diff", path])
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout + path.as_posix() + "\n", diff)
+        self.assertEqual(read(path), "fn sample()->i64{1}\n")
+        written = self.invoke(["fmt", path])
+        self.assertEqual(written.returncode, 0, written.stderr)
         self.assertEqual(read(path), "fn sample() -> i64 { 1 }\n")
-        self.assertIn("@@", write_result.stdout)
 
         cli_path = write(self.root / "cli_diff.kova", "fn cli()->i64{2}\n")
         cli = self.invoke(["fmt", "--check", "--diff", cli_path])

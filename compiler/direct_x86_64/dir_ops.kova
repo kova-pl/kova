@@ -12,6 +12,8 @@ import stage1.llvm_kir_parse.{LkpField, LkpFunc, LkpModule, LkpType}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 
+extern "C" fn keel_rt_host_scalbn(value: f64, exponent: i32) -> f64
+
 pub struct DxSlot {
     pub rbp_off: i64,
     pub type_id: i64,
@@ -339,6 +341,9 @@ pub fn dx_emit_binary(
     }
 
     if !dx_is_scalar_reg_type(module, lhs.type_id) && (op == "==" || op == "!=") {
+        if lhs.type_id != rhs.type_id || !(try dx_type_has_bytewise_equality(module, lhs.type_id, 0)) {
+            return Err("direct_x86_64 aggregate equality requires a bytewise-comparable type")
+        }
         dx_cache_invalidate_all(cache)
         if lhs.size == 0 {
             x64_mov_ri64(enc, RAX, if op == "==" { 1 } else { 0 })
@@ -556,7 +561,7 @@ pub fn dx_emit_intop(
         x64_cmp_ri(enc, R10, 0, 32)
         x64_jcc(enc, CC_E, no_ov)
         if unsigned {
-            x64_mov_ri64(enc, RAX, 0xFFFFFFFFFFFFFFFF)
+            x64_mov_ri64(enc, RAX, if is_sub { 0 } else { 0xFFFFFFFFFFFFFFFF })
         } else {
             let max_u: u64 = if alu_bits == 8 { 127 }
                 else if alu_bits == 16 { 32767 }
@@ -638,17 +643,47 @@ pub fn dx_emit_cast(
     }
 
     if dx_is_float_kind(sk) && !dx_is_float_kind(dk) {
+        let dbits = dx_int_bits(dk)
+        if dbits == 0 { return Err("unsupported float cast to " + dk) }
+        let unsigned = dx_is_unsigned_kind(dk)
+        let exponent = if unsigned { dbits } else { dbits - 1 }
+        let upper = unsafe { keel_rt_host_scalbn(1.0, builtin.lossy_to[i32](exponent)) }
+        let precision = if sk == "f64" { 53 } else { 24 }
+        let strict = unsigned || dbits <= precision
+        let lower = if unsigned { -1.0 } else if strict { -upper - 1.0 } else { -upper }
         dx_load_xmm_cached(module, enc, cache, src, XMM0)
-        dx_cache_invalidate_gpr(cache)
-        let is_f64 = sk == "f64"
-        x64_ucomis(enc, is_f64, XMM0, XMM0)
-        try dx_emit_trap_if_cc(enc, cache, frame, rodata, CC_P, 0, "cannot convert NaN to integer")
-        x64_cvttfp2si64(enc, is_f64, RAX, XMM0)
-        let dbits = {
-            let b = dx_int_bits(dk)
-            if b > 0 { b } else { 64 }
+        dx_cache_invalidate_all(cache)
+        // Widening f32 is exact. The bounds match LLVM's truncation range.
+        if sk == "f32" { x64_cvtss2sd(enc, XMM0, XMM0) }
+        let message = "float to integer cast out of range or NaN"
+        x64_mov_ri64(enc, RAX, try dx_f64_to_u64_bits(lower))
+        x64_movq_xmm_r64(enc, XMM1, RAX)
+        x64_ucomis(enc, true, XMM0, XMM1)
+        // Unordered comparisons set CF and ZF, so both lower checks trap NaN.
+        try dx_emit_trap_if_cc(enc, cache, frame, rodata, if strict { CC_BE } else { CC_B }, 0, message)
+        x64_mov_ri64(enc, RAX, try dx_f64_to_u64_bits(upper))
+        x64_movq_xmm_r64(enc, XMM1, RAX)
+        x64_ucomis(enc, true, XMM0, XMM1)
+        try dx_emit_trap_if_cc(enc, cache, frame, rodata, CC_AE, 0, message)
+        if unsigned && dbits == 64 {
+            let low = x64_new_label(enc)
+            let done = x64_new_label(enc)
+            x64_mov_ri64(enc, RAX, try dx_f64_to_u64_bits(upper * 0.5))
+            x64_movq_xmm_r64(enc, XMM1, RAX)
+            x64_ucomis(enc, true, XMM0, XMM1)
+            x64_jcc(enc, CC_B, low)
+            x64_fp_arith(enc, true, 0x5C, XMM0, XMM1)
+            x64_cvttfp2si64(enc, true, RAX, XMM0)
+            x64_mov_ri64(enc, RDX, 0x8000000000000000)
+            x64_alu_rr(enc, ALU_OR, RAX, RDX, 64)
+            x64_jmp(enc, done)
+            x64_bind_label(enc, low)
+            x64_cvttfp2si64(enc, true, RAX, XMM0)
+            x64_bind_label(enc, done)
+        } else {
+            x64_cvttfp2si64(enc, true, RAX, XMM0)
         }
-        x64_sign_or_zero_extend_in_place(enc, RAX, dbits, !dx_is_unsigned_kind(dk))
+        x64_sign_or_zero_extend_in_place(enc, RAX, dbits, !unsigned)
         dx_store_gpr_cached(module, enc, cache, dst, RAX)
         return Ok(dst)
     }
@@ -656,8 +691,15 @@ pub fn dx_emit_cast(
     dx_load_gpr_cached(module, enc, cache, src, RAX)
     dx_cache_invalidate_gpr(cache)
     if dk == "char" && sk != "char" {
+        let valid = x64_new_label(enc)
+        let message = "invalid unicode scalar value in char cast"
         x64_cmp_ri(enc, RAX, 1114111, 64)
-        try dx_emit_trap_if_cc(enc, cache, frame, rodata, CC_A, 0, "invalid unicode scalar value in char cast")
+        try dx_emit_trap_if_cc(enc, cache, frame, rodata, CC_A, 0, message)
+        x64_cmp_ri(enc, RAX, 0xD800, 64)
+        x64_jcc(enc, CC_B, valid)
+        x64_cmp_ri(enc, RAX, 0xDFFF, 64)
+        try dx_emit_trap_if_cc(enc, cache, frame, rodata, CC_BE, 0, message)
+        x64_bind_label(enc, valid)
     }
     let dbits = {
         let b = dx_int_bits(dk)

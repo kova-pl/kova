@@ -2,10 +2,12 @@
 #define _GNU_SOURCE
 #endif
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "../../runtime/native/kova_pal_io.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
+#include "../../runtime/native/kova_pal_fs.h"
 #include <winioctl.h>
 #include <wchar.h>
 #else
@@ -81,6 +84,14 @@ static keel_attenuation_cap_t push_cap(uint64_t mask) { return keel_cap_push_att
 static int64_t trap_attenuated_closure(void* arg) {
     keel_cap_push_attenuated(*(keel_attenuation_cap_t*)arg); CHECK(keel_cap_current().mask == 0); keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "attenuated closure trap");
     return 0;
+}
+
+static void test_cancel_deadline_pal(void) {
+    keel_cancel_state_t cancel = {0};
+    CHECK(kova_pal_cancel_deadline(NULL) == 0);
+    CHECK(kova_pal_cancel_deadline(&cancel) == 0);
+    cancel.deadline_ns = -1; CHECK(kova_pal_cancel_deadline(&cancel) == 0);
+    cancel.deadline_ns = INT64_MAX; CHECK(kova_pal_cancel_deadline(&cancel) == INT64_MAX);
 }
 
 static void test_attenuation_cap(void) {
@@ -350,6 +361,29 @@ static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
 static void async_watch_cb(void* ctx, keel_io_err_t status) {
     async_watch_t* watch = ctx; watch->completed_at = keel_monotonic_now_ns(); watch->result = status;
     atomic_fetch_add_explicit(&watch->calls, 1, memory_order_relaxed); signal_post(&watch->done);
+}
+typedef struct {
+    keel_reactor_t* reactor;
+    intptr_t fd;
+    test_signal_t done;
+} readiness_close_t;
+static void readiness_close_cb(void* ctx, keel_io_err_t status) {
+    readiness_close_t* close = ctx;
+    CHECK(status == KEEL_IO_OK);
+    CHECK(keel_reactor_close_fd(close->reactor, close->fd) == KEEL_IO_OK);
+    signal_post(&close->done);
+}
+static void test_reactor_close_from_readiness_callback(void) {
+    keel_reactor_t* reactor = keel_reactor_create();
+    CHECK(reactor);
+    io_pair_t pair = make_io_pair();
+    readiness_close_t close = {.reactor = reactor, .fd = pair.reader};
+    CHECK(keel_reactor_watch_fd_async(reactor, close.fd, KEEL_REACTOR_READ, 0,
+                                     readiness_close_cb, &close) == KEEL_IO_OK);
+    write_payload(pair.writer, reactor_payload);
+    CHECK(signal_take(&close.done, 2 * SECOND_NS));
+    CHECK(close_watched_fd(reactor, pair.writer));
+    keel_reactor_destroy(reactor);
 }
 typedef struct { test_signal_t* older_done; _Atomic bool saw_older; _Atomic int calls; keel_io_err_t result; } ordered_close_t;
 static void ordered_close_cb(void* ctx, keel_io_err_t status) {
@@ -776,6 +810,54 @@ static void test_linear_io_backpressure(void) {
           !keel_iobuf_live_count() && keel_io_loop_destroy(loop));
 }
 
+static void test_host_cache_digest(void) {
+    static const struct {
+        uint32_t length;
+        const char* hex;
+    } vectors[] = {
+        {0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {55, "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59"},
+        {56, "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562"},
+        {64, "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"},
+        {65, "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781"},
+    };
+    uint8_t input[65];
+    for (size_t i = 0; i < sizeof(input); ++i) input[i] = (uint8_t)i;
+    for (size_t i = 0; i < ARRAY_COUNT(vectors); ++i) {
+        uint8_t digest[32];
+        CHECK(keel_host_sha256(input, vectors[i].length, digest) == digest);
+        const char alphabet[] = "0123456789abcdef";
+        for (size_t j = 0; j < sizeof(digest); ++j) {
+            CHECK(alphabet[digest[j] >> 4] == vectors[i].hex[2 * j]);
+            CHECK(alphabet[digest[j] & 15] == vectors[i].hex[2 * j + 1]);
+        }
+    }
+}
+
+static void test_host_cache_publish(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    int64_t fs = keel_fs_os_open(fixture.root.text);
+    int64_t data = keel_bytes_from_str_owned("cache payload");
+    CHECK(fs > 0 && data > 0);
+    CHECK(keel_fs_os_mkdir_all(fs, "cas/v2/blobs") == KEEL_IO_OK);
+
+    const char* blob = "cas/v2/blobs/record";
+    const char* digest = "0000000000000000000000000000000000000000000000000000000000000000";
+    CHECK(keel_fs_os_cache_publish(fs, blob, "invalid", data) == KEEL_IO_INVALID_PATH);
+    CHECK(keel_fs_os_exists(fs, blob) == 0);
+    CHECK(keel_fs_os_cache_publish(fs, blob, digest, data) == KEEL_IO_OK);
+    CHECK(bounded_read_equals(keel_osfs_as_fs(&fixture.os), blob, "cache payload"));
+    CHECK(keel_fs_os_materialize(fs, blob, fs, "copy", 2, 0644) == -1);
+    CHECK(keel_fs_os_exists(fs, "copy") == 0);
+    CHECK(keel_fs_os_materialize(fs, blob, fs, "copy", 64, 0644) >= 0);
+    CHECK(bounded_read_equals(keel_osfs_as_fs(&fixture.os), "copy", "cache payload"));
+
+    keel_bytes_destroy(data);
+    keel_fs_os_destroy(fs);
+    fs_fixture_destroy(&fixture);
+}
+
 static void test_fs_attenuation(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); const keel_path_view_t path = path_view("file"); const uint8_t value = 42; uint8_t output = 0; size_t count = 0;
     keel_fs_t disk = keel_osfs_as_fs(&fixture.os); CHECK(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_OK); keel_attenuation_cap_t read_only = push_cap(KEEL_CAP_FS_READ);
@@ -872,6 +954,23 @@ static bool make_file_link(const char* link, const char* target) {
 }
 #endif
 static bool path_denied(keel_io_err_t status) { return status == KEEL_IO_PERMISSION_DENIED || status == KEEL_IO_INVALID_PATH; }
+#if defined(_WIN32)
+static void test_osfs_windows_delete_type(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    const test_path_t child = join_path(fixture.root.text, "replacement");
+    CHECK(create_directory(child.text));
+    const int64_t root = keel_pal_fs_open_root(fixture.root.text);
+    CHECK(root >= 0);
+    CHECK(keel_pal_fs_unlink(-1, root, "replacement", false) == KEEL_IO_INVALID_PATH);
+    CHECK(path_exists(child.text));
+    CHECK(keel_pal_fs_unlink(-1, root, "replacement", true) == KEEL_IO_OK);
+    CHECK(!path_exists(child.text));
+    CHECK(keel_pal_fs_close(root) == KEEL_IO_OK);
+    fs_fixture_destroy(&fixture);
+}
+#endif
+
 static void assert_blocked(keel_osfs_t* os, keel_path_view_t path) {
     keel_fs_t disk = keel_osfs_as_fs(os); uint8_t buffer[32]; const uint8_t changed[] = "changed"; uint8_t byte = 'X'; size_t n;
     CHECK(path_denied(disk.read_bounded(disk.ctx, path, buffer, sizeof(buffer), &n)) &&
@@ -1013,6 +1112,7 @@ static void test_osfs_failed_write_cleans_up(void) {
 #endif
 
 int main(void) {
+    test_cancel_deadline_pal();
     CHECK(keel_os_mutex_init(&signal_mutex) && keel_os_cond_init(&signal_changed));
     test_attenuation_cap(); test_hierarchical_budget();
     test_linear_io_native(); test_linear_io_simulated(); test_linear_io_await_cancellation(); test_linear_io_backpressure();
@@ -1022,6 +1122,7 @@ int main(void) {
     test_read_interleaving(false); test_read_interleaving(true);
     test_socket_reactor(1); test_socket_reactor(4); test_udp_reactor();
     test_reactor_deadlines_and_cancel(); test_reactor_watch_rehash_stress(); test_reactor_async_watch(); test_reactor_close_wake_order();
+    test_reactor_close_from_readiness_callback();
     keel_reactor_t* standalone = keel_reactor_create();
     keel_reactor_t* reactors[] = {standalone, keel_default_reactor()};
     for (size_t i = 0; i < ARRAY_COUNT(reactors); ++i) {
@@ -1033,7 +1134,11 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_fs_os_scalars_and_scoped_strings(); test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
+    test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+#if defined(_WIN32)
+    test_osfs_windows_delete_type();
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     test_osfs_root_path_identity();
 #endif

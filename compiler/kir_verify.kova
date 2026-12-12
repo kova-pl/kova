@@ -8,6 +8,7 @@ import kinds.{primitive_kir_type}
 import rt_atomic_intrinsics
 import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
+import std.fmt.{fmt_i64}
 import std.mem.{ArenaMgr}
 
 const KIR_VERIFY_FINAL: i64 = 0
@@ -55,6 +56,7 @@ struct KirVerifyOperand {
 struct KirVerifyWalk {
     stage: i64,
     cleanup: i64,
+    cleanup_ancestors: Vec[i64],
     functions: i64,
     signatures: Vec[KirVerifySignature],
     operands: Vec[KirVerifyOperand],
@@ -68,6 +70,8 @@ struct KirVerifyWalk {
     names: i64,
     types: i64,
     previous: i64,
+    binding_versions: i64,
+    next_binding_version: StateCell,
     count: StateCell,
     problem: i64,
     result: String,
@@ -181,6 +185,14 @@ fn kir_verify_bind(w: KirVerifyWalk, name: String, ty: String) -> void {
     }
     ivec_set(w.heads, slot, id)
     write_state_cell(w.count, id + 1)
+    if w.stage == KIR_VERIFY_CLEANUP {
+        // The undo log reuses slots after a scope closes. A cleanup match
+        // must keep the original binding identity even across that reuse.
+        let version = read_state_cell(w.next_binding_version)
+        if id == ivec_len(w.binding_versions) { let _ = ivec_push(w.binding_versions, version) }
+        else { ivec_set(w.binding_versions, id, version) }
+        write_state_cell(w.next_binding_version, version + 1)
+    }
 }
 
 fn kir_verify_restore(w: KirVerifyWalk, base: i64) -> void {
@@ -193,9 +205,13 @@ fn kir_verify_restore(w: KirVerifyWalk, base: i64) -> void {
     write_state_cell(w.count, base)
 }
 
-fn kir_verify_local(w: KirVerifyWalk, name: String) -> String {
+fn kir_verify_local_id(w: KirVerifyWalk, name: String) -> i64 {
     let slot = sym_index_find(w.locals, name)
-    let id = if slot < 0 { -1 } else { ivec_get(w.heads, slot) }
+    return if slot < 0 { -1 } else { ivec_get(w.heads, slot) }
+}
+
+fn kir_verify_local(w: KirVerifyWalk, name: String) -> String {
+    let id = kir_verify_local_id(w, name)
     if id < 0 {
         kir_verify_problem(w, "undefined local '" + name + "'")
         return ""
@@ -350,6 +366,28 @@ fn kir_verify_cleanup_merge(w: KirVerifyWalk, left: String, right: String) -> St
     return left
 }
 
+fn kir_verify_cleanup_node(w: KirVerifyWalk, name: String) -> String {
+    let id = kir_verify_local_id(w, name)
+    return if id < 0 { "" } else { "(var " + fmt_i64(ivec_get(w.binding_versions, id)) + ")" }
+}
+
+fn kir_verify_cleanup_assignment(w: KirVerifyWalk, form: SnapshotForm, place: i64) {
+    if body_token(form, place + 1) != "var" { return }
+    if svec_get(w.cleanup, 1) == "" && w.cleanup_ancestors.len() == 0 { return }
+    let node = kir_verify_cleanup_node(w, body_token(form, place + 2))
+    if node == "" { return }
+    if svec_get(w.cleanup, 1) == node {
+        kir_verify_problem(w, "reassignment of a registered cleanup node")
+        return
+    }
+    for ancestor in w.cleanup_ancestors {
+        if svec_get(ancestor, 1) == node {
+            kir_verify_problem(w, "reassignment of a registered cleanup node")
+            return
+        }
+    }
+}
+
 fn kir_verify_cleanup_call(w: KirVerifyWalk, form: SnapshotForm, first: i64) {
     let target = body_token(form, first)
     if str_starts_with(target, "$cold_error.cleanup.") {
@@ -368,9 +406,18 @@ fn kir_verify_cleanup_call(w: KirVerifyWalk, form: SnapshotForm, first: i64) {
             kir_verify_problem(w, "cleanup registration without a matching exit cleanup")
         }
         let mark = svec_get(w.cleanup, 0)
-        if str_eq(mark, "") { kir_verify_problem(w, "cleanup registration has no saved stack mark") }
-        svec_set(w.cleanup, 1, mark)
+        if mark != "" {
+            svec_set(w.cleanup, 1, mark)
+        } else if body_token(form, first + 2) == "var" {
+            // A runtime primitive can manage a local node with an explicit pop.
+            svec_set(w.cleanup, 1, kir_verify_cleanup_node(w, body_token(form, first + 3)))
+        } else {
+            kir_verify_problem(w, "cleanup registration has no saved stack mark")
+        }
         svec_set(w.cleanup, 0, "")
+    } else if target == "keel_cleanup_pop" && body_token(form, first + 2) == "var" &&
+        svec_get(w.cleanup, 1) == kir_verify_cleanup_node(w, body_token(form, first + 3)) {
+        svec_set(w.cleanup, 1, "")
     } else if str_eq(target, "keel_cleanup_unwind_to") && w.deferred &&
         str_eq(body_token(form, first + 2), "var") &&
         str_eq(body_token(form, first + 3), svec_get(w.cleanup, 1)) {
@@ -405,7 +452,10 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     let base = read_state_cell(w.count)
     if str_eq(head, "block") {
         let mut block = w
-        if w.stage == KIR_VERIFY_CLEANUP && !w.deferred { block.cleanup = kir_verify_cleanup_scope() }
+        let cleanup_scope = w.stage == KIR_VERIFY_CLEANUP && !w.deferred
+        let tracked_parent = cleanup_scope && svec_get(w.cleanup, 1) != ""
+        if tracked_parent { w.cleanup_ancestors.push(w.cleanup) }
+        if cleanup_scope { block.cleanup = kir_verify_cleanup_scope() }
         let mut value = KirVerifyValue { ty: "void" }
         let mut i = first
         let mut stops = false
@@ -415,7 +465,8 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             stops = stops || value.stops
             i = body_next(form, i)
         }
-        if w.stage == KIR_VERIFY_CLEANUP && !w.deferred && !stops { kir_verify_cleanup_exit(block) }
+        if cleanup_scope && !stops { kir_verify_cleanup_exit(block) }
+        if tracked_parent { let _parent = w.cleanup_ancestors.pop() }
         kir_verify_restore(w, base)
         value.stops = stops
         value.closed = false
@@ -698,7 +749,10 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     } else if erased_call { result.ty = kir_verify_type(form, first + 2).text
     } else if str_eq(head, "MATCH") { result.ty = a.ty
     } else if str_eq(head, "SET") || str_eq(head, "set") {
+        if w.stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_assignment(w, form, first) }
         kir_verify_check_type(w, a.ty, b.ty, "assignment")
+    } else if head == "UPDATE" || head == "update" {
+        if w.stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_assignment(w, form, first + 1) }
     } else {
         let opaque = str_eq(head, "ARRAY_SUB") || str_eq(head, "ARRAY_WITH") ||
             str_eq(head, "ARRAY_SET") || str_eq(head, "BOX_FREE") || str_eq(head, "CHANNEL_DISCARD") ||
@@ -706,7 +760,7 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             str_eq(head, "fmt_spec") || str_eq(head, "LOG_TEMPLATE") || str_eq(head, "log_template") ||
             str_eq(head, "PTR_STORE") || str_eq(head, "SPAWN_CLOSURE") || str_eq(head, "SCOPE_SPAWN_CLOSURE") ||
             str_eq(head, "SELECT_WAIT_FAIR") || str_eq(head, "SLICE_SUB") || str_eq(head, "slice_sub") ||
-            str_eq(head, "SLICE_RANGE") || str_eq(head, "ASSERT") || str_eq(head, "UPDATE") || str_eq(head, "update") ||
+            str_eq(head, "SLICE_RANGE") || str_eq(head, "ASSERT") ||
             str_eq(head, "try") || str_eq(head, "catch") || str_eq(head, "widen") ||
             str_eq(head, "make_dyn") || str_eq(head, "if") || str_eq(head, "for") ||
             str_eq(head, "defer") || str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") ||
@@ -816,7 +870,7 @@ fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64,
     if let Some(bodies) = frontend {
         for body in bodies {
             if body.without_kir {
-                let _added = direct.insert(body.symbol, body.result_type)
+                let _added = direct.insert(body.symbol, kir_verify_normal_type(body.result_type))
             }
         }
     }
@@ -827,10 +881,13 @@ fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64,
     let mut column = 1
     let mut w = KirVerifyWalk {
         stage: stage, cleanup: if stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_scope() } else { 0 },
+        cleanup_ancestors: Vec[i64].new(),
         functions: sym_index_new(), signatures: Vec[KirVerifySignature].new(), operands: Vec[KirVerifyOperand].new(),
         enums: sym_index_new(), arrays: sym_index_new(), array_elements: svec_new(),
         fields: sym_index_new(), field_types: svec_new(), locals: sym_index_new(),
         heads: ivec_new(), names: svec_new(), types: svec_new(), previous: ivec_new(),
+        binding_versions: if stage == KIR_VERIFY_CLEANUP { ivec_new() } else { 0 },
+        next_binding_version: if stage == KIR_VERIFY_CLEANUP { new_state_cell(0) } else { StateCell { storage: 0 } },
         count: new_state_cell(0), problem: svec_new(), result: "", loop_break: StateCell { storage: 0 }, deferred: false,
     }
     for raw in forms {

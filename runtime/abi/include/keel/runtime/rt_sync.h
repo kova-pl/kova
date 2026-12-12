@@ -8,13 +8,11 @@
 #if defined(__cplusplus)
 #include <atomic>
 #define KEEL_SYNC_ATOMIC(T) std::atomic<T>
-#define KEEL_SYNC_ALIGNAS(N) alignas(N)
 #define KEEL_SYNC_ASSERT static_assert
 extern "C" {
 #else
-#include <stdatomic.h>
+#include <stdalign.h>
 #define KEEL_SYNC_ATOMIC(T) _Atomic(T)
-#define KEEL_SYNC_ALIGNAS(N) _Alignas(N)
 #define KEEL_SYNC_ASSERT _Static_assert
 #endif
 
@@ -326,7 +324,7 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
 #define KEEL_HOLDER_LOCK_CYCLE_DEADLOCK (-2)
 
 typedef struct keel_mutex_holder64 {
-    KEEL_SYNC_ALIGNAS(64) KEEL_SYNC_ATOMIC(uint32_t) state;
+    alignas(64) KEEL_SYNC_ATOMIC(uint32_t) state;
     KEEL_SYNC_ATOMIC(uint32_t) waiter_count;
     KEEL_SYNC_ATOMIC(uint64_t) owner_task_id_gen;
     uint32_t resource_id;
@@ -342,7 +340,6 @@ int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m, uint64_t se
 void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m);
 
 #undef KEEL_SYNC_ATOMIC
-#undef KEEL_SYNC_ALIGNAS
 #undef KEEL_SYNC_ASSERT
 
 #ifdef __cplusplus

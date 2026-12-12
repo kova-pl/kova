@@ -12,21 +12,47 @@ fn lint_source(st: CompilerState, file: String) -> String {
     return svec_get(ivec_get(record, 0), 0)
 }
 
+// A file can have several runs when compilation appends generated tokens.
 fn lint_file_tokens(st: CompilerState, file: String) -> i64 {
-    let bounds: i64 = ivec_new()
-    let mut start: i64 = -1
-    let mut end: i64 = -1
-    let mut i: i64 = 0
-    while i < svec_len(st.tok_files) {
-        if str_eq(svec_get(st.tok_files, i), file) {
-            if start < 0 { start = i }
-            end = i + 1
+    let index = st.lint_token_ranges
+    let count = svec_len(st.tok_files)
+    let mut first = ivec_get(index, 2)
+    while first < count {
+        let path = svec_get(st.tok_files, first)
+        let mut end = first + 1
+        while end < count && str_eq(svec_get(st.tok_files, end), path) { end += 1 }
+        let mut ranges = sym_index_find(index, path)
+        if ranges < 0 {
+            ranges = ivec_new()
+            sym_index_insert(index, path, ranges)
         }
-        i += 1
+        let length = ivec_len(ranges)
+        if length > 0 && ivec_get(ranges, length - 1) == first {
+            ivec_set(ranges, length - 1, end)
+        } else {
+            let _first = ivec_push(ranges, first)
+            let _end = ivec_push(ranges, end)
+        }
+        first = end
     }
-    let _start: i64 = ivec_push(bounds, start)
-    let _end: i64 = ivec_push(bounds, end)
-    return bounds
+    ivec_set(index, 2, count)
+    let ranges = sym_index_find(index, file)
+    return if ranges < 0 { 0 } else { ranges }
+}
+
+fn lint_token_at(st: CompilerState, file: String, line: i64, col: i64) -> i64 {
+    let ranges = lint_file_tokens(st, file)
+    let mut range = 0
+    while range < ivec_len(ranges) {
+        let end = ivec_get(ranges, range + 1)
+        let mut pos = ivec_get(ranges, range)
+        while pos < end {
+            if token_line(st, pos) == line && ivec_get(st.tok_cols, pos) == col { return pos }
+            pos += 1
+        }
+        range += 2
+    }
+    return -1
 }
 
 fn lint_line_bounds(st: CompilerState, file: String, line: i64) -> i64 {
@@ -49,16 +75,9 @@ fn lint_line_bounds(st: CompilerState, file: String, line: i64) -> i64 {
 fn lint_should_emit(st: CompilerState, rule: String, file: String, line: i64, col: i64, message: String) -> bool {
     if read_state_cell(st.has_warning_policies) == 0 { return true }
     let ranges = st.lint_policy_ranges
-    let bounds = lint_file_tokens(st, file)
-    let end = ivec_get(bounds, 1)
-    let mut pos = ivec_get(bounds, 0)
-    while pos >= 0 && pos < end {
-        if token_line(st, pos) == line && ivec_get(st.tok_cols, pos) == col &&
-            str_eq(svec_get(st.tok_files, pos), file) { break }
-        pos += 1
-    }
-    if pos < 0 || pos >= end { return true }
-    let mut width = end + 1
+    let pos = lint_token_at(st, file, line, col)
+    if pos < 0 { return true }
+    let mut width = svec_len(st.tok_files) + 1
     let saved = read_state_cell(st.policy_scope)
     let mut scope = saved
     let mut i = 0
@@ -75,7 +94,7 @@ fn lint_should_emit(st: CompilerState, rule: String, file: String, line: i64, co
     defer { write_state_cell(st.policy_scope, saved) }
     let policy = effective_policy(st, pos, rule)
     if policy == POLICY_EXPECT || policy >= POLICY_DENY {
-        warn_policy(st, pos, rule, message)
+        emit_policy_warning(st, pos, rule, message, policy)
         return false
     }
     // The lint driver exposes reasoned allows as acknowledged findings.
@@ -374,23 +393,26 @@ fn lint_redundant_concat(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
     let mut f: i64 = 0
     while f < svec_len(st.snapshot_files) {
         let file: String = svec_get(st.snapshot_files, f)
-        let bounds: i64 = lint_file_tokens(st, file)
-        let start: i64 = ivec_get(bounds, 0)
-        let end: i64 = ivec_get(bounds, 1)
-        let mut i: i64 = start
-        while i + 2 < end {
-            if ivec_get(st.tok_kinds, i) == 3 && str_eq(token_text(st, i), "") &&
-                str_eq(token_text(st, i + 1), "+") {
-                lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
-                    file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
-                    "", 0, 0, "")
-            } else if str_eq(token_text(st, i), "+") && ivec_get(st.tok_kinds, i + 1) == 3 &&
-                str_eq(token_text(st, i + 1), "") {
-                lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
-                    file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
-                    "", 0, 0, "")
+        let ranges = lint_file_tokens(st, file)
+        let mut range = 0
+        while range < ivec_len(ranges) {
+            let mut i = ivec_get(ranges, range)
+            let end = ivec_get(ranges, range + 1)
+            while i + 2 < end {
+                if ivec_get(st.tok_kinds, i) == 3 && str_eq(token_text(st, i), "") &&
+                    str_eq(token_text(st, i + 1), "+") {
+                    lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
+                        file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
+                        "", 0, 0, "")
+                } else if str_eq(token_text(st, i), "+") && ivec_get(st.tok_kinds, i + 1) == 3 &&
+                    str_eq(token_text(st, i + 1), "") {
+                    lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
+                        file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
+                        "", 0, 0, "")
+                }
+                i += 1
             }
-            i += 1
+            range += 2
         }
         f += 1
     }
@@ -465,6 +487,7 @@ fn lint_lossy_conversions(st: CompilerState, output: Vec[DriverToolDiagnostic]) 
 fn hir_lint_enable(mut st: CompilerState) -> CompilerState {
     write_state_cell(st.emit_lints, 1)
     st.hir_lint_findings = Some(Vec[DriverToolDiagnostic].new())
+    st.lint_token_ranges = sym_index_new()
     return st
 }
 

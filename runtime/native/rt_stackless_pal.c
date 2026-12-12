@@ -1,0 +1,191 @@
+#include "carrier_heartbeat.h"
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_perf_counters.h"
+#include "rt_causal_internal.h"
+#include "rt_sched_park.h"
+#include "rt_sched_sync_internal.h"
+#include "rt_stackless_internal.h"
+#include "rt_task_local_internal.h"
+#include "task_envelope.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    void* task;
+    _Atomic size_t claimed;
+} sl_wait_target_t;
+
+/* Kova owns the record and queues. Keep C-owned storage in the same
+ * allocation so that the scheduler needs no additional task allocations. */
+typedef struct {
+    keel_os_mutex_t gate;
+    kova_sched_park_t park;
+    keel_deadline_queue_t timers;
+    keel_os_thread_t workers[];
+} sl_sched_platform_t;
+
+typedef struct {
+    keel_os_mutex_t* gate;
+    kova_sched_park_t* park;
+    keel_deadline_queue_t* timers;
+    keel_os_thread_t* workers;
+} sl_sched_view_t;
+
+typedef struct {
+    keel_task_envelope_64b_t envelope;
+    keel_task_causal_slot_t causal;
+    keel_task_local_t* task_local;
+    keel_async_slab_t slab;
+    keel_wait_op_t wait;
+    keel_carrier_wait_node_t node;
+    sl_wait_target_t wake_target;
+} sl_task_platform_t;
+
+typedef struct {
+    keel_timer_node_t timer;
+    sl_task_platform_t* platform;
+    keel_async_slab_t* slab;
+    keel_task_envelope_64b_t* envelope;
+    keel_task_causal_slot_t* causal;
+    keel_task_local_t** task_local;
+    keel_wait_op_t* wait;
+    keel_carrier_wait_node_t* node;
+} sl_task_view_t;
+
+_Static_assert(sizeof(sl_sched_view_t) == 32, "Kova stackless scheduler view");
+_Static_assert(sizeof(sl_task_view_t) == 88 && offsetof(sl_task_view_t, platform) == 32,
+               "Kova stackless task view");
+
+void* kova_sl_tls(void) {
+    static KEEL_THREAD_LOCAL struct { void* task; int64_t status; } slot;
+    return &slot;
+}
+
+void* kova_sl_stat_storage(void) {
+    static _Atomic int64_t counters[5];
+    return counters;
+}
+
+void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
+    const size_t offset = (bytes + _Alignof(sl_sched_platform_t) - 1) &
+                          ~(size_t)(_Alignof(sl_sched_platform_t) - 1);
+    if (workers > (SIZE_MAX - offset - sizeof(sl_sched_platform_t)) / sizeof(keel_os_thread_t))
+        return NULL;
+    sl_sched_view_t* view = calloc(1, offset + sizeof(sl_sched_platform_t) +
+                                     workers * sizeof(keel_os_thread_t));
+    if (!view) return NULL;
+    sl_sched_platform_t* platform = (void*)((char*)view + offset);
+    if (!keel_os_mutex_init(&platform->gate)) {
+        free(view);
+        return NULL;
+    }
+    atomic_init(&platform->park.epoch, 0);
+    atomic_init(&platform->park.sleepers, 0);
+    *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, platform->workers};
+    return view;
+}
+
+bool kova_sl_worker_start(keel_os_thread_t* workers, size_t index, keel_os_thread_fn_t fn, void* arg) {
+    return keel_os_thread_start(&workers[index], fn, arg);
+}
+
+void kova_sl_worker_join(keel_os_thread_t* workers, size_t index) {
+    keel_os_thread_join(workers[index]);
+}
+
+void* kova_sl_task_alloc(size_t bytes) {
+    const size_t offset = (bytes + KEEL_TASK_ENVELOPE_BYTES - 1) & ~(size_t)(KEEL_TASK_ENVELOPE_BYTES - 1);
+    const size_t allocation = offset + sizeof(sl_task_platform_t);
+    sl_task_view_t* view = keel_task_aligned_alloc(allocation);
+    if (!view) return NULL;
+    memset(view, 0, allocation);
+    sl_task_platform_t* platform = (void*)((char*)view + offset);
+    platform->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
+    platform->task_local = keel_task_local_retain(*keel_task_local_current());
+    platform->wake_target.task = view;
+    atomic_init(&platform->wake_target.claimed, 0);
+    keel_async_slab_init(&platform->slab, KEEL_ASYNC_FRAME_LIMIT);
+    view->platform = platform;
+    view->slab = &platform->slab;
+    view->envelope = &platform->envelope;
+    view->causal = &platform->causal;
+    view->task_local = &platform->task_local;
+    view->wait = &platform->wait;
+    view->node = &platform->node;
+    return view;
+}
+
+void kova_sl_task_free(sl_task_view_t* view) {
+    keel_task_envelope_release(view->envelope);
+    keel_task_local_release(*view->task_local);
+    keel_task_causal_clear_admissions(view->causal);
+    keel_task_aligned_free(view);
+}
+
+extern void kova_sl_wait_wake(void* task, int32_t status);
+
+static void sl_wait_retain(keel_wake_target_t* target) {
+    sl_wait_target_t* wake = (void*)target;
+    atomic_fetch_add_explicit(&wake->claimed, 1, memory_order_relaxed);
+}
+
+static void sl_wait_release(keel_wake_target_t* target) {
+    sl_wait_target_t* wake = (void*)target;
+    atomic_fetch_sub_explicit(&wake->claimed, 1, memory_order_release);
+}
+
+static void sl_wait_wake(keel_wake_target_t* target) {
+    sl_wait_target_t* wake = (void*)target;
+    sl_task_view_t* view = wake->task;
+    keel_wait_gate_lock(&view->wait->gate);
+    keel_wait_outcome_t outcome = keel_wait_op_outcome(view->wait);
+    keel_wait_gate_unlock(&view->wait->gate);
+    kova_sl_wait_wake(view, outcome);
+}
+
+void kova_sl_wait_reset(sl_task_view_t* view) {
+    static const keel_wake_ops_t ops = {sl_wait_retain, sl_wait_release, sl_wait_wake};
+    keel_wait_op_reset(view->wait);
+    view->wait->waker = (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wake_target, &ops};
+    *view->node = (keel_carrier_wait_node_t){0};
+}
+
+void kova_sl_wait_drain(sl_task_view_t* view) {
+    /* The channel waiter is already unregistered. A claimed wake can still
+     * hold the task and take the scheduler gate until delivery finishes. */
+    while (atomic_load_explicit(&view->platform->wake_target.claimed, memory_order_acquire) != 0)
+        keel_wait_spin_yield();
+}
+
+_Static_assert(sizeof(keel_heartbeat_snapshot_t) == 40, "Kova heartbeat storage");
+
+void kova_sl_heartbeat_enter(uint64_t now, const keel_async_frame_hdr_t* frame,
+                             keel_heartbeat_snapshot_t* previous) {
+    uint32_t sites[4] = {0};
+    keel_sl_heartbeat_flatten_sites(frame, sites);
+    *previous = keel_heartbeat_enter(now, sites[0], sites);
+    keel_carrier_hb128_record_task_polled(keel_carrier_hb128_current());
+}
+
+void kova_sl_heartbeat_leave(const keel_heartbeat_snapshot_t* previous) {
+    keel_heartbeat_leave(*previous);
+}
+
+void kova_sl_perf_suspend(void) { keel_perf_count(KEEL_PERF_stackless_suspends, 1); }
+void kova_sl_perf_fallback(void) { keel_perf_count(KEEL_PERF_stackless_fallbacks, 1); }
+
+/* Keep the target C structure-return convention at the exported boundary. */
+extern void kova_sl_read_stats(keel_sl_sched_t*, keel_sl_stats_t*, bool global);
+
+keel_sl_stats_t keel_sl_sched_stats(keel_sl_sched_t* sched) {
+    keel_sl_stats_t stats;
+    kova_sl_read_stats(sched, &stats, false);
+    return stats;
+}
+
+keel_sl_stats_t keel_sl_global_stats(void) {
+    keel_sl_stats_t stats;
+    kova_sl_read_stats(NULL, &stats, true);
+    return stats;
+}

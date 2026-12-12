@@ -19,6 +19,8 @@ MACOS = "x86_64-apple-darwin"
 # spans and an explicit scalar switch, reaches both emitters.
 KIR = '''KIR 2
 STRUCT Triple a:i64 b:i64 c:i64
+STRUCT ThreeBytes a:u8 b:u8 c:u8
+STRUCT FloatField x:f32
 TRAIT Scorer [ score(i64)->i64 ]
 STRUCT BonusScorer bonus:i64
 ; @file 0 "main.kova"
@@ -54,6 +56,27 @@ ENDFN
 ; @loc 1 26 1 pub
 FN pack struct:Triple a:i64 b:i64 c:i64
 RET (struct Triple a=(var a) b=(var b) c=(var c))
+ENDFN
+FN small_then_int i64 a:struct:ThreeBytes value:i64
+RET (bin + (cast i64 (field (var a) c 2)) (var value))
+ENDFN
+FN int_then_float i64 guard:i64 value:struct:FloatField
+RET (bin + (var guard) (cast i64 (field (var value) x 0)))
+ENDFN
+FN saturating_sub_u8 u8 a:u8 b:u8
+RET (intop saturating_sub (var a) (var b))
+ENDFN
+FN scalar_char char code:u32
+RET (cast char (var code))
+ENDFN
+FN negated_f64_bits u64 value:f64
+RET (bitcast u64 (un - (var value)))
+ENDFN
+FN to_u64 u64 value:f64
+RET (cast u64 (var value))
+ENDFN
+FN to_i8 i8 value:f32
+RET (cast i8 (var value))
 ENDFN
 ; @loc 0 5 1 pub
 FN message str
@@ -245,6 +268,16 @@ struct string_value { const char *data; uint64_t owner; uint32_t length, flags; 
 _Static_assert(sizeof(struct string_value) == 24, "Kova String ABI");
 struct string_value keel_fn_message(void);
 int64_t keel_fn_entry(int64_t);
+struct three_bytes { uint8_t a, b, c; };
+struct float_field { float x; };
+int64_t keel_fn_small_then_int(struct three_bytes, int64_t);
+int64_t keel_fn_int_then_float(int64_t, struct float_field);
+uint8_t keel_fn_saturating_sub_u8(uint8_t, uint8_t);
+uint32_t keel_fn_scalar_char(uint32_t);
+uint64_t keel_fn_negated_f64_bits(double);
+uint64_t keel_fn_to_u64(double);
+int8_t keel_fn_to_i8(float);
+static int expect_trap;
 
 // These are the only runtime hooks used by the fixture.
 void *keel_arena_alloc(void *manager, int64_t size) {
@@ -254,12 +287,30 @@ void *keel_arena_alloc(void *manager, int64_t size) {
     return result;
 }
 void keel_trap_with_kind(int kind, const char *message) {
+    if (expect_trap) exit(77);
     fprintf(stderr, "unexpected trap %d: %s\\n", kind, message);
     abort();
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        if (strcmp(argv[1], "sysv-aggregates") == 0) {
+            if (keel_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
+            if (keel_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
+            return 0;
+        }
+        expect_trap = 1;
+        if (strcmp(argv[1], "surrogate") == 0) keel_fn_scalar_char(0xD800);
+        if (strcmp(argv[1], "unsigned-overflow") == 0) keel_fn_to_u64(0x1p64);
+        if (strcmp(argv[1], "signed-overflow") == 0) keel_fn_to_i8(-129.0f);
+        return 1;
+    }
     const struct string_value string = keel_fn_message();
     if (string.length != 24 || memcmp(string.data, "abcdefghijklmnopqrstuvwx", 24)) return 1;
+    if (keel_fn_saturating_sub_u8(0, 1) != 0) return 4;
+    if (keel_fn_scalar_char(0xD7FF) != 0xD7FF || keel_fn_scalar_char(0xE000) != 0xE000) return 5;
+    if (keel_fn_negated_f64_bits(0.0) != UINT64_C(0x8000000000000000)) return 6;
+    if (keel_fn_to_u64(0x1.8p63) != UINT64_C(0xC000000000000000) ||
+        keel_fn_to_u64(-0.5) != 0 || keel_fn_to_i8(-128.75f) != -128) return 7;
     printf("%lld %lld %lld\\n", (long long)keel_fn_entry(-1),
            (long long)keel_fn_entry(7), (long long)keel_fn_entry(3));
     return 0;
@@ -268,10 +319,13 @@ int main(void) {
 
 
 def tool(name):
-    configured = os.environ.get("KOVA_TEST_LLVM_BIN")
-    candidates = [Path(configured) / name] if configured else []
+    candidates = []
+    if configured := os.environ.get("KOVA_TEST_LLVM_BIN"):
+        candidates.append(Path(configured) / name)
+    if sdk := os.environ.get("LLVM_ROOT"):
+        candidates.append(Path(sdk) / "bin" / name)
     candidates.extend(Path(root) / name for root in (
-        "/opt/homebrew/opt/llvm@23/bin", "/usr/lib/llvm-23/bin",
+        "/opt/homebrew/opt/llvm@23/bin", "/opt/homebrew/opt/llvm/bin", "/usr/lib/llvm-23/bin",
     ))
     for candidate in candidates:
         executable = candidate.with_suffix(".exe") if os.name == "nt" else candidate
@@ -292,14 +346,14 @@ class CompilerTest(unittest.TestCase):
         cls.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_PIR_DIFF_DIR=str(cls.directory))
 
     @classmethod
-    def command(cls, *args, env=None, read=False):
+    def command(cls, *args, env=None, read=False, status=0):
         log = cls.directory / "command.log"
         with log.open("wb") as output:
             result = subprocess.run(
                 args, cwd=cls.directory, env=cls.env if env is None else env,
                 stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
             )
-        if result.returncode:
+        if result.returncode != status:
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
             raise AssertionError(f"{args} exited {result.returncode}\n{tail}")
         return log.read_text(errors="replace") if read else ""
@@ -309,16 +363,34 @@ class DirectPirDifferential(CompilerTest):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.objdump = tool("llvm-objdump")
-        cls.dwarfdump = tool("llvm-dwarfdump")
-        cls.llc = tool("llc")
-        if not all((cls.objdump, cls.dwarfdump, cls.llc)):
-            raise AssertionError("LLVM objdump, dwarfdump and llc are required for this differential test")
+        tools = {name: tool(name) for name in ("llvm-objdump", "llvm-dwarfdump", "clang")}
+        if missing := [name for name, executable in tools.items() if not executable]:
+            raise AssertionError("Missing LLVM tools for the differential test: " + ", ".join(missing))
+        cls.objdump = tools["llvm-objdump"]
+        cls.dwarfdump = tools["llvm-dwarfdump"]
+        cls.clang = tools["clang"]
         source = cls.directory / "driver.kova"
         source.write_text(DRIVER)
         cls.binary = cls.directory / ("driver.exe" if os.name == "nt" else "driver")
         (cls.directory / "slice.kir").write_text(KIR)
         cls.command(cls.compiler, "build", source, "-o", cls.binary)
+
+    def test_raw_aggregate_equality_rejects_string_fields(self):
+        source = self.directory / "slice.kir"
+        self.addCleanup(source.write_text, KIR)
+        source.write_text('''KIR 2
+STRUCT Label text:str
+FN labels_equal bool left:struct:Label right:struct:Label
+RET (bin == (var left) (var right))
+ENDFN
+''')
+        for route in ("lkp", "pir"):
+            with self.subTest(route=route):
+                diagnostic = self.command(self.binary, env=dict(
+                    self.env, KOVA_PIR_DIFF_ACTION="direct", KOVA_PIR_DIFF_TARGET=LINUX,
+                    KEEL_DIRECT_X86_64_IR=route,
+                ), status=10, read=True)
+                self.assertIn("direct_x86_64 aggregate equality", diagnostic)
 
     def direct(self, route, target=LINUX):
         trace = self.command(self.binary, env=dict(
@@ -355,8 +427,8 @@ class DirectPirDifferential(CompilerTest):
         self.command(reference, env=dict(self.env, KOVA_PIR_DIFF_TARGET=target))
         obj = self.directory / f"llvm-{target}.o"
         # Match the direct writer's DWARF surface (.debug_info and .debug_line).
-        self.command(self.llc, "-filetype=obj", "-O0", "--accel-tables=Disable",
-                     self.directory / "reference.ll", "-o", obj)
+        self.command(self.clang, f"--target={target}", "-x", "ir", "-c", "-O0",
+                     "-mllvm", "-accel-tables=Disable", self.directory / "reference.ll", "-o", obj)
         return obj
 
     def check_object(self, obj, target, *, subprograms=False):
@@ -392,6 +464,34 @@ class DirectPirDifferential(CompilerTest):
         ))
         self.assertEqual(pir.read_bytes(), legacy.read_bytes())
         self.check_object(pir, LINUX, subprograms=True)
+
+    def test_sysv_saves_register_arguments_before_copying_aggregates(self):
+        obj = self.direct("pir")
+        small = self.command(
+            self.objdump, "--disassemble-symbols=keel_fn_small_then_int", obj, read=True,
+        )
+        spill = re.search(r"\bmovq\s+%rsi,\s*-\w+\(%rbp\)", small)
+        copy = re.search(r"\brep\s+movsb\b", small)
+        self.assertIsNotNone(spill, small)
+        self.assertIsNotNone(copy, small)
+        self.assertLess(spill.start(), copy.start())
+        sse = self.command(
+            self.objdump, "--disassemble-symbols=keel_fn_int_then_float", obj, read=True,
+        )
+        self.assertRegex(sse, r"\bmovss\s+%xmm0,\s*-\w+\(%rbp\)")
+
+    def test_numeric_parity_x86_instructions(self):
+        obj = self.direct("pir")
+        for name, expected in (
+            ("saturating_sub_u8", r"\bje\s+[^\n]+\n[^\n]*\bxorl\s+%eax,\s*%eax"),
+            ("scalar_char", r"\$(?:0xd800|55296)\b"),
+            ("negated_f64_bits", r"\bxorps\b"),
+            ("to_u64", r"\bsubsd\b"),
+            ("to_i8", r"\bjae?\b"),
+        ):
+            with self.subTest(name=name):
+                code = self.command(self.objdump, f"--disassemble-symbols=keel_fn_{name}", obj, read=True)
+                self.assertRegex(code, expected)
 
     def test_mutation_through_prepublication_alias_rejects_both_consumers(self):
         for action in ("mutate-encode", "mutate-direct"):
@@ -502,10 +602,39 @@ class DirectPirDifferential(CompilerTest):
             binary = self.directory / route
             self.command(cc, harness, obj, "-o", binary)
             results.append(self.command(binary, read=True).strip())
+            if route != "llvm":
+                # The KIR LLVM lowerer passes aggregate fields as separate IR
+                # parameters. Only the direct objects expose the SysV C shape.
+                self.command(binary, "sysv-aggregates")
+            for mode in ("surrogate", "unsigned-overflow", "signed-overflow"):
+                self.command(binary, mode, status=77)
         self.assertEqual(results, ["64 94 86"] * 3)
 
 
 class DirectSmokeFixtures(CompilerTest):
+    def test_struct_string_equality_uses_value_comparison(self):
+        source = self.directory / "string_equality.kova"
+        source.write_text("""\
+struct Label { text: String }
+pub fn labels_equal(left: Label, right: Label) -> bool { return left == right }
+fn main() -> i64 {
+    let left = Label { text: "direct equality" }
+    let right = Label { text: "direct " + "equality" }
+    if labels_equal(left, right) { return 0 }
+    return 1
+}
+""", encoding="utf-8")
+        obj = self.directory / "string_equality.o"
+        command = (self.compiler, "build", source, "--emit-obj", "-o", obj)
+        self.command(*command, "--backend=direct-strict", f"--target={LINUX}")
+        self.assertTrue(b"keel_str_eq_cstr\0" in obj.read_bytes(), "direct object lacks String equality")
+        self.command(*command, "--backend=llvm")
+        self.assertTrue(b"keel_str_value_eq\0" in obj.read_bytes(), "LLVM object lacks String equality")
+        if platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"):
+            for backend in ("direct-strict", "llvm"):
+                with self.subTest(backend=backend):
+                    self.command(self.compiler, "run", source, f"--backend={backend}")
+
     def run_fixture(self, name):
         fixture = ROOT / "tests" / "stage1_conformance" / f"x86_64_direct_{name}_test.kova"
         source = self.directory / fixture.name
