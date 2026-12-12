@@ -90,12 +90,8 @@ static void keel_trap_write(const char* text, size_t len) {
 #endif
 }
 
-/* ============================================================
- * ErrorManager trap isolation
- * ============================================================ */
-
+/* ErrorManager trap isolation */
 static KEEL_THREAD_LOCAL keel_scope_stacks_t g_tls_scopes;
-
 static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 
@@ -106,11 +102,14 @@ static keel_cleanup_node_t** cleanup_slot(void) {
 
 keel_cleanup_node_t* keel_cleanup_top(void) { return *cleanup_slot(); }
 
-void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
-                       keel_cleanup_fn_t fn, void* ctx) {
+void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind, keel_cleanup_fn_t fn, void* ctx) {
     keel_cleanup_node_t** slot = cleanup_slot();
     *node = (keel_cleanup_node_t){*slot, fn, ctx, kind, 1};
     *slot = node;
+}
+
+void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner) {
+    keel_cleanup_push(node, KEEL_CLEANUP_KIND_USING, fn, owner);
 }
 
 void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }

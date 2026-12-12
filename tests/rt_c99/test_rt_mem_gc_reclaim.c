@@ -280,7 +280,8 @@ static void test_cancel_and_cleanup(void) {
     keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_DEFER, mark_outer_cleanup, &outer_ran);
     keel_local_gc_t* gc = keel_local_gc_create_scoped(KEEL_CHUNK_SIZE);
     keel_cleanup_node_t* gc_mark = keel_cleanup_top();
-    check(gc && gc_mark != &outer && keel_local_gc_import_frozen(gc, island) == ref.ptr &&
+    check(gc && gc_mark && gc_mark != &outer && gc_mark->kind == KEEL_CLEANUP_KIND_USING &&
+              gc_mark->armed && gc_mark->prev == &outer && keel_local_gc_import_frozen(gc, island) == ref.ptr &&
               island_refs(island) == 2, "save the scoped GC cleanup as an unwind mark");
     keel_cleanup_push(&destroy, KEEL_CLEANUP_KIND_DEFER, destroy_gc_cleanup, gc);
     keel_cleanup_unwind_to(gc_mark, KEEL_CLEANUP_NORMAL);

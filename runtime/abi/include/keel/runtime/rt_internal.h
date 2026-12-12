@@ -317,7 +317,8 @@ bool keel_rt_record_fatal_trap(const char* kind, const keel_trap_info_t* info,
 /* The scope stacks are embedded in the execution record, so this is an O(1)
  * pointer derivation with no registry lookup or lock. */
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec);
-/* Manual releases can detach a live entry below another scope kind. */
+/* Resource-owned nodes survive the registering call until removal or unwind. */
+void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner);
 bool keel_cleanup_try_remove(keel_cleanup_node_t* node);
 void keel_cleanup_remove(keel_cleanup_node_t* node);
 bool keel_trap_policy_active(void);
