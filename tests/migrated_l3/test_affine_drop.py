@@ -186,3 +186,37 @@ fn main() {
 fn f(items: Vec[Ticket]) { let copy = items[0] }
 """)
         self.assertIn("E0713", self.diagnostic_codes(source))
+
+    def test_transition_real_buffer_and_cold_packet(self):
+        # Public Bytes and AnyError remain shared handles in B0. Exercise the
+        # future ownership contract without changing either public declaration.
+        self.use_bundled_sources()
+        source = self.source("transition.kova", """
+import std.collections.{Vec, HashMap}
+import std.bytes.{Bytes}
+import std.err.{AnyError}
+
+@unique
+struct OwnedBytes { raw: Bytes, id: i64 }
+impl OwnedBytes {
+    fn destroy(move self) { let id = self.id; self.raw.destroy(); println(f"buf {id}") }
+}
+@unique
+struct OwnedError { raw: AnyError }
+impl OwnedError {
+    fn destroy(move self) { self.raw.destroy(); println("err") }
+}
+fn main() {
+    let v = Vec[OwnedBytes].new()
+    let first = Bytes.from_str("one") catch { return }
+    v.push(OwnedBytes { raw: first, id: 1 })
+    let m = HashMap[i64, OwnedBytes].new()
+    let second = Bytes.from_str("two") catch { return }
+    let _ = m.insert(1, OwnedBytes { raw: second, id: 2 })
+    let result: Result[OwnedBytes, OwnedError] = Err(OwnedError { raw: AnyError.new("test") })
+    assert(result.is_err())
+}
+""")
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), ["err", "buf 2", "buf 1"])
