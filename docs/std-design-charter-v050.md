@@ -92,7 +92,7 @@ Every row converges on destroy(move self).
 | Bytes | extra delta, Result | push_byte and append return BytesErr. Preserve OOM and borrowed append inputs, migrate fallible with_capacity to try_with_capacity. | self / absent |
 | HashMap | additional delta, Result | insert returns Option[V]. Prefer insert_reserved rejection with MapEntryView and preserve UpsertReplaced on success. | self / move self |
 | IndexMap | absent | insert returns Option[V], upsert returns replaced pair. Add ordered reservation and HashMap-style pair rejection. | self / self |
-| Deque | additional delta, Result | push_front/back are void. Keep both reserved ends returning T on rejection. | self / self |
+| Deque | additional delta, Result | push_front/back are void. Keep push_back_reserved and push_front_reserved returning T on rejection. | self / self |
 | SlotMap | additional delta, Result | Count reusable slots first. Keep insert_reserved returning SlotKey or rejected T. | self / self |
 | PriorityQueue | additional delta, Result | Reserve priorities, sequences and values together. Keep push_reserved returning rejected PriorityItem. | self / self |
 | ArrayVec | absent | Fixed N. push and push_reserved return T on failure. Replace lossy try_push CapacityExceeded and insert InsertError with payload errors. | mut self / mut self |
@@ -115,7 +115,7 @@ Keep both distinct from EOF, IoFailed and OutOfMemory.
   immediately on empty input, fail on premature EOF or zero write progress,
   and propagate the original error without resetting the deadline.
 
-Before KOV-1562 removes *_owned_bytes, TcpStream and TlsStream recv_bytes
+Before KOV-1562 removes `*_owned_bytes`, TcpStream and TlsStream recv_bytes
 must return OutOfMemory on allocation failure before reading any data.
 Keep invalid limits as IoFailed. Destroy a newly allocated buffer on read
 failure and transfer it to the caller on success.
@@ -131,3 +131,15 @@ signature, constructor, cleanup, example and source location. v3 must expose
 the same facts plus structured stability, cost, effects, failure ownership,
 migration replacements and complete recipes for reservation, rejection,
 read_exact and write_all. Examples must use the current spelling and compile.
+
+## Verification
+
+Run `python3 -m unittest tests.tooling.test_std_design_charter` to compare
+the tables against manifest membership, package markers and B0 signatures.
+This is a static audit. As each B1 row migrates, replace its baseline check
+with executable tests of the capacity example and rejection cases above.
+
+With a worktree-local B0 compiler at build/kova and openssl on PATH, run
+`python3 -m unittest tests.cli.test_stream_recv_oom`. The test generates
+a short-lived localhost certificate and requires a completed TLS exchange.
+Both streams must still deliver the original payload after arena exhaustion.
