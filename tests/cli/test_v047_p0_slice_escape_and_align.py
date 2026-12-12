@@ -90,6 +90,12 @@ struct CAlignedReversed { value: u8 }
 @repr(align: 2)
 struct NaturallyAligned { value: i64 }
 
+@repr(align: 1)
+struct MinAligned { value: u8 }
+
+@repr(.c, align: 4096)
+struct MaxAligned { value: u8 }
+
 @repr(.c)
 struct FieldAligned {
     prefix: u8,
@@ -102,14 +108,18 @@ fn main() -> i64 {
     assert_eq(std.meta.align_of[CAligned](), 64)
     assert_eq(std.meta.align_of[CAlignedReversed](), 64)
     assert_eq(std.meta.align_of[NaturallyAligned](), 8)
+    assert_eq(std.meta.align_of[MinAligned](), 1)
+    assert_eq(std.meta.align_of[MaxAligned](), 4096)
     assert_eq(std.meta.align_of[FieldAligned](), 64)
     assert_eq(sizeof[Aligned](), 64)
     assert_eq(sizeof[CAligned](), 64)
     assert_eq(sizeof[CAlignedReversed](), 64)
+    assert_eq(sizeof[MinAligned](), 1)
+    assert_eq(sizeof[MaxAligned](), 4096)
     assert_eq(sizeof[FieldAligned](), 128)
     assert_eq(sizeof[[2]Aligned](), 128)
     let value = FieldAligned { prefix: 11, value: 31 }
-    assert_eq(value.prefix + value.value, 42u8)
+    assert(value.prefix + value.value == 42)
     return 0
 }
 """)

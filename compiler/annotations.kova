@@ -353,6 +353,7 @@ fn read_annotation(st: CompilerState) -> i64 {
         advance(st)
         if !hir_contract_annotation(name) && name != "aspect" && !metadata_declaration(st, pos) {
             let args = annotation_arguments(st, entry)
+            if name == "repr" { record_repr_alignment(st, entry, args) }
             let mut i = 0
             while i < ivec_len(args) {
                 let label_pos = ivec_get(ivec_get(args, i), 0)
@@ -440,6 +441,22 @@ fn valid_layout_alignment(st: CompilerState, start: i64, end: i64) -> bool {
     return alignment >= 1 && alignment <= 4096 && (alignment & (alignment - 1)) == 0
 }
 
+fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
+    let alignment = annotation_argument_named(st, args, "align")
+    let count = ivec_len(args)
+    if alignment == 0 || count > 2 { return }
+    let mut representation: i64 = 0
+    if count == 2 {
+        let other = if ivec_get(args, 0) == alignment { ivec_get(args, 1) } else { ivec_get(args, 0) }
+        if ivec_get(other, 0) >= 0 || annotation_mode(st, other) != "c" { return }
+        representation = layout_annotation_record(ivec_get(entry, 0), other, "repr")
+    }
+    // The declaration index retains the first read of a prefix. Store the
+    // layout records during that read, including in the declaration scan.
+    let _align = ivec_push(entry, layout_annotation_record(ivec_get(alignment, 0), alignment, "align"))
+    let _repr = ivec_push(entry, representation)
+}
+
 fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 {
     let pos = ivec_get(entry, 0)
     let mode = annotation_mode(st, entry)
@@ -451,23 +468,16 @@ fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 
         return 0
     }
 
-    if target == "struct" || target == "field" {
-        let args = annotation_arguments(st, entry)
-        let align = annotation_argument_named(st, args, "align")
-        let count = ivec_len(args)
-        if align != 0 && count <= 2 {
-            let other = if count == 1 { 0 } else if ivec_get(args, 0) == align { ivec_get(args, 1) } else { ivec_get(args, 0) }
-            if other == 0 || (target == "struct" && ivec_get(other, 0) < 0 && annotation_mode(st, other) == "c") {
-                let label = ivec_get(align, 0)
-                let start = ivec_get(align, 1)
-                if ivec_get(st.tok_kinds, label + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
-                    let _align = ivec_push(entry, layout_annotation_record(label, align, "align"))
-                    let _mode = ivec_push(entry, if other == 0 { 0 } else { layout_annotation_record(pos, other, "repr") })
-                    return if other == 0 { 0 } else { 1 }
-                }
-                report_error_at(st, start, "E0815", "alignment must be a power of two in 1..4096")
-                return 0
+    if ivec_len(entry) > 4 {
+        let representation = ivec_get(entry, 5)
+        if target == "struct" || (target == "field" && representation == 0) {
+            let align = ivec_get(entry, 4)
+            let start = ivec_get(align, 1)
+            if ivec_get(st.tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
+                return if representation == 0 { 0 } else { 1 }
             }
+            report_error_at(st, start, "E0815", "alignment must be a power of two in 1..4096")
+            return 0
         }
     }
     report_error_at(st, pos, "E0815", "invalid representation for " + target)
