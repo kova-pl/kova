@@ -816,8 +816,7 @@ class FmtCliTests(FrontendCase):
         self.assertIn(pending.as_posix(), recursive.stdout)
 
     def test_fmt_cli_diff(self) -> None:
-        # test_fmt_cli_diff: --check --diff headers/hunk/old/new, no write;
-        # --diff writes canonical source and prints the hunk; CLI repeats it.
+        # Check mode reports a pending diff. Diff mode previews the same edit.
         path = write(self.root / "diff.kova", "fn sample()->i64{1}\n")
         result = self.invoke(["fmt", "--check", "--diff", path])
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -829,10 +828,13 @@ class FmtCliTests(FrontendCase):
         self.assertIn("+fn sample() -> i64 { 1 }", diff)
         self.assertEqual(read(path), "fn sample()->i64{1}\n")
 
-        write_result = self.invoke(["fmt", "--diff", path])
-        self.assertEqual(write_result.returncode, 0, write_result.stderr)
+        preview = self.invoke(["fmt", "--diff", path])
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout + path.as_posix() + "\n", diff)
+        self.assertEqual(read(path), "fn sample()->i64{1}\n")
+        written = self.invoke(["fmt", path])
+        self.assertEqual(written.returncode, 0, written.stderr)
         self.assertEqual(read(path), "fn sample() -> i64 { 1 }\n")
-        self.assertIn("@@", write_result.stdout)
 
         cli_path = write(self.root / "cli_diff.kova", "fn cli()->i64{2}\n")
         cli = self.invoke(["fmt", "--check", "--diff", cli_path])
