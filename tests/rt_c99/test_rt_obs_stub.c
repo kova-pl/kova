@@ -483,6 +483,7 @@ static void tagged_event_admission(void) {
     CHECK(clock_reads(&clock) == 0);
 
     const keel_obs_lease_t lease = open_lease(stub, &cfg, 21, default_ttl, site);
+    CHECK(keel_obs_emit_tagged(stub, worker, 123, 0) == KEEL_OBS_EMIT_INACTIVE);
     CHECK(keel_obs_emit_tagged(stub, worker, 123, site) == KEEL_OBS_EMIT_RECORDED);
     request_t poll = poll_request(&cfg, lease.lease_id, 1, KEEL_OBS_PAGE_MAX);
     CHECK(call_request(stub, &poll) == KEEL_OBS_OK && poll.body.page.count == 1);
