@@ -233,6 +233,24 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         query = self.command("ninja", "-C", build, "-t", "query", target).stdout
                         self.assertIn(f"\n    {archive}\n", query)
                         commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                        if output == "stage1-test-harness/stage1-tests":
+                            compile_commands = [
+                                line.replace("\\", "/") for line in commands.stdout.splitlines()
+                                if "stage1_test_harness.kova" in line and "--self-link" in line
+                            ]
+                            self.assertEqual(len(compile_commands), 1)
+                            compile_command = compile_commands[0]
+                            self.assertIn("--checkout-imports", compile_command)
+                            for name, value in (
+                                ("KEEL_SOURCE_ROOT", ROOT), ("KEEL_INSTALLED_ROOT", ROOT),
+                                ("KEEL_STD_DIR", ROOT / "std"), ("KOVA_STD_DIR", ROOT / "std"),
+                            ):
+                                self.assertIn(f"{name}={value.as_posix()}", compile_command)
+                            staged = (build / "stage1-test-harness/sources").as_posix()
+                            self.assertIn(f"{staged}/compiler/stage1_test_harness.kova", compile_command)
+                            self.assertNotIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
+                            self.assertNotIn(f"KEEL_STD_DIR={staged}/std", compile_command)
+                            self.assertNotIn(f"KOVA_STD_DIR={staged}/std", compile_command)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
                         self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":

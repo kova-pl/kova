@@ -2794,12 +2794,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
         STAGED_SOURCES "${_keel_stage1_test_sources}"
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-            "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+            --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
         ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
-            "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
-            "KEEL_STD_DIR=${_keel_stage1_test_sources}/std"
-            "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
+            "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+            "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
             --self-link --opt=0
         DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
@@ -2809,10 +2809,10 @@ keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-        "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+        --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
-        "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
-        "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
+        "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
         -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage1_test_rewrite}
