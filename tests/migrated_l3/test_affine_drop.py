@@ -291,3 +291,16 @@ fn transfer(i: i64) {
 }
 fn main() { transfer(0); transfer(1) }
 """, [0, 2, 1, 1, 0, 2])
+
+    def test_guarded_partial_match_rejected(self):
+        source = self.source("siblings.kova", self.RESOURCE + """
+enum Event { Data(Ticket, Ticket), Empty }
+fn f(flag: bool) {
+    let e = Event.Data(Ticket { n: 1 }, Ticket { n: 2 })
+    match e {
+        Event.Data(move first, _) if flag => { first.destroy() },
+        _ => {},
+    }
+}
+""")
+        self.assertIn("E0713", self.diagnostic_codes(source))
