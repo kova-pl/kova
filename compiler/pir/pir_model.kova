@@ -303,8 +303,16 @@ fn pir_pool_digest(pools: PirPools) -> Result[Xxh3Hash128, PirError] {
     return Ok(hash.digest128())
 }
 
+fn pir_growing_rows[T](arena: Option[ArenaMgr]) -> Option[Vec[T]] {
+    // Growth can release the old backing allocation while the module is live.
+    if arena.is_some() { return Vec[T].try_owned_with_capacity(0) }
+    let rows = Vec[T].try_with_capacity(0) catch { return None }
+    return Some(rows)
+}
+
 fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
-    let content = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+    let bytes = if arena.is_some() { Bytes.owned_with_capacity(0) } else { Bytes.create() }
+    let content = bytes catch { return Err(PirError.OutOfMemory) }
     let storage = __alloc_state(sizeof[PirStorage]())
     if storage == 0 {
         content.destroy()
@@ -315,13 +323,13 @@ fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
         content.destroy()
         return Err(PirError.OutOfMemory)
     }
-    let insts = Vec[PirInst].try_with_capacity(0) catch {
+    let Some(insts) = pir_growing_rows[PirInst](arena) else {
         pods.destroy()
         __free_state(storage)
         content.destroy()
         return Err(PirError.OutOfMemory)
     }
-    let operands = Vec[PirOperand].try_with_capacity(0) catch {
+    let Some(operands) = pir_growing_rows[PirOperand](arena) else {
         insts.destroy()
         pods.destroy()
         __free_state(storage)
@@ -355,7 +363,7 @@ fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
         content.destroy()
         return Err(PirError.OutOfMemory)
     }
-    let extra_u32_pool = Vec[u32].try_with_capacity(0) catch {
+    let Some(extra_u32_pool) = pir_growing_rows[u32](arena) else {
         scopes.destroy()
         edges.destroy()
         spans.destroy()
