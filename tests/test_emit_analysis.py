@@ -383,7 +383,7 @@ fn main() -> i64 {
 
 def check_builtin_annotation(temp):
     source = temp / "invalid-annotation.kova"
-    source.write_text("@sync_lock_guard\nfn invalid() {}\n", newline="\n")
+    source.write_text("@unique\nfn invalid() {}\n", newline="\n")
     diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
 
