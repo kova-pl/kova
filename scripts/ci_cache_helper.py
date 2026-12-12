@@ -788,18 +788,19 @@ def stage1_keys(
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
             "imports": sources,
             "runtime_abi": tree_hash(root, ("runtime/abi/include", "runtime/arch"), ()),
-            # Includes the compact runtime, observation stub, static TLS and gc_pal.
+            # Includes the compact runtime, observation stub, static TLS and memory PALs.
             "native_runtime": tree_hash(
                 root, ("runtime/native", "runtime/mem"), (),
                 suffixes=NATIVE_SOURCE_SUFFIXES,
             ),
             "native_kova_core": tree_hash(
-                root, ("runtime/core",), (), suffixes=SOURCE_EXTENSIONS,
+                root, ("runtime/core", "runtime/mem"), (), suffixes=SOURCE_EXTENSIONS,
             ),
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
+                "bootstrap/seed_mem_stubs.c",
                 "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),

@@ -1633,11 +1633,14 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set(_keel_seed_causal_inputs "$<TARGET_OBJECTS:keel_seed_causal_stubs>")
     endif()
     set(_keel_seed_cold_inputs)
+    set(_keel_seed_mem_inputs)
     set(_keel_seed_cancel_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_cold_stubs OBJECT bootstrap/seed_cold_stubs.c)
         target_include_directories(keel_seed_cold_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_cold_inputs "$<TARGET_OBJECTS:keel_seed_cold_stubs>")
+        add_library(keel_seed_mem_stubs OBJECT bootstrap/seed_mem_stubs.c)
+        set(_keel_seed_mem_inputs "$<TARGET_OBJECTS:keel_seed_mem_stubs>")
         add_library(keel_seed_cancel_stubs OBJECT bootstrap/seed_cancel_stubs.c)
         target_include_directories(keel_seed_cancel_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_cancel_inputs "$<TARGET_OBJECTS:keel_seed_cancel_stubs>")
@@ -1648,6 +1651,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
             ${_keel_seed_causal_inputs}
             ${_keel_seed_cold_inputs}
+            ${_keel_seed_mem_inputs}
             ${_keel_seed_cancel_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
@@ -1656,7 +1660,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
-        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs})
+        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_mem_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
@@ -2176,6 +2180,8 @@ keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync
 keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports")
 keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/island")
 list(APPEND _kova_rt_subsystem_roots "${_kova_rt_island_exports}")
+keel_source_path(_kova_rt_arena_cache "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_cache")
+list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_cache}")
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.
@@ -2307,6 +2313,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_causal_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cold_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"

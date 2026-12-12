@@ -156,6 +156,13 @@ void keel_mem_lock_chunks(void);
 void keel_mem_unlock_chunks(void);
 bool keel_mem_sanitize_enabled(void);
 uint64_t keel_mem_next_id(void);
+#if !defined(__wasm__)
+arena_cache_t* kova_mem_create_thread_cache(void);
+void kova_mem_destroy_thread_cache(arena_cache_t* cache);
+bool keel_mem_cache_attach(arena_cache_t* cache);
+arena_cache_t** keel_mem_cache_list_slot(void);
+void keel_mem_prepare_cache_drain(unsigned count, uint64_t reused);
+#endif
 arena_cache_t* keel_mem_current_cache(void);
 chunk_record_t* keel_mem_find_chunk(const void* base);
 chunk_record_t* keel_mem_acquire_chunk(keel_chunk_pool_t* pool);

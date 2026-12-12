@@ -601,9 +601,6 @@ uint64_t keel_mem_next_id(void) {
 
 static KEEL_RT_ATOMIC(uint64_t) next_owner_id = 1;
 static KEEL_THREAD_LOCAL uint64_t owner_id;
-#if !defined(_WIN32) && (!defined(__wasm__) || !defined(__wasm_atomics__))
-static KEEL_THREAD_LOCAL arena_cache_t* local_cache;
-#endif
 arena_cache_t* keel_mem_arena_caches;
 
 /* The gate protects the address index, pools, and shared reference counts.
@@ -773,105 +770,22 @@ static void reclaim_arena_cache_overflow(void) {
 }
 
 #if defined(__wasm__)
-#if !defined(__wasm_atomics__)
-arena_cache_t* keel_mem_current_cache(void) { return local_cache; }
-static bool init_cache_key(void) { return true; }
-static bool set_cache(arena_cache_t* cache) {
-    local_cache = cache;
-    return true;
-}
-#else
-/* Without OS thread-exit hooks, use the shared pool for threaded WASM. */
+/* Wasm does not provide OS thread-exit hooks for the chunk cache. */
 arena_cache_t* keel_mem_current_cache(void) { return NULL; }
-static bool init_cache_key(void) { return false; }
-static bool set_cache(arena_cache_t* cache) { (void)cache; return false; }
-#endif
+static arena_cache_t* thread_cache(void) { return NULL; }
 #else
-static void destroy_thread_cache(arena_cache_t* cache) {
-#if !defined(_WIN32)
-    local_cache = NULL;
-#endif
-    keel_mem_lock_chunks();
-    arena_cache_t** link = &keel_mem_arena_caches;
-    while (*link != cache) link = &(*link)->next;
-    *link = cache->next;
-    unsigned count = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
-    keel_mem_global_chunks.checked_out -= count;
-    keel_mem_global_chunks.total_reused += keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
-    for (unsigned i = 0; i < count; ++i) keel_mem_delete_chunk(cache->chunks[i]);
-    keel_mem_unlock_chunks();
-    for (unsigned i = 0; i < cache->manager_count; ++i) free(cache->managers[i]);
-    free(cache);
-}
-
-static void drain_arena_cache(void);
-
-#if defined(_WIN32)
-static INIT_ONCE cache_once = INIT_ONCE_STATIC_INIT;
-static DWORD cache_key;
-static void CALLBACK exit_thread_cache(void* arg) {
-    /* DeleteFiber can invoke this callback on behalf of a different fiber. */
-    if (FlsGetValue(cache_key) == arg) FlsSetValue(cache_key, NULL);
-    destroy_thread_cache(arg);
-}
-static BOOL CALLBACK create_cache_key(PINIT_ONCE once, PVOID arg, PVOID* context) {
-    (void)once; (void)arg; (void)context;
-    cache_key = FlsAlloc(exit_thread_cache);
-    if (cache_key == FLS_OUT_OF_INDEXES) return FALSE;
-    atexit(drain_arena_cache);
-    return TRUE;
-}
-static bool init_cache_key(void) {
-    return InitOnceExecuteOnce(&cache_once, create_cache_key, NULL, NULL) != 0;
-}
-/* FLS keeps the cleanup callback attached to the fiber that owns this cache. */
-arena_cache_t* keel_mem_current_cache(void) {
-    return init_cache_key() ? FlsGetValue(cache_key) : NULL;
-}
-static bool set_cache(arena_cache_t* cache) { return FlsSetValue(cache_key, cache) != 0; }
-#else
-static pthread_once_t cache_once = PTHREAD_ONCE_INIT;
-static pthread_key_t cache_key;
-static bool cache_key_ready;
-static void exit_thread_cache(void* arg) { destroy_thread_cache(arg); }
-static void create_cache_key(void) {
-    cache_key_ready = pthread_key_create(&cache_key, exit_thread_cache) == 0;
-    atexit(drain_arena_cache);
-}
-static bool init_cache_key(void) {
-    return pthread_once(&cache_once, create_cache_key) == 0 && cache_key_ready;
-}
-arena_cache_t* keel_mem_current_cache(void) { return local_cache; }
-static bool set_cache(arena_cache_t* cache) {
-    if (pthread_setspecific(cache_key, cache) != 0) return false;
-    local_cache = cache;
-    return true;
-}
-#endif
-
-static void drain_arena_cache(void) {
-    arena_cache_t* cache = keel_mem_current_cache();
-    if (cache && set_cache(NULL)) destroy_thread_cache(cache);
-    keel_mem_lock_chunks();
-    while (keel_mem_cached_arena_chunks.first) keel_mem_delete_first_chunk(&keel_mem_cached_arena_chunks);
-    keel_mem_unlock_chunks();
-}
-#endif
-
 static arena_cache_t* thread_cache(void) {
     arena_cache_t* cache = keel_mem_current_cache();
-    if (cache || !init_cache_key()) return cache;
-    cache = calloc(1, sizeof(*cache));
-    if (!cache) return NULL;
-    keel_rt_atomic_init(&cache->chunk_count, 0);
-    keel_rt_atomic_init(&cache->reused, 0);
-    if (!set_cache(cache)) { free(cache); return NULL; }
-    keel_mem_lock_chunks();
-    cache->next = keel_mem_arena_caches;
-    keel_mem_arena_caches = cache;
-    keel_mem_unlock_chunks();
-    return cache;
+    return cache ? cache : kova_mem_create_thread_cache();
 }
+
+arena_cache_t** keel_mem_cache_list_slot(void) { return &keel_mem_arena_caches; }
+
+void keel_mem_prepare_cache_drain(unsigned count, uint64_t reused) {
+    keel_mem_global_chunks.checked_out -= count;
+    keel_mem_global_chunks.total_reused += reused;
+}
+#endif
 
 static chunk_record_t* take_cached_chunk(arena_cache_t* cache) {
     if (!cache) return NULL;
@@ -1846,7 +1760,7 @@ unsigned keel_mem_pool_take_cached_count(arena_cache_t* cache) {
 
 /* The Kova compatibility APIs mirror these native C layouts. */
 _Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(chunk_record_t) == 112 &&
-               sizeof(keel_chunk_hdr_t) == 48, "native chunk metadata ABI");
+               sizeof(keel_chunk_hdr_t) == 48 && sizeof(arena_cache_t) == 168, "native chunk metadata ABI");
 
 /* Native Kova reads only the chunk fields protected by the chunk gate and,
  * for borrow metadata, the arena binding admitted by this function. */
