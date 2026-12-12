@@ -220,3 +220,14 @@ fn main() {
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), ["err", "buf 2", "buf 1"])
+
+    def test_observed_result_still_owns_payload(self):
+        source = self.source("duplicate.kova", self.RESOURCE + """
+fn f() {
+    let r: Result[Ticket, i64] = Ok(Ticket { n: 1 })
+    assert(r.is_ok())
+    let duplicate = r
+    assert(duplicate.is_ok())
+}
+""")
+        self.assertIn("E0713", self.diagnostic_codes(source))
