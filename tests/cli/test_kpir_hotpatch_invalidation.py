@@ -134,9 +134,12 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
             self.compiler, "build", input_path, "--timings", "--format=json", "-o", output,
             env=dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
                      KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1",
-                     KOVA_CACHE_DIR=str(self.directory / "cache"), **variables),
+                     KEEL_GLOBAL_CACHE_DIR=str(self.directory / "cache"), **variables),
             read=True,
         )
+
+    def timings(self, log):
+        return json.loads(next(line for line in log.splitlines() if line.startswith('{"project_resolve_us"')))
 
     def declaration_edit(self, name, original, changed, consumer_text, first, second, kind):
         root = self.directory / name
@@ -162,8 +165,11 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
             read = re.search(rf"^{kind} .+?=([0-9a-f:]+)$", trace[1], re.MULTILINE)
             self.assertIsNotNone(read, log[-3000:])
             seen_declarations.append(read[1])
-            timings = json.loads(next(line for line in log.splitlines() if line.startswith('{"project_resolve_us"')))
-            self.assertGreater(timings["cgu_misses"], 0)
+            self.assertGreater(self.timings(log)["cgu_misses"], 0)
+            if declaration == original:
+                warm = self.timings(self.build_native(root, exe))
+                self.assertGreater(warm["cgu_hits"], 0)
+                self.assertEqual(warm["cgu_misses"], 0)
         self.assertNotEqual(*seen_declarations)
         self.assertEqual(unchanged, hashlib.sha256(reader.read_bytes()).digest())
 
@@ -197,7 +203,7 @@ pub fn read_value() -> i64 { let record: Pair = value(); return record.data }
         source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
         output = self.directory / ("default_pipeline.exe" if os.name == "nt" else "default_pipeline")
         log = self.build_native(source, output, KOVA_STAGE_MEM_TRACE="1", KOVA_LLVM_IR_TRACE="1")
-        report = json.loads(next(line for line in log.splitlines() if line.startswith('{"project_resolve_us"')))
+        report = self.timings(log)
         self.assertEqual(report["kir_deserialize_us"], 0)
         self.assertTrue(report["kir_materialization_skipped"])
         self.assertIn("kova stage memory: pir_default_codegen ", log)
