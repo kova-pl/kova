@@ -298,7 +298,11 @@ fn comptime_arm(vm: ComptimeVM, frame: ComptimeFrame, take: bool, depth: i64) ->
 fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i64) -> ComptimeValue {
     let st: CompilerState = vm.st
     let pos: i64 = cur_pos(st)
-    if enabled && !comptime_step(vm, pos, depth) { return comptime_void() }
+    if enabled {
+        if !comptime_step(vm, pos, depth) { return comptime_void() }
+    } else if !comptime_check_depth(vm, pos, depth) {
+        return comptime_void()
+    }
     if consume_kw(st, "comptime") {
         // An inner explicit evaluation shares the budget of its outer VM.
         return comptime_expression(vm, frame, 20, enabled, depth + 1)
@@ -517,21 +521,20 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
                 if enabled { left = comptime_rotate(vm, pos, field == "rotl", left, count) }
                 continue
             }
-            if enabled {
-                if peek_kind(st) == 91 {
-                    let types: i64 = parse_meta_type_arguments(st)
-                    let _open: bool = expect_kind(st, 40, "`(` after a comptime descriptor method")
-                    let _close: bool = expect_kind(st, 41, "`)` after a comptime descriptor method")
-                    left = comptime_descriptor_method(vm, pos, left, field, types, depth)
-                } else if str_eq(field, "has_attr") && peek_kind(st) == 40 {
-                    let _open: bool = expect_kind(st, 40, "`(` after a descriptor attribute")
-                    let name: String = peek_text(st)
-                    let _string: bool = expect_kind(st, 3, "an annotation name")
-                    let _close: bool = expect_kind(st, 41, "`)` after a descriptor attribute")
-                    left = comptime_descriptor_has_attr(vm, pos, left, name)
-                } else {
-                    left = comptime_field(vm, pos, left, field, depth)
-                }
+            if peek_kind(st) == 91 && syntax_after_brackets(st) == 40 {
+                let mut types: i64 = 0
+                if enabled { types = parse_meta_type_arguments(st) }
+                else { skip_type_arguments(st) }
+                let _open: bool = expect_kind(st, 40, "`(` after a comptime descriptor method")
+                let _close: bool = expect_kind(st, 41, "`)` after a comptime descriptor method")
+                if enabled { left = comptime_descriptor_method(vm, pos, left, field, types, depth) }
+            } else if str_eq(field, "has_attr") && consume_kind(st, 40) {
+                let name: String = peek_text(st)
+                let _string: bool = expect_kind(st, 3, "an annotation name")
+                let _close: bool = expect_kind(st, 41, "`)` after a descriptor attribute")
+                if enabled { left = comptime_descriptor_has_attr(vm, pos, left, name) }
+            } else if enabled {
+                left = comptime_field(vm, pos, left, field, depth)
             }
             continue
         }
@@ -543,15 +546,29 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
         }
         let op: i64 = peek_kind(st)
         let next: i64 = binary_precedence(op)
-        if next < precedence || token_line(st, pos) != token_line(st, pos - 1) { break }
+        let coalesce = op == 22 || op == TOK_QUESTION_QUESTION
+        if next < precedence || (!coalesce && token_line(st, pos) != token_line(st, pos - 1)) { break }
         advance(st)
         let mut evaluate_right: bool = enabled
         if enabled && (op == 15 || op == 16) {
             let condition: bool = comptime_truth(vm, pos, left)
             evaluate_right = condition == (op == 15)
+        } else if enabled && coalesce {
+            if !comptime_is_option(st, left) {
+                comptime_fail(vm, pos, "E0202", "`" + token_text(st, pos) + "` requires an Option operand")
+                return comptime_void()
+            }
+            evaluate_right = left.result == 3
         }
-        let right: ComptimeValue = comptime_expression(vm, frame, next + 1, evaluate_right, depth + 1)
-        if evaluate_right { left = comptime_binary(vm, pos, op, left, right) }
+        let right_precedence = if op == TOK_QUESTION_QUESTION { next } else { next + 1 }
+        let right = comptime_expression(vm, frame, right_precedence, evaluate_right, depth + 1)
+        if enabled && coalesce {
+            left = if evaluate_right { right }
+                else if left.payload >= 0 { comptime_subject_payload(left) }
+                else { comptime_node_value(st, left) }
+        } else if evaluate_right {
+            left = comptime_binary(vm, pos, op, left, right)
+        }
     }
     return left
 }
@@ -1322,7 +1339,8 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
         if count > 1 { return comptime_not_allowed(vm, pos, "construct a result with multiple payloads") }
         let mut tag: i64 = 1
         if str_eq(name, "Err") { tag = 2 }
-        return ComptimeValue { ty: value.ty, bits: value.bits, text: value.text, result: tag, node: value.node, payload: -1 }
+        let payload = if name == "Some" { COMPTIME_UNTYPED_SOME } else { -1 }
+        return comptime_tagged(value.ty, payload, value.bits, value.text, value.node, tag)
     }
     let id = lookup_fn(st, name)
     if name == "builtin.rotl" || name == "builtin.rotr" || (id < 0 && is_rotate_operation(name)) {
@@ -2061,9 +2079,8 @@ fn comptime_lower_pir_expr(st: CompilerState, pir: ComptimePir, precedence: i64,
         }
         let binding = binary_precedence(op)
         if binding < precedence || token_line(st, at) != token_line(st, at - 1) { break }
-        // The postorder form is eager. Short-circuit expressions require
-        // control-flow edges and keep their existing evaluation semantics.
-        if op == 15 || op == 16 || op == 22 { return PIR_NONE }
+        // The structured evaluator handles short-circuit operators.
+        if op == 15 || op == 16 || op == 22 || op == TOK_QUESTION_QUESTION { return PIR_NONE }
         advance(st)
         let rhs = comptime_lower_pir_expr(st, pir, binding + 1, depth + 1)
         if rhs == PIR_NONE { return PIR_NONE }

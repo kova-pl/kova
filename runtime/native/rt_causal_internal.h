@@ -2,7 +2,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-
 typedef struct {
     uint64_t occurrence_id;
     uint64_t root_occurrence_id;
@@ -10,7 +9,7 @@ typedef struct {
     uint32_t site_id;
 } keel_failure_cause_t;
 
-typedef struct keel_task_admission keel_task_admission_t;
+typedef struct { int64_t breaker_id; uint64_t watermark; } keel_task_admission_t;
 
 /* Owned by one logical task lease, outside the compiler's coroutine frames. */
 typedef struct {
@@ -23,7 +22,8 @@ typedef struct {
     uint32_t count;
     bool start_next;
     bool explicit_origin_pending;
-    keel_task_admission_t* admissions;
+    uint32_t admission_next, admission_count;
+    keel_task_admission_t admissions[4];
 } keel_task_causal_slot_t;
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void);

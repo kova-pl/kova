@@ -1,0 +1,169 @@
+package rt.fs.cache
+
+import rt.fs.atomic.{discard, keel_pal_fs_chmod, publish, release_temp, temporary, temporary_clone}
+import rt.fs.beneath.{CREATE, LOCK, READ, Root, TOUCH, UNSUPPORTED, WRITE, close_fd, info, keel_pal_fs_sync, posix_status}
+import rt.fs.file.{keel_pal_fs_transfer, open_at, open_read, transfer}
+import rt.fs.root.{acquire_handle, release_handle, root_of}
+import rt.fs.views.{
+    DENIED, FS_READ, FS_WRITE, INVALID, MISSING, OK, OTHER, c_path, free, keel_cap_require, load, malloc,
+}
+import rt.fs.walk.{kind, walk, walk_close}
+
+extern "C" fn keel_bytes_len(bytes: i64) -> i64
+extern "C" fn keel_bytes_data(bytes: i64) -> usize
+extern "C" fn time(out: usize) -> i64
+@cfg(target_os: "windows")
+@no_suspend
+extern "C" fn keel_pal_fs_lock(file: i64, kind: i32) -> i32
+@cfg(target_os: "macos")
+fn keel_pal_fs_lock(file: i64, kind: i32) -> i32 {
+    return posix_status(unsafe { flock(builtin.lossy_to[i32](file), if kind == 0 { 5 } else { 6 }) })
+}
+@cfg(target_os: "linux")
+fn keel_pal_fs_lock(file: i64, kind: i32) -> i32 {
+    return posix_status(unsafe { flock(builtin.lossy_to[i32](file), if kind == 0 { 5 } else { 6 }) })
+}
+@no_suspend
+extern "C" fn flock(fd: i32, operation: i32) -> i32
+@no_suspend
+extern "C" fn keel_pal_fs_touch(file: i64) -> i32
+@no_suspend
+extern "C" fn keel_pal_fs_available(file: i64) -> i64
+
+pub fn crc32(bytes: i64) -> i64 {
+    if bytes == 0 { return -1 }
+    let size = unsafe { keel_bytes_len(bytes) }
+    let data = unsafe { keel_bytes_data(bytes) }
+    if size < 0 || (size > 0 && data == 0) { return -1 }
+    let nibble: [16]u32 = [
+        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+    ]
+    let mut crc: u32 = 0xffffffff
+    for i in 0..size {
+        crc ^= builtin.to[u32](load[u8](data + builtin.lossy_to[usize](i)))
+        crc = nibble[builtin.to[i64](crc & 15)] ^ (crc >> 4)
+        crc = nibble[builtin.to[i64](crc & 15)] ^ (crc >> 4)
+    }
+    return builtin.to[i64](~crc)
+}
+
+pub fn sync_parent(id: i64, path: usize) -> i32 {
+    if path == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let target = walk(fs, c_path(path), false, true) catch error { return error }
+    defer walk_close(target)
+    return unsafe { keel_pal_fs_sync(target.parent, 3) }
+}
+
+fn copy_file(source: i64, output: i64, size: u64) -> i32 {
+    let buffer = unsafe { malloc(65536) }
+    if buffer == 0 { return OTHER }
+    defer unsafe { free(buffer) }
+    let mut offset: u64 = 0
+    while offset < size {
+        let remaining = size - offset
+        let requested = if remaining < 65536 { builtin.lossy_to[usize](remaining) } else { 65536 }
+        let position = builtin.lossy_to[i64](offset)
+        let n = unsafe { keel_pal_fs_transfer(source, position, buffer, requested, 0) }
+        if n <= 0 { return OTHER }
+        let copied = builtin.lossy_to[usize](n)
+        let status = transfer(output, offset, buffer, copied, true, 0)
+        if status != OK { return status }
+        offset += builtin.to[u64](copied)
+    }
+    return OK
+}
+
+pub fn materialize(from: i64, source: usize, to: i64, path: usize, limit: i64, mode: i64) -> i64 {
+    if source == 0 || path == 0 || limit < 0 || mode < 0 || mode > 511 ||
+        !unsafe { keel_cap_require(FS_WRITE) } { return -1 }
+    let source_fs = acquire_handle(from)
+    let input = open_read(source_fs, c_path(source))
+    release_handle(source_fs)
+    if input < 0 { return -1 }
+    defer close_fd(input)
+    let details = info(input, 0)
+    if details.kind < 0 || details.size > builtin.lossy_to[u64](limit) { return -1 }
+    let target_fs = acquire_handle(to)
+    defer release_handle(target_fs)
+    let target = walk(target_fs, c_path(path), false, false) catch { return -1 }
+    defer walk_close(target)
+    let dest_kind = kind(target)
+    if dest_kind != 1 && dest_kind != -MISSING { return -1 }
+    let mut cloned = true
+    let temp = temporary_clone(target, input) catch status {
+        if status != UNSUPPORTED { return -1 }
+        cloned = false
+        temporary(target, target.leaf) catch { return -1 }
+    }
+    defer release_temp(temp)
+    let mut status = OK
+    if !cloned { status = copy_file(input, temp.fd, details.size) }
+    if status == OK { status = unsafe { keel_pal_fs_chmod(temp.fd, builtin.lossy_to[i32](mode)) } }
+    if status == OK { status = publish(target, temp, target, true) }
+    if status != OK {
+        let _ = discard(target, temp)
+        return -1
+    }
+    return if cloned { 1 } else { 0 }
+}
+
+@cfg(target_os: "macos")
+fn lock_id(fd: i64) -> i64 { return fd + 1 }
+@cfg(target_os: "linux")
+fn lock_id(fd: i64) -> i64 { return fd + 1 }
+@cfg(target_os: "windows")
+fn lock_id(fd: i64) -> i64 { return fd }
+
+pub fn cache_lock(id: i64, path: usize, exclusive: bool) -> i64 {
+    if path == 0 || !unsafe { keel_cap_require(FS_WRITE) } { return 0 }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let location = walk(fs, c_path(path), false, false) catch { return 0 }
+    defer walk_close(location)
+    let fd = open_at(location, READ | WRITE | CREATE | LOCK)
+    if fd < 0 { return 0 }
+    if unsafe { keel_pal_fs_lock(fd, if exclusive { 1 } else { 0 }) } == OK { return lock_id(fd) }
+    close_fd(fd)
+    return 0
+}
+
+fn stale(modified: i64, debounce: i64) -> bool {
+    let current = unsafe { time(0) }
+    let last = modified / 1000000000
+    return current >= 0 && current > last && current - last > debounce
+}
+
+pub fn cache_touch(id: i64, path: usize, debounce: i64) {
+    if path == 0 || debounce < 0 || !unsafe { keel_cap_require(FS_WRITE) } { return }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let location = walk(fs, c_path(path), false, false) catch { return }
+    defer walk_close(location)
+    if kind(location) != 1 { return }
+    let before = info(location.parent, location.leaf)
+    if before.kind != 1 || !stale(before.modified, debounce) { return }
+    let fd = open_at(location, READ | TOUCH)
+    if fd < 0 { return }
+    defer close_fd(fd)
+    if unsafe { keel_pal_fs_lock(fd, 2) } != OK { return }
+    let after = info(fd, 0)
+    if after.kind == 1 && stale(after.modified, debounce) {
+        unsafe { let _ = keel_pal_fs_touch(fd) }
+    }
+}
+
+pub fn cache_available(id: i64) -> i64 {
+    if !unsafe { keel_cap_require(FS_READ) } { return -1 }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let address = root_of(fs)
+    if address == 0 { return -1 }
+    let root = load[Root](address)
+    return unsafe { keel_pal_fs_available(root.handle) }
+}

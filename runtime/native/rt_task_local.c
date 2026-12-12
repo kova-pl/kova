@@ -30,21 +30,18 @@ struct keel_task_local {
 };
 
 #if defined(__wasm__)
-bool keel_task_is_canceled(void);
 KEEL_WASM_ABI uint64_t keel_task_deadline_ns(void) { return 0; }
-#endif
-
+#else
 KEEL_WASM_ABI bool keel_task_is_cancelled(void) {
-#if !defined(__wasm__)
     const keel_cancel_state_t* cancel = keel_task_ambient_cancel();
     if (cancel &&
         (keel_cancel_is_canceled(cancel) ||
          (cancel->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)cancel->deadline_ns))) {
         return true;
     }
-#endif
     return keel_task_is_canceled();
 }
+#endif
 
 static _Atomic int64_t next_id = 7; /* std.task reserves IDs 1 through 6. */
 
