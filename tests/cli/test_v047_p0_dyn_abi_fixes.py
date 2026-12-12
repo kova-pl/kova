@@ -81,6 +81,30 @@ fn main() -> i64 {
             self.assertIn(f"ATTR fn {symbol} borrow_mut_self", text)
         self.command(self.executable())
 
+    def test_c_callback_round_trip(self):
+        provider = self.write("provider.kova", """package provider
+@repr(.c)
+pub struct Hooks { pub run: extern "C" fn(i64) -> i64 }
+pub fn echo(cb: extern "C" fn(i64) -> i64) -> extern "C" fn(i64) -> i64 {
+    return cb
+}
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        provider.unlink()
+        consumer = self.write("consumer.kova", """package consumer
+import provider.{Hooks, echo}
+fn load(h: Hooks) -> extern "C" fn(i64) -> i64 { return echo(h.run) }
+""")
+        self.write("provider.bmeta", json.dumps(document))
+        self.command(KOVA, "check", consumer)
+        for invalid in ('extern "X" fn(i64)->i64', '"C" fn(i64)->i64', 'extern "C" i64'):
+            document["summary"]["fns"][0]["params"][0] = invalid
+            self.write("provider.bmeta", json.dumps(document))
+            result = subprocess.run([KOVA, "check", consumer], cwd=self.root, env=self.env,
+                                    text=True, capture_output=True, timeout=240)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("E0891", result.stderr)
+
     def test_associated_type_order_survives_metadata_only_import(self):
         provider = self.write("provider.kova", """\
 package provider
