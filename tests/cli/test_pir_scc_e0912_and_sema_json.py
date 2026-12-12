@@ -300,6 +300,35 @@ fn main() -> i64 {
         ))
         self.command(self.compiler, "check", before)
 
+    def test_tcp_accept_and_reactor_destroy_may_suspend(self):
+        for module, receiver, call in (
+            ("net", "TcpListener", "let _accepted = resource.accept()"),
+            ("io", "Reactor", "resource.destroy()"),
+        ):
+            with self.subTest(receiver=receiver):
+                prefix = f"""import std.{module}.{{{receiver}}}
+
+fn wait(resource: {receiver}) {{ {call} }}
+"""
+                contract = self.source(f"{module}_contract.kova", prefix + f"""
+@no_suspend
+pub fn must_not_suspend(resource: {receiver}) {{ wait(resource) }}
+
+fn main() {{}}
+""")
+                self.check_failure(contract, "E0220")
+                borrow = self.source(f"{module}_borrow.kova", prefix + f"""
+pub fn read_after_wait(resource: {receiver}) -> i64 {{
+    let values: [3]i64 = [0, 1, 2]
+    let view = values[1..3]
+    wait(resource)
+    return view[0]
+}}
+
+fn main() {{}}
+""")
+                self.check_failure(borrow, "E0912")
+
     def test_plain_check_runs_pir_on_allocation_only_kir(self):
         allocation = self.source("pir-allocation.kova", PIR_ONLY_ALLOC_SOURCE)
         self.assertIn("effect contract violated in", self.check_failure(allocation, "E0219"))
