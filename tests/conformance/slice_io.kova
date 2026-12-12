@@ -1,0 +1,77 @@
+import std.io.{Reader, Writer, IoErr, MemoryReader, MemoryWriter, read_exact, write_all, read_append, copy}
+import std.bytes.{Bytes}
+
+struct ShortStream {
+    calls: i64,
+}
+
+impl Reader for ShortStream {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        assert_msg(dst.len() > 0, "empty read reached stream")
+        if self.calls == 3 { return Err(IoErr.Canceled) }
+        dst[0] = builtin.lossy_to[u8](97 + self.calls)
+        self.calls += 1
+        return Ok(1)
+    }
+}
+
+impl Writer for ShortStream {
+    fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        assert_msg(src.len() > 0, "empty write reached stream")
+        if self.calls == 3 { return Ok(0) }
+        if self.calls > 3 { return Err(IoErr.TimedOut) }
+        assert_msg(src[0] == builtin.lossy_to[u8](97 + self.calls), "wrong write suffix")
+        self.calls += 1
+        return Ok(1)
+    }
+
+    fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+fn exercise() -> Result[void, IoErr] {
+    let text = "abc"
+    let mut reader = MemoryReader.new(text.as_bytes())
+    let dst: []mut u8 = [0, 0, 0, 255]
+    try read_exact(mut reader, dst[0..3])
+    assert_msg(dst[0] == 97 && dst[2] == 99 && dst[3] == 255, "read changed suffix")
+    assert_msg(reader.position() == 3, f"reader cursor {reader.position()}")
+    assert_msg(match read_exact(mut reader, dst) {
+        Err(IoErr.UnexpectedEof) => true, _ => false,
+    }, "expected premature EOF")
+    let mut short = ShortStream { calls: 0 }
+    try read_exact(mut short, dst[0..0])
+    try write_all(mut short, text.as_bytes()[0..0])
+    assert_eq(short.calls, 0)
+    assert_msg(match read_exact(mut short, dst) {
+        Err(IoErr.Canceled) => true, _ => false,
+    }, "lost cancellation")
+    assert_msg(dst[0] == 97 && dst[1] == 98 && dst[2] == 99 && dst[3] == 255, "wrong read suffix")
+    short.calls = 0
+    try write_all(mut short, text.as_bytes())
+    assert_eq(short.calls, 3)
+    assert_msg(match write_all(mut short, text.as_bytes()) {
+        Err(IoErr.WriteZero) => true, _ => false,
+    }, "expected WriteZero")
+    short.calls = 4
+    assert_msg(match write_all(mut short, text.as_bytes()) {
+        Err(IoErr.TimedOut) => true, _ => false,
+    }, "lost timeout")
+    reader.reset()
+    let mut buf = Bytes.from_str("prefix") catch { return Err(IoErr.Other) }
+    defer buf.destroy()
+    assert_msg((try read_append(mut reader, mut buf, 8)) == 3, "wrong append count")
+    assert_msg((buf.to_str() catch { "" }) == "prefixabc", "lost prefix")
+    assert_msg((try read_append(mut reader, mut buf, 8)) == 0, "EOF appended data")
+    assert_eq(buf.len(), 9)
+    reader.reset()
+    let mut sink = MemoryWriter.new()
+    defer sink.destroy()
+    assert_msg((try copy(mut reader, mut sink)) == 3, "wrong copy count")
+    assert_msg(sink.to_str() == text, "wrong copy output")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert_msg(exercise().is_ok(), "unexpected I/O error")
+    return 0
+}
