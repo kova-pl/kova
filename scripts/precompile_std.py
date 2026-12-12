@@ -143,10 +143,18 @@ def precompile(args, root, staging):
         options = [source, f"--target={args.target}", "--opt=0", "--backend=llvm"]
         invoke([args.kova, "check", *options, "--emit-sema-json", "--emit-bmeta"], root, env, log, metadata)
         document, inputs = metadata_inputs(metadata, source, root)
-        invoke([args.kova, "check", *options, "--emit-llvm"], root, env, log, ir)
-        if document.get("version") != 1 or not document.get("fingerprint"):
+        version = document.get("version")
+        fingerprint = document.get("fingerprint")
+        if type(version) is not int or version not in (1, 2) or not isinstance(fingerprint, str) or not fingerprint:
             raise ValueError(f"invalid metadata emitted for {name}")
         summary = document["summary"]
+        if version == 2:
+            # The v2 semantic facts section carries the target layout at index 1.
+            facts = summary.get("semantic_facts")
+            if (not isinstance(facts, list) or len(facts) != 4 or facts[0] != 2
+                    or not isinstance(facts[1], str) or not facts[1]):
+                raise ValueError(f"invalid v2 semantic facts or target emitted for {name}")
+        invoke([args.kova, "check", *options, "--emit-llvm"], root, env, log, ir)
         isolated, exports = archive_ir(ir.read_text(encoding="utf-8"), summary)
         ir.write_text(isolated, encoding="utf-8", newline="\n")
         pic = [] if args.target.startswith(("wasm32-", "wasm64-")) or suffix == ".lib" else ["-fPIC"]
