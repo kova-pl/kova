@@ -41,7 +41,7 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
         legacy = kova.diagnostics(source)
         assert any(d["code"] == code and "hint" not in d for d in legacy), legacy
         assert all(d["code"] != "E0980" for d in legacy), legacy
-    assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712", "E0712"]
+    assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712"]
 
 
 def test_rule_cards(kova):
@@ -72,8 +72,33 @@ struct Payload {{ value: i64 }}
 struct Wrapped {{ item: {borrowed_type} }}
 fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
 """)
+                if borrowed_type == "[]u8" and result_type == "Wrapped":
+                    kova.run("check", source)
+                    continue
                 errors = kova.diagnostics(source)
                 assert [d["code"] for d in errors] == ["E0712"], (body, result_type, errors)
+
+
+def test_slice_input_union(kova):
+    prefix = """
+struct View { bytes: []u8 }
+fn identity(v: View) -> View { return v }
+fn choose(a: []u8, b: []u8, first: bool) -> []u8 {
+    if first { return a }
+    return b
+}
+fn project(v: View) -> []u8 { return identity(v).bytes }
+"""
+    kova.run("check", kova.source("views.kova", prefix))
+    for expr in ("choose(input, local[..], true)", "choose(local[..], input, false)",
+                 "project(View { bytes: local[..] })"):
+        source = kova.source("local_escape.kova", prefix + """
+fn leak(input: []u8) -> []u8 {
+    let local: [2]u8 = [1, 2]
+    return """ + expr + """
+}
+""")
+        assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
 
 
 def test_scalar_parameter_copies(kova):
@@ -143,6 +168,7 @@ if __name__ == "__main__":
         compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
         test_d3_repairs(compiler)
         test_aggregate_parameter_returns(compiler)
+        test_slice_input_union(compiler)
         test_scalar_parameter_copies(compiler)
         test_rule_cards(compiler)
         test_capsule_moves(compiler)

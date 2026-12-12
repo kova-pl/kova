@@ -472,7 +472,8 @@ const PLACEMENT_PARAMETER: i64 = 3
 fn track_borrowed_parameter(st: CompilerState, pos: i64, ty: i64) {
     // The bundled implementations still use raw views behind their public
     // APIs. Distribution provenance is established by the loader.
-    if !bundled_effect_declaration(st, pos) && type_contains_slice_or_ref(st, ty) {
+    if !bundled_effect_declaration(st, pos) && type_reaches(st, ty, 3, 0) &&
+        type_contains_slice_or_ref(st, ty) {
         ivec_set(st.var_managers, var_count(st) - 1, PLACEMENT_PARAMETER)
     }
 }
@@ -839,6 +840,25 @@ fn validate_pending_arena_escapes(st: CompilerState) {
     }
 }
 
+// Caller-owned slice results take the union of the argument origins at
+// each call (placement_origin). References and mutable slices retain the
+// separate ownership rules, including when nested in a record.
+fn input_slice_result(st: CompilerState, ty: i64, depth: i64) -> bool {
+    if depth >= 128 { return false }
+    if aggregate_kind(st, ty) == AGG_SLICE { return !slice_is_mutable(st, ty) }
+    if aggregate_kind(st, ty) != AGG_STRUCT { return false }
+    let fields = member_types(st, ty)
+    let mut found = false
+    for i in 0..ivec_len(fields) {
+        let field = ivec_get(fields, i)
+        if type_contains_slice_or_ref(st, field) {
+            if !input_slice_result(st, field, depth + 1) { return false }
+            found = true
+        }
+    }
+    return found
+}
+
 fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
     // Scoped callback borrows retain the lexical escape diagnostic. Ordinary
     // caller-owned parameter borrows below still use the C8 return diagnostic.
@@ -847,6 +867,11 @@ fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
         return
     }
     let ordinary = unconditional_placement(origin)
+    if ordinary == PLACEMENT_PARAMETER && input_slice_result(st, ty, 0) {
+        // Conditional arena origins must still be discharged.
+        check_placement_origin_escape(st, pos, origin, 0)
+        return
+    }
     let arena = ordinary % 4 == PLACEMENT_ARENA
     let retained = if arena && aggregate_kind(st, ty) == AGG_REF { pointee_type(st, ty) } else { ty }
     if ordinary != 0 && (!arena || placement_scope_depth(ordinary) > 0) && type_contains_slice_or_ref(st, retained) {
