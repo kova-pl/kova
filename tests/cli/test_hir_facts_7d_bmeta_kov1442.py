@@ -167,6 +167,7 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         self.assertTrue(target)
         self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
         items = {(row[0], row[1]): row for row in rows}
+        self.assertEqual(items["fn", "inspect_bytes"][4][7:], [None, None])
         scalar, array, pair, boolean = items["fn", "inspect_bytes"][3]
         self.assertEqual(scalar[:3], [127, 31, 1])  # D1 exact scalar, D2 value storage
         self.assertFalse(boolean[1] & 2)  # bool is not any-bit-pattern
@@ -183,8 +184,8 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         self.assertTrue(shared[9] & 8)  # D5 frozen backing witness
         self.assertEqual(shared[10:], [True, None])  # D7 frozen with no static length
         self.assertEqual(array[10:], [None, 4])  # D7 initialized prefix for a checked array value
-        self.assertEqual(items["fn", "unknown"][4][-2:], [None, None])
-        self.assertEqual(items["fn", "cleanup"][4][-2:], [2, None])  # Both cleanups use the error edge.
+        self.assertEqual(items["fn", "unknown"][4][5:7], [None, None])
+        self.assertEqual(items["fn", "cleanup"][4][5:7], [2, None])  # Both cleanups use the error edge.
 
         imitation = self.write("imitation.kova", "package std.mem\npub struct SharedBuffer { pub value: i64 }\n")
         [row] = self.emit(imitation)["summary"]["semantic_facts"][3]
@@ -215,7 +216,7 @@ pub fn dead_cleanup() -> Result[i64, i64] {
 }
 """)
         rows = self.emit(source)["summary"]["semantic_facts"][3]
-        self.assertEqual({row[1]: row[4][-2:] for row in rows}, {
+        self.assertEqual({row[1]: row[4][5:7] for row in rows}, {
             "defer_error": [2, None],
             "errdefer_error": [2, None],
             "errdefer_success": [0, None],

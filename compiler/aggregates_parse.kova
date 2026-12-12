@@ -104,7 +104,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
             report_error_at(st, pos, "E0101", "expected `extern \"C\" fn` in a C callback type")
             return -1
         }
-        return parse_function_type(st, pos, 8)
+        return parse_function_type(st, pos, FN_ABI_EXTERN_C)
     }
     if peek_kind(st) == TOK_AT || at_kw(st, "fn") {
         let flags = parse_annotation_prefix(st, "fn_type")
@@ -254,11 +254,18 @@ fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
     return read_function_type(st, pos, effects, false)
 }
 
-// Callable types already intern their effect word with the signature. Reserve
-// its low byte for effects and use the remaining bits for mutable parameters.
+// Preserve all 55 callback slots across the C ABI bit. The wire mask is dense.
+fn scoped_mut_word(mask: i64) -> i64 {
+    return ((mask & 255) << 7) | ((mask >> 8) << 16)
+}
+
+fn scoped_mut_unpack(word: i64) -> i64 {
+    return ((word >> 7) & 255) | ((word >> 16) << 8)
+}
+
 fn scoped_mut_cb_mask(st: CompilerState, ty: i64) -> i64 {
     if aggregate_kind(st, ty) != AGG_FN { return 0 }
-    return function_effects(st, ty) >> 8
+    return scoped_mut_unpack(function_effects(st, ty))
 }
 
 fn scoped_mut_parameter(mask: i64, index: i64) -> bool {
@@ -309,7 +316,7 @@ fn scoped_mut_parameter_type(st: CompilerState, pos: i64) -> bool {
     return false
 }
 
-const SCOPED_MUT_INFER_RETURN: i64 = 16
+const SCOPED_MUT_INFER_RETURN: i64 = 32
 
 // Read the mutability and return span even when a generic parameter has
 // not been specialized yet.
@@ -386,10 +393,10 @@ fn read_function_type(st: CompilerState, pos: i64, effects: i64, infer_return: b
         ret = parse_type(st)
     }
     if mask == 0 { return function_type(st, pos, params, ret, effects) }
-    if has_decl_flag(effects, 8) || (!infer_return && !scoped_mut_parameter_type(st, pos)) {
+    if has_decl_flag(effects, FN_ABI_EXTERN_C) || (!infer_return && !scoped_mut_parameter_type(st, pos)) {
         scoped_mut_type_error(st, pos)
     }
-    let contract = effects | 1 | (mask << 8)
+    let contract = effects | 1 | scoped_mut_word(mask)
     if infer_return && ret < 0 {
         return function_type(st, pos, params, TY_VOID, contract | SCOPED_MUT_INFER_RETURN)
     }
