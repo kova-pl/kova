@@ -1661,7 +1661,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     if(TARGET keel_bootstrap_wait_core AND KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED)
         # The temporary Stage-1 link precedes kova_rt_core. Compile the
         # migrated native ABIs with the prebuilt compiler for that link.
-        set(_keel_bootstrap_native_roots runtime/os/c_abi_exports.kova)
+        set(_keel_bootstrap_native_roots runtime/os/c_abi_exports.kova
+            runtime/debug/c_abi_exports.kova)
         foreach(piece IN LISTS _keel_bootstrap_native_roots)
             get_filename_component(directory "${piece}" DIRECTORY)
             string(REPLACE "/" "_" name "${directory}")

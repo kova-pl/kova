@@ -2,7 +2,6 @@
 #define _GNU_SOURCE
 #endif
 #include "keel/runtime/rt_debug.h"
-#include "rt_crc32.h"
 #include "keel/runtime/rt_internal.h"
 #include "rt_atomic.h"
 
@@ -61,6 +60,14 @@ extern char** environ;
 extern const unsigned char __ehdr_start[];
 #endif
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "The native crash records use the little-endian wire layout"
+#endif
+_Static_assert(offsetof(keel_crash_packet_t, frames) == 368, "crash v1 frames");
+_Static_assert(offsetof(keel_crash_packet_v2_t, images) == 376, "crash v2 images");
+_Static_assert(offsetof(keel_crash_packet_v2_t, frames) == 3960, "crash v2 frames");
+_Static_assert(sizeof(keel_fatal_trap_packet_v1_t) == 4768, "fatal trap payload");
+_Static_assert(offsetof(keel_sim_chaos_t, on_event) == 96, "chaos callback ABI");
 _Static_assert(sizeof(keel_crash_packet_t) == 632, "fixed in-memory crash packet");
 _Static_assert(KEEL_CRASH_PACKET_WIRE_SIZE == sizeof(keel_crash_packet_t) + 4,
                "crash packet wire layout");
@@ -69,54 +76,6 @@ _Static_assert(KEEL_CRASH_PACKET_V2_WIRE_SIZE == sizeof(keel_crash_packet_v2_t) 
 _Static_assert(sizeof(keel_debug_image_record_t) == 32 + KEEL_DEBUG_IMAGE_NAME_SIZE +
                KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, "crash image wire stride");
 _Static_assert(sizeof(keel_crash_frame_v2_t) == 24, "crash frame wire stride");
-
-void keel_sim_chaos_trace(keel_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail) {
-    const uint64_t fields[] = {event, subject, detail};
-    uint64_t hash = chaos->transcript_hash;
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-        for (unsigned shift = 0; shift < 64; shift += 8) {
-            hash ^= (fields[i] >> shift) & UINT64_C(0xff);
-            hash *= UINT64_C(1099511628211);
-        }
-    }
-    chaos->transcript_hash = hash;
-    if (chaos->on_event) chaos->on_event(chaos->on_event_arg, event, subject, detail);
-}
-
-void keel_sim_chaos_init(keel_sim_chaos_t* chaos, uint64_t seed) {
-    *chaos = (keel_sim_chaos_t){
-        .rng_state = seed ? seed : UINT64_C(0x517cc1b727220a95),
-        .transcript_hash = UINT64_C(14695981039346656037),
-    };
-    keel_sim_chaos_trace(chaos, KEEL_CHAOS_SEED, seed, 0);
-}
-
-bool keel_sim_chaos_chance(keel_sim_chaos_t* chaos, uint32_t ppm) {
-    if (!ppm) return false;
-    uint64_t x = chaos->rng_state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    chaos->rng_state = x;
-    return (x * UINT64_C(0x2545f4914f6cdd1d)) % UINT64_C(1000000) < ppm;
-}
-
-uint64_t keel_sim_chaos_replay_hash(const keel_sim_chaos_t* chaos) {
-    return chaos->transcript_hash;
-}
-
-void keel_sim_chaos_observe(keel_sim_chaos_t* chaos, keel_sim_chaos_observation_t event,
-                           uint64_t subject, uint64_t detail) {
-    switch (event) {
-        case KEEL_SIM_CHAOS_DIRTY_LOCK: ++chaos->dirty_locks; break;
-        case KEEL_SIM_CHAOS_CLEANUP_MISMATCH: ++chaos->cleanup_mismatches; break;
-        case KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION: ++chaos->dma_or_stack_violations; break;
-        case KEEL_SIM_CHAOS_TRAP_ISOLATED: ++chaos->traps_isolated; break;
-        case KEEL_SIM_CHAOS_CANCEL_DELIVERED: ++chaos->cancels_delivered; break;
-        case KEEL_SIM_CHAOS_TRACE: break;
-    }
-    keel_sim_chaos_trace(chaos, event, subject, detail);
-}
 
 /* The runtime's native root is initialized lazily. Only consult it after
  * explicit preparation, or when a virtual stack proves a carrier is bound. */
@@ -812,231 +771,7 @@ void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
     make_packet_v2(out, &base);
 }
 
-static bool valid_packet(const keel_crash_packet_t* packet) {
-    return packet && packet->magic == KEEL_CRASH_PACKET_MAGIC &&
-           packet->version == KEEL_CRASH_PACKET_VERSION &&
-           packet->carrier_kind <= KEEL_CRASH_CARRIER_VTHREAD &&
-           packet->frame_count <= KEEL_CRASH_MAX_FRAMES;
-}
-
-static void write_le(uint8_t** dest, uint64_t value, size_t bytes) {
-    while (bytes--) {
-        *(*dest)++ = (uint8_t)value;
-        value >>= 8;
-    }
-}
-
-static uint64_t read_le(const uint8_t** src, size_t bytes) {
-    uint64_t value = 0;
-    for (size_t i = 0; i < bytes; ++i) value |= (uint64_t)*(*src)++ << (8 * i);
-    return value;
-}
-
-static bool valid_wire(const uint8_t* wire, size_t size, size_t expected) {
-    if (!wire || size != expected) return false;
-    const uint8_t* checksum = wire + size - 4;
-    return read_le(&checksum, 4) == keel_crc32(wire, size - 4);
-}
-
-static void write_wire_text(uint8_t** dest, const char* src, size_t size) {
-    copy_text((char*)*dest, size, src);
-    *dest += size;
-}
-
-bool keel_debug_packet_encode(const keel_crash_packet_t* packet, uint8_t* wire, size_t size) {
-    if (!valid_packet(packet) || !wire || size < KEEL_CRASH_PACKET_WIRE_SIZE) return false;
-    memset(wire, 0, KEEL_CRASH_PACKET_WIRE_SIZE);
-    uint8_t* cursor = wire;
-    write_le(&cursor, packet->magic, 4);
-    write_le(&cursor, packet->version, 4);
-    write_le(&cursor, packet->domain_id, 8);
-    write_le(&cursor, packet->task_id, 8);
-    write_le(&cursor, packet->thread_id, 8);
-    write_le(&cursor, packet->carrier_kind, 4);
-    write_le(&cursor, packet->frame_count, 4);
-    write_le(&cursor, packet->timestamp_ns, 8);
-    write_wire_text(&cursor, packet->kind, sizeof(packet->kind));
-    write_wire_text(&cursor, packet->message, sizeof(packet->message));
-    for (size_t i = 0; i < packet->frame_count; ++i) write_le(&cursor, packet->frames[i], 8);
-    cursor += (KEEL_CRASH_MAX_FRAMES - packet->frame_count) * 8;
-    write_le(&cursor, packet->module_base, 8);
-    write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
-    return true;
-}
-
-bool keel_debug_packet_decode(keel_crash_packet_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !valid_wire(wire, size, KEEL_CRASH_PACKET_WIRE_SIZE)) return false;
-    const uint8_t* cursor = wire;
-    keel_crash_packet_t packet = {0};
-    packet.magic = (uint32_t)read_le(&cursor, 4);
-    packet.version = (uint32_t)read_le(&cursor, 4);
-    packet.domain_id = read_le(&cursor, 8);
-    packet.task_id = read_le(&cursor, 8);
-    packet.thread_id = read_le(&cursor, 8);
-    packet.carrier_kind = (uint32_t)read_le(&cursor, 4);
-    packet.frame_count = (uint32_t)read_le(&cursor, 4);
-    if (!valid_packet(&packet)) return false;
-    packet.timestamp_ns = read_le(&cursor, 8);
-    copy_text(packet.kind, sizeof(packet.kind), (const char*)cursor);
-    cursor += sizeof(packet.kind);
-    copy_text(packet.message, sizeof(packet.message), (const char*)cursor);
-    cursor += sizeof(packet.message);
-    for (size_t i = 0; i < packet.frame_count; ++i) packet.frames[i] = read_le(&cursor, 8);
-    cursor += (KEEL_CRASH_MAX_FRAMES - packet.frame_count) * 8;
-    packet.module_base = read_le(&cursor, 8);
-    *out = packet;
-    return true;
-}
-
-static bool valid_packet_v2(const keel_crash_packet_v2_t* packet) {
-    return packet && packet->magic == KEEL_CRASH_PACKET_MAGIC &&
-           packet->version == KEEL_CRASH_PACKET_V2_VERSION &&
-           packet->carrier_kind <= KEEL_CRASH_CARRIER_VTHREAD &&
-           packet->frame_count <= KEEL_CRASH_MAX_FRAMES &&
-           packet->image_count <= KEEL_CRASH_MAX_IMAGES;
-}
-
-static void read_wire_text(const uint8_t** src, char* dst, size_t size) {
-    memcpy(dst, *src, size);
-    dst[size - 1] = '\0';
-    *src += size;
-}
-
-static uint8_t* encode_v2_payload(const keel_crash_packet_v2_t* packet, uint8_t* wire,
-                                  uint32_t magic, uint32_t version) {
-    uint8_t* cursor = wire;
-    write_le(&cursor, magic, 4);
-    write_le(&cursor, version, 4);
-    write_le(&cursor, packet->domain_id, 8);
-    write_le(&cursor, packet->task_id, 8);
-    write_le(&cursor, packet->thread_id, 8);
-    write_le(&cursor, packet->carrier_kind, 4);
-    write_le(&cursor, packet->frame_count, 4);
-    write_le(&cursor, packet->timestamp_ns, 8);
-    write_wire_text(&cursor, packet->kind, sizeof(packet->kind));
-    write_wire_text(&cursor, packet->message, sizeof(packet->message));
-    write_le(&cursor, packet->image_count, 4);
-    write_le(&cursor, packet->reserved, 4);
-    /* The caller zeroes the wire buffer, including unused table entries. */
-    for (size_t index = 0; index < packet->image_count; ++index) {
-        const keel_debug_image_record_t* image = &packet->images[index];
-        write_le(&cursor, image->image_id, 4);
-        write_le(&cursor, image->flags, 4);
-        write_le(&cursor, image->base_addr, 8);
-        write_le(&cursor, image->size, 8);
-        write_le(&cursor, image->slide, 8);
-        write_wire_text(&cursor, image->name, sizeof(image->name));
-        write_wire_text(&cursor, image->build_id, sizeof(image->build_id));
-    }
-    cursor += (KEEL_CRASH_MAX_IMAGES - packet->image_count) * sizeof(packet->images[0]);
-    for (size_t index = 0; index < packet->frame_count; ++index) {
-        const keel_crash_frame_v2_t* frame = &packet->frames[index];
-        write_le(&cursor, frame->pc, 8);
-        write_le(&cursor, frame->rel_addr, 8);
-        write_le(&cursor, frame->image_id, 4);
-        write_le(&cursor, frame->reserved, 4);
-    }
-    cursor += (KEEL_CRASH_MAX_FRAMES - packet->frame_count) * sizeof(packet->frames[0]);
-    write_le(&cursor, packet->module_base, 8);
-    return cursor;
-}
-
-bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* wire, size_t size) {
-    if (!valid_packet_v2(packet) || !wire || size < KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
-    memset(wire, 0, KEEL_CRASH_PACKET_V2_WIRE_SIZE);
-    uint8_t* cursor = encode_v2_payload(packet, wire, packet->magic, packet->version);
-    write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
-    return true;
-}
-
-static const uint8_t* decode_v2_payload(keel_crash_packet_v2_t* out, const uint8_t* wire,
-                                        uint32_t magic, uint32_t version) {
-    const uint8_t* cursor = wire;
-    keel_crash_packet_v2_t packet;
-    memset(&packet, 0, sizeof(packet));
-    if (read_le(&cursor, 4) != magic || read_le(&cursor, 4) != version) return NULL;
-    packet.magic = KEEL_CRASH_PACKET_MAGIC;
-    packet.version = KEEL_CRASH_PACKET_V2_VERSION;
-    packet.domain_id = read_le(&cursor, 8);
-    packet.task_id = read_le(&cursor, 8);
-    packet.thread_id = read_le(&cursor, 8);
-    packet.carrier_kind = (uint32_t)read_le(&cursor, 4);
-    packet.frame_count = (uint32_t)read_le(&cursor, 4);
-    packet.timestamp_ns = read_le(&cursor, 8);
-    read_wire_text(&cursor, packet.kind, sizeof(packet.kind));
-    read_wire_text(&cursor, packet.message, sizeof(packet.message));
-    packet.image_count = (uint32_t)read_le(&cursor, 4);
-    packet.reserved = (uint32_t)read_le(&cursor, 4);
-    if (!valid_packet_v2(&packet)) return NULL;
-    for (size_t index = 0; index < packet.image_count; ++index) {
-        keel_debug_image_record_t* image = &packet.images[index];
-        image->image_id = (uint32_t)read_le(&cursor, 4);
-        image->flags = (uint32_t)read_le(&cursor, 4);
-        image->base_addr = read_le(&cursor, 8);
-        image->size = read_le(&cursor, 8);
-        image->slide = read_le(&cursor, 8);
-        read_wire_text(&cursor, image->name, sizeof(image->name));
-        read_wire_text(&cursor, image->build_id, sizeof(image->build_id));
-    }
-    cursor += (KEEL_CRASH_MAX_IMAGES - packet.image_count) * sizeof(packet.images[0]);
-    for (size_t index = 0; index < packet.frame_count; ++index) {
-        keel_crash_frame_v2_t* frame = &packet.frames[index];
-        frame->pc = read_le(&cursor, 8);
-        frame->rel_addr = read_le(&cursor, 8);
-        frame->image_id = (uint32_t)read_le(&cursor, 4);
-        frame->reserved = (uint32_t)read_le(&cursor, 4);
-    }
-    cursor += (KEEL_CRASH_MAX_FRAMES - packet.frame_count) * sizeof(packet.frames[0]);
-    packet.module_base = read_le(&cursor, 8);
-    *out = packet;
-    return cursor;
-}
-
-bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !valid_wire(wire, size, KEEL_CRASH_PACKET_V2_WIRE_SIZE)) return false;
-    return decode_v2_payload(out, wire, KEEL_CRASH_PACKET_MAGIC, KEEL_CRASH_PACKET_V2_VERSION)
-           != NULL;
-}
-
 #if !defined(KEEL_WASM_MINIMAL)
-bool keel_debug_fatal_trap_packet_encode(const keel_fatal_trap_packet_v1_t* packet,
-                                        uint8_t* wire, size_t size) {
-    if (!packet || !valid_packet_v2(&packet->crash) || !wire ||
-        size < KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
-    memset(wire, 0, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE);
-    uint8_t* cursor = encode_v2_payload(&packet->crash, wire, KEEL_FATAL_TRAP_MAGIC,
-                                        KEEL_FATAL_TRAP_VERSION);
-    const keel_fatal_trap_summary_t* summary = &packet->summary;
-    write_le(&cursor, summary->trap_kind, 4);
-    write_le(&cursor, summary->holding_shared_lock, 4);
-    write_le(&cursor, summary->cleanup_depth, 4);
-    write_le(&cursor, summary->cleanup_top_kind, 4);
-    write_le(&cursor, summary->async_site_id, 8);
-    write_le(&cursor, summary->flight_seq, 8);
-    write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
-    return true;
-}
-
-bool keel_debug_fatal_trap_packet_decode(keel_fatal_trap_packet_v1_t* out,
-                                        const uint8_t* wire, size_t size) {
-    if (!out || !valid_wire(wire, size, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE)) return false;
-    keel_fatal_trap_packet_v1_t packet;
-    const uint8_t* cursor = decode_v2_payload(&packet.crash, wire, KEEL_FATAL_TRAP_MAGIC,
-                                               KEEL_FATAL_TRAP_VERSION);
-    if (!cursor) return false;
-    keel_fatal_trap_summary_t* summary = &packet.summary;
-    summary->trap_kind = (uint32_t)read_le(&cursor, 4);
-    summary->holding_shared_lock = (uint32_t)read_le(&cursor, 4);
-    summary->cleanup_depth = (uint32_t)read_le(&cursor, 4);
-    summary->cleanup_top_kind = (uint32_t)read_le(&cursor, 4);
-    summary->async_site_id = read_le(&cursor, 8);
-    summary->flight_seq = read_le(&cursor, 8);
-    if (summary->holding_shared_lock > 1 ||
-        summary->cleanup_depth > KEEL_FATAL_TRAP_MAX_CLEANUP_DEPTH) return false;
-    *out = packet;
-    return true;
-}
-
 _Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(int, ATOMIC_INT_LOCK_FREE),
                "signal capture requires lock-free integer atomics");
 #if defined(_WIN32)
@@ -1291,6 +1026,21 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
 }
 #endif
 
+static bool valid_packet(const keel_crash_packet_t* packet) {
+    return packet && packet->magic == KEEL_CRASH_PACKET_MAGIC &&
+           packet->version == KEEL_CRASH_PACKET_VERSION &&
+           packet->carrier_kind <= KEEL_CRASH_CARRIER_VTHREAD &&
+           packet->frame_count <= KEEL_CRASH_MAX_FRAMES;
+}
+
+static bool valid_packet_v2(const keel_crash_packet_v2_t* packet) {
+    return packet && packet->magic == KEEL_CRASH_PACKET_MAGIC &&
+           packet->version == KEEL_CRASH_PACKET_V2_VERSION &&
+           packet->carrier_kind <= KEEL_CRASH_CARRIER_VTHREAD &&
+           packet->frame_count <= KEEL_CRASH_MAX_FRAMES &&
+           packet->image_count <= KEEL_CRASH_MAX_IMAGES;
+}
+
 static const char* module_name(const char* path) {
     if (!path || !*path) return "<unknown>";
     const char* name = strrchr(path, '/');
@@ -1503,86 +1253,6 @@ size_t keel_debug_format_packet_v2(const keel_crash_packet_v2_t* packet, char* o
         }
     }
     return used;
-}
-
-/* KOV-1316: 16-byte BuildProfile associated with an offline SiteID table. */
-typedef struct keel_build_profile_16b {
-    uint8_t version;          /* 1 or 2 */
-    uint8_t opt_level;        /* v2: app in the low nibble, runtime in the high nibble */
-    uint8_t lto_mode;         /* 0=none, 1=thin, 2=full */
-    uint8_t sanitizer_mask;   /* bit0=asan, bit1=ubsan, bit2=tsan, bit3=msan */
-    uint32_t build_id_fold32; /* FNV-1a fold of ELF NT_GNU_BUILD_ID / Mach-O LC_UUID */
-    uint64_t site_table_hash; /* 64-bit digest of offline SiteID manifest */
-} keel_build_profile_16b_t;
-
-_Static_assert(sizeof(keel_build_profile_16b_t) == 16, "BuildProfile must be exactly 16 bytes");
-
-static uint32_t keel_fnv1a_32_bytes(const uint8_t* data, size_t len) {
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint32_t)data[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
-void keel_debug_build_profile_fingerprint(uint8_t opt_level, uint8_t lto_mode,
-                                          uint8_t sanitizer_mask, const char* build_id_hex,
-                                          uint64_t site_table_hash,
-                                          keel_build_profile_16b_t* out_profile) {
-    if (!out_profile) return;
-    out_profile->version = 1u;
-    out_profile->opt_level = opt_level;
-    out_profile->lto_mode = lto_mode;
-    out_profile->sanitizer_mask = sanitizer_mask;
-    size_t id_len = build_id_hex ? strlen(build_id_hex) : 0u;
-    out_profile->build_id_fold32 =
-        id_len > 0 ? keel_fnv1a_32_bytes((const uint8_t*)build_id_hex, id_len) : 0u;
-    out_profile->site_table_hash = site_table_hash;
-}
-
-bool keel_debug_build_profile_fingerprint_v2(uint8_t app_opt_level, uint8_t runtime_opt_level,
-                                             uint8_t lto_mode, uint8_t sanitizer_mask,
-                                             const char* build_id_hex, uint64_t site_table_hash,
-                                             keel_build_profile_16b_t* out_profile) {
-    if (!out_profile || app_opt_level > 5u || runtime_opt_level > 5u || lto_mode > 2u ||
-        (sanitizer_mask & 0xf0u) != 0u) return false;
-    uint8_t levels = (uint8_t)(app_opt_level | (runtime_opt_level << 4));
-    keel_debug_build_profile_fingerprint(levels, lto_mode, sanitizer_mask, build_id_hex,
-                                         site_table_hash, out_profile);
-    out_profile->version = 2u;
-    return true;
-}
-
-/* ClockCap / RngCap & @invariant (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
- * Zero-cost `@repr(.transparent)` capability hooks into `keel_sim_chaos_t` + SHM `FatalPacketV1`. */
-uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle) {
-    if (chaos_handle == 0u) {
-        return keel_monotonic_now_ns();
-    }
-    keel_sim_chaos_t* chaos = (keel_sim_chaos_t*)(uintptr_t)chaos_handle;
-    chaos->dispatches += 1u;
-    uint64_t virtual_ns = 1000000000ULL + chaos->dispatches * 1000ULL;
-    keel_sim_chaos_trace(chaos, 0xC10CULL, chaos->dispatches, virtual_ns);
-    return virtual_ns;
-}
-
-uint64_t keel_sim_cap_rng_next_u64(uint64_t chaos_handle) {
-    if (chaos_handle == 0u) {
-        uint64_t t = keel_monotonic_now_ns();
-        t ^= t >> 30;
-        t *= 0xbf58476d1ce4e5b9ULL;
-        t ^= t >> 27;
-        t *= 0x94d049bb133111ebULL;
-        return t ^ (t >> 31);
-    }
-    keel_sim_chaos_t* chaos = (keel_sim_chaos_t*)(uintptr_t)chaos_handle;
-    uint64_t z = (chaos->rng_state += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    uint64_t val = z ^ (z >> 31);
-    keel_sim_chaos_trace(chaos, 0x524E47ULL, chaos->dispatches, val);
-    return val;
 }
 
 #if defined(__GNUC__) || defined(__clang__)

@@ -1,0 +1,115 @@
+package rt.debug.sim
+
+import rt.mem.allocation.{memset}
+import rt.mem.arena_layout.{at, store}
+
+extern "C" fn keel_monotonic_now_ns() -> u64
+
+type EventSink = extern "C" fn(usize, u64, u64, u64)
+
+@repr(.c)
+struct Chaos {
+    rng_state: u64,
+    transcript_hash: u64,
+    dispatches: u64,
+    yield_jitter_ppm: u32,
+    cancel_ppm: u32,
+    quota_trap_ppm: u32,
+    budget_trap_ppm: u32,
+    lock_contention_ppm: u32,
+    leaked_tasks: u64,
+    dirty_locks: u64,
+    cleanup_mismatches: u64,
+    dma_or_stack_violations: u64,
+    traps_isolated: u64,
+    cancels_delivered: u64,
+    on_event: usize,
+    on_event_arg: usize,
+}
+
+fn trace_word(initial: u64, word: u64) -> u64 {
+    let mut hash = initial
+    let mut shift: u64 = 0
+    while shift < 64 {
+        hash = (hash ^ ((word >> shift) & 255)).wrapping_mul(1099511628211)
+        shift += 8
+    }
+    return hash
+}
+
+@io
+pub fn trace_event(state: usize, event: u64, subject: u64, detail: u64) {
+    let old = unsafe { *at[Chaos](state) }
+    let hash = trace_word(trace_word(trace_word(old.transcript_hash, event), subject), detail)
+    store[u64](state + 8, hash)
+    if old.on_event != 0 {
+        let callback = unsafe { *at[EventSink](state + 96) }
+        unsafe { callback(old.on_event_arg, event, subject, detail) }
+    }
+}
+
+@io
+pub fn init_chaos(state: usize, seed: u64) {
+    unsafe { let _ = memset(state, 0, sizeof[Chaos]() as usize) }
+    store[u64](state, if seed == 0 { 0x517cc1b727220a95 } else { seed })
+    store[u64](state + 8, 14695981039346656037)
+    trace_event(state, 16, seed, 0)
+}
+
+pub fn chaos_chance(state: usize, ppm: u32) -> bool {
+    if ppm == 0 { return false }
+    let mut random = unsafe { (*at[Chaos](state)).rng_state }
+    random ^= random >> 12
+    random ^= random << 25
+    random ^= random >> 27
+    store[u64](state, random)
+    return random.wrapping_mul(0x2545f4914f6cdd1d) % 1000000 < builtin.to[u64](ppm)
+}
+
+pub fn replay_hash(state: usize) -> u64 { return unsafe { (*at[Chaos](state)).transcript_hash } }
+
+@io
+pub fn observe_event(state: usize, event: u32, subject: u64, detail: u64) {
+    // The five counters follow leaked_tasks in ABI order.
+    if event >= 1 && event <= 5 {
+        let counter = state + 48 + builtin.to[usize](event) * 8
+        let value = unsafe { *at[u64](counter) }
+        store[u64](counter, value.wrapping_add(1))
+    }
+    trace_event(state, builtin.to[u64](event), subject, detail)
+}
+
+@io
+pub fn sim_clock(state: u64) -> u64 {
+    if state == 0 { return unsafe { keel_monotonic_now_ns() } }
+    let address = builtin.lossy_to[usize](state)
+    let previous = unsafe { (*at[Chaos](address)).dispatches }
+    let count = previous.wrapping_add(1)
+    store[u64](address + 16, count)
+    let now = count.wrapping_mul(1000).wrapping_add(1000000000)
+    trace_event(address, 0xc10c, count, now)
+    return now
+}
+
+fn mix_random(input: u64) -> u64 {
+    let first = input ^ (input >> 30)
+    let scaled = first.wrapping_mul(0xbf58476d1ce4e5b9)
+    let second = scaled ^ (scaled >> 27)
+    let mixed = second.wrapping_mul(0x94d049bb133111eb)
+    return mixed ^ (mixed >> 31)
+}
+
+@io
+pub fn sim_random(state: u64) -> u64 {
+    if state == 0 {
+        let now = unsafe { keel_monotonic_now_ns() }
+        return mix_random(now)
+    }
+    let address = builtin.lossy_to[usize](state)
+    let old = unsafe { (*at[Chaos](address)).rng_state }
+    let random = old.wrapping_add(0x9e3779b97f4a7c15)
+    store[u64](address, random)
+    let result = mix_random(random)
+    trace_event(address, 0x524e47, random, result)
+    return result
+}
