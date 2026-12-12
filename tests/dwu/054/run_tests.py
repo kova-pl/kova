@@ -70,6 +70,7 @@ def certificates(root, openssl):
         "[client]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n")
     specs = [("server", "keel-obsd", "ca", "server"),
              ("trusted", "keel-agent", "ca", "client"),
+             ("wrong-name", "other-agent", "ca", "client"),
              ("duplicate-name", "keel-agent/CN=keel-agent", "ca", "client"),
              ("expired", "keel-agent", "ca", "client"),
              ("expired-server", "keel-obsd", "ca", "server"),

@@ -1,0 +1,586 @@
+// The loop gate serializes admission, completion and the move from the live
+// table to the orphan table. Kernel tickets never contain Kova object pointers.
+package rt.sync.io_linear
+
+import rt.mem.allocation.{calloc, free}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.io.watch.{at, put, Notify, IO_OK, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER,
+    keel_os_thread_start, keel_os_thread_join, keel_cancel_is_canceled}
+import rt.io.buffer.{OWNED, IN_FLIGHT, ORPHAN, admitted_data, admitted_size, delete_buffer, move_buffer}
+import rt.io.backend.{
+    Cqe, BACKEND_URING, BACKEND_IOCP, BACKEND_SIMULATED,
+    SUBMIT_REJECTED, SUBMIT_FALLBACK, SUBMIT_IMMEDIATE, prefer_uring,
+    kova_pal_linear_open, kova_pal_linear_close, kova_pal_linear_signal, kova_pal_linear_wait,
+    kova_pal_uring_pop, kova_pal_file_open, kova_pal_file_close, kova_pal_file_size,
+    kova_pal_file_submit, kova_pal_file_cancel, kova_pal_file_transfer,
+}
+
+const CAPACITY: usize = 64
+const MAX_FILE_OFFSET: u64 = 9223372036854775807
+const MAX_SEQUENCE: u64 = 288230376151711743
+const IO_EOF: i32 = 1
+const IO_PERMISSION_DENIED: i32 = 5
+const WAIT_COMPLETED: i32 = 3
+const WAIT_IO_QUIESCED: i32 = 2
+const COMPLETION_OK: i32 = 1
+const COMPLETION_CANCELED: i32 = 2
+const COMPLETION_TIMED_OUT: i32 = 3
+const CLEANUP_USING: u32 = 2
+const CLEANUP_CANCEL: i32 = 3
+const CLEANUP_IO_DRAIN: u8 = 2
+const OBS_IO_SUBMIT: u16 = 788
+
+type Cleanup = extern "C" fn(usize, i32)
+
+@repr(.c)
+pub struct IoResult { pub transferred: usize, pub error: i32 }
+
+@repr(.c)
+struct Identity { generation: u64, token: u64, id: u64 }
+
+@repr(.c)
+struct CleanupNode { prev: usize, callback: usize, ctx: usize, kind: u32, armed: u32 }
+
+@repr(.c)
+struct Inflight {
+    loop_addr: usize,
+    buffer: usize,
+    cleanup: CleanupNode,
+    completion: [4]usize,
+    wait_slot: [5]usize,
+    result: IoResult,
+    id: u64,
+    offset: u64,
+    request: usize,
+    write: bool,
+    queued: bool,
+    cancel_sent: bool,
+}
+
+@repr(.c)
+struct IoLoop {
+    gate: *mut void,
+    driver: usize,
+    backend: usize,
+    generation: u64,
+    sequence: u64,
+    orphans: usize,
+    reaped: usize,
+    pending_cancels: usize,
+    kind: i32,
+    stopping: bool,
+    live: [64]usize,
+    orphan: [64]usize,
+}
+
+@repr(.c)
+struct Delivery { loop_addr: usize, id: u64, result: IoResult }
+
+const IO_CLEANUP: usize = 16
+const IO_COMPLETION: usize = 48
+const IO_WAIT: usize = 80
+const IO_RESULT: usize = 120
+const IO_ID: usize = 136
+const IO_REQUEST: usize = 152
+const IO_QUEUED: usize = 161
+const IO_CANCEL_SENT: usize = 162
+const LOOP_DRIVER: usize = 8
+const LOOP_SEQUENCE: usize = 32
+const LOOP_ORPHANS: usize = 40
+const LOOP_REAPED: usize = 48
+const LOOP_PENDING_CANCELS: usize = 56
+const LOOP_STOPPING: usize = 68
+const LOOP_LIVE: usize = 72
+const LOOP_ORPHAN: usize = 584
+
+extern "C" fn keel_cap_require(capability: u64) -> bool
+extern "C" fn keel_task_is_canceled() -> bool
+extern "C" fn keel_task_io_cancel() -> usize
+extern "C" fn keel_wait_next_token() -> u64
+extern "C" fn keel_wait_obs_emit(kind: u16, id: Identity)
+extern "C" fn keel_wait_core_init(slot: usize, generation: u64, token: u64, id: u64) -> bool
+extern "C" fn keel_wait_core_state(slot: usize, generation: u64, token: u64, id: u64) -> i32
+extern "C" fn keel_wait_core_cancel(slot: usize, generation: u64, token: u64, id: u64) -> i32
+extern "C" fn keel_wait_core_complete_io(slot: usize, generation: u64, token: u64, id: u64) -> i32
+extern "C" fn keel_completion_init(completion: usize)
+extern "C" fn keel_completion_complete(completion: usize)
+extern "C" fn keel_completion_wait(completion: usize, cancel: usize, until: i64) -> i32
+extern "C" fn keel_cleanup_top() -> usize
+extern "C" fn keel_cleanup_push(node: usize, kind: u32, callback: Cleanup, data: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
+extern "C" fn keel_rt_fatal_trap(message: String)
+extern "C" fn keel_sched_run_cleanup_inline(lane: u8, run: Notify, ctx: usize)
+
+fn slot(id: u64) -> usize { return (id % 64) as usize }
+
+fn request_offset() -> usize { return (sizeof[Inflight]() as usize + 15) & ~15 }
+
+fn live_entry(loop_addr: usize, index: usize) -> *mut usize {
+    return at[usize](loop_addr + LOOP_LIVE + index * sizeof[usize]() as usize)
+}
+
+fn orphan_entry(loop_addr: usize, index: usize) -> *mut usize {
+    return at[usize](loop_addr + LOOP_ORPHAN + index * sizeof[usize]() as usize)
+}
+
+fn find(loop_addr: usize, index: usize) -> usize {
+    let live = unsafe { *live_entry(loop_addr, index) }
+    return if live != 0 { live } else { unsafe { *orphan_entry(loop_addr, index) } }
+}
+
+fn identity(loop_addr: usize, id: u64) -> Identity {
+    let generation = unsafe { (*at[IoLoop](loop_addr)).generation }
+    return Identity { generation: generation, token: id / 64, id: id }
+}
+
+fn completed(address: usize) -> bool {
+    let io = at[Inflight](address)
+    unsafe {
+        let ticket = identity((*io).loop_addr, (*io).id)
+        return keel_wait_core_state(address + IO_WAIT, ticket.generation, ticket.token, ticket.id) == WAIT_COMPLETED
+    }
+}
+
+fn reclaim(loop_addr: usize, index: usize) {
+    let entry = orphan_entry(loop_addr, index)
+    unsafe {
+        let address = *entry
+        let buffer = (*at[Inflight](address)).buffer
+        if !delete_buffer(buffer, ORPHAN) { keel_rt_fatal_trap("linear I/O reclaimed before original completion") }
+        *entry = 0
+        let orphans = at[usize](loop_addr + LOOP_ORPHANS)
+        let reaped = at[usize](loop_addr + LOOP_REAPED)
+        *orphans = *orphans - 1
+        *reaped = *reaped + 1
+        free(address)
+    }
+}
+
+fn drain_completion(ctx: usize) {
+    unsafe {
+        let delivery = *at[Delivery](ctx)
+        let index = slot(delivery.id)
+        let address = find(delivery.loop_addr, index)
+        if address == 0 { return }
+        let ticket = identity(delivery.loop_addr, delivery.id)
+        let action = keel_wait_core_complete_io(address + IO_WAIT, ticket.generation, ticket.token, ticket.id)
+        if action == 0 { return }
+        let request = (*at[Inflight](address)).request
+        if request != 0 { kova_pal_file_close(request) }
+        if action == WAIT_IO_QUIESCED {
+            reclaim(delivery.loop_addr, index)
+        } else {
+            put[IoResult](address + IO_RESULT, delivery.result)
+            keel_completion_complete(address + IO_COMPLETION)
+        }
+    }
+}
+
+fn complete_io(loop_addr: usize, id: u64, result: IoResult) {
+    let mut delivery = Delivery { loop_addr: loop_addr, id: id, result: result }
+    unsafe {
+        let ctx = builtin.addr(builtin.stack_addr(delivery))
+        keel_sched_run_cleanup_inline(CLEANUP_IO_DRAIN, drain_completion, ctx)
+    }
+}
+
+fn result_for(io: *mut Inflight, count: usize, status: i32) -> IoResult {
+    let error = if status == IO_OK && count == 0 && !unsafe { (*io).write } { IO_EOF } else { status }
+    return IoResult { transferred: count, error: error }
+}
+
+fn deliver(loop_addr: usize, cqe: Cqe) {
+    if cqe.id == 0 { return }
+    let address = find(loop_addr, slot(cqe.id))
+    if address == 0 { return }
+    unsafe {
+        let io = at[Inflight](address)
+        if (*io).id != cqe.id || (cqe.request != 0 && cqe.request != (*io).request) { return }
+        complete_io(loop_addr, cqe.id, result_for(io, cqe.transferred, cqe.error))
+    }
+}
+
+fn signal_driver(backend: usize) {
+    unsafe {
+        if !kova_pal_linear_signal(backend) { keel_rt_fatal_trap("file I/O driver wake failed") }
+    }
+}
+
+fn cancel_uring(loop_addr: usize, address: usize) -> bool {
+    unsafe {
+        let io = at[Inflight](address)
+        if (*io).cancel_sent { return true }
+        let loop_ref = at[IoLoop](loop_addr)
+        let pending = (*loop_ref).pending_cancels
+        if pending >= CAPACITY || !kova_pal_file_cancel((*loop_ref).backend, (*io).request, (*io).id) {
+            return false
+        }
+        put[usize](loop_addr + LOOP_PENDING_CANCELS, pending + 1)
+        put[bool](address + IO_CANCEL_SENT, true)
+        return true
+    }
+}
+
+fn drain_uring(loop_addr: usize, backend: usize) -> bool {
+    let mut local = Cqe { id: 0, request: 0, transferred: 0, error: 0 }
+    let cqe = unsafe { builtin.stack_addr(local) }
+    unsafe {
+        while kova_pal_uring_pop(backend, cqe) {
+            if (*cqe).id == 0 {
+                // ASYNC_CANCEL acknowledgments have no DMA ownership.
+                // Reclamation requires WAIT_IO_QUIESCED for the original id.
+                let pending = at[usize](loop_addr + LOOP_PENDING_CANCELS)
+                if *pending == 0 { keel_rt_fatal_trap("unmatched file I/O cancel acknowledgment") }
+                *pending = *pending - 1
+            } else {
+                deliver(loop_addr, *cqe)
+            }
+        }
+        let mut retry = false
+        let mut i: usize = 0
+        while i < CAPACITY {
+            let orphan = *orphan_entry(loop_addr, i)
+            if orphan != 0 && !cancel_uring(loop_addr, orphan) { retry = true }
+            i += 1
+        }
+        return retry
+    }
+}
+
+fn positional_work(loop_addr: usize, gate: *mut void) {
+    unsafe {
+        let mut i: usize = 0
+        while i < CAPACITY {
+            let address = find(loop_addr, i)
+            if address != 0 {
+                let io = at[Inflight](address)
+                if (*io).queued {
+                    put[bool](address + IO_QUEUED, false)
+                    let id = (*io).id
+                    if *orphan_entry(loop_addr, i) != 0 {
+                        complete_io(loop_addr, id, IoResult { transferred: 0, error: IO_CANCELED })
+                    } else {
+                        let request = (*io).request
+                        let data = admitted_data((*io).buffer)
+                        let size = admitted_size((*io).buffer) as u32
+                        let write = (*io).write
+                        let offset = (*io).offset
+                        let mut count: usize = 0
+                        let out = builtin.stack_addr(count)
+                        keel_os_mutex_unlock(gate)
+                        let status = kova_pal_file_transfer(request, data, size, offset, write, out)
+                        keel_os_mutex_lock(gate)
+                        complete_io(loop_addr, id, result_for(io, *out, status))
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn linear_driver(loop_addr: usize) {
+    let loop_ref = at[IoLoop](loop_addr)
+    unsafe {
+        let backend = (*loop_ref).backend
+        let kind = (*loop_ref).kind
+        let gate = (*loop_ref).gate
+        let blank = Cqe { id: 0, request: 0, transferred: 0, error: 0 }
+        let mut batch: [16]Cqe = [blank; 16]
+        let cqes = builtin.addr(builtin.stack_addr(batch))
+        keel_os_mutex_lock(gate)
+        while true {
+            let mut retry = false
+            if kind == BACKEND_URING { retry = drain_uring(loop_addr, backend) }
+            else if kind != BACKEND_IOCP { positional_work(loop_addr, gate) }
+            if (*loop_ref).stopping && (*loop_ref).orphans == 0 && (*loop_ref).pending_cancels == 0 { break }
+            keel_os_mutex_unlock(gate)
+            let ready = kova_pal_linear_wait(backend, at[Cqe](cqes), retry)
+            if ready < 0 { keel_rt_fatal_trap("file I/O driver wait failed") }
+            keel_os_mutex_lock(gate)
+            let mut i: i32 = 0
+            while i < ready {
+                let cqe = *at[Cqe](cqes + i as usize * sizeof[Cqe]() as usize)
+                deliver(loop_addr, cqe)
+                i += 1
+            }
+        }
+        keel_os_mutex_unlock(gate)
+    }
+}
+
+pub fn loop_create(simulated: bool) -> usize {
+    unsafe {
+        let loop_addr = calloc(1, sizeof[IoLoop]() as usize)
+        if loop_addr == 0 { return 0 }
+        let gate = keel_os_mutex_create()
+        if builtin.addr(gate) == 0 {
+            free(loop_addr)
+            return 0
+        }
+        let mut kind = BACKEND_SIMULATED
+        let kind_out = builtin.stack_addr(kind)
+        let backend: usize = if simulated { 0 } else { kova_pal_linear_open(kind_out, prefer_uring()) }
+        if simulated || backend != 0 {
+            let generation = keel_wait_next_token()
+            put[IoLoop](loop_addr, IoLoop { gate: gate, driver: 0, backend: backend, generation: generation,
+                sequence: 0, orphans: 0, reaped: 0, pending_cancels: 0, kind: *kind_out, stopping: false,
+                live: [0; 64], orphan: [0; 64] })
+            let thread = at[usize](loop_addr + LOOP_DRIVER)
+            if simulated || keel_os_thread_start(thread, linear_driver, loop_addr) { return loop_addr }
+            kova_pal_linear_close(backend)
+        }
+        keel_os_mutex_delete(gate)
+        free(loop_addr)
+        return 0
+    }
+}
+
+pub fn loop_kind(loop_addr: usize) -> i32 { return unsafe { (*at[IoLoop](loop_addr)).kind } }
+
+pub fn loop_destroy(loop_addr: usize) -> bool {
+    if loop_addr == 0 { return true }
+    unsafe {
+        let loop_ref = at[IoLoop](loop_addr)
+        let gate = (*loop_ref).gate
+        keel_os_mutex_lock(gate)
+        let mut i: usize = 0
+        while i < CAPACITY {
+            if *live_entry(loop_addr, i) != 0 {
+                keel_os_mutex_unlock(gate)
+                return false
+            }
+            i += 1
+        }
+        let simulated = (*loop_ref).kind == BACKEND_SIMULATED
+        if simulated && (*loop_ref).orphans != 0 {
+            keel_os_mutex_unlock(gate)
+            return false
+        }
+        put[bool](loop_addr + LOOP_STOPPING, true)
+        let backend = (*loop_ref).backend
+        if !simulated { signal_driver(backend) }
+        keel_os_mutex_unlock(gate)
+        if !simulated {
+            keel_os_thread_join((*loop_ref).driver)
+            kova_pal_linear_close(backend)
+        }
+        keel_os_mutex_delete(gate)
+        free(loop_addr)
+        return true
+    }
+}
+
+fn cleanup(address: usize, _reason: i32) {
+    unsafe {
+        let io = at[Inflight](address)
+        let loop_addr = (*io).loop_addr
+        let loop_ref = at[IoLoop](loop_addr)
+        let gate = (*loop_ref).gate
+        keel_os_mutex_lock(gate)
+        if !move_buffer((*io).buffer, IN_FLIGHT, ORPHAN) { keel_rt_fatal_trap("file I/O orphan ownership mismatch") }
+        let id = (*io).id
+        let index = slot(id)
+        let live = live_entry(loop_addr, index)
+        let orphan = orphan_entry(loop_addr, index)
+        *live = 0
+        *orphan = address
+        let orphans = at[usize](loop_addr + LOOP_ORPHANS)
+        *orphans = *orphans + 1
+        let ticket = identity(loop_addr, id)
+        if keel_wait_core_cancel(address + IO_WAIT, ticket.generation, ticket.token, id) == 0 {
+            if !completed(address) { keel_rt_fatal_trap("invalid file I/O cleanup state") }
+            reclaim(loop_addr, index)
+        } else {
+            let kind = (*loop_ref).kind
+            let backend = (*loop_ref).backend
+            if kind == BACKEND_URING {
+                if !cancel_uring(loop_addr, address) { signal_driver(backend) }
+            } else if kind == BACKEND_IOCP {
+                let _ = kova_pal_file_cancel(backend, (*io).request, id)
+            }
+        }
+        keel_os_mutex_unlock(gate)
+    }
+}
+
+fn submit_locked(loop_addr: usize, fd: i64, address: usize, buffer: usize, offset: u64, write: bool) -> bool {
+    unsafe {
+        let loop_ref = at[IoLoop](loop_addr)
+        let sequence = (*loop_ref).sequence
+        let mut index: usize = 0
+        while index < CAPACITY && find(loop_addr, index) != 0 { index += 1 }
+        if (*loop_ref).stopping || index == CAPACITY || sequence == MAX_SEQUENCE ||
+            !move_buffer(buffer, OWNED, IN_FLIGHT) { return false }
+        let size = admitted_size(buffer)
+        let backend = (*loop_ref).backend
+        let simulated = (*loop_ref).kind == BACKEND_SIMULATED
+        let request: usize = if simulated { 0 } else { address + request_offset() }
+        if size as u64 > MAX_FILE_OFFSET - offset || (!simulated && !kova_pal_file_open(backend, request, fd, write)) {
+            let _ = move_buffer(buffer, IN_FLIGHT, OWNED)
+            return false
+        }
+        let id = (sequence + 1) * 64 + index as u64
+        let ticket = identity(loop_addr, id)
+        put[u64](loop_addr + LOOP_SEQUENCE, sequence + 1)
+        put[u64](address + IO_ID, id)
+        put[usize](address + IO_REQUEST, request)
+        if !keel_wait_core_init(address + IO_WAIT, ticket.generation, ticket.token, id) {
+            keel_rt_fatal_trap("failed to initialize a file I/O wait")
+        }
+        let live = live_entry(loop_addr, index)
+        *live = address
+        keel_cleanup_push(address + IO_CLEANUP, CLEANUP_USING, cleanup, address)
+        if simulated { return true }
+
+        let data = admitted_data(buffer)
+        let status = kova_pal_file_submit(backend, request, data, size as u32, offset, id, write)
+        if status == SUBMIT_REJECTED {
+            keel_cleanup_remove(address + IO_CLEANUP)
+            *live = 0
+            kova_pal_file_close(request)
+            let _ = move_buffer(buffer, IN_FLIGHT, OWNED)
+            return false
+        }
+        if status == SUBMIT_FALLBACK {
+            put[bool](address + IO_QUEUED, true)
+            signal_driver(backend)
+        } else if status >= SUBMIT_IMMEDIATE {
+            let result = result_for(at[Inflight](address), 0, status - SUBMIT_IMMEDIATE)
+            complete_io(loop_addr, id, result)
+        }
+        return true
+    }
+}
+
+pub fn submit(loop_addr: usize, fd: i64, buffer_slot: usize, offset: u64, write: bool) -> usize {
+    if loop_addr == 0 || buffer_slot == 0 || offset > MAX_FILE_OFFSET { return 0 }
+    unsafe {
+        let source = at[usize](buffer_slot)
+        let buffer = *source
+        let capability: u64 = if write { 2 } else { 1 }
+        if buffer == 0 || !keel_cap_require(capability) ||
+            keel_task_is_canceled() || keel_cancel_is_canceled(keel_task_io_cancel()) { return 0 }
+        let size = if loop_kind(loop_addr) == BACKEND_SIMULATED { sizeof[Inflight]() as usize }
+            else { request_offset() + kova_pal_file_size() }
+        let address = calloc(1, size)
+        if address == 0 { return 0 }
+        let io = at[Inflight](address)
+        *io = Inflight { loop_addr: loop_addr, buffer: buffer,
+            cleanup: CleanupNode { prev: 0, callback: 0, ctx: 0, kind: 0, armed: 0 },
+            completion: [0; 4], wait_slot: [0; 5], result: IoResult { transferred: 0, error: 0 },
+            id: 0, offset: offset, request: 0, write: write, queued: false, cancel_sent: false }
+        keel_completion_init(address + IO_COMPLETION)
+        let gate = (*at[IoLoop](loop_addr)).gate
+        keel_os_mutex_lock(gate)
+        let accepted = submit_locked(loop_addr, fd, address, buffer, offset, write)
+        if accepted { *source = 0 }
+        keel_os_mutex_unlock(gate)
+        if !accepted {
+            free(address)
+            return 0
+        }
+        let ticket = identity(loop_addr, (*io).id)
+        keel_wait_obs_emit(OBS_IO_SUBMIT, ticket)
+        return address
+    }
+}
+
+pub fn inflight_id(address: usize) -> u64 {
+    if address == 0 { return 0 }
+    return unsafe { (*at[Inflight](address)).id }
+}
+
+pub fn cancel_inflight(address: usize) {
+    if address == 0 { return }
+    unsafe { keel_cleanup_remove(address + IO_CLEANUP) }
+    cleanup(address, CLEANUP_CANCEL)
+}
+
+pub fn await_inflight(address: usize, result: usize, buffer: usize) -> i32 {
+    if address == 0 || result == 0 || buffer == 0 { return IO_OTHER }
+    unsafe {
+        let own = address + IO_CLEANUP
+        let mut node = keel_cleanup_top()
+        while node != 0 && node != own { node = (*at[CleanupNode](node)).prev }
+        if node == 0 || (*at[CleanupNode](node)).armed == 0 { return IO_PERMISSION_DENIED }
+        put[usize](buffer, 0)
+        let status = keel_completion_wait(address + IO_COMPLETION, keel_task_io_cancel(), 0)
+        if status != COMPLETION_OK {
+            cancel_inflight(address)
+            if status == COMPLETION_CANCELED { return IO_CANCELED }
+            if status == COMPLETION_TIMED_OUT { return IO_WOULD_BLOCK }
+            return IO_OTHER
+        }
+        keel_cleanup_remove(own)
+        let io = at[Inflight](address)
+        let loop_addr = (*io).loop_addr
+        let gate = (*at[IoLoop](loop_addr)).gate
+        keel_os_mutex_lock(gate)
+        if !completed(address) || !move_buffer((*io).buffer, IN_FLIGHT, OWNED) {
+            keel_rt_fatal_trap("file I/O completion ownership mismatch")
+        }
+        let live = live_entry(loop_addr, slot((*io).id))
+        *live = 0
+        put[IoResult](result, (*io).result)
+        put[usize](buffer, (*io).buffer)
+        keel_os_mutex_unlock(gate)
+        free(address)
+        return IO_OK
+    }
+}
+
+pub fn orphan_count(loop_addr: usize) -> usize {
+    if loop_addr == 0 { return 0 }
+    unsafe {
+        let loop_ref = at[IoLoop](loop_addr)
+        let gate = (*loop_ref).gate
+        keel_os_mutex_lock(gate)
+        let count = (*loop_ref).orphans
+        keel_os_mutex_unlock(gate)
+        return count
+    }
+}
+
+pub fn post_simulated(loop_addr: usize, id: u64, result: IoResult) -> bool {
+    if loop_addr == 0 || loop_kind(loop_addr) != BACKEND_SIMULATED { return false }
+    unsafe {
+        let gate = (*at[IoLoop](loop_addr)).gate
+        keel_os_mutex_lock(gate)
+        let address = find(loop_addr, slot(id))
+        let io = at[Inflight](address)
+        let posted = address != 0 && (*io).id == id && !completed(address) &&
+            !(*io).queued && result.transferred <= admitted_size((*io).buffer)
+        if posted {
+            put[bool](address + IO_QUEUED, true)
+            put[IoResult](address + IO_RESULT, result)
+        }
+        keel_os_mutex_unlock(gate)
+        return posted
+    }
+}
+
+pub fn reap_orphans(loop_addr: usize) -> usize {
+    if loop_addr == 0 { return 0 }
+    unsafe {
+        let loop_ref = at[IoLoop](loop_addr)
+        let gate = (*loop_ref).gate
+        keel_os_mutex_lock(gate)
+        if (*loop_ref).kind == BACKEND_SIMULATED {
+            let mut i: usize = 0
+            while i < CAPACITY {
+                let address = find(loop_addr, i)
+                let io = at[Inflight](address)
+                if address != 0 && (*io).queued {
+                    put[bool](address + IO_QUEUED, false)
+                    complete_io(loop_addr, (*io).id, (*io).result)
+                }
+                i += 1
+            }
+        }
+        let count = (*loop_ref).reaped
+        put[usize](loop_addr + LOOP_REAPED, 0)
+        keel_os_mutex_unlock(gate)
+        return count
+    }
+}

@@ -1,4 +1,4 @@
-// Linux: cc -std=c11 -pthread -Iruntime/abi/include -Iruntime/native runtime/obs/tests/flight_recorder_test.c
+// Linux CTest links the recorder and watchdog policy objects built by Kova.
 #define _GNU_SOURCE
 // Test assertions also execute setup calls in Release CTest builds.
 #ifdef NDEBUG
@@ -83,17 +83,29 @@ static void test_publication(const char* dir, const char* path) {
 static void test_watchdog_classification(void) {
     keel_flight_pressure_t pressure = {.available = 1, .nivcsw_delta = 10};
     keel_heartbeat_snapshot_t hb = {.since = 1000000, .active = 1};
-    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 2);
+    assert(keel_obs_flight_classify(hb.since, hb.active, 6000000, 1000000, (uintptr_t)&pressure) == 2);
     atomic_store(&pressure.cpu_some_bps, 5);
     atomic_store(&pressure.cpu_full_bps, 1);
-    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 2);
+    assert(keel_obs_flight_classify(hb.since, hb.active, 6000000, 1000000, (uintptr_t)&pressure) == 2);
     atomic_store(&pressure.cpu_some_bps, 2499);
-    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 2);
+    assert(keel_obs_flight_classify(hb.since, hb.active, 6000000, 1000000, (uintptr_t)&pressure) == 2);
     atomic_store(&pressure.cpu_some_bps, 2500);
-    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 3);
+    assert(keel_obs_flight_classify(hb.since, hb.active, 6000000, 1000000, (uintptr_t)&pressure) == 3);
     atomic_store(&pressure.cpu_some_bps, 0);
     atomic_store(&pressure.cpu_full_bps, 2500);
-    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 3);
+    assert(keel_obs_flight_classify(hb.since, hb.active, 6000000, 1000000, (uintptr_t)&pressure) == 3);
+}
+
+static void test_boot_contract_policy(void) {
+    keel_boot_contract_header_v1_t boot;
+    keel_obs_populate_boot_contract_v1(&boot, 0, KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT,
+                                       0, 0, 1024, 1, 0, 0, 0, 512);
+    const uint32_t flags = KEEL_BOOT_FLAG_DEGRADED_OPT_O0 | KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION |
+                           KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE;
+    assert(boot.boot_flags == flags);
+    assert(keel_obs_flight_boot_flags(2, true, -1, 0, 150, 100, 5, 64, 65) ==
+           (KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE | KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION));
+    assert(keel_obs_flight_boot_flags(2, true, -1, 0, INT64_MAX, INT64_MAX, 2, 0, 0) == 0);
 }
 
 static void* close_secondary(void* handle) {
@@ -145,7 +157,8 @@ static void* remove_mutex_edges(void* arg) {
 }
 
 static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
-    const unsigned char locks[2] = {0};
+    // Exercise two owners in the same hash bucket.
+    _Alignas(16) const unsigned char locks[2] = {0};
     atomic_flag* guards[] = {&flight_fatal_busy, &flight_process_fatal_busy};
     const keel_flight_mutex_action_t actions[] = {KEEL_FLIGHT_MUTEX_RETIRE, KEEL_FLIGHT_MUTEX_RELEASE};
     for (unsigned guard = 0; guard < 2; ++guard) {
@@ -223,6 +236,7 @@ static void test_process_recorder(const char* dir, const char* path) {
 int main(void) {
     test_wait_recorder_lock();
     test_watchdog_classification();
+    test_boot_contract_policy();
     char dir[] = "/tmp/keel-flight-test.XXXXXX";
     assert(mkdtemp(dir));
     char path[sizeof(dir) + 16];

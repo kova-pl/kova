@@ -7,6 +7,7 @@
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "../../runtime/native/kova_pal_io.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -83,6 +84,14 @@ static keel_attenuation_cap_t push_cap(uint64_t mask) { return keel_cap_push_att
 static int64_t trap_attenuated_closure(void* arg) {
     keel_cap_push_attenuated(*(keel_attenuation_cap_t*)arg); CHECK(keel_cap_current().mask == 0); keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "attenuated closure trap");
     return 0;
+}
+
+static void test_cancel_deadline_pal(void) {
+    keel_cancel_state_t cancel = {0};
+    CHECK(kova_pal_cancel_deadline(NULL) == 0);
+    CHECK(kova_pal_cancel_deadline(&cancel) == 0);
+    cancel.deadline_ns = -1; CHECK(kova_pal_cancel_deadline(&cancel) == 0);
+    cancel.deadline_ns = INT64_MAX; CHECK(kova_pal_cancel_deadline(&cancel) == INT64_MAX);
 }
 
 static void test_attenuation_cap(void) {
@@ -352,6 +361,29 @@ static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
 static void async_watch_cb(void* ctx, keel_io_err_t status) {
     async_watch_t* watch = ctx; watch->completed_at = keel_monotonic_now_ns(); watch->result = status;
     atomic_fetch_add_explicit(&watch->calls, 1, memory_order_relaxed); signal_post(&watch->done);
+}
+typedef struct {
+    keel_reactor_t* reactor;
+    intptr_t fd;
+    test_signal_t done;
+} readiness_close_t;
+static void readiness_close_cb(void* ctx, keel_io_err_t status) {
+    readiness_close_t* close = ctx;
+    CHECK(status == KEEL_IO_OK);
+    CHECK(keel_reactor_close_fd(close->reactor, close->fd) == KEEL_IO_OK);
+    signal_post(&close->done);
+}
+static void test_reactor_close_from_readiness_callback(void) {
+    keel_reactor_t* reactor = keel_reactor_create();
+    CHECK(reactor);
+    io_pair_t pair = make_io_pair();
+    readiness_close_t close = {.reactor = reactor, .fd = pair.reader};
+    CHECK(keel_reactor_watch_fd_async(reactor, close.fd, KEEL_REACTOR_READ, 0,
+                                     readiness_close_cb, &close) == KEEL_IO_OK);
+    write_payload(pair.writer, reactor_payload);
+    CHECK(signal_take(&close.done, 2 * SECOND_NS));
+    CHECK(close_watched_fd(reactor, pair.writer));
+    keel_reactor_destroy(reactor);
 }
 typedef struct { test_signal_t* older_done; _Atomic bool saw_older; _Atomic int calls; keel_io_err_t result; } ordered_close_t;
 static void ordered_close_cb(void* ctx, keel_io_err_t status) {
@@ -1080,6 +1112,7 @@ static void test_osfs_failed_write_cleans_up(void) {
 #endif
 
 int main(void) {
+    test_cancel_deadline_pal();
     CHECK(keel_os_mutex_init(&signal_mutex) && keel_os_cond_init(&signal_changed));
     test_attenuation_cap(); test_hierarchical_budget();
     test_linear_io_native(); test_linear_io_simulated(); test_linear_io_await_cancellation(); test_linear_io_backpressure();
@@ -1089,6 +1122,7 @@ int main(void) {
     test_read_interleaving(false); test_read_interleaving(true);
     test_socket_reactor(1); test_socket_reactor(4); test_udp_reactor();
     test_reactor_deadlines_and_cancel(); test_reactor_watch_rehash_stress(); test_reactor_async_watch(); test_reactor_close_wake_order();
+    test_reactor_close_from_readiness_callback();
     keel_reactor_t* standalone = keel_reactor_create();
     keel_reactor_t* reactors[] = {standalone, keel_default_reactor()};
     for (size_t i = 0; i < ARRAY_COUNT(reactors); ++i) {

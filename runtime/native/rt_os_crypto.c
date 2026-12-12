@@ -180,10 +180,6 @@ int32_t kova_pal_signal_read(intptr_t reader) {
     return n == 1 ? byte : n == 0 ? KEEL_OS_CLOSED : KEEL_OS_ERROR;
 }
 
-uint64_t kova_pal_cancel_deadline(const keel_cancel_state_t* cancel) {
-    return cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
-}
-
 void kova_pal_crypto_wipe(uint8_t* bytes, size_t len) {
     volatile uint8_t* p = bytes;
     while (len > 0) {
