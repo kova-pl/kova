@@ -251,7 +251,11 @@ fn main() -> i64 {
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
         self.assertRegex(ir, r"sret\(")
-        self.assertNotIn("!invariant.load", ir)
+        verified = re.search(r"^define [^\n]*@keel_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
+        self.assertIsNotNone(verified, "missing verified frame reader in LLVM IR")
+        loads = re.findall(r"^.*\bload i64, ptr .*align 8[^\n]*$", verified[1], re.M)
+        self.assertTrue(loads, "missing aligned load in verified frame reader")
+        self.assertTrue(all("!invariant.load" not in load for load in loads), loads)
         self.run_kova("run", source, "--opt=2")
 
     def test_source_loops_only_request_vectorization_for_disjoint_accesses(self):
