@@ -37,6 +37,9 @@ state again. Owned inputs drop automatically.
 - `from_values[T](values: []T)` mirrors the legacy spelling.
 - `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` reverses the moved vector in place and pops in source order.
 - `range(start, end) -> RangeIter` yields an ascending half-open `i64` range.
+- `std.iter.IntRange` also implements Iterator. Its cursor is inline. Use
+  `source.take(n)` and `source.skip(n)` for the fallible IntIter adapters
+  so they can coexist with generic `take` and `skip`.
 
 Keep borrowed slices alive until traversal ends.
 
