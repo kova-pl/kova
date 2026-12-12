@@ -75,6 +75,8 @@ int64_t keel_tls_send_buffer(int64_t handle, int64_t buffer, uint64_t deadline_n
 int64_t keel_tls_recv_buffer(int64_t handle, int64_t buffer, uint64_t deadline_ns);
 /* Send close_notify when possible and always release the owned socket. */
 int32_t keel_tls_close(int64_t handle, uint64_t deadline_ns);
+/* Exchange close_notify within the deadline and always release the socket. */
+int32_t keel_tls_close_graceful(int64_t handle, uint64_t deadline_ns);
 
 #ifdef __cplusplus
 }

@@ -1198,7 +1198,7 @@ int64_t keel_tls_recv_buffer(int64_t handle, int64_t buffer, uint64_t deadline) 
     return count;
 }
 
-int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
+static int32_t tls_close(int64_t handle, uint64_t deadline, bool wait_for_peer) {
     if (handle <= 0) return KEEL_TLS_IO_FAILED;
     tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
     keel_tls_status_t status = KEEL_TLS_OK;
@@ -1207,9 +1207,8 @@ int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
         if (status != KEEL_TLS_OK) break;
         TLS_CALL(ERR_clear_error)();
         int result = TLS_CALL(SSL_shutdown)(stream->ssl);
-        /* Zero means our close_notify was sent. The peer need not send one
-         * back before we release the owned socket. */
-        if (result >= 0) break;
+        if (result == 1 || (result == 0 && !wait_for_peer)) break;
+        if (result == 0) continue; /* close_notify sent. Drive the receive phase. */
         status = tls_wait(stream, TLS_CALL(SSL_get_error)(stream->ssl, result), deadline);
         if (status != KEEL_TLS_OK) break;
     }
@@ -1219,4 +1218,12 @@ int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
     free(stream);
     TLS_CALL(ERR_clear_error)();
     return status;
+}
+
+int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
+    return tls_close(handle, deadline, false);
+}
+
+int32_t keel_tls_close_graceful(int64_t handle, uint64_t deadline) {
+    return tls_close(handle, deadline, true);
 }

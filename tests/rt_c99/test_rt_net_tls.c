@@ -986,6 +986,48 @@ static void test_tls_timeout(void) {
 
 typedef struct {
     int64_t listener;
+    bool reply;
+    keel_completion_t client_closed;
+} tls_shutdown_case_t;
+
+static void serve_tls_shutdown(void* arg) {
+    tls_shutdown_case_t* test = arg;
+    const int64_t fd = SOCKET_AT(0, keel_tcp_accept(test->listener));
+    const uint64_t until = deadline();
+    const int64_t tls = TLS_AT(0, keel_tls_accept_fd(fd, fixture[LEAF], fixture[LEAF_KEY], until));
+    CHECK(0, write_tls(tls, "x", 1, until));
+    char byte;
+    CHECK(0, keel_tls_read(tls, &byte, 1, until) == 0);
+    if (test->reply) {
+        CHECK(0, keel_reactor_sleep_ns(keel_default_reactor(), UINT64_C(20000000), NULL) == KEEL_IO_OK);
+        CHECK(0, keel_tls_close(tls, until) == KEEL_TLS_OK);
+    } else {
+        CHECK(0, keel_completion_wait(&test->client_closed, NULL, (int64_t)until) == KEEL_WAIT_OK);
+        CHECK(0, keel_tls_close(tls, 1) == KEEL_TLS_TIMED_OUT);
+    }
+}
+
+static void test_tls_shutdown(bool reply) {
+    tls_shutdown_case_t test = {
+        .listener = SOCKET_AT(0, keel_tcp_listen_addr("127.0.0.1", 0)),
+        .reply = reply,
+    };
+    keel_completion_init(&test.client_closed);
+    const keel_os_thread_t peer = start_thread(serve_tls_shutdown, &test);
+    const int64_t fd = SOCKET_AT(0, keel_tcp_connect_addr("127.0.0.1", keel_net_local_port(test.listener)));
+    const uint64_t until = deadline();
+    const int64_t tls = TLS_AT(0, keel_tls_connect_fd(fd, "localhost", fixture[CA], until));
+    char byte;
+    CHECK(0, keel_tls_read(tls, &byte, 1, until) == 1 && byte == 'x');
+    const uint64_t close_deadline = reply ? until : keel_monotonic_now_ns() + UINT64_C(100000000);
+    CHECK(0, keel_tls_close_graceful(tls, close_deadline) == (reply ? KEEL_TLS_OK : KEEL_TLS_TIMED_OUT));
+    keel_completion_complete(&test.client_closed);
+    keel_os_thread_join(peer);
+    keel_tcp_close(test.listener);
+}
+
+typedef struct {
+    int64_t listener;
     bool tickets_first;
     keel_completion_t send_first;
     keel_completion_t first_sent;
@@ -1123,6 +1165,8 @@ static void test_tls(void) {
     test_tls_case("127.0.0.1", fixture[CA], true);
     test_tls_keep_alive_buffer(false);
     test_tls_keep_alive_buffer(true);
+    test_tls_shutdown(true);
+    test_tls_shutdown(false);
     test_tls_case("localhost", NULL, false);
     test_tls_case("wrong.localhost", fixture[CA], false);
 
