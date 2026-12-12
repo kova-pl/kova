@@ -727,93 +727,7 @@ int32_t keel_process_run(const char* const argv[], size_t max_bytes, uint64_t ti
     return keel_process_run_at(argv, NULL, max_bytes, timeout_ns, cancel, output);
 }
 
-typedef struct {
-    int64_t argc;
-    char** argv;
-    keel_process_output_t output;
-} process_capture_t;
-
-static process_capture_t* capture_from_handle(int64_t handle) {
-    return (process_capture_t*)(intptr_t)handle;
-}
-
-int64_t keel_process_capture_create(int64_t argc) {
-    if (argc <= 0 || (uint64_t)argc >= SIZE_MAX / sizeof(char*)) return 0;
-    process_capture_t* capture = calloc(1, sizeof(*capture));
-    if (!capture) return 0;
-    capture->argc = argc;
-    capture->argv = calloc((size_t)argc + 1, sizeof(*capture->argv));
-    if (!capture->argv) {
-        free(capture);
-        return 0;
-    }
-    return (int64_t)(intptr_t)capture;
-}
-
-int32_t keel_process_capture_arg(int64_t handle, int64_t index, const char* arg, int64_t length) {
-    process_capture_t* capture = capture_from_handle(handle);
-    if (!capture || index < 0 || index >= capture->argc || !arg || length < 0 ||
-        (uint64_t)length >= SIZE_MAX || memchr(arg, '\0', (size_t)length)) return KEEL_OS_INVALID;
-    char* copy = malloc((size_t)length + 1);
-    if (!copy) return KEEL_OS_ERROR;
-    memcpy(copy, arg, (size_t)length);
-    copy[length] = '\0';
-    free(capture->argv[index]);
-    capture->argv[index] = copy;
-    return 0;
-}
-
-int32_t keel_process_capture_run(int64_t handle, int64_t max_bytes, int64_t timeout_ns) {
-    process_capture_t* capture = capture_from_handle(handle);
-    if (!capture || max_bytes < 0 || (uint64_t)max_bytes > SIZE_MAX || timeout_ns < 0)
-        return KEEL_OS_INVALID;
-    for (int64_t i = 0; i < capture->argc; ++i) {
-        if (!capture->argv[i]) return KEEL_OS_INVALID;
-    }
-    keel_process_output_destroy(&capture->output);
-    return keel_process_run((const char* const*)capture->argv, (size_t)max_bytes, (uint64_t)timeout_ns,
-                            keel_cancel_current(), &capture->output);
-}
-
-static keel_process_bytes_t* capture_stream(int64_t handle, int32_t stream) {
-    process_capture_t* capture = capture_from_handle(handle);
-    return stream == 0 ? &capture->output.stdout_bytes : &capture->output.stderr_bytes;
-}
-
-int64_t keel_process_capture_length(int64_t handle, int32_t stream) {
-    return (int64_t)capture_stream(handle, stream)->len;
-}
-
-int64_t keel_process_capture_copy(int64_t handle, int32_t stream, int64_t buffer) {
-    keel_process_bytes_t* bytes = capture_stream(handle, stream);
-    if ((uint64_t)keel_bytes_capacity(buffer) < bytes->len) return KEEL_OS_INVALID;
-    if (bytes->len) memcpy(keel_bytes_data(buffer), bytes->data, bytes->len);
-    keel_bytes_commit(buffer, (int64_t)bytes->len);
-    return (int64_t)bytes->len;
-}
-
-int64_t keel_process_capture_exit_code(int64_t handle) { return capture_from_handle(handle)->output.exit_code; }
-int32_t keel_process_capture_signal(int64_t handle) { return capture_from_handle(handle)->output.signal_num; }
-int32_t keel_process_capture_timed_out(int64_t handle) { return capture_from_handle(handle)->output.timed_out; }
-
-void keel_process_capture_destroy(int64_t handle) {
-    process_capture_t* capture = capture_from_handle(handle);
-    if (!capture) return;
-    for (int64_t i = 0; i < capture->argc; ++i) free(capture->argv[i]);
-    free(capture->argv);
-    keel_process_output_destroy(&capture->output);
-    free(capture);
-}
-
-static uint8_t* crypto_buffer(int64_t handle) { return (uint8_t*)keel_bytes_data(handle); }
-static size_t crypto_size(int64_t handle) { return (size_t)keel_bytes_len(handle); }
-
-static int32_t crypto_commit(int64_t out, int32_t status, size_t size) {
-    if (status == 0) keel_bytes_commit(out, (int64_t)size);
-    return status;
-}
-
-static void crypto_wipe(uint8_t* bytes, size_t len) {
+void kova_pal_crypto_wipe(uint8_t* bytes, size_t len) {
     volatile uint8_t* p = bytes;
     while (len > 0) {
         *p++ = 0;
@@ -869,19 +783,6 @@ int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
     return 0;
 
 fail:
-    crypto_wipe(out, len);
+    kova_pal_crypto_wipe(out, len);
     return KEEL_CRYPTO_SYSTEM;
-}
-
-void keel_crypto_wipe_buffer(int64_t out) {
-    if (!out) return;
-    crypto_wipe(crypto_buffer(out), crypto_size(out));
-    keel_bytes_commit(out, 0);
-}
-
-int32_t keel_crypto_random_buffer(int64_t out) {
-    if (!out) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    size_t count = (size_t)keel_bytes_capacity(out);
-    return crypto_commit(out, keel_crypto_random_bytes(crypto_buffer(out), count), count);
 }
