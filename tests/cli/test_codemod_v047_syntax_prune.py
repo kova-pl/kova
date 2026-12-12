@@ -86,19 +86,22 @@ fn f(a: *mut T, b: *const T, c: *T) {
     def test_skip_and_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            good = root / 'ok.kova'
+            good = root / 'obs_runtime_contract_negotiate.kova'
             negative = root / 'sample_neg_case.kova'
             fail = root / 'sample_fail_case.kova'
+            fixture = root / 'compile_fail' / 'input.kova'
+            fixture.parent.mkdir()
             ignored = root / 'ignored.kova'
             good.write_text('let xs: String = value\nlet n = xs.len\n')
             negative.write_text('xs.len\n')
             fail.write_text('xs.len\n')
+            fixture.write_text('extern "c" fn fail()\n')
             ignored.write_text('// codemod-ignore\nxs.len\n')
             check = self.run_cli('--check', '--paths', root, '--json')
             self.assertEqual(check.returncode, 1, check.stderr)
             result = json.loads(check.stdout)
             self.assertEqual(1, result['counts']['len_property']['edit'])
-            self.assertEqual(3, sum('skipped' in f for f in result['files']))
+            self.assertEqual(4, sum('skipped' in f for f in result['files']))
             audit = self.run_cli('--report-audit', '--paths', root, '--json')
             self.assertEqual(audit.returncode, 0)
             self.assertEqual('let xs: String = value\nlet n = xs.len\n', good.read_text())
@@ -107,6 +110,7 @@ fn f(a: *mut T, b: *const T, c: *T) {
             self.assertEqual('let xs: String = value\nlet n = xs.len()\n', good.read_text())
             self.assertEqual('xs.len\n', negative.read_text())
             self.assertEqual('xs.len\n', fail.read_text())
+            self.assertEqual('extern "c" fn fail()\n', fixture.read_text())
             self.assertEqual('// codemod-ignore\nxs.len\n', ignored.read_text())
             self.assertEqual(0, self.run_cli('--check', '--paths', root).returncode)
 

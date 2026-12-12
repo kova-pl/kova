@@ -359,6 +359,16 @@ def paths_for(roots):
     return sorted(paths, key=lambda p: str(p))
 
 
+def is_negative_fixture(path):
+    def negative_name(name):
+        return (name in {"neg", "negative", "compile_fail"}
+                or name.startswith(("neg_", "negative_"))
+                or "_neg_" in name or "_fail_" in name
+                or name.endswith(("_neg", "_negative", "_fail")))
+
+    return negative_name(path.stem.lower()) or any(negative_name(part.lower()) for part in path.parent.parts)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -375,7 +385,7 @@ def main(argv=None):
         paths = paths_for(args.paths)
         for path in paths:
             record = {'path': str(path), 'issues': []}
-            if 'neg' in path.name.lower() or '_fail' in path.name.lower():
+            if is_negative_fixture(path):
                 record['skipped'] = 'negative diagnostic filename'
             else:
                 try:
