@@ -3,6 +3,7 @@
 package std.task
 
 import local
+import std.time.{Deadline}
 
 import std.collections.{Vec}
 import std.internal.opaque.{OpaqueHandle}
@@ -44,6 +45,8 @@ pub fn is_canceled() -> bool { return is_cancelled() }
 pub enum SpawnErr {
     Overloaded,
     ShuttingDown,
+    TimedOut,
+    Canceled,
     Other,
 }
 
@@ -78,6 +81,8 @@ fn spawn_result(status: i64) -> Result[void, SpawnErr] {
         0 => Ok(void),
         1 => Err(SpawnErr.Overloaded),
         2 => Err(SpawnErr.ShuttingDown),
+        3 => Err(SpawnErr.TimedOut),
+        4 => Err(SpawnErr.Canceled),
         _ => Err(SpawnErr.Other),
     }
 }
@@ -180,16 +185,13 @@ pub struct TaskScope {
 }
 
 impl TaskScope {
-    // The manager must outlive this scope. Zero leaves the deadline unset
-    // unless the creating task has an inherited deadline.
-    pub fn new(mgr: TaskMgr, deadline_ns: i64) -> TaskScope {
-        let handle = unsafe { keel_vthread_scope_create(mgr.handle, deadline_ns) }
+    // The manager must outlive this scope. Deadline.none() still inherits
+    // the parent deadline. The runtime chooses the earlier bound.
+    pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
+        let handle = unsafe { keel_vthread_scope_create(mgr.handle, limit.as_ns()) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
     }
-
-    @doc(hidden)
-    pub fn create(mgr: TaskMgr, deadline_ns: i64) -> TaskScope { return TaskScope.new(mgr, deadline_ns) }
 
     pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")
@@ -210,7 +212,9 @@ impl TaskScope {
     pub fn join(self) -> Result[void, SpawnErr] {
         let status = unsafe { keel_vthread_scope_join(self.handle) }
         if status == 0 { return Ok(void) }
-        return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other })
+        if status == -2 { return Err(SpawnErr.TimedOut) }
+        if status == -1 { return Err(SpawnErr.Canceled) }
+        return Err(SpawnErr.Other)
     }
 
     pub fn destroy(self) -> void {
@@ -447,8 +451,8 @@ fn register_scope_cleanup(address: i64) -> void {
 // The manager must be able to run children while the caller joins. Use an
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
-pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    return try with_task_scope[Result[T, SpawnErr]](mgr, deadline_ns, |children| {
+pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
+    return try with_task_scope[Result[T, SpawnErr]](mgr, limit, |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
         children.join() catch error {
             match result { Ok(_) => {}, Err(_) => {} };
@@ -465,7 +469,7 @@ pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) 
     let admission = Vec[Option[SpawnErr]].with_capacity(1)
     defer admission.destroy()
     admission.push(None)
-    scope[void](mgr, 0, |children| {
+    scope[void](mgr, Deadline.none(), |children| {
         for _ in 0..count {
             children.spawn(move || { worker(children) }) catch error {
                 admission.set(0, Some(error))
@@ -477,11 +481,17 @@ pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) 
     return Ok(void)
 }
 
-fn with_task_scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+fn cancellation_error() -> SpawnErr {
+    let inherited = deadline() ?? Deadline.none()
+    return if inherited.expired() { SpawnErr.TimedOut } else { SpawnErr.Canceled }
+}
+
+fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
+    if is_cancelled() { return Err(cancellation_error()) }
+    if limit.expired() { return Err(SpawnErr.TimedOut) }
     let guard = __alloc_state(sizeof[ScopeCleanup]())
     assert_msg(guard != 0, "cannot allocate task scope guard")
-    let handle = unsafe { keel_vthread_scope_create(mgr.handle, deadline_ns) }
+    let handle = unsafe { keel_vthread_scope_create(mgr.handle, limit.as_ns()) }
     if handle == 0 {
         __free_state(guard)
         return Err(SpawnErr.Other)
@@ -593,7 +603,7 @@ fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
     }
     // Branch failure cancels the child scope. Cancellation of the joining
     // task takes precedence over the recorded branch error.
-    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    if is_cancelled() { return Err(cancellation_error()) }
     let batch = unsafe { ptr_load[ParBatch](address, 0) }
     if batch.winner != 0 { return Ok(batch.winner) }
     let Some(error) = join_error else { return Ok(0) }
@@ -617,7 +627,7 @@ fn par_pair[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> 
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
-    return try with_task_scope[Result[i64, SpawnErr]](mgr, 0, |children| {
+    return try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
         try par_spawn[A, E](children, batch, a, if fail_fast { 1 } else { 0 }, first)
         try par_spawn[B, E](children, batch, b, if fail_fast { 2 } else { 0 }, second)
         return par_join(children, batch)
@@ -666,7 +676,7 @@ pub fn par3[A, B, C, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() 
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
-    let winner = try (try with_task_scope[Result[i64, SpawnErr]](mgr, 0, |children| {
+    let winner = try (try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
         try par_spawn[A, E](children, batch, a, 1, first)
         try par_spawn[B, E](children, batch, b, 2, second)
         try par_spawn[C, E](children, batch, c, 3, third)

@@ -58,3 +58,8 @@ class D7Boundaries(unittest.TestCase):
                     'pub fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision '
                     '{ return TrapDecision.IsolateTask }\n}\nfn main() {}', 'E0912')
         self.assertNotIn("ErrorManagerV1", (ROOT / "std/err/err.kova").read_text())
+
+    def test_scope_rejects_raw_ticks(self):
+        self.reject('import std.task.{TaskMgr, TaskScope}\n'
+                    'fn bad(m: TaskMgr) { let s = TaskScope.new(m, 123); s.destroy() }\n'
+                    'fn main() {}', 'Deadline')

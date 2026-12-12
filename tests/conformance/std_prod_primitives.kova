@@ -26,6 +26,7 @@ import std.sync.byte_channel.{
 }
 import std.sync.permit_pool.{HOLD_REASON_PERMIT_EXHAUSTED, PermitErr, PermitPool}
 import std.sync.{Mutex}
+import std.time.{Deadline}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
 
 fn verify_byte_quota_conservation() -> bool {
@@ -135,7 +136,7 @@ fn test_byte_concurrent_fifo() {
     let manager = TaskMgr.isolated(2, 8)
     defer manager.destroy()
     let deadline = monotonic_now_ns() + 5000000000
-    let scope = TaskScope.create(manager, deadline)
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
     defer scope.destroy()
     scope.spawn(move || {
         let mut index: i64 = 0
@@ -200,7 +201,7 @@ fn verify_permit_concurrent_release() {
     let manager = TaskMgr.isolated(4, 64)
     defer manager.destroy()
     let deadline = monotonic_now_ns() + 5000000000
-    let scope = TaskScope.create(manager, deadline)
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
     defer scope.destroy()
     let held = pool.try_acquire(4)
     let initial = held catch { assert(false); return }
@@ -428,7 +429,7 @@ fn test_retry_budget_fanout() {
     defer manager.destroy()
     let successes = Mutex[i64].create(0)
     defer successes.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     let mut index: u64 = 0
     while index < 16 {
@@ -463,7 +464,7 @@ fn test_byte_cancel_wait() {
     channel.try_send(1, 42) catch { assert(false); return }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
 
     scope.spawn(move || {
@@ -474,7 +475,7 @@ fn test_byte_cancel_wait() {
     }) catch { assert(false); return }
     manager.spawn(move || { scope.cancel() }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert(scope.join() == Err(SpawnErr.ShuttingDown))
+    assert(scope.join() == Err(SpawnErr.Canceled))
     assert_eq(channel.snapshot().reserved_bytes, 0)
     assert_eq(channel.try_recv() catch { assert(false); return }, 42)
     let reservation = channel.reserve(1) catch { assert(false); return }
@@ -530,7 +531,7 @@ fn verify_byte_reservation_head_retirement(cancel_head: bool) {
     channel.try_send(9, 9) catch { assert(false); return }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
     let deadline = monotonic_now_ns() + 5000000000
     scope.spawn(move || {
@@ -553,7 +554,7 @@ fn verify_byte_reservation_head_retirement(cancel_head: bool) {
         if cancel_head { scope.cancel() }
     }) catch { assert(false); return }
     assert(manager.join(deadline))
-    assert(scope.join() == if cancel_head { Err(SpawnErr.ShuttingDown) } else { Ok(void) })
+    assert(scope.join() == if cancel_head { Err(SpawnErr.Canceled) } else { Ok(void) })
     assert_eq(channel.snapshot().live_reservations, 0)
 }
 
@@ -563,7 +564,7 @@ fn test_permit_wake_before_park_and_shutdown() {
     defer pool.destroy()
     let manager = TaskMgr.local(0)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
     let held = pool.try_acquire(2)
     let initial = held catch { assert(false); return }
@@ -584,7 +585,7 @@ fn test_permit_wake_before_park_and_shutdown() {
 
     let held_again = pool.try_acquire(2)
     let initial_again = held_again catch { assert(false); return }
-    let canceled_scope = TaskScope.create(manager, 0)
+    let canceled_scope = TaskScope.new(manager, Deadline.none())
     defer canceled_scope.destroy()
     canceled_scope.spawn(move || {
         let acquired = pool.acquire(1)
@@ -597,7 +598,7 @@ fn test_permit_wake_before_park_and_shutdown() {
     }) catch { assert(false); return }
     manager.spawn(move || { pool.close() }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert(canceled_scope.join() == Err(SpawnErr.ShuttingDown))
+    assert(canceled_scope.join() == Err(SpawnErr.Canceled))
     assert_eq(pool.snapshot().canceled, 1)
     let final_release = pool.release(initial_again, 0)
     let _ = final_release catch { assert(false); return }

@@ -18,7 +18,7 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 PROGRAM = """\
 import std.collections.{Vec}
-import std.time.{MonoInstant}
+import std.time.{Deadline, MonoInstant}
 import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
 import std.mem.frozen_version_slot.{FrozenVersionSlot}
 import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
@@ -118,11 +118,11 @@ fn main() -> i64 {
     primary.push(42)
     assert_eq(primary.len(), 1)
     assert_eq(legacy.len(), 0)
-    let ambient: Option[i64] = deadline()
+    let ambient: Option[Deadline] = deadline()
     assert(ambient == None)
     let manager = TaskMgr.new(1)
     defer manager.destroy()
-    let scope = TaskScope.new(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
     let joined: Result[void, SpawnErr] = scope.join()
     joined catch { return 1 }

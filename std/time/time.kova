@@ -31,6 +31,44 @@ pub fn unix_now_ms() -> i64 {
     return now.seconds * 1000 + now.micros / 1000
 }
 
+// Absolute monotonic deadline. Zero is reserved for an unbounded wait.
+// Compute once at the API boundary and pass unchanged through retries.
+@repr(.transparent)
+pub struct Deadline {
+    ticks: i64,
+}
+
+impl Deadline {
+    @no_alloc
+    @no_suspend
+    pub fn none() -> Deadline { return Deadline { ticks: 0 } }
+
+    @no_alloc
+    @no_suspend
+    pub fn at_ns(ticks: i64) -> Deadline {
+        return Deadline { ticks: if ticks < 0 { 1 } else { ticks } }
+    }
+
+    pub fn at(instant: Instant) -> Deadline {
+        return Deadline { ticks: if instant.ticks == 0 { 1 } else { instant.ticks } }
+    }
+
+    pub fn after(duration: Duration) -> Deadline {
+        let now = unsafe { keel_monotonic_now_ns() }
+        let delta = duration.as_ns()
+        return Deadline { ticks: if delta <= 0 { now } else { now.saturating_add(delta) } }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_ns(self) -> i64 { return self.ticks }
+
+    @no_suspend
+    pub fn expired(self) -> bool {
+        return self.ticks != 0 && unsafe { keel_monotonic_now_ns() } >= self.ticks
+    }
+}
+
 // An instant can only be obtained from the monotonic clock or arithmetic on
 // another instant. Its origin is unrelated to the Unix epoch.
 pub struct Instant {

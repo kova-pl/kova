@@ -3,7 +3,7 @@ import std.obs.{Logger, LogFields, LogLevel, with_log_fields}
 import std.sync.{Completion}
 import std.obs.trace.{trace_id}
 import std.task.{Local, LocalValue, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope, with_cancel_shield}
-import std.time.{MonoInstant}
+import std.time.{Deadline, MonoInstant}
 import std.text.{contains}
 
 fn early_return(slot: Local[i64]) -> i64 {
@@ -59,7 +59,7 @@ fn parallel() -> void {
     assert_msg(!is_cancelled(), "root starts live")
 
     let result = slot.with("a long immutable request identifier", || {
-        return scope[void](mgr, builtin.bitcast[i64](limit), |children| {
+        return scope[void](mgr, Deadline.at_ns(builtin.bitcast[i64](limit)), |children| {
             assert_msg(children.spawn(move || {
                 assert_msg(slot.get_or("") == "a long immutable request identifier", "first child snapshot")
                 slot.with("first child's private binding", || {
@@ -73,7 +73,7 @@ fn parallel() -> void {
             assert_msg(children.spawn(move || {
                 assert_msg(ready.wait().is_ok(), "first child ready")
                 assert_msg(slot.get_or("") == "a long immutable request identifier", "sibling snapshot")
-                assert_msg((deadline() ?? 0) == limit, "scope deadline inherited")
+                assert_msg((deadline() ?? Deadline.none()).as_ns() == limit, "scope deadline inherited")
                 assert_msg(!is_cancelled(), "sibling starts live")
                 cancel_current()
                 assert_msg(is_cancelled(), "sibling observes its cancellation")
@@ -145,10 +145,10 @@ fn deferred_scope_cancellation() -> void {
     defer deferred.destroy()
     let limit = MonoInstant.now().mono_ns + 10000000000
 
-    let result = scope[void](scoped, builtin.bitcast[i64](limit), |children| {
+    let result = scope[void](scoped, Deadline.at_ns(builtin.bitcast[i64](limit)), |children| {
         assert_msg(children.spawn(move || {
             assert_msg(deferred.spawn(move || {
-                assert_msg((deadline() ?? 0) == limit, "the exited scope's deadline is still available")
+                assert_msg((deadline() ?? Deadline.none()).as_ns() == limit, "the exited scope's deadline is still available")
                 assert_msg(is_cancelled(), "the child observes cancellation on scope destruction")
             }).is_ok(), "deferred child admitted")
         }).is_ok(), "scoped child admitted")
@@ -165,7 +165,7 @@ fn poll_scope_deadline() -> void {
     defer finished.destroy()
     let limit = MonoInstant.now().mono_ns + 500000000
 
-    let result = scope[void](mgr, builtin.bitcast[i64](limit), |children| {
+    let result = scope[void](mgr, Deadline.at_ns(builtin.bitcast[i64](limit)), |children| {
         assert_msg(children.spawn(move || {
             defer finished.complete()
             while !is_cancelled() && MonoInstant.now().mono_ns < limit + 500000000 {}
