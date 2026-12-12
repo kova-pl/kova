@@ -223,6 +223,10 @@ int32_t keel_process_capture_run(int64_t handle, int64_t max_bytes, int64_t time
     (void)handle; (void)max_bytes; (void)timeout;
     return KEEL_OS_INVALID;
 }
+int32_t keel_process_capture_run_with(int64_t handle, int64_t options, int64_t max_bytes, int64_t timeout) {
+    (void)options;
+    return keel_process_capture_run(handle, max_bytes, timeout);
+}
 int64_t keel_process_capture_length(int64_t handle, int32_t stream) {
     (void)handle; (void)stream;
     return KEEL_OS_INVALID;

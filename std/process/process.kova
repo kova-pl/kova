@@ -13,7 +13,7 @@ extern "C" fn keel_os_pid() -> i64
 
 extern "C" fn keel_process_capture_create(argc: i64) -> i64
 extern "C" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
-extern "C" fn keel_process_capture_run(handle: i64, max_bytes: i64, timeout_ns: i64) -> i32
+extern "C" fn keel_process_capture_run_with(handle: i64, options: i64, max_bytes: i64, timeout_ns: i64) -> i32
 extern "C" fn keel_process_capture_length(handle: i64, stream: i32) -> i64
 extern "C" fn keel_process_capture_copy(handle: i64, stream: i32, buffer: i64) -> i64
 extern "C" fn keel_process_capture_exit_code(handle: i64) -> i64
@@ -90,8 +90,8 @@ fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> R
     return Ok(bytes)
 }
 
-fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
-    let status = unsafe { keel_process_capture_run(handle.raw(), max_bytes, timeout_ns) }
+fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], options: i64, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
+    let status = unsafe { keel_process_capture_run_with(handle.raw(), options, max_bytes, timeout_ns) }
     if status != 0 {
         return Err(process_status_error(builtin.to[i64](status)))
     }
@@ -111,7 +111,7 @@ fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, time
     })
 }
 
-fn run_process(program: String, arguments: []String, max_output_bytes: i64,
+fn run_process(program: String, arguments: []String, directory: Option[String], env: []String, max_output_bytes: i64,
     timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
     if program == "" {
         return Err(ProcessErr.EmptyProgram)
@@ -128,7 +128,20 @@ fn run_process(program: String, arguments: []String, max_output_bytes: i64,
         try process_set_arg(handle, index + 1, arguments[index])
         index += 1
     }
-    return process_capture(handle, max_output_bytes, timeout_ns)
+    if directory == None && env.len() == 0 {
+        return process_capture(handle, 0, max_output_bytes, timeout_ns)
+    }
+    if directory == Some("") { return Err(ProcessErr.InvalidArgument) }
+    let config = unsafe { keel_process_capture_create(env.len() + 1) }
+    if config == 0 { return Err(ProcessErr.System) }
+    defer { unsafe { keel_process_capture_destroy(config) } }
+    let options = OpaqueHandle[ProcessCaptureTag].from_raw(config)
+    try process_set_arg(options, 0, directory ?? "")
+    for i in 0..env.len() {
+        if env[i] == "" { return Err(ProcessErr.InvalidArgument) }
+        try process_set_arg(options, i + 1, env[i])
+    }
+    return process_capture(handle, config, max_output_bytes, timeout_ns)
 }
 
 pub struct CmdOutput {
@@ -202,6 +215,8 @@ fn shell_quote(value: String) -> String {
 pub struct Cmd {
     program: String,
     argv: Vec[String],
+    directory: Option[String],
+    overrides: Vec[String],
     timeout: i64,
     max_bytes: i64,
 }
@@ -214,6 +229,8 @@ impl Cmd {
         return Ok(Cmd {
             program: program,
             argv: Vec[String].new(),
+            directory: None,
+            overrides: Vec[String].new(),
             timeout: 0,
             max_bytes: default_max_output(),
         })
@@ -228,6 +245,25 @@ impl Cmd {
     pub fn args(move self, values: Vec[String]) -> Cmd {
         let mut cmd = move self
         for index in 0..values.len() { cmd.argv.push(values[index]) }
+        return cmd
+    }
+
+    /// Set the child working directory. The parent is never changed.
+    pub fn cwd(move self, path: String) -> Cmd {
+        let mut cmd = move self
+        cmd.directory = Some(path)
+        return cmd
+    }
+
+    /// Override an inherited variable. The last assignment wins. An empty
+    /// entry records an invalid key for output/status to reject before spawn.
+    pub fn env(move self, key: String, value: String) -> Cmd {
+        let mut cmd = move self
+        let mut valid = key != ""
+        for byte in key.as_bytes() {
+            if byte == 61 || byte == 0 { valid = false }
+        }
+        cmd.overrides.push(if valid { key + "=" + value } else { "" })
         return cmd
     }
 
@@ -271,8 +307,9 @@ impl Cmd {
 
     // Consumes the argument buffer, so a Cmd must not be reused after running.
     pub fn output(move self) -> Result[CmdOutput, ProcessErr] {
+        defer self.destroy()
         let timeout = try self.timeout_ns()
-        let raw = try run_process(self.program, self.argv.as_slice(), self.max_bytes, timeout)
+        let raw = try run_process(self.program, self.argv.as_slice(), self.directory, self.overrides.as_slice(), self.max_bytes, timeout)
         return Ok(CmdOutput {
             exit_code: raw.exit_code,
             signaled: raw.signaled,
@@ -317,7 +354,9 @@ impl Cmd {
     }
 
     pub fn destroy(move self) -> void {
-        self.argv.destroy()
+        let Cmd { argv: move argv, overrides: move overrides, .. } = move self
+        argv.destroy()
+        overrides.destroy()
     }
 }
 

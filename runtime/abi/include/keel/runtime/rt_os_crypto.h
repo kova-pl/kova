@@ -52,6 +52,8 @@ void keel_process_output_destroy(keel_process_output_t* output);
 /* Keel FFI builder. String slots are copied and reject embedded NUL bytes. */
 int64_t keel_process_capture_create(int64_t argc);
 int32_t keel_process_capture_arg(int64_t handle, int64_t index, const char* arg, int64_t length);
+/* options is a second capture containing cwd followed by KEY=value strings. */
+int32_t keel_process_capture_run_with(int64_t handle, int64_t options, int64_t max_bytes, int64_t timeout_ns);
 int32_t keel_process_capture_run(int64_t handle, int64_t max_bytes, int64_t timeout_ns);
 int64_t keel_process_capture_length(int64_t handle, int32_t stream);
 int64_t keel_process_capture_copy(int64_t handle, int32_t stream, int64_t buffer);
