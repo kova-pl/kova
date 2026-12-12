@@ -33,15 +33,7 @@
 #endif
 
 static void keel_hp_set_err(char *buf, size_t cap, const char *msg) {
-    if (!buf || cap == 0) return;
-    if (!msg) {
-        buf[0] = '\0';
-        return;
-    }
-    size_t n = strlen(msg);
-    if (n >= cap) n = cap - 1;
-    memcpy(buf, msg, n);
-    buf[n] = '\0';
+    if (buf && cap) snprintf(buf, cap, "%s", msg ? msg : "");
 }
 
 #if defined(_WIN32)

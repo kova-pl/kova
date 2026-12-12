@@ -217,6 +217,7 @@ def main():
         # must never depend on an ambient checkout or optional x packages.
         for tree in ("std", "core", "runtime"):
             shutil.copytree(ROOT / tree, distribution / tree)
+        # Bundled annotation privileges follow the executable's distribution.
         staged_compiler = stage_distribution_compiler(compiler, distribution)
         consumer = distribution / "consumer"
         consumer.mkdir()

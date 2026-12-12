@@ -28,7 +28,7 @@ The same identity is available as `UNICODE_VERSION` and `DATASET_SHA256`.
 `dataset_sha256()` returns the pinned `unicode16_manifest.json` dataset digest:
 
 ```text
-2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515
+f804e03afd0228dc5ed28d353f7ca3bdf373bcd64bf328d5cfa83ebef333152e
 ```
 
 Downstream consumers such as `kova-script` can compare this value with the

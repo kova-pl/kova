@@ -199,7 +199,6 @@ class AgentStreamTests(unittest.TestCase):
         # canonical distribution, as the shared Stage-1 harness does.
         for tree in ("std", "core", "runtime", "x"):
             shutil.copytree(ROOT / tree, cls.work / tree)
-        compiler = stage_distribution_compiler(cls.compiler, cls.work)
         sources = cls.work / "compiler"
         sources.mkdir()
         cls.env.update(KEEL_SOURCE_ROOT=str(cls.work), KEEL_INSTALLED_ROOT=str(cls.work),
@@ -209,6 +208,12 @@ class AgentStreamTests(unittest.TestCase):
         cls.source = sources / "main.kova"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
+        compiler = stage_distribution_compiler(cls.compiler, cls.work)
+        for directory in (cls.compiler.parent, cls.compiler.parent.parent):
+            response = directory / "keel_backend_libs.rsp"
+            if response.is_file():
+                cls.env.setdefault("KEEL_BACKEND_RSP", str(response))
+                break
         result = subprocess.run(
             [compiler, "build", cls.source, "-o", cls.binary],
             cwd=cls.work, env=cls.env, capture_output=True, timeout=300,

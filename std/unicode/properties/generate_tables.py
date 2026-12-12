@@ -184,18 +184,15 @@ def _property_aliases_for(aliases: object, name: str) -> tuple[str, ...]:
 def _hex_const(name: str, payload: bytes) -> list[str]:
     encoded = payload.hex()
     chunks = [encoded[index : index + HEX_CHUNK] for index in range(0, len(encoded), HEX_CHUNK)]
-    # Bound the intermediate prefixes retained by the comptime evaluator.
-    group_size = 16
-    groups = [chunks[index : index + group_size] for index in range(0, len(chunks), group_size)]
-    lines = [f"const {name}: String = ("]
-    for index, group in enumerate(groups):
-        lines.append("(")
-        for offset, chunk in enumerate(group):
-            suffix = " +" if offset + 1 < len(group) else ""
-            lines.append(f'    "{chunk}"{suffix}')
-        lines.append(") +" if index + 1 < len(groups) else ")")
-    lines.extend([")", ""])
-    return lines
+
+    def concat(parts: list[str]) -> str:
+        # Keep intermediate comptime string allocation bounded as the table grows.
+        if len(parts) <= 4:
+            return " +\n    ".join(f'"{part}"' for part in parts)
+        mid = len(parts) // 2
+        return f"({concat(parts[:mid])}) +\n    ({concat(parts[mid:])})"
+
+    return [f"const {name}: String = (", f"    {concat(chunks or [''])}", ")", ""]
 
 
 def _emit_name_table(

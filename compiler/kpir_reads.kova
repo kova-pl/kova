@@ -1,0 +1,55 @@
+package kova_stage1
+
+import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest}
+import stage1.pir.pir_model.{PirDigest}
+import std.collections.{HashMap, HashSet, Vec}
+
+struct KpirReadCapture {
+    rows: Vec[KpirDeclarationRead],
+    seen: HashSet[String],
+    digests: HashMap[String, PirDigest],
+}
+
+fn kpir_needs_declaration_digest(capture: KpirReadCapture, symbol: String, declaration: String) -> bool {
+    if !capture.seen.insert(symbol + "\n" + declaration) { return false }
+    if let Some(digest) = capture.digests.get(declaration) {
+        capture.rows.push(KpirDeclarationRead { function: symbol, declaration: declaration, digest: digest })
+        return false
+    }
+    return true
+}
+
+fn kpir_save_declaration_digest(capture: KpirReadCapture, symbol: String, declaration: String, value: String) {
+    let digest = kpir_declaration_digest(value) catch { return }
+    let _saved = capture.digests.insert(declaration, digest)
+    capture.rows.push(KpirDeclarationRead { function: symbol, declaration: declaration, digest: digest })
+}
+
+fn kpir_capture_constant(st: CompilerState, entry: i64) {
+    let symbol = st.kpir_read_function
+    if symbol == "" || entry == 0 || ivec_get(entry, 4) != 2 { return }
+    let Some(capture) = st.kpir_read_capture else { return }
+    let pos = ivec_get(entry, 0)
+    let declaration = "const " + package_symbol(package_name(st, pos), token_text(st, pos))
+    if !kpir_needs_declaration_digest(capture, symbol, declaration) { return }
+    // Computing a fingerprint must not create additional read edges.
+    let mut values = st
+    values.kpir_read_function = ""
+    let value = comptime_load(values, ivec_get(entry, 5))
+    kpir_save_declaration_digest(capture, symbol, declaration, comptime_kir_value(values, pos, value.ty, value, 0))
+}
+
+fn kpir_capture_layout(st: CompilerState, root: i64) {
+    let symbol = st.kpir_read_function
+    if symbol == "" || root < first_aggregate_type() { return }
+    let Some(capture) = st.kpir_read_capture else { return }
+    let kind = aggregate_kind(st, root)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return }
+    let declaration = "layout " + aggregate_name(st, root)
+    if !kpir_needs_declaration_digest(capture, symbol, declaration) { return }
+    let mut types_st = st
+    types_st.kpir_read_function = ""
+    let types = ivec_new()
+    collect_layout_types(types_st, sym_index_new(), types, root)
+    kpir_save_declaration_digest(capture, symbol, declaration, target_layout_open(types_st, types).declarations)
+}

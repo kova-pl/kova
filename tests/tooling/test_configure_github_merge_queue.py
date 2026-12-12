@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -29,7 +30,7 @@ def structural_workflow_check(text: str, name: str) -> None:
     if load_yaml_text(text) is not None:
         return
     assert re.search(r"(?m)^name: .+$", text), name
-    trigger = re.search(r"(?m)^'on':$", text)
+    trigger = re.search(r"(?m)^(?:on|'on'|\"on\"):$", text)
     assert trigger, f"{name} has no 'on' block"
     jobs = re.search(r"(?m)^jobs:$", text)
     assert jobs, f"{name} has no jobs block"
@@ -100,6 +101,20 @@ class RulesetPayloadTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_structural_fallback_accepts_trigger_keys_and_rejects_missing_blocks(self):
+        workflow = "name: Test\n{}\n  push:\njobs:\n  test:\n    steps:\n"
+        with patch(__name__ + ".load_yaml_text", return_value=None):
+            for trigger in ("on:", "'on':", '"on":'):
+                with self.subTest(trigger=trigger):
+                    structural_workflow_check(workflow.format(trigger), "test.yml")
+            for broken in (
+                workflow.format("trigger:"),
+                workflow.format("on:").replace("jobs:", "tasks:"),
+                workflow.format("on:").replace("    steps:", "    commands:"),
+            ):
+                with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                    structural_workflow_check(broken, "test.yml")
+
     def test_all_workflows_parse_or_pass_structural_fallback(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             with self.subTest(path=path.name):
@@ -135,7 +150,16 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("  push:\n", text)
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
-        self.assertIn("kova-pl/setup-kova@main", (ROOT / ".github/workflows/ci.yml").read_text())
+        self.assertIn("kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5",
+                      (ROOT / ".github/workflows/ci.yml").read_text())
+
+    def test_governance_gate_triggers_and_pin(self):
+        text = (ROOT / ".github/workflows/governance-gate.yml").read_text()
+        self.assertRegex(text, r"(?m)^  push:\n    branches: \[main\]$")
+        self.assertRegex(text, r"(?m)^  pull_request:$")
+        self.assertRegex(text, r"(?m)^  merge_group:$")
+        self.assertIn("uses: kova-pl/.github/.github/workflows/governance-gate.yml@"
+                      "8ad3fae2ab9018491ec730c426a4e0063c898704 # main", text)
 
     def test_loc_guard_allows_merge_groups_and_skips_drafts_and_deleted_pushes(self):
         path = ROOT / ".github/workflows/cpp-loc-guard.yml"

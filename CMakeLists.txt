@@ -866,9 +866,11 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_stackless_pal.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
+    runtime/native/rt_obs_log_pal.c
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_io.c
+    runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
     runtime/native/kova_pal_tls.c
@@ -1071,6 +1073,10 @@ endif()
 add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
 if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
+    # The portable seed still imports the COFF UDS fallback. Keep its input
+    # upstream of the compiler that produces the native observation object.
+    add_library(keel_seed_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
+    target_include_directories(keel_seed_obs_uds PRIVATE runtime/abi/include)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1708,6 +1714,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             set(_keel_seed_debug_os_inputs "$<TARGET_OBJECTS:keel_seed_debug_os_stubs>")
         endif()
     endif()
+    set(_keel_seed_io_inputs)
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        add_library(keel_seed_io_stubs OBJECT bootstrap/seed_io_stubs.c)
+        target_include_directories(keel_seed_io_stubs PRIVATE runtime/abi/include)
+        set(_keel_seed_io_inputs "$<TARGET_OBJECTS:keel_seed_io_stubs>")
+    endif()
     set(_keel_seed_fs_cache_inputs)
     if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_fs_cache_stubs OBJECT bootstrap/seed_fs_cache_stubs.c)
@@ -1730,6 +1742,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_cancel_inputs}
             ${_keel_seed_net_inputs}
             ${_keel_seed_sched_inputs}
+            ${_keel_seed_io_inputs}
             ${_keel_seed_debug_os_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
@@ -1769,9 +1782,15 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
-        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs}
+        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
         ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(kova-seed-boot PRIVATE bootstrap/seed_flight_compat.c)
+        if(TARGET keel_bootstrap_wait_core)
+            target_sources(keel_bootstrap_wait_core PRIVATE bootstrap/seed_flight_compat.c)
+        endif()
+    endif()
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
     endif()
@@ -1785,7 +1804,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     if(WIN32)
         # COFF bootstrap extracts only the two UDS compatibility functions.
         # The observation VM lives in a separate member used after Stage-1.
-        target_link_libraries(kova-seed-boot PRIVATE keel_rt_obs_stub)
+        target_link_libraries(kova-seed-boot PRIVATE keel_seed_obs_uds)
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
             target_link_options(kova-seed-boot PRIVATE /STACK:8388608)
@@ -1798,8 +1817,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         # gen_backend_rsp.py reads the generated link line. It only needs the
         # linker inputs to exist when Stage-1 itself is already available.
         set_property(TARGET kova-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
-        set(_keel_backend_link_deps keel_llvm_bridge keel_rt keel_rt_obs_stub ${_keel_static_tls_target}
+        set(_keel_backend_link_deps keel_llvm_bridge keel_rt ${_keel_static_tls_target}
             "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_LIST_FILE}")
+        if(TARGET keel_seed_obs_uds)
+            list(APPEND _keel_backend_link_deps keel_seed_obs_uds)
+        endif()
     else()
         set(_keel_backend_link_deps kova-seed-boot)
     endif()
@@ -2269,11 +2291,13 @@ endif()
 # The native toolchain does a final Stage-1 link using the Kova archive. Stage-2/3 and user
 # programs find the same archive beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
-# Native sync and obs export roots compile their imported Kova implementation
-# into kova_rt_core. The freestanding GC pack below has its own export root.
+# Native subsystem export roots compile their imported Kova implementation
+# into kova_rt_core. Observation has a separate native archive.
+set(_keel_obs_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/c_abi_exports.kova")
 file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova")
+list(REMOVE_ITEM _kova_rt_subsystem_candidates "${_keel_obs_exports}")
 # Filesystem exports are linked with the native FS PAL.
 list(FILTER _kova_rt_subsystem_candidates EXCLUDE REGEX "/fs/c_abi_exports\\.kova$")
 set(_kova_rt_subsystem_roots)
@@ -2289,6 +2313,7 @@ if(NOT _keel_fs_early_objects AND NOT KEEL_PREBUILT_RUNTIME_DIR)
 endif()
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
+list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/log_exports.kova")
 # Keep the generated application entry reference in its own archive member.
 list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stackless.kova"
@@ -2308,7 +2333,6 @@ if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
 endif()
-keel_source_path(_kova_rt_entry "${CMAKE_CURRENT_SOURCE_DIR}/runtime/c_abi_exports")
 keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports")
 keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports")
 keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/island")
@@ -2350,6 +2374,40 @@ elseif(APPLE)
         list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
     endif()
 endif()
+# The standalone observation archive needs its Kova objects even when the
+# native core archive comes from the cache.
+set(_keel_obs_roots "${_keel_obs_exports}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(stem IN ITEMS flight_recorder flight_watchdog)
+        list(APPEND _keel_obs_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/${stem}.kova")
+        list(APPEND _keel_flight_objects "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
+    endforeach()
+endif()
+foreach(source IN LISTS _keel_obs_roots)
+    get_filename_component(stem "${source}" NAME_WE)
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
+    set(source_deps ${_kova_rt_sources})
+    set(rewrite)
+    if(KOVA_USE_EXACT_DEPFILE)
+        set(source_deps "${source}" "${_keel_rewrite_depfile}")
+        set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+            ${_kova_rt_source_membership_args} "${object}.d" "${object}")
+    endif()
+    keel_depfile_args("${object}.d")
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${source}"
+            --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+        ${rewrite}
+        DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+            ${_keel_stage1_dll} ${source_deps}
+        ${depfile_keyword}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Compiling native Kova observation object ${stem}"
+        VERBATIM)
+    set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    target_sources(keel_rt_obs_stub PRIVATE "${object}")
+endforeach()
 # Use relative paths and content digests so this stamp survives a checkout
 # move and detects file additions, edits, and removals before using an archive.
 set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.inputs")
@@ -2360,6 +2418,7 @@ if(KOVA_RT_PURE_TYPES)
     string(APPEND _kova_rt_inputs "${_kova_rt_types_cache_option}\n")
 endif()
 string(APPEND _kova_rt_inputs "native-core=kova\n")
+string(APPEND _kova_rt_inputs "native-obs=separate-archive-with-crc\n")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
     file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
@@ -2455,10 +2514,12 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sched_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_io_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_fs_cache_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_debug_os_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_flight_compat.c"
                 ${_keel_seed_context_source}
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py"
@@ -2483,12 +2544,11 @@ if(_kova_rt_cached)
     install(FILES "${_kova_rt_archive}" DESTINATION lib)
 else()
     set(_kova_rt_objects)
-    foreach(piece IN ITEMS "${_kova_rt_entry}" "${_kova_rt_wait_exports}" ${_kova_rt_subsystem_roots})
+    foreach(piece IN ITEMS "${_kova_rt_wait_exports}" ${_kova_rt_subsystem_roots})
         file(RELATIVE_PATH piece_name "${_kova_rt_root}" "${piece}")
         string(REPLACE "/" "_" piece_name "${piece_name}")
         string(REGEX REPLACE "\\.(kova|keel)$" "" piece_name "${piece_name}")
         # Test the native wait hinge at -O0 in single-config Debug builds.
-        # Keep the obs root optimized to discard unused foreign PAL bodies.
         set(runtime_opt --release)
         if(piece_name STREQUAL "sync_wait_core_exports" OR piece_name STREQUAL "sync_c_abi_exports")
             set(runtime_opt ${_kova_rt_sync_opt})
@@ -2535,7 +2595,7 @@ else()
         list(APPEND _kova_rt_objects "${object}")
     endforeach()
     set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-    add_library(kova_rt_core STATIC ${_kova_rt_objects})
+    add_library(kova_rt_core STATIC ${_kova_rt_objects} ${_keel_flight_objects})
     set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
     if(_keel_runtime-core_cache_artifact)
         keel_publish_toolchain_cache(kova_rt_core runtime-core)
@@ -2849,7 +2909,7 @@ add_test(NAME kova_effect_report_cli
 set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c)
+    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
     set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
     target_include_directories(kova_flight_recorder_tests PRIVATE runtime/abi/include runtime/native)
     target_link_libraries(kova_flight_recorder_tests PRIVATE Threads::Threads)
@@ -3732,6 +3792,9 @@ endif()
 foreach(suite IN LISTS _keel_parallel_migrated_l3_suites)
     keel_add_migrated_l3_test(${suite} "${_keel_public_exe}")
 endforeach()
+foreach(suite IN ITEMS obs_agent_stream obs_manifest_gov)
+    add_custom_target(kova_${suite}_tests DEPENDS kova)
+endforeach()
 if(KEEL_SPLIT_SLOW_CTESTS)
     foreach(shard RANGE 1 4)
         keel_add_migrated_l3_shard(lint_check ${shard} 4 58)
@@ -3754,6 +3817,7 @@ if(WIN32 AND KEEL_OBSD_EXECUTABLE)
     add_test(NAME kova_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)
 endif()
 if(UNIX AND KEEL_OBSD_EXECUTABLE)
+    add_custom_target(kova_obs_client_cursor_tests DEPENDS kova kova-obsd)
     add_test(NAME kova_obs_client_cursor_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py"
                 --kova "${_keel_public_exe}" --obsd "${KEEL_OBSD_EXECUTABLE}")
@@ -3797,6 +3861,10 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
     endif()
     keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
         --kova "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
+    add_custom_target(kova_obsd_mtls_tests DEPENDS kova kova-obsd keel_rt_obs_stub)
+    if(TARGET keel_obsd_test_append_limit)
+        add_dependencies(kova_obsd_mtls_tests keel_obsd_test_append_limit)
+    endif()
     # The mTLS fixture compiles a C client against the two observation archives.
     # Append the host runtime after those archives for native runtime services.
     set(_keel_obsd_test_cc "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/cc-with-runtime")
@@ -4002,6 +4070,7 @@ target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(arena_dma_reclaim)
+add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_io_fs_tests)
 set_tests_properties(kova_rt_arena_dma_reclaim_tests PROPERTIES TIMEOUT 30)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     add_executable(kova_rt_arena_dma_reclaim_sanitizers tests/rt_c99/test_rt_arena_dma_reclaim.c)
@@ -4020,6 +4089,24 @@ keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub keel_rt_obs_stub)
+add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
+if(UNIX)
+    add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
+    target_link_libraries(kova_obs_log_export_tests PRIVATE kova_rt_core keel_rt kova_rt_core keel_rt)
+    keel_enable_warnings(kova_obs_log_export_tests)
+    add_test(NAME kova_obs_log_export_tests COMMAND kova_obs_log_export_tests)
+    set_tests_properties(kova_obs_log_export_tests PROPERTIES TIMEOUT 30)
+    add_dependencies(kova_rt_obs_stub_tests kova_obs_log_export_tests)
+endif()
+if(TARGET kova_flight_recorder_tests)
+    add_dependencies(kova_rt_obs_stub_tests kova_flight_recorder_tests)
+endif()
+if(TARGET kova-obsd)
+    add_dependencies(kova_rt_obs_stub_tests kova-obsd)
+endif()
+if(TARGET keel_obsd_test_append_limit)
+    add_dependencies(kova_rt_obs_stub_tests keel_obsd_test_append_limit)
+endif()
 
 if(UNIX)
     add_executable(kova_rt_stack_guard_tests tests/test_rt_stack_guard.c)

@@ -467,18 +467,32 @@ fn place() -> i64 {
         for item in edges
     ), edges
 
-    write(work / "by_value.kova", """package by_value
+    by_value = """package by_value
 
 struct Node { value: i64 }
 struct Held { interior: Option[ref frozen Node] }
 struct Holder { interior: Option[ref frozen Node] }
 
 fn read_held(value: Held) -> i64 {
-    let holder = new Holder { interior: value.interior }
+    let holder = Holder { interior: value.interior }
     return if holder.interior.is_some() { 1 } else { 0 }
 }
-""")
-    result = run([compiler, "check", "by_value.kova", "--emit-sema-json"], cwd=work)
+"""
+    source = work / "by_value.kova"
+    command = [compiler, "check", source, "--emit-sema-json"]
+    write(source, by_value)
+    result = checked(command, cwd=work)
+    snapshot = json.loads(result.stdout)
+    assert snapshot["body_facts_available"] is True, snapshot
+    assert any(
+        item["function"] == "by_value.read_held" and item["field"] == "interior"
+        and item["from"] == "manager:Global" and item["to"] == "manager:Unknown"
+        and item["kind"] == "unknown"
+        for item in snapshot["mgr_graph"]["edges"]
+    ), snapshot["mgr_graph"]
+
+    write(source, by_value.replace("let holder = Holder", "let holder = new Holder"))
+    result = run(command, cwd=work)
     assert result.returncode == 1, transcript(result)
     diagnostics = json.loads(result.stdout)["diagnostics"]
     assert any(

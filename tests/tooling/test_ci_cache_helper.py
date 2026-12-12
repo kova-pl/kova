@@ -458,7 +458,7 @@ class NativeKeysTests(RepositoryFixture):
             "runtime/mem/arena_pool.kova", "runtime/mem/arena_observation.kova",
             "runtime/mem/system_allocator.kova", "runtime/mem/perf_counters.kova",
             "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
-            "bootstrap/seed_mem_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
+            "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
             "runtime/fs/walk.kova", "runtime/host/cache_c_abi_exports.kova",
             "bootstrap/seed_debug_os_stubs.c",
             "runtime/debug/packet.kova", "runtime/os/c_abi_exports.kova", "runtime/host/os_c_abi_exports.kova",
