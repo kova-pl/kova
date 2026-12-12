@@ -2,14 +2,11 @@
 package kova_stage1
 
 import llvm_ir_stackless_types
-import llvm_ir_analysis.{LiaSuspendFunction, lia_analyze_suspend_calls, lia_suspend_effects_destroy, lia_is_suspend_primitive}
+import llvm_ir_analysis.{LiaSuspendFunction, lia_analyze_suspend_calls, lia_suspend_effects_destroy}
+import stage1.rt_suspend_contracts.{is_suspend_primitive, rt_has_stackless_suspend_lowering, LIS_CHUNK}
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_i64, split_vec, starts_with, strip_prefix, trim_ascii}
-
-fn lis_primitive(name: String) -> bool {
-    return lia_is_suspend_primitive(name)
-}
 
 struct LisEffects {
     ids: HashMap[String, i64],
@@ -74,25 +71,23 @@ fn lis_has_prefix(name: String, prefixes: []String) -> bool {
 }
 
 fn lis_unsupported(name: String, wasm: bool) -> bool {
+    if is_suspend_primitive(name) { return !rt_has_stackless_suspend_lowering(name) }
     if wasm && (starts_with(name, "keel_cleanup_") || starts_with(name, "keel_evidence_mem_") ||
         name == "keel_mem_push" || name == "keel_mem_pop") { return false }
     return lis_has_prefix(name, [
         "keel_rt_trap_try_call", "keel_rt_isolate_call", "keel_cleanup_", "keel_evidence_",
-        "keel_sync_mutex_lock", "keel_sync_sem_acquire", "keel_sync_completion_wait",
-        "keel_vthread_chan_recv", "keel_vthread_chan_send", "keel_vthread_scope_",
-        "keel_vthread_select", "keel_mpmc_chan_send_wait", "keel_mpmc_chan_recv_wait",
+        "keel_vthread_scope_",
         "keel_mpmc_chan_wait_op_", "keel_reactor_", "keel_comutex_", "keel_semaphore_",
-        "keel_completion_", "keel_once_", "keel_singleflight_", "keel_ffi_offload_blocking",
-        "keel_coro_park_with_waker", "keel_select_", "keel_abi_select_", "keel_mem_push",
+        "keel_completion_", "keel_once_", "keel_singleflight_", "keel_select_", "keel_abi_select_", "keel_mem_push",
         "keel_mem_pop", "keel_err_mgr_push", "keel_err_mgr_pop",
         "keel_arena_push", "keel_arena_pop", "keel_tcp_", "keel_net_", "keel_http_",
-        "keel_vthread_join", "keel_vthread_destroy", "keel_ws_sched_", "keel_local_sched_",
+        "keel_ws_sched_", "keel_local_sched_",
         "keel_os_sched_", "keel_io_offload_", "setjmp", "longjmp", "_setjmp", "sigsetjmp",
     ])
 }
 
 fn lis_allowed_external(name: String, wasm: bool) -> bool {
-    if lis_primitive(name) { return true }
+    if rt_has_stackless_suspend_lowering(name) { return true }
     // Breadcrumbs write a task-local ring. Flight recording uses a try-lock.
     if !wasm && (name == "keel_obs_record_err_origin" || name == "keel_obs_record_err_propagation") {
         return true
@@ -247,7 +242,7 @@ enum LisRewrite {
 fn lis_rewrite(plan: LisPlan, call: LisCall) -> LisRewrite {
     let callee = plan.effects.ids.get(call.callee) ?? -1
     if callee >= 0 && plan.polls.index_get(callee) != "" { return LisRewrite.Poll(callee) }
-    if lis_primitive(call.callee) { return LisRewrite.Primitive }
+    if rt_has_stackless_suspend_lowering(call.callee) { return LisRewrite.Primitive }
     if callee >= 0 && plan.clones.index_get(callee) != "" { return LisRewrite.Nested(callee) }
     return LisRewrite.Keep
 }
