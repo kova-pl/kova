@@ -265,3 +265,18 @@ fn f() {
 }
 """)
         self.assertIn("E0713", self.diagnostic_codes(source))
+
+    def test_strict_sibling_cannot_be_forgotten(self):
+        source = self.source("permits.kova", """
+@unique
+@must_use("finish the permit")
+struct Permit { n: i64 }
+impl Permit { fn destroy(move self) {} }
+struct Wrapper { first: Permit, second: Permit }
+fn f() {
+    let wrapper = Wrapper { first: Permit { n: 1 }, second: Permit { n: 2 } }
+    let p = move wrapper.first
+    p.destroy()
+}
+""")
+        self.assertIn("E0709", self.diagnostic_codes(source))
