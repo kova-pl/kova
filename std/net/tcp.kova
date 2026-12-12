@@ -69,16 +69,18 @@ impl TcpStream {
         let size = payload.len()
         if max_bytes < 0 || size > max_bytes || size > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
         if self.fd < 0 { return Err(NetErr.IoFailed) }
-        let mut prefix = Bytes.try_with_capacity(4) catch { return Err(NetErr.OutOfMemory) }
-        let address = net_bytes_address(prefix.as_mut_ptr())
+        // Finish borrowing the caller's payload before the first suspending write.
+        let mut frame = Bytes.try_with_capacity(size + 4) catch { return Err(NetErr.OutOfMemory) }
+        frame.set_len(4)
+        frame.append(payload) catch { return Err(NetErr.OutOfMemory) }
+        let address = net_bytes_address(frame.as_mut_ptr())
         unsafe {
             ptr_store[u8](address, 0, builtin.truncate[u8](size >> 24))
             ptr_store[u8](address, 1, builtin.truncate[u8](size >> 16))
             ptr_store[u8](address, 2, builtin.truncate[u8](size >> 8))
             ptr_store[u8](address, 3, builtin.truncate[u8](size))
         }
-        try net_send_all(self.fd, address, 4)
-        return net_send_all(self.fd, builtin.lossy_to[i64](builtin.addr(payload.as_ptr())), size)
+        return net_send_all(self.fd, address, size + 4)
     }
 
     pub fn recv_frame(self, max_bytes: i64) -> Result[Bytes, NetErr] {
