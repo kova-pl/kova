@@ -1,0 +1,81 @@
+package rt.debug.frames
+
+import rt.debug.images.{image_count}
+import rt.debug.packet.{
+    KIND, MAGIC, MESSAGE, TEXT_END, V1_BASE, V1_BYTES, V2_BASE, V2_BYTES,
+    V2_IMAGES, V2_FRAMES, FRAME_STRIDE, IMAGE_STRIDE, debug_copy_text, memcpy,
+}
+import rt.mem.allocation.{memset}
+import rt.mem.arena_layout.{at, store}
+
+extern "C" fn kova_pal_debug_read_frame(record: usize, frame: usize, low: usize, high: usize) -> bool
+extern "C" fn kova_pal_debug_report_pc(raw: usize) -> u64
+
+@io
+pub fn walk_frame_chain(pcs: usize, capacity: usize, initial: usize, low: usize, high: usize, scratch: usize) -> usize {
+    let mut frame = initial
+    let mut count: usize = 0
+    let word = sizeof[usize]() as usize
+    unsafe {
+        if capacity == 0 || !kova_pal_debug_read_frame(scratch, frame, low, high) { return 0 }
+        while count < capacity {
+            let previous = *at[usize](scratch)
+            if previous <= frame || previous - frame > 512 * 1024 || previous % word != 0 { break }
+            frame = previous
+            if !kova_pal_debug_read_frame(scratch, frame, low, high) { break }
+            let raw = *at[usize](scratch + word)
+            let pc = kova_pal_debug_report_pc(raw)
+            if pc == 0 { break }
+            store[u64](pcs + count * 8, pc)
+            count += 1
+        }
+    }
+    return count
+}
+
+@io
+pub fn init_base_packet(out: usize, kind: usize, message: usize, thread: u64, timestamp: u64, base: u64) {
+    unsafe { let _ = memset(out, 0, V1_BYTES) }
+    store[u32](out, MAGIC)
+    store[u32](out + 4, 1)
+    store[u64](out + 24, thread)
+    store[u64](out + 40, timestamp)
+    store[u64](out + V1_BASE, base)
+    debug_copy_text(out + KIND, kind, MESSAGE - KIND)
+    debug_copy_text(out + MESSAGE, message, TEXT_END - MESSAGE)
+}
+
+@io
+pub fn expand_packet(out: usize, base: usize) {
+    unsafe {
+        let _ = memset(out, 0, V2_BYTES)
+        let _ = memcpy(out, base, KIND)
+        store[u32](out, MAGIC)
+        store[u32](out + 4, 2)
+        store[u64](out + V2_BASE, *at[u64](base + V1_BASE))
+        debug_copy_text(out + KIND, base + KIND, MESSAGE - KIND)
+        debug_copy_text(out + MESSAGE, base + MESSAGE, TEXT_END - MESSAGE)
+
+        let images = image_count(out + V2_IMAGES, 16)
+        store[u32](out + TEXT_END, builtin.lossy_to[u32](images))
+        let frames = builtin.to[usize](*at[u32](out + 36))
+        let mut frame: usize = 0
+        while frame < frames {
+            let pc = *at[u64](base + TEXT_END + frame * 8)
+            let record = out + V2_FRAMES + frame * FRAME_STRIDE
+            store[u64](record, pc)
+            let mut image: usize = 0
+            while image < images {
+                let image_record = out + V2_IMAGES + image * IMAGE_STRIDE
+                let image_base = *at[u64](image_record + 8)
+                if pc >= image_base && pc - image_base < *at[u64](image_record + 16) {
+                    store[u64](record + 8, pc - image_base)
+                    store[u32](record + 16, *at[u32](image_record))
+                    break
+                }
+                image += 1
+            }
+            frame += 1
+        }
+    }
+}

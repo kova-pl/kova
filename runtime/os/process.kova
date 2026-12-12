@@ -1,0 +1,183 @@
+package rt.os.process
+
+import rt.mem.allocation.{calloc, free, memset, realloc}
+import rt.mem.arena_layout.{at, store}
+
+pub extern "C" fn memcpy(destination: usize, source: usize, length: usize) -> usize
+pub extern "C" fn keel_default_reactor() -> usize
+pub extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: isize, events: u32, cancel: usize, deadline: u64) -> i32
+extern "C" fn keel_reactor_sleep_ns(reactor: usize, duration: u64, cancel: usize) -> i32
+extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+pub extern "C" fn kova_pal_cancel_deadline(cancel: usize) -> u64
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_coro_yield()
+
+extern "C" fn kova_pal_process_size() -> usize
+extern "C" fn kova_pal_process_start(child: usize, argv: usize, directory: usize) -> bool
+extern "C" fn kova_pal_process_alive(child: usize) -> bool
+extern "C" fn kova_pal_process_status(child: usize, output: usize) -> bool
+extern "C" fn kova_pal_process_read(child: usize, stream: i32, bytes: usize, length: usize) -> i32
+extern "C" fn kova_pal_process_close_reader(child: usize, stream: i32, reactor: usize)
+extern "C" fn kova_pal_process_wait_fd(child: usize, stream: i32) -> isize
+extern "C" fn kova_pal_process_kill(child: usize)
+extern "C" fn kova_pal_process_reap(child: usize)
+extern "C" fn kova_pal_process_release(child: usize)
+
+@repr(.c)
+pub struct Stream {
+    pub data: usize,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+@repr(.c)
+pub struct Output {
+    pub exit_code: i64,
+    pub signal_num: i32,
+    pub timed_out: bool,
+    pub stdout_bytes: Stream,
+    pub stderr_bytes: Stream,
+}
+
+const WAIT_SLICE_NS: u64 = 2000000
+const READ_SIZE: usize = 8192
+
+fn earlier(a: u64, b: u64) -> u64 { return if a < b { a } else { b } }
+
+fn deadline_after(now: u64, interval: u64) -> u64 {
+    let deadline = now.wrapping_add(interval)
+    return if deadline < now { (0 as u64).wrapping_sub(1) } else { deadline }
+}
+
+fn output_stream(output: usize, stream: i32) -> usize {
+    let prefix = sizeof[Output]() as usize - 2 * sizeof[Stream]() as usize
+    return output + prefix + (stream as usize) * sizeof[Stream]() as usize
+}
+
+fn append_stream(address: usize, data: usize, count: usize, limit: usize) -> bool {
+    if count == 0 { return true }
+    unsafe {
+        let current = *at[Stream](address)
+        let needed = current.len + count
+        let mut storage = current.data
+        let mut capacity = current.capacity
+        if needed > capacity {
+            capacity = if capacity < limit / 2 { capacity * 2 } else { limit }
+            if capacity < needed { capacity = needed }
+            storage = realloc(storage, capacity)
+            if storage == 0 { return false }
+        }
+        let _ = memcpy(storage + current.len, data, count)
+        store[Stream](address, Stream { data: storage, len: needed, capacity: capacity })
+        return true
+    }
+}
+
+pub fn destroy_output(output: usize) {
+    if output == 0 { return }
+    unsafe {
+        let result = *at[Output](output)
+        free(result.stdout_bytes.data)
+        free(result.stderr_bytes.data)
+        let _ = memset(output, 0, sizeof[Output]() as usize)
+    }
+}
+
+fn wait_for_child(reactor: usize, child: usize, stream: i32, deadline: u64, cancel: usize) -> i32 {
+    unsafe {
+        let mut fd = kova_pal_process_wait_fd(child, stream)
+        if fd < 0 { fd = kova_pal_process_wait_fd(child, 1 - stream) }
+        if fd >= 0 { return keel_reactor_wait_fd(reactor, fd, 1, cancel, deadline) }
+        let now = keel_monotonic_now_ns()
+        return keel_reactor_sleep_ns(reactor, deadline - earlier(deadline, now), cancel)
+    }
+}
+
+fn collect_child(reactor: usize, child: usize, output: usize, buffer: usize,
+                 limit: usize, deadline: u64, cancel: usize, cancel_deadline: u64) -> i32 {
+    let mut remaining = limit
+    let mut next_stream: i32 = 0
+    let mut timed_out = false
+    unsafe {
+        while true {
+            let now = keel_monotonic_now_ns()
+            if (cancel != 0 && keel_cancel_is_canceled(cancel)) ||
+                (cancel_deadline != 0 && now >= cancel_deadline && (deadline == 0 || cancel_deadline <= deadline)) {
+                return -4
+            }
+            if deadline != 0 && now >= deadline && !timed_out {
+                timed_out = true
+                store[bool](output + sizeof[i64]() as usize + sizeof[i32]() as usize, true)
+                if kova_pal_process_alive(child) { kova_pal_process_kill(child) }
+            }
+            if !kova_pal_process_status(child, output) { return -1 }
+
+            let mut progress = false
+            let mut readers: i32 = 0
+            let mut stream: i32 = 0
+            // Drain one chunk per stream before starting the next round.
+            while stream < 2 {
+                let count = kova_pal_process_read(child, stream, buffer, READ_SIZE)
+                if count == -1 { return -1 }
+                if count == 0 || (timed_out && count < 0) {
+                    kova_pal_process_close_reader(child, stream, reactor)
+                } else {
+                    readers += 1
+                    if count > 0 {
+                        progress = true
+                        let kept = if count as usize < remaining { count as usize } else { remaining }
+                        if !append_stream(output_stream(output, stream), buffer, kept, limit) { return -1 }
+                        remaining -= kept
+                    }
+                }
+                stream += 1
+            }
+            if !kova_pal_process_alive(child) && (readers == 0 || timed_out) { return 0 }
+            if progress {
+                keel_coro_yield()
+            } else {
+                let slice = deadline_after(now, WAIT_SLICE_NS)
+                let until = if deadline != 0 && !timed_out { earlier(deadline, slice) } else { slice }
+                let status = wait_for_child(reactor, child, next_stream, until, cancel)
+                next_stream = 1 - next_stream
+                if status == 4 { return -4 }
+                if status != 0 && status != 9 { return -1 }
+            }
+        }
+    }
+    return -1
+}
+
+pub fn run_at(argv: usize, directory: usize, limit: usize, timeout: u64, cancel: usize, output: usize) -> i32 {
+    if argv == 0 || output == 0 { return -2 }
+    unsafe {
+        let first = *at[usize](argv)
+        if first == 0 || *at[u8](first) == 0 { return -2 }
+        let _ = memset(output, 0, sizeof[Output]() as usize)
+        let reactor = keel_default_reactor()
+        if reactor == 0 { return -1 }
+        if cancel != 0 && keel_cancel_is_canceled(cancel) { return -4 }
+        let started = keel_monotonic_now_ns()
+        let deadline = if timeout != 0 { deadline_after(started, timeout) } else { 0 }
+        let cancel_deadline = kova_pal_cancel_deadline(cancel)
+        if cancel_deadline != 0 && started >= cancel_deadline { return -4 }
+
+        let state_size = kova_pal_process_size()
+        let child = calloc(1, state_size + READ_SIZE)
+        if child == 0 { return -1 }
+        let result = if kova_pal_process_start(child, argv, directory) {
+            collect_child(reactor, child, output, child + state_size, limit, deadline, cancel, cancel_deadline)
+        } else { -1 }
+
+        kova_pal_process_close_reader(child, 0, reactor)
+        kova_pal_process_close_reader(child, 1, reactor)
+        if kova_pal_process_alive(child) {
+            if !(*at[Output](output)).timed_out { kova_pal_process_kill(child) }
+            kova_pal_process_reap(child)
+        }
+        kova_pal_process_release(child)
+        free(child)
+        if result != 0 { destroy_output(output) }
+        return result
+    }
+}

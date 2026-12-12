@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436, KOV-1440, and KOV-1441 migrate runtime engines to Kova.
-DEFAULT_MAX_LINES = 36_500
+# Combined C runtime after KOV-1436, KOV-1440, and KOV-1441.
+DEFAULT_MAX_LINES = 35_939
 
 
 def main():

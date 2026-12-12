@@ -20,6 +20,7 @@ ENTRY_OBJECTS = {
     "seed_mem_stubs.c.o", "seed_mem_stubs.c.obj",
     "seed_flight_compat.c.o", "seed_flight_compat.c.obj",
     "seed_sched_stubs.c.o", "seed_sched_stubs.c.obj",
+    "seed_debug_os_stubs.c.o", "seed_debug_os_stubs.c.obj",
     "seed_sim_stubs.c.o", "seed_sim_stubs.c.obj",
     "main.cpp.o", "main.cpp.obj",
 }
