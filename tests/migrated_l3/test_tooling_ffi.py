@@ -370,6 +370,10 @@ int main(int argc, char **argv) {
         source = self.write("native-libc.kova", """extern "C" fn strchr(s: String, byte: i32) -> *const u8
 extern "C" fn malloc(size: usize) -> *mut i64
 extern "C" fn free(ptr: *mut void)
+@export("allocate_word")
+fn allocate_word() -> *mut i64 { return unsafe { malloc(8) } }
+@export("release_word")
+fn release_word(memory: *mut void) { unsafe { free(memory) } }
 fn increment(memory: *mut i64) -> i64 {
     unsafe {
         *memory += 2
@@ -379,10 +383,10 @@ fn increment(memory: *mut i64) -> i64 {
 fn main() -> i64 {
     unsafe {
         let byte = strchr("foo", 102)
-        let memory = malloc(8)
+        let memory = allocate_word()
         *memory = 40
         let value = increment(memory)
-        free(memory as *mut void)
+        release_word(memory as *mut void)
         let missing = Some(strchr("foo", 122))
         let tagged = match missing { .Some(_) => true, .None => false }
         let expected: u8 = 102
@@ -842,8 +846,11 @@ fn private_check() -> i64 {
 
     def test_lint_warnings_and_policy(self):
         lint = self.check("lint", self.semantic_tooling_source(), "--format=json")
-        for rule in ("unused_variables", "unused_mut", "deprecated", "must_use"):
-            self.assertEqual(lint.count(f'"rule":"{rule}"'), 1, lint)
+        warnings = json.loads(lint)["warnings"]
+        for rule in ("unused_variables", "unused_mut", "must_use"):
+            self.assertEqual(sum(w["rule"] == rule for w in warnings), 1, lint)
+        self.assertEqual({w["rule"] for w in warnings if "deprecated function" in w["message"]},
+                         {"deprecated"})
         strict = self.write("strict.kova", """@deny(deprecated)
 @deny(must_use)
 package strict
