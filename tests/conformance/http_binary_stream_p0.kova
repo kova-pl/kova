@@ -2,7 +2,7 @@ package tests.conformance.http_binary_stream_p0
 
 import std.bytes.{Bytes}
 import std.http
-import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy}
+import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy, write_buffer}
 import std.mem.{ArenaMgr}
 import std.net.{TcpStream, UdpSocket, tcp_listen_loopback, tcp_connect_loopback}
 import std.sync.{Channel, Completion}
@@ -97,7 +97,7 @@ fn framed_sockets() -> Result[void, HttpErr] {
     let frame = peer.recv_frame(256) catch error { return Err(HttpErr.Network(error)) }
     defer frame.destroy()
     assert(frame.eq(payload))
-    assert_eq(sender.write_bytes(payload) catch { return Err(HttpErr.Incomplete) }, 256)
+    write_buffer(mut sender, payload) catch { return Err(HttpErr.Incomplete) }
     let mut reader = BufReader[TcpStream].create(peer, 17)
     defer reader.destroy()
     let copied = reader.read_exact(256) catch { return Err(HttpErr.Incomplete) }
@@ -126,21 +126,22 @@ fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -
     defer payload.destroy()
     let first = payload.slice(0, 3) catch { return Err(HttpErr.OutOfMemory) }
     defer first.destroy()
+    let input: []u8 = [0, 1, 2, 3, 4, 5]
     if copy {
-        assert(match io_copy(MemoryReader.create(payload), writer, 3) {
+        assert(match io_copy(MemoryReader.new(input), writer, 3) {
             Err(IoErr.BufferFull) => true,
             _ => false,
         })
     } else {
         // A successful helper call must also update the caller's budget.
-        assert_eq(io_copy(MemoryReader.create(first), writer, 3) catch { return Err(HttpErr.Incomplete) }, 3)
+        assert_eq(io_copy(MemoryReader.new(input[0..3]), writer, 3) catch { return Err(HttpErr.Incomplete) }, 3)
         let mut alias = writer
         assert(match alias.write_chunk(first) {
             Err(HttpErr.MessageTooLarge) => true,
             _ => false,
         })
     }
-    assert(writer.write_bytes(first).is_err())
+    assert(writer.write(input[0..3]).is_err())
     try writer.finish()
     try writer.finish()
     let wire = Bytes.with_capacity(512) catch { return Err(HttpErr.OutOfMemory) }

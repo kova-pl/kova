@@ -39,9 +39,18 @@ fn http_wire_error(status: i64) -> HttpErr {
     }
 }
 
+fn http_wire_read(handle: i64, dst: Bytes, count: i64) -> Result[i64, HttpErr] {
+    let end = dst.len()
+    dst.reserve(count) catch { return Err(HttpErr.OutOfMemory) }
+    let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
+    let received = try http_wire_take(handle, target, count)
+    dst.set_len(end + received)
+    return Ok(received)
+}
+
 // The existing take ABI allocates a counted span in the current arena.
 // Read it as a pointer and discard the temporary allocation after copying.
-fn http_wire_read(handle: i64, dst: Bytes, count: i64) -> Result[i64, HttpErr] {
+fn http_wire_take(handle: i64, dst: usize, count: i64) -> Result[i64, HttpErr] {
     let Some(arena) = ArenaMgr.try_create(count + 4096) else { return Err(HttpErr.OutOfMemory) }
     defer arena.destroy()
     with (mem: arena) {
@@ -49,7 +58,10 @@ fn http_wire_read(handle: i64, dst: Bytes, count: i64) -> Result[i64, HttpErr] {
         if address == 0 {
             return Err(http_wire_error(builtin.to[i64](unsafe { keel_http_wire_error(handle) })))
         }
-        try http_append_span(dst, address, count)
+        unsafe {
+            let _ = memcpy(ptr.from_addr[*mut u8](dst), ptr.from_addr[*const u8](builtin.lossy_to[usize](address)),
+                builtin.lossy_to[usize](count))
+        }
     }
     return Ok(count)
 }
@@ -57,6 +69,8 @@ fn http_wire_read(handle: i64, dst: Bytes, count: i64) -> Result[i64, HttpErr] {
 fn http_io_error(error: HttpErr) -> IoErr {
     return match error {
         HttpErr.TimedOut => IoErr.TimedOut,
+        HttpErr.OutOfMemory => IoErr.OutOfMemory,
+        HttpErr.Tls(TlsErr.Canceled) => IoErr.Canceled,
         HttpErr.Incomplete => IoErr.UnexpectedEof,
         HttpErr.MessageTooLarge => IoErr.BufferFull,
         _ => IoErr.Other,
@@ -161,12 +175,12 @@ impl HttpSocket {
         return Ok(Some(try split_head(raw)))
     }
 
-    fn read_block(self, dst: Bytes, max_bytes: i64) -> Result[i64, HttpErr] {
+    fn read_block(self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
         let handle = self.handle.raw()
         let count = unsafe { keel_http_wire_read_to_close(handle, max_bytes) }
         if count < 0 { return Err(http_wire_error(count)) }
         if count == 0 { return Ok(0) }
-        return http_wire_read(handle, dst, count)
+        return http_wire_take(handle, dst, count)
     }
 
     fn send_spans(self, head: String, address: i64, size: i64) -> Result[void, HttpErr] {
@@ -259,7 +273,7 @@ impl HttpBodyReader {
         return Ok(void)
     }
 
-    fn read_checked(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, HttpErr] {
+    fn read_checked(mut self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
         if self.done || max_bytes == 0 { return Ok(0) }
         if self.chunked && self.remaining == 0 {
             try self.next_chunk()
@@ -288,6 +302,17 @@ impl HttpBodyReader {
 
     pub fn read_block(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, HttpErr] {
         if max_bytes < 0 { return Err(HttpErr.Malformed) }
+        if self.done || max_bytes == 0 { return Ok(0) }
+        let end = dst.len()
+        let limit = scan_min(max_bytes, 16384)
+        dst.reserve(limit) catch { return Err(HttpErr.OutOfMemory) }
+        let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
+        let count = try self.read_span(target, limit)
+        dst.set_len(end + count)
+        return Ok(count)
+    }
+
+    fn read_span(mut self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
         return Ok(self.read_checked(dst, max_bytes) catch error {
             self.socket.disconnect()
             return Err(error)
@@ -301,9 +326,10 @@ impl HttpBodyReader {
 }
 
 impl Reader for HttpBodyReader {
-    pub fn read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, IoErr] {
-        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
-        return Ok(self.read_block(dst, max_bytes) catch error { return Err(http_io_error(error)) })
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        let address = builtin.addr(dst.as_ptr())
+        let count = self.read_span(address, dst.len()) catch error { return Err(http_io_error(error)) }
+        return Ok(builtin.lossy_to[usize](count))
     }
 }
 
@@ -329,8 +355,11 @@ impl HttpBodyWriter {
     }
 
     pub fn write_chunk(mut self, block: Bytes) -> Result[void, HttpErr] {
+        return self.write_span(http_bytes_address(block), block.len())
+    }
+
+    fn write_span(mut self, address: i64, size: i64) -> Result[void, HttpErr] {
         if self.finished { return Err(HttpErr.Malformed) }
-        let size = block.len()
         let status = unsafe { keel_http_wire_writer_take(self.socket.handle.raw(), self.generation,
             if self.head_only { 0 } else { size }) }
         if status < 0 {
@@ -338,7 +367,7 @@ impl HttpBodyWriter {
             return Err(http_wire_error(builtin.to[i64](status)))
         }
         if size == 0 || self.head_only { return Ok(void) }
-        try self.socket.send_spans(fmt_hex_lower(size) + "\r\n", http_bytes_address(block), size)
+        try self.socket.send_spans(fmt_hex_lower(size) + "\r\n", address, size)
         try self.socket.send_text("\r\n")
         return Ok(void)
     }
@@ -354,9 +383,10 @@ impl HttpBodyWriter {
 }
 
 impl Writer for HttpBodyWriter {
-    pub fn write_bytes(mut self, src: Bytes) -> Result[i64, IoErr] {
-        self.write_chunk(src) catch error { return Err(http_io_error(error)) }
-        return Ok(src.len())
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let address = builtin.lossy_to[i64](builtin.addr(src.as_ptr()))
+        self.write_span(address, src.len()) catch error { return Err(http_io_error(error)) }
+        return Ok(builtin.lossy_to[usize](src.len()))
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
@@ -497,17 +527,19 @@ impl HttpKeepAliveConn {
 }
 
 impl Reader for HttpKeepAliveConn {
-    pub fn read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, IoErr] {
-        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
-        if max_bytes == 0 { return Ok(0) }
-        return Ok(self.socket.read_block(dst, max_bytes) catch error { return Err(http_io_error(error)) })
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        let address = builtin.addr(dst.as_ptr())
+        if dst.len() == 0 { return Ok(0) }
+        let count = self.socket.read_block(address, dst.len()) catch error { return Err(http_io_error(error)) }
+        return Ok(builtin.lossy_to[usize](count))
     }
 }
 
 impl Writer for HttpKeepAliveConn {
-    pub fn write_bytes(mut self, src: Bytes) -> Result[i64, IoErr] {
-        self.socket.send_spans("", http_bytes_address(src), src.len()) catch error { return Err(http_io_error(error)) }
-        return Ok(src.len())
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let address = builtin.lossy_to[i64](builtin.addr(src.as_ptr()))
+        self.socket.send_spans("", address, src.len()) catch error { return Err(http_io_error(error)) }
+        return Ok(builtin.lossy_to[usize](src.len()))
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }

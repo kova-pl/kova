@@ -433,9 +433,9 @@ impl[R: Reader] BufReader[R] {
 impl[R: Reader] Reader for BufReader[R] {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
         if dst.len() == 0 { return Ok(0) }
-        if self.position >= self.filled {
-            if try self.refill() == 0 { return Ok(0) }
-        }
+        // Forward an empty buffer's next block directly. Never keep dst
+        // live across a potentially suspending refill into separate storage.
+        if self.position >= self.filled { return self.inner.read(dst) }
         let available = self.filled - self.position
         let count = if dst.len() < available { dst.len() } else { available }
         unsafe {
@@ -550,8 +550,18 @@ pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Resu
 
 /// Borrow initialized Bytes for one complete write without cloning.
 pub fn write_buffer[W: Writer](mut writer: W, src: Bytes) -> Result[void, IoErr] {
-    let bytes = io_source(builtin.addr(src.as_mut_ptr()), src.len())
-    return write_all(mut writer, bytes)
+    // Reborrow from the live owner on each call. A socket can suspend,
+    // so no short-lived view should be live on the loop back edge.
+    let mut offset = 0
+    while offset < src.len() {
+        let remaining = src.len() - offset
+        let base = builtin.addr(src.as_mut_ptr()) + builtin.lossy_to[usize](offset)
+        let bytes = io_source(base, remaining)
+        let count = try writer.write(bytes)
+        if count == 0 { return Err(IoErr.WriteZero) }
+        offset += try progress(count, remaining)
+    }
+    return Ok(void)
 }
 
 impl[W: Writer] Writer for BufWriter[W] {
