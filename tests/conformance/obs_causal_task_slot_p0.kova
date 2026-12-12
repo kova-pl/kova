@@ -194,6 +194,72 @@ fn test_closed_request_ignores_pre_admission_cause() {
     interleave_closed_requests(false)
 }
 
+@test("unrelated reports and healthy admissions preserve live watermarks")
+fn test_live_watermarks_survive_unrelated_tasks() {
+    let reported = CircuitBreaker.create(1, 100)
+    defer reported.destroy()
+    let healthy = CircuitBreaker.create(1, 100)
+    defer healthy.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let healthy_ready = Completion.create()
+    defer healthy_ready.destroy()
+    let admitted = Completion.create()
+    defer admitted.destroy()
+    let reported_done = Completion.create()
+    defer reported_done.destroy()
+    let healthy_done = Completion.create()
+    defer healthy_done.destroy()
+    let count = CacheWordStorage.create(1)
+    defer count.destroy()
+    let manager = TaskMgr.local(32)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+
+    assert(manager.spawn(move || {
+        let prior = record_failure_cause(412, 48)
+        assert(reported.allow(10))
+        ready.complete()
+        assert(healthy_done.wait_until(deadline).is_ok())
+        reported.record_failure(12)
+        let first_trip = reported.trip_cause()
+        assert(first_trip.occurrence_id > prior.occurrence_id)
+        assert(first_trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    }).is_ok())
+    assert(manager.spawn(move || {
+        let prior = record_failure_cause(414, 50)
+        assert(healthy.allow(10))
+        healthy_ready.complete()
+        assert(healthy_done.wait_until(deadline).is_ok())
+        healthy.record_failure(12)
+        assert(healthy.trip_cause().occurrence_id > prior.occurrence_id)
+        assert(healthy.trip_cause().cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    }).is_ok())
+    assert(manager.spawn(move || {
+        assert(ready.wait_until(deadline).is_ok())
+        assert(healthy_ready.wait_until(deadline).is_ok())
+        let _ = record_failure_cause(413, 49)
+        assert(reported.allow(11))
+        admitted.complete()
+    }).is_ok())
+    assert(manager.spawn(move || {
+        assert(admitted.wait_until(deadline).is_ok())
+        reported.record_success()
+        reported_done.complete()
+    }).is_ok())
+    for i in 0..24 {
+        assert(manager.spawn(move || {
+            assert(reported_done.wait_until(deadline).is_ok())
+            assert(current_failure_cause().occurrence_id == 0)
+            assert(healthy.allow(11))
+            let done = count.load(0) + 1
+            count.store(0, done)
+            if done == 24 { healthy_done.complete() }
+        }).is_ok())
+    }
+    assert(manager.join(deadline))
+}
+
 @test("one task retains separate admissions for overlapping breakers")
 fn test_overlapping_breaker_admissions() {
     let first = CircuitBreaker.create(1, 100)

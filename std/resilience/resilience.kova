@@ -180,10 +180,13 @@ impl CircuitBreaker {
         let tid = builtin.bitcast[i64](unsafe { keel_task_causal_task_id() })
         let index = self.admission_index(tid)
         if index >= 0 { self.remove_admission(index) }
+        let occ = unsafe { keel_task_causal_occurrence_id() }
+        if occ == 0 { return }
+        // Tokenless admissions retain at most 16 nonzero watermarks, evicting the oldest.
         if self.words.load(7) == 16 { self.remove_admission(0) }
         let count = self.words.load(7)
         self.words.store(8 + count * 2, tid)
-        self.words.store(9 + count * 2, builtin.bitcast[i64](unsafe { keel_task_causal_occurrence_id() }))
+        self.words.store(9 + count * 2, builtin.bitcast[i64](occ))
         self.words.store(7, count + 1)
     }
 
@@ -207,7 +210,6 @@ impl CircuitBreaker {
     fn release_admission(self) -> void {
         let index = self.admission_index(builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
         if index >= 0 { self.remove_admission(index) }
-        else if self.words.load(7) > 0 { self.remove_admission(0) }
     }
 
     pub fn record_success(self) -> void {
@@ -239,7 +241,6 @@ impl CircuitBreaker {
         let index = self.admission_index(builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
         let watermark = if index >= 0 { builtin.bitcast[u64](self.words.load(9 + index * 2)) } else { 0 }
         if index >= 0 { self.remove_admission(index) }
-        else if self.words.load(7) > 0 { self.remove_admission(0) }
         let cause = current_failure_cause()
         let own_rejection = cause.cause_tag == CAUSE_CIRCUIT_OPEN &&
             current_failure_related_occurrence_id() == builtin.bitcast[u64](self.words.load(3))
