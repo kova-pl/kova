@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1441 removed 870 C lines after accounting for the shared native PAL.
-DEFAULT_MAX_LINES = 37_145
+# KOV-1441 removed 875 C lines after accounting for the shared native PAL.
+DEFAULT_MAX_LINES = 37_140
 
 
 def main():

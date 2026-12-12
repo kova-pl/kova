@@ -9,7 +9,7 @@ import rt.mem.arena_layout.{at, store}
 
 extern "C" fn keel_str_address(text: String) -> i64
 extern "C" fn kova_pal_debug_live(pc: u64, addresses: usize) -> bool
-extern "C" fn kova_pal_debug_offline(path: usize, base: u64, pc: u64, out: usize, capacity: usize) -> bool
+extern "C" fn kova_pal_debug_offline(path: usize, base: u64, pc: u64, out: usize, capacity: usize) -> i32
 extern "C" fn kova_pal_debug_symbol_flags() -> u32
 
 fn valid_report(packet: usize, version: u32) -> bool {
@@ -104,7 +104,23 @@ struct LiveSymbol {
 
 @io
 fn offline_available(path: usize, base: u64, pc: u64, scratch: usize) -> bool {
-    return unsafe { kova_pal_debug_offline(path, base, pc, scratch, 512) }
+    // Resolve a byte inside the call so DWARF can report the call site.
+    let address = if pc > base { pc - 1 } else { pc }
+    unsafe {
+        let count = kova_pal_debug_offline(path, base, address, scratch, 512)
+        if count <= 0 { return false }
+        let mut length = count as usize
+        while length != 0 {
+            let last = *at[u8](scratch + length - 1)
+            if last != 10 && last != 13 { break }
+            length -= 1
+        }
+        store[u8](scratch + length, 0)
+        if length < 2 { return length == 1 }
+        let first = *at[u8](scratch)
+        let next = *at[u8](scratch + 1)
+        return !(first == 63 && next == 63 || first == 48 && next == 120)
+    }
 }
 
 @io

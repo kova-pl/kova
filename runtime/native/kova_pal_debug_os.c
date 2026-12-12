@@ -901,9 +901,9 @@ static bool start_symbolizer(char* const argv[], const int fds[2], pid_t* pid) {
     return err == 0;
 }
 
-static bool read_symbolizer(char* const argv[], char* result, size_t size) {
+static int32_t read_symbolizer(char* const argv[], char* result, size_t size) {
     int fds[2];
-    if (pipe(fds)) return false;
+    if (pipe(fds)) return -1;
 
     pid_t pid;
     bool started = fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
@@ -912,7 +912,7 @@ static bool read_symbolizer(char* const argv[], char* result, size_t size) {
     close(fds[1]);
     if (!started) {
         close(fds[0]);
-        return false;
+        return -1;
     }
 
     size_t used = 0;
@@ -934,17 +934,13 @@ static bool read_symbolizer(char* const argv[], char* result, size_t size) {
     do {
         waited = waitpid(pid, &status, 0);
     } while (waited < 0 && errno == EINTR);
-    if (n < 0 || waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+    if (n < 0 || waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
 
-    while (used && (result[used - 1] == '\n' || result[used - 1] == '\r')) --used;
     result[used] = '\0';
-    return used && strncmp(result, "??", 2) != 0 && strncmp(result, "0x", 2) != 0;
+    return (int32_t)used;
 }
 
-bool kova_pal_debug_offline(const char* path, uint64_t base, uint64_t pc, char* out, size_t size) {
-    /* Return addresses refer to the instruction after the call. Resolve a
-     * byte inside the call so DWARF can report the call site. */
-    uint64_t address = pc > base ? pc - 1 : pc;
+int32_t kova_pal_debug_offline(const char* path, uint64_t base, uint64_t address, char* out, size_t size) {
     char addr[2 + 16 + 1];
 #if defined(__APPLE__)
 #if defined(__aarch64__)
@@ -967,9 +963,9 @@ bool kova_pal_debug_offline(const char* path, uint64_t base, uint64_t pc, char* 
 
 
 #if defined(_WIN32)
-bool kova_pal_debug_offline(const char* path, uint64_t base, uint64_t pc, char* out, size_t size) {
-    (void)path; (void)base; (void)pc; (void)out; (void)size;
-    return false;
+int32_t kova_pal_debug_offline(const char* path, uint64_t base, uint64_t address, char* out, size_t size) {
+    (void)path; (void)base; (void)address; (void)out; (void)size;
+    return -1;
 }
 #endif
 
