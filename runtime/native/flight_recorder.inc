@@ -1,4 +1,4 @@
-// POSIX flight recorder PAL. The native runtime owns the recorder in ordinary
+// Linux flight recorder PAL. The native runtime owns the recorder in ordinary
 // applications. The transport archive builds a weak copy for standalone users.
 #include "flight_recorder.h"
 #include "log_export.h"
@@ -11,19 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
 #include <sys/eventfd.h>
-#elif defined(__APPLE__)
-// The Linux watchdog ABI is absent from the portable recorder build.
-typedef struct {
-    keel_obs_shm_header_t* hdr;
-    size_t mapped_bytes;
-    int fd;
-    uint32_t recovery_class;
-    uint32_t is_shared_file;
-} keel_obs_shm_oob_handle_t;
-void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h);
-#endif
 #include <sys/resource.h>
 #include <time.h>
 
@@ -32,12 +20,6 @@ static uint64_t flight_monotonic_now(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return UINT64_MAX;
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
-
-typedef struct flight_mutex_owner {
-    const void* lock;
-    uint64_t task;
-    struct flight_mutex_owner* next;
-} flight_mutex_owner_t;
 
 typedef struct flight_writer {
     keel_obs_shm_oob_handle_t* handle;
@@ -180,6 +162,10 @@ static void keel_obs_read_cgroup_cpu_max(int64_t *out_quota_us, int64_t *out_per
     }
 }
 
+uint32_t keel_obs_flight_boot_flags(uint8_t opt_level, bool shared, int64_t mem_max, int64_t mem_cap,
+                                   int64_t cpu_quota, int64_t cpu_period, uint32_t carriers,
+                                   uint64_t fd_limit, uint64_t min_fds);
+
 void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
                                         uint8_t opt_level,
                                         uint8_t recovery_class,
@@ -217,34 +203,9 @@ void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
         boot->rlimit_nofile_soft = (uint64_t)rl.rlim_cur;
     }
 
-    uint32_t flags = 0u;
-    if (opt_level == 0u) flags |= KEEL_BOOT_FLAG_DEGRADED_OPT_O0;
-    if (!is_shared_file) flags |= KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE;
-    if (boot->cgroup_mem_max_bytes > 0 && configured_mem_cap_bytes > boot->cgroup_mem_max_bytes) {
-        flags |= KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION;
-    }
-    if (boot->rlimit_nofile_soft > 0u && required_min_fds > boot->rlimit_nofile_soft) {
-        flags |= KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION;
-    }
-    if (boot->cgroup_cpu_quota_us > 0 && boot->cgroup_cpu_period_us > 0) {
-        int64_t cores = (boot->cgroup_cpu_quota_us + boot->cgroup_cpu_period_us - 1) / boot->cgroup_cpu_period_us;
-        if ((int64_t)configured_carriers > cores * 2) {
-            flags |= KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE;
-        }
-    }
-    boot->boot_flags = flags;
-}
-
-static int flight_reserve_file(int fd, size_t bytes) {
-#if defined(__APPLE__)
-    fstore_t space = {.fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE,
-                      .fst_length = (off_t)bytes};
-    if (fcntl(fd, F_PREALLOCATE, &space) == -1 || ftruncate(fd, (off_t)bytes) == -1)
-        return errno;
-    return 0;
-#else
-    return posix_fallocate(fd, 0, (off_t)bytes);
-#endif
+    boot->boot_flags = keel_obs_flight_boot_flags(opt_level, is_shared_file != 0,
+        boot->cgroup_mem_max_bytes, configured_mem_cap_bytes, boot->cgroup_cpu_quota_us,
+        boot->cgroup_cpu_period_us, configured_carriers, boot->rlimit_nofile_soft, required_min_fds);
 }
 
 static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
@@ -273,7 +234,7 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
             if (fd >= 0) {
                 int rc;
                 do {
-                    rc = force_fallocate_fail ? ENOSPC : flight_reserve_file(fd, map_bytes);
+                    rc = force_fallocate_fail ? ENOSPC : posix_fallocate(fd, 0, (off_t)map_bytes);
                 } while (rc == EINTR);
                 void* p = (rc == 0 && fchmod(fd, 0600) == 0)
                     ? mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
@@ -327,13 +288,11 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     atomic_store_explicit(&out->hdr->allocator_fragmentation_bytes, 0u, memory_order_relaxed);
     atomic_store_explicit(&out->hdr->unattributed_offheap_gap_bytes, 0u, memory_order_relaxed);
     memset(&out->hdr->fatal_packet, 0, sizeof(out->hdr->fatal_packet));
-#if defined(__linux__)
     keel_flight_watchdog_t* watchdog = (void*)((char*)out->hdr + sizeof(*out->hdr));
     watchdog->magic = KEEL_FLIGHT_WATCHDOG_MAGIC;
     out->hdr->carrier_count = KEEL_OBS_MAX_CARRIERS;
     for (uint32_t i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i)
         out->hdr->carriers[i].carrier_id = i;
-#endif
     __atomic_store_n(&out->hdr->magic, KEEL_OBS_SHM_MAGIC, __ATOMIC_RELEASE);
     writer->handle = out;
     atomic_init(&writer->pins, 0u);
@@ -357,9 +316,7 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     return flight_open(out, dir_path, file_path, requested_bytes, restart_gen, force_fallocate_fail);
 }
 
-#if defined(__linux__)
 #include "flight_watchdog.inc"
-#endif
 
 static void flight_close_process(void) {
     if (getpid() == process_flight_pid) keel_obs_shm_oob_close(&process_flight);
@@ -385,11 +342,9 @@ static void flight_open_process(void) {
         flight_close_process();
         return;
     }
-#if defined(__linux__)
     pthread_mutex_lock(&flight_lock);
     if (process_flight_writer) flight_start_watchdog(process_flight.hdr);
     pthread_mutex_unlock(&flight_lock);
-#endif
 }
 
 void keel_obs_flight_start(void) {
@@ -452,6 +407,19 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
 enum { KEEL_FLIGHT_ERR_CAUSAL_LINK = 0x103 };
 #endif
 
+void keel_obs_flight_update_edges(uint32_t* count, keel_obs_shm_lock_edge_t* edges,
+                                  const void** locks, const void* lock,
+                                  const keel_obs_shm_lock_edge_t* edge, uint32_t capacity);
+void keel_obs_flight_allocator_totals(const uint64_t* active, const uint64_t* resident, size_t count,
+                                      _Atomic uint64_t* published);
+
+_Static_assert(sizeof(keel_obs_shm_lock_edge_t) == 32, "flight lock edge layout");
+_Static_assert(offsetof(keel_obs_shm_header_t, allocator_resident_bytes) ==
+               offsetof(keel_obs_shm_header_t, allocator_active_bytes) + 8 &&
+               offsetof(keel_obs_shm_header_t, allocator_fragmentation_bytes) ==
+               offsetof(keel_obs_shm_header_t, allocator_active_bytes) + 16,
+               "flight allocator totals layout");
+
 /* Called under flight_lock. A zero owner clears matching edges. A zero
  * waiter clears every edge for the resource on release. */
 static void flight_update_lock_edges(flight_writer_t* writer, const void* lock,
@@ -465,26 +433,8 @@ static void flight_update_lock_edges(flight_writer_t* writer, const void* lock,
     uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
     atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
-    uint32_t i = 0;
-    if (edge.owner_task_id_gen) {
-        while (i < hdr->lock_edge_count && hdr->lock_edges[i].waiter_task_id_gen != edge.waiter_task_id_gen) ++i;
-        if (i < KEEL_OBS_MAX_LOCK_EDGES) {
-            hdr->lock_edges[i] = edge;
-            writer->edge_locks[i] = lock;
-            if (i == hdr->lock_edge_count) ++hdr->lock_edge_count;
-        }
-    } else {
-        while (i < hdr->lock_edge_count) {
-            if (writer->edge_locks[i] == lock && (!edge.waiter_task_id_gen ||
-                hdr->lock_edges[i].waiter_task_id_gen == edge.waiter_task_id_gen)) {
-                uint32_t last = --hdr->lock_edge_count;
-                hdr->lock_edges[i] = hdr->lock_edges[last];
-                writer->edge_locks[i] = writer->edge_locks[last];
-            } else {
-                ++i;
-            }
-        }
-    }
+    keel_obs_flight_update_edges(&hdr->lock_edge_count, hdr->lock_edges,
+                                 writer->edge_locks, lock, &edge, KEEL_OBS_MAX_LOCK_EDGES);
     atomic_store_explicit(&hdr->seqlock, seq + 2u, memory_order_release);
     atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
     flight_release_fatal();
@@ -515,34 +465,9 @@ void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_
     if (!keel_obs_flight_lock_tracking()) return;
     pthread_mutex_lock(&flight_lock);
     flight_writer_t* writer = process_flight_writer;
-    if (writer) {
-        // CoMutex keeps its one-byte C ABI. Track ownership out of band only
-        // while the process recorder is active.
-        uint64_t address = (uintptr_t)lock;
-        size_t bucket = ((address >> 4) ^ (address >> 12)) % 64;
-        flight_mutex_owner_t** entry = &writer->mutex_owners[bucket];
-        while (*entry && (*entry)->lock != lock) entry = &(*entry)->next;
-        if (action == KEEL_FLIGHT_MUTEX_ACQUIRE) {
-            if (!*entry) {
-                *entry = malloc(sizeof(**entry));
-                if (*entry) **entry = (flight_mutex_owner_t){.lock = lock};
-            }
-            if (*entry) (*entry)->task = task;
-        } else if (action == KEEL_FLIGHT_MUTEX_RELEASE) {
-            if (*entry) {
-                flight_mutex_owner_t* held = *entry;
-                *entry = held->next;
-                free(held);
-                flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){0});
-            }
-        } else if (*entry) {
-            const uint64_t owner = action == KEEL_FLIGHT_MUTEX_WAIT ? (*entry)->task : 0;
-            flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){
-                .valid = 1u, .resource_id = (uint32_t)(address ^ (address >> 32)),
-                .owner_task_id_gen = owner, .waiter_task_id_gen = task,
-            });
-        }
-    }
+    keel_obs_shm_lock_edge_t edge;
+    if (writer && keel_obs_flight_update_mutex_owner(writer->mutex_owners, lock, task, action, &edge))
+        flight_update_lock_edges(writer, lock, edge);
     pthread_mutex_unlock(&flight_lock);
 }
 
@@ -701,16 +626,8 @@ void keel_obs_shm_oob_sample_allocator_frag(keel_obs_shm_oob_handle_t* h,
                                             const uint64_t* thread_resident_ledgers,
                                             size_t thread_count) {
     if (!h || !h->hdr) return;
-    uint64_t active_sum = 0u;
-    uint64_t resident_sum = 0u;
-    for (size_t i = 0; i < thread_count; ++i) {
-        if (thread_active_ledgers) active_sum += thread_active_ledgers[i];
-        if (thread_resident_ledgers) resident_sum += thread_resident_ledgers[i];
-    }
-    uint64_t frag = resident_sum > active_sum ? (resident_sum - active_sum) : 0u;
-    atomic_store_explicit(&h->hdr->allocator_active_bytes, active_sum, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->allocator_resident_bytes, resident_sum, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->allocator_fragmentation_bytes, frag, memory_order_release);
+    keel_obs_flight_allocator_totals(thread_active_ledgers, thread_resident_ledgers, thread_count,
+                                     &h->hdr->allocator_active_bytes);
 }
 
 int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out_fatal,
@@ -760,9 +677,7 @@ static void flight_close(keel_obs_shm_oob_handle_t* h) {
     while (atomic_load(&writer->pins) != 0u) sched_yield();
     if (h == &process_flight) {
         // Signal handlers and carriers can still use the mapping during exit.
-#if defined(__linux__)
         flight_stop_watchdog();
-#endif
         pthread_mutex_lock(&flight_lock);
     } else {
         munmap(h->hdr, h->mapped_bytes);
@@ -818,9 +733,7 @@ bool keel_obs_flight_check_err_attribution(uint64_t (*emit_error)(void), uint32_
 #endif
 
 /* Conformance probe with a private recorder and deterministic contention. */
-#if defined(__linux__)
 __attribute__((weak))
-#endif
 bool keel_obs_flight_check_drop_accounting(void) {
     keel_obs_shm_oob_handle_t handle;
     if (flight_open(&handle, NULL, NULL, 0, 1, 0) != 0) return false;

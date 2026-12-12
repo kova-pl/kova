@@ -474,6 +474,31 @@ static void drop_newest_and_page_budget(void) {
     keel_obs_destroy(stub);
 }
 
+static void tagged_event_admission(void) {
+    test_clock_t clock = {.now = 1000};
+    const keel_obs_config_t cfg = config_for(&clock);
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const int64_t worker = cfg.worker_count + 1;
+    CHECK(keel_obs_emit_tagged(stub, worker, 123, site) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(clock_reads(&clock) == 0);
+
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 21, default_ttl, site);
+    CHECK(keel_obs_emit_tagged(stub, worker, 123, 0) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(keel_obs_emit_tagged(stub, worker, 123, site) == KEEL_OBS_EMIT_RECORDED);
+    request_t poll = poll_request(&cfg, lease.lease_id, 1, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &poll) == KEEL_OBS_OK && poll.body.page.count == 1);
+    const keel_obs_event_rec_t *event = &poll.body.page.records[0];
+    CHECK(event->worker_id == 1 && event->generation == 1);
+    CHECK(event->entity_id == 123 && event->request_tag == 123 && event->fields[0] == 123);
+
+    advance_clock(&clock, default_ttl);
+    CHECK(keel_obs_emit_tagged(stub, worker, 456, site) == KEEL_OBS_EMIT_INACTIVE);
+    const uint64_t reads = clock_reads(&clock);
+    CHECK(keel_obs_emit_tagged(stub, worker, 789, site) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(clock_reads(&clock) == reads);
+    keel_obs_destroy(stub);
+}
+
 static void breaker_transitions(void) {
     test_clock_t clock = {.now = 1000};
     const keel_obs_config_t cfg = config_for(&clock);
@@ -1499,6 +1524,7 @@ int main(void) {
         {"double-blind sensitive fields and ring bytes", sensitive_fields_are_double_blind},
         {"200,000 miss attempts and pool cap", miss_storm_and_pool},
         {"DROP_NEWEST and empty/partial page accounting", drop_newest_and_page_budget},
+        {"tagged event admission, projection and lease expiry", tagged_event_admission},
         {"four breaker states and fixed probe quota", breaker_transitions},
         {"immutable TTL, worker reclamation and reservation rate", lease_ttl_and_rate_limit},
         {"bounded idempotency history", finite_idempotency_history},

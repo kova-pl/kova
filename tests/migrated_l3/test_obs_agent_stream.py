@@ -21,6 +21,8 @@ import shutil
 import tempfile
 import unittest
 
+from compiler_sidecar import stage_compiler
+
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE1 = ROOT / "compiler"
@@ -63,7 +65,7 @@ import std.collections.{Vec}
 import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_buf_free}
 import std.text.{byte_len, byte_slice}
 
-extern "c" fn keel_argv(idx: i64) -> String
+extern "C" fn keel_argv(idx: i64) -> String
 
 fn escaped_quote() -> String {
     let buffer = unsafe { keel_buf_new() }
@@ -209,8 +211,14 @@ class AgentStreamTests(unittest.TestCase):
         cls.source = sources / "main.kova"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
+        compiler = stage_compiler(cls.compiler, cls.work)
+        for directory in (cls.compiler.parent, cls.compiler.parent.parent):
+            response = directory / "keel_backend_libs.rsp"
+            if response.is_file():
+                cls.env.setdefault("KEEL_BACKEND_RSP", str(response))
+                break
         result = subprocess.run(
-            [cls.compiler, "build", cls.source, "-o", cls.binary],
+            [compiler, "build", cls.source, "-o", cls.binary],
             cwd=cls.work, env=cls.env, capture_output=True, timeout=300,
         )
         if result.returncode:
