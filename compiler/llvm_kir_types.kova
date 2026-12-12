@@ -395,6 +395,7 @@ pub struct LkpCguOptions {
     pub keep_object: bool = false,
     pub stackless: bool = false,
     pub fingerprint: String = "",
+    pub line_tables: bool = false,
     pub release_nonlto: bool = false,
     pub balance_bodies: bool = false,
     pub coro_groups: Option[Vec[i64]] = None,
@@ -761,7 +762,7 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64
 }
 
 fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identity: String,
-                      declarations: String, release_nonlto: bool, projected: bool) -> String {
+                      declarations: String, options: LkpCguOptions, projected: bool) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe {
@@ -778,16 +779,26 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identit
             } else if f.source != "" {
                 unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
                 let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
-                if release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
+                if options.release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
                 else { lkp_normalize(source, buffer) }
                 unsafe { keel_buf_push_byte(buffer, 10) }
             }
-            if !release_nonlto && (f.location.line != 0 || !f.locations.is_empty()) {
+            if options.line_tables && (f.location.line != 0 || !f.locations.is_empty()) {
                 unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
                 let mut j = 0
                 while j < f.locations.len() {
                     unsafe { keel_buf_push_str(buffer, "stmt-loc " + lkp_cgu_location(module, f.locations.index_get(j), "")) }
                     j += 1
+                }
+            }
+            if options.line_tables {
+                for j in f.instruction_start..f.instruction_end {
+                    let loc = module.instructions.index_get(j).location
+                    if loc.line <= 0 { continue }
+                    unsafe {
+                        keel_buf_push_str(buffer, "inst-loc " + fmt_i64(j - f.instruction_start) + " " +
+                            lkp_cgu_location(module, loc, ""))
+                    }
                 }
             }
         }
@@ -956,7 +967,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         } else { fmt_i64(i) + "/" + fmt_i64(count) }
         let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, names, globals) }
             else { declarations }
-        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options.release_nonlto, projected)
+        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options, projected)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }

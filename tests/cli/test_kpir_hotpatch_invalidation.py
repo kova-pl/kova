@@ -220,6 +220,35 @@ pub fn read_value() -> i64 { let record: Pair = value(); return record.data }
         self.assertIn("kova llvm input: pir-module", log)
         self.command(output)
 
+    def test_moving_an_inline_aspect_statement_invalidates_debug_cgu(self):
+        source = self.directory / "aspect.kova"
+        original = """\
+fn hook() {}
+@pure
+comptime fn aspect_factory() -> ComptimeClosure {
+    return static_closure(hook)
+}
+@aspect(aspect_factory())
+fn target(mut x: i64) -> i64 {
+    let increment = x + 2
+
+    x = increment * 3
+    return x
+}
+fn main() -> i64 {
+    let mut x = 1
+    return target(mut x) - 9
+}
+"""
+        source.write_text(original, encoding="utf-8")
+        exe = self.directory / ("aspect.exe" if os.name == "nt" else "aspect")
+        self.assertGreater(self.timings(self.build_native(source, exe))["cgu_misses"], 0)
+        self.assertEqual(self.timings(self.build_native(source, exe))["cgu_misses"], 0)
+        source.write_text(original.replace("\n\n    x = increment * 3\n", "\n    x = increment * 3\n\n"),
+                          encoding="utf-8")
+        self.assertGreater(self.timings(self.build_native(source, exe))["cgu_misses"], 0)
+        self.command(exe)
+
     def test_direct_stable_entry_dispatches_through_live_uds_slot(self):
         native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
         image = os.environ.get("KOVA_HOTPATCH_LINUX_IMAGE")
