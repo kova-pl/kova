@@ -100,7 +100,7 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
     return 0
 }
 
-fn emit_cleanup_place(st: CompilerState, binding: i64) {
+fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
     if binding < 0 || read_state_cell(st.cleanup_addressing) == 0 || !var_mutable(st, binding) { return }
     let ty = var_type(st, binding)
     if ty < 0 { return }
@@ -108,10 +108,18 @@ fn emit_cleanup_place(st: CompilerState, binding: i64) {
     let pos = ivec_get(st.var_positions, binding)
     let kir = ty_to_kir(st, ty)
     let ptr_ty = f"ptr_mut:{kir}"
-    let storage = stack_slot_address(st, pos, f"cleanup_place:{kir}", ptr_ty,
-        f"(var {var_kir_name(st, binding)})")
+    let value = f"(var {var_kir_name(st, binding)})"
+    let storage = if borrowed {
+        scoped_mut_address(st, raw_pointer_type(st, pos, ty, true), value)
+    } else {
+        stack_slot_address(st, pos, f"cleanup_place:{kir}", ptr_ty, value)
+    }
     emit_stmt(st, "LET", "let", f" {ptr} {ptr_ty} {storage}")
     svec_set(st.var_cleanup_places, binding, ptr)
+}
+
+fn emit_cleanup_place(st: CompilerState, binding: i64) {
+    bind_cleanup_place(st, binding, false)
 }
 
 fn register_cold_error_guard(st: CompilerState, pos: i64, ty: i64, value: String, id: i64) -> String {
@@ -251,22 +259,12 @@ fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> S
     return hir_frontend_scoped_expr(st, rendered, ty, kir_block(body, local))
 }
 
-fn cleanup_cancel_condition(st: CompilerState, error_flag: String) -> String {
-    write_state_cell(st.error_cleanup_used, 1)
-    let place = hir_frontend_record(st, f"(var {error_flag})", TY_BOOL, HirFrontendValue.Binding(error_flag))
-    let canceled = hir_frontend_render_call(st, TY_BOOL, "keel_task_is_cancelled", 0)
-    return hir_frontend_binary(st, f"(bin || {place} {canceled})", TY_BOOL, "||", place, canceled)
-}
-
 fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
     let bindings = ivec_new()
     let references = ivec_get(cleanup, 3)
     let mut i = 0
     while i < ivec_get(cleanup, 4) {
         if contains_number(references, ivec_get(st.var_positions, i)) {
-            // Mutable receiver parameters can be borrowed by the caller.
-            // Preserve their existing place-based KIR when no local slot exists.
-            if var_mutable(st, i) && str_eq(cleanup_place_name(st, i), "") { return 0 }
             let _binding = ivec_push(bindings, i)
         }
         i += 1
@@ -341,40 +339,23 @@ fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, 
         hir_frontend_statement(st, "LET", "let", f" {flag} bool {initial}", flag, "bool", "", "", initial)
     }
     let captures = cleanup_capture_bindings(st, cleanup)
-    let mark = if captures != 0 {
-        emit_defer_callback(st, pos, captures, body, on_error)
-    } else {
-        ""
-    }
+    let mark = emit_defer_callback(st, pos, captures, body, on_error)
     hir_frontend_control(st, "DEFER", "", " (defer (block", "", "", "", "")
-    if !str_eq(mark, "") {
-        let normal_exit = hir_frontend_integer(st, 8, 0)
-        let reason = if on_error {
-            write_state_cell(st.error_cleanup_used, 1)
-            let place = hir_frontend_record(st, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
-            let error_exit = hir_frontend_integer(st, 8, 1)
-            let result = hir_frontend_if(st, f"(ifexpr i32 {place} {error_exit} {normal_exit})", 8, place, error_exit, normal_exit)
-            let canceled = hir_frontend_render_call(st, TY_BOOL, "keel_task_is_cancelled", 0)
-            let cancel_exit = hir_frontend_integer(st, 8, 3)
-            hir_frontend_if(st, f"(ifexpr i32 {canceled} {cancel_exit} {result})", 8, canceled, cancel_exit, result)
-        } else { normal_exit }
-        let args = svec_new()
-        let _mark = svec_push(args, hir_frontend_record(st, f"(var {mark})", 0, HirFrontendValue.Binding(mark)))
-        let _reason = svec_push(args, reason)
-        let call = hir_frontend_render_call(st, TY_VOID, "keel_cleanup_unwind_to", args)
-        hir_frontend_statement(st, "EXPR", "expr", f" {call}", "", "", "", "", call)
-    } else {
-        let block = kir_block(body, "")
-        let work = hir_frontend_scoped_expr(st, f"(with_expr void none {block})", TY_VOID, block)
-        if on_error {
-            let condition = cleanup_cancel_condition(st, flag)
-            hir_frontend_control(st, "IF", f" {condition}", f" (if {condition} (block", "", "", "", condition)
-            hir_frontend_statement(st, "EXPR", "expr", f" {work}", "", "", "", "", work)
-            hir_frontend_control(st, "ENDIF", "", "))", "", "", "", "")
-        } else {
-            hir_frontend_statement(st, "EXPR", "expr", f" {work}", "", "", "", "", work)
-        }
-    }
+    let normal_exit = hir_frontend_integer(st, 8, 0)
+    let reason = if on_error {
+        write_state_cell(st.error_cleanup_used, 1)
+        let place = hir_frontend_record(st, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
+        let error_exit = hir_frontend_integer(st, 8, 1)
+        let result = hir_frontend_if(st, f"(ifexpr i32 {place} {error_exit} {normal_exit})", 8, place, error_exit, normal_exit)
+        let canceled = hir_frontend_render_call(st, TY_BOOL, "keel_task_is_cancelled", 0)
+        let cancel_exit = hir_frontend_integer(st, 8, 3)
+        hir_frontend_if(st, f"(ifexpr i32 {canceled} {cancel_exit} {result})", 8, canceled, cancel_exit, result)
+    } else { normal_exit }
+    let args = svec_new()
+    let _mark = svec_push(args, hir_frontend_record(st, f"(var {mark})", 0, HirFrontendValue.Binding(mark)))
+    let _reason = svec_push(args, reason)
+    let call = hir_frontend_render_call(st, TY_VOID, "keel_cleanup_unwind_to", args)
+    hir_frontend_statement(st, "EXPR", "expr", f" {call}", "", "", "", "", call)
     hir_frontend_control(st, "ENDDEFER", "", "))", "", "", "", "")
 }
 
