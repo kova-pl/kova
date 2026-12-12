@@ -477,11 +477,10 @@ pub struct entrypoint {}
 
 pub struct Input { pub value: i64 }
 
+@io
 pub fn apply[T](
     input: Input,
-    transform:
-        @pure
-        fn(i64) -> T,
+    transform: fn(i64) -> T,
 ) -> T {
     return transform(input.value)
 }
@@ -492,6 +491,7 @@ pub fn apply[T](
     source.write_text("""package demo.calls
 import operations
 
+@io
 @operations.entrypoint
 fn calculate(seed: i64) -> i64 {
     return apply(Input { value: 42 }, |value: i64| value + seed)
@@ -501,7 +501,8 @@ fn calculate(seed: i64) -> i64 {
     report = export(source, temp / "calls.json", "--analysis-filter=operations.entrypoint")
     entry, = report["functions"]
     assert entry["qualified_name"] == "demo.calls.calculate"
-    annotation, = entry["annotations"]
+    annotation, = [item for item in entry["annotations"]
+                   if item["qualified_name"] == "operations.entrypoint"]
     assert annotation["qualified_name"] == "operations.entrypoint"
     source_bytes = source.read_bytes()
     annotation_literal = b"@operations.entrypoint"
@@ -517,7 +518,7 @@ fn calculate(seed: i64) -> i64 {
     assert source_bytes[span["offset"]:span["end_offset"]] == (
         b"apply(Input { value: 42 }, |value: i64| value + seed)"
     )
-    assert span["line"] == 6 and span["col"] == 12
+    assert span["line"] == 7 and span["col"] == 12
     assert source_bytes.splitlines()[span["line"] - 1][span["col"] - 1:].startswith(b"apply(")
     specialization = symbols[call["link_name"]]
     assert specialization["qualified_name"] == call["callee"] and specialization["package"] == "operations"
