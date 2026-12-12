@@ -2350,11 +2350,17 @@ keel_source_path(_kova_rt_arena_island "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/
 list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_core}" "${_kova_rt_arena_island}"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/system_allocator.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/perf_counters.kova")
+# The intermediate compiler linked with the seed FS stubs can only read
+# files. Track all inputs for both observation and core objects in that case.
+set(_kova_rt_exact_depfile ${KOVA_USE_EXACT_DEPFILE})
+if(_keel_seed_fs_cache_inputs AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+    set(_kova_rt_exact_depfile OFF)
+endif()
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.
 set(_kova_rt_source_membership_args)
-if(KOVA_USE_EXACT_DEPFILE)
+if(_kova_rt_exact_depfile)
     keel_source_membership_hash(_kova_rt_source_membership_hash
         ${_kova_rt_sources} ${_keel_shared_core_sources})
     set(_kova_rt_source_membership_args
@@ -2393,14 +2399,16 @@ endif()
 foreach(source IN LISTS _keel_obs_roots)
     get_filename_component(stem "${source}" NAME_WE)
     set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
-    set(source_deps ${_kova_rt_sources})
+    set(source_deps ${_kova_rt_sources} ${_keel_shared_core_sources})
     set(rewrite)
-    if(KOVA_USE_EXACT_DEPFILE)
+    set(depfile_arg)
+    set(depfile_keyword)
+    if(_kova_rt_exact_depfile)
         set(source_deps "${source}" "${_keel_rewrite_depfile}")
         set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
             ${_kova_rt_source_membership_args} "${object}.d" "${object}")
+        keel_depfile_args("${object}.d")
     endif()
-    keel_depfile_args("${object}.d")
     add_custom_command(OUTPUT "${object}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
         COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${source}"
@@ -2584,9 +2592,7 @@ else()
         set(rewrite)
         set(depfile_arg)
         set(depfile_keyword)
-        # The seed-linked intermediate compiler only provides FS reads.
-        # Track the full source set until the final compiler can write depfiles.
-        if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_seed_fs_cache_inputs)
+        if(_kova_rt_exact_depfile)
             set(source_deps "${piece}" "${_keel_rewrite_depfile}" "${_keel_runtime-core_cache_manifest}")
             set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
                 ${_kova_rt_source_membership_args} "${object}.d" "${object}")

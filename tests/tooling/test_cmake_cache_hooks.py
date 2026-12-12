@@ -195,6 +195,28 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 self.assertIn("libkova_rt_core.a", public)
                 self.assertNotIn("--link-object", public)
 
+    def test_runtime_depfiles_require_a_writable_compiler(self):
+        objects = ["obs_c_abi_exports", "mem_c_abi_exports"]
+        if platform.system() == "Linux":
+            objects.extend(["obs_flight_recorder", "obs_flight_watchdog"])
+        extension = "obj" if os.name == "nt" else "o"
+        for mode, option in (
+            ("seed", "-DKEEL_BOOTSTRAP_FROM_SEED=ON"),
+            ("cached", f"-DKEEL_PREBUILT_STAGE1_COMPILER={self.fake_compiler(self.work)}"),
+        ):
+            build = self.work / mode
+            self.configure(build, option, "-DKOVA_USE_EXACT_DEPFILE=ON")
+            for name in objects:
+                with self.subTest(mode=mode, name=name):
+                    target = f"kova_rt/{name}.{extension}"
+                    commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                    compile_line = commands.stdout.splitlines()[-1]
+                    self.assertEqual("--emit-depfile" in compile_line, mode == "cached")
+                    self.assertEqual("rewrite_kova_depfile.py" in compile_line, mode == "cached")
+                    if mode == "seed":
+                        query = self.command("ninja", "-C", build, "-t", "query", target)
+                        self.assertIn("runtime/atomic.kova", query.stdout.replace("\\", "/"))
+
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
