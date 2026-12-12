@@ -6,9 +6,9 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.broadcast.{Broadcast, BroadcastErr}
 import std.sync.{Channel, Completion, Mutex}
-import std.time.{Deadline}
 import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
+import std.time.{Deadline}
 
 @no_suspend
 extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
@@ -513,7 +513,10 @@ fn test_parked_receive_cancellation(timed: bool) -> void {
     let joined = scope.join()
     let hits = unsafe { keel_rt_audit_oom_hits() }
     unsafe { keel_rt_audit_oom_disarm() }
-    require("parked receive scope was canceled", match joined { Err(SpawnErr.Canceled) => true, _ => false })
+    require(
+        "parked receive scope was canceled",
+        match joined { Err(SpawnErr.Canceled) => true, _ => false },
+    )
     require("receive reacquires without allocating shield scratch", hits == 0)
     require("canceled receive clears its registration", !receiver.is_waiting())
     match receiver.recv_timeout(0) {
@@ -783,6 +786,28 @@ fn test_generic_payload() -> void {
     }
 }
 
+fn test_inherited_timeout() -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let group = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 100000000))
+    defer group.destroy()
+    assert(group.spawn(move || {
+        require("timeout while parked", match receiver.recv_timeout(5000) {
+            Err(BroadcastErr.Timeout) => true, _ => false,
+        },
+        )
+        require("timeout at entry", match receiver.recv() {
+            Err(BroadcastErr.Timeout) => true, _ => false,
+        },
+        )
+    }).is_ok())
+    assert(group.join() == Err(SpawnErr.TimedOut))
+}
+
 fn main() -> i64 {
     let domain = TestDomain.create(46)
     defer domain.destroy()
@@ -792,6 +817,7 @@ fn main() -> i64 {
     test_subscribe_and_clone_tail()
     test_close_drain_and_unsubscribe()
     test_timeout_expiry_and_ready_winner()
+    test_inherited_timeout()
     test_timeout_wakeup()
     test_receiver_close_wakes_wait()
     test_receiver_destroy_wakes_wait()
