@@ -18,6 +18,8 @@ ENTRY_OBJECTS = {
     "seed_cold_stubs.c.o", "seed_cold_stubs.c.obj",
     "seed_cancel_stubs.c.o", "seed_cancel_stubs.c.obj",
     "seed_mem_stubs.c.o", "seed_mem_stubs.c.obj",
+    "seed_sched_stubs.c.o", "seed_sched_stubs.c.obj",
+    "seed_sim_stubs.c.o", "seed_sim_stubs.c.obj",
     "main.cpp.o", "main.cpp.obj",
 }
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)

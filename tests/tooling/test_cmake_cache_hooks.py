@@ -285,21 +285,26 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         for argument in arguments:
                             self.assertIn(argument, lines[0])
 
-    def test_makefiles_backend_response_omits_seed_carrier_stub_objects(self):
+    def test_makefiles_backend_response_omits_seed_stub_objects(self):
         target = self.work / "CMakeFiles" / "kova-seed-boot.dir"
         target.mkdir(parents=True)
+        sources = sorted((ROOT / "bootstrap").glob("seed_*_stubs.c"))
+        self.assertTrue(sources)
         for extension in ("o", "obj"):
             with self.subTest(extension=extension):
-                stub = f"CMakeFiles/kova-seed-boot.dir/bootstrap/seed_carrier_wait_stubs.c.{extension}"
+                stubs = [f"CMakeFiles/kova-seed-boot.dir/bootstrap/{source.name}.{extension}"
+                         for source in sources]
                 (target / "link.txt").write_text(
-                    f"cc {stub} -o kova-seed-boot libkeel_rt.a\n", encoding="utf-8",
+                    f"cc {' '.join(stubs)} -o kova-seed-boot libkeel_rt.a\n", encoding="utf-8",
                 )
                 self.command(
                     sys.executable, ROOT / "scripts/gen_backend_rsp.py", self.work,
                     "--msvc-runtime=MultiThreaded",
                 )
                 response = (self.work / "keel_backend_libs.rsp").read_text(encoding="utf-8")
-                self.assertNotIn("seed_carrier_wait_stubs", response)
+                for source in sources:
+                    with self.subTest(source=source.name):
+                        self.assertNotIn(f"{source.name}.{extension}", response)
                 self.assertIn("libkeel_rt.a", response)
 
     def test_backend_response_rejects_unexpanded_generator_expressions(self):
