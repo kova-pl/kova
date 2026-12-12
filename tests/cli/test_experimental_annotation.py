@@ -119,3 +119,24 @@ def test_package_allow_and_deny(consumer):
     source = "package app\n" + CALL.format("")
     assert not run('@allow(experimental, reason: "migration")\n' + source)
     assert "E0809" in codes(run("@deny(experimental)\n" + source))
+
+
+def test_direct_submodule_inherits_package_stability(consumer, sdk):
+    library, run = consumer
+    library.write_text('@experimental(reason: "package preview")\n' + library.read_text())
+    leaf = library.with_name("term.kova")
+    meta = leaf.with_suffix(".bmeta")
+    leaf.write_text("package std.probe\npub fn color() -> i64 { return 1 }\n")
+    source = "import std.probe.term.{color}\nfn main() -> i64 { return color() }\n"
+    try:
+        assert codes(run(source)) == ["W0113"]
+        result = subprocess.run([sdk[1], "check", leaf, "--emit-bmeta"],
+                                capture_output=True, check=True, timeout=90)
+        assert b'"experimental":"package preview"' in result.stdout
+        meta.write_bytes(result.stdout)
+        leaf.unlink()
+        library.unlink()
+        assert codes(run(source)) == ["W0113"]
+    finally:
+        leaf.unlink(missing_ok=True)
+        meta.unlink(missing_ok=True)
