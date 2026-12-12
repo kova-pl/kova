@@ -29,6 +29,12 @@ SEED_IO(bool, keel_reactor_timer_poll, (keel_reactor_timer_t* timer, keel_io_err
 SEED_IO(void, keel_reactor_timer_release, (keel_reactor_timer_t* timer))
 SEED_IO(keel_io_err_t, keel_reactor_watch_fd_async, (keel_reactor_t* r, intptr_t fd, unsigned e,
         uint64_t d, keel_io_waker_cb_t cb, void* ctx))
+SEED_IO(keel_offload_pool_t*, keel_offload_pool_create, (size_t workers, size_t capacity))
+SEED_IO(void, keel_offload_pool_destroy, (keel_offload_pool_t* pool))
+SEED_IO(keel_io_err_t, keel_offload_pool_run, (keel_offload_pool_t* pool, keel_blocking_fn_t fn,
+        void* arg, keel_cancel_state_t* cancel, int64_t* out))
+/* Compiler filesystem calls can run synchronously before the native pack. */
+int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) { return fn ? fn(arg) : 0; }
 #else
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -147,6 +153,10 @@ int32_t kova_pal_socket_close(int64_t fd) {
 #include "keel/runtime/rt_internal.h"
 #include "rt_stackless_internal.h"
 #include <limits.h>
+
+static KEEL_THREAD_LOCAL uintptr_t active_offload;
+uintptr_t* kova_pal_active_offload(void) { return &active_offload; }
+bool kova_pal_on_coroutine(void) { return keel_current_carrier().hooks->is_coro; }
 
 static _Atomic(uintptr_t) io_singletons[3];
 uintptr_t kova_pal_io_once(int32_t index, uintptr_t (*initialize)(void)) {
