@@ -526,6 +526,14 @@ class CMakeCacheHooksTests(unittest.TestCase):
         self.assertIn("missing required keel_host_* shims", " ".join(result.stderr.split()))
         self.assertIn("keel_host_hard_link", result.stderr)
 
+        # A build-tree response file names only the C runtime. Self-link
+        # also loads the sibling pure-Kova archive containing the host shims.
+        runtime = self.work / "libkeel_rt.a"
+        shutil.copyfile(legacy, runtime)
+        shutil.copyfile(current, self.work / "libkova_rt_core.a")
+        rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
+        self.configure(self.work / "split", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+
     def test_prebuilt_backend_shim_archive_formats(self):
         shims = (
             "keel_host_clonefile", "keel_host_file_fileno", "keel_host_fsync",
