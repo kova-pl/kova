@@ -15,6 +15,8 @@ typedef enum {
     KEEL_TLS_IO_FAILED = -5,
     KEEL_TLS_CANCELED = -6,
     KEEL_TLS_TIMED_OUT = -7,
+    KEEL_TLS_WANT_READ = -8,
+    KEEL_TLS_WANT_WRITE = -9,
 } keel_tls_status_t;
 
 typedef enum {
@@ -65,11 +67,16 @@ int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity);
  * After a failed I/O operation, close the stream. */
 int64_t keel_tls_write(int64_t handle, const char* data, int64_t length, uint64_t deadline_ns);
 int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadline_ns);
+/* Like read, without waiting for socket readiness. On WANT_READ or WANT_WRITE,
+ * wait for that event and retry. No application bytes were copied. */
+int64_t keel_tls_read_step(int64_t handle, char* data, int64_t length, uint64_t deadline_ns);
 int64_t keel_tls_send_str(int64_t handle, const char* text, uint64_t deadline_ns);
 int64_t keel_tls_send_buffer(int64_t handle, int64_t buffer, uint64_t deadline_ns);
 int64_t keel_tls_recv_buffer(int64_t handle, int64_t buffer, uint64_t deadline_ns);
 /* Send close_notify when possible and always release the owned socket. */
 int32_t keel_tls_close(int64_t handle, uint64_t deadline_ns);
+/* Exchange close_notify within the deadline and always release the socket. */
+int32_t keel_tls_close_graceful(int64_t handle, uint64_t deadline_ns);
 
 #ifdef __cplusplus
 }

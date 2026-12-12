@@ -271,9 +271,99 @@ class PirSccAndTooling(CompilerTest):
         allocation = self.source("allocation.kova", ALLOC_SOURCE)
         self.check_failure(allocation, "E0219")
 
+    def test_completion_wait_until_may_suspend(self):
+        prefix = """import std.sync.{Completion}
+
+fn wait_for_completion(ready: Completion) {
+    ready.wait_until(1_000_000) catch {}
+}
+"""
+        no_suspend = self.source("completion_contract.kova", prefix + """
+@no_suspend
+pub fn must_not_suspend(ready: Completion) { wait_for_completion(ready) }
+
+fn main() {}
+""")
+        self.check_failure(no_suspend, "E0220")
+        borrow = prefix + """
+fn main() -> i64 {
+    let values: [3]i64 = [0, 1, 2]
+    let view = values[1..3]
+    wait_for_completion(Completion.create())
+    return view[0]
+}
+"""
+        self.check_failure(self.source("completion_borrow.kova", borrow), "E0912")
+        before = self.source("completion_before.kova", borrow.replace(
+            "    wait_for_completion(Completion.create())\n    return view[0]",
+            "    let value = view[0]\n    wait_for_completion(Completion.create())\n    return value",
+        ))
+        self.command(self.compiler, "check", before)
+
+    def test_tcp_accept_and_reactor_destroy_may_suspend(self):
+        for module, receiver, call in (
+            ("net", "TcpListener", "let _accepted = resource.accept() catch { return }"),
+            ("io", "Reactor", "resource.destroy()"),
+        ):
+            with self.subTest(receiver=receiver):
+                prefix = f"""import std.{module}.{{{receiver}}}
+
+fn wait(resource: {receiver}) {{ {call} }}
+"""
+                contract = self.source(f"{module}_contract.kova", prefix + f"""
+@no_suspend
+@io
+pub fn must_not_suspend(resource: {receiver}) {{ wait(resource) }}
+
+fn main() {{}}
+""")
+                self.check_failure(contract, "E0220")
+                borrow = self.source(f"{module}_borrow.kova", prefix + f"""
+@io
+pub fn read_after_wait(resource: {receiver}) -> i64 {{
+    let values: [3]i64 = [0, 1, 2]
+    let view = values[1..3]
+    wait(resource)
+    return view[0]
+}}
+
+fn main() {{}}
+""")
+                self.check_failure(borrow, "E0912")
+
     def test_plain_check_runs_pir_on_allocation_only_kir(self):
         allocation = self.source("pir-allocation.kova", PIR_ONLY_ALLOC_SOURCE)
         self.assertIn("effect contract violated in", self.check_failure(allocation, "E0219"))
+
+    def test_typed_error_manager_scope_can_suspend_and_return_a_value(self):
+        source = self.source("typed_error_scope.kova", """
+import std.err.{ServiceErrMgr, StrictErrMgr}
+
+fn suspendable_value() -> i64 {
+    return select { tick_ns(0) => 42 }
+}
+
+fn main() {
+    let service = ServiceErrMgr.new()
+    defer service.destroy()
+    let strict = StrictErrMgr.new()
+    defer strict.destroy()
+
+    let answer = with (err: service) { suspendable_value() }
+    assert_eq(answer, 42)
+    let other = with (err: strict) { suspendable_value() }
+    assert_eq(other, 42)
+}
+""")
+        kir = self.directory / "typed_error_scope.kir"
+        self.command(self.compiler, "check", source)
+        self.command(self.compiler, "build", source, "-o", self.directory / "typed_error_scope",
+                     f"--emit-kir={kir}")
+        forms = kir.read_text()
+        for manager in ("ServiceErrMgr", "StrictErrMgr"):
+            self.assertIn(f"$impl.ErrorManagerV1.{manager}.decide", forms)
+        self.assertNotIn("(call keel_rt_trap_try_call", forms)
+        self.command(self.directory / "typed_error_scope")
 
     def test_effect_masks_and_no_alloc_violation_survive_kpir_roundtrip(self):
         source = self.source("typed.kova", TYPED_SOURCE)
@@ -282,7 +372,8 @@ class PirSccAndTooling(CompilerTest):
         self.source("scc.kir", SCC_KIR)
         driver = self.source("scc.kova", PIR_DRIVER)
         binary = self.directory / "verify-scc"
-        self.command(self.compiler, "build", driver, "-o", binary)
+        self.command(self.compiler, "build", driver, "-o", binary,
+                     env=dict(self.env, KEEL_KIR_LOCS="0"))
         self.command(binary)
 
     def test_arena_peak_tracks_largest_body_across_many_functions(self):

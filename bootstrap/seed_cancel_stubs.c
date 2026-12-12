@@ -71,6 +71,35 @@ SEED_SYNC_STUB(void, keel_completion_complete, keel_completion_t* c)
 SEED_SYNC_STUB(keel_wait_status_t, keel_completion_wait, keel_completion_t* c, WAIT_LIMITS)
 SEED_SYNC_STUB(void, keel_mpmc_chan_wait_op_cancel_recv, CHANNEL, WAIT_ARM)
 
+/* Older seed objects name the handle ABI even when compiling only. */
+SEED_SYNC_STUB(int64_t, keel_vthread_chan_create, int64_t capacity)
+SEED_SYNC_STUB(void, keel_vthread_chan_close, int64_t channel)
+SEED_SYNC_STUB(void, keel_vthread_chan_destroy, int64_t channel)
+SEED_SYNC_STUB(int64_t, keel_vthread_chan_send, int64_t channel, int64_t value)
+SEED_SYNC_STUB(int64_t, keel_vthread_chan_recv, int64_t channel, int64_t slot)
+SEED_SYNC_STUB(int64_t, keel_vthread_chan_try_recv, int64_t channel, int64_t slot)
+SEED_SYNC_STUB(int64_t, keel_sync_export_handle, int64_t handle, int64_t kind)
+SEED_SYNC_STUB(int64_t, keel_sync_import_handle, int64_t token, int64_t kind)
+SEED_SYNC_STUB(void, keel_sync_chan_destroy, int64_t channel)
+SEED_SYNC_STUB(int64_t, keel_sync_chan_send, int64_t channel, int64_t value)
+SEED_SYNC_STUB(int64_t, keel_sync_chan_recv, int64_t channel, int64_t slot)
+SEED_SYNC_STUB(int64_t, keel_sync_mutex_create, void)
+SEED_SYNC_STUB(int64_t, keel_sync_mutex_lock, int64_t handle)
+SEED_SYNC_STUB(void, keel_sync_mutex_unlock, int64_t handle)
+SEED_SYNC_STUB(void, keel_sync_mutex_destroy, int64_t handle)
+SEED_SYNC_STUB(int64_t, keel_sync_sem_create, int64_t permits)
+SEED_SYNC_STUB(int64_t, keel_sync_sem_acquire, int64_t handle)
+SEED_SYNC_STUB(void, keel_sync_sem_release, int64_t handle)
+SEED_SYNC_STUB(void, keel_sync_sem_destroy, int64_t handle)
+SEED_SYNC_STUB(int64_t, keel_sync_completion_create, void)
+SEED_SYNC_STUB(void, keel_sync_completion_complete, int64_t handle)
+SEED_SYNC_STUB(int64_t, keel_sync_completion_wait, int64_t handle)
+SEED_SYNC_STUB(void, keel_sync_completion_destroy, int64_t handle)
+
+int64_t keel_vthread_slot_create(void) { return (int64_t)(intptr_t)calloc(1, sizeof(int64_t)); }
+int64_t keel_vthread_slot_value(int64_t slot) { return *(int64_t*)(intptr_t)slot; }
+void keel_vthread_slot_destroy(int64_t slot) { free((void*)(intptr_t)slot); }
+
 #if defined(_WIN32)
 /* COFF resolves all references in an extracted archive member before
  * discarding unused sections. These references never run in the seed. */

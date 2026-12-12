@@ -372,7 +372,7 @@ verify_issue37() {
     verify check "$fixtures/core_i37_neg_retired_arena.kova" 1 E0703
     verify check "$fixtures/core_i37_neg_bad_manager.kova" 1 E0705
     verify check "$fixtures/core_i37_neg_ref_write.kova" 1 E0706
-    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0707
+    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0712
     verify check "$fixtures/core_i37_neg_unique_leak.kova" 1 E0709
     verify check "$fixtures/core_i37_neg_result_copy.kova" 1 E0710
     verify check "$fixtures/core_i37_neg_result_discard.kova" 1 E0711
@@ -1151,7 +1151,7 @@ verify_v1() {
             v1_p0_s1_neg_pinned.kova) code=E0904 ;;
             v1_p0_s1_neg_buffer_escape.kova|v1_p0_s1_neg_evacuate_reference.kova|\
             v1_p0_s1_neg_mode_crossing.kova|v1_p0_s1_neg_spawn_result.kova) code=E0905 ;;
-            v1_p0_s1_neg_slice_storage.kova) code=E0906 ;;
+            v1_p0_s1_neg_slice_storage.kova) code=E0712 ;;
             v1_p0_s1_neg_arena_error.kova) code=E0907 ;;
             v1_p0_s1_neg_cross_island.kova|v1_p0_s1_neg_cross_write.kova|\
             v1_p0_s1_neg_parallel_allocation.kova|v1_p0_s1_neg_spawn_capture.kova) code=E0908 ;;

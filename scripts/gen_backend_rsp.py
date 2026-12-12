@@ -13,10 +13,15 @@ import sys
 ENTRY_OBJECTS = {
     "boot_from_kir.c.o", "boot_from_kir.c.obj",
     "seed_wait_stubs.c.o", "seed_wait_stubs.c.obj",
+    "seed_carrier_wait_stubs.c.o", "seed_carrier_wait_stubs.c.obj",
     "seed_causal_stubs.c.o", "seed_causal_stubs.c.obj",
     "seed_cold_stubs.c.o", "seed_cold_stubs.c.obj",
     "seed_cancel_stubs.c.o", "seed_cancel_stubs.c.obj",
     "seed_mem_stubs.c.o", "seed_mem_stubs.c.obj",
+    "seed_sched_stubs.c.o", "seed_sched_stubs.c.obj",
+    "seed_fs_cache_stubs.c.o", "seed_fs_cache_stubs.c.obj",
+    "seed_debug_os_stubs.c.o", "seed_debug_os_stubs.c.obj",
+    "seed_sim_stubs.c.o", "seed_sim_stubs.c.obj",
     "main.cpp.o", "main.cpp.obj",
 }
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)

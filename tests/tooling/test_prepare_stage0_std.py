@@ -29,6 +29,11 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
         assert atomic == core_atomic.replace("package core.atomic", "package rt.atomic")
     for layout in ("stage1", "compiler"):
         assert (staged / layout / "kova_s1.kova").is_file()
+        contracts = (staged / layout / "hir_contracts.kova").read_text(encoding="utf-8")
+        assert "let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)" in contracts
+        assert "fn_hir_arena.evacuate(value)" not in contracts
+    original = (root / "compiler/hir_contracts.kova").read_text(encoding="utf-8")
+    assert "fn_hir_arena.evacuate(value)" in original
 
 
 @pytest.mark.parametrize("is_directory", [False, True], ids=["file", "directory"])

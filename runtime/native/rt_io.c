@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_net_public.h"
 #include "rt_socket_internal.h"
@@ -2767,4 +2768,60 @@ size_t keel_io_reap_orphans(keel_io_loop_t* loop) {
     loop->orphans.reaped = 0;
     keel_os_mutex_unlock(&loop->gate);
     return count;
+}
+
+typedef struct {
+    keel_cpu_entry_fn_t entry;
+    int64_t arg;
+    keel_domain_t* domain;
+    void* arena;
+    keel_attenuation_cap_t cap;
+} cpu_call_t;
+
+static int64_t run_cpu_call(void* arg) {
+    const cpu_call_t* call = arg;
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_context_frame_t* previous = *slot;
+    keel_context_frame_t frame = {.domain = call->domain};
+    *slot = &frame;
+    keel_mem_push(call->arena);
+    keel_cap_scope_t cap;
+    keel_cap_scope_push(&cap, call->cap);
+    const int64_t result = call->entry(call->arg);
+    keel_cap_scope_pop(&cap);
+    keel_mem_pop();
+    *slot = previous;
+    return result;
+}
+
+keel_io_err_t kova_vthread_cpu_run(keel_offload_pool_t* pool, keel_cpu_entry_fn_t entry, int64_t arg) {
+    /* The caller lends its arena until the callback finishes. */
+    cpu_call_t call = {
+        .entry = entry, .arg = arg, .domain = keel_current_frame()->domain,
+        .arena = keel_mem_current(), .cap = keel_cap_snapshot(),
+    };
+    return keel_offload_pool_run(pool, run_cpu_call, &call, NULL, NULL);
+}
+
+int64_t keel_io_reactor_create(void) {
+    return (int64_t)(intptr_t)keel_reactor_create();
+}
+
+int64_t keel_io_reactor_sleep_ns(int64_t reactor, int64_t ns) {
+    if (ns < 0) return KEEL_IO_OTHER;
+    if (keel_task_is_canceled()) return KEEL_IO_CANCELED;
+    return keel_reactor_sleep_ns((keel_reactor_t*)(intptr_t)reactor, (uint64_t)ns, keel_cancel_current());
+}
+
+void keel_io_reactor_destroy(int64_t reactor) {
+    keel_reactor_destroy((keel_reactor_t*)(intptr_t)reactor);
+}
+
+int64_t keel_io_offload_create(int64_t workers, int64_t capacity) {
+    if (workers < 0 || capacity < 0 || (uint64_t)workers > SIZE_MAX || (uint64_t)capacity > SIZE_MAX) return 0;
+    return (int64_t)(intptr_t)keel_offload_pool_create((size_t)workers, (size_t)capacity);
+}
+
+void keel_io_offload_destroy(int64_t pool) {
+    keel_offload_pool_destroy((keel_offload_pool_t*)(intptr_t)pool);
 }

@@ -8,7 +8,7 @@ import std.resilience.{
     CAUSE_CIRCUIT_OPEN, CAUSE_CIRCUIT_TRIPPED, CircuitBreaker, CircuitState, RetryPolicy,
     current_failure_cause, current_failure_related_occurrence_id, record_failure_cause, retry_sync, retry_with_budget,
 }
-import std.sync.{Completion}
+import std.sync.{Channel, Completion}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 extern "C" fn keel_coro_yield()
@@ -189,9 +189,75 @@ fn test_closed_requests_keep_trip_cause() {
     interleave_closed_requests(true)
 }
 
-@test("a closed request without a breadcrumb trips with a fresh cause")
+@test("an overlapping success preserves the pre-admission watermark")
 fn test_closed_request_ignores_pre_admission_cause() {
     interleave_closed_requests(false)
+}
+
+@test("unrelated reports and healthy admissions preserve live watermarks")
+fn test_live_watermarks_survive_unrelated_tasks() {
+    let reported = CircuitBreaker.create(1, 100)
+    defer reported.destroy()
+    let healthy = CircuitBreaker.create(1, 100)
+    defer healthy.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let healthy_ready = Completion.create()
+    defer healthy_ready.destroy()
+    let admitted = Completion.create()
+    defer admitted.destroy()
+    let reported_done = Completion.create()
+    defer reported_done.destroy()
+    let healthy_done = Completion.create()
+    defer healthy_done.destroy()
+    let count = CacheWordStorage.create(1)
+    defer count.destroy()
+    let manager = TaskMgr.local(32)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+
+    assert(manager.spawn(move || {
+        let prior = record_failure_cause(412, 48)
+        assert(reported.allow(10))
+        ready.complete()
+        assert(healthy_done.wait_until(deadline).is_ok())
+        reported.record_failure(12)
+        let first_trip = reported.trip_cause()
+        assert(first_trip.occurrence_id > prior.occurrence_id)
+        assert(first_trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    }).is_ok())
+    assert(manager.spawn(move || {
+        let prior = record_failure_cause(414, 50)
+        assert(healthy.allow(10))
+        healthy_ready.complete()
+        assert(healthy_done.wait_until(deadline).is_ok())
+        healthy.record_failure(12)
+        assert(healthy.trip_cause().occurrence_id > prior.occurrence_id)
+        assert(healthy.trip_cause().cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    }).is_ok())
+    assert(manager.spawn(move || {
+        assert(ready.wait_until(deadline).is_ok())
+        assert(healthy_ready.wait_until(deadline).is_ok())
+        let _ = record_failure_cause(413, 49)
+        assert(reported.allow(11))
+        admitted.complete()
+    }).is_ok())
+    assert(manager.spawn(move || {
+        assert(admitted.wait_until(deadline).is_ok())
+        reported.record_success()
+        reported_done.complete()
+    }).is_ok())
+    for i in 0..24 {
+        assert(manager.spawn(move || {
+            assert(reported_done.wait_until(deadline).is_ok())
+            assert(current_failure_cause().occurrence_id == 0)
+            assert(healthy.allow(11))
+            let done = count.load(0) + 1
+            count.store(0, done)
+            if done == 24 { healthy_done.complete() }
+        }).is_ok())
+    }
+    assert(manager.join(deadline))
 }
 
 @test("one task retains separate admissions for overlapping breakers")
@@ -213,7 +279,7 @@ fn test_overlapping_breaker_admissions() {
     assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
 }
 
-@test("overlapping admissions to the same breaker preserve outer watermark")
+@test("a success clears the breaker admission")
 fn test_nested_breaker_admissions_keep_outer_watermark() {
     let breaker = CircuitBreaker.create(1, 100)
     defer breaker.destroy()
@@ -224,22 +290,118 @@ fn test_nested_breaker_admissions_keep_outer_watermark() {
     breaker.record_failure(12)
     assert(breaker.state() == CircuitState.Open)
     let trip = breaker.trip_cause()
-    assert_msg(trip.occurrence_id > earlier.occurrence_id,
-        "the outer failure must trip with a fresh cause after the inner success")
-    assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    assert_msg(trip.occurrence_id == earlier.occurrence_id,
+        "a subsequent unadmitted failure uses the current cause")
 }
 
-@test("destroy drains both outstanding admissions to the same breaker")
-fn test_breaker_destroy_drains_admissions() {
+@test("breaker admissions do not accumulate on the task slot")
+fn test_breaker_admissions_do_not_accumulate() {
     let breaker = CircuitBreaker.create(1, 100)
+    let _ = record_failure_cause(413, 53)
     let before = unsafe { keel_task_causal_test_admission_count() }
-    let _ = record_failure_cause(412, 52)
-    assert(breaker.allow(10))
-    assert(breaker.allow(11))
-    assert(unsafe { keel_task_causal_test_admission_count() } == before + 2)
+    for i in 0..1000 { assert(breaker.allow(i)) }
+    assert_eq(unsafe { keel_task_causal_test_admission_count() }, before)
+    breaker.record_success()
     breaker.destroy()
-    assert_msg(unsafe { keel_task_causal_test_admission_count() } == before,
-        "destroy must release both admissions before task exit")
+    assert_eq(unsafe { keel_task_causal_test_admission_count() }, before)
+}
+
+@test("cross-task outcomes clear admissions without leaving task-slot state")
+fn test_cross_task_breaker_outcomes() {
+    let breaker = CircuitBreaker.create(1, 100)
+    defer breaker.destroy()
+    let failure_breaker = CircuitBreaker.create(1, 100)
+    defer failure_breaker.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let admitted = Completion.create()
+    defer admitted.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+    let requests = Channel[i64].create(1)
+    defer requests.destroy()
+    let responses = Channel[i64].create(1)
+    defer responses.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    assert(manager.spawn(move || {
+        assert(ready.wait_until(deadline).is_ok())
+        let _ = record_failure_cause(420, 60)
+        let before = unsafe { keel_task_causal_test_admission_count() }
+        for i in 0..1000 {
+            assert(breaker.allow(i))
+            assert(failure_breaker.allow(i))
+        }
+        admitted.complete()
+        assert(finished.wait_until(deadline).is_ok())
+        for i in 0..64 {
+            assert(breaker.allow(i))
+            assert(requests.send(i).is_ok())
+            assert(responses.recv().is_ok())
+        }
+        assert_eq(unsafe { keel_task_causal_test_admission_count() }, before)
+    }).is_ok())
+    assert(manager.spawn(move || {
+        let cause = record_failure_cause(421, 61)
+        ready.complete()
+        assert(admitted.wait_until(deadline).is_ok())
+        breaker.record_success()
+        failure_breaker.record_failure(1001)
+        assert(failure_breaker.trip_cause().occurrence_id == cause.occurrence_id)
+        finished.complete()
+        for i in 0..64 {
+            assert(requests.recv().is_ok())
+            breaker.record_success()
+            assert(responses.send(i).is_ok())
+        }
+    }).is_ok())
+    assert(manager.join(deadline))
+}
+
+@test("an evicted breaker admission still excludes its prior failure")
+fn test_evicted_breaker_admission_excludes_stale_failure() {
+    let first = CircuitBreaker.create(1, 100)
+    defer first.destroy()
+    let others = [CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100)]
+    let stale = record_failure_cause(414, 54)
+    assert(first.allow(10))
+    for i in 0..5 {
+        assert(others[i].allow(10))
+    }
+    first.record_failure(11)
+    assert(first.state() == CircuitState.Open)
+    let trip = first.trip_cause()
+    assert_msg(trip.occurrence_id > stale.occurrence_id,
+        "an evicted admission must trip with a fresh cause")
+    assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    for i in 0..5 {
+        others[i].destroy()
+    }
+}
+
+@test("unrelated admissions preserve a subsequent failure and do not affect unadmitted failures")
+fn test_evicted_breaker_admission_keeps_new_failure() {
+    let first = CircuitBreaker.create(1, 100)
+    defer first.destroy()
+    let others = [CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100)]
+    let prior = record_failure_cause(415, 55)
+    assert(first.allow(10))
+    let failure = record_failure_cause(416, 56)
+    assert(failure.occurrence_id > prior.occurrence_id)
+    for i in 0..5 { assert(others[i].allow(10)) }
+    first.record_failure(11)
+    assert(first.trip_cause().occurrence_id == failure.occurrence_id)
+    for i in 0..5 { others[i].record_success() }
+    let unadmitted = CircuitBreaker.create(1, 100)
+    defer unadmitted.destroy()
+    unadmitted.record_failure(12)
+    assert(unadmitted.trip_cause().occurrence_id == failure.occurrence_id)
+    for i in 0..5 { others[i].destroy() }
 }
 
 @test("a fresh cause can trip a breaker without an admission")

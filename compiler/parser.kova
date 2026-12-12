@@ -1,5 +1,6 @@
 package kova_stage1
 
+import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import parser_atomic
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
@@ -3321,6 +3322,7 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let local_allocation = active != 0 && active == read_state_cell(st.island_memory) && str_eq(manager, "")
     let qualifier = if requested_mutable || local_allocation { HIR_REF_MUT } else { HIR_REF_ANY }
     let ref_ty: i64 = managed_ref_type(st, pos, inner, qualifier)
+    let borrowed = if type_contains_slice_or_ref(st, inner) { placement_origin(st, inner, value) } else { 0 }
     if requested_mutable && !local_allocation {
         report_error_at(st, pos, "E0908", "a mutable reference allocation requires the active island's memory scope")
     } else if arena && (frontend_hir_type_facts(st, inner) & HIR_MODAL_ERROR) != 0 {
@@ -3331,14 +3333,18 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         report_error_at(st, pos, "E0714", "`new` cannot place an `@unique` value behind a shared reference")
     } else if inner == 3 {
         report_error_at(st, pos, "E0202", "`new` requires a non-void value")
-    } else if !str_eq(manager, "") {
-        // Both operands are evaluated under the ambient context. Only the
-        // resulting allocation uses the explicit placement manager.
-        value = temporary_value(st, inner, value)
-        set_last_ty(st, ref_ty)
-        let allocation: String = "(NEW_IN " + manager + " " + value + ")"
-        remember_placement(st, allocation, manager_depth)
-        return allocation
+    } else {
+        check_borrowed_storage(st, pos, borrowed, manager_depth)
+        if !str_eq(manager, "") {
+            // Both operands are evaluated under the ambient context. Only the
+            // resulting allocation uses the explicit placement manager.
+            value = temporary_value(st, inner, value)
+            set_last_ty(st, ref_ty)
+            let allocation: String = "(NEW_IN " + manager + " " + value + ")"
+            remember_placement(st, allocation, manager_depth)
+            remember_placement_origin(st, allocation, borrowed)
+            return allocation
+        }
     }
     set_last_ty(st, ref_ty)
     if lint_source_rule(st, pos) && read_state_cell(st.loop_depth) > 0 && !arena && manager_depth == 0 {
@@ -3349,6 +3355,7 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     if manager_depth > 0 {
         let reference: String = temporary_value(st, ref_ty, allocation)
         remember_placement(st, reference, manager_depth)
+        remember_placement_origin(st, reference, borrowed)
         return reference
     }
     return allocation
@@ -4070,6 +4077,9 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
     let rhs: String = parse_expected(st, ty)
     let actual: i64 = get_last_ty(st)
     check_scoped_borrow_transfer(st, rhs_pos, actual, rhs, false)
+    if op == 61 && aggregate_kind(st, pointer_ty) == AGG_REF && type_contains_slice_or_ref(st, actual) {
+        check_borrowed_storage(st, rhs_pos, placement_origin(st, actual, rhs), expression_arena_depth(st, stable_pointer))
+    }
     flow_value_use(st, rhs_pos, rhs, actual, 8)
     let prelude: String = end_capture(st, previous)
     let mut value: String = rhs
@@ -4131,6 +4141,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let mut through_heap: bool = false
     let mut read_only_ref = HIR_REF_NONE
     let mut indexed: bool = false
+    let mut indexed_slice: bool = false
     let mut array_places: i64 = 0
     let scoped_place = id >= 0 && str_starts_with(svec_get(st.var_cleanup_places, id), "$scoped_mut.")
     while true {
@@ -4152,6 +4163,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
             indexed = true
             if qualifier != HIR_REF_NONE && qualifier != HIR_REF_MUT { read_only_ref = qualifier }
             if aggregate_kind(st, base_ty) != 20 {
+                indexed_slice = true
                 through_heap = false
                 writable = slice_is_mutable(st, base_ty)
             }
@@ -4213,6 +4225,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
         report_error_at(st, rhs_pos, "E0712", "cannot store a value containing an `@view` in a heap field")
+    } else if through_heap && op == 61 && type_contains_slice_or_ref(st, get_last_ty(st)) {
+        check_borrowed_storage(st, rhs_pos, placement_origin(st, get_last_ty(st), rhs), expression_arena_depth(st, place))
     }
     let mut value: String = rhs
     if op == 61 {
@@ -4237,8 +4251,15 @@ fn parse_assignment(st: CompilerState, op: i64) {
         return
     }
     if indexed && id >= 0 {
-        check_placement_origin_escape(st, rhs_pos, placement_origin(st, get_last_ty(st), rhs),
-            ivec_get(st.var_arena_depths, id))
+        let origin = placement_origin(st, get_last_ty(st), rhs)
+        let destination = ivec_get(st.var_arena_depths, id)
+        let errors = error_count(st)
+        if indexed_slice {
+            check_borrowed_storage(st, rhs_pos, origin, destination)
+        }
+        if error_count(st) == errors {
+            check_placement_origin_escape(st, rhs_pos, origin, destination)
+        }
     }
     hir_frontend_statement(st, "SET", "set", " " + place + " " + value, "", "", "", place, value)
     write_fixed_array_places(st, array_places, scoped_place)
@@ -5447,6 +5468,9 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 i += 1
             }
             emit_line(st, buf_as_str(shim))
+            if has_decl_flag(effect_mask(ivec_get(st.fn_flags, id)), 1) {
+                emit_line(st, f"ATTR fn {name}.$dyn_mut no_suspend")
+            }
         }
     }
     if start >= 0 {
@@ -5537,9 +5561,9 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
         write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, start))
         if read_state_cell(st.cleanup_addressing) != 0 {
-            let mut parameter = if mutable_receiver || place_receiver { 1 } else { 0 }
+            let mut parameter = 0
             while parameter < ivec_len(param_types) {
-                emit_cleanup_place(st, parameter)
+                bind_cleanup_place(st, parameter, parameter == 0 && (mutable_receiver || place_receiver))
                 parameter += 1
             }
         }
@@ -5589,7 +5613,8 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
             emit_line(st, block)
             emit_line(st, "ENDFN")
             if mutable_receiver {
-                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, setup + body)
+                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, setup + body,
+                    has_decl_flag(effect_mask(ivec_get(st.fn_flags, id)), 1))
             }
             if place_receiver {
                 let header: String = buf_as_str(signature)
