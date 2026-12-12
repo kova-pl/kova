@@ -1,7 +1,10 @@
 """KOV-1491 end-to-end compiler integration."""
 
+import hashlib
+import json
 import os
 import platform
+import re
 import shlex
 import shutil
 
@@ -74,6 +77,81 @@ int main(int argc, char **argv) {
 
 
 class KpirHotpatchInvalidation(CompilerTest):
+    def build_native(self, input_path, output, **variables):
+        return self.command(
+            self.compiler, "build", input_path, "--timings", "--format=json", "-o", output,
+            env=dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
+                     KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1",
+                     KOVA_CACHE_DIR=str(self.directory / "cache"), **variables),
+            read=True,
+        )
+
+    def declaration_edit(self, name, original, changed, consumer_text, first, second, kind):
+        root = self.directory / name
+        source = root / "src"
+        source.mkdir(parents=True)
+        (root / "mod.kova").write_text('Mod { name: "demo", paths: ["src"] }\n', encoding="utf-8")
+        declared = source / "declared.kova"
+        reader = source / "reader.kova"
+        reader.write_text(consumer_text, encoding="utf-8")
+        (source / "main.kova").write_text(
+            "import reader.{read_value}\nfn main() -> i64 { print_i64(read_value()); return 0 }\n",
+            encoding="utf-8",
+        )
+        unchanged = hashlib.sha256(reader.read_bytes()).digest()
+        exe = root / ("demo.exe" if os.name == "nt" else "demo")
+        seen_declarations = []
+        for declaration, expected in ((original, first), (changed, second)):
+            declared.write_text(declaration, encoding="utf-8")
+            log = self.build_native(root, exe)
+            self.assertEqual(self.command(exe, read=True).strip(), str(expected))
+            trace = re.search(r"kova kpir reads [^\n]*read_value\n((?:(?:const|layout) [^\n]+\n)*)", log)
+            self.assertIsNotNone(trace, log[-3000:])
+            read = re.search(rf"^{kind} .+?=([0-9a-f:]+)$", trace[1], re.MULTILINE)
+            self.assertIsNotNone(read, log[-3000:])
+            seen_declarations.append(read[1])
+            timings = json.loads(next(line for line in log.splitlines() if line.startswith('{"project_resolve_us"')))
+            self.assertGreater(timings["cgu_misses"], 0)
+        self.assertNotEqual(*seen_declarations)
+        self.assertEqual(unchanged, hashlib.sha256(reader.read_bytes()).digest())
+
+    def test_const_edit_recompiles_an_unedited_reader(self):
+        before = "package declared\npub const VALUE: i64 = 17\n"
+        self.declaration_edit(
+            "const-edit", before, before.replace("17", "37"),
+            "package reader\nimport declared.{VALUE}\npub fn read_value() -> i64 { return VALUE }\n",
+            17, 37, "const",
+        )
+
+    def test_layout_edit_recompiles_an_unedited_reader(self):
+        before = """\
+package declared
+@repr(.c)
+pub struct Pair { pub data: i64, pub sentinel: i64 }
+pub fn value() -> Pair { return Pair { data: 23, sentinel: 99 } }
+"""
+        self.declaration_edit(
+            "layout-edit", before, before.replace("data: i64, pub sentinel: i64", "sentinel: i64, pub data: i64"),
+            """\
+package reader
+import declared.{Pair, value}
+pub fn read_value() -> i64 { let record: Pair = value(); return record.data }
+""",
+            23, 23, "layout",
+        )
+
+    def test_default_native_build_skips_text_kir_materialization(self):
+        source = self.directory / "default_pipeline.kova"
+        source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
+        output = self.directory / ("default_pipeline.exe" if os.name == "nt" else "default_pipeline")
+        log = self.build_native(source, output, KOVA_STAGE_MEM_TRACE="1", KOVA_LLVM_IR_TRACE="1")
+        report = json.loads(next(line for line in log.splitlines() if line.startswith('{"project_resolve_us"')))
+        self.assertEqual(report["kir_deserialize_us"], 0)
+        self.assertTrue(report["kir_materialization_skipped"])
+        self.assertIn("kova stage memory: pir_default_codegen ", log)
+        self.assertIn("kova llvm input: pir-module", log)
+        self.command(output)
+
     def test_direct_stable_entry_dispatches_through_live_uds_slot(self):
         native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
         image = os.environ.get("KOVA_HOTPATCH_LINUX_IMAGE")
@@ -85,7 +163,7 @@ class KpirHotpatchInvalidation(CompilerTest):
         source = directory / "direct_hotpatch.kova"
         for value, name in ((10, "initial.o"), (30, "patch.o")):
             source.write_text(f"""@export("patch_b")
-pub fn b(value: i64) -> i64 {{ return value + {value} }}
+pub fn b(value: i64) -> i64 {{ return value.wrapping_add({value}) }}
 
 @export("call_b")
 pub fn a(value: i64) -> i64 {{ return b(value) }}

@@ -96,6 +96,7 @@ pub struct LkpFunc {
     pub instruction_start: i64 = 0,
     pub instruction_end: i64 = 0,
     pub source: String = "",
+    pub pir_cache_key: String = "",
     pub location: LkpLocation = LkpLocation {},
     pub source_file: String = "",
     pub cgu_origin: LkpCguOrigin = LkpCguOrigin {},
@@ -772,7 +773,9 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identit
     while i < module.functions.len() {
         if assigned.index_get(i) == index {
             let f = module.functions.index_get(i)
-            if f.source != "" {
+            if f.pir_cache_key != "" {
+                unsafe { keel_buf_push_str(buffer, "pir " + f.signature.name + " " + f.pir_cache_key + "\n") }
+            } else if f.source != "" {
                 unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
                 let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
                 if release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
@@ -829,7 +832,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         if !f.is_extern {
             defined += 1
             if options.balance_bodies {
-                let weight = byte_len(f.source)
+                let weight = if f.pir_cache_key == "" { byte_len(f.source) } else { f.instruction_end - f.instruction_start }
                 total_weight += weight
                 if name == "main" { main_weight = weight }
             } else {
@@ -878,6 +881,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             if f.source != "" {
                 let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
                 signatures.push(byte_slice(f.source, 0, end))
+            } else if f.pir_cache_key != "" || f.is_extern {
+                signatures.push(lkp_signature_text(module, f))
             }
         } else if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
         let group = if let Some(affinity) = groups { affinity.index_get(i) } else { -1 }
@@ -904,7 +909,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
                 bucket += 1
             }
             assigned.push(bucket)
-            weight += byte_len(f.source)
+            weight += if f.pir_cache_key == "" { byte_len(f.source) } else { f.instruction_end - f.instruction_start }
             remaining -= 1
             occupied = true
         }
