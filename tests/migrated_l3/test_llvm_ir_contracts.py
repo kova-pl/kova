@@ -430,7 +430,7 @@ def main():
 struct Payload { value: i64 }
 fn update(target: ref mut Payload) { target.value = 42 }
 fn main() -> i64 {
-    let island = MutIsland[Payload, ArenaMgr].create_with_budget(65536, Payload { value: 1 })
+    let island = MutIsland[Payload].create_with_budget(65536, Payload { value: 1 })
     let result = island.with_mut(|target: ref mut Payload| -> i64 {
         update(target)
         return target.value

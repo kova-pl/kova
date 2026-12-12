@@ -399,7 +399,7 @@ fn main() { print_i64(forward(b.checked(42)).value) }
         for body, diagnostic in (
             ("fn main() { let x = b.T { value: 1 } }", "private field"),
             ("fn bad(x: b.T) { match x { b.T { secret, .. } => {} } }", "struct pattern field"),
-            ("fn main() { let x = bind[b.Sealed](value: 1) }", "INVARIANT_SEAL"),
+            ("fn main() { let x = bind[b.Sealed](value: 1) }", "E0920"),
             ("fn main() { let x = b.Sealed { value: 1 } }", "INVARIANT_SEAL"),
             ("fn bad(x: b.T) -> b.Wrapped { return x }", "expected"),
             ("fn bad(x: b.Wrapped) -> b.T { return x }", "expected"),

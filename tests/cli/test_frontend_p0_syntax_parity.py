@@ -86,9 +86,9 @@ class FrontendParityTest(unittest.TestCase):
             """, "dep.kova")
         self.parity(self.source("""
             package app
-            import dep.{Choice, Choice.Empty as Missing}
+            import dep.{Choice}
             fn f(x: (Choice, i64)) {
-                let (Missing, n) = x else { return }
+                let (Choice.Empty, n) = x else { return }
                 assert_eq(n, n)
             }
             """))

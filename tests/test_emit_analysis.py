@@ -256,18 +256,20 @@ struct Pointer {
     address: * const u8,
     count: usize = 5,
 }
-@repr(.packed, align: 8)
+@repr(.packed)
 struct Packed {
     one: u8,
     two: i32,
     @repr(align: 4)
     three: i16,
 }
+@repr(.c, align: 8)
+struct Aligned { small: u8 }
 fn main() {
     print_i64(std.meta.size_of[* const u8]())
 }
 """, newline="\n")
-    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "repr")
+    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "repr", "repr")
     native = export(source, temp / "native.json")
     host_flag = f"--target={native['target_triple']}"
     binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
@@ -300,8 +302,10 @@ fn main() {
         assert (pointer["size_bytes"], pointer["align_bytes"]) == (width * 3, width)
         assert [field["offset_bytes"] for field in pointer["fields"]] == [0, width, width * 2]
         assert pointer["fields"][2]["default_bytes_hex"] == "05" + "00" * (width - 1)
+        aligned = table["demo.layout.Aligned"]
+        assert (aligned["size_bytes"], aligned["align_bytes"], aligned["align"]) == (8, 8, 8)
         packed = table["demo.layout.Packed"]
-        assert (packed["size_bytes"], packed["align_bytes"], packed["align"]) == (16, 8, 8)
+        assert (packed["size_bytes"], packed["align_bytes"], packed["align"]) == (12, 4, None)
         assert [(field["offset_bytes"], field["align_bytes"]) for field in packed["fields"]] == [
             (0, 1), (1, 1), (8, 4),
         ]

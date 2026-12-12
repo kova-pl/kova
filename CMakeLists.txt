@@ -3340,29 +3340,29 @@ import sys
 import tempfile
 
 cases = [
-    ("cast_unsafe", "fn bad(p: *u8) { let x = p.ptr_cast[*u32]() }", "E0223", "requires an unsafe block"),
-    ("builtin_cast_unsafe", "fn bad(p: *u8) { let x = builtin.ptr_cast[*u32](p) }", "E0223", "requires an unsafe block"),
-    ("from_addr_unsafe", "fn bad(a: usize) { let x = ptr.from_addr[*u8](a) }", "E0223", "requires an unsafe block"),
-    ("read_unsafe", "fn bad(p: *u8) -> u8 { return *p }", "E0223", "dereference requires an unsafe block"),
+    ("cast_unsafe", "fn bad(p: *const u8) { let x = p.ptr_cast[*const u32]() }", "E0223", "requires an unsafe block"),
+    ("builtin_cast_unsafe", "fn bad(p: *const u8) { let x = builtin.ptr_cast[*const u32](p) }", "E0223", "requires an unsafe block"),
+    ("from_addr_unsafe", "fn bad(a: usize) { let x = ptr.from_addr[*const u8](a) }", "E0223", "requires an unsafe block"),
+    ("read_unsafe", "fn bad(p: *const u8) -> u8 { return *p }", "E0223", "dereference requires an unsafe block"),
     ("write_unsafe", "fn bad(p: *mut u8) { *p = 1 }", "E0223", "dereference requires an unsafe block"),
-    ("write_readonly", "fn bad(p: *u8) { unsafe { *p = 1 } }", "E0203", "read-only raw pointer"),
-    ("bitcast_pointer_source", "fn bad(p: *u8) { let x = unsafe { p.bitcast[usize]() } }", "E0202", "integer source and target"),
-    ("bitcast_pointer_target", "fn bad(a: usize) { let x = unsafe { a.bitcast[*u8]() } }", "E0202", "integer source and target"),
-    ("bitcast_pointers", "fn bad(p: *u8) { let x = unsafe { p.bitcast[*u32]() } }", "E0202", "integer source and target"),
-    ("cast_integer_source", "fn bad(a: usize) { let x = unsafe { a.ptr_cast[*u8]() } }", "E0202", "raw pointer source and target"),
-    ("cast_integer_target", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast[usize]() } }", "E0202", "raw pointer source and target"),
-    ("cast_missing_target", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast() } }", "E0202", "one raw pointer target type"),
-    ("cast_extra_target", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast[*u8, *u32]() } }", "E0202", "one raw pointer target type"),
-    ("cast_extra_source", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast[*u8](p) } }", "E0202", "one source value"),
+    ("write_readonly", "fn bad(p: *const u8) { unsafe { *p = 1 } }", "E0203", "read-only raw pointer"),
+    ("bitcast_pointer_source", "fn bad(p: *const u8) { let x = unsafe { p.bitcast[usize]() } }", "E0202", "integer source and target"),
+    ("bitcast_pointer_target", "fn bad(a: usize) { let x = unsafe { a.bitcast[*const u8]() } }", "E0202", "integer source and target"),
+    ("bitcast_pointers", "fn bad(p: *const u8) { let x = unsafe { p.bitcast[*const u32]() } }", "E0202", "integer source and target"),
+    ("cast_integer_source", "fn bad(a: usize) { let x = unsafe { a.ptr_cast[*const u8]() } }", "E0202", "raw pointer source and target"),
+    ("cast_integer_target", "fn bad(p: *const u8) { let x = unsafe { p.ptr_cast[usize]() } }", "E0202", "raw pointer source and target"),
+    ("cast_missing_target", "fn bad(p: *const u8) { let x = unsafe { p.ptr_cast() } }", "E0202", "one raw pointer target type"),
+    ("cast_extra_target", "fn bad(p: *const u8) { let x = unsafe { p.ptr_cast[*const u8, *const u32]() } }", "E0202", "one raw pointer target type"),
+    ("cast_extra_source", "fn bad(p: *const u8) { let x = unsafe { p.ptr_cast[*const u8](p) } }", "E0202", "one source value"),
     ("addr_integer", "fn bad(a: usize) { let x = a.addr() }", "E0202", "raw pointer source"),
-    ("addr_target", "fn bad(p: *u8) { let x = p.addr[usize]() }", "E0202", "no target types"),
-    ("addr_extra_source", "fn bad(p: *u8) { let x = p.addr(p) }", "E0202", "one source value"),
-    ("from_addr_signed", "fn bad(a: isize) { let x = unsafe { ptr.from_addr[*u8](a) } }", "E0202", "usize"),
-    ("from_addr_float", "fn bad(a: f64) { let x = unsafe { ptr.from_addr[*u8](a) } }", "E0202", "usize"),
-    ("from_addr_pointer", "fn bad(p: *u8) { let x = unsafe { ptr.from_addr[*u8](p) } }", "E0202", "usize"),
+    ("addr_target", "fn bad(p: *const u8) { let x = p.addr[usize]() }", "E0202", "no target types"),
+    ("addr_extra_source", "fn bad(p: *const u8) { let x = p.addr(p) }", "E0202", "one source value"),
+    ("from_addr_signed", "fn bad(a: isize) { let x = unsafe { ptr.from_addr[*const u8](a) } }", "E0202", "usize"),
+    ("from_addr_float", "fn bad(a: f64) { let x = unsafe { ptr.from_addr[*const u8](a) } }", "E0202", "usize"),
+    ("from_addr_pointer", "fn bad(p: *const u8) { let x = unsafe { ptr.from_addr[*const u8](p) } }", "E0202", "usize"),
     ("from_addr_integer_target", "fn bad(a: usize) { let x = unsafe { ptr.from_addr[usize](a) } }", "E0202", "raw pointer target"),
     ("from_addr_missing_target", "fn bad(a: usize) { let x = unsafe { ptr.from_addr(a) } }", "E0202", "one raw pointer target type"),
-    ("from_addr_missing_source", "fn bad() { let x = unsafe { ptr.from_addr[*u8]() } }", "E0202", "one source value"),
+    ("from_addr_missing_source", "fn bad() { let x = unsafe { ptr.from_addr[*const u8]() } }", "E0202", "one source value"),
 ]
 with tempfile.TemporaryDirectory(prefix="keel-bc04-provenance-") as directory:
     expected = {}
@@ -3389,7 +3389,7 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-provenance-") as directory:
 @export
 @no_suspend
 @no_alloc
-fn pointer_address(p: *u8) -> usize { return addr(p) }
+fn pointer_address(p: *const u8) -> usize { return addr(p) }
 @export
 @no_suspend
 @no_alloc
