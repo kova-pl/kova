@@ -5,6 +5,7 @@ package std.crypto
 
 import std.bytes.{Bytes, ByteBuffer, BytesErr}
 import std.encoding
+import random
 import std.json
 import std.internal.rt
 
@@ -293,10 +294,6 @@ fn sha256_finish(mut state: HashWords, input: ByteString, prefix_bytes: u64) -> 
     return sha256_compress(state, final_block)
 }
 
-fn digest_hex_digit(n: i64) -> i64 {
-    return if n < 10 { n + 48 } else { n + 87 }
-}
-
 fn write_hash_word(buffer: i64, word: u32, little: bool) -> void {
     let mut i = 0
     while i < 4 {
@@ -522,8 +519,6 @@ pub fn ct_eq(a: String, b: String) -> bool {
     return difference == 0
 }
 
-extern "C" fn keel_rt_crypto_zeroize(data: *mut u8, length: usize) -> void
-
 pub fn zeroize(buf: []mut u8) -> void {
     if buf.len() == 0 { return }
 
@@ -540,10 +535,6 @@ pub fn zeroize(buf: []mut u8) -> void {
         let data = ptr_load[*mut u8](address, 0)
         keel_rt_crypto_zeroize(data, builtin.lossy_to[usize](buf.len()))
     }
-}
-
-pub fn zeroize_bytes(buf: ByteBuffer) -> void {
-    unsafe { keel_rt_crypto_zeroize(buf.as_mut_ptr(), builtin.lossy_to[usize](buf.len())) }
 }
 
 /// Owns a private copy. Call destroy to wipe and release it.
@@ -592,74 +583,11 @@ impl SecretBytes {
     }
 }
 
-pub enum CryptoErr {
-    InvalidArgument,
-    System,
-    BackendUnavailable,
-    AuthenticationFailed,
-    InvalidToken,
-    UnsupportedAlgorithm,
-    Expired,
-    NotYetValid,
-}
-
-extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
 extern "C" fn keel_rt_crypto_chacha20_poly1305(seal: i32, key: *mut u8, nonce: *mut u8,
     aad: *mut u8, aad_len: usize, input: *mut u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
 extern "C" fn keel_rt_crypto_aes256_gcm(seal: i32, key: *mut u8, nonce: *mut u8,
     aad: *mut u8, aad_len: usize, input: *mut u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
 extern "C" fn keel_rt_crypto_sha512(input: *mut u8, length: usize, output: *mut u8, output_len: usize) -> i32
-
-fn crypto_err(status: i32) -> CryptoErr {
-    return match status {
-        -1 => CryptoErr.InvalidArgument,
-        -3 => CryptoErr.BackendUnavailable,
-        -4 => CryptoErr.AuthenticationFailed,
-        _ => CryptoErr.System,
-    }
-}
-
-fn crypto_buffer(capacity: i64) -> Result[ByteBuffer, CryptoErr] {
-    if capacity < 0 { return Err(CryptoErr.InvalidArgument) }
-    let bytes = Bytes.try_with_capacity(capacity) catch { return Err(CryptoErr.System) }
-    return Ok(bytes)
-}
-
-fn crypto_output(move bytes: ByteBuffer, status: i32) -> Result[ByteBuffer, CryptoErr] {
-    if status == 0 { return Ok(bytes) }
-    bytes.destroy()
-    return Err(crypto_err(status))
-}
-
-fn crypto_wipe_and_destroy(bytes: ByteBuffer) -> void {
-    zeroize_bytes(bytes)
-    bytes.destroy()
-}
-
-pub fn random_bytes(count: i64) -> Result[ByteBuffer, CryptoErr] {
-    let mut bytes = try crypto_buffer(count)
-    if count == 0 { bytes.set_len(0); return Ok(bytes) }
-    let status = unsafe { keel_crypto_random_buffer(bytes.runtime_handle()) }
-    if status == 0 { bytes.set_len(count) }
-    return crypto_output(bytes, status)
-}
-
-pub fn random_hex(byte_count: i64) -> Result[String, CryptoErr] {
-    if byte_count < 0 || byte_count > 4611686018427387903 { return Err(CryptoErr.InvalidArgument) }
-    let bytes = try random_bytes(byte_count)
-    defer crypto_wipe_and_destroy(bytes)
-    let hex = try crypto_buffer(byte_count * 2)
-    defer hex.destroy()
-    let mut index = 0
-    while index < byte_count {
-        let byte = builtin.to[i64](bytes.at(index) ?? { return Err(CryptoErr.System) })
-        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte >> 4))) catch { return Err(CryptoErr.System) }
-        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte & 15))) catch { return Err(CryptoErr.System) }
-        index += 1
-    }
-    let output = hex.to_str() catch { return Err(CryptoErr.System) }
-    return Ok(output)
-}
 
 // RFC 5869 HKDF using the shared SHA-256 and HMAC implementation.
 fn digest_byte(words: HashBlock, index: i64) -> u8 {
