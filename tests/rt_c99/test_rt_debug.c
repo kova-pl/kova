@@ -587,6 +587,14 @@ static void test_wire(const keel_crash_packet_t* packet) {
     keel_crash_packet_t decoded = {0};
     require(keel_debug_packet_decode(&decoded, wire, sizeof(wire)), "decode failed");
     require(memcmp(packet, &decoded, sizeof(*packet)) == 0, "packet round trip changed fields");
+    union {
+        keel_crash_packet_t packet;
+        wire_v1_t wire;
+    } in_place;
+    memcpy(in_place.wire, wire, sizeof(wire));
+    require(keel_debug_packet_decode(&in_place.packet, in_place.wire, sizeof(wire)) &&
+            memcmp(&in_place.packet, &decoded, sizeof(decoded)) == 0,
+            "in-place v1 decode changed fields");
     wire_v1_t encoded_again = {0};
     require(keel_debug_packet_encode(&decoded, encoded_again, sizeof(encoded_again)) &&
             memcmp(encoded_again, wire, sizeof(encoded_again)) == 0, "wire round trip changed bytes");
@@ -647,6 +655,25 @@ static void test_v2_golden_wire(void) {
     require(keel_debug_packet_v2_encode(&packet, wire, sizeof(wire)) &&
             memcmp(wire, expected, sizeof(wire)) == 0,
             "v2 wire format changed");
+
+    union {
+        keel_crash_packet_v2_t packet;
+        uint8_t wire[sizeof(wire) + 1];
+    } overlapping;
+    memcpy(overlapping.wire + 1, wire, sizeof(wire));
+    require(keel_debug_packet_v2_decode(&overlapping.packet, overlapping.wire + 1, sizeof(wire)) &&
+            memcmp(&overlapping.packet, &packet, sizeof(packet)) == 0,
+            "overlapping v2 decode changed fields");
+
+    const keel_fatal_trap_packet_v1_t trap = {packet, {5, 1, 3, 2, 17, 23}};
+    union {
+        keel_fatal_trap_packet_v1_t packet;
+        uint8_t wire[KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE];
+    } in_place;
+    require(keel_debug_fatal_trap_packet_encode(&trap, in_place.wire, sizeof(in_place.wire)) &&
+            keel_debug_fatal_trap_packet_decode(&in_place.packet, in_place.wire, sizeof(in_place.wire)) &&
+            memcmp(&in_place.packet, &trap, sizeof(trap)) == 0,
+            "in-place fatal trap decode changed fields");
 }
 
 #if !defined(_WIN32)
