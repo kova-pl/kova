@@ -463,24 +463,30 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
         index += 1
     }
     if error_count(st) != start_errors || svec_len(values) != ivec_len(types) { return call }
-    // Check the complete argument list so evaluation order cannot hide a loan.
-    // Even distinct bindings can carry aliases to the same managed storage.
-    for n in 0..ivec_len(types) {
-        let place = ivec_get(borrowed, n)
-        if place == 0 || !receiver_projection_has_reference(st, place, 0) { continue }
-        for other in 0..ivec_len(types) {
-            if ivec_get(borrowed, other) == 0 && type_contains_slice_or_ref(st, ivec_get(types, other)) {
-                report_error_at(st, pos, "E0943", "mutable field argument may overlap a reference carried by another argument")
-                return call
-            }
-        }
-    }
     // The lowered with_expr exposes only its result temporary. Collect the
     // possible sources while the original argument places are still intact.
     let mut argument_origin = 0
     for argument in 0..ivec_len(types) {
         let origin = placement_origin(st, ivec_get(types, argument), svec_get(values, argument))
         argument_origin = merge_placement_origins(argument_origin, origin)
+    }
+    // Check the complete argument list so evaluation order cannot hide a loan.
+    // Even distinct bindings can carry aliases to the same managed storage.
+    for n in 0..ivec_len(types) {
+        let place = ivec_get(borrowed, n)
+        if place == 0 || !receiver_projection_has_reference(st, place, 0) { continue }
+        // Diagnose a definite escape before a possible alias.
+        if type_contains_slice_or_ref(st, ivec_get(types, n)) &&
+            mutable_place_storage_type(st, svec_get(values, n)) == -2 {
+            check_borrowed_storage(st, pos, argument_origin, 0)
+            if error_count(st) != start_errors { return call }
+        }
+        for other in 0..ivec_len(types) {
+            if ivec_get(borrowed, other) == 0 && type_contains_slice_or_ref(st, ivec_get(types, other)) {
+                report_error_at(st, pos, "E0943", "mutable field argument may overlap a reference carried by another argument")
+                return call
+            }
+        }
     }
     // A value argument in a mixed call receives its own private temporary.
     let mut init = ""
