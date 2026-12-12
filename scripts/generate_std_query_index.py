@@ -283,7 +283,7 @@ def scan_std(root, experimental_modules=None):
         declared = PACKAGE_LINE.search(masked)
         if not declared or not public_text(declared[1]):
             continue
-        if EXPERIMENTAL_PACKAGE.search(masked):
+        if policy["packages"][package]["tier"] == "STD_EXPERIMENTAL" or EXPERIMENTAL_PACKAGE.search(masked):
             experimental_packages.add(declared[1])
         exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)

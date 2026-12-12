@@ -401,6 +401,10 @@ def load_manifest(path: Path) -> tuple[dict | None, list[Violation]]:
                 )
             )
             continue
+        if (row.get("tier") == "INTERNAL_ONLY") != (row.get("visibility") == "internal"):
+            errors.append(Violation("manifest_invalid", "internal visibility disagrees with tier", package=package))
+        if package.startswith("x.") != (row.get("tier") == "MOVE_TO_X"):
+            errors.append(Violation("manifest_invalid", "extension namespace disagrees with tier", package=package))
         if row.get("tier") not in TIERS:
             errors.append(
                 Violation(
