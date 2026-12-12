@@ -17,6 +17,33 @@ class SliceEscapeAndAlignTests(unittest.TestCase):
         executable = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
         self.kova = Compiler(executable, Path(directory))
 
+    def test_string_bytes_place(self):
+        source = self.kova.source("place.kova", """
+@no_alloc
+fn verify(text: String) {
+    let a = text.as_bytes()
+    let b = text.as_bytes()
+    assert(a.len() == text.len())
+    assert(builtin.addr(a.as_ptr()) == builtin.addr(b.as_ptr()))
+    assert(a[0] == 97)
+}
+fn main() -> i64 {
+    verify("abc")
+    verify("abcdefghijkl")
+    verify("abcdefghijklm")
+    return 0
+}
+""")
+        self.kova.run("run", source)
+
+    def test_string_bytes_direct_escape(self):
+        for expression in ('text.as_bytes()', '"abc".as_bytes()'):
+            with self.subTest(expression=expression):
+                source = self.kova.source("escape.kova", f"""
+fn leak(text: String) -> []u8 {{ return {expression} }}
+""")
+                self.assertIn("E0712", [d["code"] for d in self.kova.diagnostics(source)])
+
     def test_open_string_slice_escape(self):
         for bounds in ("1..", ".."):
             with self.subTest(bounds=bounds):
