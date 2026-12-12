@@ -50,6 +50,13 @@ fn main() -> i64 {
 """)
         self.command(self.compiler, "run", fixture)
 
+    def test_option_coalescing_evaluates_fallback_for_none(self):
+        fixture = self.source("option_fallback_trap", """\
+const VALUE: i64 = None ?? (1 / 0)
+fn main() -> i64 { return VALUE }
+""")
+        self.reject(fixture, "E0813", "comptime division by zero")
+
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
 struct T { number: i64 }
