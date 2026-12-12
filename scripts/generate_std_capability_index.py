@@ -16,6 +16,8 @@ FILE_LIST = "std_capability_files.txt"
 PUBLIC_STABILITIES = {"Stable", "Beta"}
 PACKAGE = r"std(?:\.[A-Za-z_]\w*)+"
 PACKAGE_LINE = re.compile(rf"(?m)^package\s+({PACKAGE})[ \t]*$")
+# Apply only to masked source so comments and string literals cannot opt in.
+EXPERIMENTAL_PACKAGE = re.compile(r"@experimental\s*\([^)]*\)\s*(?:@\w+(?:\([^)]*\))?\s*)*package\b")
 PRIVATE_NAMESPACE = re.compile(PRIVATE_STD.pattern + r"|\bx\.[A-Za-z_]\w*")
 DECLARATION = re.compile(
     r"\b(?:pub\s+(?:extern\s+)?(fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)"
@@ -95,6 +97,8 @@ def scan_std(root, policies):
         declared = PACKAGE_LINE.search(masked)
         if not declared or PRIVATE_NAMESPACE.search(declared[1]):
             continue
+        if EXPERIMENTAL_PACKAGE.search(masked):
+            policies[top_level] = "Beta"
         sources[relative] = (declared[1], public_signatures(source, masked), keel_imports(source))
         for module in import_paths(relative):
             # Nested entries have precedence over a sibling flat file.

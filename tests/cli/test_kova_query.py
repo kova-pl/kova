@@ -88,6 +88,19 @@ impl Visible {
             {("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
         )
 
+    def test_experimental_scanner(self):
+        source = """
+// @experimental(reason: "comment")
+pub fn stable() {}
+@experimental(reason: "unstable")
+@pure
+pub fn preview() {}
+pub fn after() {}
+"""
+        exports, _ = generator.scan_exports(source, generator.mask_keel_source(source))
+        self.assertEqual({e.name: generator.result("std.sample", e)["stability"] for e in exports},
+                         {"stable": "stable", "preview": "experimental", "after": "stable"})
+
     def test_scanner_preserves_fields_traits_and_nested_generics(self):
         source = """
 pub fn ok(_unused: i64) {}
@@ -241,7 +254,8 @@ class KovaQueryTests(unittest.TestCase):
         self.assertEqual(envelope["suggestions"], [])
         self.assertEqual(envelope["version"], json.loads(find_file(INDEX_NAME).read_bytes())["version"])
         row, = envelope["results"]
-        self.assertEqual(set(row), {"symbol", "kind", "module", "scope", "file", "line", "card"})
+        self.assertEqual(set(row), {"symbol", "kind", "module", "scope", "stability", "file", "line", "card"})
+        self.assertEqual(row["stability"], "stable")
         card = row["card"]
         self.assertEqual(set(card), {"import", "constructor", "cleanup", "members", "example", "fields", "total_members"})
         rendered = self.run_query("thread").stdout.decode().splitlines()
@@ -352,6 +366,7 @@ class KovaQueryTests(unittest.TestCase):
         summary = self.query_json("Vec", "--layer=l0")
         self.assertEqual(summary["layer"], "l0")
         self.assertIn("std.collections", [row["symbol"] for row in summary["results"]])
+        self.assertTrue(all(row["stability"] == "stable" for row in summary["results"]))
         self.assertTrue(all(row["kind"] == "module" for row in summary["results"]))
 
     def test_batch_and_extensions(self):
@@ -368,7 +383,7 @@ class KovaQueryTests(unittest.TestCase):
         for key in ("x.toml", "x.yaml", "x.config"):
             results = self.query_json("--module", key)["results"]
             self.assertTrue(results)
-            self.assertTrue(all(row["scope"] == "x" and row["file"].startswith("x/") for row in results))
+            self.assertTrue(all(row["scope"] == "x" and row["stability"] == "x" and row["file"].startswith("x/") for row in results))
 
     def test_scoped_help(self):
         result = subprocess.run([str(BIN), "help", "query"], capture_output=True, timeout=10)
