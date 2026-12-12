@@ -1,7 +1,7 @@
 package kova_stage1
 
 import build_cas
-import std.collections.{BinaryHeap, HashMap, Vec}
+import std.collections.{PriorityQueue, HashMap, Vec}
 import std.text.{ends_with, starts_with}
 
 const CACHE_GC_LOCK: String = "gc.lock"
@@ -173,9 +173,9 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
 
 struct HostCacheGcAction { file: HostCacheEntry, refs: Vec[String], forced: bool }
 
-fn host_cache_gc_enqueue(mut queue: BinaryHeap, actions: Vec[HostCacheGcAction], slot: i64) {
+fn host_cache_gc_enqueue(mut queue: PriorityQueue, actions: Vec[HostCacheGcAction], slot: i64) {
     let action = actions.index_get(slot)
-    queue.push_with_priority(if action.forced { slot - actions.len() } else { slot }, slot)
+    queue.push(if action.forced { slot - actions.len() } else { slot }, slot)
 }
 
 fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
@@ -223,7 +223,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
     let counts = HashMap[String, i64].new()
     let slots = HashMap[String, i64].new()
     let actions = Vec[HostCacheGcAction].new()
-    let mut queue = BinaryHeap.min_heap()
+    let mut queue = PriorityQueue[i64].new()
     defer {
         for action in actions { action.refs.destroy() }
         actions.destroy()
@@ -273,7 +273,8 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
     for slot in 0..actions.len() {
         if (counts.get(actions.index_get(slot).file.path) ?? 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
     }
-    while let Some(slot) = queue.pop() {
+    while let Some(item) = queue.pop() {
+        let slot = item.value
         let action = actions.index_get(slot)
         if !action.forced && !needs_free_space && (!pressure || total <= options.low) { break }
         if fs.remove(action.file.path).is_err() { continue }
