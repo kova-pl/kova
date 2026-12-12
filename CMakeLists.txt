@@ -869,7 +869,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_keel_abi.c
     runtime/native/rt_keel_dispatch.c
     runtime/native/rt_io.c
-    runtime/native/rt_net_public.c
+    runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
     runtime/native/kova_pal_tls.c
     runtime/native/rt_http_tls.c
@@ -1644,6 +1644,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set(_keel_seed_cancel_inputs "$<TARGET_OBJECTS:keel_seed_cancel_stubs>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
+        if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+            add_library(keel_seed_net_stubs OBJECT runtime/native/kova_pal_net.c)
+            target_compile_definitions(keel_seed_net_stubs PRIVATE KOVA_BOOTSTRAP_NET_STUBS)
+            target_include_directories(keel_seed_net_stubs PRIVATE runtime/abi/include)
+            set(_keel_seed_net_inputs "$<TARGET_OBJECTS:keel_seed_net_stubs>")
+        endif()
         # The portable seed imports the capability ABI before it can emit the Kova core.
         add_library(keel_bootstrap_wait_core STATIC
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
@@ -1651,6 +1657,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_cold_inputs}
             ${_keel_seed_mem_inputs}
             ${_keel_seed_cancel_inputs}
+            ${_keel_seed_net_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
             ${_kova_seed_type_sources})
@@ -2358,7 +2365,8 @@ else()
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
-           (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports"))
+           (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports"
+            OR piece_name STREQUAL "net_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")

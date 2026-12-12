@@ -1,0 +1,285 @@
+package rt.net.egress
+
+import rt.mem.allocation.{calloc, free}
+
+pub extern "C" fn keel_cap_require(mask: u64) -> bool
+extern "C" fn keel_cap_current() -> u64
+extern "C" fn keel_scoped_slot_current(id: i32) -> usize
+extern "C" fn keel_scoped_slot_push(slot: usize, id: i32, value: usize, dispose: extern "C" fn(usize))
+extern "C" fn keel_scoped_slot_pop(slot: usize)
+extern "C" fn kova_pal_net_literal(text: usize, bytes: usize) -> i32
+extern "C" fn kova_pal_net_address(endpoint: usize, bytes: usize) -> i32
+extern "C" fn strlen(text: usize) -> usize
+extern "C" fn strcmp(left: usize, right: usize) -> i32
+extern "C" fn memcpy(out: usize, from: usize, len: usize) -> usize
+extern "C" fn memcmp(left: usize, right: usize, len: usize) -> i32
+extern "C" fn keel_str_address(text: String) -> i64
+
+pub fn read[T](address: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](address) }
+}
+
+pub fn write[T](address: usize, value: T) {
+    unsafe {
+        let target = ptr.from_addr[*mut T](address)
+        *target = value
+    }
+}
+
+const NET_EGRESS: u64 = 4
+const UNRESTRICTED: u64 = 128
+const NET_SLOT: i32 = 1
+const NAME_CAPACITY: usize = 254
+
+const NAME: i32 = 0
+const SUFFIX: i32 = 1
+const IP: i32 = 2
+const LOCALHOST: i32 = 3
+
+@repr(.c)
+struct Policy {
+    slot: [7]usize,
+    outer: usize,
+    rules: usize,
+    count: usize,
+}
+
+@repr(.c)
+struct Rule {
+    kind: i32,
+    port: i32,
+    prefix: i32,
+    family: i32,
+    address: [16]u8,
+    name: [254]u8,
+}
+
+fn byte(address: usize) -> u8 { return read[u8](address) }
+
+fn normalize(host: usize, out: usize) -> bool {
+    let mut length: usize = 0
+    while length <= NAME_CAPACITY && byte(host + length) != 0 { length += 1 }
+    if length > NAME_CAPACITY { return false }
+    if length > 0 && byte(host + length - 1) == 46 { length -= 1 }
+    if length == 0 || length >= NAME_CAPACITY { return false }
+
+    let mut label = 0
+    for i in 0..builtin.lossy_to[i64](length) {
+        let index = builtin.lossy_to[usize](i)
+        let raw = byte(host + index)
+        let ch = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+        if ch == 46 {
+            if label == 0 || byte(out + index - 1) == 45 { return false }
+            label = 0
+        } else {
+            if !((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || (ch == 45 && label > 0)) {
+                return false
+            }
+            label += 1
+            if label > 63 { return false }
+        }
+        write[u8](out + index, ch)
+    }
+    if label == 0 || byte(out + length - 1) == 45 { return false }
+    write[u8](out + length, 0)
+    return true
+}
+
+fn decimal(text: usize, maximum: i32) -> i32 {
+    if byte(text) == 0 { return -1 }
+    let mut cursor = text
+    let mut number: i32 = 0
+    while byte(cursor) != 0 {
+        let digit = builtin.lossy_to[i32](byte(cursor)) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        number = number * 10 + digit
+        if number > maximum { return -1 }
+        cursor += 1
+    }
+    return number
+}
+
+fn find(text: usize, ch: u8) -> usize {
+    let mut cursor = text
+    while byte(cursor) != 0 {
+        if byte(cursor) == ch { return cursor }
+        cursor += 1
+    }
+    return 0
+}
+
+fn localhost(name: usize) -> bool {
+    let local = builtin.lossy_to[usize](unsafe { keel_str_address("localhost") })
+    return unsafe { strcmp(name, local) == 0 }
+}
+
+fn parse_rule(mut text: usize, rule: *mut Rule) -> bool {
+    if text == 0 || byte(text) == 0 { return false }
+    let mut end = text + unsafe { strlen(text) }
+    let mut port: usize = 0
+    let bracketed = byte(text) == 91
+    if bracketed {
+        text += 1
+        end = find(text, 93)
+        if end == 0 { return false }
+        let suffix = byte(end + 1)
+        if suffix != 0 && suffix != 58 { return false }
+        if suffix == 58 { port = end + 2 }
+    } else {
+        let colon = find(text, 58)
+        if colon != 0 && find(colon + 1, 58) == 0 {
+            end = colon
+            port = colon + 1
+        }
+    }
+    if port != 0 {
+        let number = decimal(port, 65535)
+        if number <= 0 { return false }
+        write[i32](builtin.addr(rule) + 4, number)
+    }
+    let length = end - text
+    if length == 0 || length > NAME_CAPACITY { return false }
+    let host_addr = unsafe { calloc(1, 255) }
+    if host_addr == 0 { return false }
+    defer { unsafe { free(host_addr) } }
+    let _ = unsafe { memcpy(host_addr, text, length) }
+    let slash = find(host_addr, 47)
+    if slash != 0 { write[u8](slash, 0) }
+
+    let bytes = builtin.addr(rule) + 16
+    let family = unsafe { kova_pal_net_literal(host_addr, bytes) }
+    if family != 0 {
+        if bracketed && family != 6 { return false }
+        let max_prefix: i32 = if family == 4 { 32 } else { 128 }
+        let prefix = if slash == 0 { max_prefix } else { decimal(slash + 1, max_prefix) }
+        if prefix < 0 { return false }
+        write[i32](builtin.addr(rule), IP)
+        write[i32](builtin.addr(rule) + 8, prefix)
+        write[i32](builtin.addr(rule) + 12, family)
+        return true
+    }
+    if bracketed || slash != 0 { return false }
+    let wildcard = byte(host_addr) == 42 && byte(host_addr + 1) == 46
+    let name = bytes + 16
+    if !normalize(host_addr + (if wildcard { 2 } else { 0 }), name) { return false }
+    write[i32](builtin.addr(rule), if wildcard { SUFFIX } else if localhost(name) { LOCALHOST } else { NAME })
+    return true
+}
+
+pub fn push(policy: usize, entries: usize, count: usize) -> bool {
+    let size = sizeof[Rule]() as usize
+    if policy == 0 || (count != 0 && entries == 0) || count > (~(0 as usize)) / size { return false }
+    let outer = unsafe { keel_scoped_slot_current(NET_SLOT) }
+    if count != 0 && outer == 0 && !unsafe { keel_cap_require(NET_EGRESS | UNRESTRICTED) } {
+        return false
+    }
+    let mut scope = outer
+    while scope != 0 {
+        if scope == policy { return false }
+        scope = read[Policy](scope).outer
+    }
+
+    let rules: usize = if count == 0 { 0 } else { unsafe { calloc(count, size) } }
+    if count != 0 && rules == 0 { return false }
+    let mut index: usize = 0
+    while index < count {
+        let text = read[usize](entries + index * sizeof[usize]() as usize)
+        if !parse_rule(text, unsafe { ptr.from_addr[*mut Rule](rules + index * size) }) {
+            unsafe { free(rules) }
+            return false
+        }
+        index += 1
+    }
+    unsafe {
+        write[usize](policy + 56, outer)
+        write[usize](policy + 64, rules)
+        write[usize](policy + 72, count)
+        let dispose: extern "C" fn(usize) = |slot: usize| { unsafe { free(read[Policy](slot).rules) } }
+        keel_scoped_slot_push(policy, NET_SLOT, policy, dispose)
+    }
+    return true
+}
+
+pub fn pop(policy: usize) { unsafe { keel_scoped_slot_pop(policy) } }
+
+fn ipv4(family: i32, address: usize) -> usize {
+    if family == 4 { return address }
+    let mut i: usize = 0
+    while i < 10 {
+        if byte(address + i) != 0 { return 0 }
+        i += 1
+    }
+    return if byte(address + 10) == 255 && byte(address + 11) == 255 { address + 12 } else { 0 }
+}
+
+fn loopback(family: i32, address: usize) -> bool {
+    let mapped = ipv4(family, address)
+    if mapped != 0 { return byte(mapped) == 127 }
+    let mut i: usize = 0
+    while i < 15 {
+        if byte(address + i) != 0 { return false }
+        i += 1
+    }
+    return byte(address + 15) == 1
+}
+
+fn prefix_matches(rule: usize, family: i32, address: usize) -> bool {
+    let entry = read[Rule](rule)
+    let bytes = if entry.family == 4 { ipv4(family, address) } else if family == 6 { address } else { 0 }
+    if bytes == 0 { return false }
+    let network = rule + 16
+    let whole = builtin.lossy_to[usize](entry.prefix / 8)
+    let bits = builtin.lossy_to[u32](entry.prefix % 8)
+    return unsafe { memcmp(network, bytes, whole) == 0 } &&
+        (bits == 0 || ((builtin.lossy_to[u32](byte(network + whole) ^ byte(bytes + whole))) >> (8 - bits)) == 0)
+}
+
+fn rule_matches(rule: usize, name: usize, port: i64, family: i32, address: usize, resolving: bool) -> bool {
+    let entry = read[Rule](rule)
+    if entry.port != 0 && entry.port as i64 != port { return false }
+    if entry.kind == IP {
+        return if family == 0 { resolving } else { prefix_matches(rule, family, address) }
+    }
+    if entry.kind == LOCALHOST {
+        return if family != 0 { loopback(family, address) } else { name != 0 && localhost(name) }
+    }
+    if name == 0 { return false }
+    let rule_name = rule + 32
+    if entry.kind == NAME { return unsafe { strcmp(name, rule_name) == 0 } }
+    let length = unsafe { strlen(name) }
+    let suffix = unsafe { strlen(rule_name) }
+    return length > suffix + 1 && byte(name + length - suffix - 1) == 46 &&
+        unsafe { strcmp(name + length - suffix, rule_name) == 0 }
+}
+
+// A preflight may admit hostname resolution based on a CIDR. The socket path
+// must then apply every scope to each actual address before using that address.
+pub fn check(host: usize, port: i64, endpoint: usize, resolving: bool) -> bool {
+    if host == 0 || byte(host) == 0 || port < 0 || port > 65535 { return false }
+    let cap = unsafe { keel_cap_current() }
+    if (cap & NET_EGRESS) == 0 { return false }
+    let mut policy = unsafe { keel_scoped_slot_current(NET_SLOT) }
+    if policy == 0 { return (cap & UNRESTRICTED) != 0 }
+
+    let address = unsafe { calloc(1, 16 + NAME_CAPACITY) }
+    if address == 0 { return false }
+    defer { unsafe { free(address) } }
+    let mut family = unsafe { kova_pal_net_literal(host, address) }
+    let buffer = address + 16
+    let name = if family == 0 && normalize(host, buffer) { buffer } else { 0 }
+    if endpoint != 0 {
+        family = unsafe { kova_pal_net_address(endpoint, address) }
+        if family == 0 { return false }
+    }
+    while policy != 0 {
+        let scope = read[Policy](policy)
+        let mut index: usize = 0
+        while index < scope.count &&
+              !rule_matches(scope.rules + index * sizeof[Rule]() as usize, name, port, family, address, resolving) {
+            index += 1
+        }
+        if index == scope.count { return false }
+        policy = scope.outer
+    }
+    return true
+}
