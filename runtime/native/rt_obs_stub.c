@@ -131,11 +131,20 @@ static uint64_t obs_monotonic_now(void) {
 
 uint32_t keel_obs_emit_active(keel_obs_stub_t *stub, uint32_t worker,
                              const keel_obs_event_rec_t *event, uint32_t site);
+uint32_t keel_obs_emit_tagged_active(keel_obs_stub_t *stub, int64_t worker,
+                                    int64_t tag, uint32_t site_id);
 
 keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker, keel_obs_event_rec_t event) {
     const uint32_t site = atomic_load_explicit(&stub->active_site, memory_order_relaxed);
     if (site == 0) return KEEL_OBS_EMIT_INACTIVE;
     return (keel_obs_emit_result_t)keel_obs_emit_active(stub, worker, &event, site);
+}
+
+keel_obs_emit_result_t keel_obs_emit_tagged(keel_obs_stub_t *stub, int64_t worker,
+                                           int64_t tag, uint32_t site_id) {
+    if (atomic_load_explicit(&stub->active_site, memory_order_relaxed) == 0)
+        return KEEL_OBS_EMIT_INACTIVE;
+    return (keel_obs_emit_result_t)keel_obs_emit_tagged_active(stub, worker, tag, site_id);
 }
 
 uint64_t keel_obs_pal_now(const keel_obs_stub_t *stub) {
