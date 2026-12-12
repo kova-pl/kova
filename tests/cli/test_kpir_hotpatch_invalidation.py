@@ -97,30 +97,43 @@ def publish(path, expected_epoch, pid):
     assert mapping(pid, address).startswith("r-x"), (path, entry)
     return address
 
-with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
-    def expect(byte):
-        assert select.select([child.stdout], [], [], 15)[0], f"timed out waiting for {byte}"
-        actual = child.stdout.read(1)
-        assert actual == byte, (byte, actual, child.poll())
+def expect(child, byte):
+    assert select.select([child.stdout], [], [], 15)[0], f"timed out waiting for {byte}"
+    actual = child.stdout.read(1)
+    assert actual == byte, (byte, actual, child.poll())
 
+with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as crashed:
+    try:
+        expect(crashed, b"A")
+    finally:
+        crashed.kill()
+    assert crashed.wait(timeout=10) < 0
+assert socket.is_socket(), "abrupt exit should leave the socket path behind"
+
+with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
     def advance():
         child.stdin.write(b"x")
 
     try:
-        expect(b"A")
+        expect(child, b"A")
         assert socket.is_socket()
+        inode = socket.stat().st_ino
+        conflict = subprocess.run(["./initial"], input=b"", capture_output=True, timeout=10)
+        assert conflict.returncode > 0 and conflict.stdout == b"", conflict
+        assert b"hotpatch:" in conflict.stderr and b"patch.sock" in conflict.stderr, conflict
+        assert socket.is_socket() and socket.stat().st_ino == inode
         first = publish("patch1.o", 1, child.pid)
         advance()
-        expect(b"P")  # The first patch is executing and waiting on stdin.
+        expect(child, b"P")  # The first patch is executing and waiting on stdin.
         assert reader_count(child.pid) == 1
         second = publish("patch2.o", 2, child.pid)
         assert second != first
         assert mapping(child.pid, first).startswith("r-x")
         advance()
-        expect(b"B")  # The isolate boundary recovered the first patch's trap.
+        expect(child, b"B")  # The isolate boundary recovered the first patch's trap.
         assert reader_count(child.pid) == 0
         advance()
-        expect(b"C")
+        expect(child, b"C")
         assert reader_count(child.pid) == 0
         deadline = time.monotonic() + 5
         while mapping(child.pid, first):

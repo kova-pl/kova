@@ -55,6 +55,7 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include "keel/runtime/rt_core.h"
 #endif
@@ -122,25 +123,41 @@ static int hp_drop_client_and_rollback(keel_dev_ctx_t *ctx) {
     return -1;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static bool hp_unlink_stale(const struct sockaddr_un *addr) {
+    struct stat before, after;
+    if (lstat(addr->sun_path, &before) != 0 || !S_ISSOCK(before.st_mode)) return false;
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (probe < 0) return false;
+    bool refused = connect(probe, (const struct sockaddr *)addr, sizeof(*addr)) < 0 && errno == ECONNREFUSED;
+    close(probe);
+    return refused && lstat(addr->sun_path, &after) == 0 && S_ISSOCK(after.st_mode) &&
+           before.st_dev == after.st_dev && before.st_ino == after.st_ino && unlink(addr->sun_path) == 0;
+}
+#endif
+
 static int hp_listen(keel_dev_ctx_t *ctx, const char *uds_path) {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    if (!ctx || !uds_path || !uds_path[0]) return -1;
+    if (!ctx || !uds_path || !uds_path[0]) return EINVAL;
     memset(ctx, 0, sizeof(*ctx));
-    ctx->listen_fd = -1;
-    ctx->client_fd = -1;
+    ctx->listen_fd = ctx->client_fd = -1;
     ctx->next_slab_id = 1;
-    if (strlen(uds_path) >= sizeof(addr.sun_path)) return -1;
+    if (strlen(uds_path) >= sizeof(addr.sun_path)) return ENAMETOOLONG;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) return errno;
     strcpy(addr.sun_path, uds_path);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
+    int bound = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+#if defined(__linux__) && defined(__x86_64__)
+    if (bound < 0 && errno == EADDRINUSE) {
+        if (hp_unlink_stale(&addr)) bound = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+        else errno = EADDRINUSE;
     }
-    if (listen(fd, 4) < 0) {
+#endif
+    if (bound < 0 || listen(fd, 4) < 0) {
+        int error = errno;
         close(fd);
-        unlink(uds_path);
-        return -1;
+        if (bound == 0) unlink(uds_path);
+        return error;
     }
     ctx->listen_fd = fd;
     return 0;
@@ -148,7 +165,7 @@ static int hp_listen(keel_dev_ctx_t *ctx, const char *uds_path) {
 
 int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path) {
     if (ctx && uds_path && strlen(uds_path) < sizeof(((struct sockaddr_un *)0)->sun_path)) unlink(uds_path);
-    return hp_listen(ctx, uds_path);
+    return hp_listen(ctx, uds_path) == 0 ? 0 : -1;
 }
 
 static int hp_direct_busy(const keel_dev_ctx_t *ctx) {
@@ -315,7 +332,7 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         // Publish before testing for quiescence. A locked reader increment
         // followed by its slot load either covers the old slab or sees the new one.
         if (ctx->direct_slot) atomic_store(&ctx->direct_slot->entry, (uintptr_t)meta.entry_addr);
-        uint64_t new_ep = atomic_fetch_add_explicit(&ctx->epoch, 1, memory_order_acq_rel) + 1;
+        ack.active_epoch = atomic_fetch_add_explicit(&ctx->epoch, 1, memory_order_acq_rel) + 1;
         if (old_sid != 0 && old_sid != slab->slab_id) {
             keel_hp_slab_t *old_slab = hp_find_slab(ctx, old_sid);
             if (old_slab) {
@@ -325,7 +342,6 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         }
         ack.status = 0;
         ack.pad = 0;
-        ack.active_epoch = new_ep;
         if (keel_hp_send_all(ctx->client_fd, &ack, sizeof(ack)) < 0)
             return hp_drop_client_and_rollback(ctx);
         return 1;
@@ -355,26 +371,24 @@ int keel_hp_poll_once(keel_dev_ctx_t *ctx, int timeout_ms) {
                              { .fd = ctx->client_fd, .events = POLLIN }};
     if (poll(pfds, 2, timeout_ms) <= 0) return 0;
     if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) return hp_handle_client_msg(ctx);
-    if (pfds[0].revents & POLLIN) {
-        int cfd = accept(ctx->listen_fd, NULL, NULL);
-        if (cfd >= 0) {
+    if (!(pfds[0].revents & POLLIN)) return 0;
+    int cfd = accept(ctx->listen_fd, NULL, NULL);
+    if (cfd < 0) return 0;
 #if defined(__linux__)
-            if (ctx->direct_slot) {
-                struct ucred peer;
-                socklen_t size = sizeof(peer);
-                struct timeval timeout = { .tv_sec = 2 };
-                if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 || peer.uid != geteuid() ||
-                    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-                    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
-                    close(cfd);
-                    return 0;
-                }
-            }
-#endif
-            hp_drop_client_and_rollback(ctx);
-            ctx->client_fd = cfd;
+    if (ctx->direct_slot) {
+        struct ucred peer;
+        socklen_t size = sizeof(peer);
+        struct timeval timeout = { .tv_sec = 2 };
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 || peer.uid != geteuid() ||
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+            close(cfd);
+            return 0;
         }
     }
+#endif
+    hp_drop_client_and_rollback(ctx);
+    ctx->client_fd = cfd;
     return 0;
 }
 
@@ -416,22 +430,26 @@ static void *hp_direct_poll(void *arg) {
     return NULL;
 }
 
-void keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t index,
-                          const keel_hp_export_sym_t *exports) {
+int keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t index,
+                         const keel_hp_export_sym_t *exports) {
     keel_dev_ctx_t *ctx = &hp_direct_ctx;
     const char *configured = getenv("KEEL_HOTPATCH_SOCKET");
     if (configured && *configured) path = configured;
-    if (atomic_load(&hp_direct_running) || hp_listen(ctx, path) != 0) return;
-    strcpy(hp_direct_path, path);
-    ctx->direct_slot = slot;
-    ctx->direct_index = index;
-    for (uint32_t i = 0; i < KEEL_HP_MAX_EXPORTS && exports[i].name[0]; ++i)
-        ctx->exports[ctx->export_count++] = exports[i];
-    atomic_store(&hp_direct_running, 1);
-    if (pthread_create(&hp_direct_thread, NULL, hp_direct_poll, ctx) != 0) {
+    int error = atomic_load(&hp_direct_running) ? EALREADY : hp_listen(ctx, path);
+    if (error == 0) {
+        strcpy(hp_direct_path, path);
+        ctx->direct_slot = slot;
+        ctx->direct_index = index;
+        for (uint32_t i = 0; i < KEEL_HP_MAX_EXPORTS && exports[i].name[0]; ++i)
+            ctx->exports[ctx->export_count++] = exports[i];
+        atomic_store(&hp_direct_running, 1);
+        error = pthread_create(&hp_direct_thread, NULL, hp_direct_poll, ctx);
+        if (error == 0) return 0;
         atomic_store(&hp_direct_running, 0);
         keel_hp_shutdown(ctx, hp_direct_path);
     }
+    fprintf(stderr, "hotpatch: starting listener at '%s' failed: %s\n", path ? path : "", strerror(error));
+    return EXIT_FAILURE;
 }
 
 void keel_hp_direct_stop(void) {
@@ -443,17 +461,9 @@ void keel_hp_direct_stop(void) {
 
 #endif /* _WIN32 */
 
-int32_t keel_rt_hotpatch_object_uds(
-    const char *object_path,
-    const char *uds_socket_path,
-    const char *entry_symbol,
-    uint32_t slot_index,
-    uint64_t addr_hint,
-    uint64_t *out_entry_addr,
-    uint64_t *out_epoch,
-    char *err_buf,
-    size_t err_cap)
-{
+int32_t keel_rt_hotpatch_object_uds(const char *object_path, const char *uds_socket_path,
+                                    const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+                                    uint64_t *out_entry_addr, uint64_t *out_epoch, char *err_buf, size_t err_cap) {
     return keel_hp_relocate_object_uds(
         object_path, uds_socket_path, entry_symbol, slot_index, addr_hint,
         out_entry_addr, out_epoch, err_buf, err_cap);
