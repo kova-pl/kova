@@ -1,4 +1,4 @@
-"""Run the arena exhaustion checks with the optional TLS exchange enabled."""
+"""Run deterministic receive allocation failures with the optional TLS exchange enabled."""
 
 import os
 from pathlib import Path
@@ -29,10 +29,12 @@ class StreamReceiveTests(unittest.TestCase):
                 check=True, capture_output=True, timeout=240,
             )
             result = subprocess.run(
-                [compiler, "run", "tests/fixtures/std_eco_demo.kova"], cwd=ROOT,
+                [compiler, "run", "tests/fixtures/stream_recv_oom.kova"], cwd=ROOT,
                 env=dict(os.environ, KEEL_ECO_TLS_CA=str(cert),
                          KEEL_ECO_TLS_CERT=str(cert), KEEL_ECO_TLS_KEY=str(key)),
                 capture_output=True, text=True, timeout=290,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.count("TCP OOM retry preserved pending bytes"), 2)
+            self.assertIn("TLS OOM retry preserved pending bytes", result.stdout)
             self.assertIn("TLS handshake and binary exchange passed", result.stdout)

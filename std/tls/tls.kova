@@ -6,6 +6,7 @@ package std.tls
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{ByteBuffer, Bytes}
+import std.internal.buffer.{BufferManager}
 import std.net.{TcpStream}
 
 extern "C" fn keel_tls_backend_status() -> i32
@@ -228,7 +229,7 @@ impl TlsStream {
         return Ok(count)
     }
 
-    pub fn send_bytes(self, data: ByteBuffer) -> Result[i64, TlsErr] {
+    pub fn send_bytes(self, mut data: ByteBuffer) -> Result[i64, TlsErr] {
         if data.is_empty() { return Ok(0) }
         let count = unsafe { keel_tls_send_buffer(self.handle.raw(), data.runtime_handle(), 0) }
         if count < 0 { return Err(tls_error(count)) }
@@ -236,9 +237,20 @@ impl TlsStream {
     }
 
     pub fn recv_bytes(self, max_bytes: i64) -> Result[ByteBuffer, TlsErr] {
+        return self.recv_into_buffer(max_bytes, Bytes.new())
+    }
+
+    /// The manager must outlive the returned owner. A rejected allocation
+    /// leaves pending data available for a subsequent receive.
+    pub fn recv_bytes_in[M: BufferManager](self, max_bytes: i64, mgr: M) -> Result[ByteBuffer, TlsErr] {
+        return self.recv_into_buffer(max_bytes, Bytes.new_in(mgr))
+    }
+
+    fn recv_into_buffer(self, max_bytes: i64, move storage: ByteBuffer) -> Result[ByteBuffer, TlsErr] {
         if max_bytes < 0 || max_bytes > 16777216 { return Err(TlsErr.IoFailed) }
-        if max_bytes == 0 { return Ok(Bytes.new()) }
-        let mut data = Bytes.try_with_capacity(max_bytes) catch { return Err(TlsErr.OutOfMemory) }
+        if max_bytes == 0 { return Ok(storage) }
+        let mut data = move storage
+        data.try_reserve_total(builtin.lossy_to[usize](max_bytes)) catch { return Err(TlsErr.OutOfMemory) }
         let count = unsafe { keel_tls_recv_buffer(self.handle.raw(), data.runtime_handle(), 0) }
         if count < 0 {
             data.destroy()

@@ -1,0 +1,158 @@
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.mem.{QuotaArenaMgr}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+extern "C" fn keel_env_get(name: String) -> String
+
+@io
+pub fn require(ok: bool, message: String) -> void {
+    if !ok {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+@io
+pub fn payload() -> Result[ByteBuffer, BytesErr] {
+    let mut data = try Bytes.try_with_capacity(1)
+    try data.push_byte(0)
+    try data.push_byte(1)
+    try data.push_byte(0)
+    try data.append_str("KEEL")
+    try data.push_byte(0)
+    return Ok(data)
+}
+
+@io
+pub fn test_tcp(host: String) -> Result[void, NetErr] {
+    let mut listener = try TcpListener.bind(host, 0)
+    defer listener.close()
+    let mut client = try TcpStream.connect(host, listener.port)
+    defer client.close()
+    let mut server = try listener.accept()
+    defer server.close()
+    let mut outgoing = payload() catch { return Err(NetErr.IoFailed) }
+    defer outgoing.destroy()
+    assert_eq(try client.send_bytes(mut outgoing), outgoing.len())
+    let tiny = QuotaArenaMgr.new(256)
+    let failed = match server.recv_bytes_in(4096, tiny) {
+        Err(NetErr.OutOfMemory) => true,
+        _ => false,
+    }
+    unsafe { tiny.destroy() }
+    require(failed, "TCP must reject the allocation")
+    let mut incoming = Bytes.new()
+    while incoming.len() < outgoing.len() {
+        let chunk = try server.recv_bytes(outgoing.len())
+        defer chunk.destroy()
+        require(!chunk.is_empty(), "TCP unexpectedly reached EOF")
+        incoming.append_bytes(chunk.as_slice()) catch { return Err(NetErr.IoFailed) }
+    }
+    require(incoming.eq(outgoing.as_slice()), "TCP binary payload")
+    println("TCP OOM retry preserved pending bytes")
+    return Ok(void)
+}
+
+fn close_tls(stream: TlsStream) -> void {
+    // Socket ownership ends even if the peer has already gone away.
+    match stream.close() { Ok(_) => {}, Err(_) => {} }
+}
+
+fn accept_tls(listener: TcpListener, config: TlsServerConfig) -> Result[void, TlsErr] {
+    let mut tcp = listener.accept() catch { return Err(TlsErr.IoFailed) }
+    let stream = TlsStream.accept(tcp, config) catch err {
+        tcp.close()
+        return Err(err)
+    }
+    defer close_tls(stream)
+    let data = try stream.recv_bytes(8)
+    defer data.destroy()
+    let expected = payload() catch { return Err(TlsErr.IoFailed) }
+    defer expected.destroy()
+    require(data.eq(expected.as_slice()), "TLS server binary payload")
+    assert_eq(try stream.send("ok"), 2)
+    return Ok(void)
+}
+
+fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr] {
+    let stream = TlsStream.connect(tcp, config) catch err {
+        tcp.close()
+        return Err(err)
+    }
+    defer close_tls(stream)
+    let mut data = payload() catch { return Err(TlsErr.IoFailed) }
+    defer data.destroy()
+    assert_eq(try stream.send_bytes(mut data), data.len())
+    let tiny = QuotaArenaMgr.new(256)
+    let failed = match stream.recv_bytes_in(4096, tiny) {
+        Err(TlsErr.OutOfMemory) => true,
+        _ => false,
+    }
+    unsafe { tiny.destroy() }
+    require(failed, "TLS must reject the allocation")
+    let echo = try stream.recv_bytes(2)
+    require((echo.to_str() catch { "" }) == "ok", "TLS retry must retain pending bytes")
+    println("TLS OOM retry preserved pending bytes")
+    return Ok(void)
+}
+
+@io
+pub fn test_tls() -> void {
+    let client_config = TlsClientConfig.create("localhost")
+    let invalid = TcpStream { fd: -1 }
+    match TlsStream.connect(invalid, client_config) {
+        Ok(stream) => {
+            close_tls(stream)
+            require(false, "accepted invalid TLS socket")
+        },
+        Err(err) => {
+            let expected = if backend_available() { TlsErr.BadConfig } else { TlsErr.BackendUnavailable }
+            require(err == expected, "typed TLS backend status")
+        },
+    }
+    if !backend_available() { return }
+
+    // Supply short-lived PEM files to exercise the full handshake.
+    let ca = unsafe { keel_env_get("KEEL_ECO_TLS_CA") }
+    let cert = unsafe { keel_env_get("KEEL_ECO_TLS_CERT") }
+    let key = unsafe { keel_env_get("KEEL_ECO_TLS_KEY") }
+    if ca == "" && cert == "" && key == "" { return }
+    require(ca != "" && cert != "" && key != "", "set all TLS fixture paths")
+
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch {
+        require(false, "bind TLS listener")
+        return
+    }
+    defer listener.close()
+    let mut tcp = TcpStream.connect("127.0.0.1", listener.port) catch {
+        require(false, "connect TLS transport")
+        return
+    }
+    let deadline = monotonic_now_ns() + 8000000000
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    let server_config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
+    match scope.spawn(move || {
+        match accept_tls(listener, server_config) {
+            Ok(_) => {},
+            Err(_) => { require(false, "TLS server exchange") },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            tcp.close()
+            require(false, "spawn TLS server")
+        },
+    }
+    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
+    match dial_tls(tcp, config) {
+        Ok(_) => {},
+        Err(_) => { require(false, "TLS client exchange") },
+    }
+    assert(scope.join().is_ok())
+    println("TLS handshake and binary exchange passed")
+}

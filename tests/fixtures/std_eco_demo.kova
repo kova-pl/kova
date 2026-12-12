@@ -1,14 +1,11 @@
-import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{HashKey, HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpServer}
-import std.mem.{ArenaMgr}
-import std.net.{NetErr, TcpListener, TcpStream, UdpSocket, dns_resolve, dns_resolve_all}
+import eco_streams.{payload, require, test_tcp, test_tls}
+import std.net.{NetErr, UdpSocket, dns_resolve, dns_resolve_all}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{starts_with}
-import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
-
-extern "C" fn keel_env_get(name: String) -> String
 
 struct Order {
     id: i64,
@@ -31,23 +28,6 @@ fn fixture_body(text: String) -> Bytes {
     }
 }
 
-fn require(ok: bool, message: String) -> void {
-    if !ok {
-        println(message)
-        assert_eq(0, 1)
-    }
-}
-
-fn payload() -> Result[ByteBuffer, BytesErr] {
-    let data = try Bytes.with_capacity(1)
-    try data.push_byte(0)
-    try data.push_byte(1)
-    try data.push_byte(0)
-    try data.append_str("KEEL")
-    try data.push_byte(0)
-    return Ok(data)
-}
-
 fn test_bytes() -> Result[void, BytesErr] {
     let data = try payload()
     defer data.destroy()
@@ -58,7 +38,7 @@ fn test_bytes() -> Result[void, BytesErr] {
         Err(err) => { require(err == BytesErr.InvalidText, "wrong embedded NUL error") },
     }
 
-    let text = try data.slice(3, 7)
+    let mut text = try data.slice_copy(3, 7)
     defer text.destroy()
     require(try text.to_str() == "KEEL", "UTF-8 slice")
     try text.set(0, 255)
@@ -68,18 +48,18 @@ fn test_bytes() -> Result[void, BytesErr] {
     }
     let copy = try Bytes.from_str("KEEL")
     defer copy.destroy()
-    let accumulated = try Bytes.create()
+    let mut accumulated = Bytes.new()
     defer accumulated.destroy()
     require(accumulated.is_empty(), "empty Bytes")
-    try accumulated.append_bytes(copy)
-    require(accumulated.eq(copy), "copied byte buffer")
+    try accumulated.append_bytes(copy.as_slice())
+    require(accumulated.eq(copy.as_slice()), "copied byte buffer")
     return Ok(void)
 }
 
 fn test_collections() -> void {
-    let ints = Vec[i64].create()
+    let mut ints = Vec[i64].new()
     defer ints.destroy()
-    let orders = Vec[Order].with_capacity(24)
+    let mut orders = Vec[Order].with_capacity(24)
     defer orders.destroy()
     require(orders.capacity() >= 24, "vector capacity")
     let mut index = 0
@@ -88,10 +68,10 @@ fn test_collections() -> void {
         orders.push(Order { id: index, label: "original" })
         index += 1
     }
-    assert_eq((ints.get(73) ?? -1), 73)
+    assert_eq(ints[73], 73)
     assert_eq((ints.pop() ?? -1), 99)
     require(orders.set(60, Order { id: 600, label: "updated" }), "vector set")
-    let order = orders.get(60) ?? Order { id: -1, label: "" }
+    let order = orders[60]
     require(order.id == 600 && order.label == "updated", "typed vector get")
     require(!orders.set(-1, order), "vector bound check")
     orders.clear()
@@ -99,14 +79,14 @@ fn test_collections() -> void {
     orders.push(order)
     assert_eq(orders.len(), 1)
 
-    let octets = Vec[u8].create()
+    let mut octets = Vec[u8].new()
     defer octets.destroy()
     octets.push(255)
     assert_eq((octets.pop() ?? 0).to[i64](), 255)
-    let labels = Vec[String].create()
+    let mut labels = Vec[String].new()
     defer labels.destroy()
     labels.push("ke" + "el")
-    require((labels.get(0) ?? "") == "keel", "String vector")
+    require(labels[0] == "keel", "String vector")
 
     let counts = HashMap[String, i64].create()
     defer counts.destroy()
@@ -143,51 +123,6 @@ fn test_collections() -> void {
     assert_eq(collisions.len(), 2)
 }
 
-fn test_tcp(host: String) -> Result[void, NetErr] {
-    let mut listener = try TcpListener.bind(host, 0)
-    defer listener.close()
-    let mut client = try TcpStream.connect(host, listener.port)
-    defer client.close()
-    let mut server = try listener.accept()
-    defer server.close()
-    let outgoing = payload() catch { return Err(NetErr.IoFailed) }
-    defer outgoing.destroy()
-    assert_eq(try client.send_bytes(outgoing), outgoing.len())
-    // Exhaust the receive allocation, then verify the queued data is intact.
-    let tiny = ArenaMgr.create(256)
-    defer tiny.destroy()
-    let before = tiny.used()
-    let mut attempts = 0
-    while attempts < 10 {
-        let exhausted = with (mem: tiny) {
-            match server.recv_bytes(4096) {
-                Err(NetErr.OutOfMemory) => true,
-                _ => false,
-            }
-        }
-        require(exhausted && tiny.used() == before, "TCP failed receive must not consume arena capacity")
-        attempts += 1
-    }
-    let retried = with (mem: tiny) {
-        match server.recv_bytes(1) {
-            Ok(chunk) => { let valid = chunk.len() == 1 && chunk.at(0) == Some(0.truncate[u8]()); chunk.destroy(); valid },
-            Err(_) => false,
-        }
-    }
-    require(retried, "TCP same-arena receive retry")
-    let incoming = Bytes.create() catch { return Err(NetErr.IoFailed) }
-    defer incoming.destroy()
-    incoming.push_byte(0) catch { return Err(NetErr.IoFailed) }
-    while incoming.len() < outgoing.len() {
-        let chunk = try server.recv_bytes(outgoing.len())
-        defer chunk.destroy()
-        require(!chunk.is_empty(), "TCP unexpectedly reached EOF")
-        incoming.append_bytes(chunk) catch { return Err(NetErr.IoFailed) }
-    }
-    require(incoming.eq(outgoing), "TCP binary payload")
-    return Ok(void)
-}
-
 fn test_udp_and_dns() -> Result[void, NetErr] {
     let first = try dns_resolve("localhost")
     let addresses = try dns_resolve_all("localhost")
@@ -198,10 +133,10 @@ fn test_udp_and_dns() -> Result[void, NetErr] {
     defer receiver.close()
     let bytes = fixture_body("UDP")
     defer bytes.destroy()
-    assert_eq(try sender.send_to("::1", receiver.local_port(), bytes), 3)
+    assert_eq(try sender.send_to("::1", receiver.local_port(), bytes.as_slice()), 3)
     let received = try receiver.recv_from(8)
     defer received.destroy()
-    require(received.eq(bytes), "UDP payload")
+    require(received.eq(bytes.as_slice()), "UDP payload")
     return Ok(void)
 }
 
@@ -230,119 +165,6 @@ fn test_http(bind_host: String, connect_host: String, authority_host: String) ->
     require(response.status == 200 && (response.body_text() catch { "" }) == "/public", "HTTP client response")
     assert(scope.join().is_ok())
     return Ok(void)
-}
-
-fn close_tls(stream: TlsStream) -> void {
-    // Socket ownership ends even if the peer has already gone away.
-    match stream.close() { Ok(_) => {}, Err(_) => {} }
-}
-
-fn accept_tls(listener: TcpListener, config: TlsServerConfig) -> Result[void, TlsErr] {
-    let mut tcp = listener.accept() catch { return Err(TlsErr.IoFailed) }
-    let stream = TlsStream.accept(tcp, config) catch err {
-        tcp.close()
-        return Err(err)
-    }
-    defer close_tls(stream)
-    let data = try stream.recv_bytes(8)
-    defer data.destroy()
-    let expected = payload() catch { return Err(TlsErr.IoFailed) }
-    defer expected.destroy()
-    require(data.eq(expected), "TLS server binary payload")
-    assert_eq(try stream.send("ok"), 2)
-    return Ok(void)
-}
-
-fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr] {
-    let stream = TlsStream.connect(tcp, config) catch err {
-        tcp.close()
-        return Err(err)
-    }
-    defer close_tls(stream)
-    let data = payload() catch { return Err(TlsErr.IoFailed) }
-    defer data.destroy()
-    assert_eq(try stream.send_bytes(data), data.len())
-    // Exhaust the receive allocation, then verify the queued data is intact.
-    let tiny = ArenaMgr.create(256)
-    defer tiny.destroy()
-    let before = tiny.used()
-    let mut attempts = 0
-    while attempts < 10 {
-        let exhausted = with (mem: tiny) {
-            match stream.recv_bytes(4096) {
-                Err(TlsErr.OutOfMemory) => true,
-                _ => false,
-            }
-        }
-        require(exhausted && tiny.used() == before, "TLS failed receive must not consume arena capacity")
-        attempts += 1
-    }
-    let retried = with (mem: tiny) {
-        match stream.recv_bytes(2) {
-            Ok(echo) => { let valid = (echo.to_str() catch { "" }) == "ok"; echo.destroy(); valid },
-            Err(_) => false,
-        }
-    }
-    require(retried, "TLS same-arena receive retry")
-    return Ok(void)
-}
-
-fn test_tls() -> void {
-    let client_config = TlsClientConfig.create("localhost")
-    let invalid = TcpStream { fd: -1 }
-    match TlsStream.connect(invalid, client_config) {
-        Ok(stream) => {
-            close_tls(stream)
-            require(false, "accepted invalid TLS socket")
-        },
-        Err(err) => {
-            let expected = if backend_available() { TlsErr.BadConfig } else { TlsErr.BackendUnavailable }
-            require(err == expected, "typed TLS backend status")
-        },
-    }
-    if !backend_available() { return }
-
-    // Supply short-lived PEM files to exercise the full handshake.
-    let ca = unsafe { keel_env_get("KEEL_ECO_TLS_CA") }
-    let cert = unsafe { keel_env_get("KEEL_ECO_TLS_CERT") }
-    let key = unsafe { keel_env_get("KEEL_ECO_TLS_KEY") }
-    if ca == "" && cert == "" && key == "" { return }
-    require(ca != "" && cert != "" && key != "", "set all TLS fixture paths")
-
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch {
-        require(false, "bind TLS listener")
-        return
-    }
-    defer listener.close()
-    let mut tcp = TcpStream.connect("127.0.0.1", listener.port) catch {
-        require(false, "connect TLS transport")
-        return
-    }
-    let deadline = monotonic_now_ns() + 8000000000
-    let manager = TaskMgr.isolated(1, 2)
-    defer manager.destroy()
-    let scope = TaskScope.create(manager, deadline)
-    defer scope.destroy()
-    let server_config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
-    match scope.spawn(move || {
-        match accept_tls(listener, server_config) {
-            Ok(_) => {},
-            Err(_) => { require(false, "TLS server exchange") },
-        }
-    }) {
-        Ok(_) => {},
-        Err(_) => {
-            tcp.close()
-            require(false, "spawn TLS server")
-        },
-    }
-    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
-    match dial_tls(tcp, config) {
-        Ok(_) => {},
-        Err(_) => { require(false, "TLS client exchange") },
-    }
-    assert(scope.join().is_ok())
-    println("TLS handshake and binary exchange passed")
 }
 
 fn main() -> i64 {

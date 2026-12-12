@@ -104,7 +104,7 @@ fn main() {{
         self.assertIn("pub fn from_owned(", (ROOT / "std/sys/verified_frame.kova").read_text())
         for file in ("net/tcp", "tls/tls"):
             source = (ROOT / "std" / (file + ".kova")).read_text()
-            recv = source.split("pub fn recv_bytes(", 1)[1].split("\n    }", 1)[0]
-            self.assertIn("Bytes.try_with_capacity(max_bytes)", recv)
+            recv = source.split("fn recv_into_buffer(", 1)[1].split("\n    }", 1)[0]
+            self.assertIn("data.try_reserve_total(", recv)
             self.assertLess(recv.index("OutOfMemory"), recv.index("_recv_buffer("))
             self.assertIn("data.set_len(count)", recv)
