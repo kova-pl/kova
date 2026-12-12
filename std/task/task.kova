@@ -42,6 +42,12 @@ extern "C" fn keel_vthread_scope_destroy(scope: i64) -> void
 
 pub fn is_canceled() -> bool { return is_cancelled() }
 
+// Waiting on a manager does not close admission or cancel its children.
+pub enum TaskErr {
+    Timeout,
+    Canceled,
+}
+
 pub enum SpawnErr {
     Overloaded,
     ShuttingDown,
@@ -154,6 +160,25 @@ impl TaskMgr {
         try spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })
         let work = unsafe { ptr_load[CpuJob[T]](job, 0) }
         return work.output
+    }
+
+    // Wait from outside this manager. The scheduler's boolean join ABI
+    // cannot wake on caller cancellation, so bound each park by its normal
+    // one-millisecond scheduling quantum and recheck the original deadline.
+    pub fn join_until(self, limit: Deadline) -> Result[void, TaskErr] {
+        let inherited = deadline() ?? Deadline.none()
+        let mut end = limit.as_ns()
+        if inherited.as_ns() != 0 && (end == 0 || inherited.as_ns() < end) {
+            end = inherited.as_ns()
+        }
+        while true {
+            let now = monotonic_now_ns()
+            if end != 0 && now >= end { return Err(TaskErr.Timeout) }
+            if is_cancelled() { return Err(TaskErr.Canceled) }
+            let next = now.saturating_add(1000000)
+            let until = if end != 0 && end < next { end } else { next }
+            if self.join(until) { return Ok(void) }
+        }
     }
 
     // Join from outside the manager's tasks. For a local manager, the creating
