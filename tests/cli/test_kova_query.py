@@ -420,8 +420,11 @@ class KovaQueryTests(unittest.TestCase):
             (sdk / "index").mkdir(parents=True)
             (sdk / "std").mkdir()
             moved = index.rename(sdk / "index" / INDEX_NAME)
-            for variable, location in (("KEEL_INSTALLED_ROOT", sdk), ("KOVA_STD_DIR", sdk / "std")):
-                with self.subTest(variable=variable):
+            for variable, location in (
+                ("KEEL_INSTALLED_ROOT", sdk), ("KEEL_INSTALLED_ROOT", str(sdk) + "/"),
+                ("KOVA_STD_DIR", sdk / "std"), ("KOVA_STD_DIR", str(sdk / "std") + "/"),
+            ):
+                with self.subTest(variable=variable, location=location):
                     relocated = dict(env, PATH="/usr/bin:/bin", **{variable: str(location)})
                     result = self.run_query("Vec", "--format=json", binary=binary, cwd=root, env=relocated)
                     self.assertEqual(json.loads(result.stdout)["results"][0]["symbol"], "std.collections.Vec")
