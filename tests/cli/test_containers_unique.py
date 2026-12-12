@@ -31,6 +31,14 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(lines[0], "extracted")
         self.assertCountEqual(lines[1:], [f"drop {n}" for n in range(1, 8)])
 
+    def test_keyed_extraction(self):
+        lines = self.execute(COMPILER, "run", "tests/fixtures/keyed_extract.kova")
+        owners = ["HashMap", "IndexMap", "BTreeMap", "LruCache", "SlotMap", "EntityStore"]
+        self.assertEqual(lines[::3], owners)
+        for i, name in enumerate(owners):
+            with self.subTest(owner=name):
+                self.assertCountEqual(lines[3*i+1:3*i+3], [f"drop {2*i+1}", f"drop {2*i+2}"])
+
     def test_buf(self):
         self.execute(COMPILER, "run", "tests/fixtures/buf_unique.kova")
 
