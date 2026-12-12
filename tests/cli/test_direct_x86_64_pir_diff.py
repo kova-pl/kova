@@ -293,6 +293,11 @@ void keel_trap_with_kind(int kind, const char *message) {
 }
 int main(int argc, char **argv) {
     if (argc > 1) {
+        if (strcmp(argv[1], "sysv-aggregates") == 0) {
+            if (keel_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
+            if (keel_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
+            return 0;
+        }
         expect_trap = 1;
         if (strcmp(argv[1], "surrogate") == 0) keel_fn_scalar_char(0xD800);
         if (strcmp(argv[1], "unsigned-overflow") == 0) keel_fn_to_u64(0x1p64);
@@ -301,8 +306,6 @@ int main(int argc, char **argv) {
     }
     const struct string_value string = keel_fn_message();
     if (string.length != 24 || memcmp(string.data, "abcdefghijklmnopqrstuvwx", 24)) return 1;
-    if (keel_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
-    if (keel_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
     if (keel_fn_saturating_sub_u8(0, 1) != 0) return 4;
     if (keel_fn_scalar_char(0xD7FF) != 0xD7FF || keel_fn_scalar_char(0xE000) != 0xE000) return 5;
     if (keel_fn_negated_f64_bits(0.0) != UINT64_C(0x8000000000000000)) return 6;
@@ -459,7 +462,7 @@ class DirectPirDifferential(CompilerTest):
     def test_numeric_parity_x86_instructions(self):
         obj = self.direct("pir")
         for name, expected in (
-            ("saturating_sub_u8", r"movabsq?\s+\$0x?0?,\s*%rax"),
+            ("saturating_sub_u8", r"\bmovabsq?\s+\$(?:0|0x0),\s*%rax"),
             ("scalar_char", r"\$(?:0xd800|55296)\b"),
             ("negated_f64_bits", r"\bxorps\b"),
             ("to_u64", r"\bsubsd\b"),
@@ -578,6 +581,10 @@ class DirectPirDifferential(CompilerTest):
             binary = self.directory / route
             self.command(cc, harness, obj, "-o", binary)
             results.append(self.command(binary, read=True).strip())
+            if route != "llvm":
+                # The KIR LLVM lowerer passes aggregate fields as separate IR
+                # parameters. Only the direct objects expose the SysV C shape.
+                self.command(binary, "sysv-aggregates")
             for mode in ("surrogate", "unsigned-overflow", "signed-overflow"):
                 self.command(binary, mode, status=77)
         self.assertEqual(results, ["64 94 86"] * 3)
