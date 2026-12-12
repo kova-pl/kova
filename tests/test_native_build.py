@@ -172,6 +172,8 @@ fn main() -> i64 {{
 
 
 def test_imported_native_package(work, env):
+    # A native-only change must relink even on a whole-program frontend hit.
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
     root = work / "consumer"
     root.mkdir()
     run([compiler, "init", root], work, env)

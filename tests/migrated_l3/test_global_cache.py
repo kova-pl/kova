@@ -235,7 +235,9 @@ class GlobalCacheCase(unittest.TestCase):
             "KEEL_CACHE_DIR": "",
             "KEEL_GLOBAL_CACHE_DIR": str(self.cache),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),
-            "KEEL_FRONTEND_CACHE": "0",
+            # Exercise serialized KIR and the CGU manifest, including deserialization on misses.
+            "KEEL_FRONTEND_CACHE": "1",
+            "KEEL_NOOP_FASTPATH": "0",
             "HOME": str(self.work / "home"),
             "XDG_CACHE_HOME": str(self.work / "home" / ".cache"),
             "TMPDIR": str(self.tmpdir),
