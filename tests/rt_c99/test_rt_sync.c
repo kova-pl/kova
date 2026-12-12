@@ -25,6 +25,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -1389,6 +1390,76 @@ static void test_shared_lock_auto_poisoning(void) {
     CHECK(2658, munmap(memory, sizeof(PoisonScene)) == 0); }
 #endif
 
+typedef struct {
+    keel_cold_err_t errors[32];
+    TEST_ATOMIC(unsigned) ready;
+    TEST_ATOMIC(bool) start;
+} ColdRenderScene;
+
+static void render_shared_cold_errors(void* arg) {
+    ColdRenderScene* scene = arg;
+    test_fetch_add_explicit(&scene->ready, 1, TEST_RELEASE);
+    while (!test_load_explicit(&scene->start, TEST_ACQUIRE)) sleep_ms(1);
+    for (size_t i = 0; i < ARRAY_COUNT(scene->errors); ++i) {
+        keel_cold_err_t error = scene->errors[i];
+        CHECK(0, keel_cold_err_pin_packet(error));
+        CHECK(0, keel_cold_err_packet_pinned(error));
+        const char* json = keel_cold_err_format_json(error);
+        const char* chain = keel_cold_err_format_chain(error);
+        CHECK(0, strstr(json, "\"code\":\"SHARED\"") && strstr(chain, "[SHARED] concurrent render"));
+        CHECK(0, json == keel_cold_err_format_json(error) && chain == keel_cold_err_format_chain(error));
+        keel_cold_err_unpin_packet(error);
+        keel_cold_err_t own = keel_cold_err_new("OWNED", "thread-local allocation", 0);
+        keel_cold_err_free(own);
+    }
+}
+
+static void test_cold_render_concurrently(void) {
+    const int64_t baseline = keel_cold_err_live_count();
+    ColdRenderScene scene = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(scene.errors); ++i) {
+        scene.errors[i] = keel_cold_err_new("SHARED", "concurrent render", 0);
+    }
+    keel_os_thread_t workers[8];
+    for (size_t i = 0; i < ARRAY_COUNT(workers); ++i) workers[i] = start_thread(render_shared_cold_errors, &scene);
+    while (test_load_explicit(&scene.ready, TEST_ACQUIRE) < ARRAY_COUNT(workers)) sleep_ms(1);
+    test_store_explicit(&scene.start, true, TEST_RELEASE);
+    join_threads(workers, ARRAY_COUNT(workers));
+    for (size_t i = 0; i < ARRAY_COUNT(scene.errors); ++i) {
+        CHECK(0, !keel_cold_err_packet_pinned(scene.errors[i]));
+        keel_cold_err_free(scene.errors[i]);
+    }
+    CHECK(0, keel_cold_err_live_count() == baseline);
+}
+
+static void test_cold_allocation_failure(void) {
+    const int64_t baseline = keel_cold_err_live_count();
+    keel_cold_err_test_fail_alloc(0);
+    keel_cold_err_t oom = keel_cold_err_new("LOST", "allocation failure", 1);
+    CHECK(0, keel_cold_err_test_alloc_failures() == 1);
+    CHECK(0, strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+    CHECK(0, keel_cold_err_pin_packet(oom));
+    keel_cold_err_unpin_packet(oom);
+    keel_cold_err_free(oom);
+    CHECK(0, strstr(keel_cold_err_format_json(oom), "\"code\":\"OUT_OF_MEMORY\""));
+
+    keel_cold_err_t original = keel_cold_err_new("ORIGINAL", "still live", 1);
+    keel_cold_err_test_fail_alloc(0);
+    CHECK(0, strstr(keel_cold_err_format_json(original), "OUT_OF_MEMORY"));
+    CHECK(0, strstr(keel_cold_err_format_json(original), "ORIGINAL"));
+    const keel_cold_err_t children[] = {original, oom, oom};
+    keel_cold_err_t aggregate = keel_cold_err_aggregate("GROUP", "mixed causes", 0, children, ARRAY_COUNT(children));
+    CHECK(0, keel_cold_err_cause_count(aggregate) == 3 && keel_cold_err_has_code(aggregate, "OUT_OF_MEMORY"));
+    keel_cold_err_free(aggregate);
+
+    keel_cold_err_t shared = keel_cold_err_new("SHARED", "aliased causes", 0);
+    const keel_cold_err_t aliases[] = {shared, keel_cold_err_context(shared, "VIEW", "same packet", 0)};
+    keel_cold_err_test_fail_alloc(1);
+    CHECK(0, keel_cold_err_aggregate("GROUP", "allocation failure", 0, aliases, ARRAY_COUNT(aliases)) == oom);
+    CHECK(0, keel_cold_err_test_alloc_failures() == 1 && keel_cold_err_live_count() == baseline);
+    keel_cold_err_test_fail_alloc(-1);
+}
+
 int main(void) {
     test_mutex_owners();
 #if !defined(_WIN32)
@@ -1407,6 +1478,7 @@ int main(void) {
     test_suspended_singleflight(false); test_suspended_singleflight(true);
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
     test_legacy_scope_outcomes(); test_canceled_scope_join_error();
+    test_cold_render_concurrently(); test_cold_allocation_failure();
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
     return 0;

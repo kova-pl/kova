@@ -352,8 +352,9 @@ typedef struct { keel_cold_err_t root; keel_cold_err_t left; keel_cold_err_t rig
 static int64_t allocate_cold_error(void* arg) {
     (void)arg;
     keel_cold_err_t error = keel_cold_err_new("COUNTER", "allocation counter", 0);
+    const bool out_of_memory = strcmp(keel_cold_err_code(error), "OUT_OF_MEMORY") == 0;
     keel_cold_err_free(error);
-    return 1;
+    return out_of_memory;
 }
 
 static void test_cold_error_allocation_counter(void) {
@@ -367,9 +368,7 @@ static void test_cold_error_allocation_counter(void) {
     for (int64_t limit = 0; limit <= 1; ++limit) {
         keel_cold_err_test_fail_alloc(limit);
         if (limit) allocate_cold_error(NULL);
-        int64_t trapped = 0;
-        keel_rt_trap_try_call(allocate_cold_error, NULL, NULL, NULL, &trapped);
-        CHECK(trapped == 1 && keel_cold_err_test_alloc_failures() == 1);
+        CHECK(allocate_cold_error(NULL) && keel_cold_err_test_alloc_failures() == 1);
         allocate_cold_error(NULL);
         CHECK(keel_cold_err_test_alloc_failures() == 1);
     }
@@ -468,9 +467,9 @@ static int64_t group_causes_with_fault(void* arg) {
 }
 
 static void test_cold_error_task_group_allocation_failure(void) {
-    int64_t trapped = 0;
-    keel_rt_trap_try_call(group_causes_with_fault, NULL, NULL, NULL, &trapped);
-    CHECK(trapped == 1 && keel_cold_err_test_alloc_failures() == 1 && keel_cold_err_live_count() == 0);
+    keel_cold_err_t error = group_causes_with_fault(NULL);
+    CHECK(strcmp(keel_cold_err_code(error), "OUT_OF_MEMORY") == 0);
+    CHECK(keel_cold_err_test_alloc_failures() == 1 && keel_cold_err_live_count() == 0);
     keel_cold_err_test_fail_alloc(-1);
 }
 static int64_t aggregate_shared_views_with_fault(void* arg) {
@@ -481,17 +480,14 @@ static int64_t aggregate_shared_views_with_fault(void* arg) {
     CHECK(keel_cold_err_pin_packet(scene->root));
     keel_cold_err_test_fail_alloc(1);
     const keel_cold_err_t children[] = {scene->left, scene->right};
-    keel_cold_err_aggregate("ARG", "aggregate", 43, children, 2);
-    return 1;
+    return keel_cold_err_aggregate("ARG", "aggregate", 43, children, 2);
 }
 
 static void test_cold_error_guard_allocation_failure(void) {
     CHECK(keel_cold_err_live_count() == 0);
     ColdGuardFaultScene scene = {0};
-    int64_t trapped = 0;
-    keel_rt_trap_try_call(aggregate_shared_views_with_fault, &scene, NULL, NULL, &trapped);
-    CHECK(trapped == 1 && keel_cold_err_test_alloc_failures() == 1 &&
-              strcmp(keel_rt_last_trap_message(), "cold error branch allocation failed") == 0);
+    keel_cold_err_t error = aggregate_shared_views_with_fault(&scene);
+    CHECK(keel_cold_err_test_alloc_failures() == 1 && strcmp(keel_cold_err_code(error), "OUT_OF_MEMORY") == 0);
     CHECK(keel_cold_err_live_count() == 1 && keel_cold_err_packet_pinned(scene.root));
     // The aggregate child guard runs first, then the enrichment guard.
     keel_cold_err_free(scene.left);
