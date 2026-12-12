@@ -778,11 +778,11 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     let mut i = 0
     while i < svec_len(assoc_names) {
         let bound = ivec_get(bounds, i)
-        let mut record = "{\"name\":" + bmeta_quote(svec_get(assoc_names, i)) + ",\"index\":" + i64_text(i)
+        let mut record = "{\"name\":" + bmeta_quote(svec_get(assoc_names, i)) + ",\"decl_index\":" + i64_text(i)
         if bound >= 0 {
             record = record + ",\"bound\":" + bmeta_quote(bmeta_type(st, bound))
         }
-        bmeta_insert(associated, record + "}")
+        let _associated = svec_push(associated, record + "}")
         i += 1
     }
     i = 0
@@ -873,7 +873,7 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
 fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, id: i64, pos: i64,
                           signature: i64, flags: i64, template: i64, trait_impl: i64,
                           implementation: bool, layout_roots: i64, fact_rows: i64, fact_cache: Option[BmetaFactCache]) {
-    if !bmeta_is_export(st, owner, pos, flags) {
+    if !bmeta_is_export(st, owner, pos, flags) || (trait_impl != 0 && !bmeta_public_impl(st, trait_impl)) {
         return
     }
     let mut exports = functions
@@ -1013,13 +1013,14 @@ struct BmetaBodyIndex {
     names: i64,
     bodies: Vec[BmetaSharedBody],
     pending: i64,
+    private_impls: i64,
     seen: i64,
 }
 
 fn bmeta_body_index() -> BmetaBodyIndex {
     return BmetaBodyIndex {
         names: sym_index_new(), bodies: Vec[BmetaSharedBody].new(),
-        pending: ivec_new(), seen: pair_index_new(),
+        pending: ivec_new(), private_impls: svec_new(), seen: pair_index_new(),
     }
 }
 
@@ -1107,6 +1108,12 @@ fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
         i += 1
     }
 
+    for n in 0..ivec_len(st.trait_implementations) {
+        let implementation = ivec_get(st.trait_implementations, n)
+        if same_package(st, owner, token_package(st, ivec_get(implementation, 0))) {
+            bmeta_private_impl(st, implementation, index)
+        }
+    }
     return bmeta_body_summary(st, index)
 }
 
@@ -1206,6 +1213,9 @@ fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
     // methods and unresolved generic calls. Registered symbols distinguish
     // receivers and trait implementations when recording their digests.
     let summaries = svec_new()
+    for n in 0..svec_len(index.private_impls) {
+        bmeta_insert(summaries, svec_get(index.private_impls, n))
+    }
     let mut i = 0
     while i < ivec_len(index.pending) {
         let body = index.bodies.index_get(ivec_get(index.pending, i))
@@ -1454,14 +1464,85 @@ fn bmeta_qualified_type(st: CompilerState, ty: i64) -> String {
     return bmeta_type(st, ty)
 }
 
-fn bmeta_collect_impl(st: CompilerState, owner: i64, entry: i64, impls: i64) {
-    if ivec_get(entry, 8) == 0 && same_package(st, owner, token_package(st, ivec_get(entry, 0))) {
-        let trait_name = bmeta_qualified_type(st, ivec_get(entry, 1))
-        let receiver = bmeta_qualified_type(st, ivec_get(entry, 2))
-        let head = "impl " + trait_name + " for " + receiver
-        bmeta_insert(impls, "{\"name\":" + bmeta_quote(head) + ",\"trait\":" + bmeta_quote(trait_name) +
-            ",\"type\":" + bmeta_quote(receiver) + "}")
+fn bmeta_public_impl(st: CompilerState, entry: i64) -> bool {
+    let trait_decl = aggregate_entry(st, ivec_get(entry, 1))
+    if !has_decl_flag(ivec_get(trait_decl, 7), 16) { return false }
+    let receiver = ivec_get(entry, 2)
+    let kind = aggregate_kind(st, receiver)
+    return kind < AGG_STRUCT || kind > AGG_ENUM || has_decl_flag(ivec_get(aggregate_entry(st, receiver), 7), 16)
+}
+
+fn bmeta_private_impl(st: CompilerState, entry: i64, index: BmetaBodyIndex) {
+    if ivec_get(entry, 8) != 0 || bmeta_public_impl(st, entry) { return }
+    let first = ivec_get(entry, 0)
+    let saved = cur_pos(st)
+    set_pos(st, ivec_get(entry, 7) - 1)
+    if peek_kind(st) == TOK_LBRACE && skip_braced_body(st) {
+        bmeta_insert(index.private_impls, bmeta_quote("impl:" + bmeta_fingerprint(source_tokens(st, first, cur_pos(st)))))
     }
+    set_pos(st, saved)
+}
+
+fn bmeta_type_owner(st: CompilerState, ty: i64) -> String {
+    let kind = aggregate_kind(st, ty)
+    if (kind < AGG_STRUCT || kind > AGG_ENUM) && kind != AGG_TRAIT { return "$builtin" }
+    return package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+}
+
+// The variable numbering belongs to the receiver pattern, independent of
+// generic parameter names and the compiler's type-interning order.
+fn bmeta_receiver_term(st: CompilerState, ty: i64, variables: i64) -> String {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_GENERIC_VAR {
+        for i in 0..ivec_len(variables) {
+            if ivec_get(variables, i) == ty { return i64_text(i) }
+        }
+        return i64_text(ivec_push(variables, ty))
+    }
+    let mut constructor = ""
+    let mut parts = 0
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+        constructor = package_symbol(bmeta_type_owner(st, ty), aggregate_base_name(st, ty))
+        parts = aggregate_arguments(st, ty)
+    } else if kind == AGG_OPTION {
+        constructor = "Option"
+        parts = ivec_new()
+        let _payload = ivec_push(parts, type_component(st, ty, 0))
+    } else if kind == AGG_RESULT || kind == AGG_ERROR_UNION {
+        constructor = if kind == AGG_RESULT { "Result" } else { "error_union" }
+        parts = member_types(st, ty)
+    } else if kind == AGG_REF {
+        let prefix = managed_ref_prefix(managed_ref_kind(st, ty))
+        constructor = str_slice(prefix, 0, str_len(prefix) - 1)
+        parts = ivec_new()
+        let _pointee = ivec_push(parts, pointee_type(st, ty))
+    } else if kind == AGG_CONST_ARG {
+        let bits = unsigned_text(builtin.bitcast[u64](type_component(st, ty, 1)))
+        return "[\"const\",[[" + bmeta_quote(bmeta_type(st, type_component(st, ty, 0))) +
+            ",[]],[" + bmeta_quote(bits) + ",[]]]]"
+    } else { constructor = bmeta_type(st, ty) }
+    let args = svec_new()
+    for i in 0..ivec_len(parts) {
+        let _arg = svec_push(args, bmeta_receiver_term(st, ivec_get(parts, i), variables))
+    }
+    return "[" + bmeta_quote(constructor) + ",[" + bmeta_join(args, ",") + "]]"
+}
+
+fn bmeta_collect_impl(st: CompilerState, owner: i64, entry: i64, impls: i64) {
+    let pos = ivec_get(entry, 0)
+    if ivec_get(entry, 8) != 0 || !same_package(st, owner, token_package(st, pos)) || !bmeta_public_impl(st, entry) { return }
+    let tr = ivec_get(entry, 1)
+    let ty = ivec_get(entry, 2)
+    let trait_name = bmeta_qualified_type(st, tr)
+    let receiver = bmeta_qualified_type(st, ty)
+    let head = "impl " + trait_name + " for " + receiver
+    let trait_pkg = bmeta_type_owner(st, tr)
+    let symbol = package_symbol(trait_pkg, aggregate_base_name(st, tr))
+    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(st, ty, ivec_new()) + "]"
+    bmeta_insert(impls, "{\"name\":" + bmeta_quote(head) + ",\"trait\":" + bmeta_quote(trait_name) +
+        ",\"type\":" + bmeta_quote(receiver) + ",\"trait_pkg\":" + bmeta_quote(trait_pkg) +
+        ",\"type_pkg\":" + bmeta_quote(bmeta_type_owner(st, ty)) + ",\"impl_pkg\":" + bmeta_quote(package_name(st, pos)) +
+        ",\"canonical_key\":" + key + ",\"canonical_key_hash\":" + bmeta_quote(bmeta_fingerprint(key)) + "}")
 }
 
 fn bmeta_collect_impls(st: CompilerState, owner: i64, impls: i64) {

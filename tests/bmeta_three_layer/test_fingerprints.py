@@ -51,6 +51,27 @@ class Fingerprints(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)["summary"]
 
+    def test_impl_visibility(self):
+        source = """package upstream
+pub trait Label { fn label(self) -> i64 }
+struct Local { pub n: i64 }
+impl Label for Local { fn label(self) -> i64 { return INCREMENT } }
+"""
+        before = self.emit(source_text=source)
+        after = self.emit(source_text=source, increment="2")
+        self.assertEqual(before["impls"], [])
+        old, new = before["bmeta_layers"], after["bmeta_layers"]
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        for key in ("l1_public_contract", "l3_entry_abi"):
+            self.assertEqual(old[key], new[key])
+        public = self.emit(source_text=source.replace("struct Local", "pub struct Local"))
+        self.assertIn("siv_trait_coherence_v1", public["required_extensions"])
+        [record] = public["impls"]
+        for field in ("trait_pkg", "type_pkg", "impl_pkg"):
+            self.assertEqual(record[field], "upstream")
+        self.assertEqual(record["canonical_key"], ["$pkg.8_upstream5_Label", ["$pkg.8_upstream5_Local", []]])
+        self.assertRegex(record["canonical_key_hash"], r"^[0-9a-f]{16}$")
+
     def test_private_helper_changes_only_l2(self):
         before = self.emit()
         after = self.emit(increment="2")

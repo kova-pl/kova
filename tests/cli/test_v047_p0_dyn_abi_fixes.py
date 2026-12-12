@@ -73,7 +73,7 @@ fn provider_probe() -> i64 {
         document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
         [pair] = document["summary"]["traits"]
         self.assertEqual(
-            {row["name"]: row["index"] for row in pair["associated_types"]},
+            {row["name"]: row["decl_index"] for row in pair["associated_types"]},
             {"Zeta": 0, "Alpha": 1},
         )
         provider_kir = self.root / "provider.kir"
@@ -143,12 +143,12 @@ pub trait Pair {
         consumer = self.write("consumer.kova", "package consumer\nimport provider.{Pair}\n")
 
         for case, rows in (
-            ("duplicate", [zeta, {**alpha, "index": zeta["index"]}]),
+            ("duplicate", [zeta, {**alpha, "decl_index": zeta["decl_index"]}]),
             ("partial", [{"name": zeta["name"]}, alpha]),
-            ("negative", [zeta, {**alpha, "index": -1}]),
-            ("out of range", [zeta, {**alpha, "index": 2}]),
-            ("null", [zeta, {**alpha, "index": None}]),
-            ("string", [zeta, {**alpha, "index": str(alpha["index"])}]),
+            ("negative", [zeta, {**alpha, "decl_index": -1}]),
+            ("out of range", [zeta, {**alpha, "decl_index": 2}]),
+            ("null", [zeta, {**alpha, "decl_index": None}]),
+            ("string", [zeta, {**alpha, "decl_index": str(alpha["decl_index"])}]),
         ):
             with self.subTest(case=case):
                 pair["associated_types"] = rows

@@ -530,7 +530,9 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
         bound += 1
     }
     buf_push_str(out, " {\n")
-    let associated = bmeta_order_by_ordinal(meta, bmeta_array(bmeta_field(meta, node, "associated_types")), "index")
+    let rows = bmeta_array(bmeta_field(meta, node, "associated_types"))
+    let ordinal = if ivec_len(rows) > 0 && bmeta_field(meta, ivec_get(rows, 0), "decl_index") != 0 { "decl_index" } else { "index" }
+    let associated = bmeta_order_by_ordinal(meta, rows, ordinal)
     let mut i = 0
     while i < ivec_len(associated) {
         let entry = ivec_get(associated, i)
@@ -572,6 +574,32 @@ fn imported_impl(st: CompilerState, trait_name: String, receiver: String) -> i64
         i += 1
     }
     return 0
+}
+
+fn bmeta_valid_impl(meta: CompilerState, node: i64, owner: String) -> bool {
+    let tr = bmeta_string(meta, bmeta_field(meta, node, "trait_pkg"))
+    let ty = bmeta_string(meta, bmeta_field(meta, node, "type_pkg"))
+    let key = bmeta_field(meta, node, "canonical_key")
+    if tr == "" || ty == "" || (owner != tr && owner != ty) ||
+        bmeta_string(meta, bmeta_field(meta, node, "impl_pkg")) != owner ||
+        ivec_len(bmeta_array(key)) != 2 { return false }
+    let elements = bmeta_array(key)
+    let symbol = bmeta_string(meta, ivec_get(elements, 0))
+    let term = bmeta_array(ivec_get(elements, 1))
+    if !str_starts_with(symbol, "$pkg." + i64_text(str_len(tr)) + "_" + tr) || ivec_len(term) != 2 { return false }
+    if ty != "$builtin" && !str_starts_with(bmeta_string(meta, ivec_get(term, 0)), "$pkg." + i64_text(str_len(ty)) + "_" + ty) { return false }
+    return bmeta_string(meta, bmeta_field(meta, node, "canonical_key_hash")) == bmeta_fingerprint(bmeta_key_json(meta, key))
+}
+
+fn bmeta_key_json(meta: CompilerState, node: i64) -> String {
+    if ivec_get(node, 0) == TOK_STR { return bmeta_quote(bmeta_string(meta, node)) }
+    if ivec_get(node, 0) == TOK_INT { return i64_text(bmeta_number(meta, node)) }
+    let items = bmeta_array(node)
+    let values = svec_new()
+    for i in 0..ivec_len(items) {
+        let _value = svec_push(values, bmeta_key_json(meta, ivec_get(items, i)))
+    }
+    return "[" + bmeta_join(values, ",") + "]"
 }
 
 fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: String, file: String) {
@@ -701,6 +729,11 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     let _trait_impls = svec_push(categories, "trait_impls")
     let _methods = svec_push(categories, "methods")
     let _consts = svec_push(categories, "consts")
+    let extensions = bmeta_array(bmeta_field(meta, summary, "required_extensions"))
+    let mut siv = false
+    for n in 0..ivec_len(extensions) {
+        if bmeta_string(meta, ivec_get(extensions, n)) == "siv_trait_coherence_v1" { siv = true }
+    }
     let mut category = 0
     while category < svec_len(categories) {
         let records = bmeta_array(bmeta_field(meta, summary, svec_get(categories, category)))
@@ -726,7 +759,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             } else if category == 2 {
                 bmeta_read_enum(meta, out, node)
             } else if category == 3 {
-                if !bmeta_validate_associated_type_indices(meta, node) {
+                if !bmeta_validate_associated_type_indices(meta, node, version == 3) {
                     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                     report_error(st, "E0891", file, 1, 1, "invalid associated-type indices for `" + name +
                         "` (expected no indices or a complete permutation of 0..count-1)")
@@ -743,6 +776,10 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             } else if category == 9 {
                 bmeta_read_const(meta, out, node)
             } else {
+                if (version == 3 || siv) && (!siv || !bmeta_valid_impl(meta, node, owner)) {
+                    report_error(st, "E0891", file, 1, 1, "invalid siv_trait_coherence_v1 implementation")
+                    return ""
+                }
                 bmeta_read_impl(st, meta, node, owner, file)
             }
             i += 1
@@ -1102,7 +1139,7 @@ fn bmeta_valid_comptime_body(body: String) -> bool {
 fn bmeta_known_extension(feature: String) -> bool {
     return str_eq(feature, "annotations") || str_eq(feature, "comptime") || str_eq(feature, "target_layout") ||
         str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports" ||
-        feature == "scoped_mut_callbacks_v2"
+        feature == "scoped_mut_callbacks_v2" || feature == "siv_trait_coherence_v1"
 }
 
 fn bmeta_check_extensions(st: CompilerState, meta: CompilerState, requirements: i64, file: String) -> bool {
@@ -1223,13 +1260,15 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
         bmeta_parameter_flags(meta, bmeta_field(meta, node, "param_move"), count)
 }
 
-fn bmeta_validate_associated_type_indices(meta: CompilerState, node: i64) -> bool {
+fn bmeta_validate_associated_type_indices(meta: CompilerState, node: i64, v3: bool) -> bool {
     let associated = bmeta_array(bmeta_field(meta, node, "associated_types"))
     let count = ivec_len(associated)
     let indices = ivec_new()
     let mut i = 0
     while i < count {
-        let index_node = bmeta_field(meta, ivec_get(associated, i), "index")
+        let row = ivec_get(associated, i)
+        let index_node = bmeta_field(meta, row, if v3 { "decl_index" } else { "index" })
+        if v3 && (index_node == 0 || bmeta_field(meta, row, "index") != 0) { return false }
         if index_node != 0 {
             if ivec_get(index_node, 0) != TOK_INT { return false }
             let index = bmeta_number(meta, index_node)
