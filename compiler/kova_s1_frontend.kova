@@ -695,16 +695,33 @@ fn stage1_progressive_file(file: String, source: String) -> Vec[DriverToolDiagno
     }
 }
 
-fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn stage1_replay_progressive_lints(st: CompilerState, file: String, output: Vec[DriverToolDiagnostic],
+    findings: Vec[DriverToolDiagnostic]) {
+    // Warning policy and expectation tracking belong to the current origin.
+    for item in findings {
+        lint_push(st, output, item.rule, item.code, item.message, file, item.line, item.col,
+            item.length, "", 0, 0, "")
+    }
+}
+
+fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic], cache: Option[DriverLintSourceCache]) {
     let mut index = 0
     while index < svec_len(st.snapshot_files) {
         let file = svec_get(st.snapshot_files, index)
-        let source = lint_source(st, file)
-        let findings = stage1_progressive_file(file, source)
-        defer findings.destroy()
-        for item in findings {
-            lint_push(st, output, item.rule, item.code, item.message, file, item.line, item.col,
-                item.length, "", 0, 0, "")
+        if let Some(shared) = cache {
+            let key = driver_lint_key_part(file)
+            if shared.files.get(key).is_none() {
+                let arena = shared.arena
+                with (mem: arena) {
+                    let checks = stage1_progressive_file(file, lint_source(st, file))
+                    let _prior = shared.files.insert(driver_lint_key_part(file), checks)
+                }
+            }
+            stage1_replay_progressive_lints(st, file, output, shared.files.index_get(key))
+        } else {
+            let findings = stage1_progressive_file(file, lint_source(st, file))
+            defer findings.destroy()
+            stage1_replay_progressive_lints(st, file, output, findings)
         }
         index += 1
     }
@@ -713,7 +730,7 @@ fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic]
 fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
     let progressive = Vec[DriverToolDiagnostic].new()
     defer progressive.destroy()
-    stage1_progressive_lints(st, progressive)
+    stage1_progressive_lints(st, progressive, None)
     let perf = if read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0 {
         let sites = Vec[DriverToolDiagnostic].new()
         defer sites.destroy()
@@ -724,12 +741,13 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
     return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"progressive_lints\":" + lint_snapshot_json(progressive) + perf + "}"
 }
 
-fn stage1_lint_context(st: CompilerState, path: String, findings: Vec[DriverToolDiagnostic]) -> String {
+fn stage1_lint_context(st: CompilerState, path: String, output: DriverLintAnalysisOutput) -> String {
     hir_modal_check_trap_decisions(st)
+    let findings = output.findings
     let body = snapshot_body_facts(st, false)
     let perf = read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0
     if perf { stage1_perf_copy_lints(st, path, findings) }
-    stage1_progressive_lints(st, findings)
+    stage1_progressive_lints(st, findings, output.source_cache)
     hir_lint_collect(st, findings)
     lint_unfulfilled_expects(st)
     lint_compiler_diagnostics(st, findings)
@@ -751,7 +769,7 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
 }
 
 fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64,
-                          include_kir_paths: bool, lint_output: Option[Vec[DriverToolDiagnostic]]) -> String {
+                          include_kir_paths: bool, lint_output: Option[DriverLintAnalysisOutput]) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
     let mut st: CompilerState = st_new(false)

@@ -215,6 +215,44 @@ pub fn main() -> i64 {{
             self.assertLess(peaks[2] - peaks[0], 80 * MB, f"lint peak RSS for 2, 8 and 24 files: {peaks}")
             self.assertLess(peaks[2] - peaks[1], 40 * MB, f"lint peak RSS after warmup: {peaks}")
 
+    def test_same_package_directory_lint_shares_source_checks_and_semantic_hints(self):
+        (self.directory / "mod.kova").write_text('Mod {name: "package_batch"}\n', encoding="utf-8")
+        src = self.directory / "src"
+        src.mkdir()
+        count = 24
+        for i in range(count):
+            source = ('package package_batch.unit\n@allow(W0102, reason: "fixture")\n'
+                      f'pub fn value_{i}(n: i64) -> i64 {{ return n + 1 }}\n')
+            source += "".join(
+                f"@pure\n@no_alloc\npub fn payload_{i}_{j}(n: i64) -> i64 {{ return n + {j} }}\n"
+                for j in range(32)
+            )
+            (src / f"part_{i:03}.kova").write_text(source, encoding="utf-8")
+
+        reports = []
+        peaks = []
+        for checked, target in ((1, src / "part_000.kova"), (count, src)):
+            result, peak = self.invoke("lint", "--format=json", "--no-baseline", "--ai-hints",
+                                       target, trace=True)
+            self.assert_exit(result, 0)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["checked"], checked)
+            self.assertEqual(report["errors"], [])
+            # Each origin loads the whole package. Count the file-batch checks
+            # directly so frontend runtime does not obscure repeated scans.
+            checks = sum(match[1] == "lint_file_check" for match in TRACE_LINE.finditer(result.stderr))
+            self.assertEqual(checks, count, f"lint({checked}) file checks")
+            self.assertLess(peak, 250 * MB, f"lint({checked}) peak RSS: {peak:,} bytes")
+            peaks.append(peak)
+            reports.append(report["warnings"])
+
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual([(Path(w["file"]).name, w["symbol"], w["code"]) for w in reports[1]], [
+            (f"part_{i:03}.kova", f"value_{i}", code)
+            for i in range(count) for code in ("W1204", "W1203")
+        ])
+        self.assertLess(peaks[1] - peaks[0], 60 * MB, f"single-origin and directory lint peak RSS: {peaks}")
+
     def test_cross_file_lint_batches_preserve_order_with_bounded_rss(self):
         (self.directory / "mod.kova").write_text('Mod {name: "batch_lint"}\n', encoding="utf-8")
         src = self.directory / "src"
