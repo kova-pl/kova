@@ -424,6 +424,7 @@ class NativeKeysTests(RepositoryFixture):
         self.write(helper.STAGE1_ENTRY, "import compiler\nimport std.bytes\nimport rt.mem.arena\n")
         self.write("std/bytes.kova", "package std.bytes\n")
         self.write("runtime/mem/arena.kova", "package rt.mem.arena\n")
+        self.write("runtime/mem/island.kova", "package rt.mem.island\nimport rt.mem.foreign_borrows\n")
 
         def key(*args, **changes):
             return self.native_keys(
@@ -443,7 +444,9 @@ class NativeKeysTests(RepositoryFixture):
         for path in (
             "compiler/compiler.kova", "compiler/asset.txt", "std/bytes.kova",
             "runtime/mem/arena.kova", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
+            "runtime/mem/foreign_borrows.kova", "runtime/mem/arena_cache.kova",
             "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+            "bootstrap/seed_mem_stubs.c",
             "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",

@@ -784,6 +784,11 @@ def stage1_keys(
     if executable_identity is not None:
         if bootstrap not in {"stage0", "seed"}:
             raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
+        memory_roots = (
+            "runtime/mem/c_abi_exports.kova",
+            "runtime/mem/island.kova",
+            "runtime/mem/arena_cache.kova",
+        )
         closure = {
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
             "imports": sources,
@@ -794,8 +799,12 @@ def stage1_keys(
                 suffixes=NATIVE_SOURCE_SUFFIXES,
             ),
             "native_kova_core": tree_hash(
-                root, ("runtime/core", "runtime/mem"), (), suffixes=SOURCE_EXTENSIONS,
+                root, ("runtime/core",), (), suffixes=SOURCE_EXTENSIONS,
             ),
+            "native_kova_mem": {
+                path: stage1_import_hash(root, Path(path))
+                for path in memory_roots if (root / path).is_file()
+            },
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
