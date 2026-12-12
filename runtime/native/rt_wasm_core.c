@@ -336,6 +336,7 @@ KEEL_WASM_ABI void keel_wasm_cleanup_push_legacy(wasm_legacy_cleanup_t* cleanup,
 #endif
 
 KEEL_WASM_ABI bool keel_task_is_canceled(void) { return keel_wasm_canceling; }
+KEEL_WASM_ABI bool keel_task_is_cancelled(void) { return keel_task_is_canceled(); }
 
 KEEL_WASM_ABI void keel_cleanup_unwind_to(keel_cleanup_node_t* target, keel_cleanup_reason_t reason) {
     while (keel_wasm_cleanup_chain != target) {

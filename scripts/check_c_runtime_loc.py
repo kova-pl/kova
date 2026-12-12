@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# Combined C runtime after the scheduler, memory, networking, debug, OS, and observability migrations.
-DEFAULT_MAX_LINES = 34_400
+# Combined C runtime after the filesystem and observability migrations.
+DEFAULT_MAX_LINES = 32_629
 
 
 def main():

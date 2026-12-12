@@ -2,7 +2,8 @@
 //! leaf even when the packet's frame list continues into an aggregate.
 package rt.err.cold_view
 
-import rt.err.cold_layout.{kova_cold_view, kova_cold_frame, kova_cold_first, kova_cold_owner, kova_cold_pin_cell, kova_cold_empty_text}
+import rt.atomic.{atomic_cmpxchg_i64_raw, atomic_load_i64}
+import rt.err.cold_layout.{KOVA_COLD_OOM, kova_cold_view, kova_cold_frame, kova_cold_first, kova_cold_owner, kova_cold_pin_cell, kova_cold_empty_text}
 import rt.err.cold_render.{kova_cold_format}
 
 extern "C" fn strcmp(left: *const u8, right: *const u8) -> i32
@@ -99,32 +100,39 @@ fn kova_cold_format_json(handle: i64) -> *const u8 { return kova_cold_format(han
 
 @export("keel_cold_err_same_packet")
 fn kova_cold_same_packet(left: i64, right: i64) -> bool {
+    if left == KOVA_COLD_OOM || right == KOVA_COLD_OOM { return left == right }
     return left != 0 && right != 0 && builtin.addr(kova_cold_owner(left)) == builtin.addr(kova_cold_owner(right))
 }
 
 @export("keel_cold_err_packet_pinned")
 fn kova_cold_packet_pinned(handle: i64) -> bool {
+    if handle == KOVA_COLD_OOM { return true }
     if handle == 0 { return false }
-    return unsafe { *kova_cold_pin_cell(kova_cold_owner(handle)) > 0 }
+    return atomic_load_i64(builtin.addr(kova_cold_pin_cell(kova_cold_owner(handle))), .Acquire) > 0
 }
 
 @export("keel_cold_err_pin_packet")
 fn kova_cold_pin_packet(handle: i64) -> bool {
+    if handle == KOVA_COLD_OOM { return true }
     if handle == 0 { return false }
-    let pins = kova_cold_pin_cell(kova_cold_owner(handle))
-    unsafe {
-        if *pins == KOVA_COLD_PIN_LIMIT { return false }
-        *pins = *pins + 1
+    let pins = builtin.addr(kova_cold_pin_cell(kova_cold_owner(handle)))
+    while true {
+        let count = atomic_load_i64(pins, .Acquire)
+        if count == KOVA_COLD_PIN_LIMIT { return false }
+        if atomic_cmpxchg_i64_raw(pins, count, count + 1, 0) { return true }
     }
-    return true
 }
 
 @export("keel_cold_err_unpin_packet")
 fn kova_cold_unpin_packet(handle: i64) {
-    if handle == 0 { return }
-    let pins = kova_cold_pin_cell(kova_cold_owner(handle))
-    unsafe {
-        if *pins == 0 { keel_rt_fatal_trap("cold error packet unpin underflow") }
-        *pins = (*pins).wrapping_sub(1)
+    if handle == 0 || handle == KOVA_COLD_OOM { return }
+    let pins = builtin.addr(kova_cold_pin_cell(kova_cold_owner(handle)))
+    while true {
+        let count = atomic_load_i64(pins, .Acquire)
+        if count == 0 {
+            unsafe { keel_rt_fatal_trap("cold error packet unpin underflow") }
+            return
+        }
+        if atomic_cmpxchg_i64_raw(pins, count, count - 1, 0) { return }
     }
 }
