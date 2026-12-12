@@ -77,6 +77,58 @@ int main(int argc, char **argv) {
 
 
 class KpirHotpatchInvalidation(CompilerTest):
+    def test_kpir_roundtrip_retains_reverse_declaration_reads(self):
+        source = self.directory / "read_set.kova"
+        source.write_text(r'''
+import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest, kpir_invalidate}
+import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source}
+import stage1.pir.pir_model.{PirDigest, PirModule}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+import std.collections.{HashMap, HashSet, Vec}
+
+fn main() -> i64 {
+    let source = "KIR 2\nFN first i64\nRET (int 1)\nENDFN\nFN second i64\nRET (int 2)\nENDFN\n"
+    let digest = kpir_declaration_digest("old declaration") catch { return 1 }
+    let reads = Vec[KpirDeclarationRead].new()
+    defer reads.destroy()
+    reads.push(KpirDeclarationRead { function: "first", declaration: "const example.VALUE", digest: digest })
+    reads.push(KpirDeclarationRead { function: "second", declaration: "layout example.Pair", digest: digest })
+    let views = HashSet[String].create()
+    defer views.destroy()
+    return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
+        let contracts = Vec[PirEffectContract].new()
+        defer contracts.destroy()
+        let (pir, verification) = try lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))
+        defer pir.destroy()
+        match verification { PirVerification.Published => {}, _ => { return Ok(2) }, }
+        return Ok(check_reads(pir, digest))
+    }) catch message { println(message); 3 }
+}
+
+fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
+    let encoded = kpir_encode(pir) catch { return 8 }
+    defer encoded.destroy()
+    if encoded.at(4) != Some(2) { return 9 }
+    let decoded = kpir_decode(encoded) catch { return 10 }
+    defer decoded.destroy()
+    let changed = kpir_declaration_digest("new declaration") catch { return 11 }
+    let current = HashMap[String, PirDigest].create()
+    defer current.destroy()
+    let _constant = current.insert("const example.VALUE", changed)
+    let _layout = current.insert("layout example.Pair", digest)
+    let invalidated = HashSet[u32].create()
+    defer invalidated.destroy()
+    kpir_invalidate(decoded.read_pools(), current, invalidated) catch { return 12 }
+    if invalidated.len() != 1 || !invalidated.contains(0) { return 13 }
+    return 0
+}
+''', encoding="utf-8")
+        output = self.directory / ("read_set.exe" if os.name == "nt" else "read_set")
+        self.command(self.compiler, "build", source, "-o", output, env=self.env)
+        self.command(output)
+
     def build_native(self, input_path, output, **variables):
         return self.command(
             self.compiler, "build", input_path, "--timings", "--format=json", "-o", output,
