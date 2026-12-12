@@ -17,7 +17,7 @@ extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 pub struct DriverDocItem {
     file: String, name: String, kind: String, owner: String, signature: String, doc: String, public: bool,
     hidden: bool = false, type_text: String = "", line: i64 = 0, col: i64 = 0,
-    effects: String = "", deprecated: String = "", since: String = "", note: String = "", replacement: String = "",
+    experimental: String = "", effects: String = "", deprecated: String = "", since: String = "", note: String = "", replacement: String = "",
 }
 pub struct DriverDocModule { file: String, doc: String, items: Vec[DriverDocItem], }
 pub struct DriverDocReport { status: i64, output: String, diagnostics: Vec[DriverToolDiagnostic], }
@@ -378,7 +378,7 @@ fn driver_doc_parse_annotation(item: DriverDocItem, source: String, mask: String
         item.effects = driver_doc_effect_add(item.effects, name)
     }
     if name == "doc" { item.hidden = true }
-    if name != "deprecated" { return item }
+    if name != "deprecated" && name != "experimental" { return item }
     at = driver_doc_skip_space(mask, at, end)
     if str_at(mask, at) == 40 {
         let close = driver_doc_balanced(mask, at, end) - 1
@@ -392,7 +392,8 @@ fn driver_doc_parse_annotation(item: DriverDocItem, source: String, mask: String
                 if colon < at {
                     let key = trim(str_slice(mask, begin, colon))
                     let value = driver_doc_unquote(trim(str_slice(source, colon + 1, at)))
-                    if key == "since" { item.since = value }
+                    if name == "experimental" && key == "reason" { item.experimental = value }
+                    else if key == "since" { item.since = value }
                     else if key == "note" { item.note = value }
                     else if key == "replace_with" { item.replacement = value }
                 }
@@ -403,6 +404,7 @@ fn driver_doc_parse_annotation(item: DriverDocItem, source: String, mask: String
             at += 1
         }
     }
+    if name == "experimental" { return item }
     if item.since != "" || item.note != "" || item.replacement != "" {
         item.deprecated = if item.since == "" { "" } else { "since " + item.since }
         if item.note != "" { item.deprecated = item.deprecated + (if item.deprecated == "" { "" } else { ". " }) + item.note }
@@ -473,12 +475,29 @@ fn driver_doc_enrich(mut items: Vec[DriverDocItem], file: String, module_doc: St
         i += 1
     }
     offsets.push(str_len(source))
+    let mut package_marker = ""
+    if !items.is_empty() {
+        let mut start = driver_doc_skip_space(mask, 0, str_len(mask))
+        while start < str_len(mask) && str_at(mask, start) == 64 {
+            let attribute = driver_doc_parse_annotation(items.index_get(0), source, mask, start, str_len(mask))
+            if attribute.experimental != "" { package_marker = attribute.experimental }
+            start += 1
+            while start < str_len(mask) && driver_doc_ident(str_at(mask, start)) { start += 1 }
+            start = driver_doc_skip_space(mask, start, str_len(mask))
+            if start < str_len(mask) && str_at(mask, start) == 40 {
+                start = driver_doc_skip_space(mask, driver_doc_balanced(mask, start, str_len(mask)), str_len(mask))
+            }
+        }
+        if start + 7 > str_len(mask) || str_slice(mask, start, start + 7) != "package" { package_marker = "" }
+    }
     let count = items.len()
     i = 0
     while i < count {
         let mut item = items.index_get(i)
         item.file = file
         item = driver_doc_source_item(item, source, mask, offsets, docs)
+        if item.experimental == "" { item.experimental = package_marker }
+        if item.experimental != "" { item.doc = "**Experimental.** " + item.experimental + "\n\n" + item.doc }
         items.index_set(i, item)
         if item.kind == "enum" && item.owner == "" && item.public {
             driver_doc_source_variants(items, item, source, mask, offsets, docs)

@@ -1,5 +1,6 @@
 package kova_stage1
 
+import std.sys.workspace.{mod_kova_manifest_destroy}
 import runtime_abi
 import state
 import lexer
@@ -178,6 +179,13 @@ fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
             } else if str_eq(name, "deny") {
                 result = POLICY_DENY
             } else {
+                if rule == "experimental" {
+                    let reason = annotation_arg(st, annotation, "reason")
+                    if reason < 0 || ivec_get(st.tok_kinds, reason) != TOK_STR || annotation_blank(token_text(st, reason)) {
+                        i += 1
+                        continue
+                    }
+                }
                 result = POLICY_ALLOW
             }
         }
@@ -214,6 +222,13 @@ fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name:
         let texts = annotation_arguments(st, entry)
         let reason = annotation_argument_named(st, texts, "reason")
         if !annotation_string_argument(st, reason) || annotation_blank(token_text(st, ivec_get(reason, 1))) {
+            if rule == "experimental" && name == "allow" {
+                if read_state_cell(st.annotation_name_pass) == 0 && !st.lint_package_unit && pair_index_find(st.experimental_seen, pos, 0) == 0 {
+                    pair_index_insert(st.experimental_seen, pos, 0, 1)
+                    warn_policy(st, pos, "W1205", "`@allow(experimental)` requires a nonblank reason")
+                }
+                return
+            }
             report_error_at(st, pos, "E0805", "`@" + name + "` requires a nonblank reason")
         }
         if effective_policy(st, pos, rule) == POLICY_FORBID ||
@@ -261,7 +276,8 @@ fn emit_policy_warning(st: CompilerState, pos: i64, rule: String, message: Strin
     if policy >= POLICY_DENY {
         report_error_at(st, pos, "E0809", message)
     } else if policy != POLICY_ALLOW {
-        save_diagnostic(st, "warning", rule, svec_get(st.tok_files, pos), token_line(st, pos),
+        let code = if rule == "experimental" { "W0113" } else { rule }
+        save_diagnostic(st, "warning", code, svec_get(st.tok_files, pos), token_line(st, pos),
             ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), message)
     }
 }
@@ -1155,4 +1171,70 @@ fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
         }
     }
     return flags
+}
+
+fn validate_experimental(st: CompilerState, entry: i64, subject: i64, target: String) {
+    let pos = ivec_get(entry, 0)
+    let owner = package_name(st, subject)
+    if !contains_number(st.distribution_source_modules, token_package(st, subject)) ||
+        (!str_starts_with(owner, "std.") && !str_starts_with(owner, "x.")) {
+        report_error_at(st, pos, "E0920", "`@experimental` is reserved for bundled std and x packages")
+        return
+    }
+    let args = annotation_arguments(st, entry)
+    let reason = annotation_argument_named(st, args, "reason")
+    if ivec_len(args) != 1 || !annotation_string_argument(st, reason) ||
+        annotation_blank(token_text(st, ivec_get(reason, 1))) {
+        report_error_at(st, pos, "E0803", "`@experimental` requires a nonblank reason string")
+        return
+    }
+    if target == "package" { sym_index_insert(st.experimental_packages, owner, entry) }
+    else { pair_index_insert(st.experimental_items, subject, 0, entry) }
+}
+
+fn experimental_opt_in(st: CompilerState, pos: i64, owner: String) -> bool {
+    if sym_index_find(st.experimental_allowed, "") < 0 {
+        sym_index_insert(st.experimental_allowed, "", 1)
+        if svec_len(st.experimental_paths) == 0 { return false }
+        let root = driver_find_project_root(svec_get(st.experimental_paths, 0))
+        if root == "" || hpb_manifest_file(root) == "" { return false }
+        let doc = hpb_read_mod_kova(root) catch error {
+            report_error_at(st, pos, "E0803", error)
+            return false
+        }
+        defer mod_kova_manifest_destroy(doc)
+        if let Some(m) = doc.package {
+            for name in m.allow_experimental { sym_index_insert(st.experimental_allowed, name, 1) }
+        }
+    }
+    return sym_index_find(st.experimental_allowed, owner) >= 0
+}
+
+fn experimental_use(st: CompilerState, pos: i64, owner: String, marker: i64, symbol: String) {
+    if pos < 0 || contains_number(st.distribution_source_modules, token_package(st, pos)) ||
+        experimental_opt_in(st, pos, owner) { return }
+    // A single use can be checked during construction and again at every
+    // projection. Keep distinct callers and nested policy scopes independent.
+    let caller = read_state_cell(st.current_fn_id)
+    let scope = read_state_cell(st.policy_scope)
+    let caller_scope = if scope != 0 { scope } else {
+        if caller >= 0 { caller * 2 + 1 } else { token_package(st, pos) * 2 + 2 }
+    }
+    if pair_index_find(st.experimental_seen, marker, caller_scope) != 0 { return }
+    pair_index_insert(st.experimental_seen, marker, caller_scope, 1)
+    let reason = template_text(token_text(st, annotation_arg(st, marker, "reason")))
+    let message = "use of experimental `" + symbol + "`: " + reason
+    let _site = ivec_push(st.experimental_sites, pos)
+    let _message = svec_push(st.experimental_messages, message)
+    if !st.lint_package_unit { warn_policy(st, pos, "experimental", message) }
+}
+
+fn check_experimental_item(st: CompilerState, pos: i64, decl: i64) {
+    if decl < 1 || pos < 0 { return }
+    let marker = pair_index_find(st.experimental_items, function_subject(st, decl), 0)
+    if marker == 0 { return }
+    let owner = package_name(st, decl)
+    if sym_index_find(st.experimental_packages, owner) < 0 {
+        experimental_use(st, pos, owner, marker, owner + "." + token_text(st, decl))
+    }
 }
