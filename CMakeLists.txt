@@ -2179,7 +2179,8 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/timer.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/select_abi.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/select_abi.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/resource_abi.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -2360,7 +2361,7 @@ else()
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
            (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
             piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
-            piece_name STREQUAL "sched_select_abi"))
+            piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")

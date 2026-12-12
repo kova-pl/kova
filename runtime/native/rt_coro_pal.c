@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_internal.h"
+#include "rt_alloc_alignment.h"
 #include <stddef.h>
 #include <stdlib.h>
 
@@ -62,3 +63,14 @@ keel_stack_pool_t* kova_legacy_slab_pool_create(void) {
     free(pool);
     return NULL;
 }
+
+
+_Static_assert(sizeof(keel_comutex_t) == sizeof(bool) && sizeof(keel_semaphore_t) == 32 &&
+               sizeof(keel_completion_t) == 32, "Kova sync handle layouts");
+
+void* kova_sync_share_storage(void) {
+    static struct { _Atomic uint64_t gate; void* first; int64_t sequence; } shares;
+    return &shares;
+}
+
+size_t kova_sync_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
