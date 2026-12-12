@@ -7,7 +7,7 @@ import transfer
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, ByteBuffer}
-import std.net.{TcpStream}
+import std.net.{NetErr, TcpStream, net_interruption}
 import std.tls.{TlsStream}
 
 @no_suspend
@@ -108,14 +108,23 @@ fn io_append(dst: Bytes, src: Bytes, start: i64, count: i64) -> Result[void, IoE
     return Ok(void)
 }
 
+fn tcp_io_error(error: NetErr) -> IoErr {
+    return match error {
+        NetErr.Canceled => IoErr.Canceled,
+        NetErr.Timeout => IoErr.TimedOut,
+        _ => IoErr.Other,
+    }
+}
+
 impl Reader for TcpStream {
     pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
         if max_bytes < 0 { return Err(IoErr.InvalidInput) }
         if max_bytes == 0 { return Ok(0) }
+        if let Some(pending) = net_interruption() { return Err(tcp_io_error(pending)) }
         let end = dst.len()
         dst.reserve(max_bytes) catch { return Err(IoErr.Other) }
         let count = unsafe { keel_tcp_recv_bytes(self.__borrow_fd(), io_address(dst) + end, max_bytes, 0) }
-        if count < 0 { return Err(IoErr.Other) }
+        if count < 0 { return Err(tcp_io_error(net_interruption() ?? NetErr.IoFailed)) }
         dst.set_len(end + count)
         return Ok(count)
     }
@@ -123,7 +132,7 @@ impl Reader for TcpStream {
 
 impl Writer for TcpStream {
     pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
-        return Ok(self.send_bytes(src) catch { return Err(IoErr.Other) })
+        return Ok(self.send_bytes(src) catch error { return Err(tcp_io_error(error)) })
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }

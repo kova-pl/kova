@@ -1,8 +1,10 @@
+import std.bytes.{Bytes}
+import std.io.{IoErr, Reader, Writer}
 import std.net.{tcp_listen_loopback, tcp_connect_loopback, NetErr}
 import std.task.{TaskMgr, TaskScope, SpawnErr, cancel_current}
 import std.time.{Duration, Deadline}
 
-fn exercise(manager: TaskMgr, cancel: bool) -> Result[void, NetErr] {
+fn exercise(manager: TaskMgr, cancel: bool, adapter: bool) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     let mut client = try tcp_connect_loopback(listener.port)
@@ -14,6 +16,16 @@ fn exercise(manager: TaskMgr, cancel: bool) -> Result[void, NetErr] {
     defer group.destroy()
     assert(group.spawn(move || {
         if cancel { cancel_current() }
+        if adapter {
+            let mut stream = server
+            let data = Bytes.from_str("payload") catch { assert(false); return }
+            defer data.destroy()
+            let expected = if cancel { IoErr.Canceled } else { IoErr.TimedOut }
+            assert(stream.read(data, 4) == Err(expected))
+            assert_eq(data.len(), 7)
+            assert(stream.write_bytes(data) == Err(expected))
+            return
+        }
         let result: Result[String, NetErr] = server.recv_bounded(4)
         assert(match result {
             Err(NetErr.Canceled) => cancel,
@@ -29,6 +41,8 @@ fn exercise(manager: TaskMgr, cancel: bool) -> Result[void, NetErr] {
 fn main() {
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
-    assert(exercise(manager, false).is_ok())
-    assert(exercise(manager, true).is_ok())
+    assert(exercise(manager, false, false).is_ok())
+    assert(exercise(manager, true, false).is_ok())
+    assert(exercise(manager, false, true).is_ok())
+    assert(exercise(manager, true, true).is_ok())
 }
