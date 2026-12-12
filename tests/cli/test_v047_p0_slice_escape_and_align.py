@@ -46,11 +46,23 @@ fn copy_first(input: Wrap) -> u8 { input.s[0] }
 fn main() -> i64 {
     let items: [2]u8 = [1, 2]
     let wrapped = Wrap { s: items[..] }
-    assert_eq(copy_first(wrapped), 1u8)
+    assert(copy_first(wrapped) == 1)
     return 0
 }
 """)
         self.kova.run("run", source)
+
+    def test_struct_slice_cannot_be_stored_in_longer_lived_arena(self):
+        source = self.kova.source("arena_slice.kova", """\
+import std.mem.{ArenaMgr}
+
+struct Wrap { s: []u8 }
+fn store(arena: ArenaMgr) {
+    let items: [2]u8 = [1, 2]
+    let _ = new(arena) Wrap { s: items[..] }
+}
+""")
+        self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
     def test_repr_alignment_controls_layout(self):
         source = self.kova.source("repr_alignment.kova", """\

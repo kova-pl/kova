@@ -3321,6 +3321,7 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let local_allocation = active != 0 && active == read_state_cell(st.island_memory) && str_eq(manager, "")
     let qualifier = if requested_mutable || local_allocation { HIR_REF_MUT } else { HIR_REF_ANY }
     let ref_ty: i64 = managed_ref_type(st, pos, inner, qualifier)
+    let borrowed = if type_contains_slice_or_ref(st, inner) { placement_origin(st, inner, value) } else { 0 }
     if requested_mutable && !local_allocation {
         report_error_at(st, pos, "E0908", "a mutable reference allocation requires the active island's memory scope")
     } else if arena && (frontend_hir_type_facts(st, inner) & HIR_MODAL_ERROR) != 0 {
@@ -3331,14 +3332,18 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         report_error_at(st, pos, "E0714", "`new` cannot place an `@unique` value behind a shared reference")
     } else if inner == 3 {
         report_error_at(st, pos, "E0202", "`new` requires a non-void value")
-    } else if !str_eq(manager, "") {
-        // Both operands are evaluated under the ambient context. Only the
-        // resulting allocation uses the explicit placement manager.
-        value = temporary_value(st, inner, value)
-        set_last_ty(st, ref_ty)
-        let allocation: String = "(NEW_IN " + manager + " " + value + ")"
-        remember_placement(st, allocation, manager_depth)
-        return allocation
+    } else {
+        check_borrowed_storage(st, pos, borrowed, manager_depth)
+        if !str_eq(manager, "") {
+            // Both operands are evaluated under the ambient context. Only the
+            // resulting allocation uses the explicit placement manager.
+            value = temporary_value(st, inner, value)
+            set_last_ty(st, ref_ty)
+            let allocation: String = "(NEW_IN " + manager + " " + value + ")"
+            remember_placement(st, allocation, manager_depth)
+            remember_placement_origin(st, allocation, borrowed)
+            return allocation
+        }
     }
     set_last_ty(st, ref_ty)
     if lint_source_rule(st, pos) && read_state_cell(st.loop_depth) > 0 && !arena && manager_depth == 0 {
@@ -3349,6 +3354,7 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     if manager_depth > 0 {
         let reference: String = temporary_value(st, ref_ty, allocation)
         remember_placement(st, reference, manager_depth)
+        remember_placement_origin(st, reference, borrowed)
         return reference
     }
     return allocation
@@ -4213,6 +4219,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
         report_error_at(st, rhs_pos, "E0712", "cannot store a value containing an `@view` in a heap field")
+    } else if through_heap && op == 61 && type_contains_slice_or_ref(st, get_last_ty(st)) {
+        check_borrowed_storage(st, rhs_pos, placement_origin(st, get_last_ty(st), rhs), expression_arena_depth(st, place))
     }
     let mut value: String = rhs
     if op == 61 {
