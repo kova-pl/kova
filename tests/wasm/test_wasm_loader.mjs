@@ -200,6 +200,41 @@ test("host rejects unterminated chunk IDs and cancels untracked waits", async ()
   assert.deepEqual(canceled, [29])
 })
 
+test("poll results are read from the slot before it is freed", async () => {
+  const memory = new WebAssembly.Memory({initial: 1})
+  const stack = new WebAssembly.Global({value: "i32", mutable: true}, 128)
+  const module = await WebAssembly.compile(makeChunk({seed: 0}))
+  const slot = 32
+  const results = [
+    [0, 0, [], undefined],
+    [1, 1, [1], true],
+    [32, 4, [214, 255, 255, 255], -42],
+    [0, 24, Array.from({length: 24}, (_, i) => i + 1), Uint8Array.from({length: 24}, (_, i) => i + 1)],
+  ]
+  for (const [kind, size, bytes, expected] of results) {
+    let host
+    const entry = {
+      keel_wasm_slot_alloc: () => slot,
+      keel_wasm_result_offset: () => 8,
+      keel_wasm_result_size: () => size,
+      keel_wasm_result_kind: () => kind,
+      keel_wasm_start(address) {
+        new Uint8Array(memory.buffer, address + 8, size).set(bytes)
+        host.call_done(address)
+      },
+    }
+    const freed = []
+    const runtime = {keel_wasm_free_bytes(address) {
+      freed.push(address)
+      new Uint8Array(memory.buffer, address, 8 + size).fill(0)
+    }}
+    const binding = bindHost(memory, stack, {}, async () => entry, () => runtime)
+    host = binding.imports(module)["keel:host"]
+    assert.deepEqual(await binding.run("app"), expected)
+    assert.deepEqual(freed, [slot])
+  }
+})
+
 test("external runtime packs share env and fetch verifies SRI", async () => {
   const core = "keel:keel_rt_core@00", gc = "keel:keel_rt_gc@01", app = "keel:app@02"
   const staticURL = "https://cdn.example/wasm/gc.wasm"

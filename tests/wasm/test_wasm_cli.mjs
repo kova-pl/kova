@@ -798,14 +798,14 @@ async function entryResultLayouts(compiler, work, stage1) {
     "package layout_dep\npub fn value() -> i64 { return 42 }\n")
   const cases = [
     ["void", "let _value = layout_dep.value()", undefined],
-    ["bool", "return layout_dep.value() == 42", true],
+    ["bool", "return layout_dep.value() == 42", stage1 ? 1 : true],
     ["i32", stage1 ? "return builtin.truncate[i32](0 - layout_dep.value())" :
       "return (0 - layout_dep.value()) as i32", -42],
     ["Big", "return Big { a: layout_dep.value(), b: -7, c: 85 }", [42n, -7n, 85n]],
   ]
   for (const [type, body, expected] of cases) {
     await writeFile(source, `package layout_app
-import layout_dep
+${stage1 ? "import" : "lazy import"} layout_dep
 struct Big { a: i64, b: i64, c: i64 }
 fn main() -> ${type} { ${body} }
 `)
@@ -817,6 +817,21 @@ fn main() -> ${type} { ${body} }
       fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
     })
     const entry = await loader.loadChunk(bundle.map.entry)
+    if (stage1) {
+      if (type === "Big") {
+        // The eager entry takes the address of the aggregate return value.
+        const output = loader.memory.grow(1) * 65536
+        new Uint8Array(loader.memory.buffer, output, 32).fill(0x5a)
+        assert.equal(entry.keel_fn_main.length, 1)
+        assert.equal(entry.keel_fn_main(output), undefined)
+        const view = new DataView(loader.memory.buffer, output, 32)
+        assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
+        assert.equal(view.getBigUint64(24, true), 0x5a5a5a5a5a5a5a5an)
+      } else {
+        assert.equal(await loader.run(), expected)
+      }
+      continue
+    }
     const runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
     let guard, snapshot
     if (type === "Big") {
