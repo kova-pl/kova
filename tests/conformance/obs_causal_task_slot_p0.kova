@@ -242,17 +242,62 @@ fn test_breaker_destroy_drains_admissions() {
         "destroy must release both admissions before task exit")
 }
 
-@test("causal admissions retain the four most recent outstanding attempts")
+@test("causal admissions retain all outstanding attempts")
 fn test_breaker_admissions_wrap() {
     let breaker = CircuitBreaker.create(1, 100)
     defer breaker.destroy()
     let _ = record_failure_cause(413, 53)
     for i in 0..6 { assert(breaker.allow(i)) }
-    assert_eq(unsafe { keel_task_causal_test_admission_count() }, 4 as u64)
+    assert_eq(unsafe { keel_task_causal_test_admission_count() }, 6 as u64)
     breaker.record_success()
-    assert_eq(unsafe { keel_task_causal_test_admission_count() }, 3 as u64)
+    assert_eq(unsafe { keel_task_causal_test_admission_count() }, 5 as u64)
     assert(breaker.allow(6))
-    assert_eq(unsafe { keel_task_causal_test_admission_count() }, 4 as u64)
+    assert_eq(unsafe { keel_task_causal_test_admission_count() }, 6 as u64)
+}
+
+@test("an evicted breaker admission still excludes its prior failure")
+fn test_evicted_breaker_admission_excludes_stale_failure() {
+    let first = CircuitBreaker.create(1, 100)
+    defer first.destroy()
+    let others = [CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100)]
+    let stale = record_failure_cause(414, 54)
+    assert(first.allow(10))
+    for i in 0..5 {
+        assert(others[i].allow(10))
+    }
+    first.record_failure(11)
+    assert(first.state() == CircuitState.Open)
+    let trip = first.trip_cause()
+    assert_msg(trip.occurrence_id > stale.occurrence_id,
+        "an evicted admission must trip with a fresh cause")
+    assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    for i in 0..5 {
+        others[i].destroy()
+    }
+}
+
+@test("unrelated admissions preserve a subsequent failure and do not affect unadmitted failures")
+fn test_evicted_breaker_admission_keeps_new_failure() {
+    let first = CircuitBreaker.create(1, 100)
+    defer first.destroy()
+    let others = [CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100), CircuitBreaker.create(1, 100),
+        CircuitBreaker.create(1, 100)]
+    let prior = record_failure_cause(415, 55)
+    assert(first.allow(10))
+    let failure = record_failure_cause(416, 56)
+    assert(failure.occurrence_id > prior.occurrence_id)
+    for i in 0..5 { assert(others[i].allow(10)) }
+    first.record_failure(11)
+    assert(first.trip_cause().occurrence_id == failure.occurrence_id)
+    for i in 0..5 { others[i].record_success() }
+    let unadmitted = CircuitBreaker.create(1, 100)
+    defer unadmitted.destroy()
+    unadmitted.record_failure(12)
+    assert(unadmitted.trip_cause().occurrence_id == failure.occurrence_id)
+    for i in 0..5 { others[i].destroy() }
 }
 
 @test("a fresh cause can trip a breaker without an admission")

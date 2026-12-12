@@ -25,13 +25,22 @@ struct KovaTaskCausalSlot {
     explicit_origin_pending: bool,
     admission_next: u32,
     admission_count: u32,
-    admissions: [4]KovaTaskAdmission,
+    admissions: [4]KovaLegacyAdmission,
+    admission_head: usize,
+    owned_admission_count: u32,
+}
+
+@repr(.c)
+struct KovaLegacyAdmission {
+    breaker_id: i64,
+    watermark: u64,
 }
 
 @repr(.c)
 struct KovaTaskAdmission {
     breaker_id: i64,
     watermark: u64,
+    next: usize,
 }
 
 @no_alloc
@@ -44,6 +53,7 @@ extern "C" fn kova_causal_counter_address() -> *mut u64
 @no_suspend
 extern "C" fn calloc(count: usize, size: usize) -> usize
 
+@no_alloc
 @no_suspend
 extern "C" fn free(address: usize)
 
@@ -62,7 +72,10 @@ fn kova_causal_destroy_thread_slot(cell: *mut usize) {
     unsafe {
         let address = *cell
         *cell = 0
-        if address != 0 { free(address) }
+        if address != 0 {
+            kova_causal_clear_admissions(ptr.from_addr[*mut KovaTaskCausalSlot](address))
+            free(address)
+        }
     }
 }
 
@@ -99,9 +112,36 @@ fn kova_causal_admit(breaker_id: i64) -> u64 {
         if watermark == 0 { return 0 }
         // The fifth outstanding admission overwrites the oldest.
         let next = state.admission_next
-        state.admissions[next as i64] = KovaTaskAdmission { breaker_id: breaker_id, watermark: watermark }
+        state.admissions[next as i64] = KovaLegacyAdmission { breaker_id: breaker_id, watermark: watermark }
         state.admission_next = (next + 1) % 4
         if state.admission_count < 4 { state.admission_count += 1 }
+        *slot = state
+        return watermark
+    }
+}
+
+// The caller allocates a node; ownership passes to the task until consumed.
+@no_alloc
+@no_suspend
+@io
+@export("keel_task_causal_admit_owned")
+fn kova_causal_admit_owned(breaker_id: i64, address: usize) -> u64 {
+    let slot = kova_causal_existing_slot()
+    if builtin.addr(slot) == 0 {
+        unsafe { free(address) }
+        return 0
+    }
+    unsafe {
+        let mut state = *slot
+        let watermark = state.failure.occurrence_id
+        if watermark == 0 {
+            free(address)
+            return 0
+        }
+        let node = ptr.from_addr[*mut KovaTaskAdmission](address)
+        *node = KovaTaskAdmission { breaker_id: breaker_id, watermark: watermark, next: state.admission_head }
+        state.admission_head = address
+        state.owned_admission_count += 1
         *slot = state
         return watermark
     }
@@ -116,6 +156,28 @@ fn kova_causal_take_admission(breaker_id: i64) -> u64 {
     if builtin.addr(slot) == 0 { return 0 }
     unsafe {
         let mut state = *slot
+        let mut address = state.admission_head
+        let mut previous: usize = 0
+        while address != 0 {
+            let node = ptr.from_addr[*mut KovaTaskAdmission](address)
+            let entry = *node
+            if entry.breaker_id == breaker_id {
+                if previous == 0 {
+                    state.admission_head = entry.next
+                } else {
+                    let prev = ptr.from_addr[*mut KovaTaskAdmission](previous)
+                    let mut previous_entry = *prev
+                    previous_entry.next = entry.next
+                    *prev = previous_entry
+                }
+                state.owned_admission_count -= 1
+                *slot = state
+                free(address)
+                return entry.watermark
+            }
+            previous = address
+            address = entry.next
+        }
         let next = state.admission_next as i64
         let count = state.admission_count as i64
         for age in 1..(count + 1) {
@@ -144,7 +206,7 @@ fn kova_causal_take_admission(breaker_id: i64) -> u64 {
 fn kova_causal_admission_count() -> u64 {
     let slot = kova_causal_existing_slot()
     if builtin.addr(slot) == 0 { return 0 }
-    return unsafe { (*slot).admission_count as u64 }
+    return unsafe { ((*slot).admission_count + (*slot).owned_admission_count) as u64 }
 }
 
 @no_alloc
@@ -154,8 +216,17 @@ fn kova_causal_admission_count() -> u64 {
 fn kova_causal_clear_admissions(slot: *mut KovaTaskCausalSlot) {
     unsafe {
         let mut state = *slot
+        let mut address = state.admission_head
+        while address != 0 {
+            let node = ptr.from_addr[*mut KovaTaskAdmission](address)
+            let next = (*node).next
+            free(address)
+            address = next
+        }
         state.admission_next = 0
         state.admission_count = 0
+        state.owned_admission_count = 0
+        state.admission_head = 0
         *slot = state
     }
 }

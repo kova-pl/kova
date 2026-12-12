@@ -49,12 +49,26 @@ extern "C" fn keel_task_causal_prepare(root_occurrence_id: u64) -> void
 extern "C" fn keel_task_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64
 @no_suspend
 extern "C" fn keel_task_local_create() -> i64
+@no_suspend
+extern "C" fn malloc(size: usize) -> usize
 @no_alloc
 @no_suspend
-extern "C" fn keel_task_causal_admit(breaker_id: i64) -> u64
+extern "C" fn keel_task_causal_admit_owned(breaker_id: i64, node: usize) -> u64
 @no_alloc
 @no_suspend
 extern "C" fn keel_task_causal_take_admission(breaker_id: i64) -> u64
+@repr(.c)
+struct AdmissionNode {
+    breaker_id: i64,
+    watermark: u64,
+    next: usize,
+}
+
+fn admit_causal(breaker_id: i64) -> u64 {
+    let node = unsafe { malloc(builtin.lossy_to[usize](sizeof[AdmissionNode]())) }
+    assert(node != 0)
+    return unsafe { keel_task_causal_admit_owned(breaker_id, node) }
+}
 
 fn no_failure_cause() -> FailureCause {
     return FailureCause {
@@ -164,7 +178,7 @@ impl CircuitBreaker {
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
         if state == CircuitState.Closed {
-            let _ = unsafe { keel_task_causal_admit(self.admission_id) }
+            let _ = admit_causal(self.admission_id)
             return true
         }
         let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
@@ -173,7 +187,7 @@ impl CircuitBreaker {
             let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
             return false
         }
-        let watermark = unsafe { keel_task_causal_admit(self.admission_id) }
+        let watermark = admit_causal(self.admission_id)
         self.words.store(7, builtin.bitcast[i64](watermark))
         self.words.store(0, 2)
         return true

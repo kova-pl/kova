@@ -24,7 +24,7 @@ typedef struct {
     bool start_next;
     bool explicit_origin_pending;
     uint32_t admission_next, admission_count;
-    keel_task_admission_t admissions[4];
+    keel_task_admission_t admissions[4]; uintptr_t admission_head; uint32_t owned_admission_count;
 } keel_task_causal_slot_t;
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void);
