@@ -13,7 +13,8 @@ import driver_c_bindgen
 import runtime_abi
 import std.collections.{Vec}
 import std.json.{json_get_i64, json_get_string}
-import std.os.{args, run_process}
+import std.os.{args}
+import std.process.{Cmd}
 import std.mem.{ArenaMgr}
 import std.text.{contains, ends_with, find_byte_offset}
 
@@ -207,18 +208,18 @@ fn parity_live(compiler: String, root: String, fs: i64) {
     defer { let _main = unsafe { keel_fs_os_remove(fs, "main.kova") }; let _helper = unsafe { keel_fs_os_remove(fs, "helper.kova") } }
     let flags = parity_vec[String](); defer flags.destroy()
     flags.push("check"); flags.push(root + "/main.kova"); flags.push("--emit-sema-json")
-    let process = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "reference compiler"); return }; defer process.destroy()
+    let process = (Cmd.new(compiler) catch { assert(false); return }).args(flags).max_output_bytes(1048576).timeout_ms(30000).output() catch { assert_msg(false, "reference compiler"); return }; defer process.destroy()
     assert_eq(process.exit_code, 0)
-    let snapshot = process.stdout.to_str() catch { assert_msg(false, "snapshot UTF-8"); return }
+    let snapshot = process.stdout_str() catch { assert_msg(false, "snapshot UTF-8"); return }
     let graph = parity_ok(driver_collect_module_graph(snapshot, root)); defer driver_graph_destroy(graph)
     assert_eq(graph.modules.len(), 2)
     assert_msg(ends_with(graph.modules.index_get(graph.order.index_get(0)).path, "/helper.kova"), "native loader order")
     let outcome = parity_ok(driver_check_snapshot(snapshot, root + "/main.kova")); defer driver_check_outcome_destroy(outcome)
     assert_msg(outcome.passed, "native diagnostics parsed")
     flags.clear(); flags.push("check"); flags.push(root); flags.push("--format=json")
-    let native = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "native check JSON"); return }; defer native.destroy()
+    let native = (Cmd.new(compiler) catch { assert(false); return }).args(flags).max_output_bytes(1048576).timeout_ms(30000).output() catch { assert_msg(false, "native check JSON"); return }; defer native.destroy()
     assert_eq(native.exit_code, 0)
-    let json = native.stdout.to_str() catch { assert_msg(false, "check UTF-8"); return }
+    let json = native.stdout_str() catch { assert_msg(false, "check UTF-8"); return }
     assert_msg((json_get_i64(json, "checked") catch { assert_msg(false, "native schema"); return }) == Some(2), "native directory check schema")
     // Exercise the C++ emitter through its public tool boundary, then compare
     // declarators rather than include-guard formatting.
@@ -228,7 +229,7 @@ fn parity_live(compiler: String, root: String, fs: i64) {
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "abi.kova", abi) }, 0)
     defer { let _source = unsafe { keel_fs_os_remove(fs, "abi.kova") }; let _header = unsafe { keel_fs_os_remove(fs, "abi.h") } }
     flags.clear(); flags.push("emit-header"); flags.push(root + "/abi.kova"); flags.push("-o"); flags.push(root + "/abi.h")
-    let emitted = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "native C header"); return }
+    let emitted = (Cmd.new(compiler) catch { assert(false); return }).args(flags).max_output_bytes(1048576).timeout_ms(30000).output() catch { assert_msg(false, "native C header"); return }
     defer emitted.destroy(); assert_eq(emitted.exit_code, 0)
     let declarations = unsafe { keel_fs_os_read_string(fs, "abi.h", 1048576) }
     let generated = parity_header()

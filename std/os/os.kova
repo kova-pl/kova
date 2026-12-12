@@ -1,22 +1,14 @@
-//! Direct argument vectors and immutable, caller-supplied environment snapshots.
+//! Host environment, directory and shutdown signals.
 
 package std.os
 
-import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding
-import std.fmt
 import std.internal.opaque.{OpaqueHandle}
-import std.internal.rt
-import std.text
-
-extern "C" fn getenv(name: String) -> i64
-extern "C" fn getcwd(buffer: *mut u8, size: usize) -> i64
-extern "C" fn strlen(address: *mut u8) -> i64
-extern "C" fn getpid() -> i64
+import std.process.{current_args, current_dir, current_pid, env_get}
+import std.text.{contains}
 
 pub enum OsErr {
-    EmptyProgram,
     NulByte,
     InvalidUtf8,
     InvalidEnvKey,
@@ -27,63 +19,36 @@ pub enum OsErr {
     System,
 }
 
-// Looks up the process environment. A present key with an empty value is
-// distinguishable from a missing key because only a null pointer means absent.
-pub fn env_get(key: String) -> Option[String] {
-    if key == "" {
-        return None
-    }
-    let pointer = unsafe { getenv(key) }
-    if pointer == 0 {
-        return None
-    }
-    let mut length = 0
-    while unsafe { ptr_load[u8](pointer, length) } != 0 {
-        length += 1
-    }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index = 0
-    while index < length {
-        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](ptr_load[u8](pointer, index))) }
-        index += 1
-    }
-    return Some(unsafe { keel_buf_as_str(buffer) } + "")
-}
-
-pub fn args() -> Vec[String] {
-    let mut values = Vec[String].new()
-    let count = unsafe { keel_argc() }
-    let mut index = 0
-    while index < count {
-        let value = unsafe { keel_argv(index) }
-        values.push(value + "")
-        index += 1
-    }
-    return values
-}
+pub fn args() -> Vec[String] { return current_args() }
+pub fn pid() -> i64 { return current_pid() }
 
 pub fn cwd() -> Result[String, OsErr] {
-    let size = 4096
-    let mut buffer = Bytes.try_with_capacity(size) catch { return Err(OsErr.System) }
-    defer buffer.destroy()
-    let data = unsafe { keel_bytes_data(buffer.runtime_handle()) }
-    if unsafe { getcwd(data, builtin.lossy_to[usize](size)) } == 0 {
-        return Err(OsErr.System)
+    return Ok(current_dir() catch { return Err(OsErr.System) })
+}
+
+@cfg(target_os: "windows")
+fn host_temp_dir() -> String {
+    for key in ["TMP", "TEMP", "USERPROFILE", "SystemRoot"] {
+        if let Some(path) = env_get(key) {
+            if path != "" { return path }
+        }
     }
-    let length = unsafe { strlen(data) }
-    buffer.set_len(length)
-    let text = buffer.to_str() catch { return Err(OsErr.InvalidUtf8) }
-    return Ok(text)
+    return "."
 }
 
-pub fn pid() -> i64 {
-    return unsafe { getpid() }
+@cfg(target_os: "linux")
+fn host_temp_dir() -> String { return unix_temp_dir() }
+
+@cfg(target_os: "macos")
+fn host_temp_dir() -> String { return unix_temp_dir() }
+
+fn unix_temp_dir() -> String {
+    let path = env_get("TMPDIR") ?? ""
+    return if path == "" { "/tmp" } else { path }
 }
 
-pub fn exit(code: i64) -> void {
-    unsafe { keel_exit(code) }
-}
+/// Return the temporary directory without creating any files.
+pub fn temp_dir() -> String { return host_temp_dir() }
 
 // Bootstrap String values cannot carry embedded NUL. Check binary callers'
 // bytes before materializing a String, so truncation cannot change a slot.
@@ -97,112 +62,6 @@ fn os_text(bytes: ByteString) -> Result[String, OsErr] {
     }
     let Some(value) = bytes.as_text() else { return Err(OsErr.InvalidUtf8) }
     return Ok(value)
-}
-
-struct CommandArg {
-    value: String,
-    previous: Option[ref CommandArg],
-}
-
-pub struct Command {
-    program: String,
-    last: Option[ref CommandArg],
-    count: i64,
-}
-
-fn quote_arg(value: String) -> String {
-    return "'" + replace_all(value, "'", "'\\''") + "'"
-}
-
-impl Command {
-    pub fn new(program: String) -> Result[Command, OsErr] {
-        if program == "" {
-            return Err(OsErr.EmptyProgram)
-        }
-        return Ok(Command { program: program, last: None, count: 1 })
-    }
-
-    @doc(hidden)
-    pub fn create(program: String) -> Result[Command, OsErr] { return Command.new(program) }
-
-    pub fn create_bytes(program: ByteString) -> Result[Command, OsErr] {
-        return Command.create(try os_text(program))
-    }
-
-    // Store one slot verbatim, including an empty value. Shell syntax has no
-    // effect on the stored vector.
-    pub fn arg(self, value: String) -> Command {
-        let slot = new CommandArg { value: value, previous: self.last }
-        return Command { program: self.program, last: Some(slot), count: self.count + 1 }
-    }
-
-    pub fn arg_bytes(self, value: ByteString) -> Result[Command, OsErr] {
-        return Ok(self.arg(try os_text(value)))
-    }
-
-    pub fn argv_count(self) -> i64 {
-        return self.count
-    }
-
-    // Slot zero is the executable, followed by arguments in insertion order.
-    pub fn argv_at(self, index: i64) -> Option[String] {
-        if index < 0 || index >= self.count {
-            return None
-        }
-        if index == 0 {
-            return Some(self.program)
-        }
-        let mut slot = self.count - 1
-        let mut cursor = self.last
-        while true {
-            let Some(node) = cursor else { return None }
-            if slot == index {
-                return Some(node.value)
-            }
-            slot -= 1
-            cursor = node.previous
-        }
-        return None
-    }
-
-    pub fn run_capture(self, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
-        let handle = unsafe { keel_process_capture_create(self.count) }
-        if handle == 0 { return Err(OsErr.System) }
-        let handle = OpaqueHandle[OsProcessCaptureTag].from_raw(handle)
-    defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
-        try process_set_arg(handle, 0, self.program)
-        let mut index = self.count - 1
-        let mut cursor = self.last
-        while index > 0 {
-            let Some(arg) = cursor else { return Err(OsErr.InvalidArgument) }
-            try process_set_arg(handle, index, arg.value)
-            cursor = arg.previous
-            index -= 1
-        }
-        return process_capture(handle, max_bytes, timeout_ns)
-    }
-
-    // Display form with POSIX single quoting. argv_at reads the actual slots.
-    pub fn preview_safe(self) -> String {
-        let mut in_order: Option[ref CommandArg] = None
-        let mut cursor = self.last
-        while true {
-            let Some(node) = cursor else { break }
-            let front = new CommandArg { value: node.value, previous: in_order }
-            in_order = Some(front)
-            cursor = node.previous
-        }
-
-        let mut writer = StringWriter.create()
-        defer writer.close()
-        writer.write_str(quote_arg(self.program)) catch { return "" }
-        while true {
-            let Some(node) = in_order else { break }
-            writer.write_str(" " + quote_arg(node.value)) catch { return "" }
-            in_order = node.previous
-        }
-        return writer.finish()
-    }
 }
 
 struct EnvPair {
@@ -327,89 +186,4 @@ impl SignalWatcher {
     pub fn close(self) -> void {
         unsafe { keel_signal_close(self.handle.raw()) }
     }
-}
-
-extern "C" fn keel_process_capture_create(argc: i64) -> i64
-extern "C" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
-extern "C" fn keel_process_capture_run(handle: i64, max_bytes: i64, timeout_ns: i64) -> i32
-extern "C" fn keel_process_capture_length(handle: i64, stream: i32) -> i64
-extern "C" fn keel_process_capture_copy(handle: i64, stream: i32, buffer: i64) -> i64
-extern "C" fn keel_process_capture_exit_code(handle: i64) -> i64
-extern "C" fn keel_process_capture_signal(handle: i64) -> i32
-extern "C" fn keel_process_capture_timed_out(handle: i64) -> i32
-extern "C" fn keel_process_capture_destroy(handle: i64) -> void
-
-pub struct ProcessOutput {
-    pub exit_code: i64,
-    pub signaled: bool,
-    pub signal_num: i64,
-    pub timed_out: bool,
-    pub stdout: ByteBuffer,
-    pub stderr: ByteBuffer,
-}
-
-impl ProcessOutput {
-    pub fn destroy(move self) -> void {
-        let ProcessOutput { stdout: move stdout, stderr: move stderr, .. } = move self
-        stdout.destroy()
-        stderr.destroy()
-    }
-}
-
-struct OsProcessCaptureTag {}
-
-fn process_set_arg(handle: OpaqueHandle[OsProcessCaptureTag], index: i64, value: String) -> Result[void, OsErr] {
-    let status = unsafe { keel_process_capture_arg(handle.raw(), index, value, value.len()) }
-    if status == -2 { return Err(OsErr.NulByte) }
-    if status != 0 { return Err(os_runtime_error(builtin.to[i64](status))) }
-    return Ok(void)
-}
-
-fn process_take_bytes(handle: OpaqueHandle[OsProcessCaptureTag], stream: i32) -> Result[ByteBuffer, OsErr] {
-    let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
-    let mut bytes = Bytes.try_with_capacity(size) catch { return Err(OsErr.System) }
-    let count = if size == 0 { 0 } else {
-        unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) }
-    }
-    if count < 0 || count > size {
-        bytes.destroy()
-        return Err(OsErr.System)
-    }
-    bytes.set_len(count)
-    return Ok(bytes)
-}
-
-fn process_capture(handle: OpaqueHandle[OsProcessCaptureTag], max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
-    let status = unsafe { keel_process_capture_run(handle.raw(), max_bytes, timeout_ns) }
-    if status != 0 { return Err(os_runtime_error(builtin.to[i64](status))) }
-    let stdout = try process_take_bytes(handle, 0)
-    let stderr = process_take_bytes(handle, 1) catch err {
-        stdout.destroy()
-        return Err(err)
-    }
-    let sig = builtin.to[i64](unsafe { keel_process_capture_signal(handle.raw()) })
-    return Ok(ProcessOutput {
-        exit_code: unsafe { keel_process_capture_exit_code(handle.raw()) },
-        signaled: sig != 0, signal_num: sig,
-        timed_out: unsafe { keel_process_capture_timed_out(handle.raw()) } != 0,
-        stdout: move stdout, stderr: move stderr,
-    })
-}
-
-// The byte limit applies to stdout and stderr together. Excess output is
-// drained and discarded. A zero timeout waits until exit or cancellation.
-pub fn run_process(program: String, args: Vec[String], max_output_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
-    if program == "" { return Err(OsErr.EmptyProgram) }
-    let handle = unsafe { keel_process_capture_create(args.len() + 1) }
-    if handle == 0 { return Err(OsErr.System) }
-    let handle = OpaqueHandle[OsProcessCaptureTag].from_raw(handle)
-    defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
-    try process_set_arg(handle, 0, program)
-    let mut index = 0
-    while index < args.len() {
-        let Some(arg) = args.get(index) else { return Err(OsErr.InvalidArgument) }
-        try process_set_arg(handle, index + 1, arg[0])
-        index += 1
-    }
-    return process_capture(handle, max_output_bytes, timeout_ns)
 }

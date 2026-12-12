@@ -354,7 +354,7 @@ PRIORITY = [
 HINTS = {
     "string": "std.text", "option": "std.collections.Vec.get", "result": "std.err.AnyError",
     "box": "std.collections.cmap.swap_box.SwapBox", "rwlock": "std.sync.rwlock.RwLock", "duration": "std.time.Duration",
-    "path": "std.path.components.PathBuf", "command": "std.os.Command", "vec.lenght": "Vec.len",
+    "path": "std.path.components.PathBuf", "command": "std.process.Cmd", "vec.lenght": "Vec.len",
 }
 
 
