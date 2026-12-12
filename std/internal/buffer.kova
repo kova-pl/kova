@@ -80,7 +80,7 @@ pub fn buffer_limit(stride: i64, alignment: i64) -> i64 {
     let zero: usize = 0
     let max = builtin.to[u64](~zero)
     let bound = if max < 4611686018427387903 { builtin.bitcast[i64](max) } else { CUSTOM_MEM_BIT - 1 }
-    return (bound - alignment - 8) / stride
+    return (bound - alignment - 16) / stride
 }
 
 // Caller checks buffer_limit before multiplying. Over-aligned heap blocks
@@ -89,12 +89,15 @@ pub fn buffer_limit(stride: i64, alignment: i64) -> i64 {
 pub fn buffer_alloc(manager: i64, size: i64, alignment: i64) -> i64 {
     if manager == -1 { return 0 }
     if manager == 0 && alignment <= 8 { return unsafe { malloc(size) } }
-    let bytes = size + alignment + 7
+    // Custom blocks retain both the manager and the unaligned slot address.
+    let prefix = if manager == 0 { 8 } else { 16 }
+    let bytes = size + alignment - 1 + prefix
     let raw = if manager == 0 { unsafe { malloc(bytes) } } else {
         allocate_in(unsafe { ptr_load[KeelMemHeader](manager, 0) }, bytes)
     }
     if raw == 0 { return 0 }
-    let data = (raw + alignment + 7) & -alignment
+    let data = (raw + alignment - 1 + prefix) & -alignment
+    if manager != 0 { unsafe { ptr_store[i64](data - 16, 0, raw) } }
     let header = if manager == 0 { raw } else { manager }
     unsafe { ptr_store[i64](data - 8, 0, header) }
     return data
@@ -102,9 +105,33 @@ pub fn buffer_alloc(manager: i64, size: i64, alignment: i64) -> i64 {
 
 @no_suspend
 pub fn buffer_free(data: i64, tagged: i64, alignment: i64) -> void {
-    if tagged == 0 || tagged >= CUSTOM_MEM_BIT { return }
+    if tagged == 0 || tagged == CUSTOM_MEM_BIT { return }
+    if tagged > CUSTOM_MEM_BIT {
+        let manager = buffer_manager(data, tagged)
+        let header = unsafe { ptr_load[KeelMemHeader](manager, 0) }
+        if let KeelMemHeader.Pool(pool) = header {
+            let raw = unsafe { ptr_load[i64](data - 16, 0) }
+            let released = unsafe { pool.free_slot(raw) }
+            assert(released)
+        }
+        return
+    }
     let raw = if alignment <= 8 { data } else { unsafe { ptr_load[i64](data - 8, 0) } }
     unsafe { free(raw) }
+}
+
+// Growth keeps the manager header. Final destruction releases it last,
+// including for custom owners that never allocated a payload.
+@no_suspend
+pub fn buffer_destroy(data: i64, tagged: i64, alignment: i64) -> void {
+    let manager = buffer_manager(data, tagged)
+    buffer_free(data, tagged, alignment)
+    if manager <= 0 { return }
+    let header = unsafe { ptr_load[KeelMemHeader](manager, 0) }
+    if let KeelMemHeader.Pool(pool) = header {
+        let released = unsafe { pool.free_slot(manager) }
+        assert(released)
+    }
 }
 
 @no_suspend
