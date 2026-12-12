@@ -122,8 +122,12 @@ fn frame_checks() -> Result[void, NetErr] {
     require("EOF mid-prefix is an error", match tcp_recv_frame(short_server, 4) {
         Err(error) => error == NetErr.IoFailed, Ok(_) => false,
     })
+    require("clean EOF", (try short_server.recv_bounded(4)) == "")
     short_server.close()
-    require("invalid stream reports an I/O error", match tcp_send_frame(TcpStream { fd: -1 }, "retry", 5) {
+    require("closed receive", match short_server.recv_bounded(4) {
+        Err(NetErr.IoFailed) => true, _ => false,
+    })
+    require("invalid stream reports an I/O error", match tcp_send_frame(short_server, "retry", 5) {
         Err(error) => error == NetErr.IoFailed, Ok(_) => false,
     })
     return Ok(void)
@@ -139,11 +143,15 @@ fn pool_checks() -> Result[void, NetErr] {
     let mut client = try tcp_connect_loopback(listener.port)
     defer client.close()
     let accepted = try listener.accept()
-    let accepted_fd = accepted.fd
     pool.release(accepted)
     require("healthy connection returned", pool.idle_count() == 1 && pool.evicted_count() == 0)
     let Some(reused) = pool.acquire() else { return Err(NetErr.AcceptFailed) }
-    require("healthy connection reused", reused.fd == accepted_fd && pool.idle_count() == 0)
+    require("healthy connection reused", pool.idle_count() == 0)
+    let _sent = try client.send("z")
+    require("negative limit", match reused.recv_bounded(-1) {
+        Err(NetErr.IoFailed) => true, _ => false,
+    })
+    require("bounded receive", (try reused.recv_bounded(1)) == "z")
     try tcp_send_frame(client, "ok", 8)
     let payload = try tcp_recv_frame(reused, 8)
     require("reused connection is live", payload == "ok")
@@ -155,7 +163,7 @@ fn pool_checks() -> Result[void, NetErr] {
     pool.release_poisoned(reused)
     require("poisoned connection removed from pool", pool.idle_count() == 0 && pool.evicted_count() == 1 &&
         (match pool.acquire() { None => true, Some(_) => false }))
-    require("poisoned connection is closed", client.recv_bounded(1) == "")
+    require("poisoned connection is closed", (try client.recv_bounded(1)) == "")
 
     let mut second_client = try tcp_connect_loopback(listener.port)
     defer second_client.close()
@@ -166,10 +174,10 @@ fn pool_checks() -> Result[void, NetErr] {
     let third = try listener.accept()
     pool.release(third)
     require("idle capacity and eviction metric", pool.idle_count() == 1 && pool.evicted_count() == 2)
-    require("overflow connection is closed", third_client.recv_bounded(1) == "")
+    require("overflow connection is closed", (try third_client.recv_bounded(1)) == "")
     pool.close()
     require("pool close drains idle connections", pool.idle_count() == 0 && pool.evicted_count() == 2 &&
-        second_client.recv_bounded(1) == "")
+        (try second_client.recv_bounded(1)) == "")
 
     let zero = ConnPool.create(0)
     defer zero.close()
@@ -177,7 +185,7 @@ fn pool_checks() -> Result[void, NetErr] {
     defer last_client.close()
     zero.release(try listener.accept())
     require("zero idle capacity", zero.idle_count() == 0 && zero.evicted_count() == 1 &&
-        last_client.recv_bounded(1) == "")
+        (try last_client.recv_bounded(1)) == "")
     return Ok(void)
 }
 

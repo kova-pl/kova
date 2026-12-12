@@ -4,7 +4,7 @@ package std.net
 
 import std.internal.opaque.{OpaqueHandle}
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.mem.{UnsafeCell}
 import std.sync.{CoMutex}
 import std.internal.rt.{string_base}
@@ -16,10 +16,21 @@ import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 // threading `move` through those shared owners. Callers still own the
 // `close`/`defer close()` obligation.
 pub struct TcpStream {
-    pub fd: i64,
+    fd: i64,
 }
 
 impl TcpStream {
+    // Borrowed only for the duration of a runtime I/O call.
+    @internal
+    pub fn __borrow_fd(self) -> i64 { return self.fd }
+
+    // Only the peer owner may lend a live descriptor to a transport adapter.
+    @internal
+    pub fn __from_fd() -> extern "C" fn(i64) -> TcpStream {
+        let wrap: extern "C" fn(i64) -> TcpStream = |fd: i64| { return TcpStream { fd: fd } }
+        return wrap
+    }
+
     pub fn new(host: String, port: i64) -> Result[TcpStream, NetErr] {
         return TcpStream.connect(host, port)
     }
@@ -67,8 +78,17 @@ impl TcpStream {
         return Ok(n)
     }
 
-    pub fn recv_bounded(self, max_bytes: i64) -> String {
-        return unsafe { keel_tcp_recv_str(self.fd, max_bytes) }
+    // Read one chunk, then copy validated UTF-8. Empty means EOF for a
+    // positive limit. Both allocations are bounded by max_bytes.
+    pub fn recv_bounded(self, max_bytes: i64) -> Result[String, NetErr] {
+        if self.fd < 0 { return Err(NetErr.IoFailed) }
+        let chunk = try self.recv_bytes(max_bytes)
+        defer chunk.destroy()
+        return match chunk.to_str() {
+            Ok(text) => Ok(text),
+            Err(BytesErr.OutOfMemory) => Err(NetErr.OutOfMemory),
+            Err(_) => Err(NetErr.BadFrame),
+        }
     }
 
     // One reader and one writer per connection. Close after a framing error.
@@ -201,8 +221,6 @@ pub fn http_parse_status(resp: String) -> Result[i64, NetErr] {
     }
     return Ok(d0 * 100 + d1 * 10 + d2)
 }
-// Byte-counted socket I/O keeps framing independent of the legacy
-// NUL-terminated recv_bounded API.
 extern "C" fn memchr(address: i64, byte: i32, count: i64) -> i64
 
 fn net_frame_limit() -> i64 { return 16777216 }
