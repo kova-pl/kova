@@ -874,6 +874,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/kova_pal_tls.c
     runtime/native/rt_http_tls.c
     runtime/native/kova_pal_fs.c
+    runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
     runtime/native/rt_hotpatch.c
     runtime/native/rt_os_crypto.c
@@ -1689,9 +1690,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_include_directories(keel_seed_sched_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_sched_inputs "$<TARGET_OBJECTS:keel_seed_sched_stubs>")
     endif()
-    set(_keel_fs_seed_compat)
+    set(_keel_seed_fs_cache_inputs)
     if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-        set(_keel_fs_seed_compat runtime/native/rt_fs.c)
+        add_library(keel_seed_fs_cache_stubs OBJECT bootstrap/seed_fs_cache_stubs.c)
+        target_include_directories(keel_seed_fs_cache_stubs PRIVATE runtime/abi/include runtime/native)
+        set(_keel_seed_fs_cache_inputs "$<TARGET_OBJECTS:keel_seed_fs_cache_stubs>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
         # The portable seed imports the capability ABI before it can emit the Kova core.
@@ -1704,14 +1707,14 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_sched_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
-            ${_keel_fs_seed_compat}
+            ${_keel_seed_fs_cache_inputs}
             ${_kova_seed_type_sources})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
-        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs})
+        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_fs_cache_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
@@ -2086,11 +2089,11 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs}
                 "${_keel_seed_context_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
@@ -2113,7 +2116,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        LINK_INPUTS ${_keel_seed_context_lib}
+        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
                 ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
 else()
@@ -2395,6 +2398,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sched_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_fs_cache_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
                 ${_keel_seed_context_source}

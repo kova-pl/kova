@@ -19,6 +19,7 @@ ENTRY_OBJECTS = {
     "seed_cancel_stubs.c.o", "seed_cancel_stubs.c.obj",
     "seed_mem_stubs.c.o", "seed_mem_stubs.c.obj",
     "seed_sched_stubs.c.o", "seed_sched_stubs.c.obj",
+    "seed_fs_cache_stubs.c.o", "seed_fs_cache_stubs.c.obj",
     "seed_sim_stubs.c.o", "seed_sim_stubs.c.obj",
     "main.cpp.o", "main.cpp.obj",
 }
