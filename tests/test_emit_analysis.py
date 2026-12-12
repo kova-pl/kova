@@ -473,7 +473,12 @@ pub struct entrypoint {}
 
 pub struct Input { pub value: i64 }
 
-pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
+pub fn apply[T](
+    input: Input,
+    transform:
+        @pure
+        fn(i64) -> T,
+) -> T {
     return transform(input.value)
 }
 """
