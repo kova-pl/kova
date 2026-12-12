@@ -188,8 +188,8 @@ pub fn generic[T](value: T) -> T {
             manifest = json.loads(record.split(b"\n", 1)[1] if record.startswith(b"keel.cache.v2\t") else record)
             digest = next(pkg["bmeta"] for pkg in manifest["packages"] if pkg["name"] == "upstream")
             blob = (cache / "cas" / digest[:2] / digest).read_bytes()
-            self.assertEqual(blob[:4], b"KBM2")
-            # The JSON payload precedes the 32-byte checksum in KBM2.
+            self.assertEqual(blob[:4], b"KBM3")
+            # The JSON payload precedes the 32-byte checksum in KBM3.
             size = int.from_bytes(blob[16:20], "little")
             return json.loads(blob[-32 - size:-32])["summary"]["bmeta_layers"]
 

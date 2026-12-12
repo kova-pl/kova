@@ -1,4 +1,4 @@
-"""C0 TypedHIR facts, arbitration, and KBM2 cache round trips."""
+"""C0 TypedHIR facts, arbitration, and KBM3 cache round trips."""
 
 import copy
 import json
@@ -163,7 +163,7 @@ class HirFacts7DBmetaTests(unittest.TestCase):
     def test_seven_dimensions(self):
         document = self.emit(self.write("provider.kova", SOURCE))
         version, target, fingerprint, rows = document["summary"]["semantic_facts"]
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)
         self.assertTrue(target)
         self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
         items = {(row[0], row[1]): row for row in rows}
@@ -420,7 +420,7 @@ fn check_spawn() {
     def test_version_two_requires_an_explicit_fact_section(self):
         source = self.write("provider.kova", "package provider\nfn helper() -> i64 { return 0 }\n")
         document = self.emit(source)
-        self.assertEqual(document["version"], 2)
+        self.assertEqual(document["version"], 3)
         self.assertEqual(document["summary"]["semantic_facts"][3], [])
         source.unlink()
         consumer = self.write("consumer.kova", "import provider\nfn main() -> i64 { return 0 }\n")
@@ -431,10 +431,10 @@ fn check_spawn() {
         result = self.run_kova("check", consumer, "--format=json", status=1)
         self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
 
-    def test_v2_binary_envelope_rejects_downgraded_json_without_facts(self):
+    def test_v3_binary_envelope_rejects_downgraded_json_without_facts(self):
         document = self.emit(self.write("empty.kova", "package provider\n"))
         variants = []
-        for version in (1, None, 2):
+        for version in (1, None, 2, 3):
             damaged = copy.deepcopy(document)
             del damaged["summary"]["semantic_facts"]
             if version is None:
@@ -449,7 +449,7 @@ fn check_spawn() {
         checks = []
         for item, accepted in [(document, True), *((variant, False) for variant in variants)]:
             payload = json.dumps(item, separators=(",", ":")).encode()
-            header = (b"KBM2" + (2).to_bytes(2, "little") + bytes(2) + bytes(4) +
+            header = (b"KBM3" + (3).to_bytes(2, "little") + bytes(2) + bytes(4) +
                       (8).to_bytes(2, "little") + bytes(2) + len(payload).to_bytes(4, "little") +
                       bytes(64) + b"provider" + payload)
             checks.append("    check([" + ",".join(map(str, header)) + "], " +
@@ -473,7 +473,7 @@ fn check(input: []u8, accepted: bool) {
     }
     match build_bmeta_decode(bytes) {
         Ok(_) => assert(accepted),
-        Err(error) => { assert(!accepted); assert_eq(error, "KFCT0003: invalid or transient identity in semantic facts") },
+        Err(error) => { assert(!accepted); assert(error == "KFCT0003: invalid or transient identity in semantic facts" || error == "unsupported bmeta version: expected KBM3 (l3_abi_v3); rebuild dependency") },
     }
 }
 fn main() -> i64 {
@@ -500,7 +500,7 @@ fn main() -> i64 {
         variants.append(rows)
 
         hashes = self.write("hashes.kova", "import std.crypto.{blake3_hex}\nfn main() -> i64 {\n" + "".join(
-            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v2\nprovider\n" + section[1] + "\n" +
+            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v3\nprovider\n" + section[1] + "\n" +
                                                   json.dumps(rows, separators=(",", ":"))) + "))\n"
             for rows in variants) + "    return 0\n}\n")
         fingerprints = self.run_kova("run", hashes).stdout.splitlines()
@@ -532,10 +532,10 @@ fn main() -> i64 {
         manifest = json.loads(latest.split(b"\n", 1)[1] if latest.startswith(b"keel.cache.v2\t") else latest)
         digest = next(pkg["bmeta"] for pkg in manifest["packages"] if pkg["name"] == "provider")
         blob = (cache / "cas" / digest[:2] / digest).read_bytes()
-        self.assertEqual(blob[:4], b"KBM2")
+        self.assertEqual(blob[:4], b"KBM3")
         size = int.from_bytes(blob[16:20], "little")
         document = json.loads(blob[-32 - size:-32])
-        self.assertEqual(document["version"], 2)
+        self.assertEqual(document["version"], 3)
         return document["summary"]["semantic_facts"]
 
     def test_clean_incremental_parallel_fact_fingerprints(self):
