@@ -73,6 +73,20 @@ class VecBytesTests(unittest.TestCase):
 }}
 """, "E0712")
 
+    def test_nested_assignment_keeps_outer_loan(self):
+        for operation in ("clear()", "push(2)", "destroy()"):
+            with self.subTest(operation=operation):
+                self.assert_rejected(f"""fn main() {{
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let other = Vec[i64].new()
+    let mut s = other.as_slice()
+    {{ s = v.as_slice() }}
+    v.{operation}
+    assert(s[0] == 1)
+}}
+""", "E0712")
+
     def test_projected_and_deferred_loans(self):
         for body in ("let Some(s) = v.get(0) else { return }; v.clear(); assert(s.len() == 1)",
                      "let s = v.as_slice(); let alias = s; v.destroy(); assert(alias.len() == 1)",

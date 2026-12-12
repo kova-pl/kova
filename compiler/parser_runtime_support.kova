@@ -429,14 +429,39 @@ fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
     write_state_cell(st.string_loans, loan)
 }
 
+// A loan assigned to an enclosing binding must survive both statement
+// cleanup here and this block's exit. Compare declaration positions so
+// a shadowing local with the same spelling stays local.
+fn outer_slice_view(st: CompilerState, view: i64, bindings: i64) -> bool {
+    if view <= 0 { return false }
+    for i in 0..bindings {
+        if ivec_get(st.var_positions, i) == view { return true }
+    }
+    return false
+}
+
+fn restore_slice_loans(st: CompilerState, base: i64, bindings: i64) {
+    let mut loan = read_state_cell(st.string_loans)
+    let mut retained = base
+    while loan != base {
+        let parent = ivec_get(loan, 0)
+        if ivec_get(loan, 1) >= 0 && outer_slice_view(st, ivec_get(loan, 2), bindings) {
+            ivec_set(loan, 0, retained)
+            retained = loan
+        }
+        loan = parent
+    }
+    write_state_cell(st.string_loans, retained)
+}
+
 // Retain a view through the statement containing its final reference.
 // Nested blocks may use a view again on a loop back edge, so only end
 // loans at statement boundaries in their declaring block.
-fn finish_slice_loans(st: CompilerState, base: i64, start: i64) {
+fn finish_slice_loans(st: CompilerState, base: i64, bindings: i64, start: i64) {
     let mut loan = read_state_cell(st.string_loans)
     while loan != base {
         let view = ivec_get(loan, 2)
-        if view >= 0 && ivec_get(loan, 1) >= 0 {
+        if view >= 0 && ivec_get(loan, 1) >= 0 && !outer_slice_view(st, view, bindings) {
             let mut live = false
             let mut depth = 0
             let mut at = start
