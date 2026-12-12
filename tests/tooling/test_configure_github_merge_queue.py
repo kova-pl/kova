@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -29,7 +30,7 @@ def structural_workflow_check(text: str, name: str) -> None:
     if load_yaml_text(text) is not None:
         return
     assert re.search(r"(?m)^name: .+$", text), name
-    trigger = re.search(r"(?m)^'on':$", text)
+    trigger = re.search(r"(?m)^(?:on|'on'|\"on\"):$", text)
     assert trigger, f"{name} has no 'on' block"
     jobs = re.search(r"(?m)^jobs:$", text)
     assert jobs, f"{name} has no jobs block"
@@ -100,6 +101,20 @@ class RulesetPayloadTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_structural_fallback_accepts_trigger_keys_and_rejects_missing_blocks(self):
+        workflow = "name: Test\n{}\n  push:\njobs:\n  test:\n    steps:\n"
+        with patch(__name__ + ".load_yaml_text", return_value=None):
+            for trigger in ("on:", "'on':", '"on":'):
+                with self.subTest(trigger=trigger):
+                    structural_workflow_check(workflow.format(trigger), "test.yml")
+            for broken in (
+                workflow.format("trigger:"),
+                workflow.format("on:").replace("jobs:", "tasks:"),
+                workflow.format("on:").replace("    steps:", "    commands:"),
+            ):
+                with self.subTest(broken=broken), self.assertRaises(AssertionError):
+                    structural_workflow_check(broken, "test.yml")
+
     def test_all_workflows_parse_or_pass_structural_fallback(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             with self.subTest(path=path.name):
