@@ -15,6 +15,7 @@ Keys implement `BTreeKey.compare`:
 
 ```kova
 pub trait BTreeKey {
+    @no_suspend
     fn compare(self, other: Self) -> i64
 }
 ```
