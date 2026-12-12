@@ -37,14 +37,14 @@ impl TcpStream {
 
     pub fn connect(host: String, port: i64) -> Result[TcpStream, NetErr] {
         let fd = unsafe { keel_tcp_connect_addr(host, port) }
-        if fd < 0 { return Err(NetErr.ConnectFailed) }
+        if fd < 0 { return Err(net_interruption() ?? NetErr.ConnectFailed) }
         return Ok(TcpStream { fd: fd })
     }
 
     // Returns the number of bytes written. A large buffer can be sent partially.
     pub fn send_bytes(self, data: ByteBuffer) -> Result[i64, NetErr] {
         let count = unsafe { keel_net_send_buffer(self.fd, data.runtime_handle()) }
-        if count < 0 { return Err(NetErr.IoFailed) }
+        if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
         return Ok(count)
     }
 
@@ -63,9 +63,13 @@ impl TcpStream {
     }
 
     fn recv_buffer(self, data: ByteBuffer) -> Result[ByteBuffer, NetErr] {
+        if let Some(pending) = net_interruption() {
+            data.destroy()
+            return Err(pending)
+        }
         if unsafe { keel_net_recv_buffer(self.fd, data.runtime_handle()) } < 0 {
             data.destroy()
-            return Err(NetErr.IoFailed)
+            return Err(net_interruption() ?? NetErr.IoFailed)
         }
         return Ok(data)
     }
@@ -73,7 +77,7 @@ impl TcpStream {
     pub fn send(self, data: String) -> Result[i64, NetErr] {
         let n = unsafe { keel_tcp_send_str(self.fd, data) }
         if n < 0 {
-            return Err(NetErr.IoFailed)
+            return Err(net_interruption() ?? NetErr.IoFailed)
         }
         return Ok(n)
     }
@@ -165,7 +169,7 @@ impl TcpListener {
     pub fn accept(self) -> Result[TcpStream, NetErr] {
         let cfd = unsafe { keel_tcp_accept(self.fd) }
         if cfd < 0 {
-            return Err(NetErr.AcceptFailed)
+            return Err(net_interruption() ?? NetErr.AcceptFailed)
         }
         return Ok(TcpStream { fd: cfd })
     }
@@ -190,7 +194,7 @@ pub fn tcp_listen_loopback() -> Result[TcpListener, NetErr] {
 pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
     let fd = unsafe { keel_tcp_connect_loopback(port) }
     if fd < 0 {
-        return Err(NetErr.ConnectFailed)
+        return Err(net_interruption() ?? NetErr.ConnectFailed)
     }
     return Ok(TcpStream { fd: fd })
 }
@@ -232,14 +236,15 @@ fn net_bytes_address(data: Bytes) -> i64 {
 
 fn net_send_all(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
     if unsafe { keel_tcp_send_bytes(fd, address, size) } != size {
-        return Err(NetErr.IoFailed)
+        return Err(net_interruption() ?? NetErr.IoFailed)
     }
     return Ok(void)
 }
 
 fn net_recv_into(fd: i64, address: i64, size: i64, peek: i32) -> Result[i64, NetErr] {
     let count = unsafe { keel_tcp_recv_bytes(fd, address, size, peek) }
-    if count <= 0 || count > size { return Err(NetErr.IoFailed) }
+    if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
+    if count == 0 || count > size { return Err(NetErr.IoFailed) }
     return Ok(count)
 }
 
@@ -312,7 +317,7 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, N
             return Ok(if end == size { line } else { byte_slice(line, 0, end) })
         }
     }
-    return Err(NetErr.IoFailed)
+    return Err(net_interruption() ?? NetErr.IoFailed)
 }
 
 extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void

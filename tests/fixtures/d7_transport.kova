@@ -1,0 +1,34 @@
+import std.net.{tcp_listen_loopback, tcp_connect_loopback, NetErr}
+import std.task.{TaskMgr, TaskScope, SpawnErr, cancel_current}
+import std.time.{Duration, Deadline}
+
+fn exercise(manager: TaskMgr, cancel: bool) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    let mut client = try tcp_connect_loopback(listener.port)
+    defer client.close()
+    let mut server = try listener.accept()
+    defer server.close()
+    let limit = Deadline.after(Duration.from_ms(if cancel { 2000 } else { 100 }))
+    let group = TaskScope.new(manager, limit)
+    defer group.destroy()
+    assert(group.spawn(move || {
+        if cancel { cancel_current() }
+        let result: Result[String, NetErr] = server.recv_bounded(4)
+        assert(match result {
+            Err(NetErr.Canceled) => cancel,
+            Err(NetErr.Timeout) => !cancel,
+            _ => false,
+        })
+    }).is_ok())
+    if cancel { assert(group.join().is_ok()) }
+    else { assert(group.join() == Err(SpawnErr.TimedOut)) }
+    return Ok(void)
+}
+
+fn main() {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(exercise(manager, false).is_ok())
+    assert(exercise(manager, true).is_ok())
+}
