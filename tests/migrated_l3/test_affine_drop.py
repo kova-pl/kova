@@ -375,3 +375,20 @@ fn main() {
     assert(attempt(2).is_ok())
 }
 """, [1, 8, 2])
+
+    def test_indexed_and_explicit_borrow_hints(self):
+        source = self.source("owners.kova", """
+struct Box { n: i64 }
+impl Box { fn index_set(mut self, key: i64, value: i64) { self.n = value } }
+fn update(mut value: i64) { value = 2 }
+fn f() {
+    let items = Box { n: 0 }
+    items[0] = 1
+    let counter = Box { n: 1 }
+    update(mut counter.n)
+}
+""")
+        _, report = self.diagnostics(source)
+        messages = [d["message"] for d in report["diagnostics"] if d["code"] == "E0203"]
+        for owner in ("items", "counter"):
+            self.assertTrue(any("let mut " + owner in msg for msg in messages), report)
