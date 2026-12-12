@@ -1,0 +1,164 @@
+package rt.fs.dir
+
+import rt.fs.beneath.{DIRECTORY, close, open_child}
+import rt.fs.root.{acquire_handle, release_handle}
+import rt.fs.views.{
+    FS_READ, LIMIT, OK, OTHER, c_path, calloc, free, keel_cap_require, load, malloc, memcpy,
+    realloc, store, strcmp, strlen,
+}
+import rt.fs.walk.{walk, walk_close}
+
+@no_suspend
+extern "C" fn keel_pal_fs_callback_slot() -> usize
+@no_suspend
+extern "C" fn keel_pal_fs_scan(fd: i64) -> usize
+@no_suspend
+extern "C" fn keel_pal_fs_scan_next(cursor: usize, kind: usize) -> usize
+@no_suspend
+extern "C" fn keel_pal_fs_scan_close(cursor: usize)
+extern "C" fn keel_rt_alloc_cstr(size: usize) -> usize
+extern "C" fn keel_utf8_validate(data: usize, size: usize) -> bool
+extern "C" fn strchr(text: String, byte: i32) -> usize
+type Compare = extern "C" fn(usize, usize) -> i32
+extern "C" fn qsort(entries: usize, count: usize, size: usize, compare: Compare)
+
+pub fn empty_cstr() -> usize { return unsafe { strchr("", 0) } }
+
+@repr(.c)
+struct Entry {
+    name: usize,
+    kind: i32,
+}
+
+@repr(.c)
+struct Names {
+    count: usize,
+    capacity: usize,
+    entries: usize,
+    bytes: usize,
+}
+
+fn entry_at(entries: usize, index: usize) -> usize {
+    return entries + index * builtin.lossy_to[usize](sizeof[Entry]())
+}
+
+fn add_name(list: usize, name: usize, kind: i32, limit: usize) -> i32 {
+    let mut names = load[Names](list)
+    if names.count >= limit { return LIMIT }
+    let size = unsafe { strlen(name) } + 1
+    let total = names.bytes.wrapping_add(size)
+    if total < names.bytes { return LIMIT }
+    if names.count == names.capacity {
+        let capacity: usize = if names.capacity == 0 { 16 } else { names.capacity.wrapping_add(names.capacity) }
+        if capacity <= names.count || capacity > 0xffffffffffffffff / builtin.lossy_to[usize](sizeof[Entry]()) {
+            return LIMIT
+        }
+        let data = unsafe { realloc(names.entries, entry_at(0, capacity)) }
+        if data == 0 { return OTHER }
+        names.entries = data
+        names.capacity = capacity
+        store[Names](list, names)
+    }
+    let copy = unsafe { malloc(size) }
+    if copy == 0 { return OTHER }
+    unsafe { let _ = memcpy(copy, name, size) }
+    store[Entry](entry_at(names.entries, names.count), Entry { name: copy, kind: kind })
+    names.count += 1
+    names.bytes = total
+    store[Names](list, names)
+    return OK
+}
+
+pub fn destroy_names(list: usize) {
+    if list == 0 { return }
+    let names = load[Names](list)
+    let mut i: usize = 0
+    while i < names.count {
+        unsafe { free(load[Entry](entry_at(names.entries, i)).name) }
+        i += 1
+    }
+    unsafe { free(names.entries); free(list) }
+}
+
+pub fn scan_names(fd: i64, limit: usize) -> i64 {
+    let cursor = unsafe { keel_pal_fs_scan(fd) }
+    if cursor == 0 { return -builtin.to[i64](OTHER) }
+    defer unsafe { keel_pal_fs_scan_close(cursor) }
+    let list = unsafe { calloc(1, builtin.lossy_to[usize](sizeof[Names]())) }
+    if list == 0 { return -builtin.to[i64](OTHER) }
+    let kind_at = unsafe { keel_pal_fs_callback_slot() }
+    while true {
+        let name = unsafe { keel_pal_fs_scan_next(cursor, kind_at) }
+        let tag = load[i32](kind_at)
+        if name == 0 {
+            if tag == 0 { return builtin.lossy_to[i64](list) }
+            destroy_names(list)
+            return builtin.to[i64](tag)
+        }
+        if load[u8](name) == 46 &&
+            (load[u8](name + 1) == 0 || (load[u8](name + 1) == 46 && load[u8](name + 2) == 0)) {
+            continue
+        }
+        let status = add_name(list, name, tag, limit)
+        if status != OK {
+            destroy_names(list)
+            return -builtin.to[i64](status)
+        }
+    }
+    return -builtin.to[i64](OTHER)
+}
+
+pub fn count(list: usize) -> i64 {
+    return if list == 0 { 0 } else { builtin.lossy_to[i64](load[Names](list).count) }
+}
+
+fn entry(list: usize, index: i64) -> Entry {
+    if index < 0 || index >= count(list) { return Entry { name: 0, kind: 0 } }
+    let names = load[Names](list)
+    return load[Entry](entry_at(names.entries, builtin.lossy_to[usize](index)))
+}
+
+pub fn dir_name(list: usize, index: i64) -> usize {
+    let item = entry(list, index)
+    if item.name != 0 && unsafe { keel_utf8_validate(item.name, strlen(item.name)) } { return item.name }
+    return empty_cstr()
+}
+
+pub fn dir_kind(list: usize, index: i64) -> i64 { return builtin.to[i64](entry(list, index).kind) }
+
+pub fn read_dir(id: i64, path: usize) -> usize {
+    if !unsafe { keel_cap_require(FS_READ) } { return empty_cstr() }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let location = walk(fs, c_path(path), false, false) catch { return empty_cstr() }
+    defer walk_close(location)
+    let fd = open_child(location.root, location.parent, location.relative, location.leaf, location.leaf, DIRECTORY)
+    if fd < 0 { return empty_cstr() }
+    defer close(fd)
+    let listed = scan_names(fd, 0xffffffffffffffff)
+    if listed < 0 { return empty_cstr() }
+    let address = builtin.lossy_to[usize](listed)
+    defer destroy_names(address)
+    let names = load[Names](address)
+    let out = unsafe { keel_rt_alloc_cstr(names.bytes) }
+    if out == 0 { return empty_cstr() }
+    let compare: Compare = |left: usize, right: usize| {
+        let a = load[Entry](left)
+        let b = load[Entry](right)
+        return unsafe { strcmp(a.name, b.name) }
+    }
+    if names.count > 1 { unsafe { qsort(names.entries, names.count, entry_at(0, 1), compare) } }
+    let mut dest = out
+    let mut i: usize = 0
+    while i < names.count {
+        let item = load[Entry](entry_at(names.entries, i))
+        let size = unsafe { strlen(item.name) }
+        unsafe { let _ = memcpy(dest, item.name, size) }
+        dest += size
+        store[u8](dest, 10)
+        dest += 1
+        i += 1
+    }
+    store[u8](dest, 0)
+    return out
+}

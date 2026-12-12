@@ -1,0 +1,249 @@
+package rt.fs.stream
+
+import rt.fs.beneath.{
+    APPEND, CREATE, DIRECTORY, EXCLUSIVE, NOT_DIR, NOT_FILE, READ, Root, TRUNCATE, WRITE,
+    close, info, keel_pal_fs_close, keel_pal_fs_open_child, keel_pal_fs_sync, open_child,
+}
+import rt.fs.dir.{scan_names}
+import rt.fs.file.{CHUNK, keel_pal_fs_transfer, valid_range}
+import rt.fs.root.{acquire_handle, release_handle, root_of}
+import rt.fs.views.{
+    BUSY, CLOSED, DENIED, FS_READ, FS_WRITE, INVALID, LIMIT, OK, OTHER, PathView,
+    free, keel_cap_require, load, malloc, store,
+}
+import rt.fs.walk.{walk, walk_close}
+
+@no_suspend
+extern "C" fn keel_pal_fs_append_mode(fd: i64, append: bool) -> i32
+@no_suspend
+extern "C" fn keel_pal_fs_truncate(fd: i64) -> i32
+extern "C" fn keel_bytes_capacity(bytes: i64) -> i64
+extern "C" fn keel_bytes_len(bytes: i64) -> i64
+extern "C" fn keel_bytes_data(bytes: i64) -> usize
+
+type Blocking = extern "C" fn(usize) -> i64
+extern "C" fn keel_ffi_offload_blocking(job: Blocking, arg: usize) -> i64
+
+@repr(.c)
+struct Stream {
+    fd: i64,
+    cursor: u64,
+    mode: u32,
+    directory: bool,
+}
+
+const OPEN_OPTIONS: u32 = READ | WRITE | CREATE | EXCLUSIVE | TRUNCATE | APPEND
+const INVALID_OPTIONS: i64 = 11
+const ALREADY_EXISTS: i64 = 12
+
+@repr(.c)
+struct OpenJob {
+    fs: usize,
+    path: PathView,
+    mode: u32,
+}
+
+fn open_leaf(job: OpenJob) -> i64 {
+    let location = walk(job.fs, job.path, false, false) catch error { return -builtin.to[i64](error) }
+    defer walk_close(location)
+    let fd = open_child(location.root, location.parent, location.relative, location.leaf, location.leaf, job.mode)
+    if fd < 0 { return fd }
+    let details = info(fd, 0)
+    if details.kind < 0 || details.device != location.root.device {
+        close(fd)
+        return if details.kind < 0 { builtin.to[i64](details.kind) } else { -builtin.to[i64](DENIED) }
+    }
+    if (details.kind != 1 && details.kind != 2) ||
+        (details.kind == 2 && (job.mode & (WRITE | CREATE)) != 0) {
+        close(fd)
+        return -builtin.to[i64](NOT_FILE)
+    }
+    if (job.mode & TRUNCATE) != 0 {
+        let status = unsafe { keel_pal_fs_truncate(fd) }
+        if status != OK {
+            close(fd)
+            return -builtin.to[i64](status)
+        }
+    }
+    return fd
+}
+
+extern "C" fn strchr(text: String, byte: i32) -> usize
+
+fn open_job(address: usize) -> i64 {
+    let job = load[OpenJob](address)
+    let mut fd: i64 = 0
+    if job.path.size == 1 && load[u8](job.path.address) == 46 {
+        if job.mode != READ { return -builtin.to[i64](NOT_FILE) }
+        let root = load[Root](root_of(job.fs))
+        let dot = unsafe { strchr(".", 46) }
+        fd = unsafe { keel_pal_fs_open_child(root.handle, dot, DIRECTORY | READ) }
+    } else {
+        fd = open_leaf(job)
+    }
+    if fd < 0 { return if fd == -builtin.to[i64](BUSY) { -ALREADY_EXISTS } else { fd } }
+    let stream = unsafe { malloc(builtin.lossy_to[usize](sizeof[Stream]())) }
+    if stream == 0 {
+        close(fd)
+        return -builtin.to[i64](OTHER)
+    }
+    let details = info(fd, 0)
+    if details.kind < 0 {
+        close(fd)
+        unsafe { free(stream) }
+        return builtin.to[i64](details.kind)
+    }
+    store[Stream](stream, Stream { fd: fd, cursor: 0, mode: job.mode, directory: details.kind == 2 })
+    return builtin.lossy_to[i64](stream)
+}
+
+pub fn open_stream(id: i64, path: usize, size: i64, mode: i64) -> i64 {
+    if id == 0 { return -builtin.to[i64](CLOSED) }
+    if path == 0 || size <= 0 { return -builtin.to[i64](INVALID) }
+    let options = builtin.lossy_to[u32](mode)
+    if mode != builtin.to[i64](options) || (options & ~OPEN_OPTIONS) != 0 ||
+        (options & (READ | WRITE)) == 0 ||
+        ((options & (TRUNCATE | APPEND)) != 0 && (options & WRITE) == 0) ||
+        ((options & EXCLUSIVE) != 0 && (options & CREATE) == 0) {
+        return -INVALID_OPTIONS
+    }
+    if ((options & READ) != 0 && !unsafe { keel_cap_require(FS_READ) }) ||
+        ((options & (WRITE | CREATE)) != 0 && !unsafe { keel_cap_require(FS_WRITE) }) {
+        return -builtin.to[i64](DENIED)
+    }
+    let fs = acquire_handle(id)
+    if fs == 0 { return -builtin.to[i64](CLOSED) }
+    defer release_handle(fs)
+    let job = unsafe { malloc(builtin.lossy_to[usize](sizeof[OpenJob]())) }
+    if job == 0 { return -builtin.to[i64](OTHER) }
+    defer unsafe { free(job) }
+    let path_view = PathView { address: path, size: builtin.lossy_to[usize](size) }
+    store[OpenJob](job, OpenJob { fs: fs, path: path_view, mode: options })
+    let run: Blocking = |arg: usize| { open_job(arg) }
+    return unsafe { keel_ffi_offload_blocking(run, job) }
+}
+
+@repr(.c)
+struct Transfer {
+    file: usize,
+    offset: i64,
+    size: usize,
+    data: usize,
+    write: bool,
+}
+
+fn transfer_job(address: usize) -> i64 {
+    let job = load[Transfer](address)
+    let mut stream = load[Stream](job.file)
+    let sequential = job.offset == -1
+    let append = job.write && (job.offset == -2 || (sequential && (stream.mode & APPEND) != 0))
+    let offset = if sequential { stream.cursor } else { builtin.lossy_to[u64](job.offset) }
+    if !append && !valid_range(offset, job.size) { return -builtin.to[i64](LIMIT) }
+    if job.write {
+        let status = unsafe { keel_pal_fs_append_mode(stream.fd, append) }
+        if status != OK { return -builtin.to[i64](status) }
+    }
+    let operation: i32 = if append { 2 } else if job.write { 1 } else { 0 }
+    let result = unsafe { keel_pal_fs_transfer(stream.fd, builtin.lossy_to[i64](offset), job.data, job.size, operation) }
+    if result == 0 && job.write { return -builtin.to[i64](OTHER) }
+    if result > 0 && sequential && !append {
+        stream.cursor += builtin.lossy_to[u64](result)
+        store[Stream](job.file, stream)
+    }
+    return result
+}
+
+pub fn stream_transfer(file: usize, offset: i64, size: i64, bytes: i64, write: bool) -> i64 {
+    if file == 0 { return -builtin.to[i64](CLOSED) }
+    let stream = load[Stream](file)
+    if stream.directory { return -builtin.to[i64](NOT_FILE) }
+    let mode = if write { WRITE } else { READ }
+    let capability = if write { FS_WRITE } else { FS_READ }
+    if (stream.mode & mode) == 0 || !unsafe { keel_cap_require(capability) } { return -builtin.to[i64](DENIED) }
+    let minimum = if write { -2 } else { -1 }
+    if offset < minimum || size < 0 || bytes == 0 { return -builtin.to[i64](LIMIT) }
+    let capacity = unsafe { if write { keel_bytes_len(bytes) } else { keel_bytes_capacity(bytes) } }
+    if size > capacity { return -builtin.to[i64](LIMIT) }
+    if size == 0 { return 0 }
+    let data = unsafe { keel_bytes_data(bytes) }
+    if data == 0 { return -builtin.to[i64](OTHER) }
+    let n = builtin.lossy_to[usize](size)
+    let length = if n < CHUNK { n } else { CHUNK }
+    let job = unsafe { malloc(builtin.lossy_to[usize](sizeof[Transfer]())) }
+    if job == 0 { return -builtin.to[i64](OTHER) }
+    defer unsafe { free(job) }
+    store[Transfer](job, Transfer { file: file, offset: offset, size: length, data: data, write: write })
+    let run: Blocking = |arg: usize| { transfer_job(arg) }
+    return unsafe { keel_ffi_offload_blocking(run, job) }
+}
+
+pub fn stream_write(file: usize, offset: i64, bytes: i64) -> i64 {
+    let size: i64 = if bytes == 0 { 0 } else { unsafe { keel_bytes_len(bytes) } }
+    return stream_transfer(file, offset, size, bytes, true)
+}
+
+@repr(.c)
+struct FileJob {
+    fd: i64,
+    value: i64,
+}
+
+fn offload_file(fd: i64, value: i64, run: Blocking) -> i64 {
+    let address = unsafe { malloc(builtin.lossy_to[usize](sizeof[FileJob]())) }
+    if address == 0 { return -builtin.to[i64](OTHER) }
+    defer unsafe { free(address) }
+    store[FileJob](address, FileJob { fd: fd, value: value })
+    return unsafe { keel_ffi_offload_blocking(run, address) }
+}
+
+pub fn sync(file: usize, data_only: bool) -> i64 {
+    if file == 0 { return -builtin.to[i64](CLOSED) }
+    let stream = load[Stream](file)
+    if stream.directory { return -builtin.to[i64](NOT_FILE) }
+    if (stream.mode & WRITE) == 0 || !unsafe { keel_cap_require(FS_WRITE) } { return -builtin.to[i64](DENIED) }
+    let run: Blocking = |arg: usize| {
+        let job = load[FileJob](arg)
+        let status = unsafe { keel_pal_fs_sync(job.fd, builtin.lossy_to[i32](job.value)) }
+        return -builtin.to[i64](status)
+    }
+    return offload_file(stream.fd, if data_only { 1 } else { 0 }, run)
+}
+
+pub fn metadata(file: usize) -> i64 {
+    if file == 0 { return -builtin.to[i64](CLOSED) }
+    let stream = load[Stream](file)
+    let can_read = (stream.mode & READ) != 0 && unsafe { keel_cap_require(FS_READ) }
+    let can_write = (stream.mode & WRITE) != 0 && unsafe { keel_cap_require(FS_WRITE) }
+    if !can_read && !can_write { return -builtin.to[i64](DENIED) }
+    if stream.directory { return -1 }
+    let run: Blocking = |arg: usize| {
+        let details = info(load[Stream](arg).fd, 0)
+        if details.kind < 0 { return builtin.to[i64](details.kind) }
+        if details.size > 9223372036854775807 { return -builtin.to[i64](LIMIT) }
+        return builtin.lossy_to[i64](details.size)
+    }
+    return unsafe { keel_ffi_offload_blocking(run, file) }
+}
+
+pub fn readdir(file: usize, limit: i64) -> i64 {
+    if file == 0 { return -builtin.to[i64](CLOSED) }
+    let stream = load[Stream](file)
+    if !stream.directory { return -builtin.to[i64](NOT_DIR) }
+    if !unsafe { keel_cap_require(FS_READ) } { return -builtin.to[i64](DENIED) }
+    if limit < 0 { return -builtin.to[i64](LIMIT) }
+    let run: Blocking = |arg: usize| {
+        let job = load[FileJob](arg)
+        return scan_names(job.fd, builtin.lossy_to[usize](job.value))
+    }
+    return offload_file(stream.fd, limit, run)
+}
+
+pub fn stream_close(file: usize) -> i64 {
+    if file == 0 { return -builtin.to[i64](CLOSED) }
+    let run: Blocking = |arg: usize| {
+        return -builtin.to[i64](unsafe { keel_pal_fs_close(load[Stream](arg).fd) })
+    }
+    let result = unsafe { keel_ffi_offload_blocking(run, file) }
+    unsafe { free(file) }
+    return result
+}
