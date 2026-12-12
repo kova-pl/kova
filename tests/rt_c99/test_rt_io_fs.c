@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
+#include "../../runtime/native/kova_pal_fs.h"
 #include <winioctl.h>
 #include <wchar.h>
 #else
@@ -921,6 +922,23 @@ static bool make_file_link(const char* link, const char* target) {
 }
 #endif
 static bool path_denied(keel_io_err_t status) { return status == KEEL_IO_PERMISSION_DENIED || status == KEEL_IO_INVALID_PATH; }
+#if defined(_WIN32)
+static void test_osfs_windows_delete_type(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    const test_path_t child = join_path(fixture.root.text, "replacement");
+    CHECK(create_directory(child.text));
+    const int64_t root = keel_pal_fs_open_root(fixture.root.text);
+    CHECK(root >= 0);
+    CHECK(keel_pal_fs_unlink(-1, root, "replacement", false) == KEEL_IO_INVALID_PATH);
+    CHECK(path_exists(child.text));
+    CHECK(keel_pal_fs_unlink(-1, root, "replacement", true) == KEEL_IO_OK);
+    CHECK(!path_exists(child.text));
+    CHECK(keel_pal_fs_close(root) == KEEL_IO_OK);
+    fs_fixture_destroy(&fixture);
+}
+#endif
+
 static void assert_blocked(keel_osfs_t* os, keel_path_view_t path) {
     keel_fs_t disk = keel_osfs_as_fs(os); uint8_t buffer[32]; const uint8_t changed[] = "changed"; uint8_t byte = 'X'; size_t n;
     CHECK(path_denied(disk.read_bounded(disk.ctx, path, buffer, sizeof(buffer), &n)) &&
@@ -1084,6 +1102,9 @@ int main(void) {
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
     test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
     test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+#if defined(_WIN32)
+    test_osfs_windows_delete_type();
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     test_osfs_root_path_identity();
 #endif

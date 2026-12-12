@@ -301,9 +301,16 @@ int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
 }
 
 int keel_pal_fs_unlink(int64_t opened, int64_t parent, const char *name, bool directory) {
-    (void)directory;
     int64_t file = opened >= 0 ? opened : nt_child(parent, name, PAL_FS_DELETE, 1);
     if (file < 0) return (int)-file;
+    // The pathname may have changed since the walk classified this entry.
+    keel_pal_fs_info entry;
+    int status = keel_pal_fs_stat(file, NULL, &entry);
+    if (!status && entry.kind != (directory ? 2 : 1)) status = KEEL_IO_INVALID_PATH;
+    if (status) {
+        if (opened < 0) CloseHandle(HANDLE_OF(file));
+        return status;
+    }
     ULONG flags = 1 | 2 | 16;
     DWORD error = set_info(HANDLE_OF(file), &flags, sizeof(flags), 64);
     if (unsupported(error)) {

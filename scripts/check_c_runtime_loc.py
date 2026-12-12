@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 # KOV-1436, KOV-1440, and KOV-1441 retire C scheduler, memory, and FS code.
-DEFAULT_MAX_LINES = 34_767
+DEFAULT_MAX_LINES = 34_774
 
 
 def main():
