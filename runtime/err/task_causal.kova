@@ -26,8 +26,6 @@ struct KovaTaskCausalSlot {
     admission_next: u32,
     admission_count: u32,
     admissions: [4]KovaLegacyAdmission,
-    admission_head: usize,
-    owned_admission_count: u32,
 }
 
 @repr(.c)
@@ -36,16 +34,13 @@ struct KovaLegacyAdmission {
     watermark: u64,
 }
 
-@repr(.c)
-struct KovaTaskAdmission {
-    breaker_id: i64,
-    watermark: u64,
-    next: usize,
-}
-
 @no_alloc
 @no_suspend
 extern "C" fn keel_carrier_causal_slot() -> *mut KovaTaskCausalSlot
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_carrier_current_owner_id() -> u64
 
 @no_suspend
 extern "C" fn kova_causal_counter_address() -> *mut u64
@@ -120,31 +115,32 @@ fn kova_causal_admit(breaker_id: i64) -> u64 {
     }
 }
 
-// The caller allocates a node; ownership passes to the task until consumed.
+// Retain the ownership-transferring ABI without retaining a task-owned node.
 @no_alloc
 @no_suspend
 @io
 @export("keel_task_causal_admit_owned")
 fn kova_causal_admit_owned(breaker_id: i64, address: usize) -> u64 {
+    unsafe { free(address) }
+    return kova_causal_admit(breaker_id)
+}
+
+@no_alloc
+@no_suspend
+@io
+@export("keel_task_causal_task_id")
+fn kova_causal_task_id() -> u64 {
+    return unsafe { keel_carrier_current_owner_id() }
+}
+
+@no_alloc
+@no_suspend
+@io
+@export("keel_task_causal_occurrence_id")
+fn kova_causal_occurrence_id() -> u64 {
     let slot = kova_causal_existing_slot()
-    if builtin.addr(slot) == 0 {
-        unsafe { free(address) }
-        return 0
-    }
-    unsafe {
-        let mut state = *slot
-        let watermark = state.failure.occurrence_id
-        if watermark == 0 {
-            free(address)
-            return 0
-        }
-        let node = ptr.from_addr[*mut KovaTaskAdmission](address)
-        *node = KovaTaskAdmission { breaker_id: breaker_id, watermark: watermark, next: state.admission_head }
-        state.admission_head = address
-        state.owned_admission_count += 1
-        *slot = state
-        return watermark
-    }
+    if builtin.addr(slot) == 0 { return 0 }
+    return unsafe { (*slot).failure.occurrence_id }
 }
 
 @no_alloc
@@ -156,28 +152,6 @@ fn kova_causal_take_admission(breaker_id: i64) -> u64 {
     if builtin.addr(slot) == 0 { return 0 }
     unsafe {
         let mut state = *slot
-        let mut address = state.admission_head
-        let mut previous: usize = 0
-        while address != 0 {
-            let node = ptr.from_addr[*mut KovaTaskAdmission](address)
-            let entry = *node
-            if entry.breaker_id == breaker_id {
-                if previous == 0 {
-                    state.admission_head = entry.next
-                } else {
-                    let prev = ptr.from_addr[*mut KovaTaskAdmission](previous)
-                    let mut previous_entry = *prev
-                    previous_entry.next = entry.next
-                    *prev = previous_entry
-                }
-                state.owned_admission_count -= 1
-                *slot = state
-                free(address)
-                return entry.watermark
-            }
-            previous = address
-            address = entry.next
-        }
         let next = state.admission_next as i64
         let count = state.admission_count as i64
         for age in 1..(count + 1) {
@@ -206,7 +180,7 @@ fn kova_causal_take_admission(breaker_id: i64) -> u64 {
 fn kova_causal_admission_count() -> u64 {
     let slot = kova_causal_existing_slot()
     if builtin.addr(slot) == 0 { return 0 }
-    return unsafe { ((*slot).admission_count + (*slot).owned_admission_count) as u64 }
+    return unsafe { (*slot).admission_count as u64 }
 }
 
 @no_alloc
@@ -216,17 +190,8 @@ fn kova_causal_admission_count() -> u64 {
 fn kova_causal_clear_admissions(slot: *mut KovaTaskCausalSlot) {
     unsafe {
         let mut state = *slot
-        let mut address = state.admission_head
-        while address != 0 {
-            let node = ptr.from_addr[*mut KovaTaskAdmission](address)
-            let next = (*node).next
-            free(address)
-            address = next
-        }
         state.admission_next = 0
         state.admission_count = 0
-        state.owned_admission_count = 0
-        state.admission_head = 0
         *slot = state
     }
 }

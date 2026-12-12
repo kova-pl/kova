@@ -47,28 +47,12 @@ extern "C" fn keel_task_causal_prepare(root_occurrence_id: u64) -> void
 @no_alloc
 @no_suspend
 extern "C" fn keel_task_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64
-@no_suspend
-extern "C" fn keel_task_local_create() -> i64
-@no_suspend
-extern "C" fn malloc(size: usize) -> usize
 @no_alloc
 @no_suspend
-extern "C" fn keel_task_causal_admit_owned(breaker_id: i64, node: usize) -> u64
+extern "C" fn keel_task_causal_task_id() -> u64
 @no_alloc
 @no_suspend
-extern "C" fn keel_task_causal_take_admission(breaker_id: i64) -> u64
-@repr(.c)
-struct AdmissionNode {
-    breaker_id: i64,
-    watermark: u64,
-    next: usize,
-}
-
-fn admit_causal(breaker_id: i64) -> u64 {
-    let node = unsafe { malloc(builtin.lossy_to[usize](sizeof[AdmissionNode]())) }
-    assert(node != 0)
-    return unsafe { keel_task_causal_admit_owned(breaker_id, node) }
-}
+extern "C" fn keel_task_causal_occurrence_id() -> u64
 
 fn no_failure_cause() -> FailureCause {
     return FailureCause {
@@ -152,8 +136,8 @@ pub enum CircuitState {
 pub struct CircuitBreaker {
     failure_threshold: i64,
     open_duration_ns: i64,
-    admission_id: i64,
-    // State tag, consecutive failures, opening time, trip cause, probe watermark.
+    admission_id: i64, // Reserved to preserve the value-handle layout.
+    // State, failures, opening time, trip cause, admission task and watermark.
     words: CacheWordStorage,
 }
 
@@ -162,8 +146,8 @@ impl CircuitBreaker {
         return CircuitBreaker {
             failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
             open_duration_ns: if open_duration_ns > 0 { open_duration_ns } else { 0 },
-            admission_id: unsafe { keel_task_local_create() },
-            words: CacheWordStorage.create(8),
+            admission_id: 0,
+            words: CacheWordStorage.create(10),
         }
     }
 
@@ -178,7 +162,7 @@ impl CircuitBreaker {
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
         if state == CircuitState.Closed {
-            let _ = admit_causal(self.admission_id)
+            self.remember_admission()
             return true
         }
         let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
@@ -187,14 +171,19 @@ impl CircuitBreaker {
             let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
             return false
         }
-        let watermark = admit_causal(self.admission_id)
-        self.words.store(7, builtin.bitcast[i64](watermark))
+        self.remember_admission()
         self.words.store(0, 2)
         return true
     }
 
+    fn remember_admission(self) -> void {
+        self.words.store(7, builtin.bitcast[i64](unsafe { keel_task_causal_occurrence_id() }))
+        self.words.store(8, builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
+        self.words.store(9, 1)
+    }
+
     pub fn record_success(self) -> void {
-        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        self.words.store(9, 0)
         let state = self.state()
         if state == CircuitState.Open { return }
         if state == CircuitState.HalfOpen {
@@ -220,13 +209,14 @@ impl CircuitBreaker {
 
     /// Use a failure observed by the admitting task after admission, or record a new trip cause.
     pub fn record_failure(self, now_ns: i64) -> void {
-        let watermark = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        let same_task = self.words.load(9) != 0 &&
+            builtin.bitcast[u64](self.words.load(8)) == unsafe { keel_task_causal_task_id() }
+        let watermark = if same_task { builtin.bitcast[u64](self.words.load(7)) } else { 0 }
+        self.words.store(9, 0)
         let cause = current_failure_cause()
         let own_rejection = cause.cause_tag == CAUSE_CIRCUIT_OPEN &&
             current_failure_related_occurrence_id() == builtin.bitcast[u64](self.words.load(3))
-        let observed = if !own_rejection && cause.occurrence_id > watermark &&
-            (self.state() != CircuitState.HalfOpen ||
-            cause.occurrence_id > builtin.bitcast[u64](self.words.load(7))) {
+        let observed = if !own_rejection && cause.occurrence_id > watermark {
             cause
         } else { no_failure_cause() }
         self.finish_failure(now_ns, observed)
@@ -234,7 +224,7 @@ impl CircuitBreaker {
 
     /// Use the admitted operation's captured cause even if other errors intervened.
     pub fn record_failure_with_cause(self, now_ns: i64, cause: FailureCause) -> void {
-        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        self.words.store(9, 0)
         self.finish_failure(now_ns, cause)
     }
 
@@ -268,7 +258,6 @@ impl CircuitBreaker {
     }
 
     pub fn destroy(self) -> void {
-        while unsafe { keel_task_causal_take_admission(self.admission_id) } != 0 {}
         self.words.destroy()
     }
 }
