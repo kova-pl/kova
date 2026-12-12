@@ -246,15 +246,40 @@ fn gov_record_test(st: CompilerState, source: GovSource, subject: String, todo: 
     variants.push(GovTest { todo: todo, targets: targets })
 }
 
+// cfg_matches accepts four target dimensions. Encode them in a fixed order
+// so repeated annotations, argument order and ':' versus '=' are immaterial.
+fn gov_cfg_suffix(st: CompilerState, records: Vec[i64]) -> String {
+    let mut os = ""
+    let mut arch = ""
+    let mut family = ""
+    let mut width = ""
+    for entry in records {
+        if annotation_name(entry) != "cfg" { continue }
+        let mut pos = ivec_get(entry, 1)
+        while pos + 2 < ivec_get(entry, 2) {
+            let key = token_text(st, pos)
+            let value = gov_token_key(st, pos + 2, pos + 3)
+            if key == "target_os" { os = value }
+            if key == "target_arch" { arch = value }
+            if key == "target_family" { family = value }
+            if key == "pointer_width" { width = value }
+            pos += 4
+        }
+    }
+    if os == "" && arch == "" && family == "" && width == "" { return "" }
+    return f" @cfg({os},{arch},{family},{width})"
+}
+
 fn gov_record_declaration(st: CompilerState, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
-    if fn_decl { let _added = source.revision.functions.insert(subject) }
+    let variant = subject + gov_cfg_suffix(st, records)
+    if fn_decl { let _added = source.revision.functions.insert(variant) }
     for entry in records {
         let annotation = annotation_name(entry)
         if fn_decl && annotation == "test" {
             gov_record_test(st, source, "@test " + subject, test_todo_reason(st, entry) != "", records)
         }
         if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
-            gov_contract_terms(st, source, subject, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
+            gov_contract_terms(st, source, variant, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
         }
     }
 }
@@ -295,9 +320,9 @@ fn gov_collect_declarations(st: CompilerState, source: GovSource, owner: String)
             let subject = (if kind == "fn" { "fn " } else { "type " }) + scope + peek_text(st)
             gov_record_declaration(st, source, subject, kind == "fn", records)
             advance(st)
-            if kind == "trait" { gov_collect_members(st, source, scope, start) }
+            if kind == "trait" { gov_collect_members(st, source, scope + gov_cfg_suffix(st, records), start) }
         } else if consume_kw(st, "impl") {
-            gov_collect_members(st, source, scope, start)
+            gov_collect_members(st, source, scope + gov_cfg_suffix(st, records), start)
         } else if owner == "" && at_kw(st, "test") && peek_kind_at(st, 1) == TOK_STR {
             advance(st)
             let subject = "test " + scope + "\"" + peek_text(st) + "\""

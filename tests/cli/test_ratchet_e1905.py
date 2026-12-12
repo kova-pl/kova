@@ -143,11 +143,26 @@ def check_ratchet(compiler, directory, environment):
     source.write_text(BASE)
     legacy.write_text("fn original_escape() { unsafe {} }\n")
     contract_only.write_text("@ensures(result >= 0)\nfn nonnegative() -> i64 { return 0 }\n")
+    variants = directory / "variants.kova"
+    linux = '@cfg(target_os: "linux", pointer_width: 64)\n'
+    requires = "@requires(x > 0)\n"
+    ensures = "@ensures(result == x)\n"
+    identity = "fn identity(x: i64) -> i64 { return x }\n"
+    other = '@cfg(target_os: "macos")\n' + requires + ensures + identity
+    variants.write_text(linux + ensures + identity + other)
     git("add", ".")
     git("commit", "-qm", "verification baseline")
     base = git("rev-parse", "HEAD")
     explicit = ("--base-ref", base)
     check(*explicit)
+
+    variants.write_text(linux + requires + ensures + identity + other)
+    check(*explicit, expected="@requires on fn identity")
+    variants.write_text(linux + identity + other)
+    check(*explicit, expected="@ensures on fn identity")
+    variants.write_text('@cfg(pointer_width = 64)\n@cfg(target_os = "linux")\n' + ensures + identity + other)
+    check(*explicit)
+    git("checkout", base, "--", variants.name)
 
     moved = directory / "moved.kova"
     declaration = "fn unrestricted(x: i64) -> i64 { return x }"
