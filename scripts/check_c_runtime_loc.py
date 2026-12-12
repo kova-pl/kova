@@ -6,7 +6,8 @@ from pathlib import Path
 
 
 # KOV-1440 removed 629 runtime lines in the first phase and 1,400 in the second.
-DEFAULT_MAX_LINES = 38_015
+# KOV-1441 moved 15 net lines of native Obs transport into Kova.
+DEFAULT_MAX_LINES = 38_000
 
 
 def main():
