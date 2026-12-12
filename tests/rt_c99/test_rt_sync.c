@@ -886,7 +886,11 @@ static keel_vscope_t* make_scope(ScopeTest* test, keel_cancel_state_t* parent, i
 static int nested_scope_leaf(keel_cancel_state_t* cancel, void* arg, int64_t* result) {
     (void)result; ScopeTest* test = arg; CHECK(1528, cancel == keel_cancel_current() && cancel->deadline_ns == test->root.deadline_ns); observe_park(&test->child_parked);
     int64_t out = -1; keel_wait_status_t status = keel_mpmc_chan_recv_wait(test->channel, &out, cancel, 0); observe_park(NULL);
-    CHECK(1534, status == KEEL_SYNC_WAIT_CANCELED && out == -1); keel_completion_signal(&test->child_canceled); WAIT_EVENT(1536, &test->allow_exit, after(5 * second));
+    CHECK(1534, status == KEEL_SYNC_WAIT_CANCELED && out == -1);
+    keel_completion_signal(&test->child_canceled);
+    uint64_t shield = keel_cancel_shield_enter(5 * second);
+    WAIT_EVENT(1536, &test->allow_exit, 0);
+    keel_cancel_shield_leave(shield);
     test_store(&test->child_exited, true);
     return -1; }
 SCOPED_TASK(nested_scope) {
@@ -966,7 +970,12 @@ static void test_canceled_scope_join_error(void) {
 typedef struct { keel_local_sched_t* local; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
 static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t* out) {
     (void)out; ScopeDeadlineTest* child_state = ctx; keel_cancel_subscription_t* sub = keel_cancel_subscribe(cancel, signal_completion, &child_state->canceled);
-    CHECK(1652, sub && wait_for_event(&child_state->canceled, 0) && keel_cancel_is_canceled(cancel)); keel_cancel_unsubscribe(sub); keel_coro_yield();
+    CHECK(1652, sub);
+    uint64_t shield = keel_cancel_shield_enter(5 * second);
+    WAIT_EVENT(1652, &child_state->canceled, 0);
+    keel_cancel_shield_leave(shield);
+    CHECK(1652, keel_cancel_is_canceled(cancel));
+    keel_cancel_unsubscribe(sub); keel_coro_yield();
     CHECK(1656, !child_state->joined); child_state->cleaned = true;
     return 0; }
 static void join_deadline_scope(void* arg) { ScopeDeadlineTest* state = arg;
