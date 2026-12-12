@@ -65,7 +65,8 @@ class VecBytesTests(unittest.TestCase):
 """, "E0712")
 
     def test_unique_elements_cannot_be_copied(self):
-        for access in ("v[0]", "v.index_get(0)", "v.as_slice()[0]"):
+        for access in ("v[0]", "v.index_get(0)", "v.as_slice()[0]",
+                       "v.set(2, Ticket { id: 2 })"):
             with self.subTest(access=access):
                 self.assert_rejected(f"""@unique
 struct Ticket {{ id: i64 }}
