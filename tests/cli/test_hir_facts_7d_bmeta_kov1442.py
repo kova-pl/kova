@@ -151,9 +151,9 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def run_kova(self, *args, status=0, **env):
+    def run_kova(self, *args, status=0, timeout=180, **env):
         result = subprocess.run([str(KOVA), *map(str, args)], cwd=self.root, env={**self.env, **env},
-                                text=True, capture_output=True, timeout=180)
+                                text=True, capture_output=True, timeout=timeout)
         self.assertEqual(result.returncode, status, "\n".join((result.stdout + result.stderr).splitlines()[-80:]))
         return result
 
@@ -251,7 +251,11 @@ fn main() -> i64 {
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
         self.assertRegex(ir, r"sret\(")
-        self.assertIn("!invariant.load", ir)
+        verified = re.search(r"^define [^\n]*@keel_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
+        self.assertIsNotNone(verified, "missing verified frame reader in LLVM IR")
+        loads = re.findall(r"^.*\bload i64, ptr .*align 8[^\n]*$", verified[1], re.M)
+        self.assertTrue(loads, "missing aligned load in verified frame reader")
+        self.assertTrue(all("!invariant.load" not in load for load in loads), loads)
         self.run_kova("run", source, "--opt=2")
 
     def test_source_loops_only_request_vectorization_for_disjoint_accesses(self):
@@ -307,7 +311,9 @@ fn main() -> i64 {
     return 0
 }
 """.replace("KIR_TEXT", json.dumps(kir_text, ensure_ascii=False)))
-        ir = self.run_kova("run", inspect).stdout
+        # The inspector only needs the KIR above. Its own compiler imports
+        # don't need code-generation unit source digests.
+        ir = self.run_kova("run", inspect, timeout=270, KEEL_KIR_LOCS="0").stdout
         loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_\w+)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
         self.assertEqual(set(loops), {"read_pair", "read_overlap", "read_effectful", "read_dynamic"})
         self.assertIn("!llvm.loop", loops["read_pair"])

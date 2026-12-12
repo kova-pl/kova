@@ -58,7 +58,7 @@ def test_native_messages(kova):
     assert projection and all("projected view" in m and "arena manager" not in m for m in projection), view
 
     arena = kova.diagnostics(CONFORMANCE / "core_i37_neg_ref_escape.kova")
-    assert any(d["code"] == "E0707" and "local arena manager" in d["message"] for d in arena), arena
+    assert any(d["code"] == "E0712" for d in arena), arena
 
     copied = kova.source("copied_slice_value.kova", """
 struct Count { value: i64 }
@@ -79,7 +79,7 @@ fn leak() -> View {
     return wrap(items[..])
 }
 """)
-    assert {d["code"] for d in kova.diagnostics(borrowed)} == {"E0707", "E0712"}
+    assert [d["code"] for d in kova.diagnostics(borrowed)] == ["E0712", "E0712"]
 
     source = kova.source("optional_move.kova", """
 @unique

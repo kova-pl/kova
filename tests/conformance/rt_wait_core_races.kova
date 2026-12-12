@@ -1,9 +1,11 @@
 package tests.conformance.rt_wait_core_races
 
 import std.mem.{__alloc_state, __free_state}
+import std.task.{TaskMgr}
+import rt.atomic.{atomic_fetch_add_usize, atomic_load_usize, atomic_store_usize}
 import rt.sched.core.{
     UnifiedSchedCore, UnifiedTaskDesc, SCHED_RUNNABLE, TASK_MODE_STACKFUL,
-    unified_sched_init, unified_sched_poll_next, unified_sched_submit,
+    unified_sched_init, unified_sched_park_wait, unified_sched_poll_next, unified_sched_submit,
 }
 import rt.sync.wait_core.{
     WaitIdentity, WaitSlotCore, WaitSlotData, wait_slot_init, wait_slot_state,
@@ -173,4 +175,43 @@ fn normal_admission_below_queue_capacity() {
     poll_task(core, out, 3)
     poll_task(core, out, 5)
     assert_eq(unified_sched_poll_next(core, out), 0)
+}
+
+@test("cross-thread park accounting does not overwrite the owner queue")
+fn concurrent_park_and_dispatch() {
+    let core = __alloc_state(sizeof[UnifiedSchedCore]())
+    let queue = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let out = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let latch_storage = __alloc_state(sizeof[usize]())
+    defer { __free_state(core); __free_state(queue); __free_state(out); __free_state(latch_storage) }
+    unified_sched_init(core, queue, 1, 0)
+    let latch = builtin.lossy_to[usize](latch_storage)
+    atomic_store_usize(latch, 0, .Relaxed)
+    let manager = TaskMgr.isolated(4, 4)
+    defer manager.destroy()
+    for _worker in 0..4 {
+        manager.spawn(move || {
+            let slot = new_slot()
+            defer { __free_state(slot) }
+            let _arrived = atomic_fetch_add_usize(latch, 1)
+            while atomic_load_usize(latch, .Acquire) != 5 {}
+            for episode in 1..4097 {
+                let id = identity(1, builtin.lossy_to[u64](episode), 0)
+                assert(wait_slot_init(slot, id))
+                assert_eq(unified_sched_park_wait(core, slot, id, 0), WAIT_STATE_PARKED)
+                assert_eq(wait_slot_settle(slot, id, WAIT_STATE_COMPLETED), 1)
+            }
+        }) catch { assert(false) }
+    }
+    while atomic_load_usize(latch, .Acquire) != 4 {}
+    atomic_store_usize(latch, 5, .Release)
+    for issued in 1..16385 {
+        let task = builtin.lossy_to[u64](issued)
+        assert_eq(unified_sched_submit(core, runnable(task, 0)), ADMIT_OK)
+        poll_task(core, out, task)
+    }
+    assert(manager.join(0))
+    let final = unsafe { ptr_load[UnifiedSchedCore](core, 0) }
+    assert_eq(final.parked_total, 16384)
+    assert_eq(final.dispatched_total, 16384)
 }

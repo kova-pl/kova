@@ -283,15 +283,15 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("estimate_static_type_bytes", ann_effects)
 
     def test_opt3_proof_guided_llvm_metadata_invariant_load_and_loop_vectorize(self) -> None:
-        lower_emit = (ROOT / "compiler/llvm_lower_emit.kova").read_text()
+        lower_expr = (ROOT / "compiler/llvm_lower_expr.kova").read_text()
         lower_agg = (ROOT / "compiler/llvm_lower_aggregate.kova").read_text()
         lower_stmt = (ROOT / "compiler/llvm_lower_stmt.kova").read_text()
         kir_verify = (ROOT / "compiler/kir_verify.kova").read_text()
         verified_frame = (ROOT / "std/sys/verified_frame.kova").read_text()
         blocks_src = (ROOT / "std/mem/blocks.kova").read_text()
 
-        self.assertIn("fn lil_load_ext(", lower_emit)
-        self.assertIn("!invariant.load", lower_emit)
+        self.assertIn("!invariant.load", lower_expr)
+        self.assertNotIn("!invariant.load", lower_agg)
         self.assertIn("getelementptr inbounds", lower_agg)
         self.assertIn("PTR_LOAD_VERIFIED_INVARIANT", kir_verify)
         self.assertIn("PTR_STORE_VERIFIED", kir_verify)
