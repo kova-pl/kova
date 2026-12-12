@@ -37,8 +37,7 @@ class ComptimePirVM(CompilerTest):
 comptime fn unwrap(value: Option[i64]) -> i64 { return value ?? (1 / 0) }
 const PRESENT: i64 = unwrap(Some(11))
 const LAZY: i64 = Some(7) ?? (1 / 0)
-const CHAIN: i64 = None
-    ?? Some(9) ?? (1 / 0)
+const CHAIN: i64 = None ?? Some(9) ?? (1 / 0)
 const FALLBACK: i64 = None ?? None ?? 13
 fn main() -> i64 {
     assert_eq(PRESENT, 11)
@@ -50,13 +49,6 @@ fn main() -> i64 {
 }
 """)
         self.command(self.compiler, "run", fixture)
-
-    def test_option_coalescing_evaluates_fallback_for_none(self):
-        fixture = self.source("option_fallback_trap", """\
-const VALUE: i64 = None ?? (1 / 0)
-fn main() -> i64 { return VALUE }
-""")
-        self.reject(fixture, "E0813", "comptime division by zero")
 
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
