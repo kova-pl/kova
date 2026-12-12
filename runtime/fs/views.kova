@@ -1,0 +1,424 @@
+package rt.fs.views
+
+pub const OK: i32 = 0
+pub const CLOSED: i32 = 2
+pub const LIMIT: i32 = 3
+pub const DENIED: i32 = 5
+pub const MISSING: i32 = 6
+pub const READ_ONLY: i32 = 7
+pub const INVALID: i32 = 8
+pub const BUSY: i32 = 9
+pub const OTHER: i32 = 10
+
+pub const FS_READ: u64 = 1
+pub const FS_WRITE: u64 = 2
+
+@repr(.c)
+pub struct PathView {
+    pub address: usize,
+    pub size: usize,
+}
+
+pub type Read = extern "C" fn(usize, PathView, usize, usize, usize) -> i32
+pub type Write = extern "C" fn(usize, bool, PathView, usize, usize) -> i32
+pub type Remove = extern "C" fn(usize, bool, PathView) -> i32
+
+@repr(.c)
+pub struct Fs {
+    pub context: usize,
+    pub read_only: bool,
+    pub read: usize,
+    pub write: usize,
+    pub remove: usize,
+}
+
+pub extern "C" fn malloc(size: usize) -> usize
+pub extern "C" fn calloc(count: usize, size: usize) -> usize
+pub extern "C" fn realloc(address: usize, size: usize) -> usize
+pub extern "C" fn free(address: usize)
+pub extern "C" fn memcpy(dst: usize, src: usize, size: usize) -> usize
+pub extern "C" fn memset(dst: usize, fill: i32, size: usize) -> usize
+pub extern "C" fn memchr(src: usize, byte: i32, size: usize) -> usize
+pub extern "C" fn memcmp(a: usize, b: usize, size: usize) -> i32
+pub extern "C" fn strlen(address: usize) -> usize
+pub extern "C" fn strcmp(a: usize, b: usize) -> i32
+
+extern "C" fn keel_utf8_validate(data: usize, size: usize) -> bool
+extern "C" fn keel_sim_storage_read_page(storage: usize, file: i32, page: usize, out: usize) -> bool
+extern "C" fn keel_sim_storage_create(storage: usize, name: usize) -> i32
+extern "C" fn keel_sim_storage_write_page(storage: usize, file: i32, page: usize, data: usize) -> bool
+extern "C" fn keel_sim_storage_fsync_file(storage: usize, file: i32)
+extern "C" fn keel_sim_storage_fsync_dir(storage: usize)
+pub extern "C" fn keel_cap_require(bit: u64) -> bool
+
+pub fn load[T](address: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](address) }
+}
+
+pub fn store[T](address: usize, value: T) {
+    unsafe {
+        let target = ptr.from_addr[*mut T](address)
+        *target = value
+    }
+}
+
+// The ABI type checker accepts scalar fields in returned C aggregates.
+@no_suspend
+extern "C" fn keel_pal_fs_callback_slot() -> usize
+
+fn encode[T](callback: T) -> usize {
+    let address = unsafe { keel_pal_fs_callback_slot() }
+    store[T](address, callback)
+    return load[usize](address)
+}
+
+fn decode[T](bits: usize) -> T {
+    let address = unsafe { keel_pal_fs_callback_slot() }
+    store[usize](address, bits)
+    return load[T](address)
+}
+
+pub fn fs_view(ctx: usize, read_only: bool, read: Read, write: Write, remove: Remove) -> Fs {
+    return Fs { context: ctx, read_only: read_only, read: encode[Read](read),
+        write: encode[Write](write), remove: encode[Remove](remove) }
+}
+
+@io
+pub fn c_path(address: usize) -> PathView {
+    return PathView { address: address, size: if address == 0 { 0 } else { unsafe { strlen(address) } } }
+}
+
+pub fn traversal(path: PathView) -> bool {
+    if path.address == 0 || path.size == 0 { return false }
+    if load[u8](path.address) == 47 { return true }
+    let mut start: usize = 0
+    while start < path.size {
+        let mut end = start
+        while end < path.size && load[u8](path.address + end) != 47 { end += 1 }
+        if end - start == 2 && load[u8](path.address + start) == 46 && load[u8](path.address + start + 1) == 46 {
+            return true
+        }
+        start = end + 1
+    }
+    return false
+}
+
+@io
+pub fn validate(path: PathView) -> i32 {
+    if path.address == 0 || path.size == 0 { return INVALID }
+    if unsafe { memchr(path.address, 0, path.size) != 0 || !keel_utf8_validate(path.address, path.size) } {
+        return INVALID
+    }
+    return if traversal(path) { DENIED } else { OK }
+}
+
+@io
+pub fn validate_read(path: PathView) -> i32 {
+    return if unsafe { keel_cap_require(FS_READ) } { validate(path) } else { DENIED }
+}
+
+@io
+pub fn validate_write(path: PathView, read_only: bool) -> i32 {
+    if read_only { return READ_ONLY }
+    return if unsafe { keel_cap_require(FS_WRITE) } { validate(path) } else { DENIED }
+}
+
+pub fn reject_write(_ctx: usize, _ro: bool, _path: PathView, _data: usize, _size: usize) -> i32 {
+    return READ_ONLY
+}
+
+pub fn reject_remove(_ctx: usize, _ro: bool, _path: PathView) -> i32 { return READ_ONLY }
+
+pub fn narrow(fs: Fs) -> Fs {
+    let write: Write = |ctx: usize, ro: bool, path: PathView, data: usize, size: usize| {
+        reject_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, ro: bool, path: PathView| { reject_remove(ctx, ro, path) }
+    return Fs { context: fs.context, read_only: true, read: fs.read, write: encode[Write](write), remove: encode[Remove](remove) }
+}
+
+fn matches(path: PathView, name: usize) -> bool {
+    return unsafe { strlen(name) == path.size && memcmp(name, path.address, path.size) == 0 }
+}
+
+fn read_bytes(data: usize, size: usize, out: usize, capacity: usize, out_size: usize) -> i32 {
+    if size > capacity { return LIMIT }
+    if size != 0 && out != 0 { unsafe { let _ = memcpy(out, data, size) } }
+    if out_size != 0 { store[usize](out_size, size) }
+    return OK
+}
+
+@repr(.c)
+struct MemEntry {
+    name: [64]u8,
+    data: usize,
+    len: usize,
+    used: bool,
+}
+
+const MEM_FILES: usize = 32
+
+@io
+pub fn mem_init(fs: usize) {
+    unsafe { let _ = memset(fs, 0, MEM_FILES * builtin.lossy_to[usize](sizeof[MemEntry]())) }
+}
+
+@io
+pub fn mem_destroy(fs: usize) {
+    for i in 0..32 {
+        let address = fs + builtin.lossy_to[usize](i) * builtin.lossy_to[usize](sizeof[MemEntry]())
+        let mut entry = load[MemEntry](address)
+        unsafe { free(entry.data) }
+        entry.data = 0
+        entry.used = false
+        store[MemEntry](address, entry)
+    }
+}
+
+fn mem_find(fs: usize, path: PathView, create: bool) -> usize {
+    let mut vacant: usize = 0
+    for i in 0..32 {
+        let address = fs + builtin.lossy_to[usize](i) * builtin.lossy_to[usize](sizeof[MemEntry]())
+        let entry = load[MemEntry](address)
+        if entry.used {
+            if matches(path, address) { return address }
+        } else if vacant == 0 {
+            vacant = address
+        }
+    }
+    return if create { vacant } else { 0 }
+}
+
+fn mem_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+    let status = validate_read(path)
+    if status != OK { return status }
+    let address = mem_find(fs, path, false)
+    if address == 0 { return MISSING }
+    let entry = load[MemEntry](address)
+    return read_bytes(entry.data, entry.len, out, capacity, out_size)
+}
+
+fn mem_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
+    let status = validate_write(path, ro)
+    if status != OK { return status }
+    if path.size >= 64 { return INVALID }
+    let address = mem_find(fs, path, true)
+    if address == 0 { return OTHER }
+    let mut entry = load[MemEntry](address)
+    let copy = if size > 0 { unsafe { malloc(size) } } else { 0 }
+    if size > 0 && copy == 0 { return OTHER }
+    unsafe {
+        if size > 0 { let _ = memcpy(copy, data, size) }
+        free(entry.data)
+    }
+    entry.data = copy
+    entry.len = size
+    entry.used = true
+    store[MemEntry](address, entry)
+    unsafe { let _ = memcpy(address, path.address, path.size) }
+    store[u8](address + path.size, 0)
+    return OK
+}
+
+fn mem_remove(fs: usize, ro: bool, path: PathView) -> i32 {
+    let status = validate_write(path, ro)
+    if status != OK { return status }
+    let address = mem_find(fs, path, false)
+    if address == 0 { return MISSING }
+    let mut entry = load[MemEntry](address)
+    unsafe { free(entry.data) }
+    entry.data = 0
+    entry.used = false
+    store[MemEntry](address, entry)
+    return OK
+}
+
+pub fn mem_view(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, path: PathView, out: usize, capacity: usize, size: usize| {
+        mem_read(ctx, path, out, capacity, size)
+    }
+    let write: Write = |ctx: usize, ro: bool, path: PathView, data: usize, size: usize| {
+        mem_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, ro: bool, path: PathView| { mem_remove(ctx, ro, path) }
+    return fs_view(fs, false, read, write, remove)
+}
+
+@repr(.c)
+struct EmbeddedFile {
+    name: usize,
+    data: usize,
+    size: usize,
+}
+
+@repr(.c)
+struct EmbeddedFiles {
+    entries: usize,
+    count: usize,
+}
+
+fn embed_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+    let status = validate_read(path)
+    if status != OK { return status }
+    let list = load[EmbeddedFiles](fs)
+    let mut i: usize = 0
+    while i < list.count {
+        let entry = load[EmbeddedFile](list.entries + i * builtin.lossy_to[usize](sizeof[EmbeddedFile]()))
+        if matches(path, entry.name) { return read_bytes(entry.data, entry.size, out, capacity, out_size) }
+        i += 1
+    }
+    return MISSING
+}
+
+pub fn embed_view(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, path: PathView, out: usize, capacity: usize, size: usize| {
+        embed_read(ctx, path, out, capacity, size)
+    }
+    let write: Write = |ctx: usize, ro: bool, path: PathView, data: usize, size: usize| {
+        reject_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, ro: bool, path: PathView| { reject_remove(ctx, ro, path) }
+    return fs_view(fs, true, read, write, remove)
+}
+
+// Mirrors the byte-only prefix and page arrays of keel_sim_file_t.
+const SIM_NAME: usize = 32
+const SIM_PAGE: usize = 4096
+const SIM_ENTRY: usize = 32 + 2 + 2 * 16 * 4096 + 16
+
+fn sim_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+    let status = validate_read(path)
+    if status != OK { return status }
+    if path.size >= SIM_NAME { return INVALID }
+    let storage = load[usize](fs)
+    let count = load[usize](storage + SIM_ENTRY * 16)
+    let mut i: usize = 0
+    while i < count {
+        let entry = storage + i * SIM_ENTRY
+        if (load[bool](entry + SIM_NAME) || load[bool](entry + SIM_NAME + 1)) && matches(path, entry) {
+            let page = unsafe { malloc(SIM_PAGE) }
+            if page == 0 { return OTHER }
+            defer unsafe { free(page) }
+            unsafe { let _ = keel_sim_storage_read_page(storage, builtin.lossy_to[i32](i), 0, page) }
+            let size = if capacity < SIM_PAGE { capacity } else { SIM_PAGE }
+            return read_bytes(page, size, out, capacity, out_size)
+        }
+        i += 1
+    }
+    return MISSING
+}
+
+fn sim_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
+    let status = validate_write(path, ro)
+    if status != OK { return status }
+    if path.size >= SIM_NAME || size > SIM_PAGE { return INVALID }
+    let buffer = unsafe { calloc(1, SIM_NAME + SIM_PAGE) }
+    if buffer == 0 { return OTHER }
+    defer unsafe { free(buffer) }
+    let storage = load[usize](fs)
+    unsafe {
+        let _ = memcpy(buffer, path.address, path.size)
+        let file = keel_sim_storage_create(storage, buffer)
+        if file < 0 { return OTHER }
+        if size > 0 { let _ = memcpy(buffer + SIM_NAME, data, size) }
+        let _ = keel_sim_storage_write_page(storage, file, 0, buffer + SIM_NAME)
+        keel_sim_storage_fsync_file(storage, file)
+        keel_sim_storage_fsync_dir(storage)
+    }
+    return OK
+}
+
+pub fn sim_view(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, path: PathView, out: usize, capacity: usize, size: usize| {
+        sim_read(ctx, path, out, capacity, size)
+    }
+    let write: Write = |ctx: usize, ro: bool, path: PathView, data: usize, size: usize| {
+        sim_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |_ctx: usize, ro: bool, path: PathView| { validate_write(path, ro) }
+    return fs_view(fs, false, read, write, remove)
+}
+
+@repr(.c)
+struct MountEntry {
+    prefix: [32]u8,
+    target: Fs,
+}
+
+const MOUNT_MAX: usize = 8
+
+fn mount_entry(router: usize, index: usize) -> usize {
+    return router + index * builtin.lossy_to[usize](sizeof[MountEntry]())
+}
+
+@io
+pub fn mount_init(router: usize) {
+    unsafe { let _ = memset(router, 0, MOUNT_MAX * builtin.lossy_to[usize](sizeof[MountEntry]()) + builtin.lossy_to[usize](sizeof[usize]())) }
+}
+
+@io
+pub fn mount_add(router: usize, prefix: usize, target: Fs) -> bool {
+    if router == 0 || prefix == 0 { return false }
+    let count_at = mount_entry(router, MOUNT_MAX)
+    let count = load[usize](count_at)
+    if count >= MOUNT_MAX { return false }
+    let entry = mount_entry(router, count)
+    let size = unsafe { strlen(prefix) }
+    let copy = if size < 31 { size } else { 31 }
+    unsafe { let _ = memcpy(entry, prefix, copy) }
+    store[u8](entry + copy, 0)
+    store[Fs](entry + 32, target)
+    store[usize](count_at, count + 1)
+    return true
+}
+
+fn resolve(router: usize, path: PathView) -> usize {
+    let count = load[usize](mount_entry(router, MOUNT_MAX))
+    let mut i: usize = 0
+    while i < count {
+        let entry = mount_entry(router, i)
+        let size = unsafe { strlen(entry) }
+        if path.size > size && load[u8](path.address + size) == 47 &&
+            unsafe { memcmp(path.address, entry, size) == 0 } {
+            return entry
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn relative(path: PathView, entry: usize) -> PathView {
+    let skip = unsafe { strlen(entry) } + 1
+    return PathView { address: path.address + skip, size: path.size - skip }
+}
+
+pub fn mount_view(router: usize) -> Fs {
+    let read: Read = |ctx: usize, path: PathView, out: usize, capacity: usize, size: usize| {
+        let status = validate_read(path)
+        if status != OK { return status }
+        let entry = resolve(ctx, path)
+        if entry == 0 { return MISSING }
+        let target = load[Fs](entry + 32)
+        let callback = decode[Read](target.read)
+        return unsafe { callback(target.context, relative(path, entry), out, capacity, size) }
+    }
+    let write: Write = |ctx: usize, ro: bool, path: PathView, data: usize, size: usize| {
+        let status = validate_write(path, ro)
+        if status != OK { return status }
+        let entry = resolve(ctx, path)
+        if entry == 0 { return MISSING }
+        let target = load[Fs](entry + 32)
+        let callback = decode[Write](target.write)
+        return unsafe { callback(target.context, target.read_only, relative(path, entry), data, size) }
+    }
+    let remove: Remove = |ctx: usize, ro: bool, path: PathView| {
+        let status = validate_write(path, ro)
+        if status != OK { return status }
+        let entry = resolve(ctx, path)
+        if entry == 0 { return MISSING }
+        let target = load[Fs](entry + 32)
+        let callback = decode[Remove](target.remove)
+        return unsafe { callback(target.context, target.read_only, relative(path, entry)) }
+    }
+    return fs_view(router, false, read, write, remove)
+}
