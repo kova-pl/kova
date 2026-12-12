@@ -325,6 +325,7 @@ fn main() {
 }
 """)
         kir = self.directory / "typed_error_scope.kir"
+        self.command(self.compiler, "check", source)
         self.command(self.compiler, "build", source, "-o", self.directory / "typed_error_scope",
                      f"--emit-kir={kir}")
         forms = kir.read_text()
