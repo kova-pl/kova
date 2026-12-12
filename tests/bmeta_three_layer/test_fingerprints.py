@@ -51,6 +51,75 @@ class Fingerprints(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)["summary"]
 
+    def test_c_abi_rejects_implicit_layout_and_buffer_conversions(self):
+        cases = [
+            ('struct S { n: i32 }\nextern "C" fn take(v: S)', "@repr(.c)"),
+            ('@repr(.transparent)\nstruct S { n: i32 }\nextern "C" fn take(v: S)', "@repr(.c)"),
+            ('@repr(.c)\nstruct S { text: String }\nextern "C" fn take(v: S)', "E0226"),
+            ('extern "C" fn take(v: []u8)', ".as_ptr() and .len()"),
+            ('extern "C" fn take(p: *const u8, n: i64)\n'
+             'fn bad(v: []u8) { unsafe { take(v, v.len()) } }', ".as_ptr() and .len()"),
+            ('@export\nfn bad(mut v: i64) { v += 1 }', "E0817"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "invalid.kova")
+            for program, diagnostic in cases:
+                with self.subTest(program=program):
+                    source.write_text(program + "\n")
+                    result = subprocess.run([COMPILER, "check", source], timeout=240,
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(diagnostic, result.stderr)
+
+    def test_c_layout_and_slice_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            c = Path(directory, "probe.c")
+            obj = c.with_suffix(".obj" if os.name == "nt" else ".o")
+            c.write_text("""#include <stdint.h>
+#include <stddef.h>
+typedef struct { uint8_t tag; int32_t n; uint16_t tail; } Packet;
+_Static_assert(sizeof(Packet) == 12 && _Alignof(Packet) == 4, "Packet ABI");
+_Static_assert(offsetof(Packet, n) == 4 && offsetof(Packet, tail) == 8, "padding");
+Packet exchange_packet(Packet p) {
+    p.n += p.tag + p.tail;
+    return p;
+}
+int64_t inspect_bytes(const uint8_t *p, int64_t n) {
+    if (n == 0) return 0;
+    return n == 3 && p[0] == 7 && p[1] == 0 && p[2] == 9;
+}
+""")
+            command = (["cl", "/nologo", "/std:c11", "/Zl", "/c", c, f"/Fo{obj}"] if os.name == "nt"
+                       else ["cc", "-std=c11", "-c", c, "-o", obj])
+            subprocess.run(command, cwd=directory, check=True, timeout=240)
+            source = c.with_suffix(".kova")
+            source.write_text("""@repr(.c)
+struct Packet { tag: u8, n: i32, tail: u16 }
+extern "C" fn exchange_packet(p: Packet) -> Packet
+extern "C" fn inspect_bytes(p: *const u8, n: i64) -> i64
+fn inspect(v: []u8) -> i64 {
+    unsafe { inspect_bytes(v.as_ptr(), v.len()) }
+}
+fn main() -> i64 {
+    assert_eq(sizeof[Packet](), 12)
+    let p = Packet { tag: 3, n: 30, tail: 9 }
+    let q = unsafe { exchange_packet(p) }
+    assert(q.tag == 3 && q.n == 42 && q.tail == 9)
+    let data: [3]u8 = [7, 0, 9]
+    assert_eq(inspect(data[..]), 1)
+    let empty: []u8 = []
+    assert_eq(inspect(empty), 0)
+    return 0
+}
+""")
+            for opt, units in (("-O0", "1"), ("-O3", "2")):
+                with self.subTest(opt=opt, units=units):
+                    result = subprocess.run([COMPILER, "run", source, opt, f"--link-lib={obj}"],
+                                            env={**os.environ, "KEEL_CGU_COUNT": units, "KEEL_CGU_JOBS": "2",
+                                                 "KEEL_FRONTEND_CACHE": "0", "KEEL_NOOP_FASTPATH": "0"},
+                                            capture_output=True, text=True, timeout=240)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_mut_entry_borrows_one_pointer_per_place(self):
         program = """package sample
 pub fn add(mut left: i64, mut right: i64, delta: i64) {
