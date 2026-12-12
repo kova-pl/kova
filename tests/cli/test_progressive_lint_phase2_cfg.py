@@ -397,6 +397,28 @@ class ProgressiveLintPhase2Tests(CliTest):
         self.assertIn("let fallback = recursive()", path.read_text())
         self.findings(self.lint(path, "--ai-hints"), "W1104", "shared", "diverging")
 
+    def test_eager_fallback_fix_rejects_aspect_wrappers(self):
+        path = self.source("""
+            fn hook() {}
+            @pure comptime fn factory() -> ComptimeClosure { return static_closure(hook) }
+            @aspect(factory())
+            @pure fn decorated() -> i64 { return 42 }
+            @pure fn plain() -> i64 { return 42 }
+            pub fn wrapped(value: Option[i64]) -> i64 {
+                let fallback = decorated()
+                return value ?? fallback
+            }
+            pub fn unwrapped(value: Option[i64]) -> i64 {
+                let fallback = plain()
+                return value ?? fallback
+            }
+        """)
+        findings = self.findings(self.lint(path, "--ai-hints"), "W1104", "wrapped", "unwrapped")
+        self.assertEqual([item["symbol"] for item in findings if item["fixable"]], ["unwrapped"])
+        self.lint(path, "--ai-hints", "--fix")
+        self.assertIn("let fallback = decorated()", path.read_text())
+        self.assertIn("return value ?? plain()", path.read_text())
+
     def test_placeholder_assert_uses_the_resolved_builtin(self):
         path = self.source("""
             fn assert(value: bool) -> bool { return value }
