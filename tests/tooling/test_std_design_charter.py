@@ -47,55 +47,37 @@ class CharterTests(unittest.TestCase):
                 self.assertCountEqual(names.split(", "), expected[tier])
 
     def test_container_audit(self):
-        # Source file, reserve parameter, insertion method and result payload.
+        # Source file, insertion method and result payload.
         cases = {
-            "Vec": ("vec", "additional", "try_push", "CapacityRejected[T]"),
-            "Bytes": ("bytes", "additional", "push_byte", "BytesErr"),
-            "HashMap": ("map", "additional", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
-            "IndexMap": ("inline_vec/index_map", None, "insert", "Option[V]"),
-            "Deque": ("deque_heap", "additional", "push_back_reserved", "CapacityRejected[T]"),
-            "SlotMap": ("slotmap", "additional", "insert_reserved", "CapacityRejected[T]"),
-            "PriorityQueue": ("priority", "additional", "push_reserved", "CapacityRejected[PriorityItem[T]]"),
-            "ArrayVec": ("inline_vec/array_vec", None, "push", "CapacityRejected[T]"),
-            "SmallVec": ("inline_vec/small_vec", "additional", "push_reserved", "CapacityRejected[T]"),
-            "RingBuf": ("ring_buf/ring_buf", None, "push", "CapacityRejected[T]"),
+            "Vec": ("vec", "try_push", "CapacityRejected[T]"),
+            "Bytes": ("bytes", "push_byte", "BytesErr"),
+            "HashMap": ("map", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
+            "IndexMap": ("inline_vec/index_map", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
+            "Deque": ("deque_heap", "push_back_reserved", "CapacityRejected[T]"),
+            "SlotMap": ("slotmap", "insert_reserved", "CapacityRejected[T]"),
+            "PriorityQueue": ("priority", "push_reserved", "CapacityRejected[PriorityItem[T]]"),
+            "ArrayVec": ("inline_vec/array_vec", "push", "CapacityRejected[T]"),
+            "SmallVec": ("inline_vec/small_vec", "push_reserved", "CapacityRejected[T]"),
+            "RingBuf": ("ring_buf/ring_buf", "push", "CapacityRejected[T]"),
         }
         rows = table("Container")
         self.assertCountEqual([row[0] for row in rows], cases.keys())
-        for name, capacity, ownership, cleanup in rows:
+        for name, _, ownership, _ in rows:
             with self.subTest(container=name):
-                path, parameter, method, payload = cases[name]
+                path, method, payload = cases[name]
                 package = "bytes" if name == "Bytes" else "collections"
                 source = (ROOT / "std" / package / (path + ".kova")).read_text()
-                # Exclude adjacent implementations (e.g. VecDeque and BinaryHeap).
                 impl = re.search(rf"^impl(?:\[[^\n]*?\])? {name}\b.*?^}}", source, re.M | re.S)
                 self.assertIsNotNone(impl)
                 methods = dict(re.findall(r"^    pub fn (\w+)\(([^\n{]+)", impl.group(), re.M))
                 self.assertIn(payload, methods[method])
-                self.assertIn(method, ownership)
-                if name in {"Vec", "Bytes"}:
-                    # The frozen table describes B0. W-04 runs the actual capacity
-                    # and rejection scenarios in tests.cli.test_vec_bytes_unique.
-                    self.assertRegex(source, rf"@unique\s+pub struct {name}\b")
-                    self.assertTrue(methods["destroy"].startswith("move self)"))
-                    self.assertNotIn("release", methods)
-                    for verb, argument in (("reserve", "additional"), ("reserve_total", "capacity")):
-                        signature = f"mut self, {argument}: usize) -> "
-                        self.assertTrue(methods[verb].startswith(signature + "void"))
-                        self.assertTrue(methods["try_" + verb].startswith(signature + "Result[void,"))
-                    continue
-                if parameter is None:
-                    self.assertNotIn("reserve", methods)
-                    self.assertEqual(capacity, "absent")
-                else:
-                    self.assertIn(parameter + ": i64)", methods["reserve"])
-                    result = methods["reserve"].split(" -> ")[1].split("[")[0].strip()
-                    self.assertEqual(capacity, f"{parameter} delta, {result}")
-                receivers = [methods[key].split(")")[0] if key in methods else "absent"
-                             for key in ("destroy", "release")]
-                if name in {"SlotMap", "PriorityQueue"}:
-                    # B0 recorded shared handles. Both now contain affine vectors.
-                    self.assertEqual(cleanup, "self / self")
-                    self.assertEqual(receivers, ["move self", "move self"])
-                else:
-                    self.assertEqual(cleanup, " / ".join(receivers))
+                self.assertIn(method.split("_reserved")[0], ownership)
+                self.assertRegex(source, rf"@unique\s+pub struct {name}\b")
+                self.assertTrue(methods["new"].startswith(")"))
+                self.assertTrue(methods["destroy"].startswith("move self)"))
+                self.assertNotIn("release", methods)
+                self.assertNotIn("dispose", methods)
+                for verb, argument in (("reserve", "additional"), ("reserve_total", "capacity")):
+                    signature = f"mut self, {argument}: usize) -> "
+                    self.assertTrue(methods[verb].startswith(signature + "void"))
+                    self.assertTrue(methods["try_" + verb].startswith(signature + "Result[void,"))
