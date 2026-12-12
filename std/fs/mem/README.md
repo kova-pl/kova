@@ -13,7 +13,7 @@ issuer, so stale file and directory tokens remain invalid.
 ```keel
 import std.fs.mem.{MemFs}
 
-let fs = try MemFs.create(1)
+let mut fs = try MemFs.new(1)
 defer fs.destroy()
 ```
 
@@ -80,7 +80,7 @@ import std.fs.mem.{MemFs}
 import std.path.components.{PathView}
 
 fn write_config() -> Result[void, FsError] {
-    let fs = try MemFs.create(1)
+    let mut fs = try MemFs.new(1)
     defer fs.destroy()
     try fs.create_dir(PathView.posix("config"))
     let file = try fs.open(
@@ -89,11 +89,11 @@ fn write_config() -> Result[void, FsError] {
     )
     defer fs.close_file(file) catch |_| {}
     let data = match ByteBuffer.from_str("mode = \"safe\"\n") {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => { return Err(FsError.Io) },
     }
     defer data.destroy()
-    let _ = try fs.write_at(file, 0, data)
+    let _ = try fs.write_at(file, 0, data.as_slice())
     return Ok(void)
 }
 ```

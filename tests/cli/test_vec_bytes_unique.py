@@ -34,6 +34,10 @@ class VecBytesTests(unittest.TestCase):
         run = self.compile("run", "tests/fixtures/native_byte_counts.kova")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_memfs_read_returns_independent_bytes(self):
+        run = self.compile("run", "tests/fixtures/memfs_byte_copy.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_mutation_and_consumption_are_checked(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
             path = Path(directory) / "owner.kova"
