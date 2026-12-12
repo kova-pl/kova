@@ -671,9 +671,8 @@ fn main() -> void {
         )
         _, opened, changed, _ = lsp_responses(self.check("lsp", input=session))
         self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
-        errors = {d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1}
-        self.assertIn("E0920", errors)
-        self.assertLessEqual(errors, {"E0920", "E0925"})
+        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1],
+                         ["E0925"])
 
     def test_optimization_options(self):
         source = self.write("optimization.kova", """fn square(n: i64) -> i64 { return n * n }
@@ -737,11 +736,9 @@ pub struct Outer {
     title: String
     ptr: *mut void
 }
-@repr(.c)
-@repr(align: 16)
+@repr(.c, align: 16)
 pub struct Inner { value: f64; enabled: bool }
-@repr(.c)
-@repr(align: 2)
+@repr(.c, align: 2)
 pub struct Natural { value: f64 }
 @export("read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
