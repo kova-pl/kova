@@ -3019,6 +3019,7 @@ foreach(_suite IN ITEMS
     tls_sanitizers_freestanding_kov1433
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
+    lsp_semantic_tokens_positions
     pir_scc_e0912_and_sema_json
     llvm_zero_ll_bootstrap)
     add_test(NAME kova_${_suite}

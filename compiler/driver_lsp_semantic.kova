@@ -934,11 +934,91 @@ fn lsp_token_type(kind: String, method: bool) -> i64 {
     return 8
 }
 
+fn lsp_semantic_advance(source: String, start: i64, end: i64, line: i64, character: i64) -> (i64, i64) {
+    let mut at = start
+    let mut row = line
+    let mut column = character
+    while at < end {
+        let ch = byte_at(source, at)
+        if ch == 10 {
+            row += 1
+            column = 0
+            at += 1
+        } else {
+            let width = lsp_utf8_width(ch)
+            column += if width == 4 { 2 } else { 1 }
+            at += if width < end - at { width } else { end - at }
+        }
+    }
+    return (row, column)
+}
+
+struct LspTokenInterval { start: i64, end: i64, priority: i64 }
+
+fn lsp_token_heap_push(heap: Vec[LspTokenInterval], item: LspTokenInterval) {
+    heap.push(item)
+    let mut index = heap.len() - 1
+    while index > 0 {
+        let parent = (index - 1) / 2
+        let previous = heap.index_get(parent)
+        if previous.priority <= item.priority { break }
+        let _moved = heap.set(index, previous)
+        index = parent
+    }
+    let _placed = heap.set(index, item)
+}
+
+fn lsp_token_heap_pop(heap: Vec[LspTokenInterval]) {
+    let Some(last) = heap.pop() else { return }
+    if heap.len() == 0 { return }
+    let mut index = 0
+    while 2 * index + 1 < heap.len() {
+        let mut child = 2 * index + 1
+        if child + 1 < heap.len() && heap.index_get(child + 1).priority < heap.index_get(child).priority {
+            child += 1
+        }
+        let next = heap.index_get(child)
+        if last.priority <= next.priority { break }
+        let _moved = heap.set(index, next)
+        index = child
+    }
+    let _placed = heap.set(index, last)
+}
+
+fn lsp_token_symbol_key(path: String, offset: i64) -> String {
+    return i64_text(byte_len(path)) + ":" + path + ":" + i64_text(offset)
+}
+
 fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> String {
     let pieces = fmt_scan(source).pieces
     let output = svec_new()
+    let intervals = Vec[LspTokenInterval].new(); defer intervals.destroy()
+    let heap = Vec[LspTokenInterval].new(); defer heap.destroy()
+    let targets = HashMap[String, i64].new(); defer targets.destroy()
+    let references = semantic.references.len()
+    for i in 0..references {
+        let reference = semantic.references.index_get(i)
+        if reference.file == path && reference.length > 0 {
+            intervals.push(LspTokenInterval { start: reference.offset, end: reference.offset + reference.length, priority: i })
+        }
+    }
+    for i in 0..semantic.symbols.len() {
+        let symbol = semantic.symbols.index_get(i)
+        if symbol.file == path && symbol.length > 0 {
+            intervals.push(LspTokenInterval { start: symbol.offset, end: symbol.offset + symbol.length, priority: references + i })
+        }
+        if symbol.kind != "impl" {
+            let key = lsp_token_symbol_key(symbol.file, symbol.offset)
+            if !targets.contains(key) { let _previous = targets.insert(key, i) }
+        }
+    }
+    intervals.sort_by(|left: LspTokenInterval, right: LspTokenInterval| { return left.start < right.start })
+    let mut next_interval = 0
     let mut line = 0
     let mut character = 0
+    let mut cursor = 0
+    let mut cursor_line = 0
+    let mut cursor_character = 0
     for i in 0..ivec_len(pieces.kinds) {
         let kind = ivec_get(pieces.kinds, i)
         let offset = ivec_get(pieces.offsets, i)
@@ -946,9 +1026,18 @@ fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> S
         let mut token = -1
         let mut flags = 0
         if kind == TOK_IDENT {
-            if let Some(hit) = lsp_occurrence(semantic, path, offset) {
+            while next_interval < intervals.len() && intervals.index_get(next_interval).start <= offset {
+                lsp_token_heap_push(heap, intervals.index_get(next_interval))
+                next_interval += 1
+            }
+            while heap.len() > 0 && heap.index_get(0).end <= offset { lsp_token_heap_pop(heap) }
+            if heap.len() > 0 {
+                let priority = heap.index_get(0).priority
+                let hit = if priority < references { semantic.references.index_get(priority) }
+                    else { lsp_target_reference(semantic.symbols.index_get(priority - references)) }
                 if hit.offset == offset {
-                    if let Some(symbol) = lsp_target_symbol(semantic, hit) {
+                    if let Some(index) = targets.get(lsp_token_symbol_key(hit.target_file, hit.target_offset)) {
+                        let symbol = semantic.symbols.index_get(index)
                         token = lsp_token_type(symbol.kind, symbol.owner != "")
                         if symbol.file == path && symbol.offset == offset { flags = 1 }
                     } else { token = lsp_token_type(hit.target_kind, false) }
@@ -962,8 +1051,11 @@ fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> S
         else if kind >= TOK_KW_PACKAGE { token = 10 }
         else if fmt_is_operator(kind) { token = 14 }
         if token < 0 || width < 1 { continue }
-        let pos = lsp_position(source, offset)
-        let finish = lsp_position(source, offset + width)
+        let (start_line, start_character) = lsp_semantic_advance(source, cursor, offset, cursor_line, cursor_character)
+        let pos = LspPosition { line: start_line, character: start_character }
+        let (end_line, end_character) = lsp_semantic_advance(source, offset, offset + width, start_line, start_character)
+        let finish = LspPosition { line: end_line, character: end_character }
+        cursor = offset + width; cursor_line = end_line; cursor_character = end_character
         let size = if finish.line == pos.line { finish.character - pos.character }
             else { lsp_utf16_units(source, offset, lsp_first_line_length(source, offset, width)) }
         if size == 0 { continue }
