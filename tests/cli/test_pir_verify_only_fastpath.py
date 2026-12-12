@@ -91,8 +91,67 @@ fn main() -> i64 {
 }
 """
 
+OVERSIZED_DRIVER = r"""
+package pir_oversized_fixture
+
+import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
+import stage1.llvm_kir_parse.{lkp_free_module, lkp_parse_kir}
+import stage1.pir.lkp_to_pir.{PirBuildMode, lkp_pir_build_source_with_mode, lkp_to_pir_lowered}
+import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES, pir_body_size}
+import stage1.pir.pir_model.{PirError}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+import std.collections.{HashSet, Vec}
+import std.fs.{OsFs}
+
+fn rejected(bodies: LkpBodySource, views: HashSet[String], contracts: Vec[PirEffectContract],
+            mode: PirBuildMode) -> bool {
+    match lkp_pir_build_source_with_mode(bodies, "oversized.kova", views, contracts, None, mode) {
+        Err(message) => { return message == "PIR module publication failed" },
+        Ok((pir, _)) => { pir.destroy(); return false },
+    }
+}
+
+fn main() -> i64 {
+    let fs = OsFs.open(".") catch { return 1 }
+    defer fs.destroy()
+    let source = fs.read_to_string("oversized.kir", 1048576) catch { return 2 }
+    let parsed = lkp_parse_kir(source) catch message { println(message); return 6 }
+    defer lkp_free_module(parsed)
+    let lowered = lkp_to_pir_lowered(parsed, "oversized.kova") catch { return 7 }
+    defer lowered.destroy()
+    let pools = lowered.read_pools()
+    if PIR_MAX_HASH_BYTES != 67108864 || pools.pods.len() != 2 { return 8 }
+    match pir_body_size(pools, pools.pods.index_get(0), PIR_MAX_HASH_BYTES) {
+        Err(PirError.TooLarge) => {},
+        _ => { return 9 },
+    }
+    let views = HashSet[String].create()
+    defer views.destroy()
+    let contracts = Vec[PirEffectContract].new()
+    defer contracts.destroy()
+    return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
+        if !rejected(bodies, views, contracts, PirBuildMode.VerifyOnly) { return Ok(3) }
+        if !rejected(bodies, views, contracts, PirBuildMode.Publishable) { return Ok(4) }
+        return Ok(0)
+    }) catch message { println(message); 5 }
+}
+"""
+
 
 class PirVerifyOnlyFastpath(CompilerTest):
+    def test_oversized_body_rejected_in_both_modes(self):
+        # Each call expands the callee signature, including its parameter name.
+        name = "x" * 32768
+        kir = ("KIR 2\nFN oversized i64\n" +
+               "LET y i64 (call callee (int 0))\n" * 3000 +
+               f"RET (int 0)\nENDFN\nFN callee i64 {name}:i64\nRET (int 0)\nENDFN\n")
+        (self.directory / "oversized.kir").write_text(kir, encoding="utf-8")
+        source = self.directory / "oversized.kova"
+        source.write_text(OVERSIZED_DRIVER, encoding="utf-8")
+        binary = self.directory / ("oversized.exe" if os.name == "nt" else "oversized")
+        self.command(self.compiler, "build", source, "-o", binary)
+        self.command(binary)
+
     def test_cold_check_diagnostics_match_publication_baseline(self):
         cases = (
             (
