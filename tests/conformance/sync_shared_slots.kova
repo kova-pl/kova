@@ -1,0 +1,68 @@
+package conformance.sync_shared_slots
+
+import std.mem.{UnsafeCell}
+import std.sync.{Mutex}
+import std.sync.rwlock.{RwLock, RwLockErr}
+
+@unique
+struct Ticket {
+    drops: UnsafeCell[i64],
+    value: i64,
+}
+
+impl Ticket {
+    fn destroy(move self) {
+        self.drops.set(self.drops.get() + 1)
+    }
+}
+
+fn exercise() -> Result[void, RwLockErr] {
+    let mutex = Mutex[i64].new(2)
+    let alias = mutex
+    assert_eq(alias.with_lock[i64](|mut n| { n += 3; return n }), 5)
+    assert_eq(mutex.get(), 5)
+    let guard = mutex.lock()
+    assert_eq(guard.with_lock[i64](|mut n| { n += 1; return n }), 6)
+    guard.destroy()
+    assert_eq(alias.get(), 6)
+    mutex.destroy()
+
+    let rw = RwLock[i64].new(3)
+    let reader = rw
+    assert_eq(try rw.with_write[i64](|mut n| { n *= 2; return n }), 6)
+    assert_eq(try reader.with_read[i64](|n| { return n }), 6)
+    rw.destroy()
+
+    let drops0 = UnsafeCell[i64].new(0)
+    let drops1 = UnsafeCell[i64].new(0)
+    let drops2 = UnsafeCell[i64].new(0)
+    let drops3 = UnsafeCell[i64].new(0)
+    let locked = Mutex[Ticket].new(Ticket { drops: drops1, value: 0 })
+    let shared = locked
+    assert_eq(shared.with_lock[i64](|mut t| { t.value = 1; return t.value }), 1)
+    assert_eq(drops1.get(), 0)
+    locked.set(Ticket { drops: drops2, value: 2 })
+    assert_eq(drops1.get(), 1)
+    let previous = shared.replace(Ticket { drops: drops3, value: 3 })
+    assert_eq(drops2.get(), 0)
+    previous.destroy()
+    assert_eq(drops3.get(), 0)
+    locked.destroy()
+
+    let owner = RwLock[Ticket].new(Ticket { drops: drops0, value: 1 })
+    let copy = owner
+    assert_eq(try copy.with_write[i64](|mut t| { t.value = 0; return t.value }), 0)
+    assert_eq(try owner.with_read[i64](|t| { return t.value }), 0)
+    assert_eq(drops0.get(), 0)
+    owner.destroy()
+    assert_eq(drops0.get(), 1)
+    assert_eq(drops1.get(), 1)
+    assert_eq(drops2.get(), 1)
+    assert_eq(drops3.get(), 1)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    exercise() catch { return 1 }
+    return 0
+}

@@ -5,6 +5,7 @@ package std.sync
 import channel
 
 import std.collections.{Vec}
+import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
 import std.internal.rt.{keel_sync_completion_destroy}
 import std.internal.rt.{keel_task_ambient_cancel}
@@ -120,6 +121,161 @@ impl Completion {
     }
 }
 
+// One aligned heap slot independent of the caller's ambient arena. The
+// enclosing gate protects every access. Only the last user calls destroy.
+@internal
+pub struct LockSlot[T] {
+    base: i64,
+    address: i64,
+}
+
+impl[T] LockSlot[T] {
+    pub fn new(move value: T) -> LockSlot[T] {
+        let align = alignof[T]()
+        let base = __alloc_state(sizeof[T]() + align)
+        assert_msg(base != 0, "std.sync: out of memory")
+        let address = (base + align - 1) & -align
+        let slot = LockSlot[T] { base: base, address: address }
+        let storage = slot.pointer()
+        unsafe { *storage = move value }
+        return slot
+    }
+
+    fn pointer(self) -> *mut T {
+        return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.address)) }
+    }
+
+    // ptr_load rejects non-Copy instantiations of get and update.
+    pub fn get(self) -> T {
+        return unsafe { ptr_load[T](self.address, 0) }
+    }
+
+    pub fn read[R](self, f: fn(T) -> R) -> R {
+        let storage = self.pointer()
+        return unsafe { f(*storage) }
+    }
+
+    pub fn write[R](self, f: fn(mut T) -> R) -> R {
+        let storage = self.pointer()
+        return unsafe { f(mut *storage) }
+    }
+
+    pub fn replace(self, move value: T) -> T {
+        let storage = self.pointer()
+        let previous = unsafe { *storage }
+        unsafe { *storage = move value }
+        return previous
+    }
+
+    pub fn set(self, move value: T) {
+        builtin.drop_in_place[T](self.replace(move value))
+    }
+
+    pub fn destroy(self) {
+        defer __free_state(self.base)
+        let storage = self.pointer()
+        unsafe { builtin.drop_in_place[T](*storage) }
+    }
+}
+
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "C" fn keel_coro_yield() -> void
+
+// Mutex operations and flight cleanup must finish even when the task
+// has already been canceled or an enclosing shield deadline expires.
+fn lock_unconditionally(gate: CoMutex) {
+    let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
+    let locked = gate.lock_status()
+    unsafe { keel_cancel_shield_leave(previous) }
+    if locked { return }
+    while !gate.try_lock() {
+        unsafe { keel_coro_yield() }
+    }
+}
+
+// Copies share the gate and slot. Destroy once after all users finish.
+pub struct Mutex[T] {
+    gate: CoMutex,
+    cell: LockSlot[T],
+}
+
+@unique
+pub struct MutexGuard[T] {
+    mutex: Mutex[T],
+}
+
+impl[T] MutexGuard[T] {
+    pub fn with_lock[R](self, f: fn(mut T) -> R) -> R {
+        return self.mutex.cell.write[R](f)
+    }
+
+    pub fn destroy(move self) {
+        self.mutex.gate.unlock()
+    }
+}
+
+impl[T] Mutex[T] {
+    pub fn new(move initial: T) -> Mutex[T] {
+        let gate = CoMutex.create()
+        errdefer gate.destroy()
+        return Mutex[T] {
+            gate: gate,
+            cell: LockSlot[T].new(move initial),
+        }
+    }
+
+    @doc(hidden)
+    pub fn create(move initial: T) -> Mutex[T] { return Mutex[T].new(move initial) }
+
+    // May suspend. The unique guard releases the gate on destruction.
+    pub fn lock(self) -> MutexGuard[T] {
+        lock_unconditionally(self.gate)
+        return MutexGuard[T] { mutex: self }
+    }
+
+    pub fn get(self) -> T {
+        let guard = self.lock()
+        defer guard.destroy()
+        return self.cell.get()
+    }
+
+    pub fn set(self, move value: T) -> void {
+        let guard = self.lock()
+        defer guard.destroy()
+        self.cell.set(move value)
+    }
+
+    pub fn replace(self, move value: T) -> T {
+        let guard = self.lock()
+        defer guard.destroy()
+        return self.cell.replace(move value)
+    }
+
+    // May wait for the gate. Borrows the payload exclusively for f without
+    // allocating or copying it. Unlocks on every exit.
+    pub fn with_lock[R](self, f: fn(mut T) -> R) -> R {
+        let guard = self.lock()
+        defer guard.destroy()
+        return guard.with_lock[R](f)
+    }
+
+    pub fn update(self, f: fn(T) -> T) -> T {
+        let guard = self.lock()
+        defer guard.destroy()
+        let next = f(self.cell.get())
+        self.cell.set(next)
+        return self.cell.get()
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let cell = self.cell
+        gate.destroy()
+        cell.destroy()
+    }
+}
+
 fn sync_cell_create[T](value: T) -> Vec[T] {
     let cell = Vec[T].with_capacity(1)
     cell.push(value)
@@ -136,66 +292,6 @@ fn sync_cell_set[T](cell: Vec[T], value: T) -> void {
 
 fn sync_i64_cell_create(value: i64) -> Vec[i64] {
     return sync_cell_create[i64](value)
-}
-
-// The data lives in a one-element typed buffer behind a CoMutex. Copies of
-// this value share the storage; callers must not destroy it while in use.
-pub struct Mutex[T] {
-    gate: CoMutex,
-    cell: Vec[T],
-}
-
-impl[T] Mutex[T] {
-    pub fn new(initial: T) -> Mutex[T] {
-        return Mutex[T] {
-            gate: CoMutex.create(),
-            cell: sync_cell_create[T](initial),
-        }
-    }
-
-    @doc(hidden)
-    pub fn create(initial: T) -> Mutex[T] { return Mutex[T].new(initial) }
-
-    pub fn get(self) -> T {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return sync_cell_get[T](self.cell)
-    }
-
-    pub fn set(self, value: T) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        sync_cell_set[T](self.cell, value)
-    }
-
-    pub fn replace(self, value: T) -> T {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let previous = sync_cell_get[T](self.cell)
-        sync_cell_set[T](self.cell, value)
-        return previous
-    }
-
-    pub fn with_lock[R](self, f: fn(T) -> R) -> R {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return f(sync_cell_get[T](self.cell))
-    }
-
-    pub fn update(self, f: fn(T) -> T) -> T {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let next = f(sync_cell_get[T](self.cell))
-        sync_cell_set[T](self.cell, next)
-        return next
-    }
-
-    pub fn destroy(self) -> void {
-        let gate = self.gate
-        let cell = self.cell
-        gate.destroy()
-        cell.destroy()
-    }
 }
 
 // `call_once` keeps the gate held while running f so every other caller

@@ -11,7 +11,6 @@
 
 package std.sync.rwlock
 
-import std.collections.{Vec}
 import std.contracts.math.{model_invariant, proves}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{
@@ -21,7 +20,7 @@ import std.internal.rt.{
 }
 import std.internal.rt.{keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state}
-import std.sync.{Completion, SyncErr}
+import std.sync.{Completion, LockSlot, SyncErr}
 import std.task.{is_canceled}
 
 const RW_READ: i64 = 1
@@ -72,6 +71,9 @@ pub struct RwLockSnapshot {
 }
 
 struct RwLockState {
+    head: i64,
+    tail: i64,
+    waiting: i64,
     readers: i64,
     writer: i64,
     upgrader: i64,
@@ -81,6 +83,7 @@ struct RwLockState {
 }
 
 struct WaitRecord {
+    next: i64,
     mode: i64,
     status: i64,
     completion: Completion,
@@ -257,63 +260,42 @@ fn wait_free(address: i64) -> void {
     __free_state(address)
 }
 
-fn wait_index(waiters: Vec[i64], address: i64) -> i64 {
-    let mut index = 0
-    while index < waiters.len() {
-        if waiters.index_get(index) == address {
-            return index
+// Link the already allocated records under the gate. No queue owner is
+// copied with a handle. Removing the head is O(1), cancellation is O(n).
+fn wait_queue_remove(mut state: RwLockState, address: i64) -> RwLockState {
+    let next = wait_load(address).next
+    let mut previous = 0
+    if state.head == address {
+        state.head = next
+    } else {
+        previous = state.head
+        let mut record = wait_load(previous)
+        while record.next != address {
+            previous = record.next
+            record = wait_load(previous)
         }
-        index += 1
+        record.next = next
+        wait_store(previous, record)
     }
-    return -1
+    if state.tail == address { state.tail = previous }
+    state.waiting -= 1
+    return state
 }
 
-fn wait_queue_remove(waiters: Vec[i64], address: i64) -> void {
-    let index = wait_index(waiters, address)
-    if index >= 0 {
-        let _ = waiters.remove(index)
-    }
-}
-
-fn wait_queue_has_exclusive(waiters: Vec[i64]) -> bool {
-    let mut index = 0
-    while index < waiters.len() {
-        let record = wait_load(waiters.index_get(index))
+fn wait_queue_has_exclusive(mut address: i64) -> bool {
+    while address != 0 {
+        let record = wait_load(address)
         if record.status == WAIT_PENDING &&
         (record.mode == RW_WRITE || record.mode == RW_UPGRADE) {
             return true
         }
-        index += 1
+        address = record.next
     }
     return false
 }
 
 fn grant_record(address: i64) -> void {
     wait_mark(address, WAIT_GRANTED)
-}
-
-fn owned_vec[T](capacity: i64) -> Vec[T] {
-    return match Vec[T].try_owned_with_capacity(capacity) {
-        Some(move vector) => vector,
-        None => {
-            assert_msg(false, "std.sync.rwlock: out of memory")
-            owned_vec[T](0)
-        },
-    }
-}
-
-fn cell_create[T](value: T) -> Vec[T] {
-    let cell = owned_vec[T](1)
-    cell.push(value)
-    return cell
-}
-
-fn cell_get[T](cell: Vec[T]) -> T {
-    return cell.index_get(0)
-}
-
-fn cell_set[T](cell: Vec[T], value: T) -> void {
-    let _ = cell.set(0, value)
 }
 
 fn sync_wait_error(error: SyncErr) -> RwLockErr {
@@ -345,11 +327,11 @@ fn pump[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
         return state
     }
 
-    while lock.waiters.len() > 0 {
-        let address = lock.waiters.index_get(0)
+    while state.waiting > 0 {
+        let address = state.head
         let record = wait_load(address)
         if record.status != WAIT_PENDING {
-            let _ = lock.waiters.remove(0)
+            state = wait_queue_remove(state, address)
             continue
         }
 
@@ -358,7 +340,7 @@ fn pump[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
                 break
             }
             state.readers += 1
-            let _ = lock.waiters.remove(0)
+            state = wait_queue_remove(state, address)
             grant_record(address)
             continue
         }
@@ -368,7 +350,7 @@ fn pump[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
                 break
             }
             state.upgrader = 1
-            let _ = lock.waiters.remove(0)
+            state = wait_queue_remove(state, address)
             grant_record(address)
             continue
         }
@@ -378,13 +360,13 @@ fn pump[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
                 break
             }
             state.writer = 1
-            let _ = lock.waiters.remove(0)
+            state = wait_queue_remove(state, address)
             grant_record(address)
             break
         }
 
         // RW_UPGRADE is tracked separately from the ordinary queue.
-        let _ = lock.waiters.remove(0)
+        state = wait_queue_remove(state, address)
         wait_mark(address, WAIT_CANCELED)
     }
     return state
@@ -412,9 +394,9 @@ fn poison_locked[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
         state.upgrading = 0
         state.upgrade_record = 0
     }
-    while lock.waiters.len() > 0 {
-        let address = lock.waiters.index_get(0)
-        let _ = lock.waiters.remove(0)
+    while state.waiting > 0 {
+        let address = state.head
+        state = wait_queue_remove(state, address)
         wait_mark(address, WAIT_POISONED)
     }
     return state
@@ -425,12 +407,21 @@ fn enqueue_wait[T](lock: RwLock[T], mut state: RwLockState, mode: i64) -> i64 {
     assert_eq(if address != 0 { 1 } else { 0 }, 1)
     let completion = Completion.create()
     wait_store(address, WaitRecord {
+        next: 0,
         mode: mode,
         status: WAIT_PENDING,
         completion: completion,
     },
     )
-    lock.waiters.push(address)
+    if state.tail == 0 {
+        state.head = address
+    } else {
+        let mut tail = wait_load(state.tail)
+        tail.next = address
+        wait_store(state.tail, tail)
+    }
+    state.tail = address
+    state.waiting += 1
     state = pump(lock, state)
     state_store(lock.state.raw(), state)
     return address
@@ -454,7 +445,7 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
 
     // Uncontended fast path, and the only barging opportunity: once a waiter
     // exists, admission follows FIFO order.
-    if lock.waiters.len() == 0 {
+    if state.waiting == 0 {
         if mode == RW_READ && state.writer == 0 && state.upgrading == 0 {
             state.readers += 1
             state_store(lock.state.raw(), state)
@@ -507,7 +498,7 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
     state = state_load(lock.state.raw())
     record = wait_load(address)
     if record.status == WAIT_PENDING {
-        wait_queue_remove(lock.waiters, address)
+        state = wait_queue_remove(state, address)
         wait_mark(address, WAIT_CANCELED)
         state = pump(lock, state)
         state_store(lock.state.raw(), state)
@@ -581,6 +572,7 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
     assert_eq(if address != 0 { 1 } else { 0 }, 1)
     let completion = Completion.create()
     wait_store(address, WaitRecord {
+        next: 0,
         mode: RW_UPGRADE,
         status: WAIT_PENDING,
         completion: completion,
@@ -667,17 +659,19 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
 pub struct RwLock[T] {
     gate: SpinGate,
     probe: AdmissionProbe,
-    waiters: Vec[i64],
     state: OpaqueHandle[RwLockStateTag],
-    cell: Vec[T],
+    cell: LockSlot[T],
 }
 
 impl[T] RwLock[T] {
-    pub fn new(initial: T) -> RwLock[T] {
+    pub fn new(move initial: T) -> RwLock[T] {
         let state_address = __alloc_state(sizeof[RwLockState]())
         assert_eq(if state_address != 0 { 1 } else { 0 }, 1)
         errdefer __free_state(state_address)
         state_store(state_address, RwLockState {
+            head: 0,
+            tail: 0,
+            waiting: 0,
             readers: 0,
             writer: 0,
             upgrader: 0,
@@ -690,19 +684,30 @@ impl[T] RwLock[T] {
         errdefer gate.destroy()
         let probe = AdmissionProbe.create()
         errdefer probe.destroy()
-        let waiters = owned_vec[i64](8)
-        errdefer waiters.destroy()
         return RwLock[T] {
             gate: gate,
             probe: probe,
-            waiters: waiters,
             state: OpaqueHandle[RwLockStateTag].from_raw(state_address),
-            cell: cell_create[T](initial),
+            cell: LockSlot[T].new(move initial),
         }
     }
 
     @doc(hidden)
-    pub fn create(initial: T) -> RwLock[T] { return RwLock[T].new(initial) }
+    pub fn create(move initial: T) -> RwLock[T] { return RwLock[T].new(move initial) }
+
+    // Acquisition can suspend and fail as for read/write. On success the
+    // callback borrows the slot without allocation until the guard releases.
+    pub fn with_read[R](self, f: fn(T) -> R) -> Result[R, RwLockErr] {
+        let guard = try self.read()
+        defer guard.destroy()
+        return Ok(self.cell.read[R](f))
+    }
+
+    pub fn with_write[R](self, f: fn(mut T) -> R) -> Result[R, RwLockErr] {
+        let guard = try self.write()
+        defer guard.destroy()
+        return Ok(self.cell.write[R](f))
+    }
 
     // Wait using the task's cancellation and inherited deadline.
     pub fn read(self) -> Result[ReadGuard[T], RwLockErr] {
@@ -719,7 +724,7 @@ impl[T] RwLock[T] {
         self.gate.lock()
         let mut state = state_load(self.state.raw())
         if state.poisoned != 0 || state.writer != 0 || state.upgrading != 0 ||
-        wait_queue_has_exclusive(self.waiters) {
+        wait_queue_has_exclusive(state.head) {
             self.unlock_gate()
             return None
         }
@@ -742,7 +747,7 @@ impl[T] RwLock[T] {
         self.gate.lock()
         let mut state = state_load(self.state.raw())
         if state.poisoned != 0 || state.writer != 0 || state.upgrader != 0 ||
-        state.readers != 0 || state.upgrading != 0 || self.waiters.len() != 0 {
+        state.readers != 0 || state.upgrading != 0 || state.waiting != 0 {
             self.unlock_gate()
             return None
         }
@@ -768,7 +773,7 @@ impl[T] RwLock[T] {
         self.gate.lock()
         let mut state = state_load(self.state.raw())
         if state.poisoned != 0 || state.writer != 0 || state.upgrader != 0 ||
-        state.upgrading != 0 || wait_queue_has_exclusive(self.waiters) {
+        state.upgrading != 0 || wait_queue_has_exclusive(state.head) {
             self.unlock_gate()
             return None
         }
@@ -781,7 +786,7 @@ impl[T] RwLock[T] {
     pub fn snapshot(self) -> RwLockSnapshot {
         self.gate.lock()
         let state = state_load(self.state.raw())
-        let waiting = self.waiters.len() + state.upgrading
+        let waiting = state.waiting + state.upgrading
         self.unlock_gate()
         return RwLockSnapshot {
             readers: state.readers,
@@ -883,17 +888,15 @@ impl[T] RwLock[T] {
         self.gate.lock()
         let state = state_load(self.state.raw())
         assert_msg(state.readers == 0 && state.writer == 0 && state.upgrader == 0 &&
-            state.upgrading == 0 && self.waiters.len() == 0,
+            state.upgrading == 0 && state.waiting == 0,
             "RwLock.destroy requires all guards, copies, and waiters to be gone",
         )
         let state_address = self.state.raw()
         let gate = self.gate
-        let waiters = self.waiters
         let cell = self.cell
         self.unlock_gate()
         gate.destroy()
         self.probe.destroy()
-        waiters.destroy()
         cell.destroy()
         __free_state(state_address)
     }
@@ -906,11 +909,11 @@ pub struct ReadGuard[T] {
 
 impl[T] ReadGuard[T] {
     pub fn get(self) -> T {
-        return cell_get[T](self.lock.cell)
+        return self.lock.cell.get()
     }
 
     pub fn with [R](self, f: fn(T) -> R) -> R {
-        return f(cell_get[T](self.lock.cell))
+        return self.lock.cell.read[R](f)
     }
 
     pub fn release(move self) -> void {
@@ -930,27 +933,25 @@ pub struct WriteGuard[T] {
 
 impl[T] WriteGuard[T] {
     pub fn get(self) -> T {
-        return cell_get[T](self.lock.cell)
+        return self.lock.cell.get()
     }
 
-    pub fn set(self, value: T) -> void {
-        cell_set[T](self.lock.cell, value)
+    pub fn set(self, move value: T) -> void {
+        self.lock.cell.set(move value)
     }
 
-    pub fn replace(self, value: T) -> T {
-        let previous = cell_get[T](self.lock.cell)
-        cell_set[T](self.lock.cell, value)
-        return previous
+    pub fn replace(self, move value: T) -> T {
+        return self.lock.cell.replace(move value)
     }
 
     pub fn update(self, f: fn(T) -> T) -> T {
-        let next = f(cell_get[T](self.lock.cell))
-        cell_set[T](self.lock.cell, next)
-        return next
+        let next = f(self.lock.cell.get())
+        self.lock.cell.set(next)
+        return self.lock.cell.get()
     }
 
     pub fn with [R](self, f: fn(T) -> R) -> R {
-        return f(cell_get[T](self.lock.cell))
+        return self.lock.cell.read[R](f)
     }
 
     // Atomically replace the exclusive guard with a shared reader.
@@ -984,11 +985,11 @@ pub struct UpgradableReadGuard[T] {
 
 impl[T] UpgradableReadGuard[T] {
     pub fn get(self) -> T {
-        return cell_get[T](self.lock.cell)
+        return self.lock.cell.get()
     }
 
     pub fn with [R](self, f: fn(T) -> R) -> R {
-        return f(cell_get[T](self.lock.cell))
+        return self.lock.cell.read[R](f)
     }
 
     // Wait for readers that already coexist with this guard to drain. New
