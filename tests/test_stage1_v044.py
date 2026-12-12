@@ -221,6 +221,31 @@ def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
         assert set(expected) <= codes, (name, expected, output)
 
 
+def fs_wasm_target_gate(compiler, work):
+    native = work / "native_fs.kova"
+    native.write_text(
+        'import std.fs.{OsFs}\nfn main() -> i64 {\n'
+        '    let fs = OsFs.open(".") catch { return 1 }\n'
+        '    fs.destroy()\n    return 0\n}\n',
+        encoding="utf-8",
+    )
+    paths = work / "portable_paths.kova"
+    paths.write_text(
+        'import std.fs.{path_join, path_basename, path_dirname, path_ext}\n'
+        'fn main() -> i64 {\n'
+        '    let path = path_join("dir", "file.txt")\n'
+        '    return if path_basename(path) == "file.txt" && path_dirname(path) == "dir" && '
+        'path_ext(path) == "txt" { 0 } else { 1 }\n}\n',
+        encoding="utf-8",
+    )
+    invoke(compiler, ["check", native], ROOT)
+    for target in ("wasm32-unknown-unknown", "wasm64-unknown-unknown", "wasm32-wasip2"):
+        target_arg = f"--target={target}"
+        invoke(compiler, ["check", paths, target_arg], ROOT)
+        output = invoke(compiler, ["check", native, target_arg, "--format=json"], ROOT, status=1)
+        assert "OsFs" in output, (target, output)
+
+
 def main():
     compiler = Path(sys.argv[1]).resolve()
     build = compiler.parent
@@ -245,6 +270,7 @@ def main():
         elif case == "fs-streaming-compile-fail":
             fixture = ROOT / "tests/conformance/fs_streaming_file_p0.kova"
             compile_fail_blocks(compiler, work, fixture, ROOT)
+            fs_wasm_target_gate(compiler, work)
         elif case == "diag_type_name_stdin_test.kova":
             diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:
