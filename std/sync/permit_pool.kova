@@ -2,6 +2,7 @@
 
 package std.sync
 
+import std.time.{Deadline}
 import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
@@ -20,7 +21,7 @@ const PERMIT_CLOSED: i32 = 4
 pub enum PermitErr {
     Exhausted(u32),
     InvalidRelease,
-    TimedOut,
+    Timeout,
     Canceled,
     Closed,
 }
@@ -201,13 +202,14 @@ impl PermitPool {
 
     @must_use("permit acquisition must be checked")
     pub fn acquire(self, count: i64) -> Result[PermitLease, PermitErr] {
-        return self.acquire_until(count, 0)
+        return self.acquire_until(count, Deadline.none())
     }
 
     // An absolute monotonic deadline in nanoseconds. Zero waits until
     // release, cancellation, or closure. Admission commits under the gate.
     @must_use("permit acquisition must be checked")
-    pub fn acquire_until(self, count: i64, deadline_ns: i64) -> Result[PermitLease, PermitErr] {
+    pub fn acquire_until(self, count: i64, limit: Deadline) -> Result[PermitLease, PermitErr] {
+        let deadline_ns = limit.as_ns()
         return self.acquire_claim(count, deadline_ns, true)
     }
 
@@ -246,7 +248,7 @@ impl PermitPool {
         let mut state = unsafe { ptr_load[PermitState](self.state, 0) }
         let err = if status == PERMIT_TIMED_OUT {
             state.timed_out += 1
-            PermitErr.TimedOut
+            PermitErr.Timeout
         } else if status == PERMIT_CANCELED {
             state.canceled += 1
             PermitErr.Canceled
