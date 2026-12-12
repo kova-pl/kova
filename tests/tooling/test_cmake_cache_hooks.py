@@ -200,9 +200,11 @@ class CMakeCacheHooksTests(unittest.TestCase):
         if platform.system() == "Linux":
             objects.extend(["obs_flight_recorder", "obs_flight_watchdog"])
         extension = "obj" if os.name == "nt" else "o"
+        compiler = self.fake_compiler(self.work)
         for mode, option in (
             ("seed", "-DKEEL_BOOTSTRAP_FROM_SEED=ON"),
-            ("cached", f"-DKEEL_PREBUILT_STAGE1_COMPILER={self.fake_compiler(self.work)}"),
+            ("prebuilt", f"-DKOVA_PREBUILT_COMPILER={compiler}"),
+            ("cached", f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}"),
         ):
             build = self.work / mode
             self.configure(build, option, "-DKOVA_USE_EXACT_DEPFILE=ON")
@@ -213,19 +215,30 @@ class CMakeCacheHooksTests(unittest.TestCase):
                     compile_line = commands.stdout.splitlines()[-1]
                     self.assertEqual("--emit-depfile" in compile_line, mode == "cached")
                     self.assertEqual("rewrite_kova_depfile.py" in compile_line, mode == "cached")
-                    if mode == "seed":
+                    if mode != "cached":
                         query = self.command("ninja", "-C", build, "-t", "query", target)
                         self.assertIn("runtime/atomic.kova", query.stdout.replace("\\", "/"))
+
+    def test_prebuilt_stage0_leaves_runtime_exports_to_stage1(self):
+        build = self.work / "prebuilt"
+        self.configure(build, f"-DKOVA_PREBUILT_COMPILER={self.fake_compiler(self.work)}",
+                       "-DKEEL_CACHE_STAGE1_OBJECTS=ON")
+        commands = self.command("ninja", "-C", build, "-t", "commands", "kova_rt_core")
+        lines = commands.stdout.replace("\\", "/").splitlines()
+        for source in ("os/c_abi_exports", "debug/c_abi_exports", "host/os_c_abi_exports",
+                       "fs/c_abi_exports", "host/cache_c_abi_exports"):
+            with self.subTest(source=source):
+                builds = [line for line in lines if f"runtime/{source}.kova" in line and "--emit-obj" in line]
+                self.assertEqual(len(builds), 1)
+                self.assertIn("stage1-bin/kova-bootstrap", builds[0])
+                self.assertIn(f"KEEL_SOURCE_ROOT={ROOT.as_posix()}", builds[0])
 
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
         seed_context = "keel_seed_context_compat"
         stage1_target = f"stage1-bin/kova{suffix}"
-        # macOS uses a private bootstrap to build the runtime before relinking Stage-1.
-        bootstrap_target = (
-            "stage1-bin/kova-bootstrap" if platform.system() == "Darwin" else stage1_target
-        )
+        bootstrap_target = f"stage1-bin/kova-bootstrap{suffix}"
         for cache_objects in ("ON", "OFF"):
             with self.subTest(cache_objects=cache_objects):
                 build = self.work / cache_objects
@@ -243,12 +256,11 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
                 self.assertIn(seed_context, bootstrap.splitlines()[-1])
-                if platform.system() == "Darwin":
-                    stage1 = self.command(
-                        "ninja", "-C", build, "-t", "commands", stage1_target,
-                    ).stdout
-                    self.assertIn(archive, stage1.splitlines()[-1])
-                    self.assertIn(seed_context, stage1.splitlines()[-1])
+                stage1 = self.command(
+                    "ninja", "-C", build, "-t", "commands", stage1_target,
+                ).stdout
+                self.assertIn(archive, stage1.splitlines()[-1])
+                self.assertIn(seed_context, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix

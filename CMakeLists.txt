@@ -915,50 +915,6 @@ add_library(keel_rt STATIC
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
-# A prebuilt Stage-0 can emit the FS ABI before linking any native program
-# from this checkout. The portable-seed path publishes the same objects in the
-# native Kova core after the seed compiler is available.
-set(_keel_fs_roots
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/fs/c_abi_exports.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/cache_c_abi_exports.kova")
-if(KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED)
-    set(_keel_fs_early_objects)
-    file(GLOB _keel_fs_sources CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/fs/*.kova"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/cache*.kova")
-    set(_keel_fs_target)
-    if(_keel_musl_triple)
-        set(_keel_fs_target "--target=${_keel_musl_triple}")
-    elseif(APPLE)
-        set(_keel_fs_macos_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-        if(NOT _keel_fs_macos_min)
-            set(_keel_fs_macos_min "14.0")
-        endif()
-        set(_keel_fs_target "--target=${CMAKE_SYSTEM_PROCESSOR}-macos-macosx${_keel_fs_macos_min}")
-    endif()
-    set(_keel_fs_stage0 "${KOVA_BOOTSTRAP}")
-    if(KOVA_BOOTSTRAP MATCHES "\\.py$")
-        list(PREPEND _keel_fs_stage0 "${Python3_EXECUTABLE}")
-    endif()
-    foreach(_keel_fs_root IN LISTS _keel_fs_roots)
-        get_filename_component(_keel_fs_name "${_keel_fs_root}" NAME_WE)
-        set(_keel_fs_object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${_keel_fs_name}_native${CMAKE_C_OUTPUT_EXTENSION}")
-        add_custom_command(OUTPUT "${_keel_fs_object}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-            COMMAND "${CMAKE_COMMAND}" -E env "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-                "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-                ${_keel_fs_stage0} build "${_keel_fs_root}" --emit-obj --export-only --release
-                ${_keel_fs_target} -o "${_keel_fs_object}"
-            DEPENDS ${_keel_fs_sources} "${KOVA_BOOTSTRAP}"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            COMMENT "Compiling native filesystem object ${_keel_fs_name}"
-            VERBATIM)
-        list(APPEND _keel_fs_early_objects "${_keel_fs_object}")
-    endforeach()
-    set_source_files_properties(${_keel_fs_early_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-    target_sources(keel_rt PRIVATE ${_keel_fs_early_objects})
-    target_sources(keel_rt_sys PRIVATE ${_keel_fs_early_objects})
-endif()
 if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     # Embedded LLD bypasses the compiler driver that supplies 128-bit helpers.
     # Merge the COFF builtins into the runtime shipped with the compiler.
@@ -1680,7 +1636,7 @@ set(_kova_native_debug_os_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/os_c_abi_exports.kova")
 set(_kova_native_debug_os_launch)
 if(CMAKE_HOST_APPLE)
-    # The prebuilt compiler's recursive parser needs more than the default
+    # The compiler's recursive parser needs more than the default
     # main-thread stack when loading these native runtime roots.
     set(_kova_native_debug_os_launch /bin/sh -c "ulimit -s 32768 && exec \"$@\"" kova)
 endif()
@@ -1702,6 +1658,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     set(_keel_seed_cancel_inputs)
     set(_keel_seed_sched_inputs)
     set(_keel_seed_debug_os_inputs)
+    set(_keel_seed_io_inputs)
+    set(_keel_seed_fs_cache_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_cold_stubs OBJECT bootstrap/seed_cold_stubs.c)
         target_include_directories(keel_seed_cold_stubs PRIVATE runtime/abi/include)
@@ -1715,20 +1673,14 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         add_library(keel_seed_sched_stubs OBJECT bootstrap/seed_sched_stubs.c)
         target_include_directories(keel_seed_sched_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_sched_inputs "$<TARGET_OBJECTS:keel_seed_sched_stubs>")
-        if(KEEL_BOOTSTRAP_FROM_SEED)
-            add_library(keel_seed_debug_os_stubs OBJECT bootstrap/seed_debug_os_stubs.c)
-            target_include_directories(keel_seed_debug_os_stubs PRIVATE runtime/abi/include runtime/native)
-            set(_keel_seed_debug_os_inputs "$<TARGET_OBJECTS:keel_seed_debug_os_stubs>")
-        endif()
-    endif()
-    set(_keel_seed_io_inputs)
-    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_io_stubs OBJECT bootstrap/seed_io_stubs.c)
         target_include_directories(keel_seed_io_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_io_inputs "$<TARGET_OBJECTS:keel_seed_io_stubs>")
-    endif()
-    set(_keel_seed_fs_cache_inputs)
-    if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+        # Both the portable seed and the pinned SDK predate the current rt.*
+        # modules. Use private shims until the new compiler can emit their ABIs.
+        add_library(keel_seed_debug_os_stubs OBJECT bootstrap/seed_debug_os_stubs.c)
+        target_include_directories(keel_seed_debug_os_stubs PRIVATE runtime/abi/include runtime/native)
+        set(_keel_seed_debug_os_inputs "$<TARGET_OBJECTS:keel_seed_debug_os_stubs>")
         add_library(keel_seed_fs_cache_stubs OBJECT bootstrap/seed_fs_cache_stubs.c)
         target_include_directories(keel_seed_fs_cache_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_fs_cache_inputs "$<TARGET_OBJECTS:keel_seed_fs_cache_stubs>")
@@ -1757,35 +1709,6 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_kova_seed_type_sources})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
-    endif()
-    if(TARGET keel_bootstrap_wait_core AND KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED)
-        # The temporary Stage-1 link precedes kova_rt_core. Compile the
-        # migrated native ABIs with the prebuilt compiler for that link.
-        set(_kova_native_debug_os_target)
-        if(_keel_musl_triple)
-            list(APPEND _kova_native_debug_os_target "--target=${_keel_musl_triple}")
-        elseif(APPLE)
-            if(CMAKE_OSX_DEPLOYMENT_TARGET)
-                set(native_macos_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-            else()
-                set(native_macos_min "14.0")
-            endif()
-            list(APPEND _kova_native_debug_os_target
-                "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${native_macos_min}")
-        endif()
-        foreach(piece IN LISTS _kova_native_debug_os_roots)
-            get_filename_component(directory "${piece}" DIRECTORY)
-            get_filename_component(name "${directory}" NAME)
-            set(object "${CMAKE_CURRENT_BINARY_DIR}/runtime_${name}_bootstrap${CMAKE_C_OUTPUT_EXTENSION}")
-            add_custom_command(OUTPUT "${object}"
-                COMMAND ${_kova_native_debug_os_launch} ${_keel_stage1_bootstrap_command}
-                    build "${piece}" --emit-obj --export-only --release
-                    ${_kova_native_debug_os_target} -o "${object}"
-                DEPENDS "${KOVA_BOOTSTRAP}" ${_kova_rt_sources}
-                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-                VERBATIM)
-            target_sources(keel_bootstrap_wait_core PRIVATE "${object}")
-        endforeach()
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
@@ -2302,22 +2225,17 @@ endif()
 # into kova_rt_core. Observation has a separate native archive.
 set(_keel_obs_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/c_abi_exports.kova")
 file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova")
 list(REMOVE_ITEM _kova_rt_subsystem_candidates "${_keel_obs_exports}")
-# Filesystem exports are linked with the native FS PAL.
-list(FILTER _kova_rt_subsystem_candidates EXCLUDE REGEX "/fs/c_abi_exports\\.kova$")
 set(_kova_rt_subsystem_roots)
 foreach(piece IN LISTS _kova_rt_subsystem_candidates)
     string(REGEX REPLACE "\\.(kova|keel)$" "" stem "${piece}")
     keel_source_path(selected "${stem}")
     list(APPEND _kova_rt_subsystem_roots "${selected}")
 endforeach()
-list(APPEND _kova_rt_subsystem_roots ${_kova_native_debug_os_roots})
+list(APPEND _kova_rt_subsystem_roots ${_kova_native_debug_os_roots}
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/cache_c_abi_exports.kova")
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
-if(NOT _keel_fs_early_objects AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    list(APPEND _kova_rt_subsystem_roots ${_keel_fs_roots})
-endif()
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/log_exports.kova")
@@ -3535,9 +3453,6 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         get_target_property(sources ${objects} SOURCES)
         target_sources(keel_rt_native_sanitizers PRIVATE ${sources})
     endforeach()
-    if(_keel_fs_early_objects)
-        target_sources(keel_rt_native_sanitizers PRIVATE ${_keel_fs_early_objects})
-    endif()
     if(_keel_rt_arch_object)
         target_sources(keel_rt_native_sanitizers PRIVATE "${_keel_rt_arch_object}")
     endif()
