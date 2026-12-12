@@ -549,11 +549,19 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
             let condition: bool = comptime_truth(vm, pos, left)
             evaluate_right = condition == (op == 15)
         } else if enabled && coalesce {
+            if !comptime_is_option(st, left) {
+                comptime_fail(vm, pos, "E0202", "`" + token_text(st, pos) + "` requires an Option operand")
+                return comptime_void()
+            }
             evaluate_right = left.result == 3
         }
         let right_precedence = if op == TOK_QUESTION_QUESTION { next } else { next + 1 }
         let right = comptime_expression(vm, frame, right_precedence, evaluate_right, depth + 1)
-        if evaluate_right || (enabled && coalesce) {
+        if enabled && coalesce {
+            left = if evaluate_right { right }
+                else if left.payload >= 0 { comptime_subject_payload(left) }
+                else { comptime_node_value(st, left) }
+        } else if evaluate_right {
             left = comptime_binary(vm, pos, op, left, right)
         }
     }
@@ -1324,7 +1332,8 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
         if count > 1 { return comptime_not_allowed(vm, pos, "construct a result with multiple payloads") }
         let mut tag: i64 = 1
         if str_eq(name, "Err") { tag = 2 }
-        return ComptimeValue { ty: value.ty, bits: value.bits, text: value.text, result: tag, node: value.node, payload: -1 }
+        let payload = if name == "Some" { COMPTIME_UNTYPED_SOME } else { -1 }
+        return comptime_tagged(value.ty, payload, value.bits, value.text, value.node, tag)
     }
     let id = lookup_fn(st, name)
     if name == "builtin.rotl" || name == "builtin.rotr" || (id < 0 && is_rotate_operation(name)) {

@@ -57,6 +57,12 @@ fn main() -> i64 { return VALUE }
 """)
         self.reject(fixture, "E0813", "comptime division by zero")
 
+    def test_option_coalescing_rejects_non_option_operands(self):
+        for operand in ("7", "Ok(7)", "Err(7)"):
+            with self.subTest(operand=operand):
+                fixture = self.source("coalesce_non_option", f"const VALUE: i64 = {operand} ?? 9\n")
+                self.reject(fixture, "E0202", "`??` requires an Option operand")
+
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
 struct T { number: i64 }
