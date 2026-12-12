@@ -426,6 +426,12 @@ fn main() -> i64 {{
         if native:
             cc = shlex.split(os.environ.get("CC", shutil.which("cc") or "cc"))
             self.command(
+                *cc, "-std=c11", "-pthread", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-I", runtime / "abi/include", ROOT / "tests/rt_c99/test_rt_hotpatch_ownership.c",
+                runtime / "native/rt_hotpatch.c", "-o", directory / "ownership",
+            )
+            self.command(directory / "ownership", env=dict(self.env, KEEL_HOTPATCH_SOCKET=""))
+            self.command(
                 *cc, "-std=c11", "-pthread", "-ffunction-sections", "-Wl,--gc-sections",
                 "-I", runtime / "abi/include", directory / "publish.c",
                 runtime / "native/rt_hotpatch.c", "-o", directory / "publish",
@@ -438,6 +444,7 @@ fn main() -> i64 {{
             self.command(
                 "docker", "run", "--rm", "--pull=never", "--platform=linux/amd64",
                 "-v", f"{directory}:/work", "-v", f"{runtime}:/runtime:ro",
+                "-v", f"{ROOT / 'tests/rt_c99/test_rt_hotpatch_ownership.c'}:/ownership.c:ro",
                 "-v", f"{ROOT / 'bootstrap'}:/bootstrap:ro", "-w", "/work", image,
                 "sh", "-ec",
                 "cc -std=gnu11 -pthread -ffunction-sections -fdata-sections -DKEEL_RT_COMPACT=1 "
@@ -446,5 +453,7 @@ fn main() -> i64 {{
                 "cc -pthread -Wl,--gc-sections,--wrap=keel_rt_domain_boot,--wrap=keel_rt_domain_shutdown "
                 "initial.o cross_boot.o rt_hotpatch.o keel_rt.o rt_stack.o seed_core_compat.o -o initial\n"
                 "cc -std=c11 -pthread -Wl,--gc-sections -I/runtime/abi/include publish.c rt_hotpatch.o -o publish\n"
+                "cc -std=c11 -pthread -Wl,--gc-sections -I/runtime/abi/include /ownership.c rt_hotpatch.o -o ownership\n"
+                "./ownership\n"
                 "KEEL_HOTPATCH_SOCKET=patch.sock python3 exercise.py",
             )

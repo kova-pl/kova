@@ -86,7 +86,7 @@ typedef struct keel_dev_ctx {
     uint32_t slot_slab_id[KEEL_HP_MAX_FN_SLOTS];
     KEEL_HP_ATOMIC(uint64_t) epoch;
     int listen_fd;
-    int client_fd;
+    int client_fd, lock_fd;
     uint32_t in_flight_slab_id;
     uint32_t next_slab_id;
     uint32_t export_count;

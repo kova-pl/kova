@@ -53,11 +53,11 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 
 #include <poll.h>
 #include <sys/mman.h>
-#if defined(__linux__)
 #include <fcntl.h>
-#include <pthread.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <pthread.h>
 #include <sys/time.h>
 #include "keel/runtime/rt_core.h"
 #endif
@@ -123,9 +123,6 @@ static int hp_drop_client_and_rollback(keel_dev_ctx_t *ctx) {
 static int hp_listen(keel_dev_ctx_t *ctx, const char *uds_path) {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     if (!ctx || !uds_path || !uds_path[0]) return EINVAL;
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->listen_fd = ctx->client_fd = -1;
-    ctx->next_slab_id = 1;
     if (strlen(uds_path) >= sizeof(addr.sun_path)) return ENAMETOOLONG;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return errno;
@@ -141,9 +138,32 @@ static int hp_listen(keel_dev_ctx_t *ctx, const char *uds_path) {
     return 0;
 }
 
+/* Keep the lockfile itself permanently: unlinking it would split ownership. */
+static int hp_owned_listen(keel_dev_ctx_t *ctx, const char *path) {
+    char lock_path[sizeof(((struct sockaddr_un *)0)->sun_path) + sizeof(".lock")];
+    struct stat st;
+    if (!ctx) return EINVAL;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->listen_fd = ctx->client_fd = ctx->lock_fd = -1;
+    ctx->next_slab_id = 1;
+    if (!path || !*path) return EINVAL;
+    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return ENAMETOOLONG;
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return errno;
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { int error = errno; close(fd); return error; }
+    int error = 0;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) error = EADDRINUSE;
+        else if (unlink(path) < 0) error = errno;
+    } else if (errno != ENOENT) error = errno;
+    if (!error) error = hp_listen(ctx, path);
+    if (error) close(fd);
+    else ctx->lock_fd = fd;
+    return error;
+}
 int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path) {
-    if (ctx && uds_path && strlen(uds_path) < sizeof(((struct sockaddr_un *)0)->sun_path)) unlink(uds_path);
-    return hp_listen(ctx, uds_path) == 0 ? 0 : -1;
+    return hp_owned_listen(ctx, uds_path) == 0 ? 0 : -1;
 }
 static int hp_direct_busy(const keel_dev_ctx_t *ctx) {
     return ctx->direct_slot && atomic_load(&ctx->direct_slot->readers) != 0;
@@ -154,7 +174,10 @@ void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     hp_drop_client_and_rollback(ctx);
     if (ctx->listen_fd >= 0) close(ctx->listen_fd);
     ctx->listen_fd = -1;
-    if (uds_path && uds_path[0]) unlink(uds_path);
+    if (ctx->lock_fd >= 0) {
+        if (uds_path && uds_path[0]) unlink(uds_path);
+        close(ctx->lock_fd); ctx->lock_fd = -1;
+    }
     if (ctx->direct_slot) {
         atomic_store(&ctx->direct_slot->entry, 0);
         // main is exiting. Leave active frames mapped until process exit.
@@ -391,28 +414,6 @@ static keel_dev_ctx_t hp_direct_ctx;
 static pthread_t hp_direct_thread;
 static atomic_bool hp_direct_running;
 static char hp_direct_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-static int hp_direct_lock = -1;
-
-/* Keep the lockfile itself permanently: unlinking it would split ownership. */
-static int hp_direct_listen(keel_dev_ctx_t *ctx, const char *path) {
-    char lock_path[sizeof(((struct sockaddr_un *)0)->sun_path) + sizeof(".lock")];
-    struct stat st;
-    if (!path || !*path) return EINVAL;
-    if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return ENAMETOOLONG;
-    snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
-    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) return errno;
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { int error = errno; close(fd); return error; }
-    int error = 0;
-    if (lstat(path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode)) error = EADDRINUSE;
-        else if (unlink(path) < 0) error = errno;
-    } else if (errno != ENOENT) error = errno;
-    if (!error) error = hp_listen(ctx, path);
-    if (error) close(fd);
-    else hp_direct_lock = fd;
-    return error;
-}
 static void *hp_direct_poll(void *arg) {
     keel_dev_ctx_t *ctx = arg;
     while (atomic_load(&hp_direct_running)) {
@@ -431,7 +432,7 @@ int keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t
     keel_dev_ctx_t *ctx = &hp_direct_ctx;
     const char *configured = getenv("KEEL_HOTPATCH_SOCKET");
     if (configured && *configured) path = configured;
-    int error = atomic_load(&hp_direct_running) ? EALREADY : hp_direct_listen(ctx, path);
+    int error = atomic_load(&hp_direct_running) ? EALREADY : hp_owned_listen(ctx, path);
     if (error == 0) {
         strcpy(hp_direct_path, path);
         ctx->direct_slot = slot;
@@ -443,8 +444,6 @@ int keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t
         if (error == 0) return 0;
         atomic_store(&hp_direct_running, 0);
         keel_hp_shutdown(ctx, hp_direct_path);
-        close(hp_direct_lock);
-        hp_direct_lock = -1;
     }
     fprintf(stderr, "hotpatch: starting listener at '%s' failed: %s\n", path ? path : "", strerror(error));
     return EXIT_FAILURE;
@@ -454,8 +453,6 @@ void keel_hp_direct_stop(void) {
     if (!atomic_exchange(&hp_direct_running, 0)) return;
     pthread_join(hp_direct_thread, NULL);
     keel_hp_shutdown(&hp_direct_ctx, hp_direct_path);
-    close(hp_direct_lock);
-    hp_direct_lock = -1;
 }
 #endif
 
