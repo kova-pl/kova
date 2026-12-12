@@ -948,7 +948,7 @@ fn current(xs: [i64; 2], v: Result[i64, String]) -> Result[i64, String] {
 
     def test_memory_sanitizer_cli(self):
         """C++ 1529-1553: --sanitize=mem reaches run args and tests."""
-        main = self.write('main.kova', 'package sanitize_demo\n\nimport std.os\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\n@test("memory sanitizer flag reaches tests")\nfn memory_sanitizer_flag_reaches_tests() -> void {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n}\n')
+        main = self.write('main.kova', 'package sanitize_demo\n\nimport std.os\nimport std.process.{env_get}\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\n@test("memory sanitizer flag reaches tests")\nfn memory_sanitizer_flag_reaches_tests() -> void {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n}\n')
         run = self.run_cli(['run', main, '--sanitize=mem', '--', '--sanitize=mem'], cwd=self.fixture, timeout=240)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         test = self.run_cli(['test', main, '--sanitize=mem'], cwd=self.fixture, timeout=240)
