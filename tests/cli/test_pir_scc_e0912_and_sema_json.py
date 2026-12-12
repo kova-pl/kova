@@ -341,7 +341,8 @@ fn main() {
         self.source("scc.kir", SCC_KIR)
         driver = self.source("scc.kova", PIR_DRIVER)
         binary = self.directory / "verify-scc"
-        self.command(self.compiler, "build", driver, "-o", binary)
+        self.command(self.compiler, "build", driver, "-o", binary,
+                     env=dict(self.env, KEEL_KIR_LOCS="0"))
         self.command(binary)
 
     def test_arena_peak_tracks_largest_body_across_many_functions(self):
