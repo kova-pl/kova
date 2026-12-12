@@ -400,10 +400,13 @@ class ProgressiveLintPhase2Tests(CliTest):
     def test_eager_fallback_fix_rejects_aspect_wrappers(self):
         path = self.source("""
             fn hook() {}
-            @pure comptime fn factory() -> ComptimeClosure { return static_closure(hook) }
+            @pure
+            comptime fn factory() -> ComptimeClosure { return static_closure(hook) }
             @aspect(factory())
-            @pure fn decorated() -> i64 { return 42 }
-            @pure fn plain() -> i64 { return 42 }
+            @pure
+            fn decorated() -> i64 { return 42 }
+            @pure
+            fn plain() -> i64 { return 42 }
             pub fn wrapped(value: Option[i64]) -> i64 {
                 let fallback = decorated()
                 return value ?? fallback
