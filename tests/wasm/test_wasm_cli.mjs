@@ -1055,10 +1055,7 @@ async function runLayeredSelection(compiler, work, t, stage1) {
     const scenario = LAYERED_SCENARIO_GROUPS[name]
     assert.ok(scenario, name)
     if (scenario.requiresStage1 && !stage1) continue
-    if (scenario.title)
-      await t.test(scenario.title, subtest => scenario.run(compiler, work, subtest, stage1))
-    else
-      await scenario.run(compiler, work, t, stage1)
+    await t.test(scenario.title ?? name, subtest => scenario.run(compiler, work, subtest, stage1))
   }
 }
 
