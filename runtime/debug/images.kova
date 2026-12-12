@@ -1,0 +1,103 @@
+package rt.debug.images
+
+import rt.debug.packet.{IMAGE_STRIDE, debug_copy_text, memcpy}
+import rt.mem.arena_layout.{at, store}
+
+extern "C" fn kova_pal_debug_image_record(slot: u32) -> usize
+extern "C" fn kova_pal_debug_image_reserve() -> u32
+extern "C" fn kova_pal_debug_image_commit(slot: u32)
+extern "C" fn kova_pal_debug_image_slot(slot: u32) -> usize
+extern "C" fn kova_pal_debug_discover_images()
+extern "C" fn strcmp(left: usize, right: usize) -> i32
+
+const IMAGE_LIMIT: u32 = 16
+
+@io
+pub fn image_count(out: usize, capacity: usize) -> usize {
+    let limit: usize = if out == 0 { 0 } else { capacity }
+    let mut copied: usize = 0
+    let mut slot: u32 = 0
+    while slot < IMAGE_LIMIT {
+        let record = unsafe { kova_pal_debug_image_record(slot) }
+        if record != 0 {
+            if copied < limit {
+                let destination = out + copied * IMAGE_STRIDE
+                unsafe { let _ = memcpy(destination, record, IMAGE_STRIDE) }
+            }
+            copied += 1
+        }
+        slot += 1
+    }
+    return copied
+}
+
+@io
+pub fn snapshot_images(out: usize, capacity: usize) -> usize {
+    unsafe { kova_pal_debug_discover_images() }
+    return image_count(out, capacity)
+}
+
+@io
+pub fn publish_debug_image(name: usize, base: u64, size: u64, slide: u64, build_id: usize, flags: u32) -> u32 {
+    unsafe {
+        let slot = kova_pal_debug_image_reserve()
+        if slot >= IMAGE_LIMIT { return 0 }
+        let record = kova_pal_debug_image_slot(slot)
+        // Reservations are unique and native storage is zero-initialized.
+        store[u32](record, slot + 1)
+        store[u32](record + 4, flags)
+        store[u64](record + 8, base)
+        store[u64](record + 16, size)
+        store[u64](record + 24, slide)
+        debug_copy_text(record + 32, name, 128)
+        debug_copy_text(record + 160, build_id, 64)
+        kova_pal_debug_image_commit(slot)
+        return slot + 1
+    }
+}
+
+@io
+pub fn register_debug_image(name: usize, base: u64, size: u64, build_id: usize) -> bool {
+    if name == 0 || base == 0 { return false }
+    unsafe {
+        if *at[u8](name) == 0 { return false }
+        let mut slot: u32 = 0
+        while slot < IMAGE_LIMIT {
+            let record = kova_pal_debug_image_record(slot)
+            if record != 0 && *at[u64](record + 8) == base && strcmp(record + 32, name) == 0 {
+                return true
+            }
+            slot += 1
+        }
+    }
+    return publish_debug_image(name, base, size, 0, build_id, 0) != 0
+}
+
+@io
+pub fn main_image_base() -> u64 {
+    let mut slot: u32 = 0
+    unsafe {
+        while slot < IMAGE_LIMIT {
+            let record = kova_pal_debug_image_record(slot)
+            if record != 0 && (*at[u32](record + 4) & 1) != 0 { return *at[u64](record + 8) }
+            slot += 1
+        }
+    }
+    return 0
+}
+
+@io
+pub fn find_address(pc: u64) -> usize {
+    let mut slot: u32 = 0
+    unsafe {
+        while slot < IMAGE_LIMIT {
+            let record = kova_pal_debug_image_record(slot)
+            if record != 0 {
+                let base = *at[u64](record + 8)
+                if pc >= base && pc - base < *at[u64](record + 16) { return record }
+            }
+            slot += 1
+        }
+    }
+    return 0
+}

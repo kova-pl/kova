@@ -784,7 +784,7 @@ def stage1_keys(
     if executable_identity is not None:
         if bootstrap not in {"stage0", "seed"}:
             raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
-        # Match the native memory roots in CMake's _kova_rt_subsystem_roots.
+        # Match the native memory and debug/OS roots in CMake's runtime archive.
         memory_roots = (
             "runtime/mem/c_abi_exports.kova",
             "runtime/mem/island.kova",
@@ -792,6 +792,11 @@ def stage1_keys(
             "runtime/mem/arena_island.kova",
             "runtime/mem/system_allocator.kova",
             "runtime/mem/perf_counters.kova",
+        )
+        debug_os_roots = (
+            "runtime/debug/c_abi_exports.kova",
+            "runtime/os/c_abi_exports.kova",
+            "runtime/host/os_c_abi_exports.kova",
         )
         closure = {
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
@@ -809,11 +814,15 @@ def stage1_keys(
                 path: stage1_import_hash(root, Path(path))
                 for path in memory_roots if (root / path).is_file()
             },
+            "native_kova_debug_os": {
+                path: stage1_import_hash(root, Path(path))
+                for path in debug_os_roots if (root / path).is_file()
+            },
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
-                "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c",
+                "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_debug_os_stubs.c",
                 "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),

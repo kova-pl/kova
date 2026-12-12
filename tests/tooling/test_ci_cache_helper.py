@@ -431,6 +431,8 @@ class NativeKeysTests(RepositoryFixture):
         )
         for module in ("arena_pool", "arena_observation", "system_allocator", "perf_counters"):
             self.write(f"runtime/mem/{module}.kova", f"package rt.mem.{module}\n")
+        self.write("runtime/debug/c_abi_exports.kova", "package rt.debug.c_abi_exports\nimport rt.debug.packet\n")
+        self.write("runtime/debug/packet.kova", "package rt.debug.packet\n")
 
         def key(*args, **changes):
             return self.native_keys(
@@ -454,7 +456,8 @@ class NativeKeysTests(RepositoryFixture):
             "runtime/mem/arena_pool.kova", "runtime/mem/arena_observation.kova",
             "runtime/mem/system_allocator.kova", "runtime/mem/perf_counters.kova",
             "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
-            "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c",
+            "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_debug_os_stubs.c",
+            "runtime/debug/packet.kova", "runtime/os/c_abi_exports.kova", "runtime/host/os_c_abi_exports.kova",
             "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",

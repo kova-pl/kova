@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436, KOV-1440, and KOV-1441 move scheduler, memory, and I/O code to Kova.
-DEFAULT_MAX_LINES = 34_796
+# Combined C runtime after scheduler, memory, I/O, and debug/OS migrations.
+DEFAULT_MAX_LINES = 34_241
 
 
 def main():
