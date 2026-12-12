@@ -3,8 +3,8 @@ import {createHash} from "node:crypto"
 import {readFile} from "node:fs/promises"
 import test from "node:test"
 import {gzipSync} from "node:zlib"
-import {createLoader} from "../../std/wasm/loader/keel-loader.mjs"
-import {bindHost} from "../../std/wasm/loader/keel-wasm-host.mjs"
+import {createLoader} from "../../runtime/wasm/loader/keel-loader.mjs"
+import {bindHost} from "../../runtime/wasm/loader/keel-wasm-host.mjs"
 
 const leb = number => {
   const bytes = []
@@ -99,8 +99,8 @@ function streamingServer(files, importmap) {
 }
 
 test("loader source and gzip fit the byte budgets", async () => {
-  const source = await readFile(new URL("../../std/wasm/loader/keel-loader.mjs", import.meta.url))
-  const host = await readFile(new URL("../../std/wasm/loader/keel-wasm-host.mjs", import.meta.url))
+  const source = await readFile(new URL("../../runtime/wasm/loader/keel-loader.mjs", import.meta.url))
+  const host = await readFile(new URL("../../runtime/wasm/loader/keel-wasm-host.mjs", import.meta.url))
   const gzip = gzipSync(source).length
   const combined = gzip + gzipSync(host).length
   assert.ok(source.length < 3000, `loader source is ${source.length} bytes`)

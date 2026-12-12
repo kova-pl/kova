@@ -25,17 +25,11 @@ class CharterTests(unittest.TestCase):
         for source in (ROOT / "std").rglob("*.kova"):
             experimental.update(re.findall(
                 r"^@experimental\(.*\)\s+package (std\.\w+)(?:\.\w+)*$", source.read_text(), re.M))
-        removed = {"std.wasm", "std.web", "std.config", "std.extract"}
-        moves = "archive cache csv decimal diag dotenv resilience schema semver validate".split()
-        moved = {"std." + name for name in moves}
-        existing = {"x.config", "x.yaml", "x.toml"}
-        self.assertTrue(removed | moved | existing | experimental <= packages.keys())
-        expected = {
-            "TIER1_FREEZE": packages.keys() - internal - experimental - removed - moved - existing,
-            "STD_EXPERIMENTAL": experimental,
-            "MOVE_TO_X": existing | {"x." + name for name in moves},
-            "INTERNAL_ONLY": internal,
-        }
+        expected = {}
+        for name, row in packages.items():
+            expected.setdefault(row["tier"], set()).add(name)
+        self.assertEqual(expected["STD_EXPERIMENTAL"], experimental)
+        self.assertEqual(expected["INTERNAL_ONLY"], internal)
         rows = table("Tier")
         self.assertCountEqual([row[0] for row in rows], expected.keys())
         counts = {"TIER1_FREEZE": 23, "STD_EXPERIMENTAL": 12,

@@ -233,10 +233,10 @@ def run_full_tri_target_signoff() -> dict[str, Any]:
     if not incremental_verified:
         raise AssertionError("Incremental numeric HIR facts diverged from a clean analysis")
 
-    esm_rt_path = REPO_ROOT / "std" / "web" / "esm_runtime.mjs"
-    async_rt_path = REPO_ROOT / "std" / "web" / "host_async_runtime.mjs"
-    abi_bridge_path = REPO_ROOT / "std" / "wasm" / "loader" / "kova-wasm-abi-bridge.mjs"
-    hybrid_loader_path = REPO_ROOT / "std" / "wasm" / "loader" / "kova-hybrid-loader.mjs"
+    esm_rt_path = REPO_ROOT / "runtime" / "web" / "esm_runtime.mjs"
+    async_rt_path = REPO_ROOT / "runtime" / "web" / "host_async_runtime.mjs"
+    abi_bridge_path = REPO_ROOT / "runtime" / "wasm" / "loader" / "kova-wasm-abi-bridge.mjs"
+    hybrid_loader_path = REPO_ROOT / "runtime" / "wasm" / "loader" / "kova-hybrid-loader.mjs"
     runtime_url = "data:text/javascript;base64," + base64.b64encode(esm_rt_path.read_bytes()).decode("ascii")
     emitted = compile_kova_to_esm("numeric", source, runtime_url)["esm_source"]
     module_url = "data:text/javascript;base64," + base64.b64encode(emitted.encode("utf-8")).decode("ascii")

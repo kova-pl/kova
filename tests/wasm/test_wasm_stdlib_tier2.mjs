@@ -442,7 +442,7 @@ async function verifyExhaustedWasiRandom(module) {
 
 const pureFixture = `
 import std.collections.{Vec}
-import std.decimal.{Decimal}
+import x.decimal.{Decimal}
 import std.math.{FloatMath, total_cmp_f64}
 import std.rand.{Rng}
 import std.time.{Duration, DateTime}

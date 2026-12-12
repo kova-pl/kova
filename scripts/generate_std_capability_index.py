@@ -135,7 +135,7 @@ def generate(root, destination):
     for package, row in manifest["packages"].items():
         if not re.fullmatch(PACKAGE, package) or PRIVATE_NAMESPACE.search(package):
             continue
-        stability = row.get("stability", "Stable" if row["tier"] == "core" else "Beta")
+        stability = row.get("stability", "Stable" if row["tier"] == "TIER1_FREEZE" else "Beta")
         if stability in PUBLIC_STABILITIES:
             policies[package] = stability
 

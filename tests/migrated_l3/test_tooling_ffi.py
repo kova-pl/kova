@@ -517,7 +517,7 @@ pub extern "C" fn imported_native(p: *mut void)
 fn call(p: *mut void) { imported_native(p) }
 """)
         self.assertIn("E0224", self.check("check", consumer, "--format=json", status=1))
-        bundled = self.write("bootstrap-ffi.kova", "import std.cache\nimport std.math\nfn main() {}\n")
+        bundled = self.write("bootstrap-ffi.kova", "import x.cache\nimport std.math\nfn main() {}\n")
         self.check("check", bundled)
 
     def test_syntax_only(self):

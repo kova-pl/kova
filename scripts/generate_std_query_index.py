@@ -432,7 +432,7 @@ def build_rows(root):
     implementations = defaultdict(list)
     suggestions = defaultdict(set)
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
-    core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
+    core = {name for name, package in policy["packages"].items() if package["tier"] == "TIER1_FREEZE"}
     experimental_modules = set()
     modules = public_modules(root, experimental_modules)
     declarations = {}

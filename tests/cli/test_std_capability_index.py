@@ -52,10 +52,10 @@ class CapabilityIndexTests(unittest.TestCase):
         (tmp_path / "contracts").mkdir()
         (tmp_path / "contracts/std_core_manifest.json").write_text(json.dumps({
             "packages": {
-                "std.sample": {"tier": "core"},
-                "std.draft": {"tier": "core", "stability": "Experimental"},
-                "std.internal": {"tier": "core"},
-                "x.sample": {"tier": "core"},
+                "std.sample": {"tier": "TIER1_FREEZE"},
+                "std.draft": {"tier": "TIER1_FREEZE", "stability": "Experimental"},
+                "std.internal": {"tier": "TIER1_FREEZE"},
+                "x.sample": {"tier": "TIER1_FREEZE"},
             },
         }))
         for module in ("std.sample", "std.draft", "std.internal", "x.sample"):

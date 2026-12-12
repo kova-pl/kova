@@ -31,8 +31,8 @@ def stage_distribution(work):
     distribution = work / "distribution"
     for source in sorted((ROOT / "std").rglob("*.kova")):
         write(distribution / "std", source.relative_to(ROOT / "std"), read(source))
-    for loader in (ROOT / "std/wasm/loader").glob("*.mjs"):
-        write(distribution / "std/wasm/loader", loader.name, read(loader))
+    for loader in (ROOT / "runtime/wasm/loader").glob("*.mjs"):
+        write(distribution / "runtime/wasm/loader", loader.name, read(loader))
     write(distribution, "compiler/cutover_compiler.kova",
           "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
     write(distribution, "std/cutover_std/cutover_std.kova",

@@ -106,7 +106,7 @@ class StageBSdkTests(unittest.TestCase):
                 assert package.extractfile(f"{generation}/packages.json").read() == manifest
                 assert records["target"] == triple
                 assert records["abi"] == SDK_ABI
-                assert {"std.archive.tar", "std.http", "std.decimal"} <= records["packages"].keys()
+                assert {"std.http", "std.crypto", "std.compress"} <= records["packages"].keys()
                 for name, row in records["packages"].items():
                     metadata = json.load(package.extractfile(f"{generation}/{row['bmeta']}"))
                     assert metadata["version"] in (1, 2) and metadata["fingerprint"]

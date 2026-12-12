@@ -68,7 +68,7 @@ cd "$work"
 
 if [[ "$mode" == bootstrap || "$mode" == both ]]; then
     mkdir bootstrap
-    cp "$root"/std/semver/kernel/*.kova "$here"/bootstrap.kova "$here"/*_cases.kova bootstrap/
+    cp "$root"/x/semver/kernel/*.kova "$here"/bootstrap.kova "$here"/*_cases.kova bootstrap/
     "$compiler" test bootstrap/bootstrap.kova
 fi
 

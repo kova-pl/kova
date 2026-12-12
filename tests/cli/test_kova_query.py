@@ -78,7 +78,7 @@ impl Visible {
             root = Path(temp)
             (root / "contracts").mkdir()
             (root / "contracts/std_core_manifest.json").write_text(
-                json.dumps({"packages": {"std.sample": {"tier": "core"}}}), encoding="utf-8"
+                json.dumps({"packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
             )
             (root / "std/sample").mkdir(parents=True)
             (root / "std/sample/sample.kova").write_text(source, encoding="utf-8")
