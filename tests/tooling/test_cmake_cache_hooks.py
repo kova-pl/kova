@@ -350,6 +350,9 @@ class CMakeCacheHooksTests(unittest.TestCase):
     def test_static_compiler_only_rejects_shared_backend_response(self):
         rsp = self.work / "backend.rsp"
         nested = self.work / "nested backend.rsp"
+        # Satisfy the host-shim check before testing static link policy.
+        _, current = self.build_host_shim_archives()
+        valid_backend = f'"{current}"\n'
         options = ["-DKEEL_BOOTSTRAP_FROM_SEED=OFF", f"-DKOVA_BOOTSTRAP={sys.executable}",
                    f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}"]
         if sys.platform.startswith("linux"):
@@ -365,13 +368,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 if mode == "KOVA_STATIC_TOOLCHAIN":
                     nested.write_text(entry, encoding="utf-8")
                     entry = f'"@{nested}"\n'
-                rsp.write_text(entry, encoding="utf-8")
+                rsp.write_text(valid_backend + entry, encoding="utf-8")
                 build = self.work / mode
                 result = self.configure(build, *options, f"-D{mode}=ON", succeeds=False)
                 self.assertIn("forbids shared backend input", result.stderr)
                 self.assertIn(library, result.stderr)
 
-                rsp.write_text(f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
+                rsp.write_text(valid_backend + f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
                 self.configure(build, *options, f"-D{mode}=ON")
 
     def test_static_response_rejects_backend_library_flags(self):
@@ -405,7 +408,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.command(sys.executable, script, "--validate-static-response", rsp)
 
-    def test_prebuilt_backend_requires_defined_host_shims(self):
+    def build_host_shim_archives(self):
         shims = (
             "keel_host_clonefile", "keel_host_file_fileno", "keel_host_fsync",
             "keel_host_hard_link", "keel_host_lstat_raw", "keel_host_pwrite", "keel_host_sha256",
@@ -431,8 +434,10 @@ class CMakeCacheHooksTests(unittest.TestCase):
         fixture = self.work / "archives"
         self.command("cmake", "-S", self.work, "-B", fixture, "-G", "Ninja")
         self.command("cmake", "--build", fixture)
-        legacy, current = (fixture / "archives.txt").read_text(encoding="utf-8").splitlines()
+        return (fixture / "archives.txt").read_text(encoding="utf-8").splitlines()
 
+    def test_prebuilt_backend_requires_defined_host_shims(self):
+        legacy, current = self.build_host_shim_archives()
         compiler = self.work / "bootstrap.py"
         compiler.touch()
         rsp = self.work / "keel_backend_libs.rsp"
