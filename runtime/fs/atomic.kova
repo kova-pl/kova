@@ -30,7 +30,7 @@ pub struct Temporary {
     pub name: usize,
 }
 
-fn temp_name(name: usize, digits: usize) -> bool {
+pub fn temp_name(name: usize, digits: usize) -> bool {
     if !unsafe { keel_pal_fs_entropy(name + 6, digits / 2) } { return false }
     let prefix: [6]u8 = [46, 107, 101, 101, 108, 45]
     for i in 0..6 { store[u8](name + builtin.lossy_to[usize](i), prefix[i]) }
@@ -79,6 +79,32 @@ pub fn temporary(at: Walk, avoid: usize) -> Result[Temporary, i32] {
         if fd >= 0 { return Ok(Temporary { fd: fd, name: name }) }
         status = builtin.lossy_to[i32](-fd)
         if status != BUSY { break }
+    }
+    unsafe { free(name) }
+    return Err(status)
+}
+
+pub fn temporary_clone(at: Walk, input: i64) -> Result[Temporary, i32] {
+    let name = unsafe { malloc(TEMP_FILE_BYTES) }
+    if name == 0 { return Err(OTHER) }
+    let mut status = BUSY
+    for _ in 0..TEMP_ATTEMPTS {
+        if !temp_name(name, 32) {
+            status = OTHER
+            break
+        }
+        if unsafe { strcmp(at.leaf, name) == 0 } { continue }
+        status = confined(at)
+        if status != OK { break }
+        status = unsafe { keel_pal_fs_clone(input, at.parent, name) }
+        if status == BUSY { continue }
+        if status == OK {
+            let fd = regular(at.root, at.parent, at.relative, at.leaf, name, READ)
+            if fd >= 0 { return Ok(Temporary { fd: fd, name: name }) }
+            unsafe { let _ = keel_pal_fs_unlink(at.parent, name, false) }
+            status = builtin.lossy_to[i32](-fd)
+        }
+        break
     }
     unsafe { free(name) }
     return Err(status)
