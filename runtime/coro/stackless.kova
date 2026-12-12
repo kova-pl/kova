@@ -1,0 +1,749 @@
+// Stackless tasks carry their ready, wait and timer links in the task record.
+package rt.sync.stackless
+
+import rt.atomic.{atomic_load_i64, atomic_fetch_add_i64_ordered}
+
+const MAX_SIZE: usize = 18446744073709551615
+const MAX_TIME: u64 = 18446744073709551615
+const READY: i32 = 0
+const RUNNING: i32 = 1
+const PARKED: i32 = 2
+const PENDING: i32 = 1
+const WAIT_OK: i64 = 1
+const WAIT_CLOSED: i32 = 4
+const WAIT_INIT_FAILED: i32 = 6
+const SPAWN_OVERLOADED: i32 = 1
+const SPAWN_SHUTTING_DOWN: i32 = 2
+const IO_OTHER: i32 = 10
+const IO_CANCELED: i32 = 4
+
+// The PAL initializes the platform view at the start of each allocation.
+const S_GATE: usize = 0
+const S_PARK: usize = 8
+const S_TIMERS: usize = 16
+const S_WORKERS: usize = 24
+const S_READY_HEAD: usize = 32
+const S_READY_TAIL: usize = 40
+const S_WAIT_HEAD: usize = 48
+const S_WAIT_TAIL: usize = 56
+const S_ACTIVE: usize = 64
+const S_SPAWNED: usize = 72
+const S_COMPLETED: usize = 80
+const S_LIMIT: usize = 88
+const S_STARTED: usize = 96
+const S_LOCAL: usize = 104
+const S_SHUTDOWN: usize = 105
+const S_BYTES: usize = 112
+
+// The intrusive timer node is first so the timer pop returns the task address.
+const T_SLAB: usize = 40
+const T_ENVELOPE: usize = 48
+const T_CAUSAL: usize = 56
+const T_LOCAL_SLOT: usize = 64
+const T_WAIT_OP: usize = 72
+const T_WAIT_NODE: usize = 80
+const T_SCHED: usize = 88
+const T_ENTRY: usize = 96
+const T_ARG: usize = 104
+const T_HANDLE: usize = 112
+const T_FRAME_HEAD: usize = 120
+const T_CARRIER: usize = 128
+const T_DEADLINE: usize = 136
+const T_STATUS: usize = 144
+const T_WAIT_CHANNEL: usize = 152
+const T_NEXT_READY: usize = 160
+const T_PREV_WAIT: usize = 168
+const T_NEXT_WAIT: usize = 176
+const T_STATE: usize = 184
+const T_REARM: usize = 188
+const T_TIMER_ARMED: usize = 189
+const T_WAIT_ARMED: usize = 190
+const T_DESTROYING: usize = 191
+const T_WAIT_LINKED: usize = 192
+const T_BYTES: usize = 200
+
+@repr(.c)
+struct SlStats {
+    spawned: i64,
+    completed: i64,
+    active: i64,
+    suspends: i64,
+    frame_bytes_live: i64,
+    frame_bytes_peak: i64,
+    stackful_fallbacks: i64,
+}
+
+type SlWorker = extern "C" fn(usize)
+type SlEntry = extern "C" fn(usize) -> usize
+type SlTimerCallback = extern "C" fn(usize, i32)
+
+const G_SPAWNED: usize = 0
+const G_COMPLETED: usize = 8
+const G_ACTIVE: usize = 16
+const G_SUSPENDS: usize = 24
+const G_FALLBACKS: usize = 32
+
+extern "C" fn kova_sl_stat_storage() -> usize
+@no_suspend
+extern "C" fn kova_sl_tls() -> usize
+extern "C" fn free(ptr: usize)
+extern "C" fn kova_sl_sched_alloc(bytes: usize, workers: usize) -> usize
+extern "C" fn kova_sl_task_alloc(bytes: usize) -> usize
+extern "C" fn kova_sl_task_free(task: usize)
+extern "C" fn kova_sl_worker_start(workers: usize, index: usize, entry: SlWorker, arg: usize) -> bool
+extern "C" fn kova_sl_worker_join(workers: usize, index: usize)
+extern "C" fn kova_sl_wait_reset(task: usize)
+extern "C" fn kova_sl_perf_suspend()
+extern "C" fn kova_sl_perf_fallback()
+extern "C" fn kova_sl_heartbeat_enter(now: u64, frame: usize, previous: usize)
+extern "C" fn kova_sl_heartbeat_leave(previous: usize)
+extern "C" fn keel_os_mutex_lock(gate: usize)
+extern "C" fn keel_os_mutex_unlock(gate: usize)
+extern "C" fn keel_os_mutex_destroy(gate: usize)
+extern "C" fn kova_sched_park_publish(park: usize, count: usize)
+extern "C" fn kova_sched_park_begin(park: usize) -> u32
+extern "C" fn kova_sched_park_end(park: usize)
+extern "C" fn kova_sched_park_wait(park: usize, epoch: u32, deadline: u64)
+extern "C" fn kova_timer_insert(timers: usize, task: usize, deadline: u64)
+extern "C" fn kova_timer_pop(timers: usize, now: u64) -> usize
+extern "C" fn kova_timer_next(timers: usize) -> u64
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_heartbeat_attach()
+extern "C" fn keel_heartbeat_detach()
+extern "C" fn keel_carrier_warn_stall(started: u64)
+extern "C" fn keel_task_current_exec() -> usize
+extern "C" fn keel_task_envelope_swap(envelope: usize) -> usize
+extern "C" fn keel_task_is_canceled() -> bool
+extern "C" fn keel_async_slab_destroy(slab: usize)
+extern "C" fn keel_async_slab_read_stats(stats: usize)
+extern "C" fn keel_sl_coro_step(handle: usize) -> i32
+extern "C" fn keel_sl_coro_destroy(handle: usize)
+extern "C" fn keel_wait_op_begin_park(op: usize) -> bool
+extern "C" fn keel_mpmc_chan_wait_op_cancel_recv(channel: i64, op: usize, node: usize)
+extern "C" fn keel_mpmc_chan_wait_op_arm_recv(channel: i64, op: usize, node: usize, out: i64, status: usize) -> bool
+extern "C" fn keel_mpmc_chan_wait_op_arm_send(channel: i64, value: i64, op: usize, node: usize, status: usize) -> bool
+extern "C" fn keel_mpmc_chan_try_recv_status(channel: i64, out: i64, status: usize) -> bool
+extern "C" fn keel_mpmc_chan_try_send_status(channel: i64, value: i64, status: usize) -> bool
+extern "C" fn keel_reactor_sleep_async(reactor: i64, ns: u64, cancel: i64, entry: SlTimerCallback, task: usize, timer: usize) -> i32
+extern "C" fn keel_reactor_timer_poll(timer: usize, result: usize) -> bool
+extern "C" fn keel_reactor_timer_release(timer: usize)
+
+fn sl_read[T](base: usize, offset: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](base + offset) }
+}
+
+fn sl_write[T](base: usize, offset: usize, value: T) {
+    unsafe {
+        let address = ptr.from_addr[*mut T](base + offset)
+        *address = value
+    }
+}
+
+@no_suspend
+fn sl_current() -> usize { return sl_read[usize](unsafe { kova_sl_tls() }, 0) }
+
+@no_suspend
+fn sl_set_current(task: usize) { sl_write[usize](unsafe { kova_sl_tls() }, 0, task) }
+
+@no_suspend
+fn sl_get_status() -> i64 { return sl_read[i64](unsafe { kova_sl_tls() }, 8) }
+
+@no_suspend
+fn sl_set_thread_status(status: i64) { sl_write[i64](unsafe { kova_sl_tls() }, 8, status) }
+
+@export("kova_sl_current_slab")
+fn sl_current_slab() -> usize {
+    let task = sl_current()
+    return if task == 0 { 0 } else { sl_read[usize](task, T_SLAB) }
+}
+
+@export("keel_async_frame_slot")
+fn sl_frame_slot() -> usize {
+    let task = sl_current()
+    return if task == 0 { 0 } else { task + T_FRAME_HEAD }
+}
+
+@export("keel_stackless_owner_id_slot")
+fn sl_owner_slot() -> usize {
+    let task = sl_current()
+    return if task == 0 { 0 } else { sl_read[usize](task, T_ENVELOPE) }
+}
+
+fn sl_current_bound() -> usize {
+    let task = sl_current()
+    if task != 0 && sl_read[usize](task, T_CARRIER) == unsafe { keel_task_current_exec() } {
+        return task
+    }
+    return 0
+}
+
+@export("keel_stackless_causal_slot")
+fn sl_causal_slot() -> usize {
+    let task = sl_current_bound()
+    return if task == 0 { 0 } else { sl_read[usize](task, T_CAUSAL) }
+}
+
+@export("keel_stackless_task_local_slot")
+fn sl_local_slot() -> usize {
+    let task = sl_current_bound()
+    return if task == 0 { 0 } else { sl_read[usize](task, T_LOCAL_SLOT) }
+}
+
+fn sl_lock(sched: usize) { unsafe { keel_os_mutex_lock(sl_read[usize](sched, S_GATE)) } }
+fn sl_unlock(sched: usize) { unsafe { keel_os_mutex_unlock(sl_read[usize](sched, S_GATE)) } }
+fn sl_signal(sched: usize) { unsafe { kova_sched_park_publish(sl_read[usize](sched, S_PARK), MAX_SIZE) } }
+
+fn sl_wait_until(sched: usize, deadline: u64) {
+    unsafe {
+        let park = sl_read[usize](sched, S_PARK)
+        let epoch = kova_sched_park_begin(park)
+        sl_unlock(sched)
+        kova_sched_park_wait(park, epoch, deadline)
+        kova_sched_park_end(park)
+        sl_lock(sched)
+    }
+}
+
+fn sl_ready_push(sched: usize, task: usize) {
+    sl_write[usize](task, T_NEXT_READY, 0)
+    sl_write[i32](task, T_STATE, READY)
+    let tail = sl_read[usize](sched, S_READY_TAIL)
+    if tail == 0 { sl_write[usize](sched, S_READY_HEAD, task) }
+    else { sl_write[usize](tail, T_NEXT_READY, task) }
+    sl_write[usize](sched, S_READY_TAIL, task)
+}
+
+fn sl_ready_pop(sched: usize) -> usize {
+    let task = sl_read[usize](sched, S_READY_HEAD)
+    if task == 0 { return 0 }
+    let next = sl_read[usize](task, T_NEXT_READY)
+    sl_write[usize](sched, S_READY_HEAD, next)
+    if next == 0 { sl_write[usize](sched, S_READY_TAIL, 0) }
+    sl_write[usize](task, T_NEXT_READY, 0)
+    sl_write[i32](task, T_STATE, RUNNING)
+    return task
+}
+
+fn sl_wait_link(sched: usize, task: usize) {
+    if sl_read[bool](task, T_WAIT_LINKED) { return }
+    let tail = sl_read[usize](sched, S_WAIT_TAIL)
+    sl_write[usize](task, T_PREV_WAIT, tail)
+    sl_write[usize](task, T_NEXT_WAIT, 0)
+    if tail == 0 { sl_write[usize](sched, S_WAIT_HEAD, task) }
+    else { sl_write[usize](tail, T_NEXT_WAIT, task) }
+    sl_write[usize](sched, S_WAIT_TAIL, task)
+    sl_write[bool](task, T_WAIT_LINKED, true)
+}
+
+fn sl_wait_unlink(sched: usize, task: usize) {
+    if !sl_read[bool](task, T_WAIT_LINKED) { return }
+    let previous = sl_read[usize](task, T_PREV_WAIT)
+    let next = sl_read[usize](task, T_NEXT_WAIT)
+    if previous == 0 { sl_write[usize](sched, S_WAIT_HEAD, next) }
+    else { sl_write[usize](previous, T_NEXT_WAIT, next) }
+    if next == 0 { sl_write[usize](sched, S_WAIT_TAIL, previous) }
+    else { sl_write[usize](next, T_PREV_WAIT, previous) }
+    sl_write[usize](task, T_PREV_WAIT, 0)
+    sl_write[usize](task, T_NEXT_WAIT, 0)
+    sl_write[bool](task, T_WAIT_LINKED, false)
+}
+
+fn sl_wake_locked(sched: usize, task: usize) {
+    sl_wait_unlink(sched, task)
+    if sl_read[bool](task, T_DESTROYING) { return }
+    let state = sl_read[i32](task, T_STATE)
+    if state == RUNNING { sl_write[bool](task, T_REARM, true) }
+    if state == PARKED {
+        sl_ready_push(sched, task)
+        sl_signal(sched)
+    }
+}
+
+@export("kova_sl_wait_wake")
+fn sl_wait_wake(task: usize, status: i32) {
+    let sched = sl_read[usize](task, T_SCHED)
+    sl_lock(sched)
+    if status != 0 { sl_write[i64](task, T_STATUS, status as i64) }
+    sl_write[bool](task, T_WAIT_ARMED, false)
+    sl_wake_locked(sched, task)
+    sl_unlock(sched)
+}
+
+fn sl_move_due(sched: usize, now: u64) {
+    unsafe {
+        let timers = sl_read[usize](sched, S_TIMERS)
+        let mut task = kova_timer_pop(timers, now)
+        while task != 0 {
+            if sl_read[i32](task, T_STATE) == PARKED { sl_ready_push(sched, task) }
+            task = kova_timer_pop(timers, now)
+        }
+    }
+}
+
+fn sl_complete(sched: usize, task: usize) {
+    unsafe { keel_async_slab_destroy(sl_read[usize](task, T_SLAB)) }
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
+    sl_lock(sched)
+    sl_wait_unlink(sched, task)
+    let completed = sl_read[usize](sched, S_COMPLETED)
+    if completed < MAX_SIZE { sl_write[usize](sched, S_COMPLETED, completed + 1) }
+    let active = sl_read[usize](sched, S_ACTIVE)
+    if active > 0 { sl_write[usize](sched, S_ACTIVE, active - 1) }
+    if sl_read[usize](sched, S_ACTIVE) == 0 { sl_signal(sched) }
+    sl_unlock(sched)
+    unsafe { kova_sl_task_free(task) }
+}
+
+fn sl_bind(task: usize) -> usize {
+    unsafe {
+        sl_write[usize](task, T_CARRIER, keel_task_current_exec())
+        sl_set_current(task)
+        return keel_task_envelope_swap(sl_read[usize](task, T_ENVELOPE))
+    }
+}
+
+fn sl_drop_handle(task: usize) {
+    let handle = sl_read[usize](task, T_HANDLE)
+    if handle != 0 {
+        unsafe { keel_sl_coro_destroy(handle) }
+        sl_write[usize](task, T_HANDLE, 0)
+    }
+}
+
+fn sl_run(task: usize) {
+    let sched = sl_read[usize](task, T_SCHED)
+    let previous_task = sl_current()
+    let previous_status = sl_get_status()
+    let previous_envelope = sl_bind(task)
+    sl_set_thread_status(sl_read[i64](task, T_STATUS))
+    let started = unsafe { keel_monotonic_now_ns() }
+    let mut heartbeat: [5]u64 = [0; 5]
+    let done = unsafe {
+        let snapshot = builtin.addr(builtin.stack_addr(heartbeat))
+        kova_sl_heartbeat_enter(started, sl_read[usize](task, T_FRAME_HEAD), snapshot)
+        let mut handle = sl_read[usize](task, T_HANDLE)
+        if handle == 0 {
+            let entry = sl_read[SlEntry](task, T_ENTRY)
+            handle = entry(sl_read[usize](task, T_ARG))
+            sl_write[usize](task, T_HANDLE, handle)
+        }
+        let completed = handle == 0 || keel_sl_coro_step(handle) == 0
+        kova_sl_heartbeat_leave(snapshot)
+        keel_carrier_warn_stall(started)
+        if completed { sl_drop_handle(task) }
+        keel_task_envelope_swap(previous_envelope)
+        completed
+    }
+    sl_set_current(previous_task)
+    sl_set_thread_status(previous_status)
+    if done {
+        sl_complete(sched, task)
+        return
+    }
+
+    sl_lock(sched)
+    if sl_read[bool](task, T_REARM) {
+        sl_write[bool](task, T_REARM, false)
+        sl_ready_push(sched, task)
+    } else if sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED) {
+        sl_write[i32](task, T_STATE, PARKED)
+    } else if sl_read[bool](task, T_TIMER_ARMED) {
+        sl_write[bool](task, T_TIMER_ARMED, false)
+        sl_write[i32](task, T_STATE, PARKED)
+        unsafe { kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, sl_read[u64](task, T_DEADLINE)) }
+    } else {
+        sl_ready_push(sched, task)
+    }
+    sl_signal(sched)
+    sl_unlock(sched)
+}
+
+fn sl_worker(sched: usize) {
+    unsafe {
+        keel_heartbeat_attach()
+        while true {
+            sl_lock(sched)
+            sl_move_due(sched, keel_monotonic_now_ns())
+            while sl_read[usize](sched, S_READY_HEAD) == 0 && !sl_read[bool](sched, S_SHUTDOWN) {
+                sl_wait_until(sched, kova_timer_next(sl_read[usize](sched, S_TIMERS)))
+                sl_move_due(sched, keel_monotonic_now_ns())
+            }
+            let task = sl_ready_pop(sched)
+            sl_unlock(sched)
+            if task == 0 { break }
+            sl_run(task)
+        }
+        keel_heartbeat_detach()
+    }
+}
+
+fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
+    unsafe {
+        if armed {
+            keel_mpmc_chan_wait_op_cancel_recv(sl_read[i64](task, T_WAIT_CHANNEL),
+                sl_read[usize](task, T_WAIT_OP), sl_read[usize](task, T_WAIT_NODE))
+        }
+        let previous = sl_current()
+        let envelope = sl_bind(task)
+        sl_drop_handle(task)
+        keel_task_envelope_swap(envelope)
+        sl_set_current(previous)
+        keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
+        atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
+        let active = sl_read[usize](sched, S_ACTIVE)
+        if active > 0 { sl_write[usize](sched, S_ACTIVE, active - 1) }
+        kova_sl_task_free(task)
+    }
+}
+
+@export("keel_sl_sched_destroy")
+fn sl_destroy(sched: usize) {
+    if sched == 0 { return }
+    sl_lock(sched)
+    sl_write[bool](sched, S_SHUTDOWN, true)
+    sl_signal(sched)
+    sl_unlock(sched)
+    unsafe {
+        let workers = sl_read[usize](sched, S_WORKERS)
+        let started = sl_read[usize](sched, S_STARTED)
+        let mut i: usize = 0
+        while i < started {
+            kova_sl_worker_join(workers, i)
+            i += 1
+        }
+        while true {
+            sl_lock(sched)
+            let mut task = sl_read[usize](sched, S_WAIT_HEAD)
+            if task == 0 { task = sl_ready_pop(sched) }
+            if task == 0 { task = kova_timer_pop(sl_read[usize](sched, S_TIMERS), MAX_TIME) }
+            if task == 0 {
+                sl_unlock(sched)
+                break
+            }
+            sl_write[bool](task, T_DESTROYING, true)
+            sl_wait_unlink(sched, task)
+            let armed = sl_read[bool](task, T_WAIT_ARMED)
+            sl_write[bool](task, T_WAIT_ARMED, false)
+            sl_unlock(sched)
+            sl_destroy_idle(sched, task, armed)
+        }
+        keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
+        free(sched)
+    }
+}
+
+@export("keel_sl_sched_create")
+fn sl_create(num_workers: usize, max_tasks: usize) -> usize {
+    let count: usize = if num_workers == 0 { 2 } else { num_workers }
+    let sched = unsafe { kova_sl_sched_alloc(S_BYTES, count) }
+    if sched == 0 { return 0 }
+    sl_write[usize](sched, S_LIMIT, max_tasks)
+    let workers = sl_read[usize](sched, S_WORKERS)
+    let callback: SlWorker = |argument: usize| { sl_worker(argument) }
+    let mut started: usize = 0
+    while started < count {
+        if !unsafe { kova_sl_worker_start(workers, started, callback, sched) } {
+            sl_destroy(sched)
+            return 0
+        }
+        started += 1
+        sl_write[usize](sched, S_STARTED, started)
+    }
+    return sched
+}
+
+@export("keel_sl_sched_create_local")
+fn sl_create_local(max_tasks: usize) -> usize {
+    let sched = unsafe { kova_sl_sched_alloc(S_BYTES, 0) }
+    if sched != 0 {
+        sl_write[bool](sched, S_LOCAL, true)
+        sl_write[usize](sched, S_LIMIT, max_tasks)
+    }
+    return sched
+}
+
+@export("keel_sl_sched_spawn")
+fn sl_spawn(sched: usize, entry: usize, arg: usize) -> i32 {
+    if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
+    let task = unsafe { kova_sl_task_alloc(T_BYTES) }
+    if task == 0 { return SPAWN_OVERLOADED }
+    sl_write[usize](task, T_SCHED, sched)
+    sl_write[usize](task, T_ENTRY, entry)
+    sl_write[usize](task, T_ARG, arg)
+    sl_lock(sched)
+    let active = sl_read[usize](sched, S_ACTIVE)
+    let limit = sl_read[usize](sched, S_LIMIT)
+    let failure = if sl_read[bool](sched, S_SHUTDOWN) { SPAWN_SHUTTING_DOWN }
+        else if limit != 0 && active >= limit { SPAWN_OVERLOADED } else { 0 }
+    if failure != 0 {
+        sl_unlock(sched)
+        unsafe { kova_sl_task_free(task) }
+        return failure
+    }
+    sl_write[usize](sched, S_ACTIVE, active + 1)
+    sl_write[usize](sched, S_SPAWNED, sl_read[usize](sched, S_SPAWNED).wrapping_add(1))
+    sl_ready_push(sched, task)
+    sl_signal(sched)
+    sl_unlock(sched)
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_SPAWNED, 1, .AcqRel)
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, 1, .AcqRel)
+    return 0
+}
+
+fn sl_local_wait(sched: usize, deadline: u64) -> i32 {
+    unsafe {
+        keel_heartbeat_attach()
+        while true {
+            sl_lock(sched)
+            sl_move_due(sched, keel_monotonic_now_ns())
+            if sl_read[usize](sched, S_ACTIVE) == 0 {
+                sl_unlock(sched)
+                keel_heartbeat_detach()
+                return 1
+            }
+            let task = sl_ready_pop(sched)
+            if task != 0 {
+                sl_unlock(sched)
+                sl_run(task)
+                continue
+            }
+            let next = kova_timer_next(sl_read[usize](sched, S_TIMERS))
+            let wake = if deadline != 0 && (next == 0 || deadline < next) { deadline } else { next }
+            sl_wait_until(sched, wake)
+            sl_unlock(sched)
+            if deadline != 0 && keel_monotonic_now_ns() >= deadline {
+                sl_lock(sched)
+                let idle = sl_read[usize](sched, S_ACTIVE) == 0
+                sl_unlock(sched)
+                keel_heartbeat_detach()
+                return if idle { 1 } else { 0 }
+            }
+        }
+    }
+    return 0
+}
+
+@export("keel_sl_sched_wait_idle")
+fn sl_wait_idle(sched: usize, deadline_ns: i64) -> i32 {
+    if sched == 0 { return 0 }
+    let deadline: u64 = if deadline_ns > 0 { builtin.lossy_to[u64](deadline_ns) } else { 0 }
+    if sl_read[bool](sched, S_LOCAL) { return sl_local_wait(sched, deadline) }
+    sl_lock(sched)
+    while sl_read[usize](sched, S_ACTIVE) > 0 {
+        if deadline != 0 && unsafe { keel_monotonic_now_ns() } >= deadline { break }
+        sl_wait_until(sched, deadline)
+    }
+    let idle = sl_read[usize](sched, S_ACTIVE) == 0
+    sl_unlock(sched)
+    return if idle { 1 } else { 0 }
+}
+
+@export("kova_sl_read_stats")
+fn sl_read_stats(sched: usize, out: usize, global: bool) {
+    let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0,
+        frame_bytes_live: 0, frame_bytes_peak: 0, stackful_fallbacks: 0 }
+    if global {
+        stats.spawned = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_SPAWNED, .Relaxed)
+        stats.completed = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, .Relaxed)
+        stats.active = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, .Relaxed)
+    } else if sched != 0 {
+        sl_lock(sched)
+        stats.spawned = builtin.lossy_to[i64](sl_read[usize](sched, S_SPAWNED))
+        stats.completed = builtin.lossy_to[i64](sl_read[usize](sched, S_COMPLETED))
+        stats.active = builtin.lossy_to[i64](sl_read[usize](sched, S_ACTIVE))
+        sl_unlock(sched)
+    }
+    if global || sched != 0 {
+        stats.suspends = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_SUSPENDS, .Relaxed)
+        stats.stackful_fallbacks = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_FALLBACKS, .Relaxed)
+    }
+    sl_write[SlStats](out, 0, stats)
+    if global || sched != 0 { unsafe { keel_async_slab_read_stats(out) } }
+}
+
+@export("keel_sl_record_stackful_fallback")
+fn sl_record_fallback() {
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_FALLBACKS, 1, .Relaxed)
+    unsafe { kova_sl_perf_fallback() }
+}
+
+fn sl_suspend() {
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_SUSPENDS, 1, .AcqRel)
+    unsafe { kova_sl_perf_suspend() }
+}
+
+fn sl_set_status(status: i32) {
+    sl_set_thread_status(status as i64)
+    let task = sl_current()
+    if task != 0 { sl_write[i64](task, T_STATUS, status as i64) }
+}
+
+@export("keel_sl_yield_arm")
+fn sl_yield() -> i32 {
+    let task = sl_current()
+    if task == 0 { return 0 }
+    sl_write[bool](task, T_REARM, true)
+    sl_suspend()
+    return 1
+}
+
+@export("keel_sl_sleep_try")
+fn sl_sleep_try(ns: i64) -> i32 {
+    let task = sl_current()
+    if ns < 0 {
+        sl_set_status(IO_OTHER)
+        return IO_OTHER
+    }
+    if ns == 0 {
+        if task != 0 { sl_write[u64](task, T_DEADLINE, 0) }
+        sl_set_status(0)
+        return 0
+    }
+    if task == 0 { return 0 }
+    let deadline = sl_read[u64](task, T_DEADLINE)
+    if deadline != 0 && unsafe { keel_monotonic_now_ns() } >= deadline {
+        sl_write[u64](task, T_DEADLINE, 0)
+        sl_set_status(0)
+        return 0
+    }
+    return PENDING
+}
+
+@export("keel_sl_sleep_arm")
+fn sl_sleep_arm(ns: i64) -> i32 {
+    let task = sl_current()
+    if ns < 0 {
+        sl_set_status(IO_OTHER)
+        return IO_OTHER
+    }
+    if task == 0 { return 0 }
+    if ns == 0 {
+        sl_write[u64](task, T_DEADLINE, 0)
+        return 0
+    }
+    if sl_read[u64](task, T_DEADLINE) == 0 {
+        let now = unsafe { keel_monotonic_now_ns() }
+        let duration = builtin.lossy_to[u64](ns)
+        sl_write[u64](task, T_DEADLINE, if duration > MAX_TIME - now { MAX_TIME } else { now + duration })
+    }
+    sl_write[bool](task, T_TIMER_ARMED, true)
+    sl_suspend()
+    return 0
+}
+
+fn sl_timer_complete(task: usize) {
+    if task == 0 { return }
+    let sched = sl_read[usize](task, T_SCHED)
+    sl_lock(sched)
+    sl_wake_locked(sched, task)
+    sl_unlock(sched)
+}
+
+@export("keel_sl_reactor_sleep_arm")
+fn sl_reactor_arm(reactor: i64, ns: i64, cancel: i64, timer: usize) -> i32 {
+    sl_write[usize](timer, 0, 0)
+    if ns < 0 { return IO_OTHER }
+    if unsafe { keel_task_is_canceled() } { return IO_CANCELED }
+    let task = sl_current()
+    let sched: usize = if task == 0 { 0 } else { sl_read[usize](task, T_SCHED) }
+    if task != 0 {
+        sl_lock(sched)
+        sl_wait_link(sched, task)
+        sl_unlock(sched)
+    }
+    let notify: SlTimerCallback = |task: usize, _status: i32| { sl_timer_complete(task) }
+    let result = unsafe { keel_reactor_sleep_async(reactor, builtin.lossy_to[u64](ns), cancel, notify, task, timer) }
+    if sl_read[usize](timer, 0) != 0 {
+        sl_suspend()
+        return PENDING
+    }
+    if task != 0 {
+        sl_lock(sched)
+        sl_wait_unlink(sched, task)
+        sl_unlock(sched)
+    }
+    return result
+}
+
+@export("keel_sl_reactor_sleep_poll")
+fn sl_reactor_poll(timer: usize) -> i32 {
+    let handle = sl_read[usize](timer, 0)
+    let mut status: i32 = 0
+    unsafe {
+        if !keel_reactor_timer_poll(handle, builtin.addr(builtin.stack_addr(status))) { return PENDING }
+        keel_reactor_timer_release(handle)
+    }
+    sl_write[usize](timer, 0, 0)
+    return status
+}
+
+fn sl_channel_try(channel: i64, argument: i64, send: bool) -> i32 {
+    if channel == 0 || (!send && argument == 0) {
+        sl_set_status(WAIT_INIT_FAILED)
+        return WAIT_CLOSED
+    }
+    let mut status: i32 = 0
+    let ready = unsafe {
+        let out = builtin.addr(builtin.stack_addr(status))
+        if send { keel_mpmc_chan_try_send_status(channel, argument, out) }
+        else { keel_mpmc_chan_try_recv_status(channel, argument, out) }
+    }
+    sl_set_status(if ready { status } else { 0 })
+    return if ready { 0 } else { PENDING }
+}
+
+fn sl_channel_arm(channel: i64, argument: i64, send: bool) -> i32 {
+    let task = sl_current()
+    if task == 0 { return 0 }
+    if channel == 0 || (!send && argument == 0) {
+        sl_set_status(WAIT_INIT_FAILED)
+        return WAIT_INIT_FAILED
+    }
+    let sched = sl_read[usize](task, T_SCHED)
+    unsafe { kova_sl_wait_reset(task) }
+    sl_lock(sched)
+    sl_write[i64](task, T_WAIT_CHANNEL, channel)
+    sl_write[bool](task, T_WAIT_ARMED, true)
+    sl_write[i64](task, T_STATUS, 0)
+    sl_wait_link(sched, task)
+    sl_unlock(sched)
+
+    let op = sl_read[usize](task, T_WAIT_OP)
+    let node = sl_read[usize](task, T_WAIT_NODE)
+    let mut status = WAIT_CLOSED
+    let immediate = unsafe {
+        let out = builtin.addr(builtin.stack_addr(status))
+        if send { keel_mpmc_chan_wait_op_arm_send(channel, argument, op, node, out) }
+        else { keel_mpmc_chan_wait_op_arm_recv(channel, op, node, argument, out) }
+    }
+    if immediate {
+        sl_lock(sched)
+        sl_set_status(status)
+        sl_write[bool](task, T_WAIT_ARMED, false)
+        sl_wait_unlink(sched, task)
+        sl_unlock(sched)
+        return 0
+    }
+    unsafe { keel_wait_op_begin_park(op) }
+    sl_suspend()
+    return PENDING
+}
+
+@export("keel_sl_chan_recv_try")
+fn sl_recv_try(channel: i64, slot: i64) -> i32 { return sl_channel_try(channel, slot, false) }
+
+@export("keel_sl_chan_send_try")
+fn sl_send_try(channel: i64, value: i64) -> i32 { return sl_channel_try(channel, value, true) }
+
+@export("keel_sl_chan_recv_arm")
+fn sl_recv_arm(channel: i64, slot: i64) -> i32 { return sl_channel_arm(channel, slot, false) }
+
+@export("keel_sl_chan_send_arm")
+fn sl_send_arm(channel: i64, value: i64) -> i32 { return sl_channel_arm(channel, value, true) }
+
+@export("keel_sl_last_status")
+fn sl_last_status() -> i64 {
+    let status = sl_get_status()
+    return if status == 0 { WAIT_OK } else { status }
+}

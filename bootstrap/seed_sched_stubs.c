@@ -2,6 +2,9 @@
 #include "../runtime/native/rt_sched_home.h"
 #include "../runtime/native/rt_sched_park.h"
 #include "../runtime/native/rt_stack_quota.h"
+#include "../runtime/native/rt_stackless_internal.h"
+#include "../runtime/native/rt_causal_internal.h"
+#include "../runtime/native/rt_task_local_internal.h"
 #include "keel/runtime/rt_coro.h"
 #include <stdlib.h>
 
@@ -136,4 +139,35 @@ void keel_atomic_i64_store(keel_atomic_i64_t* cell, int64_t value, keel_mem_orde
 
 int64_t keel_atomic_i64_fetch_add(keel_atomic_i64_t* cell, int64_t delta, keel_mem_order_t order) {
     return atomic_fetch_add_explicit((_Atomic int64_t*)&cell->value, delta, seed_order(order));
+}
+
+/* The portable compiler uses stackful tasks. Resolve stackless references
+ * from the native archives until Stage-1 produces the Kova scheduler. */
+keel_async_slab_t* kova_sl_current_slab(void) { return NULL; }
+keel_async_frame_hdr_t** keel_async_frame_slot(void) { return NULL; }
+keel_task_causal_slot_t* keel_stackless_causal_slot(void) { return NULL; }
+keel_task_local_t** keel_stackless_task_local_slot(void) { return NULL; }
+uint64_t* keel_stackless_owner_id_slot(void) { return NULL; }
+
+keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
+    (void)workers; (void)limit;
+    abort();
+}
+keel_sl_sched_t* keel_sl_sched_create_local(size_t limit) { (void)limit; abort(); }
+void keel_sl_sched_destroy(keel_sl_sched_t* sched) { (void)sched; abort(); }
+int32_t keel_sl_sched_spawn(keel_sl_sched_t* sched, keel_sl_entry_fn_t entry, void* arg) {
+    (void)sched; (void)entry; (void)arg;
+    abort();
+}
+int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline) {
+    (void)sched; (void)deadline;
+    abort();
+}
+void keel_sl_record_stackful_fallback(void) { abort(); }
+
+void kova_sl_wait_wake(void* task, int32_t status) { (void)task; (void)status; abort(); }
+void kova_sl_read_stats(keel_sl_sched_t* sched, keel_sl_stats_t* stats, bool global) {
+    (void)global;
+    if (sched) abort();
+    *stats = (keel_sl_stats_t){0};
 }

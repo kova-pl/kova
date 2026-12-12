@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436 removes 219 net lines by moving the select ABI into Kova.
-DEFAULT_MAX_LINES = 39_688
+# KOV-1436 moves select and native stackless scheduling into Kova.
+DEFAULT_MAX_LINES = 39_227
 
 
 def main():

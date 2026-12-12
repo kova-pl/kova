@@ -607,7 +607,7 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_mem_island.c
     runtime/native/rt_retry_counter.c
     runtime/native/rt_types_core.c
-    runtime/native/rt_stackless.c
+    runtime/native/rt_async_frame_pal.c
 )
 set(_keel_wasm_gc_sources runtime/mem/gc_pal.c)
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
@@ -863,6 +863,8 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
     runtime/native/rt_coro_pal.c
+    runtime/native/rt_stackless_pal.c
+    runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
@@ -2170,6 +2172,7 @@ list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 # Keep the generated application entry reference in its own archive member.
 list(APPEND _kova_rt_subsystem_roots
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stackless.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/home_stack.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stack_quota.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
@@ -2356,7 +2359,8 @@ else()
         set(runtime_target_args ${_kova_rt_target_args})
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
            (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
-            piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "sched_select_abi"))
+            piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
+            piece_name STREQUAL "sched_select_abi"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
