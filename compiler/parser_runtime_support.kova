@@ -412,6 +412,72 @@ fn install_string_method_support(st: CompilerState) {
     collect_signatures(st, start, ivec_new())
 }
 
+// A negative view denotes a lexical loan (String), zero an expression
+// temporary, and a positive value the token naming a bound buffer view.
+fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
+    let mut active = read_state_cell(st.receiver_loans)
+    while active != 0 {
+        if ivec_get(ivec_get(active, 1), 0) == binding {
+            report_error_at(st, pos, "E0712", "cannot borrow a slice of a mutably borrowed owner")
+        }
+        active = ivec_get(active, 0)
+    }
+    let loan = ivec_new()
+    let _parent = ivec_push(loan, read_state_cell(st.string_loans))
+    let _owner = ivec_push(loan, binding)
+    let _view = ivec_push(loan, view)
+    write_state_cell(st.string_loans, loan)
+}
+
+// Retain a view through the statement containing its final reference.
+// Nested blocks may use a view again on a loop back edge, so only end
+// loans at statement boundaries in their declaring block.
+fn finish_slice_loans(st: CompilerState, base: i64, start: i64) {
+    let mut loan = read_state_cell(st.string_loans)
+    while loan != base {
+        let view = ivec_get(loan, 2)
+        if view >= 0 && ivec_get(loan, 1) >= 0 {
+            let mut live = false
+            let mut depth = 0
+            let mut at = start
+            while view > 0 && at < ivec_len(st.tok_kinds) {
+                let kind = ivec_get(st.tok_kinds, at)
+                if kind == 0 || (kind == 125 && depth == 0) { break }
+                if kind == 123 { depth += 1 }
+                if kind == 125 { depth -= 1 }
+                if kind == 1 && token_text(st, at) == token_text(st, view) {
+                    live = true
+                    break
+                }
+                at += 1
+            }
+            if !live { ivec_set(loan, 1, -2) }
+        }
+        loan = ivec_get(loan, 0)
+    }
+}
+
+fn bind_slice_loans(st: CompilerState, previous: i64, name: i64, first: i64) {
+    let mut loan = read_state_cell(st.string_loans)
+    while loan != previous {
+        if ivec_get(loan, 2) == 0 { ivec_set(loan, 2, name) }
+        loan = ivec_get(loan, 0)
+    }
+    // Reborrowing or aliasing an existing view extends the owner's loan.
+    while loan != 0 {
+        let view = ivec_get(loan, 2)
+        if view > 0 && ivec_get(loan, 1) >= 0 {
+            for at in first..cur_pos(st) {
+                if token_text(st, at) == token_text(st, view) {
+                    record_slice_loan(st, ivec_get(loan, 1), name, name)
+                    break
+                }
+            }
+        }
+        loan = ivec_get(loan, 0)
+    }
+}
+
 // Like a .$place receiver, the source must stay addressable. Even a
 // by-value String parameter has its own inline bytes in this frame.
 fn string_bytes_place(st: CompilerState, pos: i64, receiver: String) -> String {
@@ -421,17 +487,7 @@ fn string_bytes_place(st: CompilerState, pos: i64, receiver: String) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    let mut active = read_state_cell(st.receiver_loans)
-    while active != 0 {
-        if ivec_get(ivec_get(active, 1), 0) == binding {
-            report_error_at(st, pos, "E0712", "cannot borrow bytes of a mutably borrowed String")
-        }
-        active = ivec_get(active, 0)
-    }
-    let loan = ivec_new()
-    let _parent = ivec_push(loan, read_state_cell(st.string_loans))
-    let _owner = ivec_push(loan, binding)
-    write_state_cell(st.string_loans, loan)
+    record_slice_loan(st, binding, pos, -1)
     let ty = slice_type(st, pos, scalar_type("u8"), false)
     let args = svec_new()
     let _source = svec_push(args, receiver)

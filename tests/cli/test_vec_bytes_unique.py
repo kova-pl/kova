@@ -43,6 +43,27 @@ class VecBytesTests(unittest.TestCase):
                         self.assertNotEqual(run.returncode, 0)
                         self.assertIn(code, run.stdout + run.stderr)
 
+    def assert_rejected(self, source, code):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            path = Path(directory) / "reject.kova"
+            path.write_text("import std.collections\nimport std.bytes\n" + source)
+            run = self.compile("check", path.relative_to(ROOT))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(code, run.stdout + run.stderr)
+
+    def test_live_buffer_loans(self):
+        for owner, push in (("Vec[i64]", "push(1)"), ("Bytes", "reserve(1)")):
+            for borrow in ("as_slice", "as_mut_slice"):
+                for operation in (f"v.{push}", "v.clear()", "v.destroy()", "let other = move v"):
+                    with self.subTest(owner=owner, borrow=borrow, operation=operation):
+                        self.assert_rejected(f"""fn main() {{
+    let mut v = {owner}.with_capacity(1)
+    let view = v.{borrow}()
+    {operation}
+    println(view.len())
+}}
+""", "E0712")
+
     def test_shadow_methods_retired(self):
         deleted = {"try_owned_with_capacity", "try_clone_owned", "owned_with_capacity",
                    "owned_from_str", "slice_owned", "recv_owned_bytes"}

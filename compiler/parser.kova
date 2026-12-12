@@ -3003,7 +3003,22 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
                 args + cold_error_site(st, pos), operands)
         }
     }
-    return finish_mutable_call(st, pos, id, target, args, operands)
+    let result = finish_mutable_call(st, pos, id, target, args, operands)
+    if instance && id >= 0 && (name == "as_slice" || name == "as_mut_slice" ||
+        name == "get" || name == "get_mut" || name == "first" || name == "last") &&
+        (declaration_in_package(st, owner, "std.collections", "Vec") ||
+         declaration_in_package(st, owner, "std.bytes", "Bytes")) && type_contains_slice_or_ref(st, ret_ty) {
+        let binding = operand_binding(st, receiver, true)
+        if binding < 0 {
+            report_error_at(st, pos, "E0712", "a borrowed slice requires a named owner")
+        } else {
+            record_slice_loan(st, binding, pos, 0)
+            if binding >= read_state_cell(st.parameter_count) {
+                remember_placement_origin(st, result, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
+            }
+        }
+    }
+    return result
 }
 
 fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, name: String, explicit: i64) -> String {
@@ -4091,6 +4106,7 @@ fn parse_let(st: CompilerState) {
         return
     }
     let init_pos: i64 = cur_pos(st)
+    let previous_loans = read_state_cell(st.string_loans)
     let enclosing = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
     lint_record_initializer(st, name_pos, init_pos, cur_pos(st), init)
@@ -4138,6 +4154,9 @@ fn parse_let(st: CompilerState) {
         init = discard_operand(st, init_pos, init, ty)
         hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
+    }
+    if read_state_cell(st.string_loans) != 0 && type_contains_slice_or_ref(st, ty) {
+        bind_slice_loans(st, previous_loans, name_pos, init_pos)
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
@@ -4817,6 +4836,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
         } else {
             tail = parse_stmt(st, allow_tail)
         }
+        finish_slice_loans(st, string_loans, cur_pos(st))
         exits = exits || block_exits(st)
     }
     let _close: bool = expect_kind(st, 125, "`}`")
