@@ -181,6 +181,16 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
             17, 37, "const",
         )
 
+    def test_inline_comptime_const_edit_recompiles_an_unedited_reader(self):
+        before = "package declared\npub const VALUE: i64 = 17\n"
+        self.declaration_edit(
+            "inline-comptime-edit", before, before.replace("17", "37"),
+            "package reader\nimport declared.{VALUE}\n"
+            "comptime fn value() -> i64 { return VALUE }\n"
+            "pub fn read_value() -> i64 { return comptime { value() } }\n",
+            17, 37, "const",
+        )
+
     def test_layout_edit_recompiles_an_unedited_reader(self):
         before = """\
 package declared
