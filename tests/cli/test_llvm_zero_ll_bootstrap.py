@@ -222,11 +222,13 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
         scratch = tempfile.TemporaryDirectory(prefix="llvm-bootstrap-", dir=self.compiler.parent)
         self.addCleanup(scratch.cleanup)
         work = Path(scratch.name)
-        cgu_count = 4
+        # Keep both stages partitioned identically without serializing the two
+        # full compiler builds into a single LLVM worker. Respect KEEL_CGU_JOBS.
+        cgu_count = 8
         env = dict(
             self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
-            KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_JOBS="1", TMPDIR=str(work),
+            KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
         )
         source = Path("compiler/kova_s1.kova")
         binary = work / ("kova.exe" if os.name == "nt" else "kova")
