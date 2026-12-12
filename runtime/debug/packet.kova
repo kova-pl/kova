@@ -83,19 +83,11 @@ fn valid_packet_fields(address: usize, magic: u32, version: u32) -> bool {
         (version == 1 && magic == MAGIC || load_le32(address + TEXT_END) <= 16)
 }
 
-fn transfer_text(out: usize, src: usize, size: usize, preserve_tail: bool) {
-    if preserve_tail {
-        unsafe { let _ = memcpy(out, src, size - 1) }
-    } else {
-        debug_copy_text(out, src, size)
-    }
-}
-
-fn transfer_payload(out: usize, src: usize, v2: bool, decoding: bool) {
+fn transfer_payload(out: usize, src: usize, v2: bool) {
     unsafe {
         let _ = memcpy(out, src, KIND)
-        transfer_text(out + KIND, src + KIND, MESSAGE - KIND, v2 && decoding)
-        transfer_text(out + MESSAGE, src + MESSAGE, TEXT_END - MESSAGE, v2 && decoding)
+        debug_copy_text(out + KIND, src + KIND, MESSAGE - KIND)
+        debug_copy_text(out + MESSAGE, src + MESSAGE, TEXT_END - MESSAGE)
         let frames = load_le32(src + 36) as usize
         if !v2 {
             let _ = memcpy(out + TEXT_END, src + TEXT_END, frames * 8)
@@ -108,8 +100,8 @@ fn transfer_payload(out: usize, src: usize, v2: bool, decoding: bool) {
         while index < images {
             let offset = V2_IMAGES + index * IMAGE_STRIDE
             let _ = memcpy(out + offset, src + offset, 32)
-            transfer_text(out + offset + 32, src + offset + 32, 128, decoding)
-            transfer_text(out + offset + 160, src + offset + 160, 64, decoding)
+            debug_copy_text(out + offset + 32, src + offset + 32, 128)
+            debug_copy_text(out + offset + 160, src + offset + 160, 64)
             index += 1
         }
         let _ = memcpy(out + V2_FRAMES, src + V2_FRAMES, frames * FRAME_STRIDE)
@@ -124,7 +116,7 @@ pub fn encode_packet(packet: usize, wire: usize, capacity: usize, format: u32) -
     if packet == 0 || wire == 0 || capacity < payload + 4 ||
         !valid_packet_fields(packet, MAGIC, version) { return false }
     unsafe { let _ = memset(wire, 0, payload + 4) }
-    transfer_payload(wire, packet, format != 1, false)
+    transfer_payload(wire, packet, format != 1)
     if format == 3 {
         store_le32(wire, TRAP_MAGIC)
         store_le32(wire + 4, 1)
@@ -132,6 +124,24 @@ pub fn encode_packet(packet: usize, wire: usize, capacity: usize, format: u32) -
     }
     store_le32(wire + payload, packet_crc(builtin.lossy_to[i64](wire), builtin.lossy_to[i64](payload)))
     return true
+}
+
+fn decoded_text_end(wire: usize, start: usize, end: usize, v2: bool) -> usize {
+    if v2 { return end - 1 }
+    let mut offset = start
+    while offset < end - 1 && unsafe { *at[u8](wire + offset) } != 0 { offset += 1 }
+    return offset
+}
+
+fn decoded_body_byte(offset: usize, frames: usize, images: usize, v2: bool) -> bool {
+    if !v2 { return offset < TEXT_END + frames * 8 || offset >= V1_BASE }
+    if offset < V2_IMAGES { return true }
+    if offset < V2_FRAMES {
+        let field = (offset - V2_IMAGES) % IMAGE_STRIDE
+        // Leave the last byte of each image name and build ID zero.
+        return offset < V2_IMAGES + images * IMAGE_STRIDE && field != 159 && field != 223
+    }
+    return offset < V2_FRAMES + frames * FRAME_STRIDE || offset >= V2_BASE
 }
 
 @io
@@ -145,15 +155,28 @@ pub fn decode_packet(out: usize, wire: usize, size: usize, format: u32) -> bool 
     if format == 3 && (load_le32(wire + V2_BYTES + 4) > 1 || load_le32(wire + V2_BYTES + 8) > 1024) {
         return false
     }
-    // The caller may reuse the wire buffer for the decoded record.
+    let v2 = format != 1
+    let kind_end = decoded_text_end(wire, KIND, MESSAGE, v2)
+    let message_end = decoded_text_end(wire, MESSAGE, TEXT_END, v2)
+    let frames = load_le32(wire + 36) as usize
+    let images = if v2 { load_le32(wire + TEXT_END) as usize } else { 0 as usize }
+    // Stage the decoded fields before any write to a possibly aliased output.
     let mut staged: [TRAP_BYTES]u8 = [0; 4768]
-    let decoded = unsafe { builtin.addr(builtin.stack_addr(staged)) }
-    transfer_payload(decoded, wire, format != 1, true)
-    if format == 3 {
-        store_le32(decoded, MAGIC)
-        store_le32(decoded + 4, 2)
-        unsafe { let _ = memcpy(decoded + V2_BYTES, wire + V2_BYTES, TRAP_BYTES - V2_BYTES) }
+    let length = builtin.lossy_to[i64](payload)
+    for index in 0..length {
+        let offset = builtin.lossy_to[usize](index)
+        if offset < kind_end ||
+            (offset >= MESSAGE && offset < message_end) ||
+            (offset >= TEXT_END && decoded_body_byte(offset, frames, images, v2)) {
+            staged[index] = unsafe { *at[u8](wire + offset) }
+        }
     }
-    unsafe { let _ = memcpy(out, decoded, payload) }
+    for index in 0..length {
+        store[u8](out + builtin.lossy_to[usize](index), staged[index])
+    }
+    if format == 3 {
+        store_le32(out, MAGIC)
+        store_le32(out + 4, 2)
+    }
     return true
 }
