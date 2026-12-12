@@ -48,11 +48,13 @@ uint32_t keel_obs_log_pal_site(void) {
     return atomic_load_explicit(&keel_carrier_hb128_current()->last_site_id, memory_order_relaxed);
 }
 
-#if defined(__linux__)
 void keel_obs_log_pal_flight(keel_obs_log_anchor_t anchor) {
+#if defined(__linux__)
     keel_obs_flight_log_anchor(&anchor);
-}
+#else
+    (void)anchor;
 #endif
+}
 
 void keel_obs_log_pal_notify(void) {
 #if defined(_WIN32)
