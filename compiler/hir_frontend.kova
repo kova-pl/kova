@@ -494,7 +494,7 @@ fn hir_frontend_emit_loop_facts(st: CompilerState, capture: HirFrontendCapture, 
 
     let symbol = kir_function_name(st, svec_get(st.fn_names, owner))
     let hir = hir_module(symbol)
-    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
     let element = frontend_hir_type(st, types, type_component(st, array_ty, 0))
     let array = frontend_hir_type(st, types, array_ty)
     let function = hir_add_fn(hir, symbol, element)
@@ -577,13 +577,14 @@ fn hir_destroy_loop_projection(hir: HirModule, func: HirFn) {
 // refer to themselves through references.
 struct FrontendHirTypes {
     table: HirTypeTable,
-    slots: i64,
+    // Each projection visits a small subset of the program-wide type IDs.
+    slots: HashMap[i64, i64],
 }
 
 fn frontend_hir_types() -> FrontendHirTypes {
     return FrontendHirTypes {
         table: HirTypeTable { rows: Vec[HirType].new() },
-        slots: ivec_new(),
+        slots: HashMap[i64, i64].create(),
     }
 }
 
@@ -668,11 +669,7 @@ fn frontend_hir_fields(st: CompilerState, types: FrontendHirTypes, owner: HirTyp
 
 fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> HirTypeId {
     if ty < 0 { return HirTypeId { slot: -1 } }
-    while ivec_len(types.slots) <= ty {
-        let _slot = ivec_push(types.slots, -1)
-    }
-    let prior = ivec_get(types.slots, ty)
-    if prior >= 0 { return HirTypeId { slot: prior } }
+    if let Some(prior) = types.slots.get(ty) { return HirTypeId { slot: prior } }
     let source_kind = aggregate_kind(st, ty)
     let qualifier = managed_ref_kind(st, ty)
     let name = if source_kind == AGG_ARRAY {
@@ -697,7 +694,7 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
             bundled_mem_declaration(st, ivec_get(aggregate_entry(st, ty), 0))
     }
     let id = hir_add_type(types.table, row)
-    ivec_set(types.slots, ty, id.slot)
+    let _slot = types.slots.insert(ty, id.slot)
     if source_kind == AGG_ARRAY {
         row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
         row.array_len = type_component(st, ty, 1)
@@ -751,6 +748,7 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
 
 fn frontend_hir_type_facts(st: CompilerState, ty: i64) -> i64 {
     let types = frontend_hir_types()
+    defer types.slots.destroy()
     let id = frontend_hir_type(st, types, ty)
     return hir_modal_type_facts(types.table, id, hir_cfg_vector(types.table.rows.len(), 0))
 }
@@ -791,7 +789,7 @@ struct FrontendActivation {
 fn frontend_activation(st: CompilerState, pos: i64, receiver: i64, root_pos: i64,
                        root: i64, result: i64, writable: bool) -> FrontendActivation {
     let hir = hir_module("activation")
-    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
     let unit = frontend_hir_type(st, types, TY_VOID)
     let receiver_ty = frontend_hir_type(st, types, receiver)
     let root_ty = frontend_hir_type(st, types, root)
@@ -845,7 +843,7 @@ fn frontend_island_operand(hir: HirModule, func: HirFn, ty: HirTypeId, world: Hi
 fn frontend_verify_island_transfer(st: CompilerState, pos: i64, kind: i64, target: i64,
                                    source: i64, result: i64, same_owner: bool, consuming: bool) {
     let hir = hir_module("island transfer")
-    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
     let result_id = frontend_hir_type(st, types, result)
     let id = hir_add_fn(hir, "island transfer", result_id)
     let func = hir.functions.index_get(id.slot)
@@ -930,7 +928,7 @@ fn verify_receiver_projections(st: CompilerState, prior: i64, current: i64, pos:
         field += 2
     }
     let hir = hir_module("mut self projections")
-    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
     let unit = frontend_hir_type(st, types, TY_VOID)
     let id = hir_add_fn(hir, "mut self projections", unit)
     let func = hir.functions.index_get(id.slot)
