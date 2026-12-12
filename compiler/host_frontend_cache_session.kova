@@ -54,31 +54,32 @@ pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope)
 fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     let executable = unsafe { keel_rt_host_executable() }
     let stamp = try hfc_compiler_stamp(executable)
-    // The portable stamp has only a modification time. Use content hashing
-    // directly on hosts that cannot detect file replacement or restored mtimes.
-    if stamp.ctime_ns == 0 || !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) {
-        return hfc_compiler_digest(executable, stamp)
+    let fd = hfc_compiler_open(stamp.target)
+    if fd < 0 { return Err("cannot open compiler executable") }
+    defer { let _closed = unsafe { keel_rt_host_close(fd) } }
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) {
+        return hfc_compiler_digest(fd, executable, stamp)
     }
     // Use the same explicit and user-level roots as the global CAS. A failed
     // lookup in an isolated root must never consult another cache.
     let root = build_cas_resolve_root(override, hfc_os())
-    if root.path == "" || root.source == "fallback" { return hfc_compiler_digest(executable, stamp) }
-    let fs = build_cache_directory(root.path) catch { return hfc_compiler_digest(executable, stamp) }
+    if root.path == "" || root.source == "fallback" { return hfc_compiler_digest(fd, executable, stamp) }
+    let fs = build_cache_directory(root.path) catch { return hfc_compiler_digest(fd, executable, stamp) }
     defer fs.destroy()
     let mut material = Buf.new()
     defer material.close()
-    material.append("kova.compiler-content-digest.v1\n")
+    material.append("kova.compiler-content-digest.v2\n")
     hca_std_stamp(material, stamp.target, stamp)
     let key = host_frontend_digest(material.finish())
     let slot = build_cache_path("compiler-digests", key) + ".ref"
     let saved = fs.read_to_string(slot, 64) catch { "" }
     if build_digest_valid(saved) {
-        try hfc_verify_compiler_stamp(executable, stamp)
+        try hfc_verify_compiler_stamp(fd, executable, stamp)
         build_cas_trace("compiler-digest", root.path, 1, 0, key, "")
         return Ok(saved)
     }
     build_cas_trace("compiler-digest", root.path, 0, 1, key, "")
-    let digest = try hfc_compiler_digest(executable, stamp)
+    let digest = try hfc_compiler_digest(fd, executable, stamp)
     fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
     fs.write_atomic(slot, digest) catch { return Ok(digest) }
     return Ok(digest)

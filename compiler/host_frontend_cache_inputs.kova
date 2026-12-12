@@ -204,23 +204,134 @@ fn hfc_file_digest(path: String) -> Result[String, String] {
 fn hfc_compiler_stamp(executable: String) -> Result[InputFileStamp, String] {
     let path = hfc_canonical(executable)
     if path == "" { return Err("cannot resolve compiler executable") }
-    let stamp = hca_file_stamp(path) catch { try hca_portable_file_stamp(path) }
-    if stamp.size <= 0 { return Err("cannot fingerprint compiler") }
+    let stamp = try hca_file_stamp(path)
+    if stamp.size <= 0 || stamp.ctime_ns <= 0 { return Err("cannot fingerprint compiler") }
     return Ok(stamp)
 }
 
-fn hfc_verify_compiler_stamp(executable: String, stamp: InputFileStamp) -> Result[void, String] {
-    if !input_stamp_equal(stamp, try hfc_compiler_stamp(executable)) {
+extern "C" fn openat(directory: i32, path: String, flags: i32) -> i32
+
+@cfg(target_os: "linux")
+fn hfc_compiler_open(path: String) -> i32 {
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK. A swapped-in FIFO must never block.
+    return unsafe { openat(-100, path, 0x80000 | 0x800) }
+}
+
+@cfg(target_os: "macos")
+fn hfc_compiler_open(path: String) -> i32 {
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW.
+    return unsafe { openat(-2, path, 0x01000104) }
+}
+
+@cfg(target_os: "windows")
+fn hfc_compiler_open(path: String) -> i32 { return -1 }
+
+@cfg(target_os: "linux")
+extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    let storage = Bytes.with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.destroy()
+    let p = storage.as_mut_ptr()
+    if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
+    let file = unsafe { *builtin.ptr_cast[*const LinuxX8664Stat](p) }
+    return hfc_compiler_native_stamp(path, file.mode, file.device, file.inode, file.size,
+        file.mtime_s, file.mtime_ns, file.ctime_s, file.ctime_ns)
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    let storage = Bytes.with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.destroy()
+    let p = storage.as_mut_ptr()
+    if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
+    let file = unsafe { *builtin.ptr_cast[*const LinuxAarch64Stat](p) }
+    return hfc_compiler_native_stamp(path, file.mode, file.device, file.inode, file.size,
+        file.mtime_s, file.mtime_ns, file.ctime_s, file.ctime_ns)
+}
+
+fn hfc_compiler_native_stamp(path: String, mode: u32, device: u64, inode: u64, size: i64,
+    mtime_s: i64, mtime_ns: i64, ctime_s: i64, ctime_ns: i64) -> Result[InputFileStamp, String] {
+    if (mode & 0xf000) != 0x8000 || size <= 0 || mtime_s < 0 || ctime_s <= 0 {
+        return Err("compiler lacks regular file metadata")
+    }
+    return Ok(InputFileStamp {
+        target: path, device: device, inode: inode, size: size,
+        mtime_ns: mtime_s * 1000000000 + mtime_ns,
+        ctime_ns: ctime_s * 1000000000 + ctime_ns,
+    })
+}
+
+@cfg(target_os: "macos")
+extern "C" fn getpid() -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn proc_pidfdinfo(process: i32, fd: i32, flavor: i32, buffer: *mut u8, size: i32) -> i32
+
+@cfg(target_os: "macos")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    // sys/proc_info.h: PROC_PIDFDVNODEINFO returns struct vnode_fdinfo.
+    let storage = Bytes.with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.destroy()
+    if unsafe { proc_pidfdinfo(getpid(), fd, 1, storage.as_mut_ptr(), 176) } != 176 {
+        return Err("cannot stat open compiler")
+    }
+    return hfc_darwin_vnode_stamp(path, hfc_bytes_address(storage) + 24)
+}
+
+@cfg(target_os: "macos")
+fn hfc_darwin_vnode_stamp(path: String, address: i64) -> Result[InputFileStamp, String] {
+    // struct vnode_info starts with vinfo_stat on both 64-bit Darwin ABIs.
+    let device = unsafe { builtin.lossy_to[u64](builtin.to[i64](ptr_load[i32](address, 0))) }
+    let mode = unsafe { builtin.to[u32](ptr_load[u16](address, 2)) }
+    let inode = unsafe { ptr_load[u64](address, 1) }
+    let size = unsafe { ptr_load[i64](address, 11) }
+    return hfc_compiler_native_stamp(path, mode, device, inode, size,
+        unsafe { ptr_load[i64](address, 5) }, unsafe { ptr_load[i64](address, 6) },
+        unsafe { ptr_load[i64](address, 7) }, unsafe { ptr_load[i64](address, 8) })
+}
+
+@cfg(target_os: "windows")
+fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
+    return Err("compiler handle metadata is unavailable")
+}
+
+@cfg(target_os: "linux")
+extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
+
+@cfg(target_os: "macos")
+extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
+
+@cfg(target_os: "windows")
+fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize { return -1 }
+
+fn hfc_verify_compiler_stamp(fd: i32, executable: String, stamp: InputFileStamp) -> Result[void, String] {
+    if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) ||
+        !input_stamp_equal(stamp, try hfc_compiler_stamp(executable)) {
         return Err("compiler changed while fingerprinting")
     }
     return Ok(void)
 }
 
-fn hfc_compiler_digest(executable: String, stamp: InputFileStamp) -> Result[String, String] {
-    let bytes = try hfc_read_stamped_bytes(stamp.target, stamp.size, HFC_INPUT_LIMIT)
+fn hfc_compiler_digest(fd: i32, executable: String, stamp: InputFileStamp) -> Result[String, String] {
+    if stamp.size > HFC_INPUT_LIMIT { return Err("compiler exceeds read limit") }
+    try hfc_verify_compiler_stamp(fd, executable, stamp)
+    let capacity = stamp.size + 1
+    let bytes = Bytes.with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
     defer bytes.destroy()
+    let mut size: i64 = 0
+    while size < capacity {
+        let tail = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](size)) }
+        let count = unsafe { pread(fd, tail, builtin.lossy_to[usize](capacity - size), size) }
+        if count < 0 { return Err("cannot read open compiler") }
+        if count == 0 { break }
+        size += builtin.to[i64](count)
+    }
+    if size != stamp.size { return Err("compiler changed size while fingerprinting") }
+    bytes.set_len(size)
     let digest = hca_sha256(bytes)
-    try hfc_verify_compiler_stamp(executable, stamp)
+    try hfc_verify_compiler_stamp(fd, executable, stamp)
     return Ok(digest)
 }
 
