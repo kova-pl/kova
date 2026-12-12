@@ -485,10 +485,21 @@ class KovaQueryTests(unittest.TestCase):
             source.write_text(f"""
 package kova_stage1
 import driver_query
+import std.collections.{{Vec}}
 import host_platform.{{driver_tool_read}}
 import runtime_abi
 
+fn reject_write(_text: String) -> bool {{ return false }}
+
 fn main() -> i64 {{
+    let argv = Vec[String].new()
+    defer argv.destroy()
+    argv.push("kova")
+    argv.push("query")
+    argv.push("--help")
+    if driver_query_cli(argv, "{version}", reject_write, reject_write) != 2 {{ return 5 }}
+    if query_error("error", 1, true, reject_write, reject_write) != 2 {{ return 6 }}
+    if query_error("error", 1, false, reject_write, reject_write) != 2 {{ return 7 }}
     let mut case = 0
     while case < 3 {{
         let key = if case == 0 {{ "std.collections.vec.push" }} else if case == 1 {{ "offload" }} else {{ "not-a-match" }}
