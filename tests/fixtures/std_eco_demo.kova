@@ -153,6 +153,16 @@ fn test_tcp(host: String) -> Result[void, NetErr] {
     let outgoing = payload() catch { return Err(NetErr.IoFailed) }
     defer outgoing.destroy()
     assert_eq(try client.send_bytes(outgoing), outgoing.len())
+    // Exhaust the receive allocation, then verify the queued data is intact.
+    let tiny = ArenaMgr.create(16)
+    defer tiny.destroy()
+    let exhausted = with (mem: tiny) {
+        match server.recv_bytes(4096) {
+            Err(NetErr.OutOfMemory) => true,
+            _ => false,
+        }
+    }
+    require(exhausted, "TCP recv_bytes must preserve OutOfMemory")
     let incoming = Bytes.create() catch { return Err(NetErr.IoFailed) }
     defer incoming.destroy()
     while incoming.len() < outgoing.len() {
@@ -239,6 +249,16 @@ fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr]
     let data = payload() catch { return Err(TlsErr.IoFailed) }
     defer data.destroy()
     assert_eq(try stream.send_bytes(data), data.len())
+    // Exhaust the receive allocation, then verify the queued data is intact.
+    let tiny = ArenaMgr.create(16)
+    defer tiny.destroy()
+    let exhausted = with (mem: tiny) {
+        match stream.recv_bytes(4096) {
+            Err(TlsErr.OutOfMemory) => true,
+            _ => false,
+        }
+    }
+    require(exhausted, "TLS recv_bytes must preserve OutOfMemory")
     let echo = try stream.recv_bytes(2)
     defer echo.destroy()
     require((echo.to_str() catch { return Err(TlsErr.IoFailed) }) == "ok", "TLS client reply")
@@ -281,7 +301,7 @@ fn test_tls() -> void {
     defer manager.destroy()
     let scope = TaskScope.create(manager, deadline)
     defer scope.destroy()
-    let server_config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline.bitcast[u64]() }
+    let server_config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
     match scope.spawn(move || {
         match accept_tls(listener, server_config) {
             Ok(_) => {},
@@ -294,7 +314,7 @@ fn test_tls() -> void {
             require(false, "spawn TLS server")
         },
     }
-    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline.bitcast[u64]() }
+    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
     match dial_tls(tcp, config) {
         Ok(_) => {},
         Err(_) => { require(false, "TLS client exchange") },
