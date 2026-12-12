@@ -372,7 +372,7 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
 
         stage1_rewrite = cmake.split("set(_keel_stage1_test_rewrite COMMAND", 1)[1].split(
             "--staged", 1)[0]
-        self.assertIn("${_keel_stage_source_membership_args}", stage1_rewrite)
+        self.assertIn("${_keel_harness_source_membership_args}", stage1_rewrite)
         stage2_rewrite = cmake.split("set(_keel_stage2_rewrite COMMAND", 1)[1].split(
             "set(_keel_stage1_test_std_override", 1)[0]
         self.assertIn("${_keel_stage_source_membership_args}", stage2_rewrite)
