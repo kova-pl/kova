@@ -470,6 +470,8 @@ fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> Strin
         bmeta_identity("opaque", package_symbol(owner, name))
     } else { "" }
     return ",\"owner\":" + bmeta_quote(owner) + identity +
+        ",\"stability\":" + bmeta_quote(if has_decl_flag(flags, 1) { "c" } else { "kova" }) +
+        ",\"drop_glue\":" + bmeta_quote(if unique { "drop_in_place" } else if parameters != 0 { "deferred" } else { "none" }) +
         ",\"unique\":" + bmeta_bool(unique) +
         ",\"view\":" + bmeta_bool(has_decl_flag(flags, 8))
 }
@@ -614,7 +616,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) 
         ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
         ",\"has_private_fields\":" + bmeta_bool(has_private)
     let public_fields = ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]"
-    let full_layout = if qualified { ",\"layout\":[" + bmeta_join(layout, ",") + "]" } else { "" }
+    let full_layout = if qualified && !bmeta_has_target_layout(st, entry) { ",\"layout\":[" + bmeta_join(layout, ",") + "]" } else { "" }
     let seal = if qualified && struct_has_invariant(st, pos) { ",\"invariant_sealed\":true" } else { "" }
     let annotations = bmeta_layout_annotations(st, entry) +
         bmeta_policy(st, ivec_get(entry, 0) - 1) + bmeta_internal(flags)
@@ -705,10 +707,30 @@ fn bmeta_effects_of(st: CompilerState, subject: i64, signature: i64) -> String {
     return ",\"effects_of\":[" + bmeta_join(params, ",") + "]" + bmeta_param_names(st, signature)
 }
 
+// Input union, including a possible receiver anchor at bit zero. Never
+// claim a borrowed result is independent when a template is unresolved.
+fn bmeta_return_borrows(st: CompilerState, signature: i64) -> i64 {
+    let result = ivec_get(signature, 6)
+    if result >= 0 && !type_contains_slice_or_ref(st, result) && !type_contains_view(st, result) &&
+        aggregate_kind(st, result) != AGG_TRAIT_PROJECTION && aggregate_kind(st, result) != AGG_GENERIC_VAR { return 0 }
+    let params = ivec_get(signature, 0)
+    let mut mask = 0
+    for i in 0..ivec_len(params) {
+        let ty = ivec_get(params, i)
+        if ty < 0 || ty == TY_STRING || ty >= first_aggregate_type() ||
+            ivec_get(ivec_get(signature, 2), i) != 0 || (i == 0 && ivec_get(signature, 3) != 0) {
+            if i >= 63 { return -1 }
+            mask = mask | (1 << i)
+        }
+    }
+    return mask
+}
+
 fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, parameters: i64, pos: i64, implementation: bool) -> String {
     let types = ivec_get(signature, 0)
     let params = svec_new()
     let mutability = svec_new()
+    let modes = svec_new()
     let moves = svec_new()
     let scoped_masks = svec_new()
     let mut has_scoped = false
@@ -734,7 +756,10 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
             spelling = bmeta_quote("Self")
         }
         let _type = svec_push(params, spelling)
-        let _mut = svec_push(mutability, bmeta_bool(ivec_get(ivec_get(signature, 2), i) != 0))
+        let mutable = ivec_get(ivec_get(signature, 2), i) != 0
+        let exclusive = mutable && ivec_get(ivec_get(signature, 11), i) == 0
+        let _mode = svec_push(modes, bmeta_quote(if exclusive { "noalias nonnull ptr" } else { "value" }))
+        let _mut = svec_push(mutability, bmeta_bool(mutable))
         let _move = svec_push(moves, bmeta_bool(ivec_get(ivec_get(signature, 11), i) != 0))
         i += 1
     }
@@ -743,6 +768,8 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
     if is_extern_c(flags) { abi = ",\"extern_abi\":\"c\"" }
     let subject = function_subject(st, pos)
     let higher_order = bmeta_effects_of(st, subject, signature)
+    let stable_c = is_extern_c(flags) || annotation_named(st, subject, "export") != 0
+    let borrows = bmeta_return_borrows(st, signature)
     let io = if has_decl_flag(flags, DECL_IO) { ",\"io\":true" } else { "" }
     let scoped = if has_scoped { ",\"scoped_mut_cb_mask\":[" + bmeta_join(scoped_masks, ",") + "]" } else { "" }
     let l3_abi_class = if has_decl_flag(effect_mask(flags), 1) { "direct_l1_no_suspend" }
@@ -753,6 +780,9 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
         ",\"no_suspend\":" + bmeta_bool(has_decl_flag(flags, 128)) +
         ",\"may_suspend\":" + bmeta_bool(!has_decl_flag(flags, 128)) +
         ",\"effect_mask\":" + i64_text(declared_effect_mask(flags)) + io +
+        ",\"stability\":" + bmeta_quote(if stable_c { "c" } else { "kova" }) +
+        ",\"return_borrow_mask\":" + (if borrows < 0 { "\"all\"" } else { i64_text(borrows) }) +
+        ",\"param_abi\":[" + bmeta_join(modes, ",") + "]" +
         ",\"l3_entry_abi\":" + bmeta_quote(l3_abi_class) +
         ",\"l3_abi_anchored_to_l1\":true" +
         ",\"receiver\":" + bmeta_bool(ivec_get(signature, 3) != 0) +

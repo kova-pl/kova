@@ -114,10 +114,11 @@ fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
     let mut i = 0
     while i < str_len(text) {
         let byte = str_at(text, i)
-        if !lexer_is_digit(byte) || number > MAX_I64_DECIMAL_PREFIX {
+        if !lexer_is_digit(byte) || number > 922337203685477580 ||
+            (number == 922337203685477580 && byte - BYTE_0 > 7) {
             return -1
         }
-        number = number * 10 + byte - BYTE_0
+        number = number * 10 + (byte - BYTE_0)
         i += 1
     }
     if i == 0 { return -1 }
@@ -740,7 +741,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
         let mut i = 0
         while i < ivec_len(records) {
             let node = ivec_get(records, i)
-            if !bmeta_compatible_record(meta, node, category) ||
+            if !bmeta_compatible_record(meta, node, category, version == 3) ||
                 (qualified && !bmeta_qualified_record(meta, node, owner, category)) {
                 let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                 report_error(st, "E0891", file, 1, 1, "incompatible metadata layout or signature for `" + name + "`")
@@ -855,7 +856,7 @@ fn bmeta_has_target_layout(st: CompilerState, entry: i64) -> bool {
     let subject = ivec_get(entry, 0) - 1
     let repr = annotation_named(st, subject, "repr")
     let alignment = annotation_named(st, subject, "align")
-    if alignment != 0 ||
+    if has_decl_flag(ivec_get(entry, 7), 1) || alignment != 0 ||
         (repr != 0 && (ivec_get(entry, 1) == AGG_ENUM || !has_decl_flag(ivec_get(entry, 7), 1))) {
         return true
     }
@@ -1180,6 +1181,13 @@ fn bmeta_check_requirements(st: CompilerState, meta: CompilerState, record: i64,
     return true
 }
 
+fn bmeta_valid_alignment(meta: CompilerState, node: i64) -> bool {
+    let field = bmeta_field(meta, node, "align")
+    if field == 0 { return true }
+    let n = bmeta_number(meta, field)
+    return ivec_get(field, 0) == TOK_INT && n > 0 && n <= 4096 && (n & (n - 1)) == 0
+}
+
 fn bmeta_validate_layout(meta: CompilerState, node: i64) -> bool {
     let fingerprint = bmeta_string(meta, bmeta_field(meta, node, "layout_fingerprint"))
     if str_eq(fingerprint, "") { return true }
@@ -1198,7 +1206,7 @@ fn bmeta_validate_layout(meta: CompilerState, node: i64) -> bool {
     while i < ivec_len(fields) {
         let field = ivec_get(fields, i)
         let ty = bmeta_decoded(meta, bmeta_field(meta, field, "type"))
-        if str_eq(bmeta_source_type(ty), "") { return false }
+        if !bmeta_valid_alignment(meta, field) || str_eq(bmeta_source_type(ty), "") { return false }
         let _ty = svec_push(types, bmeta_quote(ty))
         i += 1
     }
@@ -1222,7 +1230,7 @@ fn bmeta_parameter_flags(meta: CompilerState, flags_node: i64, count: i64) -> bo
     return true
 }
 
-fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
+fn bmeta_validate_signature(meta: CompilerState, node: i64, v3: bool) -> bool {
     let params_node = bmeta_field(meta, node, "params")
     let params = bmeta_array(params_node)
     if params_node != 0 && ivec_get(params_node, 0) != 91 { return false }
@@ -1231,6 +1239,35 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
     let scoped = bmeta_array(scoped_node)
     if scoped_node != 0 && (ivec_get(scoped_node, 0) != TOK_LBRACKET || ivec_len(scoped) != count) { return false }
     let effects = bmeta_field(meta, node, "effect_mask")
+    if v3 {
+        let mask = bmeta_number(meta, effects)
+        let direct = (mask & 1) != 0 && bmeta_field(meta, node, "effects_of") == 0
+        let abi = if direct { "direct_l1_no_suspend" } else { "resumable_l1_anchored" }
+        let stability = bmeta_string(meta, bmeta_field(meta, node, "stability"))
+        if effects == 0 || bmeta_string(meta, bmeta_field(meta, node, "l3_entry_abi")) != abi ||
+            bmeta_flag(meta, bmeta_field(meta, node, "no_suspend")) != ((mask & 1) != 0) ||
+            bmeta_flag(meta, bmeta_field(meta, node, "no_alloc")) != ((mask & 2) != 0) ||
+            bmeta_flag(meta, bmeta_field(meta, node, "pure")) != ((mask & 4) != 0) ||
+            (bmeta_field(meta, node, "extern_abi") != 0 && stability != "c") ||
+            (stability != "c" && stability != "kova") { return false }
+        let borrow = bmeta_field(meta, node, "return_borrow_mask")
+        if bmeta_string(meta, borrow) == "all" {
+            if count <= 63 { return false }
+        } else {
+            let roots = bmeta_number(meta, borrow)
+            if ivec_get(borrow, 0) != TOK_INT || roots < 0 || (count < 63 && (roots >> count) != 0) { return false }
+        }
+        let modes = bmeta_field(meta, node, "param_abi")
+        let mutable = bmeta_array(bmeta_field(meta, node, "param_mut"))
+        let moves = bmeta_array(bmeta_field(meta, node, "param_move"))
+        if ivec_get(modes, 0) != TOK_LBRACKET || ivec_len(bmeta_array(modes)) != count ||
+            ivec_len(mutable) != count || ivec_len(moves) != count { return false }
+        for n in 0..count {
+            let exclusive = bmeta_flag(meta, ivec_get(mutable, n)) && !bmeta_flag(meta, ivec_get(moves, n))
+            let mode = if exclusive { "noalias nonnull ptr" } else { "value" }
+            if bmeta_string(meta, ivec_get(bmeta_array(modes), n)) != mode { return false }
+        }
+    }
     if effects != 0 {
         let mask = bmeta_number(meta, effects)
         if ivec_get(effects, 0) != TOK_INT || mask < 0 || mask > 31 { return false }
@@ -1280,7 +1317,7 @@ fn bmeta_validate_associated_type_indices(meta: CompilerState, node: i64, v3: bo
     return ivec_len(indices) == 0 || ivec_len(indices) == count
 }
 
-fn bmeta_validate_trait(meta: CompilerState, node: i64) -> bool {
+fn bmeta_validate_trait(meta: CompilerState, node: i64, v3: bool) -> bool {
     let methods = bmeta_array(bmeta_field(meta, node, "methods"))
     let slots = ivec_new()
     let names = svec_new()
@@ -1288,7 +1325,7 @@ fn bmeta_validate_trait(meta: CompilerState, node: i64) -> bool {
     while i < ivec_len(methods) {
         let method = ivec_get(methods, i)
         let name = bmeta_string(meta, bmeta_field(meta, method, "name"))
-        if !bmeta_identifier(name, false) || find_member_name(names, name) >= 0 || !bmeta_validate_signature(meta, method) {
+        if !bmeta_identifier(name, false) || find_member_name(names, name) >= 0 || !bmeta_validate_signature(meta, method, v3) {
             return false
         }
         let _name = svec_push(names, name)
@@ -1334,10 +1371,21 @@ fn bmeta_qualified_record(meta: CompilerState, node: i64, owner: String, categor
     return true
 }
 
-fn bmeta_compatible_record(meta: CompilerState, node: i64, category: i64) -> bool {
+fn bmeta_compatible_record(meta: CompilerState, node: i64, category: i64, v3: bool) -> bool {
+    if v3 && (category == 1 || category == 2) {
+        let stability = bmeta_string(meta, bmeta_field(meta, node, "stability"))
+        let repr_c = bmeta_flag(meta, bmeta_field(meta, node, "repr_c"))
+        if stability != (if repr_c { "c" } else { "kova" }) { return false }
+        let unique = bmeta_flag(meta, bmeta_field(meta, node, "unique"))
+        let generic = ivec_len(bmeta_array(bmeta_field(meta, node, "type_params"))) != 0
+        let glue = if unique { "drop_in_place" } else if generic { "deferred" } else { "none" }
+        if bmeta_string(meta, bmeta_field(meta, node, "drop_glue")) != glue { return false }
+        if !bmeta_valid_alignment(meta, node) || bmeta_string(meta, bmeta_field(meta, node, "repr")) == "simd" { return false }
+        if repr_c && bmeta_field(meta, node, "layout") == 0 && bmeta_field(meta, node, "annotation_schema") == 0 { return false }
+    }
     if category == 1 { return bmeta_validate_layout(meta, node) }
-    if category == 3 { return bmeta_validate_trait(meta, node) }
-    if category == 4 || category == 8 { return bmeta_validate_signature(meta, node) }
+    if category == 3 { return bmeta_validate_trait(meta, node, v3) }
+    if category == 4 || category == 8 { return bmeta_validate_signature(meta, node, v3) }
     return true
 }
 

@@ -51,6 +51,26 @@ class Fingerprints(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)["summary"]
 
+    def test_v3_type_and_signature_records(self):
+        summary = self.emit(source_text="""package upstream
+@repr(.c, align: 16)
+pub struct Packet { pub tag: u8, reserved: i64 }
+@unique
+pub struct Token { pub value: i64 }
+pub fn update(mut n: i64) { n += 1 }
+pub fn window(data: []u8) -> []u8 { return [] }
+""")
+        self.assertEqual(summary["bmeta_layers"]["abi"], "l3_abi_v3")
+        types = {row["name"]: row for row in summary["structs"]}
+        packet = types["Packet"]
+        self.assertEqual((packet["stability"], packet["align"], packet["drop_glue"]), ("c", 16, "none"))
+        self.assertEqual([field["type"] for field in packet["layout"]], ["u8", "i64"])
+        self.assertEqual(types["Token"]["drop_glue"], "drop_in_place")
+        functions = {row["name"]: row for row in summary["fns"]}
+        self.assertEqual(functions["update"]["param_abi"], ["noalias nonnull ptr"])
+        self.assertEqual(functions["update"]["return_borrow_mask"], 0)
+        self.assertEqual(functions["window"]["return_borrow_mask"], 1)
+
     def test_impl_visibility(self):
         source = """package upstream
 pub trait Label { fn label(self) -> i64 }
