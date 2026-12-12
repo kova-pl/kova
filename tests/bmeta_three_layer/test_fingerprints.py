@@ -56,7 +56,7 @@ class Fingerprints(unittest.TestCase):
             ('struct S { n: i32 }\nextern "C" fn take(v: S)', "@repr(.c)"),
             ('@repr(.transparent)\nstruct S { n: i32 }\nextern "C" fn take(v: S)', "@repr(.c)"),
             ('@repr(.c)\nstruct S { text: String }', "E0225"),
-            ('@repr(.c)\nstruct S { text: String }\nextern "C" fn take(v: *const S)', "E0225"),
+            ('@repr(.c)\nstruct S { text: String }\nextern "C" fn take(v: *const S)', "E0226"),
             ('@repr(.c)\nstruct S { text: String }\nextern "C" fn take(v: S)', "E0226"),
             ('extern "C" fn take(v: []u8)', ".as_ptr() and .len()"),
             ('extern "C" fn take(p: *const u8, n: i64)\n'
