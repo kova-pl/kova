@@ -869,10 +869,9 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_io.c
-    runtime/native/rt_net_public.c
+    runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
     runtime/native/kova_pal_tls.c
-    runtime/native/rt_http_tls.c
     runtime/native/kova_pal_fs.c
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
@@ -1716,6 +1715,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set(_keel_seed_fs_cache_inputs "$<TARGET_OBJECTS:keel_seed_fs_cache_stubs>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
+        if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+            add_library(keel_seed_net_stubs OBJECT runtime/native/kova_pal_net.c)
+            target_compile_definitions(keel_seed_net_stubs PRIVATE KOVA_BOOTSTRAP_NET_STUBS)
+            target_include_directories(keel_seed_net_stubs PRIVATE runtime/abi/include)
+            set(_keel_seed_net_inputs "$<TARGET_OBJECTS:keel_seed_net_stubs>")
+        endif()
         # The portable seed imports the capability ABI before it can emit the Kova core.
         add_library(keel_bootstrap_wait_core STATIC
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
@@ -1723,6 +1728,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_cold_inputs}
             ${_keel_seed_mem_inputs}
             ${_keel_seed_cancel_inputs}
+            ${_keel_seed_net_inputs}
             ${_keel_seed_sched_inputs}
             ${_keel_seed_debug_os_inputs}
             bootstrap/seed_core_compat.c
@@ -2498,7 +2504,8 @@ else()
            (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
             piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
             piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi" OR
-            piece_name STREQUAL "fs_c_abi_exports" OR piece_name STREQUAL "host_cache_c_abi_exports"))
+            piece_name STREQUAL "fs_c_abi_exports" OR piece_name STREQUAL "host_cache_c_abi_exports" OR
+            piece_name STREQUAL "net_c_abi_exports" OR piece_name STREQUAL "http_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
