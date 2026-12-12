@@ -28,6 +28,9 @@ uint32_t keel_mem_pc_intern(const uint64_t pcs[KEEL_MEM_PC_DEPTH]);
 bool keel_mem_pc_lookup(uint32_t id, uint64_t out[KEEL_MEM_PC_DEPTH]);
 /* Resolves the chunk for a live arena ref while its lease is admitted. */
 bool keel_mem_chunk_birth(keel_managed_ref_t ref, keel_chunk_birth_t* out);
+/* Global pool spans and shared quarantine, plus process RSS (zero if unavailable). */
+typedef struct { uint64_t live_bytes, cached_bytes, quarantine_bytes, committed_bytes, resident_bytes; } keel_arena_memory_t;
+void keel_mem_arena_memory(keel_arena_memory_t* out);
 
 #ifdef __cplusplus
 }

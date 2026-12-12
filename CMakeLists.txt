@@ -3826,6 +3826,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
     target_link_libraries(kova_rt_arena_dma_reclaim_sanitizers PRIVATE
         keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
+    add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_arena_dma_reclaim_sanitizers)
     add_test(NAME kova_rt_arena_dma_reclaim_sanitizers COMMAND kova_rt_arena_dma_reclaim_sanitizers)
     set_tests_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES TIMEOUT 30 ENVIRONMENT
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1;LSAN_OPTIONS=exitcode=23")

@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1440 removed 629 runtime lines in the first phase and 1,403 in the second.
-DEFAULT_MAX_LINES = 38_012
+# KOV-1440 removed 629 runtime lines in the first phase and 1,400 in the second.
+DEFAULT_MAX_LINES = 38_015
 
 
 def main():

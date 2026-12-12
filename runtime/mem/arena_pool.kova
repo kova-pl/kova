@@ -34,6 +34,7 @@ const CHUNK_RECORD_ORIGIN_OFFSET: usize = 96
 const CHUNK_RECORD_POOL_LINK_OFFSET: usize = 56
 const CHUNK_RECORD_POOL_NEXT_OFFSET: usize = 48
 const CHUNK_RECORD_POOL_OFFSET: usize = 16
+const CHUNK_RECORD_SPAN_BYTES_OFFSET: usize = 112
 const CHUNK_RECORD_STATE_OFFSET: usize = 24
 const HEADER_ISLAND_FLAGS_OFFSET: usize = 40
 const LEASE_REFS_OFFSET: usize = 80
@@ -51,6 +52,7 @@ extern "C" fn keel_mem_page_alloc(bytes: usize) -> usize
 extern "C" fn keel_mem_page_free(base: usize)
 extern "C" fn keel_mem_page_reclaim(base: usize) -> bool
 extern "C" fn keel_mem_page_protect(base: usize, protect: bool) -> bool
+extern "C" fn keel_mem_resident_bytes() -> u64
 extern "C" fn getenv(name: String) -> usize
 pub extern "C" fn keel_alloc_track_domain_record(base: usize, category: u32, bytes: usize)
 pub extern "C" fn keel_alloc_track_domain_release(base: usize, category: u32)
@@ -383,6 +385,7 @@ fn allocate_chunk(pool: *mut ChunkPool, bytes: usize) -> usize {
     let index = bucket(base)
     unsafe {
         store[usize](builtin.addr(entry), base)
+        store[usize](builtin.addr(entry) + CHUNK_RECORD_SPAN_BYTES_OFFSET, bytes)
         store[usize](builtin.addr(entry) + CHUNK_RECORD_POOL_OFFSET, builtin.addr(pool))
         store[usize](builtin.addr(entry) + CHUNK_RECORD_POOL_LINK_OFFSET, builtin.addr(pool) + CHUNK_POOL_OWNED_CHUNKS_OFFSET)
         store[usize](builtin.addr(entry) + CHUNK_RECORD_POOL_NEXT_OFFSET, (*pool).owned_chunks)
@@ -530,9 +533,57 @@ fn mark_chunk_frozen(address: usize) {
 fn quarantine_count() -> usize {
     unsafe { keel_mem_lock_chunks() }
     defer { unsafe { keel_mem_unlock_chunks() } }
+    return quarantined_chunks()
+}
+
+fn quarantined_chunks() -> usize {
     let mut count: usize = 0
     for base in unsafe { (*storage()).quarantined } { if base != 0 { count += 1 } }
     return count
+}
+
+@repr(.c)
+struct ArenaMemory {
+    live_bytes: u64,
+    cached_bytes: u64,
+    quarantine_bytes: u64,
+    committed_bytes: u64,
+    resident_bytes: u64,
+}
+
+// Include each global pool backing span once. Live includes retained borrows,
+// DMA pins, and frozen islands. Committed includes lazily advised cache pages.
+// Process RSS is an independent OS sample that also sees other heap storage.
+@export("keel_mem_arena_memory")
+fn arena_memory(out: *mut ArenaMemory) {
+    let mut spans: u64 = 0
+    let mut cached: usize = 0
+    let mut quarantined: usize = 0
+    unsafe {
+        keel_mem_lock_chunks()
+        let pool = pool_global()
+        let mut address = (*pool).owned_chunks
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            spans += (*entry).span_bytes as u64
+            address = (*entry).pool_next
+        }
+        cached = (*pool).free_count + (*at[Chain](cached_chain())).count
+        let mut cache = cache_list()
+        while cache != 0 {
+            cached += cache_count(cache) as usize
+            cache = (*at[ArenaCache](cache)).next
+        }
+        quarantined = quarantined_chunks()
+        keel_mem_unlock_chunks()
+        let cache_bytes = (cached * CHUNK_BYTES) as u64
+        let quarantine_bytes = (quarantined * CHUNK_BYTES) as u64
+        *out = ArenaMemory {
+            live_bytes: spans - cache_bytes, cached_bytes: cache_bytes,
+            quarantine_bytes: quarantine_bytes, committed_bytes: spans + quarantine_bytes,
+            resident_bytes: keel_mem_resident_bytes(),
+        }
+    }
 }
 
 @export("keel_mem_gc_acquire_page")
