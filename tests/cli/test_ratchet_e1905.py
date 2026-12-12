@@ -110,7 +110,7 @@ def check_todo(compiler, directory, environment):
         ('@test("empty", todo: "  ")', "non-empty quoted"),
         ('@test(todo: 3)', "non-empty quoted"),
         ('@test(todo: "one", todo: "two")', "duplicate `todo:`"),
-        ('@fuzz(todo: "production")', "only supported on `@test`"),
+        ('@fuzz(todo: "production")', "`@fuzz` is retired"),
         ('@deprecated(todo: "production")', "only supported on `@test`"),
         ('@todo("production")', "`@todo` is not supported"),
     ):
