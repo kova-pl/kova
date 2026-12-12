@@ -41,7 +41,9 @@ def native_sdk_target():
         return ("arm64" if arch == "aarch64" else arch) + "-apple-darwin"
     if os.name == "nt":
         return arch + "-pc-windows-msvc"
-    return arch + "-unknown-linux-gnu"
+    sysroot = os.environ.get("KOVA_STATIC_TOOLCHAIN_SYSROOT")
+    libc = "musl" if sysroot and (Path(sysroot) / "libc.a").is_file() else "gnu"
+    return f"{arch}-unknown-linux-{libc}"
 
 
 class StageBSdkTests(unittest.TestCase):
@@ -163,6 +165,10 @@ class StageBSdkTests(unittest.TestCase):
         with patch.dict(os.environ, {"KOVA_STD_DIR": str(root / "std"), "KEEL_NO_CACHE": "1"}):
             # The host build uses the native default target on macOS and Windows.
             target_flags = [f"--target={target}"] if wasm or sys.platform.startswith("linux") else []
+            # The driver normalizes host triples before SDK selection. Pin
+            # the link ABI as well, including on hosts with a bundled sysroot.
+            if sys.platform.startswith("linux") and not wasm:
+                target_flags.append("--libc=" + target.rsplit("-", 1)[1])
             command = ("build", source, *target_flags, f"--emit-depfile={depfile}", "-o", output)
             kova.run(*command)
             dependencies = depfile.read_text()
