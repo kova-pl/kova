@@ -1026,3 +1026,647 @@ void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
     (void)rhs_val;
 #endif
 }
+
+
+#include "keel/runtime/rt_host_os.h"
+#if defined(_WIN32)
+#include "rt_windows_utf8.h"
+#include <io.h>
+#else
+#include <dirent.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
+#endif
+#include <sys/stat.h>
+
+#if defined(_WIN32)
+static char *host_utf8(const wchar_t *wide) {
+    const int size = host_utf8_size(wide);
+    if (!size) return NULL;
+    char *text = malloc((size_t)size);
+    if (!text) return NULL;
+    if (!host_utf8_write(wide, text, size)) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+static char *host_windows_path(wchar_t *wide, DWORD length, DWORD capacity) {
+    if (!length || length >= capacity) return NULL;
+    return host_utf8(wide);
+}
+
+static char *host_handle_path(HANDLE file) {
+    wchar_t path[32768];
+    const DWORD size = GetFinalPathNameByHandleW(file, path, 32768, FILE_NAME_NORMALIZED);
+    return host_windows_path(path, size, 32768);
+}
+
+static bool host_attributes(const char *path, WIN32_FILE_ATTRIBUTE_DATA *info) {
+    wchar_t *wide = host_wide(path);
+    if (!wide) return false;
+    const BOOL result = GetFileAttributesExW(wide, GetFileExInfoStandard, info);
+    free(wide);
+    return result != 0;
+}
+#endif
+
+#if defined(__linux__)
+static char *host_readlink(const char *path) {
+    char data[PATH_MAX];
+    const ssize_t size = readlink(path, data, sizeof(data));
+    if (size <= 0 || (size_t)size == sizeof(data)) return NULL;
+    return strndup(data, (size_t)size);
+}
+#endif
+
+char *kova_pal_host_executable(void) {
+#if defined(_WIN32)
+    wchar_t path[32768];
+    const DWORD size = GetModuleFileNameW(NULL, path, 32768);
+    return host_windows_path(path, size, 32768);
+#elif defined(__APPLE__)
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return NULL;
+    return strdup(path);
+#else
+    return host_readlink("/proc/self/exe");
+#endif
+}
+
+char *kova_pal_host_stdout_path(void) {
+#if defined(_WIN32)
+    return host_handle_path(GetStdHandle(STD_OUTPUT_HANDLE));
+#elif defined(__APPLE__)
+    struct vnode_fdinfowithpath info;
+    if (proc_pidfdinfo(getpid(), STDOUT_FILENO, PROC_PIDFDVNODEPATHINFO,
+                       &info, (int)sizeof(info)) != (int)sizeof(info)) return NULL;
+    const char *path = info.pvip.vip_path;
+    return strndup(path, sizeof(info.pvip.vip_path));
+#else
+    return host_readlink("/proc/self/fd/1");
+#endif
+}
+
+char *kova_pal_host_realpath(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return NULL;
+    const HANDLE file = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    char *result = host_handle_path(file);
+    CloseHandle(file);
+    return result;
+#else
+    return realpath(path, NULL);
+#endif
+}
+
+char *kova_pal_host_resolve_leaf(const char *path, int32_t *is_link) {
+    *is_link = 0;
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return NULL;
+    const HANDLE file = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    FILE_ATTRIBUTE_TAG_INFO info;
+    char *result = NULL;
+    if (GetFileInformationByHandleEx(file, FileAttributeTagInfo, &info, sizeof(info))) {
+        *is_link = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (!*is_link) result = host_handle_path(file);
+    }
+    CloseHandle(file);
+    return result;
+#else
+    struct stat info;
+    if (lstat(path, &info) != 0) return NULL;
+    *is_link = S_ISLNK(info.st_mode) != 0;
+    if (*is_link) return NULL;
+    return strdup(path);
+#endif
+}
+
+int64_t keel_rt_host_file_stamp(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!host_attributes(path, &info)) return 0;
+    return (int64_t)(((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) |
+                     info.ftLastWriteTime.dwLowDateTime);
+#else
+    struct stat info;
+    if (stat(path, &info) != 0) return 0;
+#if defined(__APPLE__)
+    const struct timespec stamp = info.st_mtimespec;
+#else
+    const struct timespec stamp = info.st_mtim;
+#endif
+    return (int64_t)((uint64_t)stamp.tv_sec * 1000000000 + (uint64_t)stamp.tv_nsec);
+#endif
+}
+
+int64_t keel_rt_host_file_size(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!host_attributes(path, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    return (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : 0;
+#endif
+}
+
+FILE *kova_pal_host_open_binary(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return NULL;
+    FILE *file = _wfopen(wide, L"rb");
+    free(wide);
+    return file;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
+int64_t kova_pal_host_regular_size(FILE *file) {
+#if defined(_WIN32)
+    struct _stat64 info;
+    return _fstat64(_fileno(file), &info) == 0 && (info.st_mode & _S_IFMT) == _S_IFREG
+        ? info.st_size : -1;
+#else
+    struct stat info;
+    return fstat(fileno(file), &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : -1;
+#endif
+}
+
+void *kova_pal_host_map_binary(FILE *file, size_t size) {
+#if defined(_WIN32)
+    (void)file; (void)size;
+    return NULL;
+#else
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+    return data == MAP_FAILED ? NULL : data;
+#endif
+}
+
+void kova_pal_host_unmap_binary(void *data, size_t size) {
+#if defined(_WIN32)
+    (void)data; (void)size;
+#else
+    munmap(data, size);
+#endif
+}
+
+int keel_rt_host_executable_access(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _waccess(wide, 0);
+    free(wide);
+    return status;
+#else
+    return access(path, X_OK);
+#endif
+}
+
+int kova_pal_host_windows_seal(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const DWORD attrs = GetFileAttributesW(wide);
+    const bool ok = attrs != INVALID_FILE_ATTRIBUTES &&
+                    SetFileAttributesW(wide, attrs | FILE_ATTRIBUTE_READONLY);
+    free(wide);
+    return ok ? 0 : -1;
+#else
+    (void)path;
+    return -1;
+#endif
+}
+
+int32_t kova_pal_host_mode(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return -1;
+#else
+    struct stat info;
+    return stat(path, &info) == 0 ? (int32_t)info.st_mode : -1;
+#endif
+}
+
+int32_t kova_pal_host_chmod(const char *path, uint32_t mode) {
+#if defined(_WIN32)
+    (void)path; (void)mode;
+    return -1;
+#else
+    return chmod(path, (mode_t)mode);
+#endif
+}
+
+int64_t keel_rt_host_lock_file(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return 0;
+    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    OVERLAPPED range = {0};
+    if (!LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &range)) {
+        CloseHandle(file);
+        return 0;
+    }
+    return (int64_t)(intptr_t)file;
+#else
+    int file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (file < 0) return 0;
+    int result;
+    do {
+        result = flock(file, LOCK_EX);
+    } while (result != 0 && errno == EINTR);
+    if (result != 0) {
+        close(file);
+        return 0;
+    }
+    return (int64_t)file + 1;
+#endif
+}
+
+void keel_rt_host_unlock_file(int64_t lock) {
+    if (!lock) return;
+#if defined(_WIN32)
+    CloseHandle((HANDLE)(intptr_t)lock);
+#else
+    close((int)(lock - 1));
+#endif
+}
+
+#if defined(_WIN32)
+typedef struct {
+    HANDLE search;
+    WIN32_FIND_DATAW entry;
+    bool first;
+} host_dir_t;
+#else
+typedef DIR host_dir_t;
+#endif
+
+int64_t keel_rt_host_dir_open(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!host_attributes(path, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    wchar_t *wide = host_wide(path);
+    if (!wide) return 0;
+    const size_t size = wcslen(wide);
+    wchar_t *pattern = realloc(wide, (size + 3) * sizeof(*wide));
+    if (!pattern) {
+        free(wide);
+        return 0;
+    }
+    if (size && (pattern[size - 1] == L'/' || pattern[size - 1] == L'\\')) {
+        memcpy(pattern + size, L"*", sizeof(L"*"));
+    } else {
+        memcpy(pattern + size, L"\\*", sizeof(L"\\*"));
+    }
+    host_dir_t *dir = malloc(sizeof(*dir));
+    if (dir) {
+        dir->search = FindFirstFileW(pattern, &dir->entry);
+        dir->first = true;
+        if (dir->search == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            free(dir);
+            dir = NULL;
+        }
+    }
+    free(pattern);
+#else
+    host_dir_t *dir = opendir(path);
+#endif
+    return (int64_t)(intptr_t)dir;
+}
+
+char *kova_pal_host_dir_next(int64_t directory, int64_t *kind_out) {
+    host_dir_t *dir = (host_dir_t *)(intptr_t)directory;
+#if defined(_WIN32)
+    if (dir->search == INVALID_HANDLE_VALUE) {
+        *kind_out = 0;
+        return NULL;
+    }
+    if (!dir->first && !FindNextFileW(dir->search, &dir->entry)) {
+        *kind_out = GetLastError() == ERROR_NO_MORE_FILES ? 0 : -1;
+        return NULL;
+    }
+    dir->first = false;
+    const DWORD attrs = dir->entry.dwFileAttributes;
+    const int kind = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? KEEL_HOST_ENTRY_LINK
+                   : (attrs & FILE_ATTRIBUTE_DIRECTORY) ? KEEL_HOST_ENTRY_DIR
+                   : KEEL_HOST_ENTRY_FILE;
+    char *name = host_utf8(dir->entry.cFileName);
+#else
+    errno = 0;
+    const struct dirent *entry = readdir(dir);
+    if (!entry) {
+        *kind_out = errno ? -1 : 0;
+        return NULL;
+    }
+    const int kind = entry->d_type == DT_LNK ? KEEL_HOST_ENTRY_LINK
+                   : entry->d_type == DT_DIR ? KEEL_HOST_ENTRY_DIR
+                   : entry->d_type == DT_REG ? KEEL_HOST_ENTRY_FILE
+                   : entry->d_type == DT_UNKNOWN ? KEEL_HOST_ENTRY_UNKNOWN
+                   : KEEL_HOST_ENTRY_OTHER;
+    char *name = strdup(entry->d_name);
+#endif
+    *kind_out = name ? kind : -1;
+    return name;
+}
+
+void keel_rt_host_dir_close(int64_t directory) {
+    host_dir_t *dir = (host_dir_t *)(intptr_t)directory;
+#if defined(_WIN32)
+    if (dir->search != INVALID_HANDLE_VALUE) FindClose(dir->search);
+    free(dir);
+#else
+    closedir(dir);
+#endif
+}
+
+int keel_rt_host_dir_fd(int64_t directory) {
+#if defined(_WIN32)
+    (void)directory;
+    return -1;
+#else
+    return dirfd((host_dir_t *)(intptr_t)directory);
+#endif
+}
+
+void keel_rt_host_dir_rewind(int64_t directory) {
+#if defined(_WIN32)
+    (void)directory;
+#else
+    rewinddir((host_dir_t *)(intptr_t)directory);
+#endif
+}
+
+int keel_rt_host_file_identity(const char *path, int fd, int follow, uint64_t fields[4]) {
+#if defined(_WIN32)
+    (void)path;
+    (void)fd;
+    (void)follow;
+    (void)fields;
+    return -1;
+#else
+    struct stat info;
+    const int status = fd >= 0 ? fstat(fd, &info)
+                     : follow ? stat(path, &info)
+                     : lstat(path, &info);
+    if (status != 0) return -1;
+    fields[0] = (uint64_t)info.st_dev;
+    fields[1] = (uint64_t)info.st_ino;
+    fields[2] = (uint64_t)info.st_uid;
+    fields[3] = (uint64_t)info.st_mode;
+    return 0;
+#endif
+}
+
+#if defined(_WIN32)
+static int host_windows_setenv(const char *key, const char *value) {
+    wchar_t *wide_key = host_wide(key);
+    wchar_t *wide_value = value ? host_wide(value) : NULL;
+    int result = EINVAL;
+    if (wide_key && (!value || wide_value)) {
+        static SRWLOCK lock = SRWLOCK_INIT;
+        AcquireSRWLockExclusive(&lock);
+        const wchar_t *ch = wide_key;
+        while (*ch && *ch <= 0x7f) ++ch;
+        /* Keep legacy CRT consumers in sync for ASCII keys. Write the Win32
+         * environment last so it preserves the full value, including empty. */
+        if (!*ch) (void)_wputenv_s(wide_key, wide_value ? wide_value : L"");
+        if (SetEnvironmentVariableW(wide_key, wide_value) ||
+            (!value && GetLastError() == ERROR_ENVVAR_NOT_FOUND)) result = 0;
+        ReleaseSRWLockExclusive(&lock);
+    }
+    free(wide_value);
+    free(wide_key);
+    return result;
+}
+#endif
+
+int32_t kova_pal_host_setenv(const char *key, const char *value) {
+#if defined(_WIN32)
+    return host_windows_setenv(key, value);
+#else
+    return value ? setenv(key, value, 1) : unsetenv(key);
+#endif
+}
+
+uintptr_t keel_rt_host_environ(void) {
+#if defined(_WIN32)
+    return (uintptr_t)_environ;
+#elif defined(__APPLE__)
+    return (uintptr_t)*_NSGetEnviron();
+#else
+    return (uintptr_t)environ;
+#endif
+}
+
+int64_t kova_pal_host_read(int fd, void *bytes, uint32_t count) {
+#if defined(_WIN32)
+    return _read(fd, bytes, (unsigned int)count);
+#else
+    const ssize_t got = read(fd, bytes, count);
+    return got < 0 && errno == EINTR ? -2 : got;
+#endif
+}
+
+int64_t kova_pal_host_write(int fd, const char *text, uint32_t count) {
+#if defined(_WIN32)
+    return _write(fd, text, (unsigned int)count);
+#else
+    const ssize_t wrote = write(fd, text, count);
+    return wrote < 0 && errno == EINTR ? -2 : wrote;
+#endif
+}
+
+void keel_rt_host_binary_stdio(void) {
+#if defined(_WIN32)
+    _setmode(0, _O_BINARY);
+    _setmode(1, _O_BINARY);
+#endif
+}
+
+int keel_rt_host_socket_error(void) {
+#if defined(_WIN32)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+int keel_rt_host_accept_retry(int error) {
+#if defined(_WIN32)
+    return error == WSAECONNABORTED || error == WSAECONNRESET;
+#else
+    return error == ECONNABORTED || error == ECONNRESET;
+#endif
+}
+
+int64_t kova_pal_host_unix_start(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return -1;
+#else
+    struct sockaddr_un address = {0};
+    const size_t length = strlen(path);
+    if (!length || length >= sizeof(address.sun_path)) return -1;
+    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length + 1);
+    address.sun_family = AF_UNIX;
+#if defined(__APPLE__)
+    address.sun_len = (uint8_t)size;
+#endif
+    memcpy(address.sun_path, path, length + 1);
+#if defined(__linux__)
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    if (fd < 0) return -1;
+#if !defined(__linux__)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) goto fail;
+#endif
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) goto fail;
+#endif
+    if (connect(fd, (const struct sockaddr *)&address, size) == 0) return (int64_t)fd + 1;
+    if (errno == EINPROGRESS) return -(int64_t)fd - 2;
+#if !defined(__linux__) || defined(SO_NOSIGPIPE)
+fail:
+#endif
+    close(fd);
+    return -1;
+#endif
+}
+
+
+bool kova_pal_host_unix_connected(int fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return false;
+#else
+    int error = 0;
+    socklen_t size = sizeof(error);
+    return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0;
+#endif
+}
+
+int32_t kova_pal_host_poll(int fd, bool writing, int32_t timeout_ms) {
+#if defined(_WIN32)
+    (void)fd; (void)writing; (void)timeout_ms;
+    return 0;
+#else
+    const short events = writing ? POLLOUT : POLLIN;
+    struct pollfd ready = {.fd = fd, .events = events};
+    const int status = poll(&ready, 1, timeout_ms);
+    if (status < 0 && errno == EINTR) return -2;
+    return status > 0 && (ready.revents & (events | POLLHUP)) ? 1 : 0;
+#endif
+}
+
+int64_t kova_pal_host_unix_io(int fd, void *data, size_t length, bool writing) {
+#if defined(_WIN32)
+    (void)fd; (void)data; (void)length; (void)writing;
+    return -1;
+#else
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    const ssize_t count = writing ? send(fd, data, length, flags) : recv(fd, data, length, 0);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+    return count;
+#endif
+}
+
+int kova_pal_host_windows_audit(const char *path, const char *record, int64_t length) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const HANDLE file = CreateFileW(wide, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                                    FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    // Use the append offset while retaining the write access needed to flush.
+    OVERLAPPED append = {0};
+    append.Offset = MAXDWORD;
+    append.OffsetHigh = MAXDWORD;
+    DWORD count = 0;
+    const bool written = GetFileType(file) == FILE_TYPE_DISK &&
+                         GetFileInformationByHandle(file, &info) &&
+                         !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                         WriteFile(file, record, (DWORD)length, &count, &append) &&
+                         count == (DWORD)length && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != 0;
+    return written && closed ? 0 : -1;
+#else
+    (void)path; (void)record; (void)length;
+    return -1;
+#endif
+}
+
+int32_t kova_pal_host_sidecar_open(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return -1;
+#else
+    return openat(AT_FDCWD, path,
+                  O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
+#endif
+}
+
+int32_t kova_pal_host_audit_sync(int fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return -1;
+#else
+    return fsync(fd);
+#endif
+}
+
+bool kova_pal_host_audit_regular(int fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return false;
+#else
+    struct stat info;
+    return fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+#endif
+}
+
+int keel_rt_host_unlink(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _wunlink(wide);
+    const int error = errno;
+    free(wide);
+    errno = error;
+    return status;
+#else
+    return unlink(path);
+#endif
+}

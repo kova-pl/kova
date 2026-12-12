@@ -1662,7 +1662,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         # The temporary Stage-1 link precedes kova_rt_core. Compile the
         # migrated native ABIs with the prebuilt compiler for that link.
         set(_keel_bootstrap_native_roots runtime/os/c_abi_exports.kova
-            runtime/debug/c_abi_exports.kova)
+            runtime/debug/c_abi_exports.kova runtime/host/os_c_abi_exports.kova)
         foreach(piece IN LISTS _keel_bootstrap_native_roots)
             get_filename_component(directory "${piece}" DIRECTORY)
             string(REPLACE "/" "_" name "${directory}")
@@ -2187,6 +2187,8 @@ foreach(piece IN LISTS _kova_rt_subsystem_candidates)
     keel_source_path(selected "${stem}")
     list(APPEND _kova_rt_subsystem_roots "${selected}")
 endforeach()
+list(APPEND _kova_rt_subsystem_roots
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/os_c_abi_exports.kova")
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
