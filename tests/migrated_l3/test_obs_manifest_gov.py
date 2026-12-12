@@ -492,14 +492,15 @@ fn read_held(value: Held) -> i64 {
 def check_profile_cli(compiler, work):
     program = """package app.main
 
-pub fn build_batch(items: i64) -> String {
-    let mut text = ""
+pub fn build_batch(items: i64) -> i64 {
+    let mut total = 0
     let mut i = 0
     while i < items {
-        text = text + "x"
+        let batch = [i, i + 1]
+        total += batch[0]
         i = i + 1
     }
-    return text
+    return total
 }
 """
     write(work / "mod.kova", 'Mod {name: "app"}\n')
