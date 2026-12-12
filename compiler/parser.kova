@@ -1460,6 +1460,24 @@ fn parse_integer_operation(st: CompilerState, pos: i64, name: String, operands: 
 
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, imported: bool,
               compiler_builtin: bool) -> String {
+    if compiler_builtin && name == "drop_in_place" {
+        let ty = ivec_get(type_args, 0)
+        let start = cur_pos(st)
+        let value = parse_expected(st, ty)
+        let _close = expect_kind(st, 41, "`)` after drop operand")
+        let valid = require_type(st, start, ty, get_last_ty(st), "drop operand")
+        set_last_ty(st, 3)
+        if !valid || ivec_len(type_args) != 1 || ty == 3 {
+            report_error_at(st, pos, "E0202", "drop_in_place[T] requires one value of type T")
+            return "(void)"
+        }
+        if linear_obligation(st, ty) == 1 {
+            report_error_at(st, pos, "E0709", "consume an `@must_use` owner explicitly")
+            return "(void)"
+        }
+        flow_value_use(st, start, value, ty, 2)
+        return drop_in_place(st, pos, ty, value)
+    }
     if compiler_builtin && !is_compiler_builtin(name) {
         let operands: i64 = operand_list()
         let _discard: i64 = collect_arguments(st, name, 0, 0, operands, false)
@@ -4049,6 +4067,7 @@ fn parse_let(st: CompilerState) {
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
     hir_frontend_statement(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init, name, ty_to_kir(st, ty), "", "", init)
     emit_cleanup_place(st, binding)
+    register_affine_drop(st, binding)
 }
 
 fn parse_raw_assignment(st: CompilerState, op: i64) {
@@ -4256,6 +4275,10 @@ fn parse_assignment(st: CompilerState, op: i64) {
         if error_count(st) == errors {
             check_placement_origin_escape(st, rhs_pos, origin, destination)
         }
+    }
+    if id >= 0 && !indexed && !through_heap && ivec_get(st.var_drop_plans, id) != 0 && type_is_unique(st, ty) {
+        value = temporary_value(st, ty, value)
+        update_affine_drop(st, id, place, true)
     }
     hir_frontend_statement(st, "SET", "set", " " + place + " " + value, "", "", "", place, value)
     write_fixed_array_places(st, array_places, scoped_place)
@@ -5564,6 +5587,12 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
             while parameter < ivec_len(param_types) {
                 bind_cleanup_place(st, parameter, parameter == 0 && (mutable_receiver || place_receiver))
                 parameter += 1
+            }
+        }
+        for parameter in 0..ivec_len(param_types) {
+            if ivec_get(ivec_get(declaration_signature, 11), parameter) != 0 &&
+                !(parameter == 0 && has_receiver(st, id) && token_text(st, ivec_get(st.fn_positions, id)) == "destroy") {
+                register_affine_drop(st, parameter)
             }
         }
         let setup = if has_outputs { end_capture(st, previous) } else { "" }

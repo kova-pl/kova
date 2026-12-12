@@ -19,3 +19,72 @@ fn f() {
         self.assertEqual(len(errors), 2, report)
         for error in errors:
             self.assertIn("let mut counter", error["message"])
+
+    RESOURCE = """
+@unique
+struct Ticket { n: i64 }
+impl Ticket { fn destroy(move self) { println(f"{self.n}") } }
+struct Pair { first: Ticket, second: Ticket }
+"""
+
+    def assert_drops(self, body, expected):
+        run, _ = self.build_and_run(self.source("drops.kova", self.RESOURCE + body))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), list(map(str, expected)))
+
+    def test_partial_move_and_overwrite(self):
+        self.assert_drops("""
+fn main() {
+    let mut p = Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
+    p.first = Ticket { n: 3 }
+    let t = move p.first
+    t.destroy()
+}
+""", [1, 3, 2])
+
+    def test_reverse_order_and_active_payload(self):
+        self.assert_drops("""
+enum Event { Empty, Data(Pair, Ticket) }
+fn main() {
+    let e = Event.Data(Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }, Ticket { n: 3 })
+    let array: [2]Ticket = [Ticket { n: 4 }, Ticket { n: 5 }]
+    let pair = (Ticket { n: 6 }, Ticket { n: 7 })
+    let opt: Option[Ticket] = Some(Ticket { n: 8 })
+}
+""", range(8, 0, -1))
+
+    def test_transfer_and_explicit_drop(self):
+        self.assert_drops("""
+fn make() -> Ticket { let t = Ticket { n: 9 }; return t }
+fn main() {
+    let t = make()
+    builtin.drop_in_place[Ticket](move t)
+    println("0")
+}
+""", [9, 0])
+
+    def test_strict_nested_owner(self):
+        source = self.source("strict.kova", """
+@unique
+@must_use("finish the permit")
+struct Permit { n: i64 }
+struct Outer { permit: Permit }
+fn f() { let wrapper = Outer { permit: Permit { n: 1 } } }
+""")
+        self.assertIn("E0709", self.diagnostic_codes(source))
+
+    def test_branch_and_propagation(self):
+        self.assert_drops("""
+fn fail() -> Result[i64, i64] { return Err(1) }
+fn attempt(flag: bool) -> Result[i64, i64] {
+    let a = Ticket { n: 1 }
+    let b = Ticket { n: 2 }
+    if flag { a.destroy() }
+    let n = try fail()
+    return Ok(n)
+}
+fn main() {
+    let x = attempt(true) catch { 0 }
+    let y = attempt(false) catch { 0 }
+}
+""", [1, 2, 2, 1])
