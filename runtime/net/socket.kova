@@ -1,0 +1,106 @@
+package rt.net.socket
+
+import rt.net.dns.{BIND, DESTINATION, resolve, keel_cancel_current, keel_cancel_is_canceled,
+                  kova_pal_net_next, freeaddrinfo}
+import rt.net.egress.{check, keel_cap_require, kova_pal_net_address}
+
+pub extern "C" fn kova_pal_net_open(address: usize, udp: bool, listener: i64) -> i64
+extern "C" fn kova_pal_net_bind(fd: i64, address: usize, udp: bool) -> bool
+extern "C" fn kova_pal_net_connect(fd: i64, address: usize) -> bool
+extern "C" fn kova_pal_net_local(fd: i64) -> i64
+extern "C" fn kova_pal_net_send(fd: i64, data: usize, length: i32, address: usize) -> i64
+extern "C" fn keel_tcp_close(fd: i64)
+extern "C" fn keel_tcp_recv_bytes(fd: i64, data: usize, len: i64, peek: i32) -> i64
+extern "C" fn keel_bytes_data(buffer: i64) -> usize
+extern "C" fn keel_bytes_len(buffer: i64) -> i64
+extern "C" fn keel_bytes_capacity(buffer: i64) -> i64
+extern "C" fn keel_bytes_commit(buffer: i64, size: i64)
+
+pub fn local_port(fd: i64) -> i64 {
+    let local = unsafe { kova_pal_net_local(fd) }
+    return if local < 0 { -1 } else { local & 65535 }
+}
+
+pub fn bind_address(host: usize, port: i64, udp: bool) -> i64 {
+    if !unsafe { keel_cap_require(8) } { return -1 }
+    let addresses = resolve(host, port, udp, BIND)
+    if addresses == 0 { return -1 }
+    let mut fd: i64 = -1
+    let mut addr = addresses
+    unsafe {
+        while addr != 0 {
+            fd = kova_pal_net_open(addr, udp, -1)
+            if fd >= 0 {
+                if kova_pal_net_bind(fd, addr, udp) { break }
+                keel_tcp_close(fd)
+                fd = -1
+            }
+            addr = kova_pal_net_next(addr)
+        }
+        freeaddrinfo(addresses)
+    }
+    return fd
+}
+
+pub fn connect_address(host: usize, port: i64) -> i64 {
+    if port <= 0 || !check(host, port, 0, true) { return -1 }
+    let addresses = resolve(host, port, false, DESTINATION)
+    if addresses == 0 { return -1 }
+    let mut fd: i64 = -1
+    let mut addr = addresses
+    unsafe {
+        while addr != 0 && !keel_cancel_is_canceled(keel_cancel_current()) {
+            if check(host, port, addr, false) {
+                fd = kova_pal_net_open(addr, false, -1)
+                if fd >= 0 {
+                    if kova_pal_net_connect(fd, addr) { break }
+                    keel_tcp_close(fd)
+                    fd = -1
+                }
+            }
+            addr = kova_pal_net_next(addr)
+        }
+        freeaddrinfo(addresses)
+    }
+    return fd
+}
+
+pub fn send_to(fd: i64, host: usize, port: i64, data: usize, length: i64) -> i64 {
+    if port <= 0 || data == 0 || length < 0 || length > 65535 || !check(host, port, 0, true) { return -1 }
+    let local = unsafe { kova_pal_net_local(fd) }
+    if local < 0 { return -1 }
+    let family = builtin.lossy_to[i32](local >> 16)
+    let addresses = resolve(host, port, true, DESTINATION)
+    if addresses == 0 { return -1 }
+    let mut sent: i64 = -1
+    let mut addr = addresses
+    unsafe {
+        while addr != 0 {
+            if kova_pal_net_address(addr, 0) == family && check(host, port, addr, false) {
+                sent = kova_pal_net_send(fd, data, builtin.lossy_to[i32](length), addr)
+                if sent >= 0 { break }
+            }
+            addr = kova_pal_net_next(addr)
+        }
+        freeaddrinfo(addresses)
+    }
+    return sent
+}
+
+pub fn send_buffer(fd: i64, buffer: i64) -> i64 {
+    if fd < 0 || buffer == 0 { return -1 }
+    let length = unsafe { keel_bytes_len(buffer) }
+    if length == 0 { return 0 }
+    let count = if length > 2147483647 { 2147483647 } else { length }
+    let sent = unsafe { kova_pal_net_send(fd, keel_bytes_data(buffer), builtin.lossy_to[i32](count), 0) }
+    return if sent > 0 { sent } else { -1 }
+}
+
+pub fn recv_buffer(fd: i64, buffer: i64) -> i64 {
+    if buffer == 0 || unsafe { keel_cancel_is_canceled(keel_cancel_current()) } { return -1 }
+    unsafe {
+        let received = keel_tcp_recv_bytes(fd, keel_bytes_data(buffer), keel_bytes_capacity(buffer), 0)
+        if received >= 0 { keel_bytes_commit(buffer, received) }
+        return received
+    }
+}
