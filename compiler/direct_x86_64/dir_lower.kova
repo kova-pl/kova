@@ -1698,8 +1698,29 @@ fn dx_emit_c_main_entry(
     return Ok(void)
 }
 
+const DX_HOTPATCH_SLOT: String = "kova_direct_hotpatch_slot"
+
+pub fn direct_x86_64_hotpatch_body(symbol: String) -> String { return symbol + "$hotpatch_body" }
+
+// The listener binds this writable pointer to its atomic fn_slots entry.
+// Use R11, which is not an argument register, and tail-jump to preserve both
+// register and stack arguments and the original caller's return address.
+fn dx_emit_hotpatch_entry(enc: X64Encoder) {
+    let original = x64_new_label(enc)
+    x64_lea_rip_symbol(enc, R11, DX_HOTPATCH_SLOT, 0)
+    x64_load_mem(enc, R11, R11, 0, 8, false)
+    x64_cmp_ri(enc, R11, 0, 64)
+    x64_jcc(enc, CC_E, original)
+    x64_load_mem(enc, R11, R11, 0, 8, false)
+    x64_cmp_ri(enc, R11, 0, 64)
+    x64_jcc(enc, CC_E, original)
+    x64_jmp_reg(enc, R11)
+    x64_bind_label(enc, original)
+}
+
 fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
-    out_hits: Option[Vec[i64]]) -> Result[ByteBuffer, String] {
+    out_hits: Option[Vec[i64]], hotpatch_symbol: String) -> Result[ByteBuffer, String] {
+    if hotpatch_symbol != "" && abi != DxTargetAbi.SysV { return Err("Direct hotpatch requires ELF x86_64") }
     let vtables_by_pair = HashMap[String, String].new()
     defer vtables_by_pair.destroy()
 
@@ -1770,6 +1791,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
     let mut total_cache_hits: i64 = 0
     let mut defined_count: i64 = 0
     let mut main_file_idx: i64 = 0
+    let mut has_hotpatch_entry = false
 
     fi = 0
     while fi < module.functions.len() {
@@ -1779,6 +1801,14 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             continue
         }
         while x64_pos(enc) % 16 != 0 { x64_b(enc, 0x90) }
+        let sym = dx_fn_symbol(f)
+        let entry_start = x64_pos(enc)
+        let hotpatch = hotpatch_symbol != "" && (sym == hotpatch_symbol || f.export_symbol == hotpatch_symbol)
+        if hotpatch {
+            if has_hotpatch_entry { return Err("ambiguous Direct hotpatch symbol " + hotpatch_symbol) }
+            has_hotpatch_entry = true
+            dx_emit_hotpatch_entry(enc)
+        }
         let fn_start = x64_pos(enc)
 
         let fn_fidx = if f.source_file != "" {
@@ -1880,10 +1910,14 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
 
         total_cache_hits += dx_cache_hits(cache)
         let fn_size = x64_pos(enc) - fn_start
-        let sym = dx_fn_symbol(f)
-        definitions.push(ElfSymbol { name: sym, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
+        let entry_size = if hotpatch { fn_start - entry_start } else { fn_size }
+        definitions.push(ElfSymbol { name: sym, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
         if f.export_symbol != "" && f.export_symbol != sym {
-            definitions.push(ElfSymbol { name: f.export_symbol, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
+            definitions.push(ElfSymbol { name: f.export_symbol, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
+        }
+        if hotpatch {
+            definitions.push(ElfSymbol { name: direct_x86_64_hotpatch_body(hotpatch_symbol), section: ".text",
+                offset: fn_start, size: fn_size, kind: ELF_FUNC })
         }
         unwind_fns.push(CoffUnwindFn { begin_offset: fn_start, end_offset: fn_start + fn_size })
 
@@ -1902,6 +1936,12 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         })
         defined_count += 1
         fi += 1
+    }
+
+    if hotpatch_symbol != "" {
+        if !has_hotpatch_entry { return Err("undefined Direct hotpatch symbol " + hotpatch_symbol) }
+        binary_zeroes(data_buf, 8) catch { return Err("out of memory in .data hotpatch slot") }
+        definitions.push(ElfSymbol { name: DX_HOTPATCH_SLOT, section: ".data", offset: 0, size: 8, kind: ELF_OBJECT })
     }
 
     // Emit `.data` VTABLEs and their type-erased receiver adapter thunks
@@ -2019,7 +2059,7 @@ pub fn direct_x86_64_object_from_pir(abi_module: LkpModule, pir: PirModule, inpu
     let abi = try dx_target_abi_for(target)
     let module = try dx_ingest_verified_pir(abi_module, pir)
     defer lkp_from_pir_destroy(module)
-    return dx_emit_module(module, input, abi, None)
+    return dx_emit_module(module, input, abi, None, "")
 }
 
 fn dx_ingest_verified_pir(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
@@ -2040,7 +2080,7 @@ struct DxPirAttempt {
     emit_ns: i64 = 0,
 }
 
-fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]]) -> DxPirAttempt {
+fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]], hotpatch_symbol: String) -> DxPirAttempt {
     let bridge = dx_pir_now()
     let bridged = lkp_to_pir(module, input)
     let bridge_ns = dx_pir_now() - bridge
@@ -2059,7 +2099,7 @@ fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Opti
 
     let emit = dx_pir_now()
     let mut attempt = DxPirAttempt {
-        object: dx_emit_module(projected, input, abi, out_hits), bridge_ns: bridge_ns, ingest_ns: ingest_ns,
+        object: dx_emit_module(projected, input, abi, out_hits, hotpatch_symbol), bridge_ns: bridge_ns, ingest_ns: ingest_ns,
     }
     attempt.emit_ns = dx_pir_now() - emit
     return attempt
@@ -2079,6 +2119,15 @@ pub fn direct_x86_64_object_for_target_with_stats(
     target: String,
     out_hits: Option[Vec[i64]],
 ) -> Result[ByteBuffer, String] {
+    return dx_object_for_target(kir, input, target, out_hits, "")
+}
+
+pub fn direct_x86_64_hotpatch_object(kir: String, input: String, target: String, symbol: String) -> Result[ByteBuffer, String] {
+    return dx_object_for_target(kir, input, target, None, symbol)
+}
+
+fn dx_object_for_target(kir: String, input: String, target: String, out_hits: Option[Vec[i64]],
+                        hotpatch_symbol: String) -> Result[ByteBuffer, String] {
     let abi = try dx_target_abi_for(target)
     let mode = dx_pir_env("KEEL_DIRECT_X86_64_IR")
     let trace = dx_pir_env("KEEL_DIRECT_X86_64_IR_TIMINGS") == "1"
@@ -2094,7 +2143,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
     let mut ingest_ns: i64 = 0
     let mut emit_ns: i64 = 0
     if mode != "lkp" {
-        let attempt = dx_try_pir(module, input, abi, out_hits)
+        let attempt = dx_try_pir(module, input, abi, out_hits, hotpatch_symbol)
         bridge_ns = attempt.bridge_ns
         ingest_ns = attempt.ingest_ns
         emit_ns = attempt.emit_ns
@@ -2111,7 +2160,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
     }
 
     let emit = dx_pir_now()
-    let object = try dx_emit_module(module, input, abi, out_hits)
+    let object = try dx_emit_module(module, input, abi, out_hits, hotpatch_symbol)
     if trace {
         dx_pir_log_timings("lkp", parse, parse_ns, bridge_ns, ingest_ns, emit_ns + (dx_pir_now() - emit))
     }

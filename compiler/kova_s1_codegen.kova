@@ -6,6 +6,7 @@ import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct
 import direct_x86_64.dir_lower.{
     DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
     direct_x86_64_windows_target, direct_x86_64_object_for_target,
+    direct_x86_64_hotpatch_object, direct_x86_64_hotpatch_body,
 }
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
@@ -453,6 +454,17 @@ fn stage1_direct_x86_64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only
     return ""
 }
 
+fn stage1_direct_hotpatch_symbol(opts: CliOptions, target: String) -> String {
+    if !opts.hotpatch || target != DIRECT_X86_64_LINUX { return "" }
+    return host_hotpatch_symbol("keel_fn_main")
+}
+
+fn stage1_direct_debug_object(opts: CliOptions, kir: String, input: String, target: String) -> Result[Bytes, String] {
+    let symbol = stage1_direct_hotpatch_symbol(opts, target)
+    if symbol == "" { return direct_x86_64_object_for_target(kir, input, target) }
+    return direct_x86_64_hotpatch_object(kir, input, target, symbol)
+}
+
 fn stage1_direct_x86_64_format_label(target: String) -> String {
     if target == DIRECT_X86_64_WINDOWS { return "x86_64 COFF" }
     return "x86_64 ELF64"
@@ -484,7 +496,7 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
     if opts.backend == "direct" || strict {
         let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, true)
         if direct_target != "" {
-            match direct_x86_64_object_for_target(kir, input, direct_target) {
+            match stage1_direct_debug_object(opts, kir, input, direct_target) {
                 Ok(contents) => {
                     defer contents.destroy()
                     if unsafe { host_create_output_directory(output) } != 0 { return 1 }
@@ -794,7 +806,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                 !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") && !shared && !archive &&
                 opts.opt_level == 0 {
                 let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
-                match direct_x86_64_object_for_target(kir, input, direct_target) {
+                match stage1_direct_debug_object(opts, kir, input, direct_target) {
                     Ok(contents) => {
                         defer contents.destroy()
                         let obj_out = if !str_eq(object_path, "") { object_path } else { stage1_direct_object_path(project, output, direct_target) }
@@ -815,7 +827,9 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                         direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + " + native link)")
                         let finished = unsafe { host_finish_project_build(project, index, output) }
                         if finished == 0 && opts.hotpatch_socket != "" {
-                            host_hotpatch_publish_with_object(output, obj_out, opts.hotpatch_socket)
+                            let symbol = stage1_direct_hotpatch_symbol(opts, direct_target)
+                            let body = if symbol == "" { "" } else { direct_x86_64_hotpatch_body(symbol) }
+                            host_hotpatch_publish_with_object(output, obj_out, opts.hotpatch_socket, body)
                         }
                         return stage1_record_depfile_target(finished, opts, output)
                     },
@@ -865,7 +879,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         if rc != 0 { return rc }
         let finished = unsafe { host_finish_project_build(project, index, output) }
         if finished == 0 && opts.hotpatch_socket != "" {
-            host_hotpatch_publish_with_object(output, object_path, opts.hotpatch_socket)
+            host_hotpatch_publish_with_object(output, object_path, opts.hotpatch_socket, "")
         }
         return stage1_record_depfile_target(finished, opts, output)
     }
