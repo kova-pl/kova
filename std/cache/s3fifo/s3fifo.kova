@@ -604,3 +604,31 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         return active.flight.state.index_get(0).users - 1
     }
 }
+
+fn shard_test_weight(_key: i64, _value: i64) -> u32 { return 1 }
+
+@test("shards distribute sequential keys and retain short bucket probes")
+fn shard_distribution_and_probes() -> void {
+    let cache = S3FifoCache[i64, i64].create(2048, 2048, shard_test_weight)
+    defer cache.destroy()
+    let mut key = 0
+    while key < 2048 {
+        let _ = cache.get_or_insert(key, key)
+        key += 1
+    }
+    let mut shard_index = 0
+    let mut probes = 0
+    while shard_index < cache.shards.len() {
+        let shard = cache.shards.index_get(shard_index)
+        let state = map_load_header(shard.entries.header.raw())
+        assert(state.length >= 80 && state.length <= 180)
+        let mut dense = 0
+        while dense < state.length {
+            let entry = map_entry_at[i64, Resident[i64]](state.entries, dense)
+            probes += (entry.bucket - (entry.hash & (state.capacity - 1))) & (state.capacity - 1)
+            dense += 1
+        }
+        shard_index += 1
+    }
+    assert(probes < 2048 * 2)
+}
