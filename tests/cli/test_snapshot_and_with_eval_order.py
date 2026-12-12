@@ -107,7 +107,7 @@ fn main() {
     with (mem: arena, budget: {
         let errors = Vec[AnyError].new()
         let text = join("abcdefghijklmnopqrst", "uvwxyz")
-        assert(text.len == 26)
+        assert(text.len() == 26)
         42
     }) {
         assert_eq(arena.used(), before)
@@ -173,7 +173,7 @@ fn main() {
         assert(copied == "abcdefghijklmnopqrstuvwxyz")
         let empty_before = outer.used()
         let empty: []mut i64 = []
-        assert_eq(empty.len, 0)
+        assert_eq(empty.len(), 0)
         assert_eq(outer.used(), empty_before)
         let nonempty: []mut i64 = [7]
         assert_eq(nonempty[0], 7)

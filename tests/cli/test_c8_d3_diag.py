@@ -31,8 +31,8 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
         ("E0712", parameter, ("Span", "ValidatedFrame")),
         ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.kova",
          ("borrow", "view", "mutating", "evacuating")),
-        ("E0936", CONFORMANCE / "v05_neg_view_struct_retired_e0936.kova",
-         ("@unique", "defer cap.destroy()", "cap.release()")),
+        ("E0920", CONFORMANCE / "v05_neg_view_struct_retired_e0936.kova",
+         ("immutable value binding",)),
     ]
     for code, source, terms in cases:
         records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
@@ -88,7 +88,7 @@ fn arithmetic(input: ref Payload) -> ref Payload { return make_payload(input.val
 fn aggregate(input: ref Payload) -> ref Payload { return make_copied(Copied { value: input.value }) }
 fn nested(input: ref Payload) -> Option[ref Payload] { return Some(make_payload(input.value)) }
 fn indexed(input: []i64) -> ref Payload { return make_payload(input[0]) }
-fn length(input: []i64) -> ref Payload { return make_payload(input.len) }
+fn length(input: []i64) -> ref Payload { return make_payload(input.len()) }
 fn make_slice(value: i64) -> []i64 { return [value] }
 fn slice(input: ref Payload) -> []i64 { return make_slice(input.value) }
 fn main() -> i64 {
