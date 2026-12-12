@@ -1,211 +1,273 @@
-//! Owned byte buffers and checked UTF-8 conversion.
-
+//! Affine byte storage and checked UTF-8 snapshots.
 package std.bytes
 
-import std.contracts.math.{requires, ensures, proves, complexity}
+import std.internal.buffer
 
-import std.internal.rt
+extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
+extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
 
-// The evacuation intrinsic reads the first field as a runtime ABI word.
-type BytesWord = i64
-
-extern "C" fn keel_bytes_create(capacity: i64) -> i64
-@pure
-extern "C" fn keel_bytes_create_owned(capacity: i64) -> i64
-extern "C" fn keel_bytes_from_str(text: String) -> i64
-extern "C" fn keel_bytes_from_str_owned(text: String) -> i64
-extern "C" fn keel_bytes_evacuate(handle: BytesWord) -> i64
-@pure
-extern "C" fn keel_bytes_destroy(handle: BytesWord) -> void
-extern "C" fn keel_bytes_capacity(handle: BytesWord) -> i64
-extern "C" fn keel_bytes_clear(handle: BytesWord) -> void
-extern "C" fn keel_bytes_reserve(handle: BytesWord, extra: i64) -> i32
-extern "C" fn keel_bytes_is_arena_backed(handle: BytesWord) -> i32
-extern "C" fn keel_bytes_push(handle: BytesWord, byte: i64) -> i32
-extern "C" fn keel_bytes_append(handle: BytesWord, source: i64) -> i32
-extern "C" fn keel_bytes_append_str(handle: BytesWord, text: String) -> i32
-extern "C" fn keel_bytes_set(handle: BytesWord, index: i64, byte: i64) -> i32
-extern "C" fn keel_bytes_slice(handle: BytesWord, start: i64, end: i64) -> i64
-extern "C" fn keel_bytes_slice_owned(handle: BytesWord, start: i64, end: i64) -> i64
-extern "C" fn keel_bytes_eq(left: i64, right: i64) -> i32
-extern "C" fn keel_bytes_starts_with(handle: BytesWord, prefix: i64) -> i32
-extern "C" fn keel_bytes_ends_with(handle: BytesWord, suffix: i64) -> i32
-extern "C" fn keel_bytes_index_of_byte(handle: BytesWord, byte: i64, start: i64) -> i64
 @repr(.c)
 struct BytesTextSnapshot {
-    // Opaque keel_str_t from rt_types.h, including its ownership tag.
     words: [3]u64,
     status: i64,
 }
 
-extern "C" fn keel_bytes_snapshot_text(handle: BytesWord) -> BytesTextSnapshot
+extern "C" fn keel_bytes_snapshot_text(handle: i64) -> BytesTextSnapshot
 
 pub enum BytesErr {
     InvalidCapacity,
     OutOfBounds,
     InvalidText,
     OutOfMemory,
+    CapacityExceeded,
 }
 
-// Copies of the handle alias the same buffer. Destroy heap-backed buffers once,
-// after all uses. Arena-backed buffers live until their creation arena is destroyed.
-// Operations on a buffer must be serialized, including socket I/O.
+// Reserve the bytes_t ABI descriptor in the same allocation as the payload.
+// Native I/O borrows this prefix only for the call and may never resize it.
+const BYTES_PREFIX: i64 = 40
+
+@unique
 pub struct Bytes {
-    handle: BytesWord,
+    data: i64,
+    count: i64,
+    tagged: i64,
 }
 
-// An annotation name for callers on Stage-0, where bare Bytes is built in.
 pub type ByteBuffer = Bytes
 
 impl Bytes {
-    pub fn new() -> Result[Bytes, BytesErr] {
-        return Bytes.with_capacity(0)
+    /// Infallible empty owner. Future growth uses the global heap.
+    @no_alloc
+    @no_suspend
+    pub fn new() -> Bytes {
+        return Bytes { data: 0, count: 0, tagged: 0 }
     }
 
-    @doc(hidden)
-    pub fn create() -> Result[Bytes, BytesErr] { return Bytes.new() }
-
-    pub fn with_capacity(capacity: i64) -> Result[Bytes, BytesErr] {
-        if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
-        return Bytes.from_runtime(unsafe { keel_bytes_create(capacity) })
+    /// Borrow the explicit manager until destruction, even across growth.
+    /// One manager-local header. If unavailable, growth reports allocation failure.
+    pub fn new_in[M: BufferManager](mgr: M) -> Bytes {
+        return Bytes { data: mgr.buffer_header(), count: 0, tagged: CUSTOM_MEM_BIT }
     }
 
-    // Allocate a buffer the caller can release independently of the active memory scope.
-    pub fn owned_with_capacity(capacity: i64) -> Result[Bytes, BytesErr] {
-        if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
-        return Bytes.from_runtime(unsafe { keel_bytes_create_owned(capacity) })
+    pub fn with_capacity(capacity: i64) -> Bytes {
+        let mut out = Bytes.new()
+        out.grow(capacity) catch { assert_msg(false, "Bytes capacity allocation failed") }
+        return out
+    }
+
+    pub fn with_capacity_in[M: BufferManager](capacity: i64, mgr: M) -> Bytes {
+        assert_msg(capacity >= 0 && capacity <= buffer_limit(1, 8) - BYTES_PREFIX, "invalid capacity")
+        let mut out = Bytes.new_in(mgr)
+        out.grow(capacity) catch { assert_msg(false, "Bytes capacity allocation failed") }
+        return out
+    }
+
+    pub fn try_with_capacity(capacity: i64) -> Result[Bytes, BytesErr] {
+        let mut out = Bytes.new()
+        out.grow(capacity) catch kind { return Err(kind) }
+        return Ok(out)
     }
 
     pub fn from_str(text: String) -> Result[Bytes, BytesErr] {
-        return Bytes.from_runtime(unsafe { keel_bytes_from_str(text) })
+        let mut out = Bytes.new()
+        out.append_str(text) catch kind { return Err(kind) }
+        return Ok(out)
     }
 
-    // Copy text into a buffer the caller must destroy.
-    pub fn owned_from_str(text: String) -> Result[Bytes, BytesErr] {
-        return Bytes.from_runtime(unsafe { keel_bytes_from_str_owned(text) })
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 { return self.count }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 { return self.tagged & (CUSTOM_MEM_BIT - 1) }
+
+    pub fn is_empty(self) -> bool { return self.count == 0 }
+    pub fn is_arena_backed(self) -> bool { return self.tagged >= CUSTOM_MEM_BIT }
+
+    /// Borrow the initialized prefix until the next mutation.
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []u8 {
+        let [..bytes] = buffer_slice[u8](self.data, self.count)
+        return bytes
     }
 
-    fn from_runtime(handle: BytesWord) -> Result[Bytes, BytesErr] {
-        if handle == 0 { return Err(BytesErr.OutOfMemory) }
-        return Ok(Bytes { handle: handle })
+    /// Exclusive initialized prefix. End this borrow before resizing.
+    @no_alloc
+    @no_suspend
+    pub fn as_mut_slice(mut self) -> []mut u8 {
+        return buffer_slice[u8](self.data, self.count)
     }
 
-    // Borrow for a runtime call. The buffer must outlive the call.
-    @ensures(expr: "result == self.handle")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn as_mut_ptr(mut self) -> *mut u8 {
+        let address = if self.capacity() == 0 { 0 } else { self.data }
+        return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
+    }
+
+    /// Null for zero capacity. Native writers must publish progress via set_len.
     pub fn runtime_handle(self) -> i64 {
-        return self.handle
+        if self.capacity() == 0 { return 0 }
+        return self.data - BYTES_PREFIX
     }
 
-    // Borrow the backing storage for native I/O or typed loads and stores.
-    // Reserve capacity before taking the pointer. Growth or destruction may
-    // invalidate it, and all buffer access must remain serialized.
-    pub fn as_mut_ptr(self) -> *mut u8 {
-        return unsafe { keel_bytes_data(self.handle) }
+    /// Storage is zeroed on growth. Truncation retains previously written bytes.
+    pub fn set_len(mut self, length: i64) -> void {
+        assert_msg(length >= 0 && length <= self.capacity(), "Bytes length exceeds capacity")
+        self.count = length
+        if self.capacity() > 0 {
+            unsafe { ptr_store[usize](self.runtime_handle(), 1, builtin.lossy_to[usize](length)) }
+        }
     }
 
-    // Publish a length within the existing capacity. Newly allocated capacity
-    // is zero-initialized, so set_len never exposes uninitialized memory:
-    // unwritten bytes read as zero, while bytes previously written remain visible.
-    @requires(expr: "buf_alive(self.handle) && length >= 0 && length <= buf_cap(self.handle)")
-    @ensures(expr: "buf_len(self.handle) == length && buf_cap(self.handle) == old(buf_cap(self.handle))")
-    @proves(fact: "std.bytes.Bytes.set_len: zero_init_capacity_commit_within_bounds")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn set_len(self, length: i64) -> void {
-        unsafe { keel_bytes_commit(self.handle, length) }
+    pub fn clear(mut self) -> void { self.set_len(0) }
+
+    pub fn reserve(mut self, additional: usize) -> void {
+        self.try_reserve(additional) catch { assert_msg(false, "Bytes reserve failed") }
     }
 
-    pub fn len(self) -> i64 { return unsafe { keel_bytes_len(self.handle) } }
-    pub fn capacity(self) -> i64 { return unsafe { keel_bytes_capacity(self.handle) } }
-    pub fn is_empty(self) -> bool { return self.len() == 0 }
-    pub fn is_arena_backed(self) -> bool { return unsafe { keel_bytes_is_arena_backed(self.handle) } == 1 }
-
-    @requires(expr: "buf_alive(self.handle)")
-    @ensures(expr: "buf_len(self.handle) == 0 && buf_cap(self.handle) == old(buf_cap(self.handle))")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn clear(self) -> void {
-        unsafe { keel_bytes_clear(self.handle) }
+    pub fn reserve_total(mut self, capacity: usize) -> void {
+        self.try_reserve_total(capacity) catch { assert_msg(false, "Bytes reserve_total failed") }
     }
 
-    // Ensure room for extra bytes beyond the current length.
-    @requires(expr: "buf_alive(self.handle) && extra <= 524288")
-    @ensures(expr: "(extra < 0 ==> !result.is_ok) && (result.is_ok ==> (buf_len(self.handle) == old(buf_len(self.handle)) && buf_cap(self.handle) >= old(buf_len(self.handle)) + extra))")
-    @proves(fact: "std.bytes.Bytes.reserve: capacity_covers_len_plus_extra_without_data_loss")
-    @complexity(steps: "O(N)_on_realloc", max_allocs: 1)
-    pub fn reserve(self, extra: i64) -> Result[void, BytesErr] {
-        if extra < 0 { return Err(BytesErr.InvalidCapacity) }
-        if unsafe { keel_bytes_reserve(self.handle, extra) } == 0 { return Err(BytesErr.OutOfMemory) }
+    pub fn try_reserve(mut self, additional: usize) -> Result[void, BytesErr] {
+        if builtin.to[u64](additional) > builtin.bitcast[u64](CUSTOM_MEM_BIT - 1 - self.count) {
+            return Err(BytesErr.CapacityExceeded)
+        }
+        return self.grow(self.count + builtin.lossy_to[i64](additional))
+    }
+
+    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, BytesErr] {
+        if builtin.to[u64](capacity) > 4611686018427387903 { return Err(BytesErr.CapacityExceeded) }
+        return self.grow(builtin.lossy_to[i64](capacity))
+    }
+
+    // One allocation and O(capacity) work. No owner state changes on error.
+    fn grow(mut self, capacity: i64) -> Result[void, BytesErr] {
+        if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
+        let cap = self.capacity()
+        if capacity <= cap { return Ok(void) }
+        let limit = buffer_limit(1, 8) - BYTES_PREFIX
+        if capacity > limit { return Err(BytesErr.CapacityExceeded) }
+        let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
+        let old = self.runtime_handle()
+        let manager = buffer_manager(if cap == 0 { self.data } else { old }, self.tagged)
+        let header = buffer_alloc(manager, next + BYTES_PREFIX, 8)
+        if header == 0 { return Err(BytesErr.OutOfMemory) }
+        let data = header + BYTES_PREFIX
+        buffer_copy(data, self.data, cap)
+        unsafe {
+            let _ = memset(data + cap, 0, next - cap)
+            let _ = memset(header, 0, BYTES_PREFIX)
+            ptr_store[usize](header, 0, builtin.lossy_to[usize](data))
+            ptr_store[usize](header, 1, builtin.lossy_to[usize](self.count))
+            ptr_store[usize](header, 2, builtin.lossy_to[usize](next))
+        }
+        buffer_free(old, self.tagged, 8)
+        self.data = data
+        self.tagged = (self.tagged & CUSTOM_MEM_BIT) | next
         return Ok(void)
     }
 
-    @requires(expr: "buf_alive(self.handle) && buf_len(self.handle) < 524288")
-    @ensures(expr: "(result.is_ok ==> (buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_cap(self.handle) >= buf_len(self.handle) && buf_at(self.handle, old(buf_len(self.handle))) == i64(byte))) && (!result.is_ok ==> buf_len(self.handle) == old(buf_len(self.handle)))")
-    @proves(fact: "std.bytes.Bytes.push_byte: atomic_append_or_unchanged_on_oom")
-    @complexity(steps: "O(1)_amortized", max_allocs: 1)
-    pub fn push_byte(self, byte: u8) -> Result[void, BytesErr] {
-        if unsafe { keel_bytes_push(self.handle, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfMemory) }
+    pub fn push_byte(mut self, byte: u8) -> Result[void, BytesErr] {
+        self.try_reserve(1) catch kind { return Err(kind) }
+        unsafe { ptr_store[u8](self.data, self.count, byte) }
+        self.set_len(self.count + 1)
         return Ok(void)
     }
 
-    pub fn append_bytes(self, source: Bytes) -> Result[void, BytesErr] {
-        if unsafe { keel_bytes_append(self.handle, source.handle) } == 0 { return Err(BytesErr.OutOfMemory) }
-        return Ok(void)
+    pub fn append_bytes(mut self, source: []u8) -> Result[void, BytesErr] {
+        return self.append(source)
     }
 
-    pub fn append_str(self, text: String) -> Result[void, BytesErr] {
-        if unsafe { keel_bytes_append_str(self.handle, text) } == 0 { return Err(BytesErr.OutOfMemory) }
+    pub fn append_str(mut self, text: String) -> Result[void, BytesErr] {
+        let bytes = text.as_bytes()
+        return self.append(bytes)
+    }
+
+    /// Copy a borrowed slice, preserving both inputs on failure. Rebase a
+    /// slice of our own initialized bytes if growth relocates the payload.
+    pub fn append(mut self, source: []u8) -> Result[void, BytesErr] {
+        let size = source.len()
+        if size == 0 { return Ok(void) }
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(source.as_ptr())) }
+        let offset = address - self.data
+        self.try_reserve(builtin.lossy_to[usize](size)) catch kind { return Err(kind) }
+        let src = if offset >= 0 && offset < self.count { self.data + offset } else { address }
+        buffer_copy(self.data + self.count, src, size)
+        self.set_len(self.count + size)
         return Ok(void)
     }
 
     pub fn at(self, index: i64) -> Option[u8] {
-        let value = unsafe { keel_bytes_at(self.handle, index) }
-        if value < 0 { return None }
-        return Some(builtin.truncate[u8](value))
+        if index < 0 || index >= self.count { return None }
+        return Some(unsafe { ptr_load[u8](self.data, index) })
     }
 
-    pub fn set(self, index: i64, byte: u8) -> Result[void, BytesErr] {
-        if unsafe { keel_bytes_set(self.handle, index, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfBounds) }
+    pub fn set(mut self, index: i64, byte: u8) -> Result[void, BytesErr] {
+        if index < 0 || index >= self.count { return Err(BytesErr.OutOfBounds) }
+        unsafe { ptr_store[u8](self.data, index, byte) }
         return Ok(void)
     }
 
-    // Half-open byte range. The returned buffer owns a copy.
-    pub fn slice(self, start: i64, end: i64) -> Result[Bytes, BytesErr] {
-        if start < 0 || end < start || end > self.len() { return Err(BytesErr.OutOfBounds) }
-        return Bytes.from_runtime(unsafe { keel_bytes_slice(self.handle, start, end) })
+    pub fn pop(mut self) -> Option[u8] {
+        if self.count == 0 { return None }
+        return self.swap_remove(self.count - 1)
     }
 
-    // Copy a half-open byte range into a heap buffer the caller must destroy.
-    pub fn slice_owned(self, start: i64, end: i64) -> Result[Bytes, BytesErr] {
-        if start < 0 || end < start || end > self.len() { return Err(BytesErr.OutOfBounds) }
-        return Bytes.from_runtime(unsafe { keel_bytes_slice_owned(self.handle, start, end) })
+    pub fn swap_remove(mut self, index: i64) -> Option[u8] {
+        if index < 0 || index >= self.count { return None }
+        let last = self.count - 1
+        let value = unsafe { ptr_load[u8](self.data, index) }
+        unsafe { ptr_store[u8](self.data, index, ptr_load[u8](self.data, last)) }
+        self.set_len(last)
+        return Some(value)
     }
 
-    // Copy into the active destination scope, or into a heap buffer when unscoped.
-    // The source scope must still be alive when this runs.
-    pub fn evacuate(self) -> Result[Bytes, BytesErr] {
-        return Bytes.from_runtime(unsafe { keel_bytes_evacuate(self.handle) })
+    /// Independent copy on the global heap. The original remains borrowed.
+    pub fn slice_copy(self, start: i64, end: i64) -> Result[Bytes, BytesErr] {
+        if start < 0 || end < start || end > self.count { return Err(BytesErr.OutOfBounds) }
+        let mut out = Bytes.new()
+        let bytes = self.as_slice()[start..end]
+        out.append(bytes) catch kind { return Err(kind) }
+        return Ok(out)
     }
 
-    pub fn eq(self, other: Bytes) -> bool {
-        return unsafe { keel_bytes_eq(self.handle, other.handle) } == 1
+    pub fn evacuate(self) -> Result[Bytes, BytesErr] { return self.slice_copy(0, self.count) }
+
+    pub fn eq(self, other: []u8) -> bool {
+        return self.count == other.len() && self.starts_with(other)
     }
 
-    pub fn starts_with(self, prefix: ByteBuffer) -> bool {
-        return unsafe { keel_bytes_starts_with(self.handle, prefix.handle) } == 1
+    pub fn starts_with(self, prefix: []u8) -> bool {
+        if prefix.len() > self.count { return false }
+        let data = self.as_slice()
+        for i in 0..prefix.len() {
+            if data[i] != prefix[i] { return false }
+        }
+        return true
     }
 
-    pub fn ends_with(self, suffix: ByteBuffer) -> bool {
-        return unsafe { keel_bytes_ends_with(self.handle, suffix.handle) } == 1
+    pub fn ends_with(self, suffix: []u8) -> bool {
+        let offset = self.count - suffix.len()
+        if offset < 0 { return false }
+        let data = self.as_slice()
+        for i in 0..suffix.len() {
+            if data[offset + i] != suffix[i] { return false }
+        }
+        return true
     }
 
     pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
-        let index = unsafe { keel_bytes_index_of_byte(self.handle, builtin.to[i64](byte), start) }
+        if self.count == 0 { return None }
+        let index = unsafe { keel_bytes_index_of_byte(self.runtime_handle(), builtin.to[i64](byte), start) }
         if index < 0 { return None }
         return Some(index)
     }
 
     pub fn to_str(self) -> Result[String, BytesErr] {
-        let snapshot = unsafe { keel_bytes_snapshot_text(self.handle) }
+        if self.count == 0 { return Ok("") }
+        let snapshot = unsafe { keel_bytes_snapshot_text(self.runtime_handle()) }
         if snapshot.status == 0 {
             let words = snapshot.words[0..3]
             let address = unsafe { builtin.addr(words.as_ptr()) }
@@ -215,15 +277,9 @@ impl Bytes {
         return Err(BytesErr.OutOfMemory)
     }
 
-    pub fn to_slice_str(self) -> Result[String, BytesErr] {
-        return self.to_str()
-    }
+    pub fn to_slice_str(self) -> Result[String, BytesErr] { return self.to_str() }
 
-    @requires(expr: "self.handle == 0 || buf_alive(self.handle)")
-    @ensures(expr: "self.handle != 0 ==> !buf_alive(self.handle)")
-    @proves(fact: "std.bytes.Bytes.destroy: single_release_no_double_free")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn destroy(self) -> void {
-        unsafe { keel_bytes_destroy(self.handle) }
+    pub fn destroy(move self) -> void {
+        buffer_destroy(if self.capacity() == 0 { self.data } else { self.runtime_handle() }, self.tagged, 8)
     }
 }

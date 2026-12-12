@@ -82,10 +82,13 @@ impl[T] PriorityQueue[T] {
 
     /// COL-00 / COL-13: Explicit overflow-checked `reserve(additional)` across all
     /// three synchronized backing arrays (`priorities`, `sequences`, `values`).
-    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
-        try self.priorities.reserve_additional(additional)
-        try self.sequences.reserve_additional(additional)
-        try self.values.reserve_additional(additional)
+    pub fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        if additional < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        let delta = builtin.lossy_to[usize](additional)
+        if builtin.lossy_to[i64](delta) != additional { return Err(CollectionErrorKind.CapacityExceeded) }
+        try self.priorities.try_reserve(delta)
+        try self.sequences.try_reserve(delta)
+        try self.values.try_reserve(delta)
         return Ok(void)
     }
 
@@ -109,7 +112,7 @@ impl[T] PriorityQueue[T] {
     @ensures(expr: "buf_at(self.priorities.handle, left) == old(buf_at(self.priorities.handle, right)) && buf_at(self.priorities.handle, right) == old(buf_at(self.priorities.handle, left)) && buf_at(self.sequences.handle, left) == old(buf_at(self.sequences.handle, right)) && buf_at(self.sequences.handle, right) == old(buf_at(self.sequences.handle, left)) && buf_at(self.values.handle, left) == old(buf_at(self.values.handle, right)) && buf_at(self.values.handle, right) == old(buf_at(self.values.handle, left))")
     @proves(fact: "std.collections.PriorityQueue.swap_entries: lockstep_priority_sequence_and_value_permutation")
     @complexity(steps: "O(1)", max_allocs: 0)
-    fn swap_entries(self, left: i64, right: i64) -> void {
+    fn swap_entries(mut self, left: i64, right: i64) -> void {
         let left_priority = self.priorities.index_get(left)
         let right_priority = self.priorities.index_get(right)
         let left_seq = self.sequences.index_get(left)
@@ -124,7 +127,7 @@ impl[T] PriorityQueue[T] {
         let _ = self.values.set(right, left_value)
     }
 
-    fn sift_up(self, start: i64) -> void {
+    fn sift_up(mut self, start: i64) -> void {
         let mut index = start
         while index > 0 {
             let parent = (index - 1) / 2
@@ -136,7 +139,7 @@ impl[T] PriorityQueue[T] {
         }
     }
 
-    fn sift_down(self, start: i64) -> void {
+    fn sift_down(mut self, start: i64) -> void {
         let count = self.len()
         let mut index = start
         while true {
@@ -166,7 +169,7 @@ impl[T] PriorityQueue[T] {
         return Ok(cur)
     }
 
-    pub fn push(self, priority: i64, value: T) -> void {
+    pub fn push(mut self, priority: i64, value: T) -> void {
         let seq = self.alloc_sequence() catch {
             assert_msg(false, "PriorityQueue sequence counter exhausted")
             return
@@ -177,7 +180,7 @@ impl[T] PriorityQueue[T] {
         self.sift_up(self.len() - 1)
     }
 
-    pub fn push_observed(self, priority: i64, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[PriorityItem[T]]] {
+    pub fn push_observed(mut self, priority: i64, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[PriorityItem[T]]] {
         let cur = builtin.bitcast[u64](load_word(self.seq_state.raw(), 0))
         if pq_next_sequence(cur).is_err() {
             return Err(CapacityRejected[PriorityItem[T]] {
@@ -192,19 +195,17 @@ impl[T] PriorityQueue[T] {
         return self.push_reserved(priority, value)
     }
 
-    fn reserve_push_observed(self, count: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
-        let priorities = self.priorities.capacity()
-        if count >= priorities { try self.priorities.reserve_observed(vec_push_capacity(count, priorities), observer) }
-        let sequences = self.sequences.capacity()
-        if count >= sequences { try self.sequences.reserve_observed(vec_push_capacity(count, sequences), observer) }
-        let values = self.values.capacity()
-        if count >= values { try self.values.reserve_observed(vec_push_capacity(count, values), observer) }
+    fn reserve_push_observed(mut self, count: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let target = count + 1
+        try self.priorities.reserve_total_observed(target, observer)
+        try self.sequences.reserve_total_observed(target, observer)
+        try self.values.reserve_total_observed(target, observer)
         return Ok(void)
     }
 
     /// COL-00 / COL-13 `push_reserved`: strictly prohibits container backing growth.
     /// Returns unconsumed `PriorityItem[T]` on `CapacityExceeded` or `SequenceExhausted`.
-    pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] {
+    pub fn push_reserved(mut self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] {
         let count = self.len()
         if count >= self.priorities.capacity() || count >= self.sequences.capacity() || count >= self.values.capacity() {
             return Err(CapacityRejected[PriorityItem[T]] {
@@ -227,7 +228,7 @@ impl[T] PriorityQueue[T] {
         return Ok(void)
     }
 
-    pub fn push_reserved_observed(self, priority: i64, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[PriorityItem[T]]] {
+    pub fn push_reserved_observed(mut self, priority: i64, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[PriorityItem[T]]] {
         let outcome = self.push_reserved(priority, value)
         if let Err(rejected) = outcome {
             match rejected.kind {
@@ -250,7 +251,7 @@ impl[T] PriorityQueue[T] {
 
     /// COL-13: `pop` preserves backing capacity (never auto-shrinks) and resets
     /// the FIFO sequence counter to 0 when the queue becomes empty.
-    pub fn pop(self) -> Option[PriorityItem[T]] {
+    pub fn pop(mut self) -> Option[PriorityItem[T]] {
         let count = self.len()
         if count == 0 {
             return None
@@ -275,15 +276,15 @@ impl[T] PriorityQueue[T] {
     /// COL-01 / COL-13 `drain_sorted`: drains all items in deterministic priority
     /// + FIFO tie-break order into a newly owned `Vec[PriorityItem[T]]`, leaving
     /// the queue empty with its reserved capacity intact.
-    pub fn drain_sorted(self) -> Vec[PriorityItem[T]] {
-        let out = Vec[PriorityItem[T]].with_capacity(self.len())
+    pub fn drain_sorted(mut self) -> Vec[PriorityItem[T]] {
+        let mut out = Vec[PriorityItem[T]].with_capacity(self.len())
         while let Some(item) = self.pop() {
             out.push(item)
         }
         return out
     }
 
-    pub fn clear(self) -> void {
+    pub fn clear(mut self) -> void {
         self.priorities.clear()
         self.sequences.clear()
         self.values.clear()
@@ -292,14 +293,14 @@ impl[T] PriorityQueue[T] {
 
     /// Clean up every queued value in heap storage order and retain capacity.
     /// The callback must leave the collection unchanged.
-    pub fn clear_with(self, cleanup: fn(T) -> void) -> void {
+    pub fn clear_with(mut self, cleanup: fn(T) -> void) -> void {
         self.cleanup_entries(cleanup)
         self.clear()
     }
 
     /// Run element cleanup before destroying backing storage.
     /// The callback must leave the collection unchanged.
-    pub fn destroy_with(self, cleanup: fn(T) -> void) -> void {
+    pub fn destroy_with(move self, cleanup: fn(T) -> void) -> void {
         self.cleanup_entries(cleanup)
         self.destroy()
     }
@@ -321,18 +322,13 @@ impl[T] PriorityQueue[T] {
     }
 
     /// @deprecated(hidden): Use destroy().
-    pub fn release(self) -> void {
+    pub fn release(move self) -> void {
         self.destroy()
     }
 
-    pub fn destroy(self) -> void {
-        let priorities = self.priorities
-        let sequences = self.sequences
-        let values = self.values
+    pub fn destroy(move self) -> void {
         let seq_state = self.seq_state.raw()
-        priorities.destroy()
-        sequences.destroy()
-        values.destroy()
+        let PriorityQueue { priorities: move priorities, sequences: move sequences, values: move values, .. } = move self
         unsafe { keel_collection_words_destroy(seq_state) }
     }
 }
@@ -356,16 +352,16 @@ impl[T] MinHeap[T] {
     pub fn len(self) -> i64 { return self.inner.len() }
     pub fn capacity(self) -> i64 { return self.inner.capacity() }
     pub fn is_empty(self) -> bool { return self.inner.is_empty() }
-    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] { return self.inner.reserve(additional) }
-    pub fn push(self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
-    pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] { return self.inner.push_reserved(priority, value) }
+    pub fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] { return self.inner.reserve(additional) }
+    pub fn push(mut self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
+    pub fn push_reserved(mut self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] { return self.inner.push_reserved(priority, value) }
     pub fn peek(self) -> Option[PriorityItem[T]] { return self.inner.peek() }
-    pub fn pop(self) -> Option[PriorityItem[T]] { return self.inner.pop() }
-    pub fn drain_sorted(self) -> Vec[PriorityItem[T]] { return self.inner.drain_sorted() }
-    pub fn clear(self) -> void { self.inner.clear() }
+    pub fn pop(mut self) -> Option[PriorityItem[T]] { return self.inner.pop() }
+    pub fn drain_sorted(mut self) -> Vec[PriorityItem[T]] { return self.inner.drain_sorted() }
+    pub fn clear(mut self) -> void { self.inner.clear() }
     /// @deprecated(hidden): Use destroy().
-    pub fn release(self) -> void { self.destroy() }
-    pub fn destroy(self) -> void { self.inner.destroy() }
+    pub fn release(move self) -> void { self.destroy() }
+    pub fn destroy(move self) -> void { self.inner.destroy() }
 }
 
 pub struct MaxHeap[T] {
@@ -387,15 +383,15 @@ impl[T] MaxHeap[T] {
     pub fn len(self) -> i64 { return self.inner.len() }
     pub fn capacity(self) -> i64 { return self.inner.capacity() }
     pub fn is_empty(self) -> bool { return self.inner.is_empty() }
-    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] { return self.inner.reserve(additional) }
-    pub fn push_max(self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
-    pub fn push(self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
-    pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] { return self.inner.push_reserved(priority, value) }
+    pub fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] { return self.inner.reserve(additional) }
+    pub fn push_max(mut self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
+    pub fn push(mut self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
+    pub fn push_reserved(mut self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] { return self.inner.push_reserved(priority, value) }
     pub fn peek(self) -> Option[PriorityItem[T]] { return self.inner.peek() }
-    pub fn pop(self) -> Option[PriorityItem[T]] { return self.inner.pop() }
-    pub fn drain_sorted(self) -> Vec[PriorityItem[T]] { return self.inner.drain_sorted() }
-    pub fn clear(self) -> void { self.inner.clear() }
+    pub fn pop(mut self) -> Option[PriorityItem[T]] { return self.inner.pop() }
+    pub fn drain_sorted(mut self) -> Vec[PriorityItem[T]] { return self.inner.drain_sorted() }
+    pub fn clear(mut self) -> void { self.inner.clear() }
     /// @deprecated(hidden): Use destroy().
-    pub fn release(self) -> void { self.destroy() }
-    pub fn destroy(self) -> void { self.inner.destroy() }
+    pub fn release(move self) -> void { self.destroy() }
+    pub fn destroy(move self) -> void { self.inner.destroy() }
 }

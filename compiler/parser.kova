@@ -1191,6 +1191,9 @@ fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
     }
     let mut element: i64 = 9
     if base_ty != 1 { element = type_component(st, base_ty, 0) }
+    if type_is_unique(st, element) && !continues_projection(st) {
+        report_error_at(st, pos, "E0713", "cannot copy an owned element from a slice")
+    }
     set_last_ty(st, element)
     let value = slice_expression(st, base_ty, "SLICE_BYTE", args)
     return hir_frontend_operand_form(st, value, element, "SLICE_BYTE", ivec_get(pair, 0))
@@ -2324,7 +2327,9 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     }
     check_err_boundary_callee(st, pos, name, id)
     let mut target: String = svec_get(st.fn_names, id)
-    if owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner) {
+    let place_call = owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner)
+    if place_call {
+        ivec_set(ivec_get(operands, 3), 0, 1)
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
         check_mut_self_receiver(st, pos, name, receiver_expr, ivec_get(ivec_get(operands, 2), 0))
         target = target + ".$place"
@@ -2351,6 +2356,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
         args = emit_arguments(st, operands)
     }
+    if place_call { ivec_set(ivec_get(operands, 3), 0, 0) }
     let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(flags), operands)
     check_scoped_suspend(st, pos, name, effects, sent >= 0)
     if !through_bound {
@@ -2406,7 +2412,8 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         capture_borrowed_argument(st, arg_pos, operands, expected, true, i, signature_effect_parameter(signature))
         let value = svec_get(ivec_get(operands, 0), i)
         check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), value, i == sent)
-        flow_argument(st, operands, i, arg_pos, parameter_use(ivec_get(signature, 11), i))
+        let use = if ivec_get(ivec_get(operands, 3), i) != 0 { 1 } else { parameter_use(ivec_get(signature, 11), i) }
+        flow_argument(st, operands, i, arg_pos, use)
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
         let actual = get_last_ty(st)
@@ -2684,6 +2691,34 @@ fn parse_string_method(st: CompilerState, pos: i64, receiver: String, name: Stri
     return "(call " + helper + args + ")"
 }
 
+fn check_buffer_call(st: CompilerState, pos: i64, owner: i64, receiver: String, name: String, ret_ty: i64, result: String) {
+    if name == "set" && declaration_in_package(st, owner, "std.collections", "Vec") &&
+        buffer_has_unique_elements(st, owner) {
+        report_error_at(st, pos, "E0713", "Vec.set requires a copyable element; use replace to recover rejected owners")
+    }
+    let access = name == "get" || name == "index_get" || name == "iter_get" || name == "first" ||
+        name == "last" || name == "get_index"
+    if ((access && type_is_unique(st, ret_ty)) || name == "clone" || name == "extend" ||
+        name == "filter" || name == "shrink_to_fit" || name == "shrink_to_fit_observed") &&
+        buffer_has_unique_elements(st, owner) {
+        report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
+    }
+    if (name == "as_slice" || name == "as_mut_slice" ||
+        name == "get" || name == "get_mut" || name == "first" || name == "last") &&
+        (declaration_in_package(st, owner, "std.collections", "Vec") ||
+         declaration_in_package(st, owner, "std.bytes", "Bytes")) && type_contains_slice_or_ref(st, ret_ty) {
+        let binding = operand_binding(st, receiver, true)
+        if binding < 0 {
+            report_error_at(st, pos, "E0712", "a borrowed slice requires a named owner")
+        } else {
+            record_slice_loan(st, binding, pos, 0)
+            if binding >= read_state_cell(st.parameter_count) {
+                remember_placement_origin(st, result, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
+            }
+        }
+    }
+}
+
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
     return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1, false)
 }
@@ -2770,11 +2805,6 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
         return "(void)"
-    }
-    if instance && (name == "get" || name == "index_get" || name == "iter_get" || name == "first" ||
-        name == "last" || name == "get_index" || name == "clone" || name == "try_clone_owned" ||
-        name == "extend" || name == "filter" || name == "shrink_to_fit" || name == "shrink_to_fit_observed") && affine_buffer_type(st, owner) && type_is_unique(st, owner) {
-        report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
     }
     let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland")
     let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
@@ -2872,6 +2902,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             let previous = open_receiver_loan(st, if mutable { projection } else { 0 }, pos)
             let call = parse_specialized_call(st, pos, template_name, template, explicit, owner, operands, through_bound)
             write_state_cell(st.receiver_loans, previous)
+            if instance { check_buffer_call(st, pos, owner, receiver, name, get_last_ty(st), call) }
             return call
         }
         report_error_at(st, pos, "E0202", "incorrect receiver for method `" + name + "`")
@@ -2932,6 +2963,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if instance && id >= 0 && container_mut_receiver(st, id) && is_struct_type(st, pointee_type(st, receiver_ty)) {
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
         check_mut_self_receiver(st, pos, name, receiver_expr, receiver_ty)
+        // Keep .$place receivers addressable while later argument preludes
+        // disarm moved owners. A temporary here would mutate a shallow copy.
+        ivec_set(ivec_get(operands, 3), 0, 1)
         place_call = true
     }
     if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
@@ -2992,7 +3026,10 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         }
     }
     set_last_ty(st, ret_ty)
-    if place_call { target = target + ".$place" }
+    if place_call {
+        ivec_set(ivec_get(operands, 3), 0, 0)
+        target = target + ".$place"
+    }
     if opaque_field >= 0 {
         return finish_mutable_call(st, pos, opaque_field, svec_get(st.fn_names, opaque_field), args, operands)
     }
@@ -3003,7 +3040,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
                 args + cold_error_site(st, pos), operands)
         }
     }
-    return finish_mutable_call(st, pos, id, target, args, operands)
+    let result = finish_mutable_call(st, pos, id, target, args, operands)
+    if instance && id >= 0 { check_buffer_call(st, pos, owner, receiver, name, ret_ty, result) }
+    return result
 }
 
 fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, name: String, explicit: i64) -> String {
@@ -3088,7 +3127,7 @@ fn parse_container_operand(st: CompilerState, id: i64, index: i64, site: String)
 fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64) -> String {
     let owner: i64 = pointee_type(st, ty)
     let name: String = "index_get"
-    if affine_buffer_type(st, owner) && type_is_unique(st, owner) {
+    if buffer_has_unique_elements(st, owner) {
         report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
     }
     let id: i64 = container_method(st, pos, receiver, owner, name)
@@ -3252,7 +3291,9 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         let value = svec_get(values, argc)
         let actual = get_last_ty(st)
         check_scoped_borrow_transfer(st, arg_pos, actual, value, argc == sent)
-        flow_argument(st, operands, argc, arg_pos, parameter_use(moves, argc))
+        // Explicit mutable arguments lower to addresses, never value copies.
+        let use = if ivec_get(ivec_get(operands, 3), argc) != 0 { 1 } else { parameter_use(moves, argc) }
+        flow_argument(st, operands, argc, arg_pos, use)
         if track {
             let secret = declaration_in_package(st, actual, "std.config", "SecretString")
             let sensitive = end_sensitive_expression(st, enclosing)
@@ -3805,6 +3846,7 @@ fn parse_destructuring_let(st: CompilerState) {
     if !skip_binding_pattern(st) { return }
     let equals: i64 = cur_pos(st)
     advance(st)
+    let previous_loans = read_state_cell(st.string_loans)
     let subject_pos: i64 = cur_pos(st)
     let enclosing = begin_sensitive_expression(st)
     let value: String = parse_expected(st, -1)
@@ -3833,7 +3875,11 @@ fn parse_destructuring_let(st: CompilerState) {
     if has_else {
         let irrefutable = str_eq(missing, "")
         if irrefutable { condition = "(bool 1)" }
+        // The failed pattern binds no view.
+        let success_loans = read_state_cell(st.string_loans)
+        write_state_cell(st.string_loans, previous_loans)
         pattern_let_else(st, else_pos, condition, irrefutable)
+        write_state_cell(st.string_loans, success_loans)
     } else if !str_eq(missing, "") {
         report_error_at(st, pos, "E0844", "let pattern must be irrefutable; missing witness: " + missing)
         return
@@ -3847,6 +3893,11 @@ fn parse_destructuring_let(st: CompilerState) {
     }
     activate_pattern_bindings(st, group.bindings, base, false, true)
     emit_pattern_bindings(st, group.bindings, selector)
+    for binding in base..var_count(st) {
+        if type_contains_slice_or_ref(st, var_type(st, binding)) {
+            bind_slice_loans(st, previous_loans, ivec_get(st.var_positions, binding), subject_pos)
+        }
+    }
 }
 
 fn emit_loop_contract(st: CompilerState, subject: i64) {
@@ -4091,6 +4142,7 @@ fn parse_let(st: CompilerState) {
         return
     }
     let init_pos: i64 = cur_pos(st)
+    let previous_loans = read_state_cell(st.string_loans)
     let enclosing = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
     lint_record_initializer(st, name_pos, init_pos, cur_pos(st), init)
@@ -4138,6 +4190,9 @@ fn parse_let(st: CompilerState) {
         init = discard_operand(st, init_pos, init, ty)
         hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
+    }
+    if read_state_cell(st.string_loans) != 0 && type_contains_slice_or_ref(st, ty) {
+        bind_slice_loans(st, previous_loans, name_pos, init_pos)
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
@@ -4307,7 +4362,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
     let sensitivity = begin_sensitive_expression(st)
+    let previous_loans = read_state_cell(st.string_loans)
     let rhs: String = parse_expected(st, ty)
+    if id >= 0 && type_contains_slice_or_ref(st, ty) && read_state_cell(st.string_loans) != 0 {
+        bind_slice_loans(st, previous_loans, ivec_get(st.var_positions, id), rhs_pos)
+    }
     if whole_binding { lint_string_update(st, pos, id, ty, op, rhs_pos, rhs) }
     if op == 61 && whole_binding && id >= 0 && lint_flow_active(st) && operand_binding(st, rhs, false) == id {
         hir_lint_report(st, "W1006", "assignment writes the binding back to itself", pos)
@@ -4430,6 +4489,20 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
         let value = parse_expected(st, -1)
         check_discard(st, pos, value, get_last_ty(st))
         hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
+    }
+    // Deferred reads execute on scope exit, after later statements.
+    let mut loan = read_state_cell(st.string_loans)
+    while loan != 0 {
+        let view = ivec_get(loan, 2)
+        if view > 0 && ivec_get(loan, 1) >= 0 {
+            for at in origin..cur_pos(st) {
+                if token_text(st, at) == token_text(st, view) {
+                    ivec_set(loan, 2, -2)
+                    break
+                }
+            }
+        }
+        loan = ivec_get(loan, 0)
     }
     if on_error { ivec_set(cleanup, 8, 1) }
     flow_defer_finish(st, cleanup)
@@ -4817,6 +4890,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
         } else {
             tail = parse_stmt(st, allow_tail)
         }
+        finish_slice_loans(st, string_loans, cur_pos(st))
         exits = exits || block_exits(st)
     }
     let _close: bool = expect_kind(st, 125, "`}`")

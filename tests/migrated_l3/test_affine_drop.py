@@ -114,14 +114,18 @@ fn main() {
     def test_buffers_clear_remove_replace_and_nested_destroy(self):
         self.use_bundled_sources()
         source = self.source("buffers.kova", "import std.collections\n" + self.RESOURCE + """
-fn main() {
-    let items = Vec[Ticket].new()
+fn make_items() -> Vec[Ticket] {
+    let mut items = Vec[Ticket].new()
     items.push(Ticket { n: 1 })
     items.push(Ticket { n: 2 })
     items.clear()
     items.push(Ticket { n: 3 })
-    let outer = Vec[Vec[Ticket]].new()
-    outer.push(move items)
+    return move items
+}
+fn main() {
+    let mut outer = Vec[Vec[Ticket]].new()
+    outer.push(make_items())
+    assert(outer.len() == 1)
     let map = HashMap[i64, Ticket].new()
     let _ = map.insert(5, Ticket { n: 4 })
     let _ = map.insert(5, Ticket { n: 5 })
@@ -188,8 +192,7 @@ fn f(items: Vec[Ticket]) { let copy = items[0] }
         self.assertIn("E0713", self.diagnostic_codes(source))
 
     def test_transition_real_buffer_and_cold_packet(self):
-        # Public Bytes and AnyError remain shared handles in B0. Exercise the
-        # future ownership contract without changing either public declaration.
+        # Wrap the real Bytes owner so its destructor is observable.
         self.use_bundled_sources()
         source = self.source("transition.kova", """
 import std.collections.{Vec, HashMap}
@@ -206,13 +209,15 @@ struct OwnedError { raw: AnyError }
 impl OwnedError {
     fn destroy(move self) { self.raw.destroy(); println("err") }
 }
+fn owned(text: String, id: i64) -> OwnedBytes {
+    let raw = Bytes.from_str(text) catch { assert(false); Bytes.new() }
+    return OwnedBytes { raw: move raw, id: id }
+}
 fn main() {
-    let v = Vec[OwnedBytes].new()
-    let first = Bytes.from_str("one") catch { return }
-    v.push(OwnedBytes { raw: first, id: 1 })
+    let mut v = Vec[OwnedBytes].new()
+    v.push(owned("one", 1))
     let m = HashMap[i64, OwnedBytes].new()
-    let second = Bytes.from_str("two") catch { return }
-    let _ = m.insert(1, OwnedBytes { raw: second, id: 2 })
+    let _ = m.insert(1, owned("two", 2))
     let result: Result[OwnedBytes, OwnedError] = Err(OwnedError { raw: AnyError.new("test") })
     assert(result.is_err())
 }
@@ -237,9 +242,9 @@ fn f() {
         self.RESOURCE = "import std.collections\n" + self.RESOURCE
         self.assert_drops("""
 fn main() {
-    let items = Vec[Ticket].new()
+    let mut items = Vec[Ticket].new()
     items.push(Ticket { n: 1 })
-    items.release()
+    items.destroy()
     let map = HashMap[i64, Ticket].new()
     let _ = map.insert(0, Ticket { n: 2 })
     map.release()
@@ -249,12 +254,12 @@ fn main() {
 
     def test_affine_vector_rejects_shallow_clones(self):
         self.use_bundled_sources()
-        for method in ("clone", "try_clone_owned"):
+        for method, code in (("clone", "E0713"), ("try_clone_owned", "E0201")):
             with self.subTest(method=method):
                 source = self.source(method + ".kova", "import std.collections\n" + self.RESOURCE + """
 fn f(items: Vec[Ticket]) { let copy = items.METHOD() }
 """.replace("METHOD", method))
-                self.assertIn("E0713", self.diagnostic_codes(source))
+                self.assertIn(code, self.diagnostic_codes(source))
 
     def test_nested_element_move_is_rejected(self):
         source = self.source("nested.kova", self.RESOURCE + """

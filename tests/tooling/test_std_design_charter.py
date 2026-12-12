@@ -49,8 +49,8 @@ class CharterTests(unittest.TestCase):
     def test_container_audit(self):
         # Source file, reserve parameter, insertion method and result payload.
         cases = {
-            "Vec": ("vec", "needed", "try_push", "CapacityRejected[T]"),
-            "Bytes": ("bytes", "extra", "push_byte", "BytesErr"),
+            "Vec": ("vec", "additional", "try_push", "CapacityRejected[T]"),
+            "Bytes": ("bytes", "additional", "push_byte", "BytesErr"),
             "HashMap": ("map", "additional", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
             "IndexMap": ("inline_vec/index_map", None, "insert", "Option[V]"),
             "Deque": ("deque_heap", "additional", "push_back_reserved", "CapacityRejected[T]"),
@@ -71,16 +71,31 @@ class CharterTests(unittest.TestCase):
                 impl = re.search(rf"^impl(?:\[[^\n]*?\])? {name}\b.*?^}}", source, re.M | re.S)
                 self.assertIsNotNone(impl)
                 methods = dict(re.findall(r"^    pub fn (\w+)\(([^\n{]+)", impl.group(), re.M))
+                self.assertIn(payload, methods[method])
+                self.assertIn(method, ownership)
+                if name in {"Vec", "Bytes"}:
+                    # The frozen table describes B0. W-04 runs the actual capacity
+                    # and rejection scenarios in tests.cli.test_vec_bytes_unique.
+                    self.assertRegex(source, rf"@unique\s+pub struct {name}\b")
+                    self.assertTrue(methods["destroy"].startswith("move self)"))
+                    self.assertNotIn("release", methods)
+                    for verb, argument in (("reserve", "additional"), ("reserve_total", "capacity")):
+                        signature = f"mut self, {argument}: usize) -> "
+                        self.assertTrue(methods[verb].startswith(signature + "void"))
+                        self.assertTrue(methods["try_" + verb].startswith(signature + "Result[void,"))
+                    continue
                 if parameter is None:
                     self.assertNotIn("reserve", methods)
                     self.assertEqual(capacity, "absent")
                 else:
                     self.assertIn(parameter + ": i64)", methods["reserve"])
                     result = methods["reserve"].split(" -> ")[1].split("[")[0].strip()
-                    mode = "total" if name == "Vec" else "delta"
-                    self.assertEqual(capacity, f"{parameter} {mode}, {result}")
-                self.assertIn(payload, methods[method])
-                self.assertIn(method, ownership)
+                    self.assertEqual(capacity, f"{parameter} delta, {result}")
                 receivers = [methods[key].split(")")[0] if key in methods else "absent"
                              for key in ("destroy", "release")]
-                self.assertEqual(cleanup, " / ".join(receivers))
+                if name in {"SlotMap", "PriorityQueue"}:
+                    # B0 recorded shared handles. Both now contain affine vectors.
+                    self.assertEqual(cleanup, "self / self")
+                    self.assertEqual(receivers, ["move self", "move self"])
+                else:
+                    self.assertEqual(cleanup, " / ".join(receivers))

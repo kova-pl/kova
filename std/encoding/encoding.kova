@@ -19,7 +19,6 @@ enum ByteSource {
     Text,
     Hex,
     Base64,
-    BytesSource(ByteBuffer),
 }
 
 // The bootstrap String ABI is NUL-terminated. Keep small binary values
@@ -101,7 +100,7 @@ fn encoding_snapshot(buffer: i64) -> String {
 
 impl ByteString {
     pub fn new(bytes: ByteBuffer) -> ByteString {
-        return ByteString.from_bytes(bytes)
+        return ByteString.from_slice(bytes.as_slice())
     }
 
     pub fn from_str(s: String) -> ByteString {
@@ -109,7 +108,28 @@ impl ByteString {
     }
 
     pub fn from_bytes(bytes: ByteBuffer) -> ByteString {
-        return ByteString { source: ByteSource.BytesSource(bytes), text: "", size: bytes.len(), packed: 0, address: 0 }
+        return ByteString.from_slice(bytes.as_slice())
+    }
+
+    pub fn from_slice(bytes: []u8) -> ByteString {
+        // A copyable ByteString must remain readable after the owner drops.
+        if bytes.len() <= 16 {
+            let mut builder = ByteBuilder.create()
+            for i in 0..bytes.len() { builder = builder.push(bytes[i]) }
+            return builder.finish()
+        }
+        // Use the existing NUL-safe representation for larger snapshots.
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        for i in 0..bytes.len() {
+            let ch = builtin.to[i64](bytes[i])
+            unsafe {
+                keel_buf_push_byte(buffer, hex_digit(ch >> 4))
+                keel_buf_push_byte(buffer, hex_digit(ch & 15))
+            }
+        }
+        let text = encoding_snapshot(buffer)
+        return ByteString { source: ByteSource.Hex, text: text, size: bytes.len(), packed: 0, address: string_base(text) }
     }
 
     pub fn len(self) -> i64 {
@@ -129,13 +149,12 @@ impl ByteString {
             ByteSource.Text => builtin.truncate[u8](byte_at_address(self.address, index)),
             ByteSource.Hex => builtin.truncate[u8](hex_pair_at(self.address, index * 2)),
             ByteSource.Base64 => builtin.truncate[u8](base64_byte_at(self.address, index)),
-            ByteSource.BytesSource(bytes) => bytes.at(index) ?? 0,
         }
         return Some(byte)
     }
 
     pub fn to_bytes(self) -> Result[ByteBuffer, BytesErr] {
-        let output = try Bytes.with_capacity(self.size)
+        let mut output = try Bytes.try_with_capacity(self.size)
         let mut index = 0
         while index < self.size {
             let byte = self.at(index) ?? 0
