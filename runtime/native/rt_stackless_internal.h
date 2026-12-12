@@ -6,6 +6,11 @@
 #include "keel/runtime/rt_obs_stub.h"
 
 keel_async_frame_hdr_t** keel_async_frame_slot(void);
+
+static inline void keel_sl_heartbeat_flatten_sites(const keel_async_frame_hdr_t* frame, uint32_t sites[4]) {
+    for (unsigned i = 0; i < 4 && frame; ++i, frame = frame->parent)
+        sites[i] = frame->suspend_point;
+}
 uint64_t* keel_stackless_owner_id_slot(void);
 keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void);
 void keel_sched_carrier_hb128_step(keel_carrier_heartbeat_128b_t* slot, uint32_t site_id);

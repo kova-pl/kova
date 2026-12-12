@@ -3,6 +3,7 @@
 #endif
 
 #include "keel/runtime/rt_host_os.h"
+#include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
 
 #include <errno.h>
@@ -18,6 +19,7 @@
 #if defined(_WIN32)
 #include <winsock2.h>
 #include "rt_windows_utf8.h"
+#include <direct.h>
 #include <io.h>
 #include <wchar.h>
 #else
@@ -1042,4 +1044,61 @@ int64_t keel_rt_host_avail_memory_bytes(void) {
 #else
     return -1;
 #endif
+}
+
+/* Process ABI used by the compiler and std.os. */
+extern int64_t keel_argc(void);
+extern const char* keel_argv(int64_t idx);
+
+int64_t keel_os_args_count(void) { return keel_argc(); }
+
+const char* keel_os_arg(int64_t index) { return keel_argv(index); }
+
+const char* keel_os_cwd(void) {
+#if defined(_WIN32)
+    char* cwd = _getcwd(NULL, 0);
+#else
+    char* cwd = getcwd(NULL, 0);
+#endif
+    if (!cwd) return "";
+    size_t len = strlen(cwd);
+    char* out = keel_rt_alloc_cstr(len);
+    if (out) memcpy(out, cwd, len + 1);
+    free(cwd);
+    return out ? out : "";
+}
+
+int64_t keel_os_pid(void) {
+#if defined(_WIN32)
+    return (int64_t)GetCurrentProcessId();
+#else
+    return (int64_t)getpid();
+#endif
+}
+
+void keel_os_exit(int64_t code) {
+    keel_rt_domain_shutdown();
+    exit((int)code);
+}
+
+int64_t keel_wall_now_ns(void) {
+#if defined(_WIN32)
+    FILETIME file_time;
+    GetSystemTimeAsFileTime(&file_time);
+    uint64_t ticks = ((uint64_t)file_time.dwHighDateTime << 32) | file_time.dwLowDateTime;
+    const uint64_t unix_epoch_100ns = UINT64_C(116444736000000000);
+    if (ticks < unix_epoch_100ns) return 0;
+    uint64_t ns = (ticks - unix_epoch_100ns) * UINT64_C(100);
+    return ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)ns;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    if (ts.tv_sec < 0 || ts.tv_sec > (time_t)(INT64_MAX / 1000000000)) return INT64_MAX;
+    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+#endif
+}
+
+void keel_rt_set_env(const char* name, const char* value) {
+    if (!name) return;
+    keel_rt_host_setenv(name, value ? value : "");
 }

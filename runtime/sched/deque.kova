@@ -1,0 +1,85 @@
+// Chase-Lev deque. The worker owns bottom. Thieves advance top with a CAS.
+package rt.sched.deque
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_load_usize, atomic_store_usize, atomic_fence_seq_cst, atomic_cmpxchg_u64_seq_cst}
+
+@repr(.c)
+struct DequeStorage {
+    mask: u64,
+    slots: usize,
+}
+
+// See rt_sched_deque.h. The indices are on separate cache lines.
+const BOTTOM_OFFSET: usize = 64
+const STORAGE_OFFSET: usize = 72
+
+@no_alloc
+@no_suspend
+fn storage(deque: usize) -> DequeStorage {
+    return unsafe { *ptr.from_addr[*const DequeStorage](deque.wrapping_add(STORAGE_OFFSET)) }
+}
+
+@no_alloc
+@no_suspend
+fn slot(ring: DequeStorage, index: u64) -> usize {
+    let offset = builtin.lossy_to[usize](index & ring.mask).wrapping_mul(sizeof[usize]() as usize)
+    return ring.slots.wrapping_add(offset)
+}
+
+@export("kova_sched_deque_push")
+@no_alloc
+@no_suspend
+fn deque_push(deque_ptr: *mut void, task: usize) -> bool {
+    let deque = builtin.addr(deque_ptr)
+    let ring = storage(deque)
+    let bottom_addr = deque.wrapping_add(BOTTOM_OFFSET)
+    let bottom = atomic_load_u64(bottom_addr, .Relaxed)
+    let top = atomic_load_u64(deque, .Acquire)
+    if bottom.wrapping_sub(top) > ring.mask { return false }
+    atomic_store_usize(slot(ring, bottom), task, .Relaxed)
+    atomic_store_u64(bottom_addr, bottom.wrapping_add(1), .Release)
+    return true
+}
+
+@export("kova_sched_deque_pop")
+@no_alloc
+@no_suspend
+fn deque_pop(deque_ptr: *mut void) -> usize {
+    let deque = builtin.addr(deque_ptr)
+    let bottom_addr = deque.wrapping_add(BOTTOM_OFFSET)
+    let bottom = atomic_load_u64(bottom_addr, .Relaxed).wrapping_sub(1)
+    // Thieves may acquire this bottom value instead of the earlier push.
+    atomic_store_u64(bottom_addr, bottom, .Release)
+    atomic_fence_seq_cst()
+    let top = atomic_load_u64(deque, .Relaxed)
+    // The ring holds fewer than 2^63 entries, so modular distance is signed.
+    let remaining = builtin.bitcast[i64](bottom.wrapping_sub(top))
+    if remaining < 0 {
+        atomic_store_u64(bottom_addr, bottom.wrapping_add(1), .Release)
+        return 0
+    }
+    let task = atomic_load_usize(slot(storage(deque), bottom), .Relaxed)
+    if remaining > 0 { return task }
+    let claimed = atomic_cmpxchg_u64_seq_cst(deque, top, top.wrapping_add(1))
+    atomic_store_u64(bottom_addr, bottom.wrapping_add(1), .Release)
+    return if claimed { task } else { 0 }
+}
+
+@export("kova_sched_deque_steal")
+@no_alloc
+@no_suspend
+fn deque_steal(deque_ptr: *mut void) -> usize {
+    let deque = builtin.addr(deque_ptr)
+    let ring = storage(deque)
+    while true {
+        let top = atomic_load_u64(deque, .Acquire)
+        atomic_fence_seq_cst()
+        let bottom = atomic_load_u64(deque.wrapping_add(BOTTOM_OFFSET), .Acquire)
+        if builtin.bitcast[i64](bottom.wrapping_sub(top)) <= 0 { return 0 }
+        // Read before claiming the index. After the CAS the owner may reuse
+        // the slot. A losing thief never dereferences its speculative value.
+        let task = atomic_load_usize(slot(ring, top), .Relaxed)
+        if atomic_cmpxchg_u64_seq_cst(deque, top, top.wrapping_add(1)) { return task }
+    }
+    return 0
+}
