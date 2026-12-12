@@ -218,6 +218,10 @@ def main():
         # Bundled annotation privileges follow the executable's distribution.
         bin_dir = distribution / "bin"
         bin_dir.mkdir()
+        for name in ("keel_llvm_bridge.dll", "libkeel_llvm_bridge.dylib", "libkeel_llvm_bridge.so"):
+            bridge = compiler.with_name(name)
+            if bridge.is_file():
+                shutil.copy2(bridge, bin_dir / name)
         compiler = Path(shutil.copy2(compiler, bin_dir / compiler.name))
         consumer = distribution / "consumer"
         consumer.mkdir()
