@@ -94,6 +94,17 @@ fn stash(out: []mut Result[Bytes, BytesErr]) {
 """)
         self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0707"])
 
+    def test_custom_manager_adapter_cannot_escape_through_parameter(self):
+        source = self.kova.source("adapter_escape.kova", """\
+import std.mem.{MemManager, QuotaArenaMgr}
+import std.collections.{Vec}
+
+fn escape(mgr: QuotaArenaMgr) -> Vec[i64] {
+    return with (mem: mgr) { Vec[i64].new() }
+}
+""")
+        self.assertIn("E0707", [d["code"] for d in self.kova.diagnostics(source)])
+
     def test_borrowed_slice_can_be_stored_in_local_array(self):
         source = self.kova.source("store_local_array.kova", """\
 struct Wrap { s: []u8 }
