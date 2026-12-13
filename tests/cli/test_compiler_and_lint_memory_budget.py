@@ -240,10 +240,11 @@ pub fn main() -> i64 {{
             report = json.loads(result.stdout)
             self.assertEqual(report["checked"], checked)
             self.assertEqual(report["errors"], [])
-            # Each origin loads the whole package. Count the file-batch checks
-            # directly so frontend runtime does not obscure repeated scans.
-            checks = sum(match[1] == "lint_file_check" for match in TRACE_LINE.finditer(result.stderr))
-            self.assertEqual(checks, count, f"lint({checked}) file checks")
+            # Count both passes. A per-file cache alone can hide N full
+            # frontend analyses of the same package.
+            phases = [match[1] for match in TRACE_LINE.finditer(result.stderr)]
+            self.assertEqual(phases.count("lint_package_analysis"), 1)
+            self.assertEqual(phases.count("lint_file_check"), count)
             self.assertLess(peak, 250 * MB, f"lint({checked}) peak RSS: {peak:,} bytes")
             peaks.append(peak)
             reports.append(report["warnings"])
@@ -254,6 +255,45 @@ pub fn main() -> i64 {{
             for i in range(count) for code in ("W1204", "W1203")
         ])
         self.assertLess(peaks[1] - peaks[0], 60 * MB, f"single-origin and directory lint peak RSS: {peaks}")
+
+    def test_lint_distinguishes_packages_and_keeps_sibling_copy_warnings(self):
+        (self.directory / "mod.kova").write_text('Mod {name: "separate"}\n', encoding="utf-8")
+        src = self.directory / "src"
+        src.mkdir()
+        for package in ("one", "two"):
+            (src / f"{package}_a.kova").write_text(
+                f"package separate.{package}\n"
+                f"pub struct Payload_{package} {{ words: [8]i64 }}\n", encoding="utf-8")
+            (src / f"{package}_b.kova").write_text(
+                f"package separate.{package}\n"
+                f"pub fn read_{package}(value: Payload_{package}) -> i64 {{ return value.words[0] }}\n",
+                encoding="utf-8")
+        result, _ = self.invoke("lint", "--format=json", "--no-baseline", src, trace=True)
+        self.assert_exit(result, 0)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["checked"], 4)
+        self.assertEqual(report["errors"], [])
+        phases = [m[1] for m in TRACE_LINE.finditer(result.stderr)]
+        self.assertEqual(phases.count("lint_package_analysis"), 2)
+        self.assertEqual(phases.count("lint_file_check"), 4)
+        self.assertEqual([(Path(w["file"]).name, w["symbol"]) for w in report["warnings"]
+                          if w["code"] == "W1207"],
+                         [("one_b.kova", "read_one"), ("two_b.kova", "read_two")])
+
+    def test_lint_rechecks_siblings_after_package_analysis_fails(self):
+        (self.directory / "mod.kova").write_text('Mod {name: "broken"}\n', encoding="utf-8")
+        src = self.directory / "src"
+        src.mkdir()
+        for name in ("a", "b"):
+            (src / f"{name}.kova").write_text(
+                f"package broken\npub fn {name}() -> i64 {{ return missing_{name} }}\n",
+                encoding="utf-8")
+        result, _ = self.invoke("lint", "--format=json", "--no-baseline", src, trace=True)
+        self.assert_exit(result, 1)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["errors"])
+        phases = [m[1] for m in TRACE_LINE.finditer(result.stderr)]
+        self.assertEqual(phases.count("lint_package_analysis"), 2)
 
     def test_cross_file_lint_batches_preserve_order_with_bounded_rss(self):
         (self.directory / "mod.kova").write_text('Mod {name: "batch_lint"}\n', encoding="utf-8")

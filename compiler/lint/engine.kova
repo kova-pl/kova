@@ -772,6 +772,8 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], requested_options: DriverLin
 }
 
 struct DriverLintSourceCache {
+    targets: HashSet[String],
+    members: Vec[String],
     files: HashMap[String, Vec[DriverToolDiagnostic]],
     arena: ArenaMgr,
 }
@@ -1035,6 +1037,12 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
     analyze: fn(String, String, DriverLintAnalysisOutput) -> Result[String, String], originals: Vec[Bytes],
     coverage: HashMap[String, DriverLintOptions]) {
     let errors = report.errors
+    let trace = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
+    let targets = HashSet[String].new(); defer targets.destroy()
+    for file in report.files { let _added = targets.insert(file) }
+    // Index visited packages by their canonical member paths. This avoids
+    // parsing a second package header just to look up the next input.
+    let visited_packages = HashSet[String].new(); defer visited_packages.destroy()
     let seen_collected = HashSet[String].new(); defer seen_collected.destroy()
     let seen_source_rules = HashMap[String, i64].new(); defer seen_source_rules.destroy()
     let seen_hints = HashMap[String, i64].new(); defer seen_hints.destroy()
@@ -1049,6 +1057,8 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
     let sources = HashMap[String, Bytes].new(); defer sources.destroy()
     for origin in 0..report.files.len() {
         let path = report.files.index_get(origin)
+        let covered = visited_packages.contains(path)
+        if covered && !requested.fix { continue }
         let scratch = ArenaMgr.create(9223372036854775807)
         defer scratch.destroy()
         with (mem: scratch) {
@@ -1058,15 +1068,22 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
                 continue
             }
             let source = driver_tool_read(path) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
-            // Retain the original bytes for the file batch and optional autofix.
-            let original = Bytes.owned_from_str(source) catch {
-                errors.push(scratch.evacuate(driver_tool_error(path, "cannot retain original source")))
-                continue
+            // Only --fix needs to retain all original bytes in input order.
+            // Other runs read a file in its own short-lived batch arena.
+            if options.fix {
+                let original = Bytes.owned_from_str(source) catch {
+                    errors.push(scratch.evacuate(driver_tool_error(path, "cannot retain original source")))
+                    continue
+                }
+                originals.push(original)
+                let _prior = sources.insert(path, original)
+                if covered { continue }
             }
-            originals.push(original)
-            let _prior = sources.insert(path, original)
             let collected = Vec[DriverToolDiagnostic].new(); defer collected.destroy()
-            let source_cache = DriverLintSourceCache { files: source_checks, arena: source_arena }
+            let loaded = Vec[String].new(); defer loaded.destroy()
+            let source_cache = DriverLintSourceCache { files: source_checks, arena: source_arena,
+                targets: targets, members: loaded }
+            stage_mem_mark(trace, "lint_package_analysis")
             let snapshot = analyze(path, source, DriverLintAnalysisOutput {
                 findings: collected, source_cache: Some(source_cache) }) catch error {
                 errors.push(scratch.evacuate(driver_tool_error(path, error)))
@@ -1080,20 +1097,33 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
             }
             let mut failed = false
             for item in items { if item.severity == "error" || starts_with(item.code, "E") { failed = true } }
-            if !failed {
-                let relative = driver_lint_relative(path, root)
-                let retained_path = scratch.evacuate(relative)
-                if driver_string_index(report.analyzed, relative) < 0 { report.analyzed.push(retained_path) }
-                let _prior = coverage.insert(retained_path, scratch.evacuate(options))
-                if options.perf_hints && contains(snapshot, "\"perf_lints\":") && driver_string_index(report.perf_analyzed, relative) < 0 {
-                    report.perf_analyzed.push(scratch.evacuate(relative))
+            let selected = options.changed || options.since != ""
+            let members = Vec[String].new(); defer members.destroy()
+            members.push(path)
+            if loaded.is_empty() {
+                if !failed && !selected { driver_lint_package_members(snapshot, path, members) }
+            } else {
+                for member in loaded {
+                    if member != path && ((!failed && !selected) || targets.contains(member)) { members.push(member) }
                 }
+            }
+            let member_set = HashSet[String].new(); defer member_set.destroy()
+            let perf = options.perf_hints && contains(snapshot, "\"perf_lints\":")
+            for member in members {
+                let _added = member_set.insert(member)
+                if !targets.contains(member) || (loaded.is_empty() && member != path) { continue }
+                if failed { continue }
+                let _visited = visited_packages.insert(scratch.evacuate(member))
+                let relative = scratch.evacuate(driver_lint_relative(member, root))
+                report.analyzed.push(relative)
+                let _prior = coverage.insert(relative, scratch.evacuate(options))
+                if perf { report.perf_analyzed.push(relative) }
             }
             for order in 0..items.len() {
                 let item = items.index_get(order)
                 if driver_lint_perf_rule(item.rule) && (!options.perf_hints || failed) { continue }
                 let error = item.severity == "error" || starts_with(item.code, "E")
-                if !error && item.file != path && (options.changed || options.since != "" ||
+                if !error && item.file != path && ((selected && !member_set.contains(item.file)) ||
                     (host_path_dirname(item.file) != host_path_dirname(path) &&
                         (root == "" || !starts_with(item.file, root + "/")))) { continue }
                 let key = driver_finding_key(item)
@@ -1103,9 +1133,6 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
                 pending.push(scratch.evacuate(DriverLintFileWork {
                     path: item.file, origin: origin, order: order, task: DriverLintFileTask.Finding(item) }))
             }
-            let members = Vec[String].new(); defer members.destroy()
-            members.push(path)
-            if !failed && !options.changed && options.since == "" { driver_lint_package_members(snapshot, path, members) }
             let ai = !failed && (driver_lint_rule_level("W1203", options) > 0 || driver_lint_rule_level("W1204", options) > 0)
             let semantic = driver_lint_number(snapshot, "schema_version") >= 2 || driver_lint_field(snapshot, "inferred_effects") != ""
             let mut source_rules = LINT_SOURCE_ALLOW
@@ -1120,8 +1147,6 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
                 declarations.destroy()
             }
             if semantic && ai {
-                let member_set = HashSet[String].new(); defer member_set.destroy()
-                for member in members { let _added = member_set.insert(member) }
                 driver_lint_semantic_declarations(snapshot, path, member_set, declarations)
             }
             for i in 0..members.len() {
@@ -1176,7 +1201,6 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
         batches.index_get(index).work.push(work)
     }
     let ordered = Vec[DriverLintOrderedFinding].new(); defer ordered.destroy()
-    let trace = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
     for batch in batches {
         driver_lint_finish_batch(batch, root, requested, ordered, trace)
         for work in batch.work {
