@@ -457,6 +457,71 @@ def opaque_allowlist(manifest: dict) -> dict[str, set[str]]:
     return allowed
 
 
+def declaration_body(masked: str, start: int) -> str:
+    """Return a balanced block after its opening brace."""
+    depth = 1
+    for token in re.compile(r"[{}]").finditer(masked, start):
+        depth += 1 if token.group() == "{" else -1
+        if not depth:
+            return masked[start:token.start()]
+    return ""
+
+
+def contract_violations(root: Path) -> list[Violation]:
+    """Check source-level contracts within each package, including split impls."""
+    packages = {}
+    for tree in PACKAGE_TREES:
+        for path in keel_files(root / tree):
+            source = path.read_text(encoding="utf-8")
+            masked = mask_keel_source(source)
+            package = re.search(r"(?m)^package\s+([\w.]+)", masked)
+            key = package[1] if package else path.parent
+            packages.setdefault(key, []).append((relative_posix(path, root), source, masked))
+
+    failures = []
+    for files in packages.values():
+        cleanup = set()
+        reads = set()
+        for _, _, masked in files:
+            for impl in re.finditer(r"\bimpl(?:\[[^\]]*\])?\s+(\w+)\b[^{}]*\{", masked):
+                body = declaration_body(masked, impl.end())
+                if re.search(r"\bpub\s+fn\s+(?:destroy|close|release|drop|free)\s*\((?:move |mut )?self\b", body):
+                    cleanup.add(impl[1])
+            for fn in re.finditer(r"\bfn\s+\w+[^{};]*\{", masked):
+                body = declaration_body(masked, fn.end())
+                reads.update(re.findall(r"\.(\w+)\b(?!\s*=(?!=))", body))
+
+        for path, source, masked in files:
+            for decl in re.finditer(r"((?:@\w+(?:\([^)]*\))?\s+)*)(pub\s+)?struct\s+(\w+)[^{]*\{", masked):
+                attrs, public, name = decl.groups()
+                body = declaration_body(masked, decl.end())
+                if name.endswith(("Policy", "Config")):
+                    for field in re.findall(r"\b(\w+)\s*:", body):
+                        if field not in reads:
+                            failures.append(Violation("LINT-STD-DEAD-POLICY",
+                                                      f"{name}.{field} has no runtime read", path))
+                if not public or "@unique" not in attrs or name in cleanup:
+                    continue
+                # Aggregate owners of auto-dropping fields need no manual destructor.
+                if re.search(r":\s*(?:\*(?:mut|const)\b|(?:OpaqueHandle|Bytes|Vec|HashMap|File|Socket)\b)"
+                             r"|\b(?:handle|fd|ptr|addr|raw)\s*:\s*[iu]\d+", body):
+                    failures.append(Violation("LINT-STD-UNIQUE-DESTROY",
+                                              f"{name} owns a resource without cleanup", path))
+
+            for fn in re.finditer(r"\bpub\s+fn\s+(\w+)(?:\[[^\]]*\])?\s*\([^{};]*?\)\s*->\s*([^{};]+)\{", masked):
+                if not re.fullmatch(r"(?:String|\[\](?:mut )?\w+|[iu]\d+|usize)", fn[2].strip()):
+                    continue
+                body = declaration_body(masked, fn.end())
+                # Inspect original literal spelling only at a real, unmasked catch.
+                for catch in re.finditer(r"\bcatch\b", body):
+                    tail = source[fn.end() + catch.end():]
+                    if re.match(r'\s*(?:\|\w+\|\s*)?\{\s*(?:return\s+)?(?:""|\[\]|0)\s*;?\s*\}', tail):
+                        failures.append(Violation("LINT-STD-NO-SILENT-EMPTY",
+                                                  f"{fn[1]} swallows failure without Result or Option", path))
+                        break
+    return failures
+
+
 def audit(root: Path, manifest_path: Path) -> dict:
     root = root.resolve()
     manifest_path = (
@@ -660,7 +725,10 @@ def audit(root: Path, manifest_path: Path) -> dict:
         for row in manifest["packages"].values():
             tier = row["tier"]
             tier_counts[tier] = tier_counts.get(tier, 0) + 1
+    contracts = contract_violations(root)
+    violations.extend(contracts)
     checks = {
+        "std_contracts": {"ok": not contracts},
         "classification": {
             "ok": not unclassified,
             "unclassified": unclassified,

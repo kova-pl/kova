@@ -75,7 +75,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertEqual(report["inventory"]["top_level_packages"], 51)
+        self.assertEqual(report["inventory"]["top_level_packages"], 52)
         for scope in ("std", "x"):
             self.assertEqual(report["inventory"]["keel_files"][scope],
                              len(list((ROOT / scope).rglob("*.kova"))))
@@ -90,6 +90,54 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
         self.assertEqual(report["checks"]["runtime_boundary"]["imports"], [])
         self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 16)
+
+    def test_resource_failure_and_policy_contracts(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/owner.kova", """
+            package std.io
+            @unique pub struct Owner { handle: i64 }
+            pub fn parse_size() -> i64 { return decode() catch { 0 } }
+            pub fn read_name() -> String { read() catch { return "" } }
+            pub fn read_data() -> []u8 { read() catch { return [] } }
+        """)
+        self.write("x/resilience/policy.kova", """
+            package x.resilience
+            pub struct RetryPolicy { pub delay: i64, pub attempts: i64 }
+            fn use_policy(mut p: RetryPolicy) -> i64 {
+                // ignore p.delay
+                let example = "p.delay"
+                p.delay = 1
+                return p.attempts
+            }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual([item["kind"] for item in report["violations"]],
+                              ["LINT-STD-UNIQUE-DESTROY", "LINT-STD-DEAD-POLICY"] +
+                              ["LINT-STD-NO-SILENT-EMPTY"] * 3)
+
+    def test_split_cleanup_nested_owner_and_fallible_result(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/owner.kova", """
+            package std.io
+            @unique pub struct Owner { ptr: *mut u8 }
+            @unique pub struct Parent { child: Owner }
+            pub fn parse_size() -> Option[i64] { return None }
+            pub fn read_data() -> Result[String, E] { return Err(E.Bad) }
+            pub struct Config { pub limit: i64 }
+        """)
+        self.write("std/io/use.kova", """
+            package std.io
+            impl Owner { pub fn destroy(move self) { free(self.ptr) } }
+            fn limit(c: Config) -> i64 { return c.limit }
+        """)
+        result, report = self.audit_json()
+        self.assertEqual(result.returncode, 0, report["violations"])
+        self.assertTrue(report["checks"]["std_contracts"]["ok"])
 
     def test_import_parser_handles_lazy_multiline_comments_and_strings(self):
         source = textwrap.dedent(
