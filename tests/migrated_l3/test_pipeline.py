@@ -216,6 +216,10 @@ class PhaseEvidenceTests(Case):
 
     def test_project_default_dag_builds_and_ejects(self) -> None:
         root = self.project('hello_pkg')
+        self.assertEqual(
+            read(root / 'src' / 'main.kova'),
+            'package hello_pkg\n\nfn main() {\n    println("Hello from hello_pkg!")\n}\n',
+        )
         manifest = read(root / 'mod.kova')
         self.assertIn('name: "hello_pkg"', manifest)
         self.assertIn('fingerprint:', manifest)
