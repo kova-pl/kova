@@ -4,9 +4,10 @@ import os
 import sys
 
 
-def _transient(exc):
+def _suppressible(exc):
     code = getattr(exc, "winerror", None)
-    return code in (5, 32, 145) if code is not None else exc.errno in (13, 39, 66)
+    name = os.fsdecode(exc.filename or "").lower()
+    return code in (32, 145) or (code == 5 and name.endswith((".dll", ".exe", ".pyd")))
 
 
 def _install():
@@ -22,16 +23,24 @@ def _install():
 
     @classmethod
     def retry(cls, name, *args, **kwargs):
-        # tempfile can recursively call cls._rmtree from its permission handler.
-        if getattr(active, "removing", False):
-            return remove(cls, name, *args, **kwargs)
-        active.removing = True
+        paths = active.__dict__.setdefault("paths", set())
+        key = os.path.normcase(os.path.abspath(name))
+        if key in paths:
+            # Python 3.10 can revisit the same directory inside onerror.
+            if isinstance(sys.exc_info()[1], OSError):
+                raise
+            error = PermissionError(13, "Recursive temporary directory removal", name)
+            error.winerror = 5
+            raise error
+        # Only the outermost removal owns the retry budget.
+        delays = () if paths else (0.1, 0.25, 0.5, 1.0, 2.0)
+        paths.add(key)
         try:
-            for delay in (0.05, 0.1, 0.25, 0.5, 1.0):
+            for delay in delays:
                 try:
                     return remove(cls, name, *args, **kwargs)
                 except OSError as exc:
-                    if not _transient(exc):
+                    if getattr(exc, "winerror", None) not in (5, 32, 145):
                         raise
                     path = exc.filename or name
                     try:
@@ -42,16 +51,15 @@ def _install():
                     time.sleep(delay)
             return remove(cls, name, *args, **kwargs)
         finally:
-            active.removing = False
+            paths.remove(key)
 
     def best_effort(self, *args, **kwargs):
         try:
             return cleanup(self, *args, **kwargs)
         except OSError as exc:
-            if not _transient(exc):
+            if not _suppressible(exc):
                 raise
-            print(f"warning: temporary directory cleanup failed after retries: "
-                  f"{self.name!r}: {exc!r}", file=sys.stderr)
+            print(f"warning: cleanup retries exhausted for {self.name!r}: {exc!r}", file=sys.stderr)
 
     directory._rmtree = retry
     directory.cleanup = best_effort
