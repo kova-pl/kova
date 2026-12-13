@@ -1599,8 +1599,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         effect_parameter_index(st, id), sent)
     if id >= 0 {
         let effects = resolved_scoped_call_effects(st, pos, id, declared_effect_mask(ivec_get(st.fn_flags, id)), operands)
-        check_scoped_suspend(st, pos, name, effects, sent >= 0)
-        check_lazy_call_effects(st, pos, id, name, effects, -1)
+        check_lazy_call_effects(st, pos, id, name, effects, -1, sent >= 0)
     }
     set_last_ty(st, ret_ty)
     lint_record_blocking(st, pos, id)
@@ -1781,6 +1780,17 @@ fn method_send_operand(st: CompilerState, owner: i64, name: String) -> i64 {
     return channel_send_operand(st, owner, name)
 }
 
+// Dispatch without a direct suspend-graph edge must use the contract
+// at the call site. The body graph also feeds TLS destructor validation.
+fn check_dispatch_suspend(st: CompilerState, pos: i64, name: String, effects: i64, sends: bool) {
+    check_scoped_suspend(st, pos, name, effects, sends)
+    if (effects & BODY_EFFECT_SUSPEND) != 0 { return }
+    mark_suspend_root(st)
+    if err_boundary_active(st) {
+        report_error_at(st, pos, "E0220", "`with (err: ...)` body cannot call `" + name + "` without `@no_suspend`")
+    }
+}
+
 fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64, sends: bool) {
     let suspends = !has_decl_flag(effects, 1) || is_suspend_primitive(name)
     if suspends { flow_note_cleanup_gap(st, pos) }
@@ -1928,14 +1938,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     let contract = function_effects(st, ty)
     let effects = conditional_callback_effects(st, value, contract)
-    check_scoped_suspend(st, pos, "function value", effects, false)
-    if !has_decl_flag(effects, 1) {
-        mark_suspend_root(st)
-        if err_boundary_active(st) {
-            report_error_at(st, pos, "E0220",
-                "`with (err: ...)` body cannot call an indirect function value without `@no_suspend`")
-        }
-    }
+    check_dispatch_suspend(st, pos, "function value", effects, false)
     let foreign = has_decl_flag(effects, FN_ABI_EXTERN_C)
     if foreign && read_state_cell(st.unsafe_depth) == 0 {
         report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
@@ -2237,14 +2240,7 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let closure_types: i64 = member_types(st, ty)
     let name: String = closure_function_name(type_component(st, ty, 1))
     let effects: i64 = function_effects(st, signature)
-    check_scoped_suspend(st, pos, "closure", effects, false)
-    if !has_decl_flag(effects, 1) {
-        mark_suspend_root(st)
-        if err_boundary_active(st) {
-            report_error_at(st, pos, "E0220",
-                "`with (err: ...)` body cannot call a closure without `@no_suspend`")
-        }
-    }
+    check_dispatch_suspend(st, pos, "closure", effects, false)
     check_indirect_call_effects(st, pos, "closure", value, effects)
     let environment: String = temporary_value(st, ty, value)
     let args: i64 = operand_list()
@@ -2370,10 +2366,10 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     }
     if place_call { ivec_set(ivec_get(operands, 3), 0, 0) }
     let effects = resolved_scoped_call_effects(st, pos, id, declared_effect_mask(flags), operands)
-    check_scoped_suspend(st, pos, name, effects, sent >= 0)
     if !through_bound {
-        check_lazy_call_effects(st, pos, id, name, effects, owner)
+        check_lazy_call_effects(st, pos, id, name, effects, owner, sent >= 0)
     } else {
+        check_scoped_suspend(st, pos, name, effects, sent >= 0)
         check_resolved_call_effects(st, pos, id, name, effects, false)
     }
     if owner >= 0 {
@@ -3028,8 +3024,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         lint_record_blocking(st, pos, id)
         if instance { lint_legacy_close(st, pos, owner, id, receiver) }
         let effects = resolved_scoped_call_effects(st, pos, id, call_effects, operands)
-        check_scoped_suspend(st, pos, name, effects, sent >= 0)
-        check_lazy_call_effects(st, pos, id, name, effects, owner)
+        check_lazy_call_effects(st, pos, id, name, effects, owner, sent >= 0)
     }
     write_state_cell(st.receiver_loans, previous)
     if instance {
@@ -3095,18 +3090,11 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     let flags = trait_method_flags(st, trait_ty, index)
     let _visible = check_internal_access(st, pos, ivec_get(signature, 13), flags)
     let guarantees: i64 = declared_effect_mask(flags)
-    let io = if has_decl_flag(flags, DECL_IO) || bundled_effect_declaration(st, ivec_get(signature, 13)) {
+    let io = if has_decl_flag(flags, DECL_IO) {
         BODY_EFFECT_IO
     } else { 0 }
     note_body_effect(st, pos, name, (7 & ~guarantees) | io)
     let caller: i64 = declared_effect_mask(read_state_cell(st.current_fn_flags))
-    if !has_decl_flag(guarantees, 1) {
-        mark_suspend_root(st)
-        if err_boundary_active(st) {
-            report_error_at(st, pos, "E0220", "`with (err: ...)` body cannot call erased method `" +
-                name + "` because its contract does not guarantee `@no_suspend`")
-        }
-    }
     if !effect_superset(guarantees, caller) || (read_state_cell(st.guard_depth) > 0 && !has_decl_flag(guarantees, 1)) {
         report_error_at(st, pos, "E0886", "erased method `" + name + "` does not provide the required effects")
     }
@@ -3115,7 +3103,8 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     }
     let params: i64 = dyn_method_params(st, pos, dyn_ty, signature)
     let sent = method_send_operand(st, trait_ty, name)
-    check_scoped_suspend(st, pos, name, guarantees, sent >= 0)
+    check_dispatch_suspend(st, pos, name, guarantees, sent >= 0)
+    if (guarantees & BODY_EFFECT_SUSPEND) == 0 { check_live_sync_lock_guards(st, pos, name) }
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(signature, 11), operands,
         signature_effect_parameter(signature), sent)
     let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
