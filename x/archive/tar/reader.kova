@@ -9,7 +9,7 @@ import pax
 import std.bytes.{Bytes}
 
 pub struct TarReader {
-    archive: Bytes,
+    archive: []u8,
     offset: i64,
     global_pax: PaxValues,
     local_pax: PaxValues,
@@ -19,10 +19,11 @@ pub struct TarReader {
 }
 
 impl TarReader {
-    // The reader owns the archive; returned entries own independent payloads.
-    pub fn new(move archive: Bytes) -> TarReader {
+    /// Borrow the input until the reader is destroyed. Keep it alive and
+    /// unmodified during that time. Returned entries own their payloads.
+    pub fn new(archive: []u8) -> TarReader {
         return TarReader {
-            archive: move archive,
+            archive: archive,
             offset: 0,
             global_pax: pax_values(),
             local_pax: pax_values(),
@@ -32,12 +33,12 @@ impl TarReader {
         }
     }
 
-    pub fn create(move archive: Bytes) -> TarReader {
-        return TarReader.new(move archive)
+    pub fn create(archive: []u8) -> TarReader {
+        return TarReader.new(archive)
     }
 
     pub fn destroy(move self) -> void {
-        self.archive.destroy()
+        // The caller owns the archive.
     }
 
     pub fn position(self) -> i64 {
@@ -48,34 +49,22 @@ impl TarReader {
         return self.archive.len() - self.offset
     }
 
-    fn read_block(self) -> Result[Bytes, TarErr] {
-        if self.archive.len() - self.offset < TAR_BLOCK_BYTES {
-            return Err(TarErr.TruncatedHeader)
+    fn copy_range(self, size: i64, truncated: TarErr) -> Result[Bytes, TarErr] {
+        if size < 0 || size > self.remaining() {
+            return Err(truncated)
         }
-        let block = self.archive.slice_copy(self.offset, self.offset + TAR_BLOCK_BYTES) catch {
+        let mut output = Bytes.new()
+        output.append_bytes(self.archive[self.offset..self.offset + size]) catch {
+            output.destroy()
             return Err(TarErr.OutOfMemory)
         }
-        return Ok(block)
-    }
-
-    fn slice_payload(self, size: i64) -> Result[Bytes, TarErr] {
-        if size < 0 || size > self.archive.len() - self.offset {
-            return Err(TarErr.TruncatedData)
-        }
-        let payload = self.archive.slice_copy(self.offset, self.offset + size) catch {
-            return Err(TarErr.OutOfMemory)
-        }
-        return Ok(payload)
+        return Ok(output)
     }
 
     fn zero_range(self, start: i64, end: i64) -> bool {
         let mut index = start
         while index < end {
-            let octet = match self.archive.at(index) {
-                Some(value) => builtin.to[i64](value),
-                None => 1,
-            }
-            if octet != 0 {
+            if self.archive[index] != 0 {
                 return false
             }
             index += 1
@@ -120,7 +109,7 @@ impl TarReader {
         if header.size > self.archive.len() - self.offset {
             return Err(TarErr.TruncatedData)
         }
-        let mut payload = self.slice_payload(header.size)?
+        let mut payload = self.copy_range(header.size, TarErr.TruncatedData)?
         let parsed = pax_parse(mut payload) catch error {
             payload.destroy()
             return Err(error)
@@ -158,7 +147,7 @@ impl TarReader {
             return Ok(None)
         }
         while true {
-            let mut block = self.read_block()?
+            let mut block = self.copy_range(TAR_BLOCK_BYTES, TarErr.TruncatedHeader)?
             if self.zero_range(self.offset, self.offset + TAR_BLOCK_BYTES) {
                 block.destroy()
                 return self.finish_archive()
@@ -189,7 +178,7 @@ impl TarReader {
             if header.size > self.archive.len() - self.offset {
                 return Err(TarErr.TruncatedData)
             }
-            let data = self.slice_payload(header.size)?
+            let data = self.copy_range(header.size, TarErr.TruncatedData)?
             self.offset += header.size
             self.consume_padding(header.size) catch error {
                 data.destroy()
