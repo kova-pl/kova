@@ -1,13 +1,15 @@
 package tests.std_units.core
 
-import std.obs.narrow_cap.{SharedRetryBudget, RetryBudgetHandle, RetryBudgetSnapshot}
+import std.obs.narrow_cap.{CausalContext, SharedRetryBudget, RetryBudgetHandle, RetryBudgetSnapshot}
 
 @test("handles share debits and snapshots outlive the retry budget")
 fn budget_lifetime() {
     let owner = SharedRetryBudget.create(1)
     let handle: RetryBudgetHandle = owner.handle()
     let before: RetryBudgetSnapshot = handle.snapshot()
-    let other = handle
+    defer handle.destroy()
+    let other = handle.retain()
+    defer other.destroy()
     assert(other.try_debit())
     assert(!handle.try_debit())
     let after = owner.snapshot()
@@ -15,4 +17,20 @@ fn budget_lifetime() {
     assert(before.limit == 1 && before.remaining == 1 && before.spent == 0)
     assert(after.remaining == 0 && after.spent == 1)
     assert_eq(sizeof[RetryBudgetSnapshot](), 3 * sizeof[i64]())
+}
+
+@test("handles and causal branches keep the counter alive after owner destruction")
+fn retained_budget_lifetime() {
+    let owner = SharedRetryBudget.create(2)
+    let handle = owner.handle()
+    let root = CausalContext.root(1, 2, owner.handle())
+    let child = root.branch(3)
+    owner.destroy()
+    root.destroy()
+    assert(handle.try_debit())
+    assert(handle.snapshot().remaining == 1)
+    handle.destroy()
+    assert(child.prepare_rpc_retry() != None)
+    assert(child.prepare_rpc_retry() == None)
+    child.destroy()
 }
