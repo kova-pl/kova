@@ -1,7 +1,8 @@
 """Compile the public std surface into the versioned kova query index."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
+from math import log
 from dataclasses import dataclass, replace
 import struct
 import json
@@ -572,7 +573,71 @@ def build_rows(root):
     return rows, examples
 
 
+CONSTRAINTS = ("zero_copy", "no_alloc", "bounded", "atomic")
+HAN = re.compile(r"[\u3400-\u9fff]+")
+
+
+def intent_terms(text):
+    yield from words(text)
+    for run in HAN.findall(text):
+        for i in range(len(run) - 1):
+            yield run[i:i + 2]
+
+
+def recipe_index(root, rows, sdk):
+    """Compile the posting lists once. Runtime only adds integer scores."""
+    directory = {}
+    documents = []
+    for file in sorted((root / "std/recipes").glob("*.kova")):
+        header, code = file.read_text(encoding="utf-8").split("package main", 1)
+        name, contract_text, terms = [line.split(" ", 2)[2] for line in header.strip().splitlines()]
+        ownership, movement, failure, *tags = contract_text.split()
+        if "p:" + name in directory or f'@test("{name}")' not in code or "std.obs.Counter" in code:
+            raise ValueError(f"Invalid recipe: {name}")
+        row = {"symbol": name, "id": name, "kind": "recipe", "constraints": tags,
+               "stability": "x" if name.startswith("x.") else "stable",
+               "_contract": [ownership, movement, failure], "_code": "package main" + code}
+        directory["p:" + name] = [row]
+        mask = sum(1 << CONSTRAINTS.index(tag) for tag in tags)
+        documents.append((name, mask, (name, terms, " ".join(tags))))
+    recipe_count = len(documents)
+    # A single canonical posting per public declaration, including Rosetta
+    # spellings. Reuse the symbol index for the corresponding card.
+    aliases = defaultdict(list)
+    for alias, symbol in ALIASES.items():
+        aliases[symbol].append(alias)
+    symbols = {r["symbol"]: r for key, group in rows.items() if key.startswith("t:") or key.startswith("d:")
+               for r in group if r["symbol"] != "std.obs.Counter"}
+    for name, row in sorted(symbols.items(), key=lambda pair: rank(pair[1])):
+        short = name.rsplit(".", 1)[1]
+        documents.append((name.lower(), 0, (short + " " + short.lower(), " ".join(aliases[name]), row["module"])))
+    postings = defaultdict(list)
+    descriptors = []
+    # BM25F field lengths are normalized separately for recipes and symbols.
+    for start, group in ((0, documents[:recipe_count]), (recipe_count, documents[recipe_count:])):
+        fields = [[Counter(intent_terms(text)) for text in doc[2]] for doc in group]
+        means = [max(1, sum(sum(f.values()) for f in column) / len(group)) for column in zip(*fields)]
+        df = Counter(term for doc in fields for term in set().union(*doc))
+        for number, ((key, tags, _), doc) in enumerate(zip(group, fields), start):
+            descriptors.append(f"{key}:{tags}:{len(set().union(*doc))}")
+            for term in sorted(set().union(*doc)):
+                tf = sum(weight * field[term] / (0.5 + 0.5 * sum(field.values()) / mean)
+                         for field, mean, weight in zip(doc, means, (4, 3, 1)))
+                idf = log((len(group) + 1) / (df[term] + 0.5))
+                score = round(100 * idf * 2.2 * tf / (1.2 + tf))
+                if number < recipe_count:
+                    score *= 6
+                postings[term].append(f"{number}:{score}")
+    directory["n:docs"] = ",".join(descriptors)
+    directory["n:recipes"] = str(recipe_count)
+    for term, hits in postings.items():
+        directory["w:" + term] = ",".join(hits)
+    return index_bytes(directory, sdk)
+
+
 def contract(row):
+    if "_contract" in row:
+        return row["_contract"]
     signature = row.get("signature", "")
     movement = ("move" if re.search(r"\bmove ", signature) else
                 "borrow" if "self" in signature or "[]" in signature or "mut " in signature else "copy")
@@ -588,17 +653,17 @@ def index_bytes(rows, version):
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
-        if not re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key):
+        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
             raise ValueError(f"Invalid unescaped ASCII directory key: {key!r}")
         if isinstance(rows_at_key, str):
-            if not re.fullmatch(r"[A-Za-z0-9_.,]+", rows_at_key):
+            if not re.fullmatch(r"[A-Za-z0-9_.,:]+", rows_at_key):
                 raise ValueError(f"Invalid suggestion list for {key}")
             directory.append(f'{encoded(key)}:{encoded(rows_at_key)}')
             continue
         offsets = []
         for row in rows_at_key:
             public = {k: v for k, v in row.items() if not k.startswith("_")}
-            parts = [public, render(row) + "\n", contract(row)]
+            parts = [public, row.get("_code") or render(row) + "\n", contract(row)]
             if "card" in row:
                 parts.extend((row["_members"], row["_fields"]))
             record = ",\t".join(map(encoded, parts)).encode()
@@ -611,7 +676,7 @@ def index_bytes(rows, version):
                 payload.extend(b"]")
             offsets.append(spans[record])
         directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
-    directory_bytes = (",\n".join(directory) + "\n").encode("ascii")
+    directory_bytes = (",\n".join(directory) + "\n").encode("utf-8")
     header = (f'{{"schema_version":{SCHEMA_VERSION},"version":{encoded(version)},'
               f'"sdk_id":"query-v3-{version}","fingerprint":"0000000000000000","directory_bytes":{len(directory_bytes)},'
               f'"payload_bytes":{len(payload)},\n"directory":{{\n').encode("ascii")
@@ -668,7 +733,13 @@ def main():
     if not version:
         raise ValueError("Cannot bind the query index to the Stage-1 compiler version")
     rows, examples = build_rows(args.root)
-    publish(args.out, index_bytes(rows, version[1]))
+    symbols = index_bytes(rows, version[1])
+    sdk = version[1] + "-" + json.loads(symbols)["fingerprint"]
+    recipes = recipe_index(args.root, rows, sdk)
+    if len(symbols) > 5_000_000 or len(recipes) > 300_000:
+        raise ValueError(f"Query index budget exceeded: {len(symbols)}, {len(recipes)}")
+    publish(args.out.with_name("std_query_recipes.index"), recipes)
+    publish(args.out, symbols)
     publish(args.doc_examples, doc_examples(examples))
 
 

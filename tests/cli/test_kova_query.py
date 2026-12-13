@@ -180,6 +180,22 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
                 self.assertLessEqual(len(card["members"]), 3)
         self.assertGreater(count, 100)
 
+    def test_bilingual_index_is_bound_to_symbol_surface(self):
+        rows, _ = generator.build_rows(ROOT)
+        symbols = find_file(INDEX_NAME).read_bytes()
+        self.assertLessEqual(len(symbols), 5_000_000)
+        header = json.loads(symbols)
+        sdk = header["version"] + "-" + header["fingerprint"]
+        data = generator.recipe_index(ROOT, rows, sdk)
+        self.assertLessEqual(len(data), 300_000)
+        self.assertEqual(data, find_file("std_query_recipes.index").read_bytes())
+        index = json.loads(data)
+        self.assertEqual(index["sdk_id"], "query-v3-" + sdk)
+        self.assertIn("w:重试", index["directory"])
+        self.assertIn("w:backoff", index["directory"])
+        self.assertNotIn(b"std.obs.counter:", data)
+        self.assertIn(len(index["records"]), range(12, 19))
+
     def test_directory_keys_and_same_version_fingerprint(self):
         for key in ['e:é', 'e:"quote', 'e:back\\slash', 'e:control\n']:
             with self.subTest(key=key), self.assertRaises(ValueError):

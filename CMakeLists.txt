@@ -2193,12 +2193,13 @@ endif()
 # battery inputs on the packaging target, outside the Stage-1 compile edge.
 set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_index.py")
 set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
+set(_kova_query_recipes "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_recipes.index")
 set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
 set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources})
 list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)
-add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_examples}"
+add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
     COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
     DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
@@ -2207,9 +2208,9 @@ add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_examples}"
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
-add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_examples}")
+add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}")
 add_dependencies(kova std-query-index)
-install(FILES "${_kova_query_index}" "${_kova_query_examples}" DESTINATION index)
+install(FILES "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" DESTINATION index)
 
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
