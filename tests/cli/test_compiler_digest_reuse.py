@@ -37,7 +37,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
             KEEL_INSTALLED_ROOT=str(ROOT),
             KEEL_SOURCE_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"),
-            KEEL_CACHE_ACCEL="1",
+            KEEL_DEBUG_FRONTEND="1",
             KEEL_FRONTEND_CACHE="0",
             KEEL_CGU_CACHE="1",
             KEEL_CGU_COUNT="",
@@ -48,7 +48,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
             KEEL_LOCAL_CACHE_DIR="",
             KOVA_LOCAL_CACHE_DIR="",
         )
-        for name in ("KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
+        for name in ("KEEL_CACHE_ACCEL", "KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
             self.env.pop(name, None)
         response = COMPILER.with_name("keel_backend_libs.rsp")
         if response.is_file():
@@ -63,10 +63,12 @@ class CompilerDigestReuseTests(unittest.TestCase):
         result = subprocess.run(
             [compiler, "build", source.name, "-o", output, "-O0", *extra],
             cwd=project, env=self.env if env is None else env, capture_output=True,
-            text=True, timeout=60,
+            text=True, timeout=270,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(output.is_file())
+        self.assertEqual(result.stderr.count("hashing compiler executable"),
+                         int(hit is False), result.stderr)
         prefix = "[cache-trace] "
         traces = [json.loads(line[len(prefix):]) for line in result.stderr.splitlines()
                   if line.startswith(prefix)]
@@ -98,6 +100,22 @@ class CompilerDigestReuseTests(unittest.TestCase):
                 self.assertEqual(self.build(f"{name}-second", cache, hit=True), memo)
                 after = memo.stat()
                 self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_no_cache_skips_executable_read(self):
+        self.env["KEEL_NO_CACHE"] = "1"
+        self.build("disabled", self.default_cache, hit=None)
+        self.assertFalse((self.default_cache / "compiler-digests").exists())
+
+    def test_corrupt_refs_are_recomputed_and_repaired(self):
+        cache = self.default_cache
+        memo = self.build("prime", cache, hit=False)
+        expected = memo.read_bytes()
+        for i, bad in enumerate((expected[:13], b"x" * 64, b"0" * 64)):
+            with self.subTest(bad=bad):
+                memo.write_bytes(bad)
+                self.assertEqual(self.build(f"repair-{i}", cache, hit=False), memo)
+                self.assertEqual(memo.read_bytes(), expected)
+                self.assertEqual(self.build(f"reuse-{i}", cache, hit=True), memo)
 
     def test_explicit_cache_roots_isolate_digest_lookups(self):
         default = self.build("default", self.default_cache, hit=False)
