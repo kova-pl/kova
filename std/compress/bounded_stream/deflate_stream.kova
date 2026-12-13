@@ -9,7 +9,7 @@ package std.compress.bounded_stream.deflate_stream
 
 import std.bytes.{Bytes}
 import std.compress.deflate.{DeflateErr, decode}
-import std.encoding.{ByteString}
+import std.encoding.{ByteString, hex_decode}
 
 import deflate_encoder
 
@@ -666,6 +666,27 @@ fn bounded_deflate_map_error(error: DeflateErr) -> BoundedError {
     }
 }
 
+// Keep the binary input NUL-safe and verify the backing text before any at() reads.
+fn bounded_deflate_snapshot(input: []u8) -> Result[ByteString, BoundedError] {
+    if input.len() > 0x7fffffffffffffff / 2 {
+        return Err(BoundedError.AllocationFailed)
+    }
+    let size = input.len() * 2
+    let mut hex = Bytes.try_with_capacity(size) catch {
+        return Err(BoundedError.AllocationFailed)
+    }
+    defer hex.destroy()
+    let digits: [16]u8 = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    for i in 0..input.len() {
+        let byte = builtin.to[i64](input[i])
+        hex.push_byte(digits[byte >> 4]) catch { return Err(BoundedError.AllocationFailed) }
+        hex.push_byte(digits[byte & 15]) catch { return Err(BoundedError.AllocationFailed) }
+    }
+    let text = hex.to_str() catch { return Err(BoundedError.AllocationFailed) }
+    if text.len() != size { return Err(BoundedError.AllocationFailed) }
+    return Ok(hex_decode(text) catch { return Err(BoundedError.InvalidArgument) })
+}
+
 fn bounded_deflate_append(mut dst: Bytes, src: ByteString) -> Result[void, BoundedError] {
     let mut offset = 0
     while offset < src.len() {
@@ -814,13 +835,16 @@ impl DeflateWriter {
         if self.state == DEFLATE_STATE_FINISHED {
             return Err(BoundedError.AlreadyFinished)
         }
-        let source = ByteString.from_slice(self.input.as_slice())
-        let minimum = match bounded_deflate_minimum_wire_size(source.len()) {
+        let minimum = match bounded_deflate_minimum_wire_size(self.input.len()) {
             Ok(value) => value,
             Err(error) => { return Err(self.fail(error)) },
         }
         if minimum > self.limits.max_compressed_bytes {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
+        }
+        let snapshot = bounded_deflate_snapshot(self.input.as_slice())
+        let source = snapshot catch error {
+            return Err(self.fail(error))
         }
         bounded_emit_fixed(
             source,
@@ -1006,7 +1030,10 @@ impl DeflateReader {
         }
         self.compressed = self.input.len()
         let ceiling = self.limits.expansion_allowance(self.compressed)
-        let source = ByteString.from_slice(self.input.as_slice())
+        let snapshot = bounded_deflate_snapshot(self.input.as_slice())
+        let source = snapshot catch error {
+            return Err(self.fail(error))
+        }
         let probed = probe_deflate(
             source,
             0,
