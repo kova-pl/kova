@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_io.h"
+#include "../../runtime/native/rt_sched_sync_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -165,7 +166,70 @@ static void test_wait_pressure(void) {
     keel_mpmc_chan_destroy(b.channel);
 }
 
+typedef struct {
+    keel_completion_t release;
+    _Atomic uint64_t owner;
+} blocker_t;
+
+static void blocker(void* arg) {
+    blocker_t* b = arg;
+    atomic_store(&b->owner, keel_carrier_current_owner_id());
+    CHECK(keel_completion_wait(&b->release, NULL, 0) == KEEL_WAIT_OK);
+}
+
+static void test_drain(void) {
+    keel_ws_sched_t* ws = keel_ws_sched_create(1, 2);
+    CHECK(ws);
+    blocker_t b = {0};
+    keel_completion_init(&b.release);
+    CHECK(keel_ws_sched_spawn(ws, blocker, &b) == KEEL_SPAWN_OK);
+    while (!atomic_load(&b.owner)) keel_wait_spin_yield();
+    void* permit = NULL;
+    CHECK(keel_sched_prepare_spawn(ws, NULL, blocker, &b, &permit) == KEEL_SPAWN_OK);
+    CHECK(keel_ws_sched_spawn(ws, blocker, &b) == KEEL_SPAWN_OVERLOADED);
+    uint64_t ids[2] = {0};
+    keel_quiescence_t q = keel_ws_sched_why_not_quiescent(ws, ids, 1);
+    CHECK(q.state == KEEL_SCHED_RUNNING && q.active_tasks == 2 && ids[0] && !ids[1]);
+    keel_ws_sched_begin_drain(ws);
+    keel_ws_sched_begin_drain(ws);
+    CHECK(keel_ws_sched_spawn(ws, blocker, &b) == KEEL_SPAWN_SHUTTING_DOWN);
+    CHECK(!keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 1000000));
+    q = keel_ws_sched_why_not_quiescent(ws, ids, 2);
+    CHECK(q.state == KEEL_SCHED_DRAINING && q.active_tasks == 2);
+    CHECK(ids[0] && ids[1] && ids[0] != ids[1]);
+    CHECK(ids[0] == atomic_load(&b.owner) || ids[1] == atomic_load(&b.owner));
+    keel_sched_abort_spawn(permit);
+    q = keel_ws_sched_why_not_quiescent(ws, ids, 2);
+    CHECK(q.state == KEEL_SCHED_DRAINING && q.active_tasks == 1 && ids[0] == atomic_load(&b.owner));
+    keel_completion_signal(&b.release);
+    CHECK(keel_ws_sched_wait_idle(ws, 0));
+    q = keel_ws_sched_why_not_quiescent(ws, NULL, 0);
+    CHECK(q.state == KEEL_SCHED_QUIESCENT && !q.active_tasks && !q.in_flight_wakes);
+    CHECK(keel_ws_sched_spawn(ws, blocker, &b) == KEEL_SPAWN_SHUTTING_DOWN);
+    CHECK(keel_ws_sched_stats(ws).completed_total == 1);
+    keel_ws_sched_destroy(ws);
+}
+
+static void test_local_permit_drain(void) {
+    keel_local_sched_t* local = keel_local_sched_create(1);
+    CHECK(local);
+    backlog_t b = {0};
+    void* permit = NULL;
+    CHECK(keel_sched_prepare_spawn(NULL, local, normal, &b, &permit) == KEEL_SPAWN_OK);
+    keel_local_sched_begin_drain(local);
+    uint64_t id = 0;
+    CHECK(keel_local_sched_why_not_quiescent(local, &id, 1).state == KEEL_SCHED_DRAINING && id);
+    keel_sched_commit_spawn(permit);
+    uint64_t committed = 0;
+    CHECK(keel_local_sched_why_not_quiescent(local, &committed, 1).active_tasks == 1 && id == committed);
+    CHECK(keel_local_sched_wait_idle(local, 0) && b.normal == 1);
+    CHECK(keel_local_sched_why_not_quiescent(local, NULL, 0).state == KEEL_SCHED_QUIESCENT);
+    keel_local_sched_destroy(local);
+}
+
 int main(void) {
+    test_drain();
+    test_local_permit_drain();
     test_wait_pressure();
     test_budget(CHANNEL, false);
     test_budget(CHANNEL, true);

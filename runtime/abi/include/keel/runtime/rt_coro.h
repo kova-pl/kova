@@ -284,6 +284,15 @@ typedef struct {
 } RuntimePressureVector;
 bool keel_ws_sched_pressure(keel_ws_sched_t*, RuntimePressureVector* out);
 
+/* Drain closes admission permanently. On a live scheduler the snapshot copies
+ * up to cap active task IDs (including reserved permits). NULL skips the copy. */
+typedef enum { KEEL_SCHED_RUNNING, KEEL_SCHED_DRAINING, KEEL_SCHED_QUIESCENT } keel_sched_state_t;
+typedef struct { keel_sched_state_t state; size_t active_tasks, in_flight_wakes; } keel_quiescence_t;
+void keel_ws_sched_begin_drain(keel_ws_sched_t*);
+void keel_local_sched_begin_drain(keel_local_sched_t*);
+keel_quiescence_t keel_ws_sched_why_not_quiescent(keel_ws_sched_t*, uint64_t* ids, size_t cap);
+keel_quiescence_t keel_local_sched_why_not_quiescent(keel_local_sched_t*, uint64_t* ids, size_t cap);
+
 /* Normal tasks (including reservations and parked tasks) use max_tasks.
  * Zero selects this bounded default. Each cleanup class has its own slot. */
 #define KEEL_SCHED_DEFAULT_MAX_TASKS 65536u
