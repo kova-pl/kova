@@ -2848,6 +2848,11 @@ add_test(NAME kova_bc01_package_conformance
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
+add_test(NAME kova_diagnostic_registry
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diagnostic_registry.py"
+            --compiler "${_keel_public_exe}")
+set_tests_properties(kova_diagnostic_registry PROPERTIES TIMEOUT 300)
+
 add_test(NAME kova_effect_report_cli
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
             "${_keel_public_exe}")
