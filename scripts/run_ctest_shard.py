@@ -25,6 +25,22 @@ def assign_shards(tests, count, jobs):
     return shards
 
 
+def macos_shards(tests, jobs):
+    # The build already ran the bridge ABI gate. Give the two self-links
+    # exclusive access to one runner and balance everything else by COST.
+    built = "kova_llvm_bridge_abi_tests"
+    exclusive = ["kova_cgu_codegen_tests", "kova_llvm_zero_ll_bootstrap"]
+    required = {built, *exclusive, "kova_coro_verifier_harness", "kova_coro_verifier_harness_2"}
+    names = [test["name"] for test in tests]
+    if len(set(names)) != len(names) or not required.issubset(names):
+        raise ValueError(f"duplicate CTests or missing macOS gates: {sorted(required.difference(names))}")
+    rest = [test for test in tests if test["name"] != built and test["name"] not in exclusive]
+    shards = assign_shards(rest, 2, jobs)
+    if any(len(set(shard) & required) != 1 for shard in shards):
+        raise ValueError("macOS verifier harnesses must run on separate shards")
+    return [exclusive, *shards]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", required=True)
@@ -37,7 +53,13 @@ def main():
 
     ctest = ["ctest", "--preset", args.preset]
     inventory = json.loads(subprocess.check_output([*ctest, "--show-only=json-v1"], text=True))
-    names = assign_shards(inventory["tests"], args.count, args.jobs)[args.shard - 1]
+    if args.preset == "macos-arm64-release":
+        if args.count != 3:
+            parser.error("macOS requires three shards")
+        shards = macos_shards(inventory["tests"], args.jobs)
+    else:
+        shards = assign_shards(inventory["tests"], args.count, args.jobs)
+    names = shards[args.shard - 1]
     if not names:
         parser.error("CTest inventory yielded an empty shard")
     pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
