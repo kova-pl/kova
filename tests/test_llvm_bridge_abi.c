@@ -6,6 +6,9 @@
 
 #include "llvm_bridge.h"
 
+#if defined(__APPLE__)
+#include <mach-o/loader.h>
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -404,7 +407,14 @@ static void test_native(const char *directory, const char *sdk)
     args[1] = "-syslibroot";
     args[2] = sdk;
     args[3] = "-lSystem";
-    link.argument_count = 4;
+    char stack_arg[4097] = "@";
+    make_path(stack_arg + 1, sizeof(stack_arg) - 1, directory, "stack size.rsp");
+    FILE *response = fopen(stack_arg + 1, "w");
+    CHECK(response != NULL);
+    CHECK(fputs("-stack_size 0x2000000\n", response) >= 0);
+    CHECK(fclose(response) == 0);
+    args[4] = stack_arg;
+    link.argument_count = 5;
 #elif defined(_WIN32)
     args[1] = "/entry:main";
     args[2] = "/subsystem:console";
@@ -426,7 +436,29 @@ static void test_native(const char *directory, const char *sdk)
 #endif
     (void)sdk;
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
-#ifdef _WIN32
+#if defined(__APPLE__)
+    CHECK(remove(stack_arg + 1) == 0);
+    FILE *image = fopen(output, "rb");
+    struct mach_header_64 header;
+    CHECK(image && fread(&header, sizeof(header), 1, image) == 1);
+    CHECK(header.magic == MH_MAGIC_64);
+    uint64_t stacksize = 0;
+    for (uint32_t i = 0; i < header.ncmds; ++i) {
+        struct load_command cmd;
+        CHECK(fread(&cmd, sizeof(cmd), 1, image) == 1);
+        CHECK(cmd.cmdsize >= sizeof(cmd));
+        if (cmd.cmd == LC_MAIN) {
+            struct entry_point_command entry;
+            CHECK(fseek(image, -(long)sizeof(cmd), SEEK_CUR) == 0);
+            CHECK(fread(&entry, sizeof(entry), 1, image) == 1);
+            stacksize = entry.stacksize;
+            break;
+        }
+        CHECK(fseek(image, cmd.cmdsize - sizeof(cmd), SEEK_CUR) == 0);
+    }
+    CHECK(fclose(image) == 0);
+    CHECK(stacksize == 33554432);
+#elif defined(_WIN32)
     test_coff_def_only(directory, output, object);
 #endif
     CHECK(remove(output) == 0);
