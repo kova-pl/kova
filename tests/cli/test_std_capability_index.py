@@ -101,8 +101,9 @@ class CapabilityIndexTests(unittest.TestCase):
         assert b"pub fn encode[T: JsonEncode](value: T) -> String" in compact
         assert b"pub " in kova.run("std", "bytes.bitpack", "--compact").stdout
         assert b"pub " in kova.run("std", "x.toml", "--compact").stdout
+        assert b"TarEntry" in kova.run("std", "x.archive.tar", "--compact").stdout
         for invalid in ("../std.json", "std.internal", "std.internal.rt", "std.sys", "std.contracts",
-                        "archive.tar", "x.archive.tar", "x.unknown"):
+                        "archive.tar", "x.archive.unknown", "x.unknown"):
             rejected = kova.run("std", invalid, "--compact", status=1)
             assert not rejected.stdout
             assert b"no offline signature slice" in rejected.stderr
