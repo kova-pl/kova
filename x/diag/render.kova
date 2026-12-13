@@ -63,19 +63,17 @@ impl SourceDiag {
     pub fn new(code: String, severity: Severity, message: String) -> SourceDiag {
         return SourceDiag {
             code: code, severity: severity, message: message,
-            labels: Vec[LabeledSpan].create(),
-            notes: Vec[String].create(),
-            help: Vec[String].create(),
+            labels: Vec[LabeledSpan].new(),
+            notes: Vec[String].new(),
+            help: Vec[String].new(),
         }
     }
 
     @doc(hidden)
     pub fn create(code: String, severity: Severity, message: String) -> SourceDiag { return SourceDiag.new(code, severity, message) }
 
-    pub fn destroy(self) -> void {
-        let labels = self.labels
-        let notes = self.notes
-        let help = self.help
+    pub fn destroy(move self) -> void {
+        let SourceDiag { labels: move labels, notes: move notes, help: move help, .. } = move self
         labels.destroy()
         notes.destroy()
         help.destroy()
@@ -88,9 +86,9 @@ impl SourceDiag {
     // Allocation failures trap.
     pub fn render(self, sources: []SourceFile, format: RenderFormat) -> String {
         return match format {
-            RenderFormat.Plain => render_text(self, sources, false),
-            RenderFormat.Ansi => render_text(self, sources, color_enabled()),
-            RenderFormat.Json => render_json(self, sources),
+            RenderFormat.Plain => self.render_text(sources, false),
+            RenderFormat.Ansi => self.render_text(sources, color_enabled()),
+            RenderFormat.Json => self.render_json(sources),
         }
     }
 }
@@ -276,37 +274,39 @@ impl TextOutput {
     }
 }
 
-fn render_text(diag: SourceDiag, sources: []SourceFile, color: bool) -> String {
-    let out = TextOutput.create()
-    defer { unsafe { keel_buf_free(out.buffer) } }
-    if color { out.color(diag.severity) }
-    out.write(severity_name(diag.severity))
-    if diag.code != "" {
-        out.write("[")
-        out.caller_text(diag.code)
-        out.write("]")
-    }
-    if color { out.reset_color() }
-    out.write(": ")
-    out.caller_text(diag.message)
-    out.write("\n")
-
-    let mut index = 0
-    while index < sources.len() {
-        render_file(out, sources[index], diag.labels, color)
-        index += 1
-    }
-    index = 0
-    while index < diag.labels.len() {
-        let label = diag.labels[index]
-        if source_by_id(sources, label.span.file_id).is_none() {
-            render_missing(out, label)
+impl SourceDiag {
+    fn render_text(self, sources: []SourceFile, color: bool) -> String {
+        let out = TextOutput.create()
+        defer { unsafe { keel_buf_free(out.buffer) } }
+        if color { out.color(self.severity) }
+        out.write(severity_name(self.severity))
+        if self.code != "" {
+            out.write("[")
+            out.caller_text(self.code)
+            out.write("]")
         }
-        index += 1
+        if color { out.reset_color() }
+        out.write(": ")
+        out.caller_text(self.message)
+        out.write("\n")
+
+        let mut index = 0
+        while index < sources.len() {
+            render_file(out, sources[index], self.labels.as_slice(), color)
+            index += 1
+        }
+        index = 0
+        while index < self.labels.len() {
+            let label = self.labels[index]
+            if source_by_id(sources, label.span.file_id).is_none() {
+                render_missing(out, label)
+            }
+            index += 1
+        }
+        render_text_list(out, "  = note: ", self.notes.as_slice())
+        render_text_list(out, "  = help: ", self.help.as_slice())
+        return out.finish()
     }
-    render_text_list(out, "  = note: ", diag.notes)
-    render_text_list(out, "  = help: ", diag.help)
-    return out.finish()
 }
 
 fn render_missing(out: TextOutput, label: LabeledSpan) -> void {
@@ -324,7 +324,7 @@ fn render_missing(out: TextOutput, label: LabeledSpan) -> void {
     out.write("\n")
 }
 
-fn render_text_list(out: TextOutput, prefix: String, items: Vec[String]) -> void {
+fn render_text_list(out: TextOutput, prefix: String, items: []String) -> void {
     let mut index = 0
     while index < items.len() {
         out.write(prefix)
@@ -344,7 +344,7 @@ fn decimal_width(mut number: i64) -> i64 {
     return digits
 }
 
-fn render_file(out: TextOutput, file: SourceFile, labels: Vec[LabeledSpan], color: bool) -> void {
+fn render_file(out: TextOutput, file: SourceFile, labels: []LabeledSpan, color: bool) -> void {
     let input = Scanner.create(file.text)
     let size = input.len()
     let mut first_offset = size
@@ -387,7 +387,7 @@ fn render_file(out: TextOutput, file: SourceFile, labels: Vec[LabeledSpan], colo
 
 fn render_labeled_line(
     out: TextOutput, input: Scanner, line: SourceLine, file_id: i64,
-    labels: Vec[LabeledSpan], gutter: i64, color: bool, skipped: bool,
+    labels: []LabeledSpan, gutter: i64, color: bool, skipped: bool,
 ) -> bool {
     let mut shown = false
     let mut index = 0
@@ -578,42 +578,44 @@ impl JsonOutput {
     }
 }
 
-fn render_json(diag: SourceDiag, sources: []SourceFile) -> String {
-    let mut out = JsonOutput { builder: JsonBuilder.create(), expected: 0, nonempty: 0 }
-    defer out.builder.close()
-    out.begin_object()
-    out.field_str("code", diag.code)
-    out.field_str("severity", severity_name(diag.severity))
-    out.field_str("message", diag.message)
-    out.begin_field_array("labels")
-    let mut index = 0
-    while index < diag.labels.len() {
-        let label = diag.labels[index]
+impl SourceDiag {
+    fn render_json(self, sources: []SourceFile) -> String {
+        let mut out = JsonOutput { builder: JsonBuilder.create(), expected: 0, nonempty: 0 }
+        defer out.builder.close()
         out.begin_object()
-        out.begin_field_object("span")
-        out.field_i64("file_id", label.span.file_id)
-        out.field_i64("start", label.span.start)
-        out.field_i64("end", label.span.end)
-        out.end_object()
-        out.field_str("label", label.label)
-        out.field_str("severity", severity_name(label.severity))
-        match source_by_id(sources, label.span.file_id) {
-            Some(file) => render_json_location(mut out, file, label.span),
-            None => out.field_null("location"),
+        out.field_str("code", self.code)
+        out.field_str("severity", severity_name(self.severity))
+        out.field_str("message", self.message)
+        out.begin_field_array("labels")
+        let mut index = 0
+        while index < self.labels.len() {
+            let label = self.labels[index]
+            out.begin_object()
+            out.begin_field_object("span")
+            out.field_i64("file_id", label.span.file_id)
+            out.field_i64("start", label.span.start)
+            out.field_i64("end", label.span.end)
+            out.end_object()
+            out.field_str("label", label.label)
+            out.field_str("severity", severity_name(label.severity))
+            match source_by_id(sources, label.span.file_id) {
+                Some(file) => render_json_location(mut out, file, label.span),
+                None => out.field_null("location"),
+            }
+            out.end_object()
+            index += 1
         }
+        out.end_array()
+        render_json_list(mut out, "notes", self.notes.as_slice())
+        render_json_list(mut out, "help", self.help.as_slice())
         out.end_object()
-        index += 1
+        let result = out.builder.finish()
+        require_output_size(result.len(), out.expected)
+        return result
     }
-    out.end_array()
-    render_json_list(mut out, "notes", diag.notes)
-    render_json_list(mut out, "help", diag.help)
-    out.end_object()
-    let result = out.builder.finish()
-    require_output_size(result.len(), out.expected)
-    return result
 }
 
-fn render_json_list(mut out: JsonOutput, key: String, items: Vec[String]) -> void {
+fn render_json_list(mut out: JsonOutput, key: String, items: []String) -> void {
     out.begin_field_array(key)
     let mut index = 0
     while index < items.len() {
