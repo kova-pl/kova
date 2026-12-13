@@ -371,7 +371,10 @@ fn release(id: i64) { log_id(id) }
 fn dispose[T](move value: T, id: i64) { drop(move value); release(id) }
 impl[T] Drop for Box[T] { fn drop(move self) { let id = self.id; dispose[T](move self.secret, id) } }
 pub fn make() -> Box[i64] { return Box[i64] { secret: 7, id: 42 } }
-""", "import provider.{make}\nfn main() { let b = make() }", "42\n")
+""", """import provider.{make}
+fn dispose[T](move value: T, id: i64) { assert(false) }
+fn main() { let b = make() }
+""", "42\n")
 
     def test_inferred_metadata_guarantees(self):
         provider = """
