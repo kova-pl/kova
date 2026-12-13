@@ -30,6 +30,7 @@ fn zip_method_code(method: ZipMethod) -> i64 {
     }
 }
 
+@unique
 pub struct ZipArchiveEntry {
     pub path: String,
     pub data: Bytes,
@@ -37,9 +38,9 @@ pub struct ZipArchiveEntry {
     pub crc32: u32,
 }
 
-impl ZipArchiveEntry {
-    pub fn destroy(move self) -> void {
-        self.data.destroy()
+impl Drop for ZipArchiveEntry {
+    fn drop(move self) -> void {
+        self.data.drop()
     }
 }
 
@@ -58,6 +59,7 @@ fn zip_check_u32(value: i64) -> Result[void, CompressErr] {
     return Ok(void)
 }
 
+@unique
 pub struct ZipWriter {
     out: Bytes,
     records: Vec[ZipWrittenRecord],
@@ -92,7 +94,7 @@ impl ZipWriter {
         zip_check_u32(local_offset)?
         zip_check_u32(uncomp_size)?
         let mut payload = buf_new_cap(data.len() / 2 + 32)?
-        defer payload.destroy()
+        defer payload.drop()
 
         let mcode = zip_method_code(method)
         if mcode == 0 {
@@ -138,11 +140,11 @@ impl ZipWriter {
     pub fn finish(move self) -> Result[Bytes, CompressErr] {
         let mut writer = move self
         writer.finish_into() catch err {
-            writer.destroy()
+            writer.drop()
             return Err(err)
         }
         let ZipWriter { out: move out, records: move records, .. } = move writer
-        records.destroy()
+        records.drop()
         return Ok(out)
     }
 
@@ -194,11 +196,13 @@ impl ZipWriter {
 
         return Ok(void)
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for ZipWriter {
+    fn drop(move self) -> void {
         let ZipWriter { out: move out, records: move records, .. } = move self
-        records.destroy()
-        out.destroy()
+        records.drop()
+        out.drop()
     }
 }
 
@@ -277,6 +281,7 @@ fn zip_parse_zip64_extra(
     return Ok((uncomp_size, comp_size, local_offset))
 }
 
+@unique
 pub struct ZipReader {
     archive: []u8,
     entries: Vec[ZipCentralMeta],
@@ -309,15 +314,15 @@ impl ZipReader {
         let mut idx = 0
         while idx < total_entries {
             if cd_end - pos < 46 {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Malformed)
             }
             let sig = buf_read_le(archive, pos, 4) catch err {
-                metas.destroy()
+                metas.drop()
                 return Err(err)
             }
             if sig != ZIP_CENTRAL_SIG {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Malformed)
             }
             let ver_made = u64_to_i64(buf_read_le(archive, pos + 4, 2)?)
@@ -334,19 +339,19 @@ impl ZipReader {
 
             let var_total = name_len + extra_len + comment_len
             if var_total > cd_end - (pos + 46) {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Malformed)
             }
             // Reject encrypted entries (bit 0)
             if (flags & 1) != 0 {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Unsupported)
             }
             // Reject Unix symlinks (`S_IFMT == 0o120000 == 0xa000` in upper 16 bits when host_os == 3 Unix)
             if (ver_made >> 8) == 3 {
                 let unix_mode = (u64_to_i64(ext_attr) >> 16) & 0xf000
                 if unix_mode == 0xa000 {
-                    metas.destroy()
+                    metas.drop()
                     return Err(CompressErr.UnsafePath)
                 }
             }
@@ -359,7 +364,7 @@ impl ZipReader {
                     comp_size,
                     local_offset,
                 ) catch err {
-                    metas.destroy()
+                    metas.drop()
                     return Err(err)
                 }
                 let (u64_sz, c64_sz, off64) = z64
@@ -371,7 +376,7 @@ impl ZipReader {
             let is_dir = name_len > 0 && u8_to_i64(archive[name_start + name_len - 1]) == 47
             // Validate path safety immediately at open time!
             let _safe = validate_safe_archive_path_range(archive, name_start, name_start + name_len, is_dir) catch err {
-                metas.destroy()
+                metas.drop()
                 return Err(err)
             }
 
@@ -391,7 +396,7 @@ impl ZipReader {
             idx += 1
         }
         if pos != cd_end {
-            metas.destroy()
+            metas.drop()
             return Err(CompressErr.Malformed)
         }
 
@@ -399,36 +404,36 @@ impl ZipReader {
         // Verify every local header span `[local_offset, local_end)` lies strictly before `cd_offset`
         // AND no two Central Directory entries alias/overlap the same compressed byte range!
         let mut spans_start = Vec[i64].try_with_capacity(total_entries) catch {
-            metas.destroy()
+            metas.drop()
             return Err(CompressErr.QuotaExceeded)
         }
-        defer spans_start.destroy()
+        defer spans_start.drop()
         let mut spans_end = Vec[i64].try_with_capacity(total_entries) catch {
-            metas.destroy()
+            metas.drop()
             return Err(CompressErr.QuotaExceeded)
         }
-        defer spans_end.destroy()
+        defer spans_end.drop()
 
         let mut i = 0
         while i < total_entries {
             let m = metas[i]
             if m.local_offset < 0 || cd_offset - m.local_offset < 30 {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Malformed)
             }
             let lsig = buf_read_le(archive, m.local_offset, 4) catch err {
-                metas.destroy()
+                metas.drop()
                 return Err(err)
             }
             if lsig != ZIP_LOCAL_SIG {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Malformed)
             }
             let lname_len = u64_to_i64(buf_read_le(archive, m.local_offset + 26, 2)?)
             let lextra_len = u64_to_i64(buf_read_le(archive, m.local_offset + 28, 2)?)
             let data_start = m.local_offset + 30 + lname_len + lextra_len
             if m.comp_size < 0 || data_start > cd_offset || m.comp_size > cd_offset - data_start {
-                metas.destroy()
+                metas.drop()
                 return Err(CompressErr.Malformed)
             }
             let span_end = data_start + m.comp_size
@@ -438,7 +443,7 @@ impl ZipReader {
                 let s0 = spans_start[j]
                 let e0 = spans_end[j]
                 if m.local_offset < e0 && span_end > s0 {
-                    metas.destroy()
+                    metas.drop()
                     return Err(CompressErr.QuotaExceeded)
                 }
                 j += 1
@@ -504,21 +509,21 @@ impl ZipReader {
                 } else if entry_meta.method_code == 93 {
                     ZipMethod.Zstd
                 } else {
-                    out.destroy()
+                    out.drop()
                     return Err(CompressErr.Unsupported)
                 }
 
                 if entry_meta.method_code == 0 {
                     if entry_meta.comp_size != entry_meta.uncomp_size {
-                        out.destroy()
+                        out.drop()
                         return Err(CompressErr.Malformed)
                     }
                     entry_limits.check_output_step(entry_meta.comp_size, 0, entry_meta.uncomp_size) catch err {
-                        out.destroy()
+                        out.drop()
                         return Err(err)
                     }
                     buf_append_range(mut out, self.archive, data_start, entry_meta.comp_size) catch err {
-                        out.destroy()
+                        out.drop()
                         return Err(err)
                     }
                 } else if entry_meta.method_code == 8 {
@@ -530,27 +535,27 @@ impl ZipReader {
                         32768,
                         entry_limits,
                     ) catch err {
-                        out.destroy()
+                        out.drop()
                         return Err(err)
                     }
                     if after != data_end {
-                        out.destroy()
+                        out.drop()
                         return Err(CompressErr.Malformed)
                     }
                 } else {
                     zstd_decompress_into(mut out, self.archive, data_start, data_end, entry_limits) catch err {
-                        out.destroy()
+                        out.drop()
                         return Err(err)
                     }
                 }
 
                 if out.len() != entry_meta.uncomp_size {
-                    out.destroy()
+                    out.drop()
                     return Err(CompressErr.Malformed)
                 }
                 let actual_crc = crc32_ieee_bytes(out.as_slice(), 0, out.len())
                 if actual_crc != entry_meta.crc {
-                    out.destroy()
+                    out.drop()
                     return Err(CompressErr.ChecksumMismatch)
                 }
                 self.bytes_unpacked += out.len()
@@ -564,9 +569,11 @@ impl ZipReader {
         }
         return Ok(None)
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.entries.destroy()
+impl Drop for ZipReader {
+    fn drop(move self) -> void {
+        self.entries.drop()
     }
 }
 
@@ -576,14 +583,14 @@ pub fn zip_unpack_all_bytes(
 ) -> Result[Vec[ZipArchiveEntry], CompressErr] {
     let mut reader = ZipReader.open(archive, limits)?
     let mut out = Vec[ZipArchiveEntry].try_with_capacity(reader.entry_count()) catch {
-        reader.destroy()
+        reader.drop()
         return Err(CompressErr.QuotaExceeded)
     }
     while true {
         let step = reader.next_entry(limits) catch err {
-            reader.destroy()
-            while let Some(move e) = out.pop() { e.destroy() }
-            out.destroy()
+            reader.drop()
+            while let Some(move e) = out.pop() { e.drop() }
+            out.drop()
             return Err(err)
         }
         match move step {
@@ -591,7 +598,7 @@ pub fn zip_unpack_all_bytes(
             None => { break },
         }
     }
-    reader.destroy()
+    reader.drop()
     return Ok(out)
 }
 
@@ -621,7 +628,7 @@ fn zip_writer_finish_record_limit_test() -> void {
     }
     match writer.finish() {
         Err(CompressErr.Unsupported) => {},
-        Ok(move out) => { out.destroy(); assert_eq(0, 1) },
+        Ok(move out) => { out.drop(); assert_eq(0, 1) },
         _ => { assert_eq(0, 1) },
     }
 }

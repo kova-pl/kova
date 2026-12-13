@@ -29,6 +29,7 @@ pub enum LogErr {
     PayloadTooLarge,
 }
 
+@unique
 pub struct LogRecord {
     pub level: LogLevel,
     pub target: String,
@@ -64,7 +65,7 @@ impl LogRecord {
             message: move message, fields: move fields,
             overlay: move previous, max_frame_bytes: max_frame_bytes,
         } = move self
-        previous.destroy()
+        previous.drop()
         return LogRecord {
             level: level,
             target: move target,
@@ -74,13 +75,6 @@ impl LogRecord {
             overlay: move overlay,
             max_frame_bytes: max_frame_bytes,
         }
-    }
-
-    /// Release both owned sets after the last layout borrow.
-    pub fn destroy(move self) -> void {
-        let LogRecord { fields: move fields, overlay: move overlay, .. } = move self
-        fields.destroy()
-        overlay.destroy()
     }
 
     pub fn field_count(self) -> i64 {
@@ -99,6 +93,15 @@ impl LogRecord {
             return self.fields.entry_at(position)
         }
         return self.overlay.entry_at(position - explicit)
+    }
+}
+
+impl Drop for LogRecord {
+    /// Release both owned sets after the last layout borrow.
+    fn drop(move self) -> void {
+        let LogRecord { fields: move fields, overlay: move overlay, .. } = move self
+        fields.drop()
+        overlay.drop()
     }
 }
 
@@ -133,7 +136,7 @@ impl BufferSink {
         let buffer = Bytes.try_with_capacity(256) catch { return Err(LogSinkErr.OutOfMemory) }
         let address = __alloc_state(sizeof[Bytes]())
         if address == 0 {
-            buffer.destroy()
+            buffer.drop()
             return Err(LogSinkErr.OutOfMemory)
         }
         let sink = BufferSink { address: address }
@@ -179,7 +182,7 @@ impl BufferSink {
     pub fn destroy(move self) -> void {
         let storage = self.pointer()
         let buffer = unsafe { *storage }
-        buffer.destroy()
+        buffer.drop()
         __free_state(self.address)
     }
 }
@@ -272,12 +275,12 @@ impl QueueState {
         let tail = (self.head + self.count) % capacity
         let previous = self.slots.replace(tail, Some(move owned)) catch rejected {
             match rejected.value {
-                Some(move value) => value.destroy(),
+                Some(move value) => value.drop(),
                 None => {},
             }
             return Err(LogSinkErr.OutOfMemory)
         }
-        if let Some(move old) = previous { old.destroy() }
+        if let Some(move old) = previous { old.drop() }
         self.count += 1
         return Ok(void)
     }
@@ -330,18 +333,18 @@ impl QueuedStreamSink {
     /// Writes one admitted frame and returns false if the queue was empty.
     pub fn drain_one(self) -> Result[bool, LogSinkErr] {
         let Some(move frame) = self.take() else { return Ok(false) }
-        defer frame.destroy()
+        defer frame.drop()
         try self.writer(frame as Bytes)
         return Ok(true)
     }
 
     pub fn destroy(move self) -> void {
         while let Some(move frame) = self.take() {
-            frame.destroy()
+            frame.drop()
         }
         let state = self.state()
         let QueueState { slots: move slots, .. } = unsafe { *state }
-        slots.destroy()
+        slots.drop()
         __free_state(self.address)
         self.gate.destroy()
     }
@@ -398,7 +401,7 @@ impl ReservedStreamSlot {
         let pending = self.pending()
         let PendingFrame { frame: move frame, finished: finished } = unsafe { *pending }
         if !finished { self.queue.cancel_reservation() }
-        if let Some(move bytes) = frame { bytes.destroy() }
+        if let Some(move bytes) = frame { bytes.drop() }
         __free_state(self.address)
     }
 
@@ -438,7 +441,7 @@ impl LogSink for ReservedStreamSlot {
         if frame.len() > self.queue.max_frame_bytes { return Err(LogSinkErr.FrameTooLarge) }
         let mut owned = Bytes.try_with_capacity(frame.len()) catch { return Err(LogSinkErr.OutOfMemory) }
         owned.append(frame.as_slice()) catch {
-            owned.destroy()
+            owned.drop()
             return Err(LogSinkErr.OutOfMemory)
         }
         unsafe { *pending = PendingFrame { frame: Some(move owned), finished: false } }
@@ -517,7 +520,7 @@ enum LogFormat {
 
 fn write_layout(mut record: LogRecord, sink: dyn LogSink, format: LogFormat) -> Result[void, LogErr] {
     let mut buffer = try FrameBuffer.new(256, record.frame_budget())
-    defer buffer.bytes.destroy()
+    defer buffer.bytes.drop()
     let encoded = match format {
         LogFormat.Json => write_json_record(mut buffer, mut record),
         LogFormat.Human => write_human_record(mut buffer, mut record),
@@ -849,7 +852,7 @@ fn write_binary_payload(mut payload: FrameBuffer, mut record: LogRecord) -> Resu
 fn write_binary_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
     try buffer.require(12)
     let mut payload = try FrameBuffer.new(128, buffer.limit - 12)
-    defer payload.bytes.destroy()
+    defer payload.bytes.drop()
     try write_binary_payload(mut payload, mut record)
     let payload_len = payload.bytes.len()
     if payload_len > 4294967295 {

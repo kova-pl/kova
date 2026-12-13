@@ -162,6 +162,7 @@ fn brotli_read_wbits(mut r: DeflateBitReader) -> Result[(DeflateBitReader, i64),
     return Ok((r, 8 + m))
 }
 
+@unique
 struct BrotliPrefixTree {
     simple_mode: i64,
     s0: i64,
@@ -181,10 +182,6 @@ impl BrotliPrefixTree {
             s3: 0,
             huff: DeflateHuffmanTree.new()?,
         })
-    }
-
-    fn destroy(move self) -> void {
-        self.huff.destroy()
     }
 
     fn decode(self, mut r: DeflateBitReader) -> Result[(DeflateBitReader, i64), CompressErr] {
@@ -231,6 +228,12 @@ impl BrotliPrefixTree {
     }
 }
 
+impl Drop for BrotliPrefixTree {
+    fn drop(move self) -> void {
+        self.huff.drop()
+    }
+}
+
 fn brotli_ensure_table_cap(mut tree: DeflateHuffmanTree, alphabet_size: i64) -> Result[void, CompressErr] {
     let needed = 16 + alphabet_size
     while tree.table.len() < needed {
@@ -246,7 +249,7 @@ fn brotli_read_prefix_tree(
     let mut tree = BrotliPrefixTree.new()?
     brotli_ensure_table_cap(mut tree.huff, alphabet_size)?
     let mut lengths = vec_i64_zeros(alphabet_size)?
-    defer lengths.destroy()
+    defer lengths.drop()
 
     let hskip = r.take(2)?
     if hskip == 1 {
@@ -254,21 +257,21 @@ fn brotli_read_prefix_tree(
         let nsym = (r.take(2)?) + 1
         let abits = brotli_alphabet_bits(alphabet_size)
         let mut syms = vec_i64_zeros(4)?
-        defer syms.destroy()
+        defer syms.drop()
         let mut i = 0
         while i < nsym {
             let s = r.take(abits) catch err {
-                tree.destroy()
+                tree.drop()
                 return Err(err)
             }
             if s >= alphabet_size {
-                tree.destroy()
+                tree.drop()
                 return Err(CompressErr.Malformed)
             }
             let mut dup = 0
             while dup < i {
                 if syms[dup] == s {
-                    tree.destroy()
+                    tree.drop()
                     return Err(CompressErr.Malformed)
                 }
                 dup += 1
@@ -279,7 +282,7 @@ fn brotli_read_prefix_tree(
         let mut mode = nsym
         if nsym == 4 {
             let tree_sel = r.take(1) catch err {
-                tree.destroy()
+                tree.drop()
                 return Err(err)
             }
             mode = if tree_sel == 0 { 4 } else { 5 }
@@ -294,14 +297,14 @@ fn brotli_read_prefix_tree(
 
     // Complex prefix code (RFC 7932 §3.5)
     let mut clens = vec_i64_zeros(18)?
-    defer clens.destroy()
+    defer clens.drop()
     let mut space = 32
     let mut num_codes = 0
     let mut idx = hskip
     while idx < 18 && space > 0 {
         let code_idx = brotli_clen_order(idx)
         let low2 = r.take(2) catch err {
-            tree.destroy()
+            tree.drop()
             return Err(err)
         }
         let mut v = 0
@@ -313,14 +316,14 @@ fn brotli_read_prefix_tree(
             v = 3
         } else {
             let b2 = r.take(1) catch err {
-                tree.destroy()
+                tree.drop()
                 return Err(err)
             }
             if b2 == 0 {
                 v = 2
             } else {
                 let b3 = r.take(1) catch err {
-                    tree.destroy()
+                    tree.drop()
                     return Err(err)
                 }
                 v = if b3 == 0 { 1 } else { 5 }
@@ -334,12 +337,12 @@ fn brotli_read_prefix_tree(
         idx += 1
     }
     if space != 0 || num_codes == 0 {
-        tree.destroy()
+        tree.drop()
         return Err(CompressErr.Malformed)
     }
 
     let mut cl_tree = DeflateHuffmanTree.new()?
-    defer cl_tree.destroy()
+    defer cl_tree.drop()
     if num_codes == 1 {
         let mut single_cl = 0
         let mut ci = 0
@@ -352,7 +355,7 @@ fn brotli_read_prefix_tree(
         clens[single_cl] = 1
     }
     cl_tree.build(mut clens, 0, 18, true) catch err {
-        tree.destroy()
+        tree.drop()
         return Err(err)
     }
 
@@ -373,7 +376,7 @@ fn brotli_read_prefix_tree(
             }
         } else {
             let (r2, decoded_cl) = cl_tree.decode_symbol(r) catch err {
-                tree.destroy()
+                tree.drop()
                 return Err(err)
             }
             r = r2
@@ -399,13 +402,13 @@ fn brotli_read_prefix_tree(
                 repeat = (repeat - 2) << extra_bits
             }
             let add = r.take(extra_bits) catch err {
-                tree.destroy()
+                tree.drop()
                 return Err(err)
             }
             repeat += add + 3
             let delta = repeat - old_repeat
             if sym + delta > alphabet_size {
-                tree.destroy()
+                tree.drop()
                 return Err(CompressErr.Malformed)
             }
             let mut k = 0
@@ -420,11 +423,11 @@ fn brotli_read_prefix_tree(
         }
     }
     if sym_space != 0 {
-        tree.destroy()
+        tree.drop()
         return Err(CompressErr.Malformed)
     }
     tree.huff.build(mut lengths, 0, alphabet_size, true) catch err {
-        tree.destroy()
+        tree.drop()
         return Err(err)
     }
     return Ok((r, move tree))
@@ -527,7 +530,7 @@ pub fn brotli_decompress_into(
     limits.check_window(max_win)?
 
     let mut ring = Vec[i64].try_with_capacity(4) catch { return Err(CompressErr.QuotaExceeded) }
-    defer ring.destroy()
+    defer ring.drop()
     ring.push(4)
     ring.push(11)
     ring.push(15)
@@ -618,12 +621,12 @@ pub fn brotli_decompress_into(
                 }
 
                 let (rt1, move lit_tree) = brotli_read_prefix_tree(r, 256)?
-                defer lit_tree.destroy()
+                defer lit_tree.drop()
                 let (rt2, move cmd_tree) = brotli_read_prefix_tree(rt1, 704)?
-                defer cmd_tree.destroy()
+                defer cmd_tree.drop()
                 let dist_alpha = 16 + ndirect + (48 << npostfix)
                 let (rt3, move dist_tree) = brotli_read_prefix_tree(rt2, dist_alpha)?
-                defer dist_tree.destroy()
+                defer dist_tree.drop()
                 r = rt3
 
                 let meta_start_out = out.len()
@@ -687,7 +690,7 @@ pub fn brotli_decompress_into(
 pub fn brotli_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(64)?
     brotli_decompress_into(mut out, input, 0, input.len(), limits) catch err {
-        out.destroy()
+        out.drop()
         return Err(err)
     }
     return Ok(out)
@@ -724,7 +727,7 @@ fn brotli_build_canonical_codes(
     mut bw: DeflateBitWriter,
 ) -> Result[DeflateBitWriter, CompressErr] {
     let mut active = Vec[i64].new()
-    defer active.destroy()
+    defer active.drop()
     let mut s = 0
     while s < alphabet_size {
         codes_out[s] = 0
@@ -821,7 +824,7 @@ fn brotli_build_canonical_codes(
 
     // Compute canonical MSB codes in symbol order `0 .. alphabet_size - 1`
     let mut bl_count = vec_i64_zeros(16)?
-    defer bl_count.destroy()
+    defer bl_count.drop()
     s = 0
     while s < alphabet_size {
         let l = lens_out[s]
@@ -831,7 +834,7 @@ fn brotli_build_canonical_codes(
         s += 1
     }
     let mut next_code = vec_i64_zeros(16)?
-    defer next_code.destroy()
+    defer next_code.drop()
     let mut code_acc = 0
     let mut bits = 1
     while bits < 16 {
@@ -870,7 +873,7 @@ fn brotli_build_canonical_codes(
     // Case C (`!has_zero && has_short`): 2 meta-symbols `{p-1: len 1, p: len 1}` -> Kraft `16 + 16 == 32`!
     // Case D (`!has_zero && !has_short`): 1 meta-symbol `{p: len 5}`? No: single non-zero meta-symbol in RFC 7932 needs `space == 0`, wait: max meta-len is `5` (`32 >> 5 = 1`, wait: `1` bit gives `32 >> 1 = 16`, so 2 meta-symbols `{0: len 1, p: len 1}` ALWAYS sum to `16 + 16 = 32` even if `0` isn't emitted before `sym_space` hits 0!).
     let mut meta_len = vec_i64_zeros(18)?
-    defer meta_len.destroy()
+    defer meta_len.drop()
     if has_short && has_zero {
         meta_len[0] = 1
         meta_len[p - 1] = 2
@@ -939,16 +942,16 @@ fn brotli_try_encode_compressed_chunk(
         return Ok(false)
     }
     let mut hash_tab = vec_i64_zeros(4096)?
-    defer hash_tab.destroy()
+    defer hash_tab.drop()
 
     let mut cmd_ins_start = Vec[i64].new()
-    defer cmd_ins_start.destroy()
+    defer cmd_ins_start.drop()
     let mut cmd_ins_len = Vec[i64].new()
-    defer cmd_ins_len.destroy()
+    defer cmd_ins_len.drop()
     let mut cmd_cpy_len = Vec[i64].new()
-    defer cmd_cpy_len.destroy()
+    defer cmd_cpy_len.drop()
     let mut cmd_dist = Vec[i64].new()
-    defer cmd_dist.destroy()
+    defer cmd_dist.drop()
 
     let mut anchor = start
     let mut pos = start
@@ -990,17 +993,17 @@ fn brotli_try_encode_compressed_chunk(
     }
 
     let mut lit_freqs = vec_i64_zeros(256)?
-    defer lit_freqs.destroy()
+    defer lit_freqs.drop()
     let mut cmd_freqs = vec_i64_zeros(704)?
-    defer cmd_freqs.destroy()
+    defer cmd_freqs.drop()
     let mut dist_freqs = vec_i64_zeros(64)?
-    defer dist_freqs.destroy()
+    defer dist_freqs.drop()
 
     let ncmds = cmd_ins_len.len()
     let mut cmd_syms = Vec[i64].try_with_capacity(ncmds) catch { return Err(CompressErr.QuotaExceeded) }
-    defer cmd_syms.destroy()
+    defer cmd_syms.drop()
     let mut dist_syms = Vec[i64].try_with_capacity(ncmds) catch { return Err(CompressErr.QuotaExceeded) }
-    defer dist_syms.destroy()
+    defer dist_syms.drop()
 
     let mut last_dist = 4
     let mut i = 0
@@ -1039,17 +1042,17 @@ fn brotli_try_encode_compressed_chunk(
     }
 
     let mut lit_codes = vec_i64_zeros(256)?
-    defer lit_codes.destroy()
+    defer lit_codes.drop()
     let mut lit_lens = vec_i64_zeros(256)?
-    defer lit_lens.destroy()
+    defer lit_lens.drop()
     let mut cmd_codes = vec_i64_zeros(704)?
-    defer cmd_codes.destroy()
+    defer cmd_codes.drop()
     let mut cmd_lens = vec_i64_zeros(704)?
-    defer cmd_lens.destroy()
+    defer cmd_lens.drop()
     let mut dist_codes = vec_i64_zeros(64)?
-    defer dist_codes.destroy()
+    defer dist_codes.drop()
     let mut dist_lens = vec_i64_zeros(64)?
-    defer dist_lens.destroy()
+    defer dist_lens.drop()
 
     let mut bw = DeflateBitWriter.create()
     // Note: stream-level WBITS=16 bit `0` is written by caller on first block!
@@ -1138,7 +1141,7 @@ pub fn brotli_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -
     }
     if total <= 65536 {
         let mut compressed_try = buf_new_cap(total / 2 + 32)?
-        defer compressed_try.destroy()
+        defer compressed_try.drop()
         let ok = brotli_try_encode_compressed_chunk(mut compressed_try, input, start, end, true)?
         if ok {
             return buf_append_range(mut out, compressed_try.as_slice(), 0, compressed_try.len())
@@ -1169,12 +1172,13 @@ pub fn brotli_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -
 pub fn brotli_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(input.len() / 2 + 16)?
     brotli_compress_into(mut out, input, 0, input.len()) catch err {
-        out.destroy()
+        out.drop()
         return Err(err)
     }
     return Ok(out)
 }
 
+@unique
 pub struct BrotliCompressor {
     buffer: Bytes,
     finished: bool,
@@ -1184,9 +1188,11 @@ impl BrotliCompressor {
     pub fn new() -> Result[BrotliCompressor, CompressErr] {
         return Ok(BrotliCompressor { buffer: buf_new_cap(256)?, finished: false })
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.buffer.destroy()
+impl Drop for BrotliCompressor {
+    fn drop(move self) -> void {
+        self.buffer.drop()
     }
 }
 

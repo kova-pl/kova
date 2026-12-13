@@ -86,6 +86,7 @@ fn empty_posix_spec() -> PosixSpec {
     }
 }
 
+@unique
 pub struct Zone {
     pub name: String,
     transitions: Vec[Transition],
@@ -106,6 +107,7 @@ pub struct ZoneLink {
 }
 
 @experimental(reason: "Time zone database interfaces may change")
+@unique
 pub struct Tzdb {
     pub version: String,
     pub tzdb_version: String,
@@ -319,12 +321,12 @@ fn parse_tzif_block(data: ByteString, block_start: i64, header: TzifHeader,
 ) -> Result[ParsedTzif, TzdbErr] {
     let mut types = Vec[OffsetInfo].try_with_capacity(header.typecnt) catch { return Err(TzdbErr.OutOfMemory) }
     let mut transitions = Vec[Transition].try_with_capacity(header.timecnt) catch {
-        types.destroy()
+        types.drop()
         return Err(TzdbErr.OutOfMemory)
     }
     read_tzif_block(data, block_start, header, wide, mut types, mut transitions) catch error {
-        types.destroy()
-        transitions.destroy()
+        types.drop()
+        transitions.drop()
         return Err(error)
     }
     return Ok(ParsedTzif { transitions: move transitions, types: move types, footer: "" })
@@ -391,7 +393,7 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
 
     let leap_start = cursor
     let mut leaps = Vec[LeapRecord].try_with_capacity(header.leapcnt) catch { return Err(TzdbErr.OutOfMemory) }
-    defer leaps.destroy()
+    defer leaps.drop()
     index = 0
     previous = 0
     first = true
@@ -927,7 +929,7 @@ fn posix_transitions(spec: PosixSpec, year: i64) -> Result[Vec[PosixTransition],
     let mut delta = -1
     while delta <= 1 {
         append_posix_year(spec, year + delta, mut output) catch error {
-            output.destroy()
+            output.drop()
             return Err(error)
         }
         delta += 1
@@ -968,7 +970,7 @@ fn posix_offset_at(spec: PosixSpec, unix_secs: i64) -> Result[OffsetInfo, TzdbEr
     }
     let year = civil_year_from_unix_secs(unix_secs)
     let transitions = posix_transitions(spec, year)?
-    defer transitions.destroy()
+    defer transitions.drop()
     let mut is_dst = false
     let mut index = 0
     while index < transitions.len() {
@@ -1018,8 +1020,8 @@ pub fn parse_zone(name: String, data: ByteString) -> Result[Zone, TzdbErr] {
         footer: footer,
     } = move parsed
     let posix = parse_posix_spec(footer) catch error {
-        transitions.destroy()
-        types.destroy()
+        transitions.drop()
+        types.drop()
         return Err(error)
     }
     return Ok(Zone {
@@ -1140,7 +1142,7 @@ const FROZEN_V1_MODEL_DOMAIN: String = "kov" + "ar.tzdb.model.v1"
 fn digest_material(data: []u8) -> Result[String, TzdbErr] {
     let Some(size) = data.len().checked_mul(2) else { return Err(TzdbErr.OutOfMemory) }
     let mut hex = Bytes.try_with_capacity(size) catch { return Err(TzdbErr.OutOfMemory) }
-    defer hex.destroy()
+    defer hex.drop()
     let digits = "0123456789abcdef"
     for byte in data {
         let value = builtin.to[i64](byte)
@@ -1157,7 +1159,7 @@ fn digest_material(data: []u8) -> Result[String, TzdbErr] {
 
 fn source_digest(version: String, sorted: []TzifInput) -> Result[String, TzdbErr] {
     let mut material = Bytes.try_with_capacity(4096) catch { return Err(TzdbErr.OutOfMemory) }
-    defer material.destroy()
+    defer material.drop()
     material.append_str(FROZEN_V1_SOURCE_DOMAIN) catch { return Err(TzdbErr.OutOfMemory) }
     digest_push_string(mut material, version)?
     digest_push_i64(mut material, sorted.len())?
@@ -1175,7 +1177,7 @@ fn source_digest(version: String, sorted: []TzifInput) -> Result[String, TzdbErr
 fn model_digest(version: String, zones: []Zone, aliases: []String, mut targets: Vec[String],
 ) -> Result[String, TzdbErr] {
     let mut material = Bytes.try_with_capacity(8192) catch { return Err(TzdbErr.OutOfMemory) }
-    defer material.destroy()
+    defer material.drop()
     material.append_str(FROZEN_V1_MODEL_DOMAIN) catch { return Err(TzdbErr.OutOfMemory) }
     digest_push_string(mut material, version)?
     digest_push_i64(mut material, zones.len())?
@@ -1237,8 +1239,8 @@ fn link_target_owned(mut links: HashMap[String, String], alias: String) -> Optio
 
 fn destroy_zone_storage(move zones: Vec[Zone]) -> void {
     let mut owned = move zones
-    while let Some(move zone) = owned.pop() { zone.destroy() }
-    owned.destroy()
+    while let Some(move zone) = owned.pop() { zone.drop() }
+    owned.drop()
 }
 
 /// A read-only view of a zone, valid until its database is destroyed.
@@ -1257,12 +1259,6 @@ fn zone_view(slot: []Zone) -> ZoneView {
 }
 
 impl Zone {
-    pub fn destroy(move self) -> void {
-        let Zone { transitions: move transitions, types: move types,..} = move self
-        transitions.destroy()
-        types.destroy()
-    }
-
     pub fn transition_count(self) -> i64 { return self.transitions.len() }
     pub fn type_count(self) -> i64 { return self.types.len() }
     pub fn transition_at(
@@ -1278,6 +1274,14 @@ impl Zone {
     ) -> Option[OffsetInfo] {
         if index < 0 || index >= self.types.len() { return None }
         return Some(self.types[index])
+    }
+}
+
+impl Drop for Zone {
+    fn drop(move self) -> void {
+        let Zone { transitions: move transitions, types: move types,..} = move self
+        transitions.drop()
+        types.drop()
     }
 }
 
@@ -1314,14 +1318,14 @@ pub fn compile_tzdb(tzdb_version: String, mut inputs: Vec[TzifInput],
     }
 
     let mut sorted = Vec[TzifInput].try_with_capacity(inputs.len()) catch { return Err(TzdbErr.OutOfMemory) }
-    defer sorted.destroy()
+    defer sorted.drop()
     for input in inputs.as_slice() {
         sorted.try_push(input) catch { return Err(TzdbErr.OutOfMemory) }
     }
     sorted.sort_by_no_suspend(less_tzif_input)
     let zones = Vec[Zone].try_with_capacity(inputs.len()) catch { return Err(TzdbErr.OutOfMemory) }
     let aliases = Vec[String].try_with_capacity(links_input.len()) catch {
-        zones.destroy()
+        zones.drop()
         return Err(TzdbErr.OutOfMemory)
     }
     let mut db = Tzdb {
@@ -1335,7 +1339,7 @@ pub fn compile_tzdb(tzdb_version: String, mut inputs: Vec[TzifInput],
     match built {
         Ok(_) => {},
         Err(error) => {
-            db.destroy()
+            db.drop()
             return Err(error)
         },
     }
@@ -1356,7 +1360,7 @@ fn build_tzdb(
         let _ = db.by_name.insert(input.zone, entry_index)
         let zone = parse_zone(input.zone, input.data)?
         db.zones.try_push(move zone) catch rejected {
-            rejected.value.destroy()
+            rejected.value.drop()
             return Err(TzdbErr.OutOfMemory)
         }
         index += 1
@@ -1408,7 +1412,7 @@ fn build_tzdb(
         source_digest(db.version, inputs.as_slice())?
     }
     let mut link_targets = Vec[String].try_with_capacity(db.link_aliases.len()) catch { return Err(TzdbErr.OutOfMemory) }
-    defer link_targets.destroy()
+    defer link_targets.drop()
     index = 0
     while index < db.link_aliases.len() {
         let alias = db.link_aliases[index]
@@ -1509,8 +1513,10 @@ impl Tzdb {
             None => Err(TzdbErr.MalformedTzif),
         }
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for Tzdb {
+    fn drop(move self) -> void {
         destroy_tzdb(move self)
     }
 }
@@ -1526,9 +1532,9 @@ fn destroy_tzdb(move db: Tzdb) -> void {
     let _ = digest
     let _ = source_digest
     destroy_zone_storage(move zones)
-    by_name.destroy()
-    links.destroy()
-    link_aliases.destroy()
+    by_name.drop()
+    links.drop()
+    link_aliases.drop()
 }
 
 fn zone_type_at(zone: ZoneView, index: i64) -> Result[OffsetInfo, TzdbErr] {
@@ -1713,7 +1719,7 @@ fn posix_gap(zone: ZoneView, year: i64, nominal_secs: i64) -> Result[Option[GapI
         return Ok(None)
     }
     let transitions = posix_transitions(zone.posix, year)?
-    defer transitions.destroy()
+    defer transitions.drop()
     let mut index = 0
     while index < transitions.len() {
         let transition = transitions[index]
@@ -1739,7 +1745,7 @@ fn posix_gap(zone: ZoneView, year: i64, nominal_secs: i64) -> Result[Option[GapI
 fn resolve_local_zone(zone: ZoneView, civil: CivilDateTime) -> Result[LocalResolution, TzdbErr] {
     let nominal = civil_nominal_seconds(civil)?
     let mut offsets = candidate_offsets(zone)
-    defer offsets.destroy()
+    defer offsets.drop()
     let mut count = 0
     let mut earlier = ResolvedLocal {
         unix_secs: 0,

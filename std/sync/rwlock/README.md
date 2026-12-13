@@ -10,7 +10,7 @@ import std.sync.rwlock.{RwLock}
 let lock = RwLock[i64].create(0)
 defer lock.destroy()
 let writer = try lock.write()
-defer writer.destroy()
+defer writer.drop()
 writer.set(42)
 ```
 
@@ -46,13 +46,13 @@ access into shared access.
 ## Linear guards
 
 `ReadGuard`, `WriteGuard`, and `UpgradableReadGuard` are `@unique`. They cannot
-be copied. Transfer them with `move` and call `destroy` or `release` once.
+be copied. Transfer them with `move` and call `drop` or `release` once.
 Use `defer` for cleanup at scope exit.
 
 ```keel
 {
     let guard = try lock.read()
-    defer guard.destroy()
+    defer guard.drop()
     assert_eq(guard.get(), 42)
 }
 ```

@@ -15,7 +15,7 @@ assert_eq(cache.get(1) orelse 0, 10)
 assert_eq(cache.peek(2) orelse 0, 20)
 let evicted = cache.put(3, 30)
 assert_msg(match evicted { Some(entry) => entry.value == 20, None => false }, "evicts the LRU pair")
-cache.destroy()
+cache.drop()
 ```
 
 ## Recency
@@ -33,7 +33,7 @@ return pairs as well. `put_with`, `remove_with`, `clear_with`, and
 `destroy_with` invoke an explicit release callback exactly once per pair.
 
 A call to `clear` resets cache structure only; use `clear_with` or `drain`
-when values own external resources. `destroy` releases the index and node
+when values own external resources. `drop` releases the index and node
 storage and must be called once per cache.
 
 ## Memory scope and evacuation

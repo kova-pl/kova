@@ -21,6 +21,7 @@ pub fn header_field_size(field: HeaderField) -> i64 {
 // Entries are stored oldest-first. Wire indices count newest-first, so the
 // newest dynamic entry is always 62. Eviction advances the start of the live
 // range, and compaction moves each survivor only when enough slots are vacant.
+@unique
 pub struct DynamicTable {
     max_size: i64,
     limit: i64,
@@ -55,7 +56,7 @@ impl DynamicTable {
             return
         }
         self.size -= oldest.size()
-        oldest.destroy()
+        oldest.drop()
         self.first += 1
     }
 
@@ -74,7 +75,7 @@ impl DynamicTable {
         }
         while self.entries.len() > live {
             let Some(move empty) = self.entries.pop() else { break }
-            empty.destroy()
+            empty.drop()
         }
         self.first = 0
     }
@@ -104,7 +105,7 @@ impl DynamicTable {
     fn commit(mut self, move staged: DynamicTable) -> Result[void, HpackErr] {
         // Reserve before releasing the original entries so failure is atomic.
         self.entries.try_reserve_total(builtin.lossy_to[usize](staged.len())) catch {
-            staged.destroy()
+            staged.drop()
             return Err(HpackErr.BufferError)
         }
         self.clear()
@@ -114,7 +115,7 @@ impl DynamicTable {
             let Some(move entry) = source.pop() else { break }
             self.entries.push(move entry)
         }
-        source.destroy()
+        source.drop()
         self.entries.reverse()
         self.size = size
         return Ok(void)
@@ -235,7 +236,7 @@ impl DynamicTable {
             self.compact()
         }
         self.entries.try_reserve(1) catch {
-            field.destroy()
+            field.drop()
             return Err(HpackErr.BufferError)
         }
         while self.size > self.max_size - entry_size {
@@ -278,8 +279,10 @@ impl DynamicTable {
         self.entries.clear()
         self.first = 0
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for DynamicTable {
+    fn drop(move self) -> void {
         let DynamicTable { entries: move entries, .. } = move self
         destroy_entries(move entries)
     }
@@ -288,7 +291,7 @@ impl DynamicTable {
 fn destroy_entries(move entries: Vec[FieldBytes]) -> void {
     let mut owned = move entries
     while let Some(move field) = owned.pop() {
-        field.destroy()
+        field.drop()
     }
-    owned.destroy()
+    owned.drop()
 }

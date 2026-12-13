@@ -58,6 +58,7 @@ impl DeflateBitReader {
 }
 
 // Canonical Huffman decoding table: counts[1..15] followed by sorted symbols.
+@unique
 struct DeflateHuffmanTree {
     table: Vec[i64],
 }
@@ -65,10 +66,6 @@ struct DeflateHuffmanTree {
 impl DeflateHuffmanTree {
     fn new() -> Result[DeflateHuffmanTree, CompressErr] {
         return Ok(DeflateHuffmanTree { table: vec_i64_zeros(16 + 320)? })
-    }
-
-    fn destroy(move self) -> void {
-        self.table.destroy()
     }
 
     fn build(mut self, mut lengths: Vec[i64], start: i64, count: i64, strict_full: bool) -> Result[void, CompressErr] {
@@ -145,6 +142,12 @@ impl DeflateHuffmanTree {
             bits += 1
         }
         return Err(CompressErr.Malformed)
+    }
+}
+
+impl Drop for DeflateHuffmanTree {
+    fn drop(move self) -> void {
+        self.table.drop()
     }
 }
 
@@ -305,11 +308,11 @@ pub fn deflate_decompress_stream_at(
     let out_start = out.len()
     let mut reader = DeflateBitReader.open(input, start_byte, end_byte)
     let mut lit = DeflateHuffmanTree.new()?
-    defer lit.destroy()
+    defer lit.drop()
     let mut dist = DeflateHuffmanTree.new()?
-    defer dist.destroy()
+    defer dist.drop()
     let mut lengths = Vec[i64].try_with_capacity(320) catch { return Err(CompressErr.QuotaExceeded) }
-    defer lengths.destroy()
+    defer lengths.drop()
 
     let mut is_last = false
     while !is_last {
@@ -377,11 +380,11 @@ pub fn deflate_decompress_stream_at(
 pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(64)?
     let end_pos = deflate_decompress_stream_at(mut out, input, 0, input.len(), 32768, limits) catch err {
-        out.destroy()
+        out.drop()
         return Err(err)
     }
     if end_pos != input.len() {
-        out.destroy()
+        out.drop()
         return Err(CompressErr.Malformed)
     }
     return Ok(out)
@@ -494,9 +497,9 @@ pub fn deflate_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) 
     }
 
     let mut head = vec_i64_zeros(16384)?
-    defer head.destroy()
+    defer head.drop()
     let mut prev = vec_i64_zeros(32768)?
-    defer prev.destroy()
+    defer prev.drop()
 
     let mut writer = DeflateBitWriter.create()
     writer = writer.put_bits(mut out, 3, 3)? // BFINAL=1, BTYPE=01 (Fixed Huffman)
@@ -565,7 +568,7 @@ pub fn deflate_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) 
 pub fn deflate_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(input.len() / 2 + 16)?
     deflate_compress_into(mut out, input, 0, input.len()) catch err {
-        out.destroy()
+        out.drop()
         return Err(err)
     }
     return Ok(out)
@@ -650,6 +653,7 @@ pub fn deflate_stored_decompress_slice(
     return Ok(out_pos)
 }
 
+@unique
 pub struct DeflateCompressor {
     buffer: Bytes,
     finished: bool,
@@ -659,9 +663,11 @@ impl DeflateCompressor {
     pub fn new() -> Result[DeflateCompressor, CompressErr] {
         return Ok(DeflateCompressor { buffer: buf_new_cap(256)?, finished: false })
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.buffer.destroy()
+impl Drop for DeflateCompressor {
+    fn drop(move self) -> void {
+        self.buffer.drop()
     }
 }
 

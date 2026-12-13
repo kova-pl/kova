@@ -88,6 +88,7 @@ pub struct JsonRedactionRule {
 // pattern, with * and ? wildcards within each path segment or field name.
 // Built-in UUID/RFC3339 scrubbing runs last.
 // Use wildcard indices for rules that apply across an unordered array.
+@unique
 pub struct JsonRedactions {
     rules: Vec[JsonRedactionRule],
     unordered_paths: Vec[String],
@@ -163,14 +164,17 @@ impl JsonRedactions {
 
     pub fn rule_count(self) -> i64 { return self.rules.len() }
     pub fn unordered_count(self) -> i64 { return self.unordered_paths.len() }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for JsonRedactions {
+    fn drop(move self) -> void {
         let JsonRedactions { rules: move rules, unordered_paths: move unordered_paths, .. } = move self
-        rules.destroy()
-        unordered_paths.destroy()
+        rules.drop()
+        unordered_paths.drop()
     }
 }
 
+@unique
 pub struct SnapshotOptions {
     pub directory: String,
     pub suite: String,
@@ -201,7 +205,7 @@ impl SnapshotOptions {
 
     pub fn with_redactions(move self, move redactions: JsonRedactions) -> SnapshotOptions {
         let settings = self.settings()
-        self.destroy()
+        self.drop()
         return SnapshotOptions {
             directory: settings.directory,
             suite: settings.suite,
@@ -217,10 +221,12 @@ impl SnapshotOptions {
         result.respect_environment = enabled
         return result
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for SnapshotOptions {
+    fn drop(move self) -> void {
         let SnapshotOptions { redactions: move redactions, .. } = move self
-        redactions.destroy()
+        redactions.drop()
     }
 }
 
@@ -301,7 +307,7 @@ pub fn valid_snapshot_name(name: String) -> bool {
     if name == "" { return false }
     if starts_with(name, "/") || ends_with(name, "/") { return false }
     let pieces = split_vec(name, "/")
-    defer pieces.destroy()
+    defer pieces.drop()
     let mut index = 0
     while index < pieces.len() {
         let segment = pieces.index_get(index)
@@ -317,7 +323,7 @@ fn valid_directory(path: String) -> bool {
     if path == "" || path == "." { return true }
     if starts_with(path, "/") || ends_with(path, "/") { return false }
     let pieces = split_vec(path, "/")
-    defer pieces.destroy()
+    defer pieces.drop()
     let mut index = 0
     while index < pieces.len() {
         if !safe_directory_segment(pieces.index_get(index)) { return false }
@@ -334,7 +340,7 @@ fn snapshot_path(directory: String, name: String, suffix: String) -> String {
 
 fn json_quote_text(value: String) -> Result[String, BytesErr] {
     let mut buffer = Bytes.try_with_capacity(value.len() + 2)?
-    defer buffer.destroy()
+    defer buffer.drop()
     buffer.push_byte(34)?
     let mut index = 0
     let length = value.len()
@@ -396,7 +402,7 @@ fn trim_trailing_newlines(value: String) -> String {
 
 fn normalize_text(actual: String, sort_lines: bool) -> Result[String, BytesErr] {
     let mut rows = Vec[String].new()
-    defer rows.destroy()
+    defer rows.drop()
     // Split CR, LF and CRLF directly. A final separator terminates the last row.
     let mut start = 0
     while start < actual.len() {
@@ -414,7 +420,7 @@ fn normalize_text(actual: String, sort_lines: bool) -> Result[String, BytesErr] 
     let mut count = rows.len()
     while count > 0 && rows.index_get(count - 1) == "" { count -= 1 }
     let mut buffer = Bytes.try_with_capacity(actual.len())?
-    defer buffer.destroy()
+    defer buffer.drop()
     for index in 0..count {
         buffer.append_str(rows.index_get(index))?
         buffer.push_byte(10)?
@@ -531,7 +537,7 @@ fn decoded_json_text(mut buffer: Bytes, pos: i64) -> Result[String, JsonError] {
 
 fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseResult, JsonError] {
     let mut buffer = Bytes.new()
-    defer buffer.destroy()
+    defer buffer.drop()
     let mut pos = start + 1
     while pos < source.len() {
         let ch = byte_at(source, pos)
@@ -671,7 +677,7 @@ fn destroy_json_entries(move entries: Vec[JsonEntry]) -> void {
     while let Some(move entry) = children.pop() {
         json_node_destroy(move entry.value)
     }
-    children.destroy()
+    children.drop()
 }
 
 fn json_node_destroy(move node: SnapshotJsonNode) -> void {
@@ -740,7 +746,7 @@ fn snapshot_json_parse_value(
                 return Err(error)
             }
             let key_text = key.node.scalar
-            key.node.children.destroy()
+            key.node.children.drop()
             cursor = json_skip_space(source, value.next)
             children.try_push(JsonEntry { key: key_text, value: move value.node }) catch rejected {
                 json_node_destroy(move rejected.value.value)
@@ -1226,7 +1232,7 @@ fn build_snapshot_text(
     body: String,
 ) -> Result[String, BytesErr] {
     let mut buffer = Bytes.try_with_capacity(body.len())?
-    defer buffer.destroy()
+    defer buffer.drop()
     buffer.append_str("# " + SNAPSHOT_FORMAT + "\nname: ")?
     buffer.append_str(json_quote_text(name)?)?
     buffer.append_str("\nsuite: ")?
@@ -1485,7 +1491,7 @@ pub fn expect_snapshot_with_options(
 pub fn expect_snapshot(name: String, actual: String) -> Result[SnapshotOutcome, SnapshotFailure] {
     let mut options = snapshot_options()
     let result = expect_snapshot_with_options(name, actual, mut options)
-    options.destroy()
+    options.drop()
     return result
 }
 
@@ -1513,7 +1519,7 @@ pub fn expect_json_snapshot_redacted(
         return Err(failure(SnapshotErrorKind.Io, name, "", "", REDACTION_ALLOC_ERROR))
     }
     let options = snapshot_options()
-    defer options.destroy()
+    defer options.drop()
     return run_snapshot(
         name, actual, options.settings(), "json",
         redactions.rules.as_slice(), redactions.unordered_paths.as_slice(),
@@ -1525,6 +1531,6 @@ pub fn expect_json_snapshot(
     actual: String,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
     let mut redactions = JsonRedactions.standard()
-    defer redactions.destroy()
+    defer redactions.drop()
     return expect_json_snapshot_redacted(name, actual, mut redactions)
 }

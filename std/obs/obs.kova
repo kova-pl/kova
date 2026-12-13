@@ -967,7 +967,7 @@ impl MetricSeries {
             values.push(self.state.read(|state: MetricSeriesState| state.values.index_get(i)))
             i += 1
         }
-        defer values.destroy()
+        defer values.drop()
         let data = if self.descriptor.kind_value() == MetricKind.Histogram {
             let mut counts = metric_vector[i64](values.len() - 2)
             i = 2
@@ -1056,7 +1056,7 @@ impl MetricsRegistry {
             canonical.push(labels.index_get(index))
             index += 1
         }
-        defer canonical.destroy()
+        defer canonical.drop()
         canonical.sort_by(label_less)
         let mut i = 0
         while i < canonical.len() {
@@ -1109,14 +1109,14 @@ impl MetricsRegistry {
 
     pub fn counter(self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Counter, ObsErr] {
         let mut bounds = Vec[i64].new()
-        defer bounds.destroy()
+        defer bounds.drop()
         let series = self.register(name, help, MetricKind.Counter, mut labels, mut bounds)?
         return Ok(Counter { name: "", total: 0, series: Some(series) })
     }
 
     pub fn gauge(self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Gauge, ObsErr] {
         let mut bounds = Vec[i64].new()
-        defer bounds.destroy()
+        defer bounds.drop()
         let series = self.register(name, help, MetricKind.Gauge, mut labels, mut bounds)?
         return Ok(Gauge { name: "", current: 0, series: Some(series) })
     }
@@ -1156,7 +1156,7 @@ impl MetricsRegistry {
 
     pub fn export_otlp(self, exporter: dyn OtlpMetricsExporter) -> Result[void, ObsErr] {
         let mut snapshot = self.snapshot()
-        defer snapshot.destroy()
+        defer snapshot.drop()
         return exporter.export(mut snapshot)
     }
 
@@ -1189,24 +1189,25 @@ pub enum OtlpPointData {
     Histogram(OtlpHistogramPoint),
 }
 
+@unique
 pub struct OtlpMetricPoint {
     pub labels: Vec[MetricLabel],
     pub data: OtlpPointData,
     pub start_time_unix_nano: u64,
 }
 
-impl OtlpMetricPoint {
-    fn destroy(move self) -> void {
+impl Drop for OtlpMetricPoint {
+    fn drop(move self) -> void {
         let OtlpMetricPoint { labels: move labels, data: move data, .. } = move self
         match move data {
             OtlpPointData.Histogram(move hist) => {
                 let OtlpHistogramPoint { bounds: move bounds, bucket_counts: move counts, .. } = hist
-                bounds.destroy()
-                counts.destroy()
+                bounds.drop()
+                counts.drop()
             },
             _ => {},
         };
-        labels.destroy()
+        labels.drop()
     }
 }
 
@@ -1219,6 +1220,7 @@ pub struct OtlpMetric {
 
 /// A cumulative snapshot independent of the registry. The caller of
 /// snapshot owns it and destroys it after exporting or retrying.
+@unique
 pub struct OtlpMetrics {
     pub metrics: Vec[OtlpMetric],
     pub time_unix_nano: u64,
@@ -1245,22 +1247,24 @@ impl OtlpMetrics {
             while let Some(move point) = points.pop() {
                 unsafe { keel_buf_push_str(buffer, prometheus_point(name, move point)) }
             }
-            points.destroy()
+            points.drop()
         }
-        metrics.destroy()
+        metrics.drop()
         return unsafe { keel_buf_as_str(buffer) } + ""
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for OtlpMetrics {
+    fn drop(move self) -> void {
         let mut metrics = move self.metrics
         while let Some(move metric) = metrics.pop() {
             let mut points = move metric.points
             while let Some(move point) = points.pop() {
-                point.destroy()
+                point.drop()
             }
-            points.destroy()
+            points.drop()
         }
-        metrics.destroy()
+        metrics.drop()
     }
 }
 
@@ -1301,7 +1305,7 @@ fn prometheus_labels(move labels: Vec[MetricLabel]) -> String {
         result = result + label.key + "=\"" + prometheus_escape(label.value, true) + "\""
         i += 1
     }
-    labels.destroy()
+    labels.drop()
     return result
 }
 
@@ -1333,8 +1337,8 @@ fn prometheus_histogram(name: String, labels: String, move hist: OtlpHistogramPo
     let wrapped = wrapped_labels(labels)
     let output = result + metric_sample(bucket + "{" + prefix + "le=\"+Inf\"}", count) +
         metric_sample(name + "_sum" + wrapped, sum) + metric_sample(name + "_count" + wrapped, count)
-    bounds.destroy()
-    counts.destroy()
+    bounds.drop()
+    counts.drop()
     return output
 }
 

@@ -46,7 +46,7 @@ impl[T] NarrowCap[T] {
     }
 }
 
-/// The owner and each retained handle release one reference with destroy().
+/// The owner and each retained handle release one reference with drop().
 @unique
 pub struct SharedRetryBudget {
     counter: RetryBudgetHandle,
@@ -86,9 +86,11 @@ impl SharedRetryBudget {
     @no_alloc
     @no_suspend
     pub fn snapshot(self) -> RetryBudgetSnapshot { return self.counter.snapshot() }
+}
 
-    pub fn destroy(move self) {
-        (move self.counter).destroy()
+impl Drop for SharedRetryBudget {
+    fn drop(move self) -> void {
+        (move self.counter).drop()
     }
 }
 
@@ -100,14 +102,6 @@ impl RetryBudgetHandle {
         let previous = atomic_fetch_add_u64(refs, 1)
         assert(previous < 9223372036854775807)
         return RetryBudgetHandle { limit: self.limit, state: self.state }
-    }
-
-    pub fn destroy(move self) {
-        let refs = builtin.lossy_to[usize](self.state + sizeof[i64]())
-        // As in std.mem, adding unsigned -1 is an acquire-release decrement.
-        if atomic_fetch_add_u64(refs, 18446744073709551615) == 1 {
-            __free_state(self.state)
-        }
     }
 
     @no_alloc
@@ -122,6 +116,16 @@ impl RetryBudgetHandle {
     @no_suspend
     pub fn try_debit(self) -> bool {
         return unsafe { keel_retry_counter_try_debit(builtin.lossy_to[usize](self.state)) }
+    }
+}
+
+impl Drop for RetryBudgetHandle {
+    fn drop(move self) -> void {
+        let refs = builtin.lossy_to[usize](self.state + sizeof[i64]())
+        // As in std.mem, adding unsigned -1 is an acquire-release decrement.
+        if atomic_fetch_add_u64(refs, 18446744073709551615) == 1 {
+            __free_state(self.state)
+        }
     }
 }
 
@@ -181,10 +185,6 @@ pub struct CausalContext {
 }
 
 impl CausalContext {
-    pub fn destroy(move self) {
-        (move self.budget).destroy()
-    }
-
     @no_alloc
     @no_suspend
     pub fn root(trace_id: u64, span_id: u64, move budget: RetryBudgetHandle) -> CausalContext {
@@ -224,5 +224,11 @@ impl CausalContext {
     @no_suspend
     pub fn span_link(self) -> SpanLink {
         return SpanLink { trace_id: self.trace_id, span_id: self.span_id }
+    }
+}
+
+impl Drop for CausalContext {
+    fn drop(move self) -> void {
+        (move self.budget).drop()
     }
 }

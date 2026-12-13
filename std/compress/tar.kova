@@ -13,6 +13,7 @@ pub enum TarEntryKind {
     Directory,
 }
 
+@unique
 pub struct TarArchiveEntry {
     pub path: String,
     pub data: Bytes,
@@ -21,9 +22,9 @@ pub struct TarArchiveEntry {
     pub kind: TarEntryKind,
 }
 
-impl TarArchiveEntry {
-    pub fn destroy(move self) -> void {
-        self.data.destroy()
+impl Drop for TarArchiveEntry {
+    fn drop(move self) -> void {
+        self.data.drop()
     }
 }
 
@@ -42,7 +43,7 @@ fn tar_write_zeros(mut out: Bytes, count: i64) -> Result[void, CompressErr] {
 
 fn tar_write_padded_str(mut out: Bytes, text: String, width: i64) -> Result[void, CompressErr] {
     let raw = Bytes.from_str(text) catch { return Err(CompressErr.InvalidText) }
-    defer raw.destroy()
+    defer raw.drop()
     let copy_len = if raw.len() < width { raw.len() } else { width }
     buf_append_range(mut out, raw.as_slice(), 0, copy_len)?
     return tar_write_zeros(mut out, width - copy_len)
@@ -50,7 +51,7 @@ fn tar_write_padded_str(mut out: Bytes, text: String, width: i64) -> Result[void
 
 fn tar_write_octal_field(mut out: Bytes, mut value: i64, digits: i64) -> Result[void, CompressErr] {
     let mut buf = vec_i64_zeros(digits)?
-    defer buf.destroy()
+    defer buf.drop()
     let mut i = digits - 1
     while i >= 0 {
         buf.set(i, 48 + (value & 7))
@@ -154,7 +155,7 @@ fn tar_format_pax_record(key: String, val: String) -> Result[Bytes, CompressErr]
     }
     let mut rec = buf_new_cap(total_len)?
     let mut dec = vec_i64_zeros(digits)?
-    defer dec.destroy()
+    defer dec.drop()
     let mut v = total_len
     let mut i = digits - 1
     while i >= 0 {
@@ -165,13 +166,13 @@ fn tar_format_pax_record(key: String, val: String) -> Result[Bytes, CompressErr]
     i = 0
     while i < digits {
         buf_push_i64(mut rec, dec[i]) catch err {
-            rec.destroy()
+            rec.drop()
             return Err(err)
         }
         i += 1
     }
     rec.append_str(body) catch {
-        rec.destroy()
+        rec.drop()
         return Err(CompressErr.QuotaExceeded)
     }
     return Ok(rec)
@@ -182,9 +183,9 @@ fn tar_dec_string(mut v: i64) -> Result[String, CompressErr] {
         return Ok("0")
     }
     let mut b = buf_new_cap(24)?
-    defer b.destroy()
+    defer b.drop()
     let mut digits = vec_i64_zeros(24)?
-    defer digits.destroy()
+    defer digits.drop()
     let mut n = 0
     while v > 0 {
         digits.set(n, 48 + (v % 10))
@@ -212,6 +213,7 @@ fn tar_is_ascii_only(text: String) -> bool {
     return true
 }
 
+@unique
 pub struct TarWriter {
     out: Bytes,
 }
@@ -231,10 +233,10 @@ impl TarWriter {
         let need_pax = byte_len(safe_path) > 100 || !tar_is_ascii_only(safe_path) || size > 8589934591
         if need_pax {
             let mut pax_path = tar_format_pax_record("path", safe_path)?
-            defer pax_path.destroy()
+            defer pax_path.drop()
             if size > 8589934591 {
                 let pax_size = tar_format_pax_record("size", tar_dec_string(size)?)?
-                defer pax_size.destroy()
+                defer pax_size.drop()
                 buf_append_range(mut pax_path, pax_size.as_slice(), 0, pax_size.len())?
             }
             tar_emit_raw_ustar_header(mut self.out, "PaxHeader/entry", "", 0o644, pax_path.len(), 0, 120)? // 'x'
@@ -265,12 +267,12 @@ impl TarWriter {
 
     pub fn add_dir(mut self, path: String, mode: i64, mtime: i64) -> Result[void, CompressErr] {
         let raw = Bytes.from_str(path) catch { return Err(CompressErr.InvalidText) }
-        defer raw.destroy()
+        defer raw.drop()
         let safe_dir = validate_safe_archive_path_range(raw.as_slice(), 0, raw.len(), true)?
         let dir_wire = safe_dir + "/"
         if byte_len(dir_wire) > 100 || !tar_is_ascii_only(dir_wire) {
             let mut pax_path = tar_format_pax_record("path", dir_wire)?
-            defer pax_path.destroy()
+            defer pax_path.drop()
             tar_emit_raw_ustar_header(mut self.out, "PaxHeader/dir", "", 0o644, pax_path.len(), 0, 120)?
             buf_append_range(mut self.out, pax_path.as_slice(), 0, pax_path.len())?
             let pax_pad = (512 - (pax_path.len() % 512)) % 512
@@ -288,9 +290,11 @@ impl TarWriter {
         tar_write_zeros(mut out, 1024)?
         return Ok(out)
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.out.destroy()
+impl Drop for TarWriter {
+    fn drop(move self) -> void {
+        self.out.drop()
     }
 }
 
@@ -403,10 +407,10 @@ fn tar_parse_pax_records(
         }
         let key_buf = copy_bytes(buf, pos, eq_pos)?
         let key_str = key_buf.to_str() catch {
-            key_buf.destroy()
+            key_buf.drop()
             return Err(CompressErr.InvalidText)
         }
-        key_buf.destroy()
+        key_buf.drop()
 
         let val_start = eq_pos + 1
         let val_end = rec_end - 1
@@ -547,7 +551,7 @@ impl TarReader {
                 }
                 let link_bytes = tar_extract_header_bytes(self.archive, hdr_off + 157, 100)?
                 let has_link = !link_bytes.is_empty()
-                link_bytes.destroy()
+                link_bytes.drop()
                 if has_link {
                     return Err(CompressErr.UnsafePath)
                 }
@@ -564,11 +568,11 @@ impl TarReader {
                     safe_path = validate_safe_archive_path_range(self.archive, begin, end, is_dir)?
                 } else {
                     let name_b = tar_extract_header_bytes(self.archive, hdr_off, 100)?
-                    defer name_b.destroy()
+                    defer name_b.drop()
                     let pref_b = tar_extract_header_bytes(self.archive, hdr_off + 345, 155)?
-                    defer pref_b.destroy()
+                    defer pref_b.drop()
                     let mut full_b = buf_new_cap(name_b.len() + pref_b.len() + 1)?
-                    defer full_b.destroy()
+                    defer full_b.drop()
                     if !pref_b.is_empty() {
                         buf_append_range(mut full_b, pref_b.as_slice(), 0, pref_b.len())?
                         buf_push_i64(mut full_b, 47)?
@@ -612,16 +616,16 @@ pub fn tar_unpack_all_bytes(
     let mut entries = Vec[TarArchiveEntry].new()
     while true {
         let step = reader.next_entry(limits) catch err {
-            while let Some(move e) = entries.pop() { e.destroy() }
-            entries.destroy()
+            while let Some(move e) = entries.pop() { e.drop() }
+            entries.drop()
             return Err(err)
         }
         match move step {
             Some(move entry) => {
                 entries.try_reserve(1) catch {
-                    entry.destroy()
-                    while let Some(move e) = entries.pop() { e.destroy() }
-                    entries.destroy()
+                    entry.drop()
+                    while let Some(move e) = entries.pop() { e.drop() }
+                    entries.drop()
                     return Err(CompressErr.QuotaExceeded)
                 }
                 entries.push(move entry)

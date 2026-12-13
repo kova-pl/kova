@@ -94,7 +94,7 @@ pub fn zstd_decompress_into(
             let block_limit = if hdr.window < ZSTD_MAX_BLOCK_SIZE { hdr.window } else { ZSTD_MAX_BLOCK_SIZE }
 
             let mut ws = ZstdBlockWorkspace.empty()
-            defer ws.destroy()
+            defer ws.drop()
             let mut last_block = false
             while !last_block {
                 let bhdr_u64 = cur.uint(3)?
@@ -173,7 +173,7 @@ pub fn zstd_decompress_into(
 pub fn zstd_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(64)?
     zstd_decompress_into(mut out, input, 0, input.len(), limits) catch err {
-        out.destroy()
+        out.drop()
         return Err(err)
     }
     return Ok(out)
@@ -211,7 +211,7 @@ pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
         buf_put_le(mut out, 1, 3)?
     } else {
         let mut scratch = buf_new_cap(4096)?
-        defer scratch.destroy()
+        defer scratch.drop()
         let mut pos = start
         while pos < end {
             let chunk_end = if end - pos <= ZSTD_MAX_BLOCK_SIZE { end } else { pos + ZSTD_MAX_BLOCK_SIZE }
@@ -249,12 +249,13 @@ pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
 pub fn zstd_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(input.len() / 2 + 24)?
     zstd_compress_into(mut out, input, 0, input.len()) catch err {
-        out.destroy()
+        out.drop()
         return Err(err)
     }
     return Ok(out)
 }
 
+@unique
 pub struct ZstdCompressor {
     buffer: Bytes,
     finished: bool,
@@ -268,9 +269,11 @@ impl ZstdCompressor {
     pub fn create() -> Result[ZstdCompressor, CompressErr] {
         return ZstdCompressor.new()
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.buffer.destroy()
+impl Drop for ZstdCompressor {
+    fn drop(move self) -> void {
+        self.buffer.drop()
     }
 }
 
@@ -361,13 +364,13 @@ fn zstd_literal_quota_test() -> void {
     let header: []u8 = [40, 181, 47, 253, 0, 40, 37, 0, 2, 12, 0, 4]
     let data: [16384]u8 = [builtin.lossy_to[u8](65); 16384]
     let mut frame = Bytes.new()
-    defer frame.destroy()
+    defer frame.drop()
     frame.append_bytes(header) catch { assert_eq(0, 1); return }
     frame.append_bytes(data[0..16384]) catch { assert_eq(0, 1); return }
     frame.push_byte(0) catch { assert_eq(0, 1); return }
     let limits = DecompressLimits.default()
     let mut out = Bytes.new()
-    defer out.destroy()
+    defer out.drop()
     zstd_decompress_into(mut out, frame.as_slice(), 0, frame.len(), limits) catch { assert_eq(0, 1); return }
     assert_eq(if out.eq(data[0..16384]) { 1 } else { 0 }, 1)
     let bomb: []u8 = [40, 181, 47, 253, 0, 40, 45, 0, 0, 13, 0, 4, 65, 0]

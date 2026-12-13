@@ -112,7 +112,7 @@ fn embed_copy_bytes(text: String, start: i64, count: i64) -> Result[Bytes, FsErr
         match buffer.push_byte(byte) {
             Ok(_) => {},
             Err(_) => {
-                buffer.destroy()
+                buffer.drop()
                 return Err(FsErr.LimitExceeded)
             },
         }
@@ -290,30 +290,30 @@ impl EmbedFsBuilder {
         let nodes = match built {
             Ok(move value) => value,
             Err(error) => {
-                entries.destroy()
+                entries.drop()
                 return Err(error)
             },
         }
-        entries.destroy()
+        entries.drop()
         let issuer = match embed_issuer() {
             Ok(value) => value,
             Err(error) => {
-                nodes.destroy()
+                nodes.drop()
                 return Err(error)
             },
         }
         let file_handles = match EmbedHandleTable.create() {
             Ok(value) => value,
             Err(error) => {
-                nodes.destroy()
+                nodes.drop()
                 return Err(error)
             },
         }
         let dir_handles = match EmbedHandleTable.create() {
             Ok(value) => value,
             Err(error) => {
-                nodes.destroy()
-                file_handles.destroy()
+                nodes.drop()
+                file_handles.drop()
                 return Err(error)
             },
         }
@@ -324,9 +324,11 @@ impl EmbedFsBuilder {
             dir_handles: move dir_handles,
         })
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.entries.destroy()
+impl Drop for EmbedFsBuilder {
+    fn drop(move self) -> void {
+        self.entries.drop()
     }
 }
 
@@ -338,7 +340,7 @@ fn embed_build_nodes(entries: []EmbedEntry) -> Result[Vec[EmbedNode], FsErr] {
     match embed_populate_nodes(entries, mut nodes) {
         Ok(_) => { return Ok(nodes) },
         Err(error) => {
-            nodes.destroy()
+            nodes.drop()
             return Err(error)
         },
     }
@@ -429,6 +431,7 @@ struct EmbedActiveHandle {
     node_index: i64,
 }
 
+@unique
 struct EmbedHandleTable {
     active: Vec[EmbedActiveHandle],
     // A shared one-element vector keeps the counter visible through Fs copies.
@@ -444,18 +447,12 @@ impl EmbedHandleTable {
         let mut last_issued = match Vec[i64].try_with_capacity(1) {
             Ok(move value) => value,
             Err(_) => {
-                active.destroy()
+                active.drop()
                 return Err(FsErr.LimitExceeded)
             },
         }
         last_issued.push(0)
         return Ok(EmbedHandleTable { active: move active, last_issued: move last_issued })
-    }
-
-    fn destroy(move self) -> void {
-        let EmbedHandleTable { active: move active, last_issued: move last_issued,..} = move self
-        active.destroy()
-        last_issued.destroy()
     }
 
     fn open(mut self, node_index: i64) -> Result[i64, FsErr] {
@@ -504,7 +501,16 @@ impl EmbedHandleTable {
     }
 }
 
+impl Drop for EmbedHandleTable {
+    fn drop(move self) -> void {
+        let EmbedHandleTable { active: move active, last_issued: move last_issued,..} = move self
+        active.drop()
+        last_issued.drop()
+    }
+}
+
 @experimental(reason: "Filesystem capability interfaces may change")
+@unique
 pub struct EmbedFs {
     issuer: i64,
     nodes: Vec[EmbedNode],
@@ -529,28 +535,19 @@ impl EmbedFs {
             match builder.add_entry(entry) {
                 Ok(_) => {},
                 Err(error) => {
-                    builder.destroy()
-                    entries.destroy()
+                    builder.drop()
+                    entries.drop()
                     return Err(error)
                 },
             }
             index += 1
         }
-        entries.destroy()
+        entries.drop()
         return builder.build()
     }
 
     pub fn from_assets(move assets: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
         return EmbedFs.from_entries(move assets)
-    }
-
-    pub fn destroy(move self) -> void {
-        let EmbedFs { nodes: move nodes, file_handles: move file_handles,
-            dir_handles: move dir_handles,..,
-        } = move self
-        nodes.destroy()
-        file_handles.destroy()
-        dir_handles.destroy()
     }
 
     fn node_index(self, path: String) -> Result[i64, FsErr] {
@@ -601,6 +598,17 @@ impl EmbedFs {
     }
 }
 
+impl Drop for EmbedFs {
+    fn drop(move self) -> void {
+        let EmbedFs { nodes: move nodes, file_handles: move file_handles,
+            dir_handles: move dir_handles,..,
+        } = move self
+        nodes.drop()
+        file_handles.drop()
+        dir_handles.drop()
+    }
+}
+
 impl Fs for EmbedFs {
     pub fn capabilities(self) -> FsCapabilities {
         return FsCapabilities.read_only()
@@ -648,7 +656,7 @@ impl Fs for EmbedFs {
             let node = self.nodes.index_get(index)
             if node.parent_index == dir_index {
                 if !builder.try_push(DirEntry { name: node.name, kind: node.kind }) {
-                    builder.destroy()
+                    builder.drop()
                     return Err(FsErr.LimitExceeded)
                 }
             }
