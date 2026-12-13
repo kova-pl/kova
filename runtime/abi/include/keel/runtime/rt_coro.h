@@ -273,7 +273,10 @@ typedef struct {
     bool sleeping;
 } keel_ws_worker_stats_t;
 
-/* Zero max_tasks means unlimited. Zero num_workers selects the host default
+/* Normal tasks (including reservations and parked tasks) use max_tasks.
+ * Zero selects this bounded default. Each cleanup class has its own slot. */
+#define KEEL_SCHED_DEFAULT_MAX_TASKS 65536u
+/* Zero num_workers selects the host default
  * (at least two). Waits use an absolute monotonic deadline, or zero to wait
  * indefinitely. Active tasks include parked tasks. A worker cannot wait for
  * its own manager to drain. Destruction closes admission and drains; owners

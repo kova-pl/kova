@@ -170,7 +170,7 @@ struct ready_sched {
      * active tasks and this tail so no callback can touch freed state. */
     _Atomic size_t in_flight_wakes;
     atomic_size_t deadline_count;
-    ready_queue_t injection;
+    ready_queue_t injection, cleanup;
     ready_queue_t local_frozen;
     ready_queue_t local_waiting;
     keel_deadline_queue_t deadlines;
@@ -532,7 +532,7 @@ int64_t keel_vthread_worker_index(void) { return current_worker ? (int64_t)curre
 
 bool kova_sched_admission_init(admission_t* admission, size_t max_tasks) {
     admission->slots = (keel_cleanup_reserve_t){.lanes = {
-        [KEEL_ADMISSION_NORMAL] = {.limit = max_tasks ? max_tasks : UINT64_MAX},
+        [KEEL_ADMISSION_NORMAL] = {.limit = max_tasks ? max_tasks : KEEL_SCHED_DEFAULT_MAX_TASKS},
         [KEEL_CLEANUP_CANCEL_PROPAGATION] = {.limit = 1},
         [KEEL_CLEANUP_IO_DRAIN] = {.limit = 1},
         [KEEL_CLEANUP_RESOURCE_RELEASE] = {.limit = 1},
@@ -678,7 +678,8 @@ static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!kova_sched_admission_init(&sched->admission, max_tasks)) return false;
     if (!ready_queue_init(&sched->injection)) goto fail_admission;
-    if (!ready_queue_init(&sched->local_frozen)) goto fail_injection;
+    if (!ready_queue_init(&sched->cleanup)) goto fail_injection;
+    if (!ready_queue_init(&sched->local_frozen)) goto fail_cleanup;
     if (!ready_queue_init(&sched->local_waiting)) goto fail_local_frozen;
     atomic_init(&sched->park.epoch, 0);
     atomic_init(&sched->park.sleepers, 0);
@@ -722,6 +723,8 @@ fail_local_waiting:
     keel_os_mutex_destroy(&sched->local_waiting.gate);
 fail_local_frozen:
     keel_os_mutex_destroy(&sched->local_frozen.gate);
+fail_cleanup:
+    keel_os_mutex_destroy(&sched->cleanup.gate);
 fail_injection:
     keel_os_mutex_destroy(&sched->injection.gate);
 fail_admission:
@@ -756,6 +759,7 @@ static void ready_sched_destroy(ready_sched_t* sched) {
     keel_stack_pool_destroy(&sched->stacks);
     keel_os_mutex_destroy(&sched->local_waiting.gate);
     keel_os_mutex_destroy(&sched->local_frozen.gate);
+    keel_os_mutex_destroy(&sched->cleanup.gate);
     keel_os_mutex_destroy(&sched->injection.gate);
     kova_sched_admission_destroy(&sched->admission);
 }
@@ -929,11 +933,6 @@ static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
     ready_push(&sched->injection, task, false);
 }
 
-static void publish_task_locked(ready_sched_t* sched, ready_task_t* task, bool resumed) {
-    queue_task(sched, task, resumed);
-    publish_work_fast(sched, false);
-}
-
 static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     ready_task_t* task = owner;
     ready_sched_t* sched = task->sched;
@@ -953,7 +952,10 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     }
     if (task->sim_id) keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_READY, task->sim_id, 0);
     void* home = keel_exec_home(rec);
-    if (home) {
+    if (sched->num_workers && task->admission_lane) {
+        ready_push(&sched->cleanup, task, false);
+        publish_work_fast(sched, false);
+    } else if (home) {
         /* A frozen or promoted task is bound to its home fixed-VA stack, so
          * only that worker (or the local owner) may dispatch it. */
         bool worker_home = keel_exec_home_is_worker(rec);
@@ -1056,15 +1058,19 @@ static void ready_sched_commit_locked(ready_task_t* task) {
         ++sched->chaos->leaked_tasks;
         keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_SPAWN, task->sim_id, 0);
     }
-    publish_task_locked(sched, task, false);
+    if (sched->num_workers && task->admission_lane) ready_push(&sched->cleanup, task, false);
+    else queue_task(sched, task, false);
+    publish_work_fast(sched, false);
 }
 
 static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t fn, void* arg,
                                          keel_exec_cache_t* cache, uint8_t lane) {
     keel_os_mutex_lock(&sched->admission.gate);
     ready_task_t* task;
-    keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, cache, lane,
-                                                          sched->freeze_enabled, &task);
+    /* Reserve tasks use private stacks so any worker can resume them even
+     * when a pinned normal task owns its home stack. */
+    bool deferred = sched->freeze_enabled && !lane;
+    keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, cache, lane, deferred, &task);
     if (status == KEEL_SPAWN_OK) ready_sched_commit_locked(task);
     keel_os_mutex_unlock(&sched->admission.gate);
     return status;
@@ -1228,6 +1234,8 @@ static ready_task_t* worker_take_run_next(ws_worker_t* worker) {
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     ready_sched_t* sched = worker->sched;
     ++worker->pops;
+    ready_task_t* cleanup = ready_pop(&sched->cleanup, true);
+    if (cleanup) return cleanup;
     /* Bypass the direct slot periodically so frozen, injected, queued, and
      * expired work cannot be starved by a wake-handoff ping-pong. */
     bool fair = worker->run_next_streak >= 15;
