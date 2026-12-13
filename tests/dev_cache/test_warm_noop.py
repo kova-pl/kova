@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -105,6 +106,13 @@ def exercise(compiler: Path, root: Path) -> None:
         assert not timing.get("noop_fastpath"), (timing, last_stderr)
         assert timing["project_resolve_us"] > 0, (timing, last_stderr)
 
+    def miss_after_mutation() -> None:
+        # Let Windows advance past the write's FILETIME tick. The compiler
+        # skips manifest publication for inputs as new as the capture start.
+        if os.name == "nt":
+            time.sleep(0.025)
+        miss(build())
+
     def hit(timing: dict, *, restored: bool = False) -> None:
         assert timing.get("noop_fastpath") is True, (timing, last_stderr)
         assert timing["noop_restored"] is restored, timing
@@ -113,7 +121,7 @@ def exercise(compiler: Path, root: Path) -> None:
     def program(expected: str) -> None:
         assert checked_run([output]).stdout.strip() == expected
 
-    miss(build())
+    miss_after_mutation()
     before = snapshot(root)
     hit(build())
     assert snapshot(root) == before, "intact hit rewrote cache or output files"
@@ -129,7 +137,7 @@ def exercise(compiler: Path, root: Path) -> None:
     debug_object = output.with_name(output.name + ".o")
     if debug_object.exists():
         debug_object.unlink()
-        miss(build())
+        miss_after_mutation()
         assert debug_object.is_file()
         hit(build())
 
@@ -140,7 +148,7 @@ def exercise(compiler: Path, root: Path) -> None:
     if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         # Check change time by restoring the recorded modification time.
         os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    miss(build())
+    miss_after_mutation()
     program("onE")
     hit(build())
 
@@ -150,17 +158,17 @@ def exercise(compiler: Path, root: Path) -> None:
 
     extra = leaf / "extra.kova"
     extra.write_text("package leaf\npub fn extra() -> i64 { return 1 }\n", encoding="utf-8")
-    miss(build())
+    miss_after_mutation()
     hit(build())
     extra.unlink()
-    miss(build())
+    miss_after_mutation()
     hit(build())
 
     (workspace / "kova.lock").write_text("# added lockfile\n", encoding="utf-8")
-    miss(build())
+    miss_after_mutation()
     hit(build())
     manifest.write_text(MANIFEST.replace("0.1.0", "0.1.1"), encoding="utf-8")
-    miss(build())
+    miss_after_mutation()
     hit(build())
 
     miss(build(changes={"KEEL_NO_CACHE": "1"}))
@@ -193,7 +201,7 @@ def exercise(compiler: Path, root: Path) -> None:
     output.write_bytes(bytes([executable[0] ^ 1]) + executable[1:])
     if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         os.utime(output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    miss(build())
+    miss_after_mutation()
     program("onE")
     hit(build())
 
@@ -206,7 +214,7 @@ def exercise(compiler: Path, root: Path) -> None:
         blob.chmod(0o600)
         blob.write_bytes(b"corrupt")
     output.unlink()
-    miss(build())
+    miss_after_mutation()
     program("onE")
     hit(build())
 
@@ -215,7 +223,7 @@ def exercise(compiler: Path, root: Path) -> None:
     for bundle in bundles:
         bundle.chmod(0o600)
         bundle.write_bytes(b"corrupt")
-    miss(build())
+    miss_after_mutation()
     hit(build())
 
     # Exercise a native dependency reported by the linker on hosts with cc.
