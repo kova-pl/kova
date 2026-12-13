@@ -142,6 +142,35 @@ fn main() {
             with self.subTest(body=body):
                 self.reject(MANUAL + "fn main() { " + body + " }", "E0709")
 
+    def test_manual_wrapper_requires_consumption(self):
+        types = MANUAL + """
+struct Wrapper { inner: Manual }
+enum Event { Empty, Data(Wrapper) }
+"""
+        wrapper = "Wrapper { inner: Manual { count: 1 } }"
+        for expr in (wrapper, f"Event.Data({wrapper})", f"({wrapper}, 0)", f"[{wrapper}]"):
+            for name in ("w", "_"):
+                with self.subTest(expr=expr, name=name):
+                    self.reject(types + f"fn main() {{ let {name} = {expr} }}", "E0709")
+
+    def test_manual_wrapper_consumption_and_drop_boundary(self):
+        self.output(MANUAL + """
+struct Wrapper { inner: Manual }
+fn consume(move w: Wrapper) { w.inner.destroy() }
+@unique
+struct Guard { inner: Manual }
+impl Drop for Guard { fn drop(move self) { self.inner.destroy() } }
+struct Outer { guard: Guard }
+fn main() {
+    let w = Wrapper { inner: Manual { count: 1 } }
+    let m = move w.inner
+    m.destroy()
+    let other = Wrapper { inner: Manual { count: 2 } }
+    consume(move other)
+    let outer = Outer { guard: Guard { inner: Manual { count: 3 } } }
+}
+""", "1\n2\n3\n")
+
     def test_unique_destroy_requires_explicit_consumption(self):
         manual = """
 @unique
