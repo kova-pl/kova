@@ -34,7 +34,7 @@ LINK_OPTION_ARGS = {"-L", "-l", "-F", "-framework", "-weak_framework", "-rpath",
 EXECUTABLE_OPTION_ARGS = {
     "-o", "--output", "-arch", "-isysroot", "-syslibroot", "-dynamic-linker",
     "--dynamic-linker", "-install_name", "--out-implib", "-Map", "-e", "--entry",
-    "-m", "--emulation", "--subsystem", "--dependency-file", "-dependency_info", "-z",
+    "-m", "--emulation", "--subsystem", "--dependency-file", "-dependency_info", "-z", "-stack_size",
 }
 EXECUTABLE_FLAGS = {
     "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-Bstatic",

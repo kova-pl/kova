@@ -419,6 +419,18 @@ class GenBackendRspStaticTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX link.txt fixture")
+    def test_macos_strips_executable_stack_size(self):
+        for flag in ("-Wl,-stack_size,0x2000000", "-stack_size 0x2000000"):
+            with self.subTest(flag=flag):
+                self.write_link_txt(f"{flag} -lSystem")
+                subprocess.run([sys.executable, "-B", str(GEN_RSP), str(self.build), "false"],
+                               capture_output=True, check=True)
+                rsp = (self.build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+                self.assertNotIn("-stack_size", rsp)
+                self.assertNotIn("0x2000000", rsp)
+                self.assertIn("-lSystem", rsp)
+
     def test_linux_static_replaces_shared_libs_and_strips_rpath_and_stack_flag(self):
         if sys.platform == "win32":
             self.skipTest("POSIX link.txt fixture")
