@@ -48,6 +48,10 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
 
 
 def test_rule_cards(kova):
+    guard = json.loads(kova.run("explain", "E0845").stdout)
+    for restriction in ("mutation", "mutable borrows", "consuming moves", "suspension"):
+        assert restriction in guard["invariant"], guard
+    assert "callback" in guard["wrong"], guard
     for code in ("E0712", "E0906", "E0936", "E0981", "E0982", "E0948"):
         result = kova.run("explain", "--diagnostic", code)
         assert len(result.stdout) <= 1024, result.stdout
