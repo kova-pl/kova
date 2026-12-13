@@ -290,10 +290,13 @@ def check_ratchet(compiler, directory, environment):
 
     source.write_text('@ensures(expr: "unknown()")\nfn legacy_expr() -> bool { return true }\n')
     strict = run((compiler, "check", source), directory, environment, expected=1)
-    assert "E0891" in strict.stdout + strict.stderr and "legacy expr" in strict.stdout + strict.stderr
+    # Source migration rejects the retired annotation before contract checking.
+    diagnostic = strict.stdout + strict.stderr
+    assert "E0920" in diagnostic and "`@ensures` is retired" in diagnostic, diagnostic
     governed = run((compiler, "check", "--ci", "--json", *explicit), directory,
                    dict(environment, CI="false"), expected=1)
-    assert any(f["code"] == "E0891" for f in json.loads(governed.stdout)["findings"])
+    assert any(f["code"] == "E0891" and "legacy expr" in f["message"]
+               for f in json.loads(governed.stdout)["findings"]), governed.stdout
     graduated = BASE.replace(', todo: "pending implementation"', "").replace("assert(false)", "assert(true)")
     source.write_text(graduated + '\n@test(todo: "new contract")\nfn new_tracked_case() { assert(false) }\n')
     new_test = directory / "new_test.kova"
