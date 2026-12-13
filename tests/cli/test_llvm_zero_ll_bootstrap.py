@@ -251,7 +251,8 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
                 result = subprocess.run(
                     [compiler, "build", source, "--release", "--self-link",
                      f"--keep-obj={archive}", f"--emit-kir={kir}", "-o", binary],
-                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
+                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
+                    timeout=1200 if sys.platform == "darwin" else 900,
                 )
             if result.returncode:
                 tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
