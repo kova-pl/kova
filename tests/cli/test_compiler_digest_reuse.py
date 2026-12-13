@@ -152,6 +152,47 @@ class CompilerDigestReuseTests(unittest.TestCase):
         self.assertEqual(replaced.read_bytes(), original.read_bytes())
         self.assertEqual(self.build("replacement-hit", cache, hit=True, compiler=compiler), replaced)
 
+    def test_link_inputs_invalidate_on_touch_and_replacement(self):
+        self.env["KEEL_GLOBAL_CACHE_DIR"] = str(self.root / "global")
+        source = self.root / "main.kova"
+        source.write_text('extern "C" fn value() -> i64\n'
+                          'fn main() -> i64 { return unsafe { value() } }\n')
+        output = self.root / "program"
+        obj = self.root / "value.o"
+        archive = self.root / "libvalue.a"
+
+        def compile_input(path, value):
+            subprocess.run(["cc", "-x", "c", "-", "-c", "-o", obj],
+                           input=f"long long value(void) {{ return {value}; }}",
+                           text=True, check=True, capture_output=True, timeout=270)
+            if path == archive:
+                subprocess.run(["ar", "rcs", archive, obj], check=True,
+                               capture_output=True, timeout=270)
+
+        def link(path, expected, hit):
+            result = subprocess.run(
+                [COMPILER, "build", source, "-O0", f"--link-lib={path}", "-o", output],
+                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=270,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("[link-cache] closed link action hit" in result.stderr, hit, result.stderr)
+            self.assertEqual(subprocess.run([output], timeout=270).returncode, expected)
+
+        for path in (obj, archive):
+            with self.subTest(path=path):
+                compile_input(path, 11)
+                link(path, 11, False)
+                link(path, 11, True)
+                before = path.stat()
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+                link(path, 11, False)
+                link(path, 11, True)
+                touched = path.stat()
+                compile_input(path, 22)
+                os.utime(path, ns=(touched.st_atime_ns, touched.st_mtime_ns))
+                link(path, 22, False)
+                link(path, 22, True)
+
     def test_running_image_survives_executable_path_swaps(self):
         # Run the swap after exec has selected the image, before the compiler
         # can inspect its own path. No timing window in the test process.

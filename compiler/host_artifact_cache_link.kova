@@ -225,8 +225,14 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
     if content_key {
         for object in action.objects {
             let file = if os == "windows" { replace_all(object, "\\", "/") } else { object }
-            let digest = hac_file_digest(file, false)
-            if digest == "" { return Err("cannot fingerprint link object") }
+            // Generated objects can have fresh temporary names on every build.
+            // Keep their identity content-based and avoid publishing throwaway refs.
+            let stamp = hca_file_stamp(file) catch error { return Err(error) }
+            let digest = hac_link_dependency_digest(file, stamp.size, os) catch error {
+                return Err(error)
+            }
+            let after = hca_file_stamp(file) catch error { return Err(error) }
+            if !input_stamp_equal(stamp, after) { return Err("link object changed while fingerprinting") }
             objects.push(digest)
         }
     }
@@ -293,6 +299,10 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
         } else if !starts_with(arg, "-") && !starts_with(arg, "@") &&
                     (ends_with(arg, ".o") || ends_with(arg, ".a")) && hfc_is_file(arg) {
             flags.push(arg)
+            // Include explicit inputs even if the linker omits an unused archive
+            // from its dependency report. Recheck when rebuilding the seed.
+            let stamp = hca_file_stamp(hfc_canonical(arg)) catch error { return Err(error) }
+            flags.push(mhp_stamp(stamp))
         } else {
             return Err("linker argument has opaque inputs or outputs: " + arg)
         }
@@ -310,8 +320,15 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
                 hno_discover_path(recording, path)
                 let resolved = hfc_canonical(path)
                 if resolved == "" { flags.push("") }
-                else if content_key { flags.push(hac_file_digest(resolved, false)) }
-                else { flags.push(mhp_stamp(try hca_file_stamp(resolved))) }
+                else {
+                    // The selected library is also verified in the closed key.
+                    // Probe alternate candidates without rereading the SDK.
+                    let stamp = hca_file_stamp(resolved) catch error { return Err(error) }
+                    if content_key && stamp.ctime_ns <= 0 {
+                        let digest = hac_link_dependency_digest(resolved, stamp.size, os) catch error { return Err(error) }
+                        flags.push(digest)
+                    } else { flags.push(mhp_stamp(stamp)) }
+                }
             }
         }
     }
@@ -323,6 +340,7 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
 fn hac_link_dependency_digest(path: String, size: i64, os: String) -> Result[String, String] {
     let bytes = try hfc_read_stamped_bytes(path, size, HAC_ARTIFACT_LIMIT)
     defer bytes.destroy()
+    if bytes.is_empty() { return Err("empty linker input") }
     if bytes.len() >= 8 {
         let prefix = bytes.slice(0, 8) catch { return Err("cannot identify linker dependency") }
         defer prefix.destroy()
@@ -335,16 +353,16 @@ fn hac_link_dependency_digest(path: String, size: i64, os: String) -> Result[Str
         let script = bytes.to_str() catch { return Err("unrecognized ELF link dependency") }
         if contains(script, "SEARCH_DIR") { return Err("linker script adds untracked search directories") }
     }
-    return Ok(if os == "windows" { "sha256:" + hca_sha256(bytes) } else { blake3_hex_bytes_buf(bytes) })
+    return Ok(if os == "windows" || os == "macos" { "sha256:" + hca_sha256(bytes) } else { blake3_hex_bytes_buf(bytes) })
 }
 fn hac_link_dep_digest_valid(digest: String, os: String) -> bool {
-    if os == "windows" {
+    if os == "windows" || os == "macos" {
         return starts_with(digest, "sha256:") && build_digest_valid(str_slice(digest, 7, digest.len()))
     }
     return build_digest_valid(digest)
 }
 fn hac_link_dependency_digest_for_stamp(fs: BuildCacheFs, path: String, stamp: InputFileStamp, os: String) -> Result[String, String] {
-    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) || stamp.ctime_ns == 0 {
+    if stamp.ctime_ns <= 0 {
         return hac_link_dependency_digest(path, stamp.size, os)
     }
     let mut material = Buf.new()
