@@ -1,5 +1,6 @@
 """Exercise the generated index, native lookup, and the published examples."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -459,25 +460,29 @@ class KovaQueryTests(unittest.TestCase):
     def test_external_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp)
-            # std.err and std.io declare incompatible memmove FFI signatures.
-            groups = {}
+            paths = sorted((ROOT / "std/recipes").glob("*.kova"))
+            self.assertEqual(len(paths), 15)
 
-            for path in sorted((ROOT / "std/recipes").glob("*.kova")):
+            def run_recipe(path):
                 header, body = path.read_text().split("package main", 1)
                 name = header.splitlines()[0].split()[-1]
                 code = self.run_query("--recipe", name, "--format=code").stdout
                 self.assertLessEqual(len(code), 8192)
                 self.assertEqual(code.decode(), "package main" + body)
-                preamble, test = code.decode().split("@test", 1)
-                imports, tests = groups.setdefault(name.startswith("err."), (set(), []))
-                imports.update(line for line in preamble.splitlines() if line.startswith("import "))
-                tests.append((name, "@test" + test))
-            source = project / "recipes.kova"
-            for imports, tests in groups.values():
-                source.write_text("\n".join(["package main", *sorted(imports), *(code for _, code in tests)]))
-                summaries = self.run_logged([str(BIN), "test", source.name],
-                                            project, self.compiler_env(), 240, b"[PASS] ")
-                self.assertCountEqual(summaries, [f"[PASS] {name}" for name, _ in tests])
+                self.assertNotRegex(code.decode(), r"\[\s*\d+\s*\]\s*\w|\?|\.new\b|\blet\s+mut\b")
+                folder = project / path.stem
+                folder.mkdir()
+                (folder / path.name).write_bytes(code)
+                summaries = self.run_logged([str(BIN), "test", path.name],
+                                            folder, self.compiler_env(), 240, b"[PASS] ")
+                self.assertEqual(summaries, [f"[PASS] {name}"])
+
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                jobs = {path: workers.submit(run_recipe, path) for path in paths}
+                for path, job in jobs.items():
+                    with self.subTest(recipe=path.stem):
+                        job.result()
+            source = project / "private.kova"
             source.write_text("package main\nimport std.internal\nfn main() -> i64 { return 0 }\n")
             result = subprocess.run([str(BIN), "check", "--format=json", source.name],
                                     cwd=project, env=self.compiler_env(), capture_output=True, timeout=60)
