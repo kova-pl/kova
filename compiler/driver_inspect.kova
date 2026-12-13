@@ -30,13 +30,41 @@ fn inspect_json_raw_field(row: String, key: String, fallback: String) -> String 
 // Keep a valid empty array distinct from missing, partial or ill-typed facts.
 const INSPECT_UNKNOWN: String = "[\"UNKNOWN\"]"
 
+fn inspect_bool_field(row: String, key: String) -> bool {
+    let value = lsp_raw(row, key)
+    return value == "true" || value == "false"
+}
+
+fn inspect_effect_record(item: String) -> bool {
+    if driver_lint_text(item, "function") == "" { return false }
+    for key in ["may_allocate", "may_suspend", "has_side_effects", "may_evacuate", "may_cold_err"] {
+        if !inspect_bool_field(item, key) { return false }
+    }
+    let sites = JsonCursor.create(lsp_raw(item, "allocations"))
+    sites.expect_array_start() catch { return false }
+    while sites.next_array_elem() catch { return false } {
+        let site = sites.read_raw_value() catch { return false }
+        if driver_lint_text(site, "kind") == "" || (lsp_integer(site, "line") ?? { -1 }) < 0 ||
+            !inspect_bool_field(site, "managed") || !inspect_bool_field(site, "in_loop") { return false }
+    }
+    sites.expect_eof() catch { return false }
+    return true
+}
+
+fn inspect_body_field(snapshot: String, field: String) -> String {
+    if lsp_raw(snapshot, "body_facts_available") != "true" { return INSPECT_UNKNOWN }
+    let raw = lsp_raw(snapshot, field)
+    if field == "inferred_effects" { return inspect_metadata(raw, field) }
+    return if raw == "" { INSPECT_UNKNOWN } else { raw }
+}
+
 fn inspect_metadata(raw: String, field: String) -> String {
     let cursor = JsonCursor.create(raw)
     cursor.expect_array_start() catch { return INSPECT_UNKNOWN }
     while cursor.next_array_elem() catch { return INSPECT_UNKNOWN } {
         if field == "inferred_effects" {
             let item = cursor.read_raw_value() catch { return INSPECT_UNKNOWN }
-            if driver_lint_text(item, "function") == "" { return INSPECT_UNKNOWN }
+            if !inspect_effect_record(item) { return INSPECT_UNKNOWN }
         } else {
             let _name = cursor.read_string() catch { return INSPECT_UNKNOWN }
         }
@@ -253,6 +281,7 @@ fn inspect_type_size(symbols: Vec[String], ty: String, depth: i64) -> (i64, i64)
 }
 
 struct InspectEvidence {
+    calls_known: bool, contexts_known: bool, effects_known: bool,
     symbols: Vec[String], references: Vec[String], calls: Vec[String], contexts: Vec[String], effects: Vec[String],
 }
 
@@ -306,8 +335,10 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
             driver_unique_push(contexts, "with(" + slot + (if manager == "" { "" } else { ": " + manager }) + ")")
         }
     }
+    let mut allocations_known = evidence.effects_known && kind != "fn"
     for effect in evidence.effects {
         if driver_lint_text(effect, "function") != qualified { continue }
+        allocations_known = true
         let sites = driver_lint_array(effect, "allocations")
         for site in sites { allocations.push(site) }
         sites.destroy()
@@ -316,9 +347,9 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
     return "{\"name\":" + bmeta_quote(name) + ",\"qualified_name\":" + bmeta_quote(qualified) +
         ",\"kind\":" + bmeta_quote(kind) + ",\"signature\":" + inspect_json_string_field(row, "signature") +
         ",\"line\":" + inspect_json_raw_field(row, "line", "0") + ",\"annotations\":" + hps_json_array(annotations) +
-        ",\"estimated_bytes\":" + i64_text(size) + ",\"context_slots_touched\":" + hps_json_array(contexts) +
-        ",\"calls\":" + hps_json_array(calls) + ",\"callers\":" + hps_json_array(callers) +
-        ",\"allocation_sites\":[" + hps_join_rows(allocations) + "]}"
+        ",\"estimated_bytes\":" + i64_text(size) + ",\"context_slots_touched\":" + (if evidence.contexts_known { hps_json_array(contexts) } else { INSPECT_UNKNOWN }) +
+        ",\"calls\":" + (if evidence.calls_known { hps_json_array(calls) } else { INSPECT_UNKNOWN }) + ",\"callers\":" + (if evidence.calls_known { hps_json_array(callers) } else { INSPECT_UNKNOWN }) +
+        ",\"allocation_sites\":" + (if allocations_known { "[" + hps_join_rows(allocations) + "]" } else { INSPECT_UNKNOWN }) + "}"
 }
 
 struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, help: bool, }
@@ -415,11 +446,14 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
     let references = driver_lint_array(snapshot, "references"); defer references.destroy()
     let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
     let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
-    let inferred = inspect_metadata(lsp_raw(snapshot, "inferred_effects"), "inferred_effects")
+    let inferred = inspect_body_field(snapshot, "inferred_effects")
+    let graph = inspect_body_field(snapshot, "call_graph")
+    let uses = inspect_body_field(snapshot, "context_uses")
     let effects = if inferred == INSPECT_UNKNOWN { Vec[String].new() } else { driver_lint_array(snapshot, "inferred_effects") }
     defer effects.destroy()
     let evidence = InspectEvidence { symbols: declarations, references: references,
-        calls: calls, contexts: contexts, effects: effects }
+        calls_known: graph != INSPECT_UNKNOWN, contexts_known: uses != INSPECT_UNKNOWN,
+        effects_known: inferred != INSPECT_UNKNOWN, calls: calls, contexts: contexts, effects: effects }
     let symbols = Vec[String].new(); defer symbols.destroy()
     for row in evidence.symbols {
         if !inspect_matches(row, path, opts.filter) { continue }
@@ -463,14 +497,15 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
             ",\"summary\":{\"optimization_opportunities\":" + hps_json_array(opportunities) +
             ",\"module_boundaries\":" + hps_json_array(boundaries) + ",\"tail_latency_risks\":" + hps_json_array(risks) + "}" +
             ",\"body_facts_available\":" + inspect_json_raw_field(snapshot, "body_facts_available", "false") +
-            ",\"call_graph\":" + inspect_json_raw_field(snapshot, "call_graph", "[]") +
-            ",\"context_uses\":" + inspect_json_raw_field(snapshot, "context_uses", "[]") +
-            ",\"mgr_graph\":" + inspect_json_raw_field(snapshot, "mgr_graph", "{}") +
+            ",\"call_graph\":" + graph +
+            ",\"context_uses\":" + uses +
+            ",\"mgr_graph\":" + inspect_body_field(snapshot, "mgr_graph") +
             ",\"inferred_effects\":" + inferred + attribution.json + "}")
     } else {
         println("file: " + path)
         println("package: " + package)
         println("imports: " + imports)
+        if inferred == INSPECT_UNKNOWN { println("inferred effects and allocation sites: UNKNOWN") }
         println("symbols (" + i64_text(symbols.len()) + "):")
         for symbol in symbols {
             println("  " + driver_lint_text(symbol, "kind") + " " + driver_lint_text(symbol, "name") +
