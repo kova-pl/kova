@@ -643,6 +643,24 @@ class KovaQueryTests(unittest.TestCase):
             self.assertEqual(json.loads(shared_result.stdout)["results"][0]["symbol"], "std.collections.Vec")
             shared.rename(index)
             original = index.read_bytes()
+            # A self-consistent same-version pair must not outrank this compiler's SDK.
+            version = json.loads(original)["version"]
+            stale = generator.index_bytes({"e:arc": [{"symbol": "OldArc"}]}, version)
+            stale_sdk = version + "-" + json.loads(stale)["fingerprint"]
+            index.write_bytes(stale)
+            recipes.write_bytes(generator.index_bytes({"n:recipes": "0"}, stale_sdk))
+            rejected = self.run_query("Arc", "--schema=3", "--json", status=1, cwd=root, binary=binary, env=env)
+            self.assertEqual(json.loads(rejected.stdout)["schema_version"], 3)
+            shared.write_bytes(original)
+            shared_recipes = shared.with_name(recipes.name)
+            shared_recipes.write_bytes(data)
+            self.assert_lookup(self.run_query(*lookup, cwd=root, binary=binary, env=env).stdout, "x.resilience")
+            shared.unlink()
+            shared_recipes.unlink()
+            index.write_bytes(original)
+            recipes.write_bytes(generator.index_bytes({"n:recipes": "0"}, json.loads(data)["version"]))
+            self.run_query(*lookup, status=1, cwd=root, binary=binary, env=env)
+            recipes.write_bytes(data)
             directory = json.loads(original)["directory"]
             offset, _ = map(int, directory["e:arc"].split(",")[0].split(":"))
             payload = original.index(b'"records":[\n') + len(b'"records":[\n')
@@ -700,6 +718,7 @@ class KovaQueryTests(unittest.TestCase):
             source.write_text(f"""
 package kova_stage1
 import driver_query
+import query_fingerprints.{{QUERY_SYMBOLS}}
 import std.collections.{{Vec}}
 import host_platform.{{driver_tool_read}}
 import runtime_abi
@@ -722,7 +741,7 @@ fn main() -> i64 {{
         while iteration < 9 {{
             let before = unsafe {{ keel_monotonic_now_ns() }}
             let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
-            let index = query_open(data, "{version}") ?? {{ return 2 }}
+            let index = query_open(data, "{version}", QUERY_SYMBOLS) ?? {{ return 2 }}
             let options = QueryOptions {{ json: true, agent: false, code: false, schema: 2, batch: false, full: false, limit: 0,
                 layer: if key == "offload" {{ "all" }} else {{ "" }} }}
             let input = QueryInput {{ text: key, selector: "" }}

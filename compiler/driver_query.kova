@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import std.collections.{Vec}
@@ -66,7 +67,7 @@ fn query_checksum(base: i64, first: i64, size: i64) -> String {
     return result
 }
 
-fn query_open(data: String, version: String) -> Option[QueryIndex] {
+fn query_open(data: String, version: String, expected: String) -> Option[QueryIndex] {
     let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"sdk_id\":\"query-v3-" + version + "\",\"fingerprint\":\""
     let length_marker = "\",\"directory_bytes\":"
     let payload_marker = ",\"payload_bytes\":"
@@ -78,12 +79,7 @@ fn query_open(data: String, version: String) -> Option[QueryIndex] {
     if size <= number || str_slice(data, 0, start) != header ||
         str_slice(data, start + 16, number) != length_marker { return None }
     let base = byte_address(data)
-    let mut at = start
-    while at < start + 16 {
-        let byte = query_byte(base, at)
-        if (byte < 48 || byte > 57) && (byte < 97 || byte > 102) { return None }
-        at += 1
-    }
+    if str_slice(data, start, start + 16) != expected { return None }
     let end = query_delimiter(base, number, size, 44)
     let length = query_number(str_slice(data, number, end)) ?? { return None }
     let next = end + str_len(payload_marker)
@@ -97,8 +93,8 @@ fn query_open(data: String, version: String) -> Option[QueryIndex] {
     let payload = directory_end + str_len(records_marker)
     if bytes <= 0 || bytes != size - payload - 4 || str_slice(data, size - 4, size) != "\n]}\n" ||
         str_slice(data, directory_end, payload) != records_marker { return None }
-    if query_checksum(base, first_key, size) != str_slice(data, start, start + 16) { return None }
-    return Some(QueryIndex { data: data, size: size, version: version, fingerprint: str_slice(data, start, start + 16),
+    if query_checksum(base, first_key, size) != expected { return None }
+    return Some(QueryIndex { data: data, size: size, version: version, fingerprint: expected,
         first_key: first_key, directory_end: directory_end, payload: payload })
 }
 
@@ -149,7 +145,7 @@ fn query_sdk_path(path: String) -> String {
     return str_slice(path, 0, end)
 }
 
-fn query_load(version: String, file: String) -> Option[QueryIndex] {
+fn query_load(version: String, file: String, expected: String) -> Option[QueryIndex] {
     let executable = unsafe { keel_rt_host_executable() }
     let resolved = canonical_file(executable)
     for path in [executable, resolved] {
@@ -158,7 +154,7 @@ fn query_load(version: String, file: String) -> Option[QueryIndex] {
         let prefix = host_path_dirname(directory)
         for root in [directory, prefix, host_path_join(prefix, "share/kova")] {
             let data = driver_tool_read(host_path_join(root, file)) catch { continue }
-            let valid = query_open(data, version) ?? { continue }
+            let valid = query_open(data, version, expected) ?? { continue }
             return Some(valid)
         }
         if executable == resolved { break }
@@ -169,7 +165,7 @@ fn query_load(version: String, file: String) -> Option[QueryIndex] {
         if std_dir == "" { "" } else { host_path_dirname(std_dir) }] {
         if root == "" { continue }
         let data = driver_tool_read(host_path_join(root, file)) catch { continue }
-        let valid = query_open(data, version) ?? { continue }
+        let valid = query_open(data, version, expected) ?? { continue }
         return Some(valid)
     }
     return None
@@ -503,7 +499,7 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     let mut layer = initial_layer
     let mut offsets = initial_offsets
     if recipe || intent {
-        recipes = query_load(index.version + "-" + index.fingerprint, "index/std_query_recipes.index") ?? { return None }
+        recipes = query_load(index.version + "-" + index.fingerprint, "index/std_query_recipes.index", QUERY_RECIPES) ?? { return None }
         if recipe {
             layer = "l2"
             let match_span = query_find(recipes, "p:" + key)
@@ -673,7 +669,7 @@ pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> b
     let inputs = Vec[QueryInput].new()
     defer inputs.destroy()
     let options = query_options(argv, inputs) ?? { return query_error(QUERY_USAGE, 2, json, schema, out, err) }
-    let index = query_load(version, "index/std_query.index") ?? {
+    let index = query_load(version, "index/std_query.index", QUERY_SYMBOLS) ?? {
         return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, options.schema, out, err)
     }
     let mut builder = JsonBuilder.create()
