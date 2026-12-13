@@ -1,0 +1,160 @@
+"""KOV-1596 semantic counterexamples. A parser failure never satisfies a gate."""
+
+import json
+
+import pytest
+
+from bundled_sdk import stage_sdk
+from test_diag_agent_format import Compiler
+
+
+def check(kova, text, error=None):
+    source = kova.source("probe.kova", text)
+    if error is None:
+        kova.run("check", source)
+    else:
+        diagnostics = kova.diagnostics(source)
+        assert {d["code"] for d in diagnostics} == {error}, diagnostics
+
+
+GOOD = "return 7"
+ALLOC = 'let text = f"{n}"; return n'
+WAIT = "return select { tick_ns(0) => 0 }"
+IMPURE = "return unrestricted(n)"
+
+
+@pytest.mark.parametrize("body,error", [(GOOD, None), (ALLOC, "E0219")])
+def test_r1_direct_allocation(kova, body, error):
+    check(kova, f"""fn helper(n: i64) -> i64 {{ {body} }}
+@no_alloc
+fn caller() -> i64 {{ return helper(7) }}
+""", error)
+
+
+@pytest.fixture
+def bundled(kova, monkeypatch):
+    binary, std, env = stage_sdk(kova.executable, kova.directory)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    folder = std / "effect_probe"
+    folder.mkdir()
+    return Compiler(binary, folder)
+
+
+@pytest.mark.parametrize("generic", [False, True])
+@pytest.mark.parametrize("effect,bad,code", [
+    ("no_alloc", ALLOC, "E0219"),
+    ("no_suspend", WAIT, "E0220"),
+    ("pure", IMPURE, "E0209"),
+])
+def test_r2_r3_forward_through_unrestricted_body(bundled, generic, effect, bad, code):
+    parameter = "[T]" if generic else ""
+    ty = "T" if generic else "i64"
+    argument = "[i64]" if generic else ""
+    for body, error in [(GOOD, None), (bad, code)]:
+        # PIR uses the function type for the indirect call ABI. Give the
+        # non-suspending control an explicit direct-entry callback type.
+        direct = "@no_suspend " if effect == "no_suspend" and not error else ""
+        check(bundled, f"""pub fn unrestricted(n: i64) -> i64 {{ return n }}
+@{effect}
+@effects_of(action)
+pub fn apply{parameter}(n: {ty}, action: {direct}fn({ty}) -> i64) -> i64 {{ return action(n) }}
+{direct.strip()}
+fn target(n: i64) -> i64 {{ {body} }}
+fn bridge() -> i64 {{ return apply{argument}(1, target) }}
+@{effect}
+fn caller() -> i64 {{ return bridge() }}
+""", error)
+
+
+@pytest.mark.parametrize("assignment", ["cb = wait", "if flag { cb = wait }", ""])
+def test_r4_mutable_identity(kova, assignment):
+    check(kova, f"""fn wait() -> i64 {{ {WAIT} }}
+@no_suspend
+fn safe() -> i64 {{ return 1 }}
+@no_suspend
+fn caller(flag: bool) -> i64 {{
+    let mut cb: fn() -> i64 = safe
+    {assignment}
+    return cb()
+}}
+""", "E0220")
+    check(kova, """@no_suspend
+fn safe() -> i64 { return 1 }
+@no_suspend
+fn caller() -> i64 { let cb = safe; return cb() }
+""")
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_r5_erased_contract(kova, safe):
+    promise = "@no_suspend\n" if safe else ""
+    check(kova, f"""trait Work {{
+    {promise}    fn run(self) -> i64
+}}
+@no_suspend
+fn call(w: dyn Work) -> i64 {{ return w.run() }}
+""", None if safe else "E0886")
+
+
+@pytest.mark.parametrize("effect,code", [
+    ("no_alloc", "E0219"), ("no_suspend", "E0220"), ("pure", "E0209"),
+])
+def test_r6_foreign_guarantees(kova, effect, code):
+    promised_error = "E0238" if effect == "pure" else None
+    for promise, error in [("", code), ("@" + effect + "\n", promised_error)]:
+        check(kova, f"""{promise}extern "C" fn opaque() -> i64
+@{effect}
+fn caller() -> i64 {{ return unsafe {{ opaque() }} }}
+""", error)
+
+
+@pytest.mark.parametrize("promise,mode,error", [
+    ("@no_suspend\n", "", None), ("", "", "E0988"),
+    ("@no_suspend\n", "mut ", "E0988"), ("@no_suspend\n", "move ", "E0988"),
+])
+def test_r7_contract_call(kova, promise, mode, error):
+    text = f"""@pure
+{promise}fn valid({mode}n: i64) -> bool {{ return n > 0 }}
+@requires(valid(n))
+fn checked(mut n: i64) -> i64 {{ return n }}
+"""
+    check(kova, text, error)
+    if not error:
+        kova.run("check", "probe.kova", "--emit-analysis=analysis.json")
+        functions = json.loads((kova.directory / "analysis.json").read_text())["functions"]
+        target = next(fn for fn in functions if fn["name"] == "checked")
+        assert target["annotations"][0]["typed_expr"][0] == "call"
+
+
+@pytest.mark.parametrize("prefix,contract,error", [
+    ("", "", "E0238"), ("@io\n", "", None), ("", "@pure ", None),
+])
+def test_r8_public_callback(kova, prefix, contract, error):
+    check(kova, f"""{prefix}pub fn apply(cb: {contract}fn() -> i64) -> i64 {{ return cb() }}
+""", error)
+
+
+def test_r8_metadata_io(kova):
+    source = kova.source("provider.kova", """package provider
+@io
+pub fn emit() { println("event") }
+""")
+    metadata = kova.run("check", source, "--emit-bmeta").stdout
+    (kova.directory / "provider.bmeta").write_bytes(metadata)
+    (kova.directory / source).unlink()
+    for prefix, error in [("", "E0238"), ("@io\n", None)]:
+        check(kova, f"""package consumer
+import provider.{{emit}}
+{prefix}pub fn forward() {{ emit() }}
+""", error)
+
+
+@pytest.mark.parametrize("body,error", [("", None), ('println("drop")', "E0238")])
+def test_recursive_destructor(kova, body, error):
+    check(kova, f"""@unique
+struct Item {{ n: i64 }}
+impl Item {{ fn destroy(move self) {{ {body} }} }}
+struct Outer {{ item: Item }}
+pub fn release(move value: Outer) {{ builtin.drop_in_place[Outer](move value) }}
+""", error)
