@@ -151,7 +151,7 @@ fn main() {
         fixture = ROOT / "tests" / "fixtures" / "coro_stackless_demo.kova"
         self.source.write_text(fixture.read_text())
         output = self.root / "app"
-        env = {"KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1"}
+        env = {"KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1", "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled"}
         args = ["build", self.source, "--release", "--coro-mode=stackless", "--timings",
                 "--json", "--global-cache-dir", self.root / "cache", "-o", output]
         cold = json.loads(self.kova(*args, env=env))

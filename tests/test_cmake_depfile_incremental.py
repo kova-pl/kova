@@ -135,6 +135,7 @@ add_custom_target(program ALL DEPENDS "${output}")
 
     def test_private_body_edit_reuses_other_cgus(self):
         self.env.update(KEEL_NO_CACHE="0", KEEL_CGU_COUNT="4", KEEL_CGU_CACHE="1",
+                        KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
                         KEEL_NOOP_FASTPATH="0", KEEL_GLOBAL_CACHE_DIR=str(self.work / "cache"))
         self.write("main.kova", "import alpha.{answer}\nimport beta.{extra}\n"
                                 "fn main() -> i64 { return answer() + extra() }\n")

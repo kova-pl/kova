@@ -38,6 +38,7 @@ function cli(compiler, args, cwd, env = {}) {
   const result = spawnSync(compiler, args, {
     cwd, encoding: "utf8",
     env: {...process.env, TMPDIR: cwd, TMP: cwd, TEMP: cwd,
+      KOVA_CACHE_GC_INTERVAL_SECONDS: "disabled",
       KOVA_CACHE_DIR: "", KEEL_GLOBAL_CACHE_DIR: join(cwd, "cas"),
       KEEL_LOCAL_CACHE_DIR: join(cwd, "local"), ...env},
   })
