@@ -6,11 +6,15 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from migrated_l3.temp_cleanup import cleanup_temp_directory
+
 FIXTURE = ROOT / "tests/conformance/pir_roundtrip_and_hash.kova"
 NONE = 0xFFFFFFFF
 HEADER = struct.Struct("<4sHHQQII32s")
@@ -142,24 +146,24 @@ class KpirBinaryProtocol(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory(prefix="kova-kpir-")
-        cls.addClassCleanup(temporary.cleanup)
+        cls.addClassCleanup(cleanup_temp_directory, temporary)
         cls.directory = Path(temporary.name).resolve()
         suffix = ".exe" if os.name == "nt" else ""
         cls.compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{suffix}")).resolve(strict=True)
         cls.fixture = cls.directory / f"pir-fixture{suffix}"
         cls.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_KPIR_FIXTURE_DIR=str(cls.directory))
         cls.env.pop("KOVA_KPIR_FIXTURE_MODE", None)
-        cls.command(cls.compiler, "build", FIXTURE, "-o", cls.fixture)
+        cls.command(cls.compiler, "build", FIXTURE, "-o", cls.fixture, timeout=240 if os.name == "nt" else 120)
         cls.command(cls.fixture)
         cls.data = (cls.directory / "fixture.kpir").read_bytes()
 
     @classmethod
-    def command(cls, *args, status=0, env=None):
+    def command(cls, *args, status=0, env=None, timeout=120):
         log = cls.directory / "command.log"
         with log.open("wb") as output:
             result = subprocess.run(
                 args, cwd=cls.directory, env=cls.env if env is None else env,
-                stdout=output, stderr=subprocess.STDOUT, timeout=120, check=False,
+                stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
             )
         if result.returncode != status:
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
