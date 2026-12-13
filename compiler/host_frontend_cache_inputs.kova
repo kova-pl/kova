@@ -429,6 +429,13 @@ fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
 
 // File identity is a lookup hint for the project-local content memo.
 fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
+    // Equal stamps can alias different bytes within a clock tick. Use the
+    // capture's verified SHA-256 and keep this stamp out of the disk memo.
+    if let Some(capture) = inputs.capture {
+        if let Some(file) = capture.files.get(path) {
+            if file.sha256 != "" { return Ok(file.sha256) }
+        }
+    }
     let Some(memo) = inputs.memo else { return inputs.snapshot.digest(path, hfc_file_digest) }
     let stamp = inputs.snapshot.observe(path) catch { return hfc_file_digest(path) }
     if stamp.ctime_ns == 0 { return inputs.snapshot.digest(path, hfc_file_digest) }
@@ -753,10 +760,11 @@ struct HnoLink {
 
 struct HnoCapture {
     cwd: String,
-    start: i64,
+    racy_after: i64,
     project: Vec[i64],
     output: Vec[String],
-    files: HashMap[String, InputFileStamp],
+    // A nonempty SHA-256 in this map marks a racy first observation.
+    files: HashMap[String, HnoFile],
     dirs: Vec[HnoDirectory],
     aliases: HashMap[String, String],
     link: Vec[HnoLink],
@@ -771,12 +779,14 @@ fn hno_track_file(capture: HnoCapture, path: String) -> Result[void, String] {
     if !hno_path_valid(path) { return Err("unrepresentable input path") }
     if capture.files.contains(path) { return Ok(void) }
     let stamp = try hca_file_stamp(path)
-    // Project resolution precedes collection. A file changed after dispatch
-    // may already have been read, so it cannot seed a new manifest.
-    if stamp.mtime_ns >= capture.start || stamp.ctime_ns >= capture.start {
-        return Err("input changed during build " + path)
+    let file = if stamp.mtime_ns > capture.racy_after || stamp.ctime_ns > capture.racy_after {
+        let checked = try hno_file(path, stamp)
+        hfc_debug("captured racy no-op input " + path)
+        checked
+    } else {
+        HnoFile { path: path, stamp: stamp, sha256: "" }
     }
-    let _ = capture.files.insert(path, stamp)
+    let _ = capture.files.insert(path, file)
     return Ok(void)
 }
 
@@ -921,6 +931,5 @@ fn hno_note_std_bundle(recording: Option[HnoCapture], root: String, digest: Stri
     let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
     let path = hfc_canonical(host_path_join(root, hca_std_blob(digest)))
-    let stamp = hca_file_stamp(path) catch error { hno_abort(capture, error); return }
-    let _ = capture.files.insert(path, stamp)
+    hno_track_file(capture, path) catch error { hno_abort(capture, error) }
 }

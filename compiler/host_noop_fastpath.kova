@@ -103,8 +103,14 @@ fn hno_publish(frontend: Option[HfcScope], capture: HnoCapture, local: String, s
     let mut rows = Buf.new()
     defer rows.destroy()
     for entry in capture.files {
-        let file = try hno_file(entry.key, entry.value)
-        hno_write_file(rows, "F", hno_encode_path(capture.cwd, entry.key), file)
+        let file = entry.value
+        let path = hno_encode_path(capture.cwd, entry.key)
+        if file.sha256 != "" {
+            if !hno_unchanged_file(file, "R") { return Err("racy input changed during build " + entry.key) }
+            hno_write_file(rows, "R", path, file)
+        } else {
+            hno_write_file(rows, "F", path, try hno_file(entry.key, file.stamp))
+        }
     }
     for dir in capture.dirs {
         if !hno_check_directory(dir, link.output.path) { return Err("directory changed during build " + dir.path) }
@@ -310,7 +316,7 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
 
     let project = Vec[i64].new()
     let output = Vec[String].new()
-    let files = HashMap[String, InputFileStamp].new()
+    let files = HashMap[String, HnoFile].new()
     let dirs = Vec[HnoDirectory].new()
     let aliases = HashMap[String, String].new()
     let link = Vec[HnoLink].new()
@@ -320,8 +326,11 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     }
     project.push(0)
     output.push(if plan.output_specified { plan.output } else { "" })
+    // Include the 20 ms before dispatch to cover a 15.6 ms clock tick.
+    // Windows FILE_BASIC_INFO timestamps count 100 ns intervals since 1601.
+    let cutoff = wall - 20000000
     let capture = HnoCapture {
-        cwd: cwd, start: if host_os() == "windows" { wall / 100 + 116444736000000000 } else { wall },
+        cwd: cwd, racy_after: if host_os() == "windows" { cutoff / 100 + 116444736000000000 } else { cutoff },
         project: project, output: output, files: files, dirs: dirs, aliases: aliases, link: link,
     }
     hno_manifest_paths(capture, start) catch { return build(frontend) }
