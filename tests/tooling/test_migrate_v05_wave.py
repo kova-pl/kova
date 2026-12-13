@@ -145,6 +145,29 @@ let f = (Bytes.owned_with_capacity(8))?;
             diag.write_text('/tmp/example.kova:1:47: error: ' + msg + '\n')
             self.assertEqual(migrate(shadow, wave.parse_diagnostics(diag))[0], shadow)
 
+    def test_diagnostic_shadow_boundaries(self):
+        def diagnose(body):
+            src = 'fn f() { let x = 0; ' + body + ' }'
+            record = ('/tmp/example.kova', 1, src.index('x = 9') + 1, 'x')
+            return src, migrate(src, [record])
+
+        for body in ('for x in 0..n { x = 9 }', 'if let Some(x) = y { x = 9 }',
+                     'match y { Some(x) => { x = 9 }, None => {} }',
+                     'match y { Some(x) => x = 9, None => {} }',
+                     'if let x = y { x = 9 }', '{ let (x, y) = pair; x = 9 }'):
+            with self.subTest(body=body):
+                src, (output, reports) = diagnose(body)
+                self.assertEqual(output, src)
+                self.assertEqual(reports[0]['status'], 'ambiguous')
+        for body in ('for x in xs {} x = 9', 'if let Some(x) = y {} else { x = 9 }',
+                     'match y { Some(x) => {}, None => { x = 9 } }'):
+            src, (output, reports) = diagnose(body)
+            self.assertEqual(output, src.replace('let x', 'let mut x'))
+            self.assertFalse(reports)
+        src, (output, reports) = diagnose('for x in xs { let x = 1; x = 9 }')
+        self.assertEqual(output, src.replace('let x = 1', 'let mut x = 1'))
+        self.assertFalse(reports)
+
     def test_idempotence_and_cli(self):
         src = 'fn f(x: [u8; 4]) { let x = try Vec.create(); }\n'
         with tempfile.TemporaryDirectory() as tmp:

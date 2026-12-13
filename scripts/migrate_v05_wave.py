@@ -349,6 +349,41 @@ def parse_diagnostics(path):
     return records
 
 
+def next_boundary(ts, matching, start, stops):
+    """Scan a single delimiter level, skipping balanced subexpressions."""
+    j = start
+    while j < len(ts) and ts[j].text not in stops:
+        if ts[j].text in (')', ']', '}'):
+            break
+        j = matching[j] + 1 if ts[j].text in ('(', '[', '{') else j + 1
+    return j
+
+
+def pattern_shadow(ts, matching, target, name):
+    """Return the innermost unsupported binding active at the diagnostic."""
+    shadow = -1
+    for i in range(target):
+        word = ts[i].text
+        if word == '=>':
+            begin = i - 1
+            while begin >= 0 and ts[begin].text not in ('{', ',', ';', '=>'):
+                if ts[begin].text in (')', ']', '}'):
+                    begin = matching[begin]
+                begin -= 1
+            if (any(t.text == name for t in ts[begin+1:i]) and
+                    target < next_boundary(ts, matching, i+1, {','})):
+                shadow = i
+        elif word == 'for' or (word == 'let' and i and ts[i-1].text in ('if', 'while')):
+            separator = 'in' if word == 'for' else '='
+            end = next_boundary(ts, matching, i+1, {separator, '{', ';'})
+            if end >= target or ts[end].text != separator or not any(t.text == name for t in ts[i+1:end]):
+                continue
+            body = next_boundary(ts, matching, end+1, {'{', ';'})
+            if body < target and ts[body].text == '{' and target < matching[body]:
+                shadow = body
+    return shadow
+
+
 def apply_diagnostics(source, path, records):
     ts = lex(source)
     matching = pairs(ts)
@@ -361,6 +396,8 @@ def apply_diagnostics(source, path, records):
         except (ValueError, TypeError):
             reports.append(dict(rule='mut', status='ambiguous', reason='missing diagnostic location'))
             continue
+        target = next((i for i, t in enumerate(ts) if (t.line, t.column) >= (line, col)), len(ts))
+        shadow = pattern_shadow(ts, matching, target, name) if name else -1
         candidates = []
         stack = []
         parameter_scopes = set()
@@ -384,10 +421,19 @@ def apply_diagnostics(source, path, records):
                 if stack:
                     stack.pop()
             elif token.text == 'let' and i + 1 < len(ts):
+                if i and ts[i-1].text in ('if', 'while'):
+                    continue
                 binding = ts[i+1]
-                mutable = binding.text == 'mut'
+                mutable = binding.text == 'mut' and i + 2 < len(ts)
                 if mutable and i + 2 < len(ts):
                     binding = ts[i+2]
+                first = i + 2 if mutable else i + 1
+                if ts[first].text == '(' or (first + 1 < len(ts) and ts[first+1].text == '('):
+                    opening = first if ts[first].text == '(' else first + 1
+                    if (matching[opening] < target and any(t.text == name for t in ts[opening+1:matching[opening]])
+                            and all(target < matching[b] for b in stack)):
+                        shadow = max(shadow, i)
+                    continue
                 if binding.kind != 'ident' or (name and binding.text != name):
                     continue
                 if (binding.line, binding.column) <= (line, col) or (token.line, token.column) == (line, col):
@@ -400,7 +446,9 @@ def apply_diagnostics(source, path, records):
             candidates = [c for c in candidates if c[1].line == line and c[1].column == col or c[2].line == line and c[2].column == col]
         if candidates:
             scope, token, binding, mutable = max(candidates, key=lambda c: (len(c[0]), c[1].start))
-            if any(scope_id in parameter_scopes for scope_id in target_stack[len(scope):]):
+            if shadow >= 0 and token.start < ts[shadow].start:
+                reports.append(dict(rule='mut', line=line, column=col, status='ambiguous', reason='loop or pattern binding shadows the declaration'))
+            elif any(scope_id in parameter_scopes for scope_id in target_stack[len(scope):]):
                 reports.append(dict(rule='mut', line=line, column=col, status='ambiguous', reason='a function parameter shadows the binding'))
             elif not mutable:
                 edits.add((token.end, token.end, ' mut'))
@@ -462,7 +510,7 @@ def main(argv=None):
                 if source != output:
                     print('{}: changes needed'.format(path), file=sys.stderr if args.diff else sys.stdout)
                 for issue in issues:
-                    print('{}:{}:{}: {}: {}'.format(path, issue.get('line', 0), issue.get('column', 0), issue['rule'], issue.get('classification', issue.get('reason'))), file=sys.stderr if args.diff else sys.stdout)
+                    print('{}:{}:{}: {}: {}'.format(path, issue.get('line', 0), issue.get('column', 0), issue['rule'], issue.get('classification', issue.get('status', '') + ': ' + issue.get('reason', ''))), file=sys.stderr if args.diff else sys.stdout)
                 if args.diff:
                     sys.stdout.writelines(difflib.unified_diff(source.splitlines(keepends=True), output.splitlines(keepends=True), fromfile=str(path), tofile=str(path)))
         return 1 if args.check and any(a != b for _, a, b, _ in results) else 0
