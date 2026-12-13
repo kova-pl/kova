@@ -959,8 +959,9 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
         /* A frozen or promoted task is bound to its home fixed-VA stack, so
          * only that worker (or the local owner) may dispatch it. */
         bool worker_home = keel_exec_home_is_worker(rec);
-        if (worker_home) ready_push(&((ws_worker_t*)home)->frozen_ready, task, task->ops != 0);
-        else ready_push(&sched->local_frozen, task, task->ops != 0);
+        /* Ordinary yields must queue behind peers that spent their budget. */
+        ready_queue_t* queue = worker_home ? &((ws_worker_t*)home)->frozen_ready : &sched->local_frozen;
+        ready_push(queue, task, false);
         /* A worker-homed task is only visible to one specific sleeper, so a
          * single wakeup could land on the wrong worker and strand it. */
         publish_work_fast(sched, worker_home);
@@ -1132,9 +1133,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     kova_home_stack_t* home_stack = worker ? &worker->home_stack : &sched->local_home_stack;
     ready_queue_t* frozen_ready = worker ? &worker->frozen_ready : &sched->local_frozen;
     ready_queue_t* waiting = worker ? &worker->waiting : &sched->local_waiting;
-    /* Eligibility is captured at spawn. Toggling the scheduler flag only
-     * changes future spawns, so an in-flight deferred task never reaches the
-     * dispatcher without a stack. */
+    /* Freeze eligibility is fixed at spawn, even if the scheduler flag changes. */
     const bool freezable = keel_exec_freezable(rec);
     if (freezable) {
         int32_t result = kova_home_stack_prepare(home_stack, rec, &sched->stacks,

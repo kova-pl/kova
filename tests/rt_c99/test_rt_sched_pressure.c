@@ -246,6 +246,62 @@ static void test_budget_select_drain(bool cancel_first) {
     keel_mpmc_chan_destroy(pair.channel);
 }
 
+typedef struct {
+    backlog_t barrier;
+    keel_mpmc_chan_t* empty;
+    unsigned yields, resumed;
+} yield_pair_t;
+
+static void exhaust_repeatedly(void* arg) {
+    yield_pair_t* pair = arg;
+    hold_worker(&pair->barrier);
+    for (unsigned round = 1; round <= 8; ++round) {
+        int64_t value;
+        spend_budget(pair->empty);
+        CHECK(!keel_mpmc_chan_try_recv(pair->empty, &value));
+        CHECK(pair->yields == round);
+        ++pair->resumed;
+    }
+}
+
+static void yield_until_resumed(void* arg) {
+    yield_pair_t* pair = arg;
+    while (pair->resumed < 8) {
+        CHECK(++pair->yields <= 16);
+        keel_coro_yield();
+    }
+}
+
+static void test_frozen_fifo(bool local) {
+    if (!KEEL_CORO_FREEZE_SUPPORTED) return;
+    yield_pair_t pair = {.empty = keel_mpmc_chan_create(1)};
+    CHECK(pair.empty);
+    if (local) {
+        keel_local_sched_t* sched = keel_local_sched_create(2);
+        CHECK(sched);
+        keel_local_sched_set_freeze(sched, true);
+        CHECK(keel_local_sched_spawn(sched, exhaust_repeatedly, &pair) == KEEL_SPAWN_OK);
+        CHECK(keel_local_sched_spawn(sched, yield_until_resumed, &pair) == KEEL_SPAWN_OK);
+        atomic_store(&pair.barrier.release, true);
+        CHECK(keel_local_sched_wait_idle(sched, 0));
+        CHECK(keel_local_sched_stack_stats(sched).thaw_count >= 16);
+        keel_local_sched_destroy(sched);
+    } else {
+        keel_ws_sched_t* sched = keel_ws_sched_create(1, 2);
+        CHECK(sched);
+        keel_ws_sched_set_freeze(sched, true);
+        CHECK(keel_ws_sched_spawn(sched, exhaust_repeatedly, &pair) == KEEL_SPAWN_OK);
+        while (!atomic_load(&pair.barrier.started)) keel_wait_spin_yield();
+        CHECK(keel_ws_sched_spawn(sched, yield_until_resumed, &pair) == KEEL_SPAWN_OK);
+        atomic_store(&pair.barrier.release, true);
+        CHECK(keel_ws_sched_wait_idle(sched, 0));
+        CHECK(keel_ws_sched_stack_stats(sched).thaw_count >= 16);
+        keel_ws_sched_destroy(sched);
+    }
+    CHECK(pair.resumed == 8 && pair.yields == 8);
+    keel_mpmc_chan_destroy(pair.empty);
+}
+
 static void test_wait_pressure(void) {
     blocked_t b = {.loop = keel_io_loop_create_simulated(), .channel = keel_mpmc_chan_create(1)};
     keel_ws_sched_t* ws = keel_ws_sched_create(2, 2);
@@ -332,6 +388,8 @@ static void test_local_permit_drain(void) {
 }
 
 int main(void) {
+    test_frozen_fifo(true);
+    test_frozen_fifo(false);
     test_budget_select_drain(false);
     test_budget_select_drain(true);
     test_handoff_priority();
