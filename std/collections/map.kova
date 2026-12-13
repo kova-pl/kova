@@ -225,7 +225,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         return CollectionResourceStats {
             live_len: state.length,
             reserved_capacity: self.capacity(),
-            backing_units: self.bucket_capacity(),
+            backing_units: if state.slots == 0 { 0 } else { unsafe { keel_typed_buf_cap(state.slots) } },
             reclaimable_slots: state.used - state.length,
             arena_backed: self.is_arena_backed(),
         }
@@ -447,9 +447,22 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     /// Like upsert, with fallible backing growth and cold-path diagnostics.
     pub fn upsert_observed(mut self, key: K, move value: V, observer: CollectionObserver) -> Result[Option[UpsertReplaced[K, V]], CapacityRejected[MapEntryView[K, V]]] {
-        if self.header == 0 { self.try_reserve(1) catch kind {
+        if self.header == 0 {
+            let buckets = map_min_capacity()
+            if !observer.permits_elements[MapEntry[K, V]](1) ||
+                !observer.permits_backing(buckets, sizeof[MapSlot]()) ||
+                !observer.permits_backing(1, sizeof[MapHeader]()) {
+                observer.reject(CollectionResourceOp.BudgetRejected)
+                return Err(CapacityRejected[MapEntryView[K, V]] { kind: CollectionErrorKind.BudgetExceeded,
+                    value: MapEntryView[K, V] { key: key, value: move value } })
+            }
+            let started = observer.begin()
+            self.initialize(1, buckets) catch kind {
+                observer.reject(CollectionResourceOp.AllocationRejected)
                 return Err(CapacityRejected[MapEntryView[K, V]] { kind: kind, value: MapEntryView[K, V] { key: key, value: move value } })
-            } }
+            }
+            observer.complete(CollectionResourceOp.Grow, started)
+        }
         let mut state = map_load_header(self.header)
         let hash = state.seed.mix(key.hash())
         let mut bucket = self.probe(state, key, hash)
