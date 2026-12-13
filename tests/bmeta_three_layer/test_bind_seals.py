@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +10,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
 if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
     COMPILER = Path(sys.argv.pop(1)).resolve()
@@ -20,12 +22,7 @@ class BindSeals(unittest.TestCase):
     def test_transparent_aliases_keep_the_original_seals(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            bundled = root / "bin" / COMPILER.name
-            bundled.parent.mkdir()
-            shutil.copy2(COMPILER, bundled)
-            for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
-                for library in COMPILER.parent.glob(pattern):
-                    shutil.copy2(library, bundled.parent)
+            bundled = stage_distribution_compiler(COMPILER, root)
             std = root / "std"
             std.mkdir()
             upstream = std / "upstream.kova"

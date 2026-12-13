@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 FIXTURES = ROOT / "tests" / "conformance"
 
 
@@ -41,14 +43,7 @@ def harness(compiler, work, opt):
     env = os.environ.copy()
     # Run the compiler from the staged distribution so that its bundled
     # dependencies have the same annotation privileges as an installed SDK.
-    compiler = Path(compiler)
-    staged_bin = sources / "bin"
-    staged_bin.mkdir()
-    staged_compiler = staged_bin / compiler.name
-    shutil.copy2(compiler, staged_compiler)
-    for library in compiler.parent.glob("*llvm_bridge*"):
-        if library.is_file():
-            shutil.copy2(library, staged_bin / library.name)
+    staged_compiler = stage_distribution_compiler(Path(compiler), sources)
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"))
     # Keep the low-memory defaults unless the runner supplies its own budget.

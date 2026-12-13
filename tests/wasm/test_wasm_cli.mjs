@@ -687,9 +687,9 @@ async function incompleteModularRuntime(compiler, work) {
   const executable = join(bin, basename(compiler))
   await cp(compiler, executable, {dereference: true})
   for (const name of archives) await cp(join(runtimeDir, name), join(bin, name))
-  for (const dir of new Set([compilerDir, runtimeDir])) {
+  for (const dir of new Set([compilerDir, dirname(compilerDir), runtimeDir])) {
     for (const name of await readdir(dir)) {
-      if (/^(?:lib)?keel_llvm_bridge\.(?:dll|dylib|so(?:\..+)?)$/.test(name))
+      if (!existsSync(join(bin, name)) && /^(?:lib)?keel_llvm_bridge\.(?:dll|dylib|so(?:\..+)?)$/.test(name))
         await cp(join(dir, name), join(bin, name), {dereference: true})
     }
   }
