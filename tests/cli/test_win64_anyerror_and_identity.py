@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import tempfile
@@ -13,6 +14,26 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova"))).resolve()
+
+
+@contextmanager
+def temporary_directory():
+    directory = tempfile.mkdtemp()
+    try:
+        yield directory
+    finally:
+        deadline = time.monotonic() + 5
+        delay = 0.05
+        while True:
+            try:
+                shutil.rmtree(directory)
+                break
+            except PermissionError:
+                remaining = deadline - time.monotonic()
+                if os.name != "nt" or remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.2)
 
 
 def replace_with_retry(src, dst):
@@ -31,7 +52,7 @@ def replace_with_retry(src, dst):
 
 class Win64CallbackTests(unittest.TestCase):
     def emit(self, source):
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_directory() as directory:
             path = Path(directory) / "callback.kova"
             path.write_text(source, encoding="utf-8")
             return subprocess.run(
@@ -116,7 +137,7 @@ class WindowsIdentityTests(unittest.TestCase):
         import _winapi
         import ctypes
 
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_directory() as directory:
             root = Path(directory)
             original = root / "original"
             other = root / "other"
@@ -205,7 +226,7 @@ class WindowsIdentityTests(unittest.TestCase):
         self.run_with_image_swap(overlay=True)
 
     def test_relocated_image_reuse_and_replacement(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with temporary_directory() as directory:
             root = Path(directory)
             cache = root / "cache"
             compiler = root / "编译器 path" / "kova.exe"
