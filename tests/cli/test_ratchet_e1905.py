@@ -96,7 +96,7 @@ def check_todo(compiler, directory, environment):
 
     source.write_text(TESTS.replace(TRAP, "assert(true)"))
     result = run((compiler, "test", source), directory, environment, expected=1)
-    assert "E0810" in result.stderr and "Remove `todo:`" in result.stderr, result.stderr
+    assert "E0829" in result.stderr and "Remove `todo:`" in result.stderr, result.stderr
     assert "[PASS] green sibling" in result.stdout, result.stdout
     assert "[TODO/XFAIL] known trap" not in result.stdout, result.stdout
     assert "[TODO/XFAIL] known_error" in result.stdout, result.stdout
@@ -104,7 +104,7 @@ def check_todo(compiler, directory, environment):
     result = run((compiler, "test", source, "--format=agent"), directory, environment, expected=1)
     diagnostic, summary = map(json.loads, result.stdout.splitlines())
     assert summary["total_errors"] == 1 and summary["ok"] is False, summary
-    assert diagnostic["code"] == "E0810" and "isolation_test.kova:" in diagnostic["loc"], diagnostic
+    assert diagnostic["code"] == "E0829" and "isolation_test.kova:" in diagnostic["loc"], diagnostic
 
     for declaration, diagnostic in (
         ('@test("empty", todo: "  ")', "non-empty quoted"),

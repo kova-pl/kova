@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).absolute()
 PHASE_TWO = {
     "W0103", "W0105", "W0108", "W1003", "W1004", "W1006", "W1102",
-    "W1103", "W1104", "W1106", "W1107", "W1201", "W1207", "W1213",
+    "W1103", "W1104", "W1106", "W1107", "W1108", "W1201", "W1207", "W1213",
 }
 
 
@@ -485,8 +485,10 @@ fn assertion_test() { builtin.assert(true) }
             pub fn in_range() -> i8 { return builtin.lossy_to[i8](120) }
             pub fn numeric(value: f32) -> f64 { return builtin.to[f64](value) }
         """)
-        self.findings(self.lint(path, "--ai-hints"), "W1107",
-                      "float_bits", "overflow", "negative", "negated", "signed_underflow", "known_some")
+        report = self.lint(path, "--ai-hints")
+        self.findings(report, "W1107",
+                      "float_bits", "overflow", "negative", "negated", "signed_underflow")
+        self.findings(report, "W1108", "known_some")
 
     def test_loop_allocation_checks_pir_escape_and_managed_scope(self):
         path = self.source("""

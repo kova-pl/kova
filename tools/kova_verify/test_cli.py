@@ -208,7 +208,7 @@ pub fn target() -> i64 {{ return {body} }}
             capture_output=True, text=True, timeout=90,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("E1906", result.stdout + result.stderr)
+        self.assertIn("E0242", result.stdout + result.stderr)
         self.assertIn("std.todo", result.stdout + result.stderr)
 
     def test_typed_loop_contract(self):
