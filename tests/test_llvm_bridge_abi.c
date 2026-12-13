@@ -372,7 +372,7 @@ static void test_native(const char *directory, const char *sdk)
     keel_llvm_bridge_cgu *cgu = create(&options);
     keel_llvm_bridge_target_info info;
     char object[4096], output[4096], ir[2048], triple[256];
-    const char *args[6];
+    const char *args[8];
     keel_llvm_bridge_link_options link = {
         {KEEL_LLVM_BRIDGE_NATIVE, NULL}, KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE, output, args, 1
     };
@@ -468,7 +468,10 @@ static void test_native(const char *directory, const char *sdk)
 #if defined(__APPLE__)
     args[4] = "-install_name";
     args[5] = "@rpath/libbridge.dylib";
-    link.argument_count = 6;
+    /* A legacy backend response may still supply an executable stack size. */
+    args[6] = "-stack_size";
+    args[7] = "0x2000000";
+    link.argument_count = 8;
 #elif defined(_WIN32)
     args[1] = "/noentry";
     args[2] = "/noimplib";

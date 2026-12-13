@@ -839,7 +839,7 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
     const auto status = run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
                                    KEEL_LLVM_BRIDGE_LINK_FAILED, error);
 #ifdef __APPLE__
-    if (status == KEEL_LLVM_BRIDGE_OK && flavor == lld::Darwin &&
+    if (status == KEEL_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
         !keel_macho_stack(options.output_path, inputs.data(), inputs.size()))
         return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
 #endif
