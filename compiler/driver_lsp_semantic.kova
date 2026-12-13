@@ -11,6 +11,9 @@ import loader
 import driver_fmt_lint
 import parser
 import sema_json
+import driver_diag_explain
+import driver_tool_inputs
+import lint.hir_pass
 import analysis_export
 import annotations
 import annotation_schema
@@ -414,18 +417,22 @@ fn lsp_item_int(item: String, key: String) -> i64 { return lsp_integer(item, key
 
 fn lsp_semantic_diagnostics(st: CompilerState, path: String, source: String) -> String {
     let output = svec_new()
-    for records in [snapshot_diagnostics_with_trace(st, false, true), snapshot_lints(st)] {
-        let items = JsonCursor.create(records)
-        if items.expect_array_start().is_err() { continue }
-        while items.next_array_elem() catch { false } {
-            let item = items.read_raw_value() catch { break }
-            if lsp_item_text(item, "file") != path { continue }
-            let severity = if lsp_item_text(item, "severity") == "warning" { 2 } else { 1 }
-            let message = lsp_diagnostic_message(lsp_item_text(item, "message"),
-                lsp_item_text(item, "trace"), lsp_item_text(item, "hint"))
-            let _item = svec_push(output, lsp_diagnostic_json(source, lsp_item_text(item, "code"), severity,
-                message, lsp_item_int(item, "offset"), lsp_item_int(item, "length")))
-        }
+    // Use the compiler records directly, including those emitted before parsing completed.
+    for i in 0..(ivec_len(st.diagnostic_spans) / 3) {
+        let diag = snapshot_diagnostic(st, i, true)
+        if diag.file != path { continue }
+        let message = lsp_diagnostic_message(diag.message, diag.trace ?? "", d3_repair_hint(diag.code, diag.reason))
+        let _item = svec_push(output, lsp_diagnostic_json(source, diag.code,
+            if diag.severity == "warning" { 2 } else { 1 }, message, diag.offset, diag.length))
+    }
+    let lints = Vec[DriverToolDiagnostic].new()
+    defer lints.destroy()
+    hir_lint_collect(st, lints)
+    for lint in lints {
+        if lint.file != path { continue }
+        let message = lsp_diagnostic_message(lint.message, "", lint.hint)
+        let _item = svec_push(output, lsp_diagnostic_json(source, lint.code,
+            if lint.severity == "warning" { 2 } else { 1 }, message, lint.offset, lint.length))
     }
     return "[" + bmeta_join(output, ",") + "]"
 }
