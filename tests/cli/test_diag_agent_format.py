@@ -306,7 +306,18 @@ fn f() -> i64 { return Value.get() }
     array = kova.source("array.kova", "fn f() { let xs: [2]i64 = [1] }")
     recursive = kova.source("recursive.kova", "struct Node { next: Node }")
     overflow = kova.source("overflow.kova", "const BIG = comptime 9223372036854775807 + 1")
+    tuple_shape = kova.source("tuple_shape.kova", """
+struct Myoperand { value: i64 }
+fn f(x: Myoperand) { let (a, b) = x }
+""")
+    member = kova.source("member.kova", "fn f() { let x = meta.representation }")
+    annotation = kova.source("annotation.kova", "fn f() { let x = meta.annotation }")
+    unary = kova.source("unary.kova", "fn f() { let x = -true }")
     cases = [
+        (tuple_shape, "E0202", "tuple_shape", None),
+        (member, "E0815", "unknown_member", None),
+        (annotation, "E0815", "unknown_member", None),
+        (unary, "E0202", "invalid_operand", None),
         (unknown, "E0202", "unknown_type", None),
         (receiver, "E0202", "receiver_mismatch", None),
         (array, "E0202", "array_length", None),
