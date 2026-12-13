@@ -8,13 +8,15 @@ from bundled_sdk import stage_sdk
 from test_diag_agent_format import Compiler
 
 
-def check(kova, text, error=None):
+def check(kova, text, error=None, *, frontend=None):
     source = kova.source("probe.kova", text)
     if error is None:
         kova.run("check", source)
     else:
         diagnostics = kova.diagnostics(source)
         assert {d["code"] for d in diagnostics} == {error}, diagnostics
+        if frontend is not None:
+            assert [(d["line"], d["col"], d["message"]) for d in diagnostics] == [frontend]
 
 
 GOOD = "return 7"
@@ -64,7 +66,14 @@ fn target(n: i64) -> i64 {{ {body} }}
 fn bridge() -> i64 {{ return apply{argument}(1, target) }}
 @{effect}
 fn caller() -> i64 {{ return bridge() }}
-""", error)
+""", error, frontend=(9, 29, "`@no_suspend` violation: bridge -> target -> select")
+              if error == "E0220" else None)
+
+
+def test_unused_template_suspension(kova):
+    check(kova, """@no_suspend
+fn unused[T](n: T, action: fn(T) -> i64) -> i64 { return action(n) }
+""", "E0220", frontend=(2, 4, "`@no_suspend` violation: unused -> action"))
 
 
 @pytest.mark.parametrize("assignment", ["cb = wait", "if flag { cb = wait }", ""])
