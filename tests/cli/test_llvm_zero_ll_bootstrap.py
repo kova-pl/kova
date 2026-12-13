@@ -263,7 +263,8 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
         stage3, stage3_log = build(intermediate, "stage3")
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
             with self.subTest(stage=stage):
-                self.assert_in_memory(log, cgus=cgu_count)
+                # Windows --release builds keep coroutine lowering in one CGU.
+                self.assert_in_memory(log, cgus=1 if os.name == "nt" else cgu_count)
         self.assertEqual(stage2, stage3)
 
 
