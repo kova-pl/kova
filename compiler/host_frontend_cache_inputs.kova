@@ -731,16 +731,22 @@ struct HnoFile {
     path: String,
     stamp: InputFileStamp,
     sha256: String,
+    // Transient closed-key digest (SHA-256 or BLAKE3), checked at publication.
+    link_digest: String = "",
 }
 
 fn hno_path_valid(path: String) -> bool {
     return path != "" && !contains(path, "\t") && !contains(path, "\n") && !contains(path, "\r") && !contains(path, "\0")
 }
 
-fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
+fn hno_file(path: String, stamp: InputFileStamp, link_digest: String) -> Result[HnoFile, String] {
     let bytes = try hfc_read_stamped_bytes(path, stamp.size, 268435456)
     defer bytes.destroy()
     let digest = hca_sha256(bytes)
+    if link_digest != "" {
+        let actual = if starts_with(link_digest, "sha256:") { "sha256:" + digest } else { blake3_hex_bytes_buf(bytes) }
+        if actual != link_digest { return Err("link input differs from closed key " + path) }
+    }
     if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("file changed while hashing " + path)
     }
@@ -775,12 +781,16 @@ fn hno_abort(capture: HnoCapture, reason: String) {
     capture.project.clear()
 }
 
+fn hno_racy(capture: HnoCapture, stamp: InputFileStamp) -> bool {
+    return stamp.mtime_ns >= capture.racy_after || stamp.ctime_ns >= capture.racy_after
+}
+
 fn hno_track_file(capture: HnoCapture, path: String) -> Result[void, String] {
     if !hno_path_valid(path) { return Err("unrepresentable input path") }
     if capture.files.contains(path) { return Ok(void) }
     let stamp = try hca_file_stamp(path)
-    let file = if stamp.mtime_ns > capture.racy_after || stamp.ctime_ns > capture.racy_after {
-        let checked = try hno_file(path, stamp)
+    let file = if hno_racy(capture, stamp) {
+        let checked = try hno_file(path, stamp, "")
         hfc_debug("captured racy no-op input " + path)
         checked
     } else {

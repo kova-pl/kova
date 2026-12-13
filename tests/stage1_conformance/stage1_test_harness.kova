@@ -4,7 +4,6 @@ import kova_s1
 import cgu_codegen_probe
 import diag_type_name_stdin_test
 import kir_post_emit_verify_test
-import opt.input_discovery_index.{InputFileStamp}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.mem.{ArenaMgr}
@@ -94,14 +93,13 @@ fn check_gnu_link_candidate(root: String) -> Result[void, String] {
     let command = Cmd.new("ln") catch { return Err("start symlink fixture") }
     let result = command.arg("-s").arg(target).arg(candidate).output_checked() catch { return Err("create symlink fixture") }
     result.destroy()
-    let stamp = hca_directory_stamp(dir)
 
     let args = Vec[String].new()
     let objects = Vec[String].new()
     let flags = Vec[String].new()
     let project = Vec[i64].new()
     let output = Vec[String].new()
-    let files = HashMap[String, InputFileStamp].new()
+    let files = HashMap[String, HnoFile].new()
     let dirs = Vec[HnoDirectory].new()
     let aliases = HashMap[String, String].new()
     let link = Vec[HnoLink].new()
@@ -114,8 +112,29 @@ fn check_gnu_link_candidate(root: String) -> Result[void, String] {
     args.push("-L" + dir)
     let action = LilLinkAction { target: "x86_64-unknown-linux-gnu", opt_level: 0,
         output: "program", global_cache_dir: "", objects: objects, args: args, discard_object_paths: false }
-    let capture = HnoCapture { cwd: root, start: 0, project: project, output: output,
+    let initial = try hca_file_stamp(archive)
+    let cutoff = if initial.mtime_ns > initial.ctime_ns { initial.mtime_ns } else { initial.ctime_ns }
+    let capture = HnoCapture { cwd: root, racy_after: cutoff, project: project, output: output,
         files: files, dirs: dirs, aliases: aliases, link: link }
+    // Equality with the cutoff is racy. Only a pre-restore observation
+    // can bind this previously unknown file, never a fresh link report.
+    let sha = "sha256:" + host_content_sha256("fallback library")
+    assert_msg(hno_bind_link_input(capture, archive, archive, initial, sha, true).is_err(),
+        "accepted a late racy library")
+    assert_msg(!files.contains(archive), "late observation became a pre-link input")
+    try hno_bind_link_input(capture, archive, archive, initial, sha, false)
+    let bound = files.get(archive) ?? { return Err("missing closed link input") }
+    assert_eq(bound.link_digest, sha)
+    assert_msg(hno_unchanged_file(bound, "R"), "rejected unchanged closed link input")
+    try hpb_write(archive, "modified library")
+    assert_msg(!hno_unchanged_file(bound, "R"), "accepted library changed after restore key")
+    // Supply the new stamp to simulate a collision. Publication must
+    // compare the actual bytes with either kind of closed-key digest.
+    let changed = try hca_file_stamp(archive)
+    assert_msg(hno_file(archive, changed, sha).is_err(), "ignored SHA-256 link key")
+    assert_msg(hno_file(archive, changed, host_frontend_digest("fallback library")).is_err(),
+        "ignored BLAKE3 link key")
+    let stamp = hca_directory_stamp(dir)
     let before = try hac_link_seed(Some(capture), action, "linux", "compiler", objects, flags, true)
     let resolution = aliases.get(candidate) ?? { return Err("no-op manifest omitted the dangling candidate") }
     assert_eq(resolution, "")
