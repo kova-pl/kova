@@ -4,11 +4,11 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import textwrap
 
 from test_print_link_args_and_perf_hints import CliTest
+from tests.migrated_l3.compiler_sidecar import stage_distribution_compiler
 from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
 
 
@@ -545,11 +545,9 @@ fn assertion_test() { builtin.assert(true) }
     def test_large_copy_uses_exact_layout_and_honors_explicit_budget(self):
         # The copy budget annotation is available in bundled sources.
         sdk = self.work / "sdk"
-        (sdk / "bin").mkdir(parents=True)
+        compiler = stage_distribution_compiler(COMPILER, sdk)
         (sdk / "std").mkdir()
         (sdk / "core").mkdir()
-        compiler = sdk / "bin" / COMPILER.name
-        shutil.copy2(COMPILER, compiler)
         fixture = self.source("""
             struct CacheLine { words: [8]i64 }
             struct Below { words: [7]i64 }
