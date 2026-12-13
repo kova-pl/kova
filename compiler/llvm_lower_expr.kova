@@ -833,12 +833,7 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         return Ok(LilValue { ty: "bool", ir: if raw == "1" || raw == "true" { "true" } else { "false" } })
     }
     if head == "str" { return lil_string(b, try lil_word(m, at, 0)) }
-    if head == "FMT_SPEC" || head == "fmt_spec" || head == "LOG_TEMPLATE" || head == "log_template" {
-        return lil_format(b, at, head == "LOG_TEMPLATE" || head == "log_template")
-    }
-    if head == "SQL_QUERY" || head == "sql_query" || head == "CMD_SPEC" || head == "cmd_spec" {
-        return lil_native_template(b, at, head == "SQL_QUERY" || head == "sql_query")
-    }
+    if head == "FMT_SPEC" || head == "fmt_spec" { return lil_format(b, at) }
     if head == "SPAWN_CLOSURE" || head == "SCOPE_SPAWN_CLOSURE" {
         return lil_spawn(b, at, head == "SCOPE_SPAWN_CLOSURE")
     }
@@ -1211,18 +1206,8 @@ fn lil_fmt_item(b: LilBody, buffer: LilValue, item: LilValue, spec: String) -> R
     return lil_buf_cstr(b, buffer, text.ir)
 }
 
-fn lil_format(b: LilBody, at: i64, log: bool) -> Result[LilValue, String] {
+fn lil_format(b: LilBody, at: i64) -> Result[LilValue, String] {
     let m = b.module
-    let skip = if log { lil_label(b) } else { "" }
-    if log {
-        try lil_declare(m, "keel_env_get", "ptr", "ptr", "")
-        try lil_declare(m, "strcmp", "i32", "ptr, ptr", "")
-        let env = lil_value(b, "ptr:u8", "call ptr @keel_env_get(ptr " + lil_c_literal(m, "KEEL_LOG") + ")")
-        let equal = lil_value(b, "i32", "call i32 @strcmp(ptr " + env.ir + ", ptr " + lil_c_literal(m, "1") + ")")
-        let write = lil_label(b)
-        try lil_branch(b, try lil_compare(b, "eq", equal, LilValue { ty: "i32", ir: "0" }), write, skip)
-        lil_block(b, write)
-    }
     try lil_declare(m, "keel_buf_new", "i64", "", "")
     try lil_declare(m, "keel_buf_free", "void", "i64", "")
     try lil_declare(m, "keel_buf_as_str", "ptr", "i64", "")
@@ -1241,22 +1226,11 @@ fn lil_format(b: LilBody, at: i64, log: bool) -> Result[LilValue, String] {
         if cursor >= end { break }
         let spec = lil_text(m, cursor)
         let value = try lil_expr(b, lil_next(m, cursor))
-        if lil_dead(b) {
-            if log { lil_block(b, skip) }
-            return Ok(lil_void())
-        }
+        if lil_dead(b) { return Ok(lil_void()) }
         try lil_fmt_item(b, buffer, value, spec)
         cursor = lil_next(m, lil_next(m, cursor))
     }
     let text = lil_value(b, "ptr:u8", "call ptr @keel_buf_as_str(i64 " + buffer.ir + ")")
-    if log {
-        try lil_declare(m, "keel_println", "void", "ptr", "")
-        lil_instruction(b, "call void @keel_println(ptr " + text.ir + ")")
-        try lil_cleanup_to(b, cleanup)
-        lil_jump(b, skip)
-        lil_block(b, skip)
-        return Ok(lil_void())
-    }
     let out = try lil_alloca(b, "str")
     let word = lil_word_type(m)
     try lil_declare(m, "keel_buf_byte_len", word, "i64", "")
@@ -1266,36 +1240,4 @@ fn lil_format(b: LilBody, at: i64, log: bool) -> Result[LilValue, String] {
                     (try lil_typed(m, len)) + ", i32 0)")
     try lil_cleanup_to(b, cleanup)
     return lil_load(b, out)
-}
-
-fn lil_sql_param(b: LilBody, value: LilValue) -> Result[LilValue, String] {
-    let ty = "enum:SqlParam"
-    let info = b.module.types.get(ty) ?? { return Err("missing SqlParam declaration") }
-    let kind = if lil_float(value.ty) { 2 } else if value.ty == "bool" { 3 } else if lil_is_text(value.ty) { 4 }
-               else if value.ty == "char" { 5 } else if lil_unsigned(value.ty) { 1 } else { 0 }
-    let payload_types = ["i64", "u64", "f64", "bool", "str", "char"]
-    let payload = try lil_cast(b, value, payload_types[kind])
-    let initial = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" },
-                                 LilValue { ty: lil_enum_tag(info), ir: i64_text(kind) }, "0")
-    let slot = try lil_alloca(b, ty)
-    try lil_store(b, slot, initial)
-    try lil_store(b, try lil_error_payload(b, slot, payload.ty), payload)
-    return lil_load(b, slot)
-}
-
-fn lil_native_template(b: LilBody, at: i64, sql: bool) -> Result[LilValue, String] {
-    let m = b.module
-    let args = Vec[LilValue].new()
-    defer args.destroy()
-    let text = try lil_string(b, try lil_word(m, at, 0))
-    let mut i = lil_arg(m, at, 1)
-    while i >= 0 && i < lil_next(m, at) {
-        let value = try lil_expr(b, i)
-        args.push(if sql { try lil_sql_param(b, value) } else { value })
-        i = lil_next(m, i)
-    }
-    let ty = if sql { "struct:SqlQuery" } else { "struct:CmdSpec" }
-    let slice = try lil_slice_elements(b, if sql { "slice:enum:SqlParam" } else { "slice:str" }, args)
-    let first = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, text, "0")
-    return lil_insert(b, first, slice, "1")
 }
