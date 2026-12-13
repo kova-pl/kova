@@ -182,3 +182,18 @@ fn make() -> fn() -> i64 {{ println("make"); return target }}
 fn target() -> i64 {{ return 1 }}
 pub fn store(cb: fn() -> i64) -> Job {{ return Job.Run({payload}) }}
 """, error)
+
+
+@pytest.mark.parametrize("effect,code", [("no_suspend", "E0220"), ("no_alloc", "E0219")])
+@pytest.mark.parametrize("guaranteed", [False, True])
+def test_generic_callback_contract(kova, effect, code, guaranteed):
+    promise = f"@{effect} " if guaranteed else ""
+    check(kova, f"""struct Holder[T] {{ action: {promise}fn(T) -> i64 }}
+@{effect}
+fn local[T](n: T, first: @{effect} fn(T) -> i64) -> i64 {{
+    let mut cb: {promise}fn(T) -> i64 = first
+    return cb(n)
+}}
+@{effect}
+fn field[T](n: T, h: Holder[T]) -> i64 {{ return h.action(n) }}
+""", None if guaranteed else code)
