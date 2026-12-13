@@ -187,7 +187,7 @@ bool keel_coro_park_interruptible(keel_carrier_waker_t waker, uint64_t deadline_
 typedef struct {
     uint64_t total_allocated;   /* Cumulative mappings or Fiber handles created. */
     uint64_t pool_reused;
-    size_t live_stacks;        /* Checked out by active tasks, including parked tasks. */
+    size_t live_stacks;        /* Leased stacks, excluding private ranges held by frozen images. */
     size_t cached_stacks;
     /* Tier 2 below-SP physical-page reclaim. */
     uint64_t reclaimed_pages;
@@ -311,10 +311,9 @@ keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched);
 keel_coro_slab_stats_t keel_ws_sched_slab_stats(keel_ws_sched_t* sched);
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
-/* Tier 3 opt-in: a worker lazily reserves one fixed-VA execution stack and
- * freezes parked tasks' live slices into heap buffers so the stack can serve
- * the next task. The default is off, and the feature is disabled on fibers
- * and sanitizer builds. */
+/* Tier 3 opt-in: frozen images retain their stack addresses until thaw.
+ * New peers use private stacks while the worker's home stack is reserved.
+ * Disabled by default and unavailable on fibers and sanitizer builds. */
 void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled);
 /* Drop cached stack mappings and their physical pages. Returns the number of
  * cached stacks that were reclaimed. */
