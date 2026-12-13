@@ -397,6 +397,18 @@ pub fn outer() { middle() }
         "traces": [{"loc": effect["loc"], "trace": "outer -> middle -> leaf"}],
     }, traces
 
+    source = kova.source("suspend.kova", """
+package runtime.effects
+extern "C" fn keel_coro_yield()
+fn middle() { unsafe { keel_coro_yield() } }
+@no_suspend
+@no_sanitize
+fn outer() { middle() }
+""")
+    records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+    effect = next(record for record in records if record["code"] == "E0922")
+    assert effect["callee"] == "middle" and " -> " not in effect["msg"], effect
+
 
 if __name__ == "__main__":
     args = sys.argv[1:] or [os.environ.get("KOVA_BIN", "")]
