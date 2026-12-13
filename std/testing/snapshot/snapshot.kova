@@ -4,25 +4,16 @@
 @experimental(reason: "Test and simulation interfaces may change")
 package std.testing.snapshot
 
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.fs.{path_dirname, path_join}
-import std.internal.rt.{
-    keel_buf_as_str,
-    keel_buf_free,
-    keel_buf_new,
-    keel_buf_push_byte,
-    keel_buf_push_str,
-}
 import std.json.{JsonBuilder, json_pretty}
 import std.process.{env_get}
-import std.text.{byte_at, byte_slice, ends_with, join, lines, split_vec, starts_with}
+import std.text.{byte_at, byte_slice, ends_with, split_vec, starts_with}
 
 import diff.{unified_diff}
 import lock.{open_snapshot_lock, release_snapshot_lock}
-
-@no_suspend
-extern "C" fn keel_buf_take_text_value(buffer: i64) -> i64
 
 // Share the runtime OsFs capability between snapshot I/O and sidecar locking.
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -36,9 +27,10 @@ extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 
 const SNAPSHOT_FORMAT: String = "keel-snapshot v1"
 const SNAPSHOT_MAX_BYTES: i64 = 16777216
+const REDACTION_ALLOC_ERROR: String = "cannot allocate JSON redaction rules"
 const JSON_MAX_DEPTH: i64 = 64
 
-pub type RedactFn = fn(String) -> String
+pub type RedactFn = @no_suspend fn(String) -> String
 
 pub enum SnapshotErrorKind {
     InvalidName,
@@ -99,13 +91,16 @@ pub struct JsonRedactionRule {
 pub struct JsonRedactions {
     rules: Vec[JsonRedactionRule],
     unordered_paths: Vec[String],
+    // Keep builders chainable, but never render with a partial rule set.
+    allocation_failed: bool,
 }
 
 impl JsonRedactions {
     pub fn new() -> JsonRedactions {
         return JsonRedactions {
-            rules: Vec[JsonRedactionRule].create(),
-            unordered_paths: Vec[String].create(),
+            rules: Vec[JsonRedactionRule].new(),
+            unordered_paths: Vec[String].new(),
+            allocation_failed: false,
         }
     }
 
@@ -113,62 +108,64 @@ impl JsonRedactions {
     pub fn create() -> JsonRedactions { return JsonRedactions.new() }
 
     pub fn standard() -> JsonRedactions {
-        let mut redactions = JsonRedactions.create()
-        let _ = redactions.add_field("id", "[id]")
-        let _ = redactions.add_field("*_id", "[id]")
-        let _ = redactions.add_field("id_*", "[id]")
-        let _ = redactions.add_field("uuid", "[uuid]")
-        let _ = redactions.add_field("timestamp", "[timestamp]")
+        let mut redactions = JsonRedactions.new()
+        redactions = redactions.add_field("id", "[id]")
+        redactions = redactions.add_field("*_id", "[id]")
+        redactions = redactions.add_field("id_*", "[id]")
+        redactions = redactions.add_field("uuid", "[uuid]")
+        redactions = redactions.add_field("timestamp", "[timestamp]")
         return redactions
     }
 
-    pub fn add_path(mut self, path: String, marker: String) -> JsonRedactions {
-        self.rules.push(JsonRedactionRule {
+    fn add_rule(move self, rule: JsonRedactionRule) -> JsonRedactions {
+        let mut result = move self
+        result.rules.try_push(rule) catch { result.allocation_failed = true }
+        return result
+    }
+
+    pub fn add_path(move self, path: String, marker: String) -> JsonRedactions {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Path,
             pattern: path,
             action: JsonRedactionAction.Marker(marker),
         })
-        return self
     }
 
-    pub fn add_field(mut self, pattern: String, marker: String) -> JsonRedactions {
-        self.rules.push(JsonRedactionRule {
+    pub fn add_field(move self, pattern: String, marker: String) -> JsonRedactions {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Field,
             pattern: pattern,
             action: JsonRedactionAction.Marker(marker),
         })
-        return self
     }
 
-    pub fn add_path_callback(mut self, path: String, callback: RedactFn) -> JsonRedactions {
-        self.rules.push(JsonRedactionRule {
+    pub fn add_path_callback(move self, path: String, callback: RedactFn) -> JsonRedactions {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Path,
             pattern: path,
             action: JsonRedactionAction.Callback(callback),
         })
-        return self
     }
 
-    pub fn add_field_callback(mut self, pattern: String, callback: RedactFn) -> JsonRedactions {
-        self.rules.push(JsonRedactionRule {
+    pub fn add_field_callback(move self, pattern: String, callback: RedactFn) -> JsonRedactions {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Field,
             pattern: pattern,
             action: JsonRedactionAction.Callback(callback),
         })
-        return self
     }
 
-    pub fn add_unordered_path(mut self, path: String) -> JsonRedactions {
-        self.unordered_paths.push(path)
-        return self
+    pub fn add_unordered_path(move self, path: String) -> JsonRedactions {
+        let mut result = move self
+        result.unordered_paths.try_push(path) catch { result.allocation_failed = true }
+        return result
     }
 
     pub fn rule_count(self) -> i64 { return self.rules.len() }
     pub fn unordered_count(self) -> i64 { return self.unordered_paths.len() }
 
-    pub fn destroy(self) -> void {
-        let rules = self.rules
-        let unordered_paths = self.unordered_paths
+    pub fn destroy(move self) -> void {
+        let JsonRedactions { rules: move rules, unordered_paths: move unordered_paths, .. } = move self
         rules.destroy()
         unordered_paths.destroy()
     }
@@ -184,58 +181,62 @@ pub struct SnapshotOptions {
 }
 
 impl SnapshotOptions {
-    pub fn with_suite(mut self, suite: String) -> SnapshotOptions {
-        self.suite = suite
-        return self
+    pub fn with_suite(move self, suite: String) -> SnapshotOptions {
+        let mut result = move self
+        result.suite = suite
+        return result
     }
 
-    pub fn with_sort_lines(mut self, enabled: bool) -> SnapshotOptions {
-        self.sort_lines = enabled
-        return self
+    pub fn with_sort_lines(move self, enabled: bool) -> SnapshotOptions {
+        let mut result = move self
+        result.sort_lines = enabled
+        return result
     }
 
-    pub fn with_context_lines(mut self, count: i64) -> SnapshotOptions {
-        self.context_lines = count
-        return self
+    pub fn with_context_lines(move self, count: i64) -> SnapshotOptions {
+        let mut result = move self
+        result.context_lines = count
+        return result
     }
 
-    // Takes ownership of the supplied rules and releases the previous rules.
-    pub fn with_redactions(mut self, redactions: JsonRedactions) -> SnapshotOptions {
-        let previous = self.redactions
-        self.redactions = redactions
-        previous.destroy()
-        return self
+    pub fn with_redactions(move self, move redactions: JsonRedactions) -> SnapshotOptions {
+        let settings = self.settings()
+        self.destroy()
+        return SnapshotOptions {
+            directory: settings.directory,
+            suite: settings.suite,
+            sort_lines: settings.sort_lines,
+            context_lines: settings.context_lines,
+            respect_environment: settings.respect_environment,
+            redactions: move redactions,
+        }
     }
 
-    pub fn with_environment_update(mut self, enabled: bool) -> SnapshotOptions {
-        self.respect_environment = enabled
-        return self
+    pub fn with_environment_update(move self, enabled: bool) -> SnapshotOptions {
+        let mut result = move self
+        result.respect_environment = enabled
+        return result
     }
 
-    pub fn destroy(self) -> void {
-        let redactions = self.redactions
+    pub fn destroy(move self) -> void {
+        let SnapshotOptions { redactions: move redactions, .. } = move self
         redactions.destroy()
     }
 }
 
-fn options_for_redactions(redactions: JsonRedactions) -> SnapshotOptions {
+pub fn snapshot_options() -> SnapshotOptions {
     return SnapshotOptions {
         directory: "snapshots",
         suite: "",
         sort_lines: false,
         context_lines: 3,
         respect_environment: true,
-        redactions: redactions,
+        redactions: JsonRedactions.new(),
     }
 }
 
-pub fn snapshot_options() -> SnapshotOptions {
-    return options_for_redactions(JsonRedactions.create())
-}
-
 pub fn snapshot_options_in(directory: String) -> SnapshotOptions {
-    let options = snapshot_options()
-    let mut result = options
+    let mut result = snapshot_options()
     result.directory = directory
     return result
 }
@@ -303,7 +304,7 @@ pub fn valid_snapshot_name(name: String) -> bool {
     defer pieces.destroy()
     let mut index = 0
     while index < pieces.len() {
-        let segment = pieces.get(index) ?? ""
+        let segment = pieces.index_get(index)
         if index + 1 == pieces.len() {
             if !safe_segment(segment) { return false }
         } else if !safe_directory_segment(segment) { return false }
@@ -319,7 +320,7 @@ fn valid_directory(path: String) -> bool {
     defer pieces.destroy()
     let mut index = 0
     while index < pieces.len() {
-        if !safe_directory_segment(pieces.get(index) ?? "") { return false }
+        if !safe_directory_segment(pieces.index_get(index)) { return false }
         index += 1
     }
     return true
@@ -331,58 +332,42 @@ fn snapshot_path(directory: String, name: String, suffix: String) -> String {
     return path_join(directory, leaf)
 }
 
-fn byte_buffer_text(buffer: i64) -> String {
-    return unsafe { keel_buf_as_str(buffer) } + ""
-}
-
-fn json_quote_text(value: String) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    unsafe { keel_buf_push_byte(buffer, 34) }
+fn json_quote_text(value: String) -> Result[String, BytesErr] {
+    let mut buffer = Bytes.try_with_capacity(value.len() + 2)?
+    defer buffer.destroy()
+    buffer.push_byte(34)?
     let mut index = 0
     let length = value.len()
     while index < length {
         let ch = builtin.to[i64](value[index])
         if ch == 34 || ch == 92 {
-            unsafe {
-                keel_buf_push_byte(buffer, 92)
-                keel_buf_push_byte(buffer, ch)
-            }
+            buffer.push_byte(92)?
+            buffer.push_byte(builtin.truncate[u8](ch))?
         } else if ch == 8 {
-            unsafe { keel_buf_push_str(buffer, "\\b") }
+            buffer.append_str("\\b")?
         } else if ch == 9 {
-            unsafe { keel_buf_push_str(buffer, "\\t") }
+            buffer.append_str("\\t")?
         } else if ch == 10 {
-            unsafe { keel_buf_push_str(buffer, "\\n") }
+            buffer.append_str("\\n")?
         } else if ch == 12 {
-            unsafe { keel_buf_push_str(buffer, "\\f") }
+            buffer.append_str("\\f")?
         } else if ch == 13 {
-            unsafe { keel_buf_push_str(buffer, "\\r") }
+            buffer.append_str("\\r")?
         } else if ch < 32 {
             let high = ch >> 4
             let low = ch & 15
             let high_char = if high < 10 { high + 48 } else { high + 87 }
             let low_char = if low < 10 { low + 48 } else { low + 87 }
-            unsafe {
-                keel_buf_push_str(buffer, "\\u00")
-                keel_buf_push_byte(buffer, high_char)
-                keel_buf_push_byte(buffer, low_char)
-            }
+            buffer.append_str("\\u00")?
+            buffer.push_byte(builtin.truncate[u8](high_char))?
+            buffer.push_byte(builtin.truncate[u8](low_char))?
         } else {
-            unsafe { keel_buf_push_byte(buffer, ch) }
+            buffer.push_byte(builtin.truncate[u8](ch))?
         }
         index += 1
     }
-    unsafe { keel_buf_push_byte(buffer, 34) }
-    return byte_buffer_text(buffer)
-}
-
-fn snapshot_header_sorted(name: String, suite: String, kind: String, sort_lines: bool) -> String {
-    return "# " + SNAPSHOT_FORMAT + "\n" +
-    "name: " + json_quote_text(name) + "\n" +
-    "suite: " + json_quote_text(suite) + "\n" +
-    "kind: " + json_quote_text(kind) + "\n" +
-    "sort_lines: " + (if sort_lines { "true" } else { "false" }) + "\n\n"
+    buffer.push_byte(34)?
+    return buffer.to_str()
 }
 
 fn text_less(left: String, right: String) -> bool {
@@ -399,26 +384,6 @@ fn text_less(left: String, right: String) -> bool {
     return left_length < right_length
 }
 
-fn normalize_newlines(actual: String) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let length = actual.len()
-    let mut index = 0
-    while index < length {
-        let ch = builtin.to[i64](actual[index])
-        if ch == 13 {
-            unsafe { keel_buf_push_byte(buffer, 10) }
-            if index + 1 < length && actual[index + 1] == 10 {
-                index += 1
-            }
-        } else {
-            unsafe { keel_buf_push_byte(buffer, ch) }
-        }
-        index += 1
-    }
-    return byte_buffer_text(buffer)
-}
-
 fn trim_trailing_newlines(value: String) -> String {
     let length = value.len()
     let mut end = length
@@ -429,22 +394,36 @@ fn trim_trailing_newlines(value: String) -> String {
     return byte_slice(value, 0, end)
 }
 
-fn normalize_text(actual: String, sort_lines: bool) -> String {
-    let converted = normalize_newlines(actual)
-    let rows = lines(converted)
+fn normalize_text(actual: String, sort_lines: bool) -> Result[String, BytesErr] {
+    let mut rows = Vec[String].new()
     defer rows.destroy()
-    if sort_lines {
-        rows.sort_by(text_less)
+    // Split CR, LF and CRLF directly. A final separator terminates the last row.
+    let mut start = 0
+    while start < actual.len() {
+        let mut end = start
+        while end < actual.len() && actual[end] != 10 && actual[end] != 13 {
+            end += 1
+        }
+        rows.try_push(byte_slice(actual, start, end)) catch { return Err(BytesErr.OutOfMemory) }
+        start = end + 1
+        if start < actual.len() && actual[end] == 13 && actual[start] == 10 {
+            start += 1
+        }
     }
-    let mut body = join(rows, "\n")
-    body = trim_trailing_newlines(body)
-    if body != "" {
-        body = body + "\n"
+    if sort_lines { rows.sort_by(text_less) }
+    let mut count = rows.len()
+    while count > 0 && rows.index_get(count - 1) == "" { count -= 1 }
+    let mut buffer = Bytes.try_with_capacity(actual.len())?
+    defer buffer.destroy()
+    for index in 0..count {
+        buffer.append_str(rows.index_get(index))?
+        buffer.push_byte(10)?
     }
-    return body
+    return buffer.to_str()
 }
 
 struct JsonError {
+    kind: SnapshotErrorKind,
     offset: i64,
     reason: String,
 }
@@ -475,7 +454,11 @@ struct JsonParseResult {
 }
 
 fn snapshot_json_error(offset: i64, reason: String) -> JsonError {
-    return JsonError { offset: offset, reason: reason }
+    return JsonError { kind: SnapshotErrorKind.InvalidJson, offset: offset, reason: reason }
+}
+
+fn json_allocation_error(offset: i64, reason: String) -> JsonError {
+    return JsonError { kind: SnapshotErrorKind.Io, offset: offset, reason: reason }
 }
 
 fn json_skip_space(source: String, start: i64) -> i64 {
@@ -507,30 +490,48 @@ fn snapshot_json_hex_quad(source: String, start: i64) -> i64 {
     return value
 }
 
-fn push_utf8(buffer: i64, code: i64) -> void {
-    unsafe {
-        if code < 128 {
-            keel_buf_push_byte(buffer, code)
-        } else if code < 2048 {
-            keel_buf_push_byte(buffer, 192 | (code >> 6))
-            keel_buf_push_byte(buffer, 128 | (code & 63))
-        } else if code < 65536 {
-            keel_buf_push_byte(buffer, 224 | (code >> 12))
-            keel_buf_push_byte(buffer, 128 | ((code >> 6) & 63))
-            keel_buf_push_byte(buffer, 128 | (code & 63))
-        } else {
-            keel_buf_push_byte(buffer, 240 | (code >> 18))
-            keel_buf_push_byte(buffer, 128 | ((code >> 12) & 63))
-            keel_buf_push_byte(buffer, 128 | ((code >> 6) & 63))
-            keel_buf_push_byte(buffer, 128 | (code & 63))
-        }
+fn push_utf8(mut buffer: Bytes, code: i64) -> Result[void, BytesErr] {
+    if code < 128 {
+        buffer.push_byte(builtin.truncate[u8](code))?
+    } else if code < 2048 {
+        buffer.push_byte(builtin.truncate[u8](192 | (code >> 6)))?
+        buffer.push_byte(builtin.truncate[u8](128 | (code & 63)))?
+    } else if code < 65536 {
+        buffer.push_byte(builtin.truncate[u8](224 | (code >> 12)))?
+        buffer.push_byte(builtin.truncate[u8](128 | ((code >> 6) & 63)))?
+        buffer.push_byte(builtin.truncate[u8](128 | (code & 63)))?
+    } else {
+        buffer.push_byte(builtin.truncate[u8](240 | (code >> 18)))?
+        buffer.push_byte(builtin.truncate[u8](128 | ((code >> 12) & 63)))?
+        buffer.push_byte(builtin.truncate[u8](128 | ((code >> 6) & 63)))?
+        buffer.push_byte(builtin.truncate[u8](128 | (code & 63)))?
     }
+    return Ok(void)
+}
+
+// Bytes.to_str rejects NUL. JSON escapes can encode it, so copy the validated
+// UTF-8 by length using the same checked string ABI as the Bytes runtime.
+@repr(.c)
+struct JsonTextSnapshot {
+    words: [3]u64,
+    status: i64,
+}
+
+extern "C" fn keel_str_copy_snapshot(data: *const u8, size: usize, oom: i64) -> JsonTextSnapshot
+
+fn decoded_json_text(mut buffer: Bytes, pos: i64) -> Result[String, JsonError] {
+    let bytes = buffer.as_slice()
+    if bytes.len() == 0 { return Ok("") }
+    let copy = unsafe { keel_str_copy_snapshot(bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()), 1) }
+    if copy.status != 0 { return Err(json_allocation_error(pos, "out of memory decoding string")) }
+    let words = copy.words[0..3]
+    let address = unsafe { builtin.addr(words.as_ptr()) }
+    return Ok(unsafe { *ptr.from_addr[*const String](address) })
 }
 
 fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseResult, JsonError] {
-    let buffer = unsafe { keel_buf_new() }
-    if buffer == 0 { return Err(snapshot_json_error(start, "out of memory decoding string")) }
-    defer { unsafe { keel_buf_free(buffer) } }
+    let mut buffer = Bytes.new()
+    defer buffer.destroy()
     let mut pos = start + 1
     while pos < source.len() {
         let ch = byte_at(source, pos)
@@ -538,8 +539,8 @@ fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseRes
             return Ok(JsonParseResult {
                 node: SnapshotJsonNode {
                     kind: SnapshotJsonKind.String,
-                    scalar: unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) },
-                    children: Vec[JsonEntry].create(),
+                    scalar: decoded_json_text(mut buffer, pos)?,
+                    children: Vec[JsonEntry].new(),
                 },
                 next: pos + 1,
             })
@@ -547,55 +548,50 @@ fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseRes
         if ch < 32 {
             return Err(snapshot_json_error(pos, "control character in string"))
         }
-        if ch != 92 {
-            unsafe { keel_buf_push_byte(buffer, ch) }
-            pos += 1
-            continue
-        }
+        let mut decoded = ch
         pos += 1
-        if pos >= source.len() { return Err(snapshot_json_error(pos, "unterminated escape")) }
-        let escaped = byte_at(source, pos)
-        if escaped == 34 || escaped == 47 || escaped == 92 {
-            unsafe { keel_buf_push_byte(buffer, escaped) }
-            pos += 1
-        } else if escaped == 98 {
-            unsafe { keel_buf_push_byte(buffer, 8) }
-            pos += 1
-        } else if escaped == 102 {
-            unsafe { keel_buf_push_byte(buffer, 12) }
-            pos += 1
-        } else if escaped == 110 {
-            unsafe { keel_buf_push_byte(buffer, 10) }
-            pos += 1
-        } else if escaped == 114 {
-            unsafe { keel_buf_push_byte(buffer, 13) }
-            pos += 1
-        } else if escaped == 116 {
-            unsafe { keel_buf_push_byte(buffer, 9) }
-            pos += 1
-        } else if escaped == 117 {
-            if pos + 5 > source.len() { return Err(snapshot_json_error(pos, "short unicode escape")) }
-            let code = snapshot_json_hex_quad(source, pos + 1)
-            if code < 0 { return Err(snapshot_json_error(pos, "invalid unicode escape")) }
-            pos += 5
-            if code >= 55296 && code <= 56319 {
-                if pos + 6 > source.len() || byte_at(source, pos) != 92 ||
-                byte_at(source, pos + 1) != 117 {
-                    return Err(snapshot_json_error(pos, "missing low surrogate"))
+        if ch == 92 {
+            if pos >= source.len() { return Err(snapshot_json_error(pos, "unterminated escape")) }
+            let escaped = byte_at(source, pos)
+            if escaped == 117 {
+                if pos + 5 > source.len() { return Err(snapshot_json_error(pos, "short unicode escape")) }
+                let mut code = snapshot_json_hex_quad(source, pos + 1)
+                if code < 0 { return Err(snapshot_json_error(pos, "invalid unicode escape")) }
+                pos += 5
+                if code >= 55296 && code <= 56319 {
+                    if pos + 6 > source.len() || byte_at(source, pos) != 92 ||
+                    byte_at(source, pos + 1) != 117 {
+                        return Err(snapshot_json_error(pos, "missing low surrogate"))
+                    }
+                    let low = snapshot_json_hex_quad(source, pos + 2)
+                    if low < 56320 || low > 57343 {
+                        return Err(snapshot_json_error(pos, "invalid low surrogate"))
+                    }
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                    pos += 6
+                } else if code >= 56320 && code <= 57343 {
+                    return Err(snapshot_json_error(pos, "unexpected low surrogate"))
                 }
-                let low = snapshot_json_hex_quad(source, pos + 2)
-                if low < 56320 || low > 57343 {
-                    return Err(snapshot_json_error(pos, "invalid low surrogate"))
+                push_utf8(mut buffer, code) catch {
+                    return Err(json_allocation_error(pos, "out of memory decoding string"))
                 }
-                push_utf8(buffer, 65536 + (code - 55296) * 1024 + low - 56320)
-                pos += 6
-            } else if code >= 56320 && code <= 57343 {
-                return Err(snapshot_json_error(pos, "unexpected low surrogate"))
-            } else {
-                push_utf8(buffer, code)
+                continue
             }
-        } else {
-            return Err(snapshot_json_error(pos, "invalid escape"))
+            decoded = match escaped {
+                34 => 34,
+                47 => 47,
+                92 => 92,
+                98 => 8,
+                102 => 12,
+                110 => 10,
+                114 => 13,
+                116 => 9,
+                _ => { return Err(snapshot_json_error(pos, "invalid escape")) },
+            }
+            pos += 1
+        }
+        buffer.push_byte(builtin.truncate[u8](decoded)) catch {
+            return Err(json_allocation_error(pos, "out of memory decoding string"))
         }
     }
     return Err(snapshot_json_error(pos, "unterminated string"))
@@ -619,7 +615,7 @@ fn json_parse_literal(
         node: SnapshotJsonNode {
             kind: kind,
             scalar: literal,
-            children: Vec[JsonEntry].create(),
+            children: Vec[JsonEntry].new(),
         },
         next: start + literal.len(),
     })
@@ -664,44 +660,27 @@ fn json_parse_number(source: String, start: i64) -> Result[JsonParseResult, Json
         node: SnapshotJsonNode {
             kind: SnapshotJsonKind.Number,
             scalar: byte_slice(source, start, pos),
-            children: Vec[JsonEntry].create(),
+            children: Vec[JsonEntry].new(),
         },
         next: pos,
     })
 }
 
-fn json_node_destroy(node: SnapshotJsonNode) -> void {
-    if node.kind == SnapshotJsonKind.Array || node.kind == SnapshotJsonKind.Object {
-        let mut index = 0
-        while index < node.children.len() {
-            let entry = node.children.get(index) ?? JsonEntry {
-                key: "",
-                value: SnapshotJsonNode {
-                    kind: SnapshotJsonKind.Null,
-                    scalar: "",
-                    children: Vec[JsonEntry].create(),
-                },
-            }
-            json_node_destroy(entry.value)
-            index += 1
-        }
+fn destroy_json_entries(move entries: Vec[JsonEntry]) -> void {
+    let mut children = move entries
+    while let Some(move entry) = children.pop() {
+        json_node_destroy(move entry.value)
     }
-    node.children.destroy()
+    children.destroy()
 }
 
-fn json_entry_key_exists(entries: Vec[JsonEntry], key: String) -> bool {
-    let mut index = 0
-    while index < entries.len() {
-        let entry = entries.get(index) ?? JsonEntry {
-            key: "",
-            value: SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-        }
-        if entry.key == key { return true }
-        index += 1
+fn json_node_destroy(move node: SnapshotJsonNode) -> void {
+    destroy_json_entries(move node.children)
+}
+
+fn json_entry_key_exists(entries: []JsonEntry, key: String) -> bool {
+    for index in 0..entries.len() {
+        if entries[index].key == key { return true }
     }
     return false
 }
@@ -721,14 +700,14 @@ fn snapshot_json_parse_value(
         return snapshot_json_parse_string(source, pos)
     }
     if ch == 123 {
-        let children = Vec[JsonEntry].create()
+        let mut children = Vec[JsonEntry].new()
         let mut cursor = json_skip_space(source, pos + 1)
         if cursor < source.len() && byte_at(source, cursor) == 125 {
             return Ok(JsonParseResult {
                 node: SnapshotJsonNode {
                     kind: SnapshotJsonKind.Object,
                     scalar: "",
-                    children: children,
+                    children: move children,
                 },
                 next: cursor + 1,
             })
@@ -736,186 +715,91 @@ fn snapshot_json_parse_value(
         while true {
             cursor = json_skip_space(source, cursor)
             if cursor >= source.len() || byte_at(source, cursor) != 34 {
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                destroy_json_entries(move children)
                 return Err(snapshot_json_error(cursor, "expected object key"))
             }
             let key = snapshot_json_parse_string(source, cursor) catch error {
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                destroy_json_entries(move children)
                 return Err(error)
             }
-            if json_entry_key_exists(children, key.node.scalar) {
-                json_node_destroy(key.node)
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+            let duplicate = json_entry_key_exists(children.as_slice(), key.node.scalar)
+            if duplicate {
+                json_node_destroy(move key.node)
+                destroy_json_entries(move children)
                 return Err(snapshot_json_error(cursor, "duplicate object key"))
             }
             cursor = json_skip_space(source, key.next)
             if cursor >= source.len() || byte_at(source, cursor) != 58 {
-                json_node_destroy(key.node)
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                json_node_destroy(move key.node)
+                destroy_json_entries(move children)
                 return Err(snapshot_json_error(cursor, "expected ':'"))
             }
             let value = snapshot_json_parse_value(source, cursor + 1, depth + 1) catch error {
-                json_node_destroy(key.node)
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                json_node_destroy(move key.node)
+                destroy_json_entries(move children)
                 return Err(error)
             }
             let key_text = key.node.scalar
             key.node.children.destroy()
-            children.push(JsonEntry { key: key_text, value: value.node })
             cursor = json_skip_space(source, value.next)
+            children.try_push(JsonEntry { key: key_text, value: move value.node }) catch rejected {
+                json_node_destroy(move rejected.value.value)
+                destroy_json_entries(move children)
+                return Err(json_allocation_error(cursor, "out of memory storing JSON child"))
+            }
             if cursor < source.len() && byte_at(source, cursor) == 125 {
                 return Ok(JsonParseResult {
                     node: SnapshotJsonNode {
                         kind: SnapshotJsonKind.Object,
                         scalar: "",
-                        children: children,
+                        children: move children,
                     },
                     next: cursor + 1,
                 })
             }
             if cursor >= source.len() || byte_at(source, cursor) != 44 {
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                destroy_json_entries(move children)
                 return Err(snapshot_json_error(cursor, "expected ',' or '}'"))
             }
             cursor += 1
         }
     }
     if ch == 91 {
-        let children = Vec[JsonEntry].create()
+        let mut children = Vec[JsonEntry].new()
         let mut cursor = json_skip_space(source, pos + 1)
         if cursor < source.len() && byte_at(source, cursor) == 93 {
             return Ok(JsonParseResult {
                 node: SnapshotJsonNode {
                     kind: SnapshotJsonKind.Array,
                     scalar: "",
-                    children: children,
+                    children: move children,
                 },
                 next: cursor + 1,
             })
         }
         while true {
             let value = snapshot_json_parse_value(source, cursor, depth + 1) catch error {
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                destroy_json_entries(move children)
                 return Err(error)
             }
-            children.push(JsonEntry { key: "", value: value.node })
             cursor = json_skip_space(source, value.next)
+            children.try_push(JsonEntry { key: "", value: move value.node }) catch rejected {
+                json_node_destroy(move rejected.value.value)
+                destroy_json_entries(move children)
+                return Err(json_allocation_error(cursor, "out of memory storing JSON child"))
+            }
             if cursor < source.len() && byte_at(source, cursor) == 93 {
                 return Ok(JsonParseResult {
                     node: SnapshotJsonNode {
                         kind: SnapshotJsonKind.Array,
                         scalar: "",
-                        children: children,
+                        children: move children,
                     },
                     next: cursor + 1,
                 })
             }
             if cursor >= source.len() || byte_at(source, cursor) != 44 {
-                let mut index = 0
-                while index < children.len() {
-                    let entry = children.get(index) ?? JsonEntry {
-                        key: "",
-                        value: SnapshotJsonNode {
-                            kind: SnapshotJsonKind.Null,
-                            scalar: "",
-                            children: Vec[JsonEntry].create(),
-                        },
-                    }
-                    json_node_destroy(entry.value)
-                    index += 1
-                }
-                children.destroy()
+                destroy_json_entries(move children)
                 return Err(snapshot_json_error(cursor, "expected ',' or ']'"))
             }
             cursor = json_skip_space(source, cursor + 1)
@@ -929,13 +813,13 @@ fn snapshot_json_parse_value(
 }
 
 fn parse_json_document(source: String) -> Result[SnapshotJsonNode, JsonError] {
-    let parsed = try snapshot_json_parse_value(source, 0, 0)
+    let parsed = snapshot_json_parse_value(source, 0, 0)?
     let end = json_skip_space(source, parsed.next)
     if end != source.len() {
-        json_node_destroy(parsed.node)
+        json_node_destroy(move parsed.node)
         return Err(snapshot_json_error(end, "trailing data"))
     }
-    return Ok(parsed.node)
+    return Ok(move parsed.node)
 }
 
 fn glob_match_range(
@@ -1029,10 +913,10 @@ fn path_pattern_matches(pattern: String, path: String) -> bool {
     return pattern_pos == pattern.len() && path_pos == path.len()
 }
 
-fn path_matches(path: String, patterns: Vec[String]) -> bool {
+fn path_matches(path: String, patterns: []String) -> bool {
     let mut index = 0
     while index < patterns.len() {
-        if path_pattern_matches(patterns.index_get(index), path) { return true }
+        if path_pattern_matches(patterns[index], path) { return true }
         index += 1
     }
     return false
@@ -1097,41 +981,21 @@ fn is_rfc3339_text(value: String) -> bool {
     return false
 }
 
-fn json_scalar_input(node: SnapshotJsonNode) -> String {
-    if node.kind == SnapshotJsonKind.String { return node.scalar }
-    if node.kind == SnapshotJsonKind.Null || node.kind == SnapshotJsonKind.Bool ||
-    node.kind == SnapshotJsonKind.Number {
-        return node.scalar
-    }
-    return ""
-}
-
-fn json_replacement(action: JsonRedactionAction, source: SnapshotJsonNode) -> SnapshotJsonNode {
-    let input = json_scalar_input(source)
-    let marker = match action {
+fn json_replacement(mut node: SnapshotJsonNode, action: JsonRedactionAction) -> void {
+    let input = if node.kind == SnapshotJsonKind.Array || node.kind == SnapshotJsonKind.Object {
+        ""
+    } else { node.scalar }
+    node.scalar = match action {
         JsonRedactionAction.Marker(value) => value,
         JsonRedactionAction.Callback(callback) => callback(input),
     }
-    json_node_destroy(source)
-    return SnapshotJsonNode {
-        kind: SnapshotJsonKind.String,
-        scalar: marker,
-        children: Vec[JsonEntry].create(),
-    };
+    node.kind = SnapshotJsonKind.String
+    while let Some(move entry) = node.children.pop() {
+        json_node_destroy(move entry.value)
+    }
 }
 
-fn json_auto_redaction(node: SnapshotJsonNode) -> SnapshotJsonNode {
-    if node.kind != SnapshotJsonKind.String { return node }
-    if is_uuid_text(node.scalar) {
-        return json_replacement(JsonRedactionAction.Marker("[uuid]"), node)
-    }
-    if is_rfc3339_text(node.scalar) {
-        return json_replacement(JsonRedactionAction.Marker("[timestamp]"), node)
-    }
-    return node
-}
-
-fn json_path_for_key(parent: String, key: String) -> String {
+fn json_path_for_key(parent: String, key: String) -> Result[String, BytesErr] {
     let mut identifier = key.len() > 0
     let mut index = 0
     while index < key.len() {
@@ -1143,8 +1007,8 @@ fn json_path_for_key(parent: String, key: String) -> String {
         }
         index += 1
     }
-    if identifier { return parent + "." + key }
-    return parent + "[" + json_quote_text(key) + "]"
+    if identifier { return Ok(parent + "." + key) }
+    return Ok(parent + "[" + json_quote_text(key)? + "]")
 }
 
 fn json_path_for_index(parent: String, index: i64) -> String {
@@ -1152,13 +1016,13 @@ fn json_path_for_index(parent: String, index: i64) -> String {
 }
 
 fn json_rule_matches(
-    rules: Vec[JsonRedactionRule],
+    rules: []JsonRedactionRule,
     target: JsonRedactionTarget,
     value: String,
 ) -> Option[JsonRedactionAction] {
     let mut index = 0
     while index < rules.len() {
-        let rule = rules.index_get(index)
+        let rule = rules[index]
         if rule.target == target {
             let matches = if target == JsonRedactionTarget.Path {
                 path_pattern_matches(rule.pattern, value)
@@ -1172,67 +1036,83 @@ fn json_rule_matches(
     return None
 }
 
-fn redact_json_node(
-    node: SnapshotJsonNode,
-    path: String,
-    key: Option[String],
-    redactions: JsonRedactions,
-) -> SnapshotJsonNode {
-    match json_rule_matches(redactions.rules, JsonRedactionTarget.Path, path) {
-        Some(action) => { return json_replacement(action, node) },
-        None => {},
-    }
-    match key {
-        Some(field) => match json_rule_matches(redactions.rules, JsonRedactionTarget.Field, field) {
-            Some(action) => { return json_replacement(action, node) },
-            None => {},
-        },
-        None => {},
+impl SnapshotJsonNode {
+    fn entries(self) -> []JsonEntry {
+        return self.children.as_slice()
     }
 
-    let mut result = node
-    if result.kind == SnapshotJsonKind.Array {
-        let mut index = 0
-        while index < result.children.len() {
-            let entry = result.children.get(index) ?? JsonEntry {
-                key: "",
-                value: SnapshotJsonNode {
-                    kind: SnapshotJsonKind.Null,
-                    scalar: "",
-                    children: Vec[JsonEntry].create(),
-                },
-            }
-            let child = redact_json_node(
-                entry.value,
-                json_path_for_index(path, index),
-                None,
-                redactions,
-            )
-            result.children.set(index, JsonEntry { key: "", value: child })
-            index += 1
+    fn redact(
+        mut self,
+        path: String,
+        key: Option[String],
+        rules: []JsonRedactionRule,
+        unordered: []String,
+    ) -> Result[void, BytesErr] {
+        if let Some(action) = json_rule_matches(rules, JsonRedactionTarget.Path, path) {
+            json_replacement(mut self, action)
+            return Ok(void)
         }
-    } else if result.kind == SnapshotJsonKind.Object {
-        let mut index = 0
-        while index < result.children.len() {
-            let entry = result.children.get(index) ?? JsonEntry {
-                key: "",
-                value: SnapshotJsonNode {
-                    kind: SnapshotJsonKind.Null,
-                    scalar: "",
-                    children: Vec[JsonEntry].create(),
-                },
+        if let Some(field) = key {
+            if let Some(action) = json_rule_matches(rules, JsonRedactionTarget.Field, field) {
+                json_replacement(mut self, action)
+                return Ok(void)
             }
-            let child = redact_json_node(
-                entry.value,
-                json_path_for_key(path, entry.key),
-                Some(entry.key),
-                redactions,
-            )
-            result.children.set(index, JsonEntry { key: entry.key, value: child })
-            index += 1
         }
+        if self.kind == SnapshotJsonKind.String {
+            if is_uuid_text(self.scalar) {
+                self.scalar = "[uuid]"
+            } else if is_rfc3339_text(self.scalar) {
+                self.scalar = "[timestamp]"
+            }
+            return Ok(void)
+        }
+        let object = self.kind == SnapshotJsonKind.Object
+        if !object && self.kind != SnapshotJsonKind.Array { return Ok(void) }
+        for index in 0..self.children.len() {
+            let mut entries = self.children.as_mut_slice()
+            if object {
+                let field = entries[index].key
+                entries[index].value.redact(json_path_for_key(path, field)?, Some(field), rules, unordered)?
+            } else {
+                entries[index].value.redact(json_path_for_index(path, index), None, rules, unordered)?
+            }
+        }
+        // Match paths against original indices, then sort fully redacted children.
+        if object || path_matches(path, unordered) {
+            sort_json_entries(mut self.children)
+        }
+        return Ok(void)
     }
-    return json_auto_redaction(result)
+
+    fn emit(mut self, mut builder: JsonBuilder, key: Option[String]) -> void {
+        if let Some(field) = key {
+            if self.kind == SnapshotJsonKind.Null { builder.field_null(field) }
+            else if self.kind == SnapshotJsonKind.Bool { builder.field_bool(field, self.scalar == "true") }
+            else if self.kind == SnapshotJsonKind.Number { builder.field_raw(field, self.scalar) }
+            else if self.kind == SnapshotJsonKind.String { builder.field_str(field, self.scalar) }
+            else if self.kind == SnapshotJsonKind.Array { builder.begin_field_array(field) }
+            else { builder.begin_field_object(field) }
+        } else {
+            if self.kind == SnapshotJsonKind.Null { builder.elem_null() }
+            else if self.kind == SnapshotJsonKind.Bool { builder.elem_bool(self.scalar == "true") }
+            else if self.kind == SnapshotJsonKind.Number { builder.elem_raw(self.scalar) }
+            else if self.kind == SnapshotJsonKind.String { builder.elem_str(self.scalar) }
+            else if self.kind == SnapshotJsonKind.Array { builder.begin_array() }
+            else { builder.begin_object() }
+        }
+        let object = self.kind == SnapshotJsonKind.Object
+        if !object && self.kind != SnapshotJsonKind.Array { return }
+        let mut children = self.children.as_mut_slice()
+        for index in 0..children.len() {
+            if object {
+                let field = children[index].key
+                children[index].value.emit(mut builder, Some(field))
+            } else {
+                children[index].value.emit(mut builder, None)
+            }
+        }
+        if object { builder.end_object() } else { builder.end_array() }
+    }
 }
 
 fn json_kind_rank(kind: SnapshotJsonKind) -> i64 {
@@ -1246,169 +1126,94 @@ fn json_kind_rank(kind: SnapshotJsonKind) -> i64 {
     }
 }
 
-fn json_entry(key: String, value: SnapshotJsonNode) -> JsonEntry {
-    return JsonEntry { key: key, value: value }
-}
-
 fn compare_json_text(left: String, right: String) -> i64 {
     if left == right { return 0 }
     return if text_less(left, right) { -1 } else { 1 }
 }
 
-fn compare_json_nodes(left: SnapshotJsonNode, right: SnapshotJsonNode) -> i64 {
-    let kind_order = json_kind_rank(left.kind) - json_kind_rank(right.kind)
+fn compare_json_entries(left: []JsonEntry, a: i64, right: []JsonEntry, b: i64) -> i64 {
+    let key_order = compare_json_text(left[a].key, right[b].key)
+    if key_order != 0 { return key_order }
+    let kind_order = json_kind_rank(left[a].value.kind) - json_kind_rank(right[b].value.kind)
     if kind_order != 0 { return kind_order }
-    if left.kind == SnapshotJsonKind.Null { return 0 }
-    if left.kind != SnapshotJsonKind.Array && left.kind != SnapshotJsonKind.Object {
-        return compare_json_text(left.scalar, right.scalar)
-    }
+    let scalar_order = compare_json_text(left[a].value.scalar, right[b].value.scalar)
+    if scalar_order != 0 { return scalar_order }
+    let first = left[a].value.entries()
+    let second = right[b].value.entries()
     let mut index = 0
-    while index < left.children.len() && index < right.children.len() {
-        let a = left.children.index_get(index)
-        let b = right.children.index_get(index)
-        let key_order = compare_json_text(a.key, b.key)
-        if key_order != 0 { return key_order }
-        let value_order = compare_json_nodes(a.value, b.value)
-        if value_order != 0 { return value_order }
+    while index < first.len() && index < second.len() {
+        let order = compare_json_entries(first, index, second, index)
+        if order != 0 { return order }
         index += 1
     }
-    return left.children.len() - right.children.len()
+    return first.len() - second.len()
 }
 
-fn json_key_less(left: JsonEntry, right: JsonEntry) -> bool {
-    return text_less(left.key, right.key)
+// Vec.sort_by passes elements by value. Compare borrowed entries and swap owners instead.
+// Object keys are unique. Array entries all have empty keys, so only their values decide order.
+fn json_less(entries: []JsonEntry, a: i64, b: i64) -> bool {
+    return compare_json_entries(entries, a, entries, b) < 0
 }
 
-fn json_value_less(left: JsonEntry, right: JsonEntry) -> bool {
-    return compare_json_nodes(left.value, right.value) < 0
-}
-
-fn finalize_json_node(node: SnapshotJsonNode, path: String, redactions: JsonRedactions) -> void {
-    if node.kind == SnapshotJsonKind.Object {
-        node.children.sort_by(json_key_less)
-        let mut index = 0
-        while index < node.children.len() {
-            let entry = node.children.get(index) ?? json_entry("", SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-            )
-            finalize_json_node(entry.value, json_path_for_key(path, entry.key), redactions)
-            index += 1
+fn sift_json_entries(mut entries: Vec[JsonEntry], start: i64, end: i64) -> void {
+    let mut parent = start
+    while parent * 2 + 1 < end {
+        let mut child = parent * 2 + 1
+        if child + 1 < end && json_less(entries.as_slice(), child, child + 1) {
+            child += 1
         }
-    } else if node.kind == SnapshotJsonKind.Array {
-        let mut index = 0
-        while index < node.children.len() {
-            let entry = node.children.get(index) ?? json_entry("", SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-            )
-            finalize_json_node(entry.value, json_path_for_index(path, index), redactions)
-            index += 1
-        }
-        if path_matches(path, redactions.unordered_paths) {
-            node.children.sort_by(json_value_less)
-        }
+        if !json_less(entries.as_slice(), parent, child) { return }
+        let _ = entries.swap(parent, child)
+        parent = child
     }
 }
 
-fn emit_json_value(mut builder: JsonBuilder, node: SnapshotJsonNode) -> void {
-    if node.kind == SnapshotJsonKind.Null {
-        builder.elem_null()
-    } else if node.kind == SnapshotJsonKind.Bool {
-        builder.elem_bool(node.scalar == "true")
-    } else if node.kind == SnapshotJsonKind.Number {
-        builder.elem_raw(node.scalar)
-    } else if node.kind == SnapshotJsonKind.String {
-        builder.elem_str(node.scalar)
-    } else if node.kind == SnapshotJsonKind.Array {
-        builder.begin_array()
-        let mut index = 0
-        while index < node.children.len() {
-            let entry = node.children.get(index) ?? json_entry("", SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-            )
-            emit_json_value(builder, entry.value)
-            index += 1
-        }
-        builder.end_array()
-    } else {
-        builder.begin_object()
-        let mut index = 0
-        while index < node.children.len() {
-            let entry = node.children.get(index) ?? json_entry("", SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-            )
-            emit_json_field(builder, entry)
-            index += 1
-        }
-        builder.end_object()
+fn sort_json_entries(mut entries: Vec[JsonEntry]) -> void {
+    let mut end = entries.len()
+    let mut start = end / 2
+    while start > 0 {
+        start -= 1
+        sift_json_entries(mut entries, start, end)
+    }
+    while end > 1 {
+        end -= 1
+        let _ = entries.swap(0, end)
+        sift_json_entries(mut entries, 0, end)
     }
 }
 
-fn emit_json_field(mut builder: JsonBuilder, entry: JsonEntry) -> void {
-    let node = entry.value
-    if node.kind == SnapshotJsonKind.Null {
-        builder.field_null(entry.key)
-    } else if node.kind == SnapshotJsonKind.Bool {
-        builder.field_bool(entry.key, node.scalar == "true")
-    } else if node.kind == SnapshotJsonKind.Number {
-        builder.field_raw(entry.key, node.scalar)
-    } else if node.kind == SnapshotJsonKind.String {
-        builder.field_str(entry.key, node.scalar)
-    } else if node.kind == SnapshotJsonKind.Array {
-        builder.begin_field_array(entry.key)
-        let mut index = 0
-        while index < node.children.len() {
-            let child = node.children.get(index) ?? json_entry("", SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-            )
-            emit_json_value(builder, child.value)
-            index += 1
-        }
-        builder.end_array()
-    } else {
-        builder.begin_field_object(entry.key)
-        let mut index = 0
-        while index < node.children.len() {
-            let child = node.children.get(index) ?? json_entry("", SnapshotJsonNode {
-                kind: SnapshotJsonKind.Null,
-                scalar: "",
-                children: Vec[JsonEntry].create(),
-            },
-            )
-            emit_json_field(builder, child)
-            index += 1
-        }
-        builder.end_object()
+pub fn canonicalize_json(actual: String, mut redactions: JsonRedactions) -> Result[String, String] {
+    if redactions.allocation_failed { return Err(REDACTION_ALLOC_ERROR) }
+    let text = canonicalize_with_rules("", actual, redactions.rules.as_slice(), redactions.unordered_paths.as_slice()) catch error {
+        return Err(error.message)
     }
+    return Ok(text)
 }
 
-pub fn canonicalize_json(actual: String, redactions: JsonRedactions) -> Result[String, String] {
-    let root = parse_json_document(actual) catch error {
-        return Err("invalid JSON at byte " + fmt_i64(error.offset) + ": " + error.reason)
+fn canonicalize_with_rules(
+    name: String,
+    actual: String,
+    rules: []JsonRedactionRule,
+    unordered: []String,
+) -> Result[String, SnapshotFailure] {
+    let mut root = parse_json_document(actual) catch error {
+        if error.kind == SnapshotErrorKind.Io {
+            return Err(failure(error.kind, name, "", "", error.reason))
+        }
+        let message = "invalid JSON at byte " + fmt_i64(error.offset) + ": " + error.reason
+        return Err(failure(error.kind, name, "", "", message))
     }
-    let redacted = redact_json_node(root, "$", None, redactions)
-    finalize_json_node(redacted, "$", redactions)
-    let mut builder = JsonBuilder.create()
-    emit_json_value(builder, redacted)
+    root.redact("$", None, rules, unordered) catch {
+        json_node_destroy(move root)
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not allocate JSON redaction path"))
+    }
+    let mut builder = JsonBuilder.new()
+    root.emit(mut builder, None)
     let compact = builder.finish()
     builder.close()
-    json_node_destroy(redacted)
+    json_node_destroy(move root)
     let pretty = json_pretty(compact, 2) catch {
-        return Err("could not render canonical JSON")
+        return Err(failure(SnapshotErrorKind.InvalidJson, name, "", "", "could not render canonical JSON"))
     }
     return Ok(trim_trailing_newlines(pretty) + "\n")
 }
@@ -1419,8 +1224,18 @@ fn build_snapshot_text(
     kind: String,
     sort_lines: bool,
     body: String,
-) -> String {
-    return snapshot_header_sorted(name, suite, kind, sort_lines) + body
+) -> Result[String, BytesErr] {
+    let mut buffer = Bytes.try_with_capacity(body.len())?
+    defer buffer.destroy()
+    buffer.append_str("# " + SNAPSHOT_FORMAT + "\nname: ")?
+    buffer.append_str(json_quote_text(name)?)?
+    buffer.append_str("\nsuite: ")?
+    buffer.append_str(json_quote_text(suite)?)?
+    buffer.append_str("\nkind: ")?
+    buffer.append_str(json_quote_text(kind)?)?
+    buffer.append_str(if sort_lines { "\nsort_lines: true\n\n" } else { "\nsort_lines: false\n\n" })?
+    buffer.append_str(body)?
+    return buffer.to_str()
 }
 
 fn read_baseline(fs: i64, path: String) -> Result[Option[String], SnapshotFailure] {
@@ -1462,7 +1277,7 @@ fn update_from_environment() -> bool {
     }
 }
 
-pub fn snapshots_update_requested(options: SnapshotOptions) -> bool {
+pub fn snapshots_update_requested(mut options: SnapshotOptions) -> bool {
     return options.respect_environment && update_from_environment()
 }
 
@@ -1476,11 +1291,34 @@ fn invalid_name(name: String) -> SnapshotFailure {
     )
 }
 
+// Keep the scalar settings independent of the borrowed rule vectors.
+struct SnapshotSettings {
+    directory: String,
+    suite: String,
+    sort_lines: bool,
+    context_lines: i64,
+    respect_environment: bool,
+}
+
+impl SnapshotOptions {
+    fn settings(self) -> SnapshotSettings {
+        return SnapshotSettings {
+            directory: self.directory,
+            suite: self.suite,
+            sort_lines: self.sort_lines,
+            context_lines: self.context_lines,
+            respect_environment: self.respect_environment,
+        }
+    }
+}
+
 fn run_snapshot(
     name: String,
     actual: String,
-    options: SnapshotOptions,
+    options: SnapshotSettings,
     kind: String,
+    rules: []JsonRedactionRule,
+    unordered: []String,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
     if !valid_snapshot_name(name) { return Err(invalid_name(name)) }
     if !valid_directory(options.directory) {
@@ -1494,22 +1332,18 @@ fn run_snapshot(
     }
 
     let body = if kind == "json" {
-        canonicalize_json(actual, options.redactions) catch message {
-            return Err(failure(
-                SnapshotErrorKind.InvalidJson,
-                name,
-                "",
-                "",
-                message,
-            ))
-        }
+        canonicalize_with_rules(name, actual, rules, unordered)?
     } else {
-        normalize_text(actual, options.sort_lines)
+        normalize_text(actual, options.sort_lines) catch {
+            return Err(failure(SnapshotErrorKind.Io, name, "", "", "cannot allocate normalized snapshot text"))
+        }
     }
-    let content = build_snapshot_text(name, options.suite, kind, options.sort_lines, body)
+    let content = build_snapshot_text(name, options.suite, kind, options.sort_lines, body) catch {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "cannot allocate rendered snapshot"))
+    }
     let baseline_path = snapshot_path(options.directory, name, "")
     let candidate_path = snapshot_path(options.directory, name, ".new")
-    let update = snapshots_update_requested(options)
+    let update = options.respect_environment && update_from_environment()
     if content.len() > SNAPSHOT_MAX_BYTES {
         let write_path = if update { baseline_path } else { candidate_path }
         return Err(failure(
@@ -1554,7 +1388,7 @@ fn run_snapshot(
         diff: "",
     }
     // A match with no candidate file needs no cleanup or lock file.
-    if unsafe { keel_fs_os_is_file(fs, candidate_path) } == 0 && try read_baseline(fs, baseline_path) == Some(content) {
+    if unsafe { keel_fs_os_is_file(fs, candidate_path) } == 0 && read_baseline(fs, baseline_path)? == Some(content) {
         return Ok(matched)
     }
 
@@ -1569,10 +1403,10 @@ fn run_snapshot(
     }
     defer release_snapshot_lock(lock)
 
-    let existing = try read_baseline(fs, baseline_path)
+    let existing = read_baseline(fs, baseline_path)?
     if existing == None {
         if update {
-            try write_snapshot(fs, baseline_path, content)
+            write_snapshot(fs, baseline_path, content)?
             remove_if_present(fs, candidate_path)
             return Ok(SnapshotOutcome {
                 action: SnapshotAction.Created,
@@ -1581,7 +1415,7 @@ fn run_snapshot(
                 diff: "",
             })
         }
-        try write_snapshot(fs, candidate_path, content)
+        write_snapshot(fs, candidate_path, content)?
         let diff_text = unified_diff(
             "",
             content,
@@ -1617,7 +1451,7 @@ fn run_snapshot(
         options.context_lines,
     )
     if update {
-        try write_snapshot(fs, baseline_path, content)
+        write_snapshot(fs, baseline_path, content)?
         remove_if_present(fs, candidate_path)
         return Ok(SnapshotOutcome {
             action: SnapshotAction.Updated,
@@ -1627,7 +1461,7 @@ fn run_snapshot(
         })
     }
 
-    try write_snapshot(fs, candidate_path, content)
+    write_snapshot(fs, candidate_path, content)?
     return Err(failure(
         SnapshotErrorKind.Mismatch,
         baseline_path,
@@ -1640,14 +1474,17 @@ fn run_snapshot(
 pub fn expect_snapshot_with_options(
     name: String,
     actual: String,
-    options: SnapshotOptions,
+    mut options: SnapshotOptions,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
-    return run_snapshot(name, actual, options, "text")
+    return run_snapshot(
+        name, actual, options.settings(), "text",
+        options.redactions.rules.as_slice(), options.redactions.unordered_paths.as_slice(),
+    )
 }
 
 pub fn expect_snapshot(name: String, actual: String) -> Result[SnapshotOutcome, SnapshotFailure] {
-    let options = snapshot_options()
-    let result = expect_snapshot_with_options(name, actual, options)
+    let mut options = snapshot_options()
+    let result = expect_snapshot_with_options(name, actual, mut options)
     options.destroy()
     return result
 }
@@ -1655,25 +1492,39 @@ pub fn expect_snapshot(name: String, actual: String) -> Result[SnapshotOutcome, 
 pub fn expect_json_snapshot_with_options(
     name: String,
     actual: String,
-    options: SnapshotOptions,
+    mut options: SnapshotOptions,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
-    return run_snapshot(name, actual, options, "json")
+    if options.redactions.allocation_failed {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", REDACTION_ALLOC_ERROR))
+    }
+    return run_snapshot(
+        name, actual, options.settings(), "json",
+        options.redactions.rules.as_slice(), options.redactions.unordered_paths.as_slice(),
+    )
 }
 
 // Borrows the supplied rules for this assertion.
 pub fn expect_json_snapshot_redacted(
     name: String,
     actual: String,
-    redactions: JsonRedactions,
+    mut redactions: JsonRedactions,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
-    return expect_json_snapshot_with_options(name, actual, options_for_redactions(redactions))
+    if redactions.allocation_failed {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", REDACTION_ALLOC_ERROR))
+    }
+    let options = snapshot_options()
+    defer options.destroy()
+    return run_snapshot(
+        name, actual, options.settings(), "json",
+        redactions.rules.as_slice(), redactions.unordered_paths.as_slice(),
+    )
 }
 
 pub fn expect_json_snapshot(
     name: String,
     actual: String,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
-    let redactions = JsonRedactions.standard()
+    let mut redactions = JsonRedactions.standard()
     defer redactions.destroy()
-    return expect_json_snapshot_redacted(name, actual, redactions)
+    return expect_json_snapshot_redacted(name, actual, mut redactions)
 }
