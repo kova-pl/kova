@@ -613,6 +613,10 @@ fn receive(channel: i64) -> i64 {
                     [(item["code"], item["message"]) for item in document["diagnostics"]],
                     [("E0920", f'`{tag}"..."` template literals are retired in v0.5.0; use {replacement} instead.')],
                 )
+                result = self.invoke(["fmt", "--stdin"], input_text=f'fn f() {{ let x = {tag}"" }}\n')
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("E0920", result.stderr)
+                self.assertIn(replacement, result.stderr)
 
     def test_v02_syntax_formatting(self) -> None:
         # test_v02_syntax_formatting: canonical derive, ranges, tuple loops,
@@ -1080,11 +1084,6 @@ class ObservabilityGapsTests(unittest.TestCase):
                 "exactly five TemplateHole lexer tokens",
                 "five AST template nodes and nested hole shape",
                 "a hole-token classification regression that preserves the AST",
-            ),
-            (
-                "cmd-hole E0831",
-                "ordered E0101 recovery messages through syntax-only check",
-                "the original diagnostic code and its direct command-hole classification",
             ),
         ],
         "test_fixture_fail_and_json": [
