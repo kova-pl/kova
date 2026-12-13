@@ -428,11 +428,17 @@ fn main() -> i64 {{
     def test_tar_reader_does_not_swallow_path_build_errors(self):
         path = ROOT / "std/compress/tar.kova"
         source = path.read_text()
-        start = source.index("let name_b = try tar_extract_header_bytes")
-        end = source.index("safe_path = try validate_safe_archive_path_range(full_b", start)
+        start = source.index("let name_b = tar_extract_header_bytes")
+        end = source.index("safe_path = validate_path_buffer(mut full_b, is_dir)?", start)
         path_construction = source[start:end]
-        self.assertEqual(path_construction.count("try buf_append_range"), 2)
-        self.assertIn("try buf_push_i64", path_construction)
+        writes = [
+            line.strip() for line in path_construction.splitlines()
+            if "buf_append_range(" in line or "buf_push_i64(" in line
+        ]
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(sum(line.startswith("buf_append_range(") for line in writes), 2)
+        for line in writes:
+            self.assertTrue(line.endswith(")?"), line)
         self.assertEqual(path_construction.count("defer "), 3)
 
 
