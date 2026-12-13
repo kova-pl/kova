@@ -2,34 +2,24 @@
 
 package std.compress
 
-import std.bytes.{Bytes}
+import deflate
+
 import std.collections.{Vec}
 import std.encoding.{ByteString}
 
-@no_alloc
-@pure
-fn zstd_highbit(mut value: i64) -> i64 {
-    let mut log = -1
-    while value > 0 {
-        value >>= 1
-        log += 1
-    }
-    return log
-}
-
 struct ZstdRevBits {
-    input: Bytes,
+    input: []u8,
     start: i64,
     remaining: i64,
 }
 
 impl ZstdRevBits {
-    fn open(input: Bytes, start: i64, end: i64) -> Result[ZstdRevBits, CompressErr] {
+    fn open(input: []u8, start: i64, end: i64) -> Result[ZstdRevBits, CompressErr] {
         if start < 0 || end <= start || end > input.len() {
             return Err(CompressErr.Malformed)
         }
-        let last_byte = u8_to_i64(input.at(end - 1) ?? to_u8(0))
-        let marker = zstd_highbit(last_byte)
+        let last_byte = u8_to_i64(input[end - 1])
+        let marker = compress_highbit(last_byte)
         if marker < 0 {
             return Err(CompressErr.Malformed)
         }
@@ -52,7 +42,7 @@ impl ZstdRevBits {
             let offset = bit % 8
             let avail = 8 - offset
             let take = if count - read < avail { count - read } else { avail }
-            let byte = u8_to_i64(self.input.at(self.start + bit / 8) ?? to_u8(0))
+            let byte = u8_to_i64(self.input[self.start + bit / 8])
             let mask = (1 << take) - 1
             value |= ((byte >> offset) & mask) << read
             bit += take
@@ -83,19 +73,19 @@ struct ZstdFseTable {
 }
 
 impl ZstdFseTable {
-    fn create(max_log: i64) -> ZstdFseTable {
-        return ZstdFseTable {
-            entries: vec_i64_zeros(1 << max_log),
+    fn new(max_log: i64) -> Result[ZstdFseTable, CompressErr] {
+        return Ok(ZstdFseTable {
+            entries: vec_i64_zeros(1 << max_log)?,
             log: -1,
-        }
+        })
     }
 
-    fn destroy(self) -> void {
+    fn destroy(move self) -> void {
         self.entries.destroy()
     }
 
     fn get(self, index: i64) -> ZstdFseEntry {
-        let v = self.entries.get(index) ?? 0
+        let v = self.entries[index]
         return ZstdFseEntry {
             symbol: v & 255,
             bits: (v >> 8) & 255,
@@ -103,25 +93,24 @@ impl ZstdFseTable {
         }
     }
 
-    fn set_rle(mut self, code: i64) -> ZstdFseTable {
+    fn set_rle(mut self, code: i64) -> void {
         self.entries.set(0, code & 255)
         self.log = 0
-        return self
     }
 
-    fn build(mut self, counts: Vec[i64], symbols: i64, log: i64) -> Result[ZstdFseTable, CompressErr] {
+    fn build(mut self, mut counts: Vec[i64], symbols: i64, log: i64) -> Result[void, CompressErr] {
         let size = 1 << log
         while self.entries.len() < size {
-            self.entries.push(0)
+            push_i64(mut self.entries, 0)?
         }
         let mut last = size - 1
         let mut sym = 0
         while sym < symbols {
-            if (counts.get(sym) ?? 0) == -1 {
+            if counts[sym] == -1 {
                 if last < 0 {
                     return Err(CompressErr.Malformed)
                 }
-                self.entries.set(last, sym)
+                set_i64(self.entries.as_mut_slice(), last, sym)
                 last -= 1
             }
             sym += 1
@@ -130,13 +119,13 @@ impl ZstdFseTable {
         let mut pos = 0
         sym = 0
         while sym < symbols {
-            let cnt = counts.get(sym) ?? 0
+            let cnt = counts[sym]
             let mut k = 0
             while k < cnt {
                 if pos > last {
                     return Err(CompressErr.Malformed)
                 }
-                self.entries.set(pos, sym)
+                set_i64(self.entries.as_mut_slice(), pos, sym)
                 pos = (pos + step) & (size - 1)
                 while pos > last && last >= 0 {
                     pos = (pos + step) & (size - 1)
@@ -148,50 +137,51 @@ impl ZstdFseTable {
         if pos != 0 && !(last < 0 && pos == 0) {
             return Err(CompressErr.Malformed)
         }
-        let next_rank = vec_i64_zeros(symbols)
+        let mut next_rank = vec_i64_zeros(symbols)?
         defer next_rank.destroy()
         sym = 0
         while sym < symbols {
-            let cnt = counts.get(sym) ?? 0
+            let cnt = counts[sym]
             next_rank.set(sym, if cnt < 0 { 1 } else { cnt })
             sym += 1
         }
         let mut idx = 0
         while idx < size {
-            let s = self.entries.get(idx) ?? 0
-            let rank = next_rank.get(s) ?? 1
-            let bits = log - zstd_highbit(rank)
+            let s = self.entries[idx]
+            let rank = next_rank[s]
+            let bits = log - compress_highbit(rank)
             let base = (rank << bits) - size
             self.entries.set(idx, (base << 16) | (bits << 8) | s)
             next_rank.set(s, rank + 1)
             idx += 1
         }
         self.log = log
-        return Ok(self)
+        return Ok(void)
     }
 
-    fn build_predefined(mut self, counts: Vec[i64], dist: ByteString, log: i64) -> Result[ZstdFseTable, CompressErr] {
+    fn build_predefined(mut self, mut counts: Vec[i64], dist: ByteString, log: i64) -> Result[void, CompressErr] {
         counts.clear()
         let mut i = 0
         while i < dist.len() {
-            let raw = u8_to_i64(dist.at(i) ?? to_u8(0))
+            let Some(byte) = dist.at(i) else { return Err(CompressErr.Malformed) }
+            let raw = u8_to_i64(byte)
             counts.push(if raw == 255 { -1 } else if raw >= 128 { raw - 256 } else { raw })
             i += 1
         }
-        return self.build(counts, dist.len(), log)
+        return self.build(mut counts, dist.len(), log)
     }
 
     fn parse_fse(
         mut self,
-        counts: Vec[i64],
-        input: Bytes,
+        mut counts: Vec[i64],
+        input: []u8,
         start: i64,
         end: i64,
         max_symbol: i64,
         max_log: i64,
-    ) -> Result[(ZstdFseTable, i64), CompressErr] {
+    ) -> Result[i64, CompressErr] {
         let mut stream = DeflateBitReader.open(input, start, end)
-        let log = (try stream.take(4)) + 5
+        let log = (stream.take(4)?) + 5
         if log > max_log {
             return Err(CompressErr.Malformed)
         }
@@ -208,28 +198,28 @@ impl ZstdFseTable {
             if symbol > max_symbol {
                 return Err(CompressErr.Malformed)
             }
-            let width = zstd_highbit(remaining + 1)
+            let width = compress_highbit(remaining + 1)
             let short = (1 << (width + 1)) - (remaining + 2)
-            let mut encoded = try stream.take(width)
+            let mut encoded = stream.take(width)?
             if encoded >= short {
-                encoded += (try stream.take(1)) << width
+                encoded += (stream.take(1)?) << width
                 if encoded >= (1 << width) {
                     encoded -= short
                 }
             }
             let count = encoded - 1
-            counts.set(symbol, count)
+            set_i64(counts.as_mut_slice(), symbol, count)
             symbol += 1
             if count == 0 {
                 let mut extra = 3
                 while extra == 3 {
-                    extra = try stream.take(2)
+                    extra = stream.take(2)?
                     if extra > max_symbol + 1 - symbol {
                         return Err(CompressErr.Malformed)
                     }
                     let mut j = 0
                     while j < extra {
-                        counts.set(symbol + j, 0)
+                        counts[symbol + j] = 0
                         j += 1
                     }
                     symbol += extra
@@ -245,8 +235,8 @@ impl ZstdFseTable {
         if present < 2 {
             return Err(CompressErr.Malformed)
         }
-        self = try self.build(counts, symbol, log)
-        return Ok((self, (stream.bit + 7) / 8))
+        self.build(mut counts, symbol, log)?
+        return Ok((stream.bit + 7) / 8)
     }
 
     // Finds the unique state `s` in `0 .. (1 << self.log)` for `symbol` whose
