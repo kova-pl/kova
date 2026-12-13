@@ -16,7 +16,9 @@ import stage1.llvm_kir_parse.{
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest}
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
-import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source, lkp_to_pir, lkpp_identity_budget}
+import stage1.pir.lkp_to_pir.{
+    PirVerification, lkp_pir_build_source, lkp_pir_check_abi, lkp_to_pir, lkpp_identity_budget,
+}
 import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES}
 import stage1.pir.pir_model.{PirDigest, pir_digest_eq}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, PirEffectContract}
@@ -44,7 +46,45 @@ fn changed(a: String, b: String) -> Result[bool, String] {
     return Ok(!pir_digest_eq(left.0, right.0) && left.1 != right.1)
 }
 
+fn check_bindings() -> Result[void, String] {
+    let head = "KIR 2\nFN earlier i64\n"
+    let tail = "RET (int 0)\nENDFN\nFN later i64 x:i64\nLET y i64 (var x)\nRET (var y)\nENDFN\n"
+    let before = head + tail
+    let after = head + "LET extra i64 (int 1)\n" + tail
+    let original = try lkp_parse_kir(before)
+    defer lkp_free_module(original)
+    let edited = try lkp_parse_kir(after)
+    defer lkp_free_module(edited)
+    let left = lkp_to_pir(original, "unit.kova") catch { return Err("original lowering") }
+    defer left.destroy()
+    let right = lkp_to_pir(edited, "unit.kova") catch { return Err("edited lowering") }
+    defer right.destroy()
+    // Compare the materialized signature bytes, including parameter names.
+    lkp_pir_check_abi(edited, left.read_pools()) catch { return Err("signature changed") }
+    let digest = left.read_pools().pods.index_get(1).body_blake3
+    if !pir_digest_eq(digest, right.read_pools().pods.index_get(1).body_blake3) {
+        return Err("later materialized body changed")
+    }
+    let views = HashSet[String].create()
+    defer views.destroy()
+    let contracts = Vec[PirEffectContract].new()
+    defer contracts.destroy()
+    for text in [before, after] {
+        try lkp_with_body_source[void](text, None, |source: LkpBodySource| -> Result[void, String] {
+            let (pir, status) = try lkp_pir_build_source(source, "unit.kova", views, contracts, None)
+            defer pir.destroy()
+            match status { PirVerification.Published => {}, _ => { return Err("stream publication") }, }
+            if !pir_digest_eq(digest, pir.read_pools().pods.index_get(1).body_blake3) {
+                return Err("later streamed body changed")
+            }
+            return Ok(void)
+        })
+    }
+    return Ok(void)
+}
+
 fn check() -> Result[i64, String] {
+    try check_bindings()
     // Two valid bodies already occupy more than one hash budget.
     let start = 2 * (PIR_MAX_HASH_BYTES - 1)
     let end = start + PIR_MAX_HASH_BYTES - 32
@@ -80,8 +120,9 @@ fn check() -> Result[i64, String] {
     let read = "FN a i64\nRET (CTX_ID 17)\nENDFN\n"
     if !(try changed("CTX_KEY 17 i64\n" + read, "CTX_KEY 17 u8\n" + read)) { return Ok(8) }
 
-    let text = "KIR 2\n; @file 0 \"unit.kova\"\n; @loc 0 2 1 pub\nFN a i64\n" +
-        "EXPR (ctx_get 17 i64)\nRET (call b)\nENDFN\nFN b i64\nRET (int 0)\nENDFN\nATTR fn b may_suspend\n"
+    let text = "KIR 2\n; @file 0 \"unit.kova\"\n; @loc 0 2 1 pub\nFN a i64 input:i64\n" +
+        "EXPR (ctx_get 17 i64)\nRET (call b (var input))\nENDFN\n" +
+        "FN b i64 value:i64\nLET copy i64 (var value)\nRET (var copy)\nENDFN\nATTR fn b may_suspend\n"
     let module = try lkp_parse_kir(text)
     defer lkp_free_module(module)
     let full = lkp_to_pir(module, "unit.kova") catch { return Ok(9) }

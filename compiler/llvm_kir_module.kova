@@ -323,6 +323,26 @@ fn lkp_skip_function(p: LkpParser, first: i64) -> Result[i64, String] {
     return Err("line " + fmt_i64(lkp_line(p, i).number) + ": missing ENDFN")
 }
 
+// Keep source names for lookup across visits. The canonical signature must
+// already be available when lowering callers, before any body arena exists.
+fn lkp_parameters(p: LkpParser, id: i64) -> Vec[LkpBinding] {
+    let scope = lkp_scope(p, id, Vec[LkpBinding].new())
+    defer scope.cleanups.destroy()
+    let params = p.module.functions.index_get(id).signature.params
+    for i in 0..params.len() {
+        let mut param = params.index_get(i)
+        let binding = lkp_bind(p, scope, param.name, param.type_id)
+        param.name = binding.text
+        params.index_set(i, param)
+    }
+    return scope.bindings
+}
+
+fn lkp_free_ranges(ranges: Vec[LkpBodyRange]) {
+    for range in ranges { range.parameters.destroy() }
+    ranges.destroy()
+}
+
 fn lkp_record_function(p: LkpParser, range: LkpBodyRange, retain_text: bool) {
     let mut f = p.module.functions.index_get(range.function_id)
     let first = lkp_line(p, range.first).number
@@ -405,7 +425,7 @@ fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[S
         if key == "FN" {
             let id = try lkp_declare_function(p, c, false, false)
             let last = starts.get(i) ?? i
-            let range = LkpBodyRange { function_id: id, first: i, last: last }
+            let range = LkpBodyRange { function_id: id, first: i, last: last, parameters: lkp_parameters(p, id) }
             bodies.push(range)
             lkp_record_function(p, range, retain_text)
             i = last
@@ -590,10 +610,10 @@ fn lkp_line_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: Vec[i
     return Ok(void)
 }
 
-fn lkp_parse_body(p: LkpParser, range: LkpBodyRange, bind_params: bool) -> Result[LkpFunc, String] {
+fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[LkpFunc, String] {
     let mut f = p.module.functions.index_get(range.function_id)
     while !p.assignments.is_empty() { let _assignment = p.assignments.pop() }
-    let scope = lkp_scope(range.function_id)
+    let scope = lkp_scope(p, range.function_id, range.parameters.clone())
     let bindings = scope.bindings
     let cleanups = scope.cleanups
     defer bindings.destroy()
@@ -601,15 +621,6 @@ fn lkp_parse_body(p: LkpParser, range: LkpBodyRange, bind_params: bool) -> Resul
     let cursor = Vec[i64].new()
     defer cursor.destroy()
     cursor.push(range.first + 1)
-    let mut i = 0
-    while i < f.signature.params.len() {
-        let param = f.signature.params.index_get(i)
-        let binding = lkp_bind(p, scope, param.name, param.type_id)
-        if bind_params {
-            let _set = f.signature.params.set(i, LkpField { name: binding.text, type_id: binding.index })
-        }
-        i += 1
-    }
     f.instruction_start = p.module.instructions.len()
     f.body = try lkp_line_block(p, cursor, scope, "ENDFN", "", "")
     f.instruction_end = p.module.instructions.len()
@@ -651,7 +662,7 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
     let lines = Vec[LkpLine].try_owned_with_capacity(0) ?? Vec[LkpLine].new()
     let bodies = Vec[LkpBodyRange].new()
     defer lines.destroy()
-    defer bodies.destroy()
+    defer lkp_free_ranges(bodies)
     let scanner = lkp_new_parser(module, false, lines)
     defer lkp_free_parser(scanner)
     let p = try lkp_prepare_module(scanner, bodies, text, None, true)
@@ -660,7 +671,7 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
     while !declarations_only && i < bodies.len() {
         let range = bodies.index_get(i)
         if lkp_include_body(p.module.functions.index_get(range.function_id), selected) {
-            let f = try lkp_parse_body(p, range, true)
+            let f = try lkp_parse_body(p, range)
             let _stored = p.module.functions.set(range.function_id, f)
         }
         i += 1
@@ -1129,10 +1140,7 @@ fn lkp_frontend_stmt(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFro
 
 fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirFrontendBody) -> Result[LkpFunc, String] {
     let mut function = p.module.functions.index_get(range.function_id)
-    let scope = lkp_scope(range.function_id)
-    for parameter in function.signature.params {
-        let _binding = lkp_bind(p, scope, parameter.name, parameter.type_id)
-    }
+    let scope = lkp_scope(p, range.function_id, range.parameters.clone())
     let first = lkp_line(p, range.first).number + 1
     let cursor = Vec[i64].with_capacity(2)
     cursor.push(0)
@@ -1175,7 +1183,6 @@ impl LkpBodySource {
 
     pub fn visit(self, selected: Option[HashSet[String]],
                  body: fn(LkpModule, LkpFunc, ArenaMgr) -> Result[void, String]) -> Result[void, String] {
-        let _reset = self.parser.binding_counter.set(0, 0)
         for range in self.ranges {
             if let Some(names) = selected {
                 let f = self.parser.module.functions.index_get(range.function_id)
@@ -1194,7 +1201,7 @@ impl LkpBodySource {
                 if let Some(typed) = frontend {
                     lkp_frontend_body(p, range, typed)
                 } else {
-                    lkp_parse_body(p, range, false)
+                    lkp_parse_body(p, range)
                 }
             }
             let f = parsed catch error { return Err(lkp_copy_text(error)) }
@@ -1219,7 +1226,7 @@ fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], fr
     let lines = Vec[LkpLine].try_owned_with_capacity(0) ?? Vec[LkpLine].new()
     let ranges = Vec[LkpBodyRange].new()
     defer lines.destroy()
-    defer ranges.destroy()
+    defer lkp_free_ranges(ranges)
     let scanner = lkp_new_parser(module, false, lines)
     defer lkp_free_parser(scanner)
     let mut parser = try lkp_prepare_module(scanner, ranges, text, forms, false)
