@@ -88,12 +88,20 @@ class Export:
     owner: str
     name: str
     kind: str
-    signature: str
+    declaration: str
     trait: str = ""
     file: str = ""
     line: int = 1
     experimental: bool = False
     unique: bool = False
+    annotations: tuple[str, ...] = ()
+
+    def render_signature(self, prefix=""):
+        return " ".join((*self.annotations, prefix + self.declaration))
+
+    @property
+    def signature(self):
+        return self.render_signature()
 
 
 def compact(text):
@@ -247,10 +255,9 @@ def scan_exports(source, masked, file=""):
                     and not name.startswith("_") and public_text(signature) and (not owner or kind == "fn")):
                 if owner:
                     signature = signature.removeprefix("pub ").removeprefix("fn ")
-                if kind == "fn":
-                    signature = " ".join([*attributes, signature])
                 exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
-                                   source.count("\n", 0, match.start()) + 1, experimental, "@unique" in attributes))
+                                   source.count("\n", 0, match.start()) + 1, experimental, "@unique" in attributes,
+                                   tuple(attributes) if kind == "fn" else ()))
                 if masked[end:end + 1] == "{":
                     if kind == "enum":
                         exports.update(enum_variants(source, masked, end, name, file))
@@ -377,7 +384,7 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
         example = example or EXAMPLES.get(symbol) or fallback_example(export, methods)
     card = {
         "import": import_line,
-        "constructor": f"{export.name}.{primary.signature}" if primary else None,
+        "constructor": primary.render_signature(export.name + ".") if primary else None,
         "cleanup": f"Cleanup: defer .{clean}() ('using let' is unavailable)" if clean else None,
         "example": example,
         "total_members": len(methods),
@@ -400,7 +407,7 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
             card["constructor"] = None
         else:
             raise ValueError(f"Type-Card for {symbol} exceeds {CARD_LIMIT} bytes")
-    return card, [m.signature for m in candidates], fields
+    return card, [m.signature for m in candidates], fields, primary
 
 
 def result(module, export, members=(), example=None, preferred="", imported=None):
@@ -413,8 +420,10 @@ def result(module, export, members=(), example=None, preferred="", imported=None
     row["_ownership"] = ("unique" if export.unique else "shared_handle" if name in
                          {"SharedBuffer", "Channel", "Mutex", "RwLock", "TaskMgr"} else "value")
     if export.kind in {"struct", "enum", "trait"}:
-        row["card"], row["_members"], row["_fields"] = type_card(
+        row["card"], row["_members"], row["_fields"], primary = type_card(
             symbol, export, members, import_line, example, preferred)
+        if primary:
+            row["_constructor"] = primary.declaration
     else:
         row.update(signature=export.signature, **{"import": import_line})
         if export.owner:
@@ -638,7 +647,7 @@ def recipe_index(root, rows, sdk):
 def contract(row):
     if "_contract" in row:
         return row["_contract"]
-    signature = row.get("signature", "")
+    signature = row.get("_constructor", row.get("signature", ""))
     movement = ("move" if re.search(r"\bmove ", signature) else
                 "borrow" if "self" in signature or "[]" in signature or "mut " in signature else "copy")
     returns = signature.rpartition(" -> ")[2] if " -> " in signature else ""

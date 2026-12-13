@@ -396,6 +396,15 @@ class KovaQueryTests(unittest.TestCase):
             answer = self.query_json(key)
             self.assertTrue(bool(answer["results"]) ^ bool(answer["suggestions"]), key)
 
+    def test_constructor_contract_and_qualification(self):
+        slot, = self.query_json("FrozenVersionSlot", "--schema=3")["results"]
+        self.assertIn("move initial", slot["card"]["constructor"])
+        self.assertEqual(slot["data_movement"], "move")
+        self.assertEqual(slot["failure"], "Result[FrozenVersionSlot[T], VersionSlotErr]")
+        address, = self.query_json("AddrPort")["results"]
+        self.assertTrue(address["card"]["constructor"].startswith("@pure AddrPort.new("))
+        self.assertIn(b"@pure AddrPort.new(", self.run_query("AddrPort", "--format=agent").stdout)
+
     def test_v3_contracts_and_caps(self):
         for args, budget in [(("Vec", "--layer=l0"), 512), (("std.collections",), 1536),
                              (("--module", "std.collections"), 8192), (("Vec", "HashMap"), 8192)]:
