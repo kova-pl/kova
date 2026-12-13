@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -14,10 +15,27 @@ WINDOWS = os.name == "nt"
 KOVA = "kova.exe" if WINDOWS else "kova"
 
 
+def cleanup_directory(directory):
+    # TemporaryDirectory clears read-only files and directories. Windows can
+    # still hold a sharing lock briefly after the child process exits.
+    deadline = time.monotonic() + 5
+    delay = 0.05
+    while True:
+        try:
+            directory.cleanup()
+            return
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if not WINDOWS or remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.2)
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="kova-cli-")
-        self.addCleanup(directory.cleanup)
+        self.addCleanup(cleanup_directory, directory)
         self.work = Path(directory.name).resolve()
 
     @classmethod
@@ -37,7 +55,7 @@ class LinkArgsTest(CliTest):
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory(prefix="kova-sdk-test-")
-        cls.addClassCleanup(directory.cleanup)
+        cls.addClassCleanup(cleanup_directory, directory)
         work = Path(directory.name).resolve()
         dist = work / "dist"
         cls.env = os.environ.copy()
