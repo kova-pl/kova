@@ -41,6 +41,7 @@ class ContractsAndStaticAspectTests(unittest.TestCase):
 
     def test_contracts_resolve_locals_and_pure_helpers(self):
         source = self.source("""@pure
+@no_suspend
 fn valid(n: i64) -> bool { return n >= 0 }
 
 @invariant(valid(self.value))
@@ -95,6 +96,7 @@ fn main() -> i64 {
             with self.subTest(expression=expression):
                 source = self.source(f"""\
 @pure
+@no_suspend
 fn valid(value: i64) -> bool {{ return value >= 0 }}
 fn impure(value: i64) -> bool {{ return value == 0 }}
 fn fallible(value: i64) -> Result[i64, String] {{ return Ok(value) }}
@@ -137,6 +139,7 @@ fn target() -> i64 {
     def test_contract_specialization_survives_contract_arena_teardown(self):
         source = self.source("""\
 @pure
+@no_suspend
 fn identity[T](value: T) -> T { return value }
 
 @requires(identity[i64](x) == x)
@@ -172,6 +175,7 @@ fn target(cb: fn() -> bool) {
     def test_loop_contract_accepts_callback_bound_to_a_pure_function(self):
         source = self.source("""\
 @pure
+@no_suspend
 fn valid() -> bool { return true }
 
 fn target() {

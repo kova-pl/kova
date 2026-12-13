@@ -81,6 +81,7 @@ struct BodyEffectCheck {
     required: i64,
     template: bool,
     callback: bool,
+    scoped: bool = false,
 }
 
 struct AnalysisSite {
@@ -359,6 +360,7 @@ struct CompilerState {
     closure_structs: i64,
     closure_functions: i64,
     closure_function_positions: HashMap[i64, i64],
+    disarmed_drop_flags: Vec[String],
     suspend_edges: Vec[SuspendEdge],
     suspend_roots: i64,
     suspend_sites: Vec[LegacySuspendSite],
@@ -899,6 +901,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         closure_structs: svec_new(),
         closure_functions: svec_new(),
         closure_function_positions: HashMap[i64, i64].new(),
+        disarmed_drop_flags: Vec[String].new(),
         suspend_edges: Vec[SuspendEdge].new(),
         suspend_roots: ivec_new(),
         suspend_sites: Vec[LegacySuspendSite].new(),
@@ -1165,7 +1168,6 @@ fn add_decl_flag(flags: i64, flag: i64) -> i64 {
 // AGG_FN packs guarantees in bits 0..4, inference in bit 5 and the C ABI in bit 15.
 const FN_ABI_EXTERN_C: i64 = 32768
 const DECL_NO_BLOCK: i64 = 2097152
-const DECL_NO_PANIC: i64 = 4194304
 const DECL_EFFECTS_OF: i64 = 8192
 
 const DECL_CACHE_INVARIANT: i64 = 16384
@@ -1173,6 +1175,11 @@ const DECL_ANY_BIT_PATTERN: i64 = 32768
 const DECL_SYNC_LOCK_GUARD: i64 = 262144
 const DECL_IO: i64 = 524288
 const DECL_INTERNAL: i64 = 1048576
+
+// Guarantees occupy the low nibble. ConditionalDeps use fn_effect_params
+// (parameter indices), and EntryABI uses separate FN_ABI flags / L3 metadata.
+const GUARANTEE_MASK: i64 = 15
+const BODY_GUARANTEES: i64 = 7
 
 // Legacy metadata stores only unconditional effects. Source declarations
 // retain the dependent contract and its original guarantees.
@@ -1186,7 +1193,6 @@ fn declared_effect_mask(flags: i64) -> i64 {
     if has_decl_flag(flags, 64) { mask += 2 }
     if has_decl_flag(flags, 32) { mask += 4 }
     if has_decl_flag(flags, DECL_NO_BLOCK) { mask += 8 }
-    if has_decl_flag(flags, DECL_NO_PANIC) { mask += 16 }
     return mask
 }
 
@@ -1196,12 +1202,11 @@ fn effect_flags(mask: i64) -> i64 {
     if has_decl_flag(mask, 2) { flags += 64 }
     if has_decl_flag(mask, 1) { flags += 128 }
     if has_decl_flag(mask, 8) { flags += DECL_NO_BLOCK }
-    if has_decl_flag(mask, 16) { flags += DECL_NO_PANIC }
     return flags
 }
 
 fn effect_superset(source: i64, destination: i64) -> bool {
-    return (destination & 31 & ~source) == 0
+    return (destination & GUARANTEE_MASK & ~source) == 0
 }
 
 fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String) {
@@ -1223,7 +1228,7 @@ fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String)
 }
 
 fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
-    note_body_effect(st, pos, name, 7 & ~callee)
+    note_body_effect(st, pos, name, BODY_GUARANTEES & ~callee)
     validate_call_effects(st, pos, name, callee)
 }
 

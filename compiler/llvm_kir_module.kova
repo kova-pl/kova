@@ -671,7 +671,28 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
 
 // Shares declaration tables and source lines between passes. Parsed instructions,
 // blocks, and body-local parser state are scoped to one visitor invocation.
+// PIR collects dependencies from every instruction in a block, including
+// deferred bodies. Remove only the generated branch proven dead by move flow.
+fn lkp_prune_disarmed_drops(module: LkpModule, flags: HashSet[String]) {
+    for node in module.instructions {
+        if (node.opcode != "IF" && node.opcode != "if") || node.operands.len() != 2 { continue }
+        let condition = module.instructions.index_get(node.operands.index_get(0).index)
+        if condition.opcode != "bin" || condition.operands.index_get(0).text != "!=" { continue }
+        let lhs = module.instructions.index_get(condition.operands.index_get(1).index)
+        if lhs.opcode != "var" { continue }
+        // lkp_bind appends a numeric binding id to the unique temporary.
+        let name = lhs.operands.index_get(0).text
+        let mut end = byte_len(name)
+        while end > 0 && byte_at(name, end - 1) != 46 { end -= 1 }
+        if end == 0 || !flags.contains(byte_slice(name, 0, end - 1)) { continue }
+        let rhs = module.instructions.index_get(condition.operands.index_get(2).index)
+        if rhs.opcode != "int" || (rhs.operands.index_get(0).integer_bits ?? 1) != 0 { continue }
+        module.blocks.index_get(node.operands.index_get(1).index).instructions.clear()
+    }
+}
+
 pub struct LkpBodySource {
+    pub disarmed_drop_flags: Option[HashSet[String]] = None,
     parser: LkpParser,
     ranges: Vec[LkpBodyRange],
     frontend_bodies: Option[HashMap[String, HirFrontendBody]] = None,
@@ -1176,6 +1197,7 @@ impl LkpBodySource {
                 }
             }
             let f = parsed catch error { return Err(lkp_copy_text(error)) }
+            if let Some(flags) = self.disarmed_drop_flags { lkp_prune_disarmed_drops(p.module, flags) }
             try body(p.module, f, arena)
         }
         return Ok(void)

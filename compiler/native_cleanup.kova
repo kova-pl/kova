@@ -407,17 +407,32 @@ fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: St
     return f" (let {mark} i64 (call keel_cleanup_top)) (let {node} i64 {stack_words(st, pos, "island_pin_node", 6)}) (expr (call keel_island_pin_mut {target} (cast u64 {token}))) (expr (PTR_STORE ptr_mut:void {address}{island_handle_field(st)} {target})) (expr (PTR_STORE i64 {address} (int 5) {token})) (expr (call keel_cleanup_push {address} (scalar i32 5) {cleanup_callback(st, pos, "$cleanup.island.unpin")} {address})) (defer (block (expr (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0)))))"
 }
 
+// Nested array and variant destructors share the enclosing place's flag.
+// Zero means an explicit drop, and -1 means the storage owns the cleanup.
+fn check_drop_effect(st: CompilerState, pos: i64, method: i64, scope: i64, boundary: bool) {
+    record_callee_suspension(st, pos, "destroy", method, scope, boundary)
+    let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
+    check_resolved_call_effects(st, pos, method, "destroy", effects, false)
+}
+
 // A plan consists of (place, live flag, destructor) triples. Split records
 // into independently movable places. A destroy method owns its receiver
 // and therefore replaces structural cleanup at that boundary.
-fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i64, tracked: bool) {
+fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i64, tracked: bool, pending: i64) {
     if !type_is_unique(st, ty) { return }
     let kind = aggregate_kind(st, ty)
+    let methods = if tracked && pending >= 0 { ivec_new() } else { pending }
     let mut drop = ""
     if is_struct_type(st, ty) || kind == AGG_ENUM {
         let method = container_method(st, pos, place, ty, "destroy")
         if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
             fn_ret(st, method) == TY_VOID && !container_mut_receiver(st, method) {
+            if methods >= 0 {
+                let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
+                check_scoped_suspend(st, pos, "destroy", effects, false)
+                if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(st), err_boundary_active(st)) }
+                else { let _method = ivec_push(methods, method) }
+            }
             drop = container_call(st, method, place, "")
         }
     }
@@ -425,7 +440,7 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
         let fields = member_types(st, ty)
         for i in 0..ivec_len(fields) {
             let name = if kind == AGG_TUPLE { "_" + i64_text(i) } else { svec_get(member_names(st, ty), i) }
-            affine_drop_plan(st, pos, ivec_get(fields, i), pattern_field(place, name, i), plan, tracked)
+            affine_drop_plan(st, pos, ivec_get(fields, i), pattern_field(place, name, i), plan, tracked, pending)
         }
         return
     }
@@ -433,7 +448,7 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
     if kind == AGG_ARRAY {
         let cursor = new_temporary(st)
         let index = f"(var {cursor})"
-        let body = drop_in_place(st, pos, type_component(st, ty, 0), f"(ARRAY_GET {place} {index})")
+        let body = affine_drop_expr(st, pos, type_component(st, ty, 0), f"(ARRAY_GET {place} {index})", methods)
         let count = i64_text(type_component(st, ty, 1))
         // Flow rejects reads after the first partial move until reinitialization.
         // A single index suffices even for very large arrays. 0 = dead, 1 =
@@ -460,7 +475,7 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
                 let item = ivec_get(types, i)
                 let name = if item == TY_VOID { "_" } else { new_temporary(st) }
                 pattern = pattern + (if i == 0 { ":" } else { "," }) + name + ":" + ty_to_kir(st, item)
-                affine_drop_plan(st, pos, item, "(var " + name + ")", parts, false)
+                affine_drop_plan(st, pos, item, "(var " + name + ")", parts, false, methods)
             }
             buf_push_str(out, " (arm " + pattern + " (with_expr i64 none (block" +
                 affine_drop_body(parts) + " (tail (int 0)))))")
@@ -470,6 +485,9 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
         drop = buf_as_str(out)
     }
     if drop == "" { return }
+    if tracked && methods > 0 && ivec_len(methods) > 0 {
+        flow_register_drop(st, pos, plan, svec_len(plan), methods)
+    }
     let _place = svec_push(plan, place)
     let _flag = svec_push(plan, flag)
     let _drop = svec_push(plan, drop)
@@ -486,9 +504,13 @@ fn affine_drop_body(plan: i64) -> String {
 }
 
 fn drop_in_place(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    return affine_drop_expr(st, pos, ty, value, 0)
+}
+
+fn affine_drop_expr(st: CompilerState, pos: i64, ty: i64, value: String, methods: i64) -> String {
     let name = new_temporary(st)
     let plan = svec_new()
-    affine_drop_plan(st, pos, ty, "(var " + name + ")", plan, false)
+    affine_drop_plan(st, pos, ty, "(var " + name + ")", plan, false, methods)
     return "(with_expr void none (block (let " + name + " " + ty_to_kir(st, ty) + " " + value + ")" +
         affine_drop_body(plan) + "))"
 }
@@ -530,7 +552,11 @@ fn register_affine_drop(st: CompilerState, binding: i64) {
     if declaration_in_package(st, var_type(st, binding), "std.collections", "MapEntry") &&
         affine_storage_method(st, ivec_get(st.var_positions, binding)) != "" { return }
     let plan = svec_new()
-    affine_drop_plan(st, ivec_get(st.var_positions, binding), var_type(st, binding), var_kir_value(st, binding), plan, true)
+    let pos = ivec_get(st.var_positions, binding)
+    // A storage transfer disarms the parameter's plan. The initialized
+    // container slot owns the drop, including its nested destructor effects.
+    affine_drop_plan(st, pos, var_type(st, binding), var_kir_value(st, binding), plan, true,
+        if affine_storage_transfer(st, pos, binding) { -1 } else { 0 })
     ivec_set(st.var_drop_plans, binding, plan)
     if svec_len(plan) > 0 && read_state_cell(st.unwind_defers) != 0 {
         register_unwind_drop(st, binding, plan)
@@ -571,6 +597,7 @@ fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: b
         while target != place && str_starts_with(target, "(field ") { target = field_base_fragment(target) }
         if target != place { continue }
         let flag = svec_get(plan, i + 1)
+        flow_update_drop(st, plan, i, replace)
         if replace { emit_guarded_drop(st, flag, svec_get(plan, i + 2)) }
         emit_stmt(st, "SET", "set", " " + affine_flag(st, flag) + " " + (if replace { "(int 1)" } else { "(int 0)" }))
     }
