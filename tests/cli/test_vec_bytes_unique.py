@@ -103,6 +103,19 @@ fn main() {{
 }}
 """, "E0713")
 
+    def test_unique_tree_projections(self):
+        for projection in ("first()", "last()", "values()", "range(0, 2)"):
+            with self.subTest(projection=projection):
+                self.assert_rejected(f"""import std.collections.btree.{{BTreeMap}}
+import std.fmt.{{Buf}}
+fn main() {{
+    let mut tree = BTreeMap[i64, Buf].new()
+    let _ = tree.insert(1, Buf.with_capacity(64))
+    let duplicate = tree.{projection}
+    tree.destroy()
+}}
+""", "E0713")
+
     def test_nested_assignment_keeps_outer_loan(self):
         for operation in ("clear()", "push(2)", "destroy()"):
             with self.subTest(operation=operation):
