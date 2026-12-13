@@ -84,7 +84,7 @@ def import_paths(path):
     yield key
 
 
-def scan_std(root, policies, files):
+def scan_std(root, policies, files=None):
     sources = {}
     modules = {}
     for path in sorted(p for tree in ("std", "x") for p in (root / tree).rglob("*.kova")):
@@ -95,7 +95,7 @@ def scan_std(root, policies, files):
         source = path.read_text(encoding="utf-8")
         masked = mask_keel_source(source)
         declared = PACKAGE_LINE.search(masked)
-        if not declared or files.get(relative.as_posix()) != declared[1] or PRIVATE_NAMESPACE.search(declared[1]):
+        if not declared or (files is not None and files.get(relative.as_posix()) != declared[1]) or PRIVATE_NAMESPACE.search(declared[1]):
             continue
         if EXPERIMENTAL_PACKAGE.search(masked):
             policies[top_level] = "Beta"
