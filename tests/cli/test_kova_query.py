@@ -283,7 +283,7 @@ class KovaQueryTests(unittest.TestCase):
         for name in ("std.collections.Vec.push", "std.collections.vec.Vec.push"):
             row, = self.query_json(name)["results"]
             self.assertEqual(row["symbol"], "std.collections.Vec.push")
-            self.assertEqual(row["signature"], "push(self, value: T) -> void")
+            self.assertEqual(row["signature"], "push(mut self, move value: T) -> void")
         l0 = self.query_json("offload")
         l1 = self.query_json("offload", "--layer=all")
         self.assertEqual(l0, self.query_json("offload", "--layer=l0"))
@@ -311,7 +311,7 @@ class KovaQueryTests(unittest.TestCase):
                 method, = self.query_json(owner + ".hash")["results"]
                 self.assertEqual((method["owner"], method["kind"], method["trait"]), (owner, "method", "HashKey"))
                 self.assertEqual(method["signature"], "hash(self) -> i64")
-        self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {None, "Reader"})
+        self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {"Reader"})
 
     def test_compact_expanded_and_exact_members(self):
         vec, = self.query_json("Vec")["results"]
@@ -528,7 +528,7 @@ import runtime_abi
 fn reject_write(_text: String) -> bool {{ return false }}
 
 fn main() -> i64 {{
-    let argv = Vec[String].new()
+    let mut argv = Vec[String].new()
     defer argv.destroy()
     argv.push("kova")
     argv.push("query")
