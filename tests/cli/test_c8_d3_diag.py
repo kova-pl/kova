@@ -80,15 +80,29 @@ fn invalidate() -> u8 {
             ("borrow_return", hint), ("owner_mutation", None)], records
 
     pattern = kova.source("pattern.kova", "fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
-    for fmt in ("json", "agent"):
-        for path, expected in ((source, full), (pattern, kova.diagnostics(pattern))):
-            result = kova.run("lint", "--format=" + fmt, path, status=1)
-            if fmt == "agent":
-                assert len(result.stdout) <= 1024
-            errors = json.loads(result.stdout)["errors"]
-            fields = ("code", "reason", "origin_code", "hint")
-            assert [{k: d[k] for k in fields if d.get(k)} for d in errors] == [
-                {k: d[k] for k in fields if d.get(k)} for d in expected], errors
+    def identity(d):
+        return tuple(d.get(key) or "" for key in ("code", "reason", "origin_code", "hint"))
+
+    for path, expected in ((source, full), (pattern, kova.diagnostics(pattern))):
+        result = kova.run("lint", "--format=json", path, status=1)
+        errors = json.loads(result.stdout)["errors"]
+        assert list(map(identity, errors)) == list(map(identity, expected)), errors
+        records, summary = ndjson(kova.run("lint", "--format=agent", path, status=1))
+        assert summary["total_errors"] == len(expected), summary
+        # Previews prioritize syntax errors and show representatives of each group.
+        preview = [identity(d) for d in records if d.get("sev") != "warn"]
+        assert preview and all(item in list(map(identity, expected)) for item in preview), records
+        expanded = []
+        page = 1
+        while True:
+            records, summary = ndjson(kova.run(
+                "lint", "--format=agent", f"--diagnostic-page={page}", path, status=1))
+            expanded.extend(d for d in records if d.get("sev") != "warn")
+            if summary["complete"]:
+                break
+            assert summary["next_page"] == page + 1 and page < 16, summary
+            page += 1
+        assert list(map(identity, expanded)) == list(map(identity, expected)), expanded
 
     human = kova.run("check", source, status=1)
     lines = (human.stdout + human.stderr).decode().splitlines()

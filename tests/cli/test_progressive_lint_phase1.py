@@ -193,16 +193,13 @@ fn main() -> i64 {{
         args = ("lint", path, "--no-baseline", "--format=agent", "--perf-hints")
         for flags, status in [((), 0), (("--preset=strict",), 1)]:
             with self.subTest(flags=flags):
-                report = json.loads(self.invoke(*args, *flags, status=status))
-                self.assertEqual(report["errors"], [])
-                findings = [item for item in report["warnings"] if item["code"] == "KOV-PERF-001"]
+                *items, summary = map(json.loads, self.invoke(*args, *flags, status=status).splitlines())
+                self.assertEqual(summary["success"], status == 0)
+                findings = [item for item in items if item["code"] == "KOV-PERF-001"]
                 self.assertTrue(findings)
                 for item in findings:
                     self.assertTrue(item["ai_hint"])
-                    if status == 1:
-                        self.assertEqual(item["severity"], "error")
-                    else:
-                        self.assertNotIn("severity", item)
+                    self.assertEqual(item.get("sev"), None if status else "warn")
 
     def test_check_policy_warning_identities(self):
         self.source("ticket.kova", """
@@ -495,13 +492,19 @@ fn main() -> i64 {{
         broken = self.source("broken.kova", "fn broken() -> i64 { return missing }\n")
         valid = self.source("valid.kova", "fn main() -> i64 { let unused = 1; return 0 }\n")
         output = self.invoke("lint", "--format=agent", "--no-baseline", broken, valid, status=1)
-        report = json.loads(output)
+        *items, summary = map(json.loads, output.splitlines())
         self.assertLessEqual(len(output.encode()), 1024)
-        self.assertFalse(report["more"])
-        self.assertEqual([item["code"] for item in report["errors"]], ["E0201"])
-        self.assertEqual(report["errors"][0]["severity"], "error")
-        self.assertIn("W0102", [item["code"] for item in report["warnings"]])
-        self.assertTrue(all("id" in item for item in report["warnings"]))
+        self.assertEqual(summary["schema"], "kova.agent/1")
+        self.assertTrue(summary["complete"])
+        self.assertFalse(summary["success"])
+        self.assertFalse(summary["clean"])
+        self.assertEqual(summary["total_errors"], 1)
+        errors = [item for item in items if item.get("sev") != "warn"]
+        warnings = [item for item in items if item.get("sev") == "warn"]
+        self.assertEqual([item["code"] for item in errors], ["E0201"])
+        self.assertIn("W0102", [item["code"] for item in warnings])
+        self.assertEqual(summary["warning_count"], len(warnings))
+        self.assertTrue(all(item["id"] for item in warnings))
 
     def test_agent_output_is_paged_by_bytes(self):
         path = self.source("many.kova", "fn main() -> i64 {\n" + "".join(
@@ -511,14 +514,18 @@ fn main() -> i64 {{
         while True:
             output = self.invoke("lint", "--format=agent", f"--diagnostic-page={page}", path, "--no-baseline")
             self.assertLessEqual(len(output.encode()), 1024)
-            result = json.loads(output)
-            self.assertEqual(result["page"], page)
-            self.assertEqual(result["errors"], [])
-            findings.extend(result["warnings"])
-            if not result["more"]:
+            *items, summary = map(json.loads, output.splitlines())
+            self.assertEqual(summary["total_errors"], 0)
+            self.assertEqual(summary["warning_count"], 32)
+            self.assertTrue(summary["success"])
+            self.assertFalse(summary["clean"])
+            self.assertTrue(all(d["sev"] == "warn" for d in items))
+            findings.extend(items)
+            if summary["complete"]:
                 break
+            self.assertEqual(summary["next_page"], page + 1)
             page += 1
-            self.assertLess(page, 20)
+            self.assertLess(page, 40)
         self.assertEqual(len([item for item in findings if item["code"] == "W0102"]), 32)
         self.assertEqual(len({item["id"] for item in findings}), len(findings))
         self.assertGreater(page, 1)

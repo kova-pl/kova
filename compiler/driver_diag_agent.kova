@@ -1,23 +1,17 @@
 package kova_stage1
 
-import bmeta_emit
-import driver_check
-import driver_cli
 import driver_diag_explain
-import driver_lsp
-import host_platform
-import host_platform_governance
-import runtime_abi
-import sema_json.{AGENT_TRACE_ENV}
-import std.collections.{HashMap, HashSet, Vec}
+import std.collections.{HashSet, Vec}
 import std.json.{JsonBuilder, JsonCursor}
-import std.process.{Cmd}
-import std.text.{byte_at, byte_len, byte_slice, contains, split, split_once, starts_with, trim}
+import std.text.{byte_at, byte_len, byte_slice, contains, split, split_once, trim}
 
 const AGENT_BYTES: i64 = 1024
 
 struct AgentDiagnostic {
     original: String,
+    id: String = "",
+    ai_hint: String = "",
+    hint: String = "",
     reason: String = "",
     origin_code: String = "",
     code: String,
@@ -31,46 +25,88 @@ struct AgentDiagnostic {
     cascade: bool,
 }
 
-fn agent_read_diagnostics(envelope: String, diagnostics: Vec[AgentDiagnostic]) {
-    let governance = starts_with(envelope, "{\"ok\":")
-    let entries = hps_gov_array(envelope, if governance { "findings" } else { "diagnostics" })
-    defer entries.destroy()
-    for entry in entries {
-        let code = lsp_string(entry, "code") ?? ""
-        let severity = if governance { "error" } else { lsp_string(entry, "severity") ?? "" }
-        if code != "" && (severity == "error" || severity == "warning") {
-            diagnostics.push(AgentDiagnostic {
-                original: entry, code: code, warning: severity == "warning",
-                reason: lsp_string(entry, "reason") ?? "", origin_code: lsp_string(entry, "origin_code") ?? "",
-                file: lsp_string(entry, if governance { "scope" } else { "file" }) ?? "<cli>",
-                line: lsp_integer(entry, "line") ?? 1, col: lsp_integer(entry, "col") ?? 1,
-                message: lsp_string(entry, "message") ?? "", trace: lsp_string(entry, "trace") ?? "",
-                order: diagnostics.len(), cascade: false,
-            })
+fn agent_read_entry(entry: String, governance: bool, mut diagnostics: Vec[AgentDiagnostic]) {
+    let cursor = JsonCursor.create(entry)
+    cursor.expect_object_start() catch { return }
+    let mut d = AgentDiagnostic {
+        original: entry, code: "", file: "<cli>", line: 1, col: 1, message: "", trace: "",
+        warning: false, order: diagnostics.len(), cascade: false,
+    }
+    let mut severity = if governance { "error" } else { "" }
+    while true {
+        let field = cursor.next_object_field() catch { return }
+        let Some(key) = field else { break }
+        if key == "code" { d.code = cursor.read_string() catch { return } }
+        else if key == "severity" && !governance { severity = cursor.read_string() catch { return } }
+        else if key == "reason" { d.reason = cursor.read_string() catch { return } }
+        else if key == "origin_code" { d.origin_code = cursor.read_string() catch { return } }
+        else if key == (if governance { "scope" } else { "file" }) { d.file = cursor.read_string() catch { return } }
+        else if key == "line" { d.line = cursor.read_i64() catch { return } }
+        else if key == "col" { d.col = cursor.read_i64() catch { return } }
+        else if key == "message" { d.message = cursor.read_string() catch { return } }
+        else if key == "trace" { d.trace = cursor.read_string() catch { return } }
+        else { cursor.skip_value() catch { return } }
+    }
+    if d.code == "" || (severity != "error" && severity != "warning") { return }
+    d.warning = severity == "warning"
+    diagnostics.push(d)
+}
+
+fn agent_read_envelope(text: String, nested: bool, mut diagnostics: Vec[AgentDiagnostic]) {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return }
+    while true {
+        let field = cursor.next_object_field() catch { return }
+        let Some(key) = field else { break }
+        if key != "diagnostics" && key != "findings" && (nested || key != "targets") {
+            cursor.skip_value() catch { return }
+            continue
+        }
+        cursor.expect_array_start() catch { return }
+        while cursor.next_array_elem() catch { return } {
+            let entry = cursor.read_raw_value() catch { return }
+            if key == "targets" { agent_read_envelope(entry, true, mut diagnostics) }
+            else { agent_read_entry(entry, key == "findings", mut diagnostics) }
         }
     }
 }
 
-fn agent_read_output(output: String, diagnostics: Vec[AgentDiagnostic]) {
+fn agent_read_output(output: String, mut diagnostics: Vec[AgentDiagnostic]) {
     let mut lines = split(output, "\n")
     while let Some(part) = lines.next() {
         lines = part.rest
-        let line = part.value
-        if starts_with(line, "{\"ok\":false,\"findings\":[") || starts_with(line, "{\"diagnostics\":[") ||
-            (starts_with(line, "{\"file\":") && lsp_integer(line, "error_count").is_some()) {
-            agent_read_diagnostics(line, diagnostics)
-        } else if starts_with(line, "{\"schema_version\":1,\"command\":\"check\",") {
-            let targets = hps_gov_array(line, "targets")
-            defer targets.destroy()
-            for target in targets { agent_read_diagnostics(target, diagnostics) }
-        }
+        agent_read_envelope(trim(part.value), false, mut diagnostics)
     }
 }
 
-fn agent_summary(ok: bool, errors: i64, shown: i64, suppressed: i64, next: i64) -> String {
-    return "{\"schema\":\"kova.agent/1\",\"ok\":" + bmeta_bool(ok) +
+fn agent_quote(value: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.elem_str(value)
+    return json.finish()
+}
+
+fn agent_bool(value: bool) -> String { return if value { "true" } else { "false" } }
+
+// Counts describe the entire run, even on a continuation page.
+fn agent_summary(ok: bool, errors: i64, warnings: i64, shown: i64, suppressed: i64, next: i64) -> String {
+    return "{\"schema\":\"kova.agent/1\",\"ok\":" + agent_bool(ok) +
+        ",\"success\":" + agent_bool(ok) + ",\"clean\":" + agent_bool(ok && warnings == 0) +
+        ",\"complete\":" + agent_bool(next == 0) + f",\"warning_count\":{warnings}" +
         f",\"total_errors\":{errors},\"shown\":{shown},\"suppressed\":{suppressed}" +
         (if next > 0 { f",\"next_page\":{next}" } else { "" }) + "}\n"
+}
+
+pub fn agent_report(output: String, success: bool, page: i64) -> String {
+    let mut diagnostics = Vec[AgentDiagnostic].new()
+    defer diagnostics.destroy()
+    agent_read_output(output, mut diagnostics)
+    let mut errors = 0
+    for i in 0..diagnostics.len() { if !diagnostics.index_get(i).warning { errors += 1 } }
+    let ok = success && errors == 0
+    let report = if page > 0 { agent_page(mut diagnostics, errors, ok, page) }
+        else { agent_compact(mut diagnostics, errors, ok) }
+    return report
 }
 
 fn agent_location(d: AgentDiagnostic) -> String {
@@ -112,25 +148,39 @@ fn agent_syntax(d: AgentDiagnostic) -> bool {
 fn agent_source_less(a: AgentDiagnostic, b: AgentDiagnostic) -> bool {
     if a.warning != b.warning { return !a.warning }
     if a.cascade != b.cascade { return !a.cascade }
-    if a.file != b.file { return driver_string_less(a.file, b.file) }
+    if a.file != b.file {
+        let mut i = 0
+        while i < byte_len(a.file) && i < byte_len(b.file) {
+            let left = byte_at(a.file, i)
+            let right = byte_at(b.file, i)
+            if left != right { return left < right }
+            i += 1
+        }
+        return byte_len(a.file) < byte_len(b.file)
+    }
     if a.line != b.line { return a.line < b.line }
     if a.col != b.col { return a.col < b.col }
     return a.order < b.order
 }
 
-fn agent_group(d: AgentDiagnostic) -> String { return bmeta_quote(d.file) + d.code + ":" + d.reason }
+fn agent_group(d: AgentDiagnostic) -> String { return agent_quote(d.file) + d.code + ":" + d.reason }
 
-fn agent_representatives(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDiagnostic]) {
-    let syntax_files = HashSet[String].create()
-    let seen = HashSet[String].create()
-    let groups = HashMap[String, i64].new()
-    let unique = Vec[AgentDiagnostic].new()
-    let second = Vec[AgentDiagnostic].new()
-    defer { syntax_files.destroy(); seen.destroy(); groups.destroy(); unique.destroy(); second.destroy() }
-    for d in diagnostics { if agent_syntax(d) { let _inserted = syntax_files.insert(d.file) } }
-    for d in diagnostics {
+fn agent_representatives(mut diagnostics: Vec[AgentDiagnostic], mut selected: Vec[AgentDiagnostic]) {
+    let mut syntax_files = HashSet[String].create()
+    let mut seen = HashSet[String].create()
+    let mut groups = HashSet[String].create()
+    let mut repeats = HashSet[String].create()
+    let mut unique = Vec[AgentDiagnostic].new()
+    let mut second = Vec[AgentDiagnostic].new()
+    defer { syntax_files.destroy(); seen.destroy(); groups.destroy(); repeats.destroy(); unique.destroy(); second.destroy() }
+    for i in 0..diagnostics.len() {
+        let d = diagnostics.index_get(i)
+        if agent_syntax(d) { let _inserted = syntax_files.insert(d.file) }
+    }
+    for entry_index in 0..diagnostics.len() {
+        let d = diagnostics.index_get(entry_index)
         let group = agent_group(d)
-        let key = group + ":" + d.origin_code + f":{d.line}:{d.col}:" + bmeta_bool(d.warning) + d.message
+        let key = group + ":" + d.origin_code + f":{d.line}:{d.col}:" + agent_bool(d.warning) + d.message
         if seen.contains(key) { continue }
         let _inserted = seen.insert(key)
         let mut entry = d
@@ -140,29 +190,29 @@ fn agent_representatives(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentD
     unique.sort_by(agent_source_less)
     for warning in [false, true] {
         second.clear()
-        for d in unique {
+        for entry_index in 0..unique.len() {
+            let d = unique.index_get(entry_index)
             if d.warning != warning { continue }
             let group = agent_group(d)
-            let prior = groups.get(group) ?? 0
-            if prior == 0 { selected.push(d) }
-            if prior == 1 { second.push(d) }
-            let _count = groups.insert(group, prior + 1)
+            if groups.insert(group) { selected.push(d) }
+            else if repeats.insert(group) { second.push(d) }
         }
-        for d in second { selected.push(d) }
+        for i in 0..second.len() { selected.push(second.index_get(i)) }
     }
 }
 
-fn agent_group_summary(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDiagnostic],
+fn agent_group_summary(mut diagnostics: Vec[AgentDiagnostic], mut selected: Vec[AgentDiagnostic],
                        index: i64, count: i64, include_lines: bool) -> String {
     let d = selected.index_get(index)
     for i in 0..index {
         let other = selected.index_get(i)
         if other.file == d.file && other.code == d.code && other.reason == d.reason { return "" }
     }
-    let lines = Vec[i64].new()
+    let mut lines = Vec[i64].new()
     defer lines.destroy()
     let mut suppressed = 0
-    for other in diagnostics {
+    for entry_index in 0..diagnostics.len() {
+        let other = diagnostics.index_get(entry_index)
         if other.file != d.file || other.code != d.code || other.reason != d.reason { continue }
         let mut shown = false
         for i in index..count {
@@ -172,7 +222,7 @@ fn agent_group_summary(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDia
         suppressed += 1
         if include_lines && lines.len() < 8 {
             let mut repeated = false
-            for line in lines { if line == other.line { repeated = true; break } }
+            for i in 0..lines.len() { if lines.index_get(i) == other.line { repeated = true; break } }
             if !repeated { lines.push(other.line) }
         }
     }
@@ -180,7 +230,10 @@ fn agent_group_summary(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDia
     if !include_lines { return f",\"suppressed\":{suppressed}" }
     lines.sort_by(|a: i64, b: i64| { return a < b })
     let mut array = ""
-    for line in lines { array = array + (if array == "" { "" } else { "," }) + f"{line}" }
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        array = array + (if array == "" { "" } else { "," }) + f"{line}"
+    }
     return f",\"suppressed\":{suppressed},\"more_lines\":[" + array + "]"
 }
 
@@ -188,41 +241,41 @@ fn agent_compact_line(d: AgentDiagnostic, group: String) -> String {
     let chain = agent_effect_chain(d)
     let mut message = d.message
     let mut detail = ""
-    let default_hint = agent_repair(d.code, d.reason)
-    let mut hint = if default_hint == "" { "" } else { ",\"hint\":" + bmeta_quote(default_hint) }
+    let default_hint = if d.hint != "" { d.hint } else { agent_repair(d.code, d.reason) }
+    let mut hint = if default_hint == "" { "" } else { ",\"hint\":" + agent_quote(default_hint) }
     if d.code == "E0920" {
         if let Some(parts) = split_once(message, "; ") {
             let (head, repair) = parts
             message = head
-            hint = ",\"hint\":" + bmeta_quote(repair)
+            hint = ",\"hint\":" + agent_quote(repair)
         }
     }
     if d.code == "E0202" {
         if let Some(parts) = split_once(message, "; hint: ") {
             let (head, repair) = parts
             message = head
-            hint = ",\"hint\":" + bmeta_quote(repair)
+            hint = ",\"hint\":" + agent_quote(repair)
         }
     }
     if d.code == "E0151" || d.code == "E0201" || d.code == "E0212" {
         if let Some(parts) = split_once(message, ". Try ") {
             let (head, suggestion) = parts
             message = head
-            hint = ",\"hint\":" + bmeta_quote("Try " + suggestion)
+            hint = ",\"hint\":" + agent_quote("Try " + suggestion)
         }
     }
     if d.code == "E_IMPORT_HINT" || d.code == "E_SYMBOL_MOVED" {
         if let Some(parts) = split_once(message, ". Use ") {
             let (head, suggestion) = parts
             message = head
-            hint = ",\"hint\":" + bmeta_quote("Use " + suggestion)
+            hint = ",\"hint\":" + agent_quote("Use " + suggestion)
         }
     }
     if d.code == "E0943" {
         if let Some(parts) = split_once(message, ". ") {
             let (head, repair) = parts
             message = head
-            hint = ",\"hint\":" + bmeta_quote(agent_message(repair))
+            hint = ",\"hint\":" + agent_quote(agent_message(repair))
         }
     }
     if chain != "" {
@@ -231,45 +284,48 @@ fn agent_compact_line(d: AgentDiagnostic, group: String) -> String {
         let (first, rest) = split_once(chain, " -> ") ?? (chain, "")
         let declaration_rooted = d.code == "E0238" || d.code == "E0922"
         let (next, _) = split_once(rest, " -> ") ?? (rest, "")
-        detail = ",\"callee\":" + bmeta_quote(if declaration_rooted && next != "" { next } else { first })
+        detail = ",\"callee\":" + agent_quote(if declaration_rooted && next != "" { next } else { first })
     } else if d.trace != "" {
-        detail = ",\"note\":" + bmeta_quote(agent_message(d.trace))
+        detail = ",\"note\":" + agent_quote(agent_message(d.trace))
     }
-    return "{\"code\":" + bmeta_quote(d.code) +
-        (if d.reason == "" { "" } else { ",\"reason\":" + bmeta_quote(d.reason) }) +
-        (if d.origin_code == "" { "" } else { ",\"origin_code\":" + bmeta_quote(d.origin_code) }) +
-        ",\"loc\":" + bmeta_quote(agent_location(d)) +
-        (if d.warning { ",\"sev\":\"warn\"" } else { "" }) + ",\"msg\":" + bmeta_quote(agent_message(message)) +
+    return "{\"code\":" + agent_quote(d.code) +
+        (if d.reason == "" { "" } else { ",\"reason\":" + agent_quote(d.reason) }) +
+        (if d.origin_code == "" { "" } else { ",\"origin_code\":" + agent_quote(d.origin_code) }) +
+        ",\"loc\":" + agent_quote(agent_location(d)) +
+        (if d.warning { ",\"sev\":\"warn\"" } else { "" }) + ",\"msg\":" + agent_quote(agent_message(message)) +
+        (if d.id == "" { "" } else { ",\"id\":" + agent_quote(d.id) }) +
+        (if d.ai_hint == "" { "" } else { ",\"ai_hint\":" + agent_quote(d.ai_hint) }) +
         detail + hint + group + "}\n"
 }
 
-fn agent_compact(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool) -> String {
-    let candidates = Vec[AgentDiagnostic].new()
+fn agent_prefix(mut diagnostics: Vec[AgentDiagnostic], mut candidates: Vec[AgentDiagnostic],
+                count: i64, include_lines: bool, summary: String) -> String {
+    let mut output = ""
+    for i in 0..count {
+        let group = agent_group_summary(mut diagnostics, mut candidates, i, count, include_lines)
+        let line = agent_compact_line(candidates.index_get(i), group)
+        if byte_len(output) + byte_len(line) + byte_len(summary) > AGENT_BYTES { return "" }
+        output = output + line
+    }
+    return output + summary
+}
+
+fn agent_compact(mut diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool) -> String {
+    let mut candidates = Vec[AgentDiagnostic].new()
     defer candidates.destroy()
-    agent_representatives(diagnostics, candidates)
+    agent_representatives(mut diagnostics, mut candidates)
     let total = diagnostics.len()
-    let mut report = agent_summary(ok, errors, 0, total, if total > 0 { 1 } else { 0 })
+    let mut report = agent_summary(ok, errors, total - errors, 0, total, if total > 0 { 1 } else { 0 })
     // Only emit a prefix so a cheaper repeat cannot leapfrog a new group.
     for index in 0..candidates.len() {
         let count = index + 1
         let suppressed = total - count
-        let summary = agent_summary(ok, errors, count, suppressed, if suppressed > 0 { 1 } else { 0 })
-        // Prefer coverage across groups to optional line samples.
-        let mut output = ""
-        let mut fits = false
-        for include_lines in [true, false] {
-            output = ""
-            fits = true
-            for i in 0..count {
-                let group = agent_group_summary(diagnostics, candidates, i, count, include_lines)
-                let line = agent_compact_line(candidates.index_get(i), group)
-                if byte_len(output) + byte_len(line) + byte_len(summary) > AGENT_BYTES { fits = false; break }
-                output = output + line
-            }
-            if fits { break }
-        }
-        if !fits { break }
-        report = output + summary
+        let summary = agent_summary(ok, errors, total - errors, count, suppressed, if suppressed > 0 { 1 } else { 0 })
+        let with_lines = agent_prefix(mut diagnostics, mut candidates, count, true, summary)
+        let output = if with_lines != "" { with_lines }
+            else { agent_prefix(mut diagnostics, mut candidates, count, false, summary) }
+        if output == "" { break }
+        report = output
         if count == 5 { break }
     }
     return report
@@ -307,8 +363,8 @@ fn agent_repair(code: String, reason: String) -> String {
 // An oversized diagnostic uses consecutive fragments of the expanded JSON.
 // Offsets are UTF-8 byte offsets within the record, and last closes the record.
 fn agent_fragment(record: i64, offset: i64, text: String, last: bool) -> String {
-    return f"{{\"record\":{record},\"offset\":{offset},\"fragment\":" + bmeta_quote(text) +
-        ",\"last\":" + bmeta_bool(last) + "}\n"
+    return f"{{\"record\":{record},\"offset\":{offset},\"fragment\":" + agent_quote(text) +
+        ",\"last\":" + agent_bool(last) + "}\n"
 }
 
 fn agent_fragment_end(text: String, offset: i64, budget: i64) -> i64 {
@@ -324,7 +380,7 @@ fn agent_fragment_end(text: String, offset: i64, budget: i64) -> i64 {
     return agent_utf8_end(text, at)
 }
 
-fn agent_page(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requested: i64) -> String {
+fn agent_page(mut diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requested: i64) -> String {
     let total = diagnostics.len()
     let mut page = 1
     let mut index = 0
@@ -336,7 +392,7 @@ fn agent_page(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requeste
         while index < total {
             if record == "" { record = agent_expanded(diagnostics.index_get(index)) }
             let next = if index + 1 < total { page + 1 } else { 0 }
-            let summary = agent_summary(ok, errors, shown + 1, total - index - 1, next)
+            let summary = agent_summary(ok, errors, total - errors, shown + 1, total - index - 1, next)
             let line = if offset == 0 { record + "\n" }
                 else { agent_fragment(index + 1, offset, byte_slice(record, offset, byte_len(record)), true) }
             if byte_len(output) + byte_len(line) + byte_len(summary) <= AGENT_BYTES {
@@ -348,7 +404,7 @@ fn agent_page(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requeste
                 continue
             }
             if shown > 0 { break }
-            let partial = agent_summary(ok, errors, 1, total - index, page + 1)
+            let partial = agent_summary(ok, errors, total - errors, 1, total - index, page + 1)
             let overhead = byte_len(partial) + byte_len(agent_fragment(index + 1, offset, "", false))
             let end = agent_fragment_end(record, offset, AGENT_BYTES - overhead)
             output = agent_fragment(index + 1, offset, byte_slice(record, offset, end), false)
@@ -357,116 +413,30 @@ fn agent_page(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requeste
             break
         }
         if page == requested {
-            return output + agent_summary(ok, errors, shown, total - index, if index < total { page + 1 } else { 0 })
+            return output + agent_summary(ok, errors, total - errors, shown, total - index, if index < total { page + 1 } else { 0 })
         }
         page += 1
     }
-    return agent_summary(ok, errors, 0, 0, 0)
+    return agent_summary(ok, errors, total - errors, 0, 0, 0)
 }
 
-fn agent_trace(diagnostics: Vec[AgentDiagnostic], code: String, error: String) -> String {
-    let mut output = "{\"schema\":\"kova.agent-trace/1\",\"code\":" + bmeta_quote(agent_message(code)) + ",\"traces\":["
-    let suffix = (if error != "" { ",\"error\":" + bmeta_quote(agent_message(error)) } else { "" }) + "}\n"
+fn agent_trace(mut diagnostics: Vec[AgentDiagnostic], code: String, error: String) -> String {
+    let mut output = "{\"schema\":\"kova.agent-trace/1\",\"code\":" + agent_quote(agent_message(code)) + ",\"traces\":["
+    let suffix = (if error != "" { ",\"error\":" + agent_quote(agent_message(error)) } else { "" }) + "}\n"
     let capped = "],\"truncated\":true" + suffix
     if byte_len(output) + byte_len(capped) > AGENT_BYTES {
         return output + "],\"truncated\":true}\n"
     }
     let mut separator = ""
-    for d in diagnostics {
+    for entry_index in 0..diagnostics.len() {
+        let d = diagnostics.index_get(entry_index)
         if d.code != code { continue }
         let chain = agent_effect_chain(d)
         if chain == "" { continue }
-        let entry = separator + "{\"loc\":" + bmeta_quote(agent_location(d)) + ",\"trace\":" + bmeta_quote(chain) + "}"
+        let entry = separator + "{\"loc\":" + agent_quote(agent_location(d)) + ",\"trace\":" + agent_quote(chain) + "}"
         if byte_len(output) + byte_len(entry) + byte_len(capped) > AGENT_BYTES { return output + capped }
         output = output + entry
         separator = ","
     }
     return output + "]" + suffix
-}
-
-fn agent_cli_error(message: String, write: fn(String) -> bool, status: i64) -> i64 {
-    let line = "{\"code\":\"E0000\",\"loc\":\"<cli>:1:1\",\"msg\":" + bmeta_quote(agent_message(message)) + "}\n"
-    let _written = write(line + agent_summary(false, 1, 1, 0, 0))
-    return status
-}
-
-pub fn driver_agent_usage(plan: DriverCommandPlan, write: fn(String) -> bool) -> i64 {
-    return agent_cli_error(plan.diagnostics.index_get(0).message, write, DRIVER_USAGE)
-}
-
-fn agent_add_driver_failure(diagnostics: Vec[AgentDiagnostic], message: String) {
-    let original = "{\"code\":\"E0000\",\"severity\":\"error\",\"message\":" + bmeta_quote(message) +
-        ",\"file\":\"<cli>\",\"offset\":0,\"length\":0,\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1}"
-    diagnostics.push(AgentDiagnostic { original: original, code: "E0000", file: "<cli>", line: 1, col: 1,
-        message: message, trace: "", warning: false, order: diagnostics.len(), cascade: false })
-}
-
-// Test executables inherit stdout. Read their compiler's envelopes from a
-// private file so fixture output cannot become part of the diagnostic report.
-pub fn driver_agent_run(plan: DriverCommandPlan, compiler: String, write: fn(String) -> bool) -> i64 {
-    let doc_test = driver_has_option(plan, "--doc")
-    let testing = plan.command == "test" && !doc_test
-    let directory = if testing { unsafe { keel_make_temp_dir("kova-agent-") } } else { "" }
-    if testing && directory == "" { return agent_cli_error("cannot create agent diagnostic channel", write, DRIVER_FAILURE) }
-    let sink = if testing { host_path_join(directory, "diagnostics.jsonl") } else { "" }
-    defer {
-        if testing {
-            let _file = unsafe { keel_remove_file(sink) }
-            let _dir = unsafe { keel_remove_dir(directory) }
-        }
-    }
-    let args = Vec[String].new()
-    defer args.destroy()
-    args.push(plan.command)
-    args.push(if doc_test { "--json" } else { "--format=json" })
-    if testing {
-        driver_tool_write(sink, "") catch error { return agent_cli_error(error, write, DRIVER_FAILURE) }
-        args.push("--internal-agent-test-diagnostics=" + sink)
-    }
-    for option in plan.options {
-        let name = option.name
-        if name == "--format" || name == "--diagnostic-page" || name == "--explain-trace" { continue }
-        if name == "-D" { args.push("-D" + option.value) }
-        else if driver_flag_option(name) { args.push(name) }
-        else { args.push(name + "=" + option.value) }
-    }
-    if !plan.inputs.is_empty() {
-        args.push("--")
-        for input in plan.inputs { args.push(input) }
-    }
-    let diagnostics = Vec[AgentDiagnostic].new()
-    defer diagnostics.destroy()
-    let trace = driver_option(plan, "--explain-trace")
-    let saved = Vec[DriverSavedEnv].new()
-    defer driver_env_restore(saved)
-    if !driver_has_option(plan, "--diagnostic-page") {
-        driver_env_set(saved, AGENT_TRACE_ENV, "1") catch error { return agent_cli_error(error, write, DRIVER_FAILURE) }
-    }
-    let command = Cmd.new(compiler) catch {
-        return agent_cli_error("cannot start compiler", write, DRIVER_FAILURE)
-    }
-    let result = command.args(args).max_output_bytes(9223372036854775807).output() catch {
-        return agent_cli_error("cannot run compiler", write, DRIVER_FAILURE)
-    }
-    defer result.destroy()
-    let output = if testing { driver_tool_read(sink) catch { "" } } else { result.stdout_str() catch { "" } }
-    agent_read_output(output, diagnostics)
-    let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
-    let mut errors = 0
-    for d in diagnostics { if !d.warning { errors += 1 } }
-    let mut failure = ""
-    if status != 0 && errors == 0 {
-        let stderr = trim(result.stderr_str() catch { "" })
-        let (first, _) = split_once(stderr, "\n") ?? (stderr, "")
-        failure = if first != "" { trim(first) } else { f"kova {plan.command} exited with status {status}" }
-        agent_add_driver_failure(diagnostics, failure)
-        errors += 1
-    }
-    let ok = status == 0 && errors == 0
-    let report = if let Some(code) = trace { agent_trace(diagnostics, code, failure) }
-        else if let Some(page) = driver_option(plan, "--diagnostic-page") {
-            agent_page(diagnostics, errors, ok, builtin.bitcast[i64](driver_unsigned(page) ?? 1))
-        } else { agent_compact(diagnostics, errors, ok) }
-    let _written = write(report)
-    return status
 }

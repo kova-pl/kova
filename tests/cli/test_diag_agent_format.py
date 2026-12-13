@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 CONFORMANCE = Path(__file__).resolve().parents[1] / "stage1_conformance"
-SUCCESS = b'{"schema":"kova.agent/1","ok":true,"total_errors":0,"shown":0,"suppressed":0}\n'
+SUCCESS = b'{"schema":"kova.agent/1","ok":true,"success":true,"clean":true,"complete":true,"warning_count":0,"total_errors":0,"shown":0,"suppressed":0}\n'
 RULES = (
     "E0101", "E0151", "E0201", "E0202", "E0203", "E0208", "E0209", "E0212", "E0219",
     "E0220", "E0238", "E0707", "E0709", "E0710", "E0711", "E0713", "E0714", "E0844",
@@ -58,6 +58,9 @@ def ndjson(result):
     assert summary["schema"] == "kova.agent/1" and summary["shown"] == len(records), summary
     assert "suppressed" in summary and "derived_count" not in summary, summary
     assert ("next_page" in summary) == (summary["suppressed"] > 0), summary
+    assert summary["success"] is summary["ok"], summary
+    assert summary["complete"] is ("next_page" not in summary), summary
+    assert summary["clean"] is (summary["success"] and summary["warning_count"] == 0), summary
     return records, summary
 
 
@@ -183,6 +186,7 @@ def test_capping_and_pages(kova):
     records, summary = ndjson(result)
     assert summary == {
         "schema": "kova.agent/1", "ok": False, "total_errors": 40,
+        "success": False, "clean": False, "complete": False, "warning_count": 0,
         "shown": 2, "suppressed": 38, "next_page": 1,
     }, summary
     assert records[0]["code"] == records[1]["code"] == "E0201", records
@@ -265,7 +269,7 @@ fn old() -> i64 {{ return 1 }}
 fn call() -> i64 {{ return old() }}
 ''')
     records, summary = ndjson(kova.run("check", "--format=agent", warning))
-    assert summary["ok"] is True and summary["total_errors"] == 0 and len(records) == 1, (records, summary)
+    assert summary["warning_count"] == 1 and summary["ok"] is True and summary["total_errors"] == 0 and len(records) == 1, (records, summary)
     assert records[0]["code"] == "W0110", records
     assert records[0]["sev"] == "warn" and records[0]["msg"].endswith("…"), records
     assert len(records[0]["msg"].encode()) <= 96, records
@@ -501,6 +505,8 @@ if __name__ == "__main__":
     if len(args) != 1 or not args[0]:
         raise SystemExit(__doc__)
     binary = Path(args[0]).resolve(strict=True)
+    subprocess.run([binary, "test", "tests/cli/agent_decoder_test.kova"],
+                   cwd=CONFORMANCE.parents[1], check=True, timeout=240)
     with tempfile.TemporaryDirectory(prefix="agent-") as directory:
         kova = Compiler(binary, Path(directory))
         test_native_messages(kova)

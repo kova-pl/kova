@@ -1,6 +1,7 @@
 package kova_stage1
 
 import driver_check
+import driver_diag_agent
 import driver_tool_inputs
 import runtime_abi
 import lint.model
@@ -106,13 +107,6 @@ pub fn driver_lint_text_report(report: DriverLintRun, options: DriverLintOptions
     return output + "\n"
 }
 
-fn driver_lint_agent_clip(text: String, limit: i64) -> String {
-    if str_len(text) <= limit { return text }
-    let mut end = limit
-    while end > 0 && (str_at(text, end) & 192) == 128 { end -= 1 }
-    return str_slice(text, 0, end) + "…"
-}
-
 fn driver_lint_agent_path(path: String) -> String {
     let size = str_len(path)
     if size <= 52 { return path }
@@ -128,7 +122,7 @@ fn driver_lint_agent_path(path: String) -> String {
     return if suffix == 0 { path } else { "…/" + str_slice(path, suffix, size) }
 }
 
-fn driver_lint_agent_item(item: DriverToolDiagnostic, path: String, id: String, denied: bool) -> String {
+fn driver_lint_agent_item(mut items: Vec[AgentDiagnostic], item: DriverToolDiagnostic, path: String, id: String, error: bool) {
     let mut builder = JsonBuilder.create(); defer builder.close()
     builder.begin_object()
     builder.field_str("code", item.code)
@@ -137,60 +131,41 @@ fn driver_lint_agent_item(item: DriverToolDiagnostic, path: String, id: String, 
     builder.field_str("file", driver_lint_agent_path(path))
     builder.field_i64("col", item.col)
     if id != "" { builder.field_str("id", id) }
+    let mut message = item.message
+    let mut ai_hint = ""
     if driver_lint_perf_rule(item.rule) {
-        // Keep the byte count visible while fitting related performance sites on a page.
         let start = find_byte_offset(item.message, " copies ", 0) ?? -1
         let end = find_byte_offset(item.message, " bytes", 0) ?? -1
-        let message = if start >= 0 && end > start { str_slice(item.message, start + 8, end + 6) } else { item.message }
-        builder.field_str("message", driver_lint_agent_clip(message, 46))
-        builder.field_str("ai_hint", "Use ref where possible.")
-    } else {
-        builder.field_str("message", driver_lint_agent_clip(item.message, 76))
+        if start >= 0 && end > start { message = str_slice(item.message, start + 8, end + 6) }
+        ai_hint = "Use ref where possible."
+        builder.field_str("ai_hint", ai_hint)
     }
-    if denied || item.severity == "error" { builder.field_str("severity", "error") }
+    builder.field_str("message", message)
+    builder.field_str("severity", if error { "error" } else { "warning" })
     builder.end_object()
-    return builder.finish()
+    items.push(AgentDiagnostic {
+        original: builder.finish(), file: path, line: item.line, col: item.col, code: item.code,
+        reason: item.reason, origin_code: item.origin_code, message: message, trace: "", hint: item.hint,
+        id: id, ai_hint: ai_hint, warning: !error, order: items.len(), cascade: false,
+    })
 }
 
 pub fn driver_lint_agent(report: DriverLintRun, options: DriverLintOptions) -> String {
-    let items = Vec[String].new(); defer items.destroy()
-    for error in report.errors { items.push(driver_lint_agent_item(error, error.file, "", true)) }
+    let mut items = Vec[AgentDiagnostic].new()
+    defer items.destroy()
+    for error in report.errors { driver_lint_agent_item(mut items, error, error.file, "", true) }
+    let mut errors = items.len()
     for warning in report.warnings {
-        if driver_lint_visible(warning, options) && driver_lint_perf_rule(warning.diagnostic.rule) {
-            items.push(driver_lint_agent_item(warning.diagnostic, warning.relative_file, warning.finding_id, warning.denied))
-        }
+        if !driver_lint_visible(warning, options) { continue }
+        let denied = warning.ack_status == "unacked" && (warning.denied || options.deny_warnings)
+        let error = denied || warning.diagnostic.severity == "error"
+        if error { errors += 1 }
+        driver_lint_agent_item(mut items, warning.diagnostic, warning.relative_file, warning.finding_id, error)
     }
-    for warning in report.warnings {
-        if driver_lint_visible(warning, options) && !driver_lint_perf_rule(warning.diagnostic.rule) {
-            items.push(driver_lint_agent_item(warning.diagnostic, warning.relative_file, warning.finding_id, warning.denied))
-        }
-    }
-    let mut page = 1
-    let mut used = 0
-    let mut next = false
-    let mut errors = ""
-    let mut warnings = ""
-    for i in 0..items.len() {
-        let item = items.index_get(i)
-        // Errors precede warnings. Only siblings in the same array need a comma.
-        let mut separator = if used > 0 && i != report.errors.len() { "," } else { "" }
-        let bytes = str_len(item)
-        // Leave room for the JSON envelope, including the largest page number.
-        if used + str_len(separator) + bytes > 924 {
-            if page == options.page { next = true; break }
-            page += 1
-            used = 0
-            separator = ""
-        }
-        if page == options.page {
-            let entry = separator + item
-            if i < report.errors.len() { errors = errors + entry }
-            else { warnings = warnings + entry }
-        }
-        used += str_len(separator) + bytes
-    }
-    return "{\"page\":" + i64_text(options.page) + ",\"more\":" + (if next { "true" } else { "false" }) +
-        ",\"errors\":[" + errors + "],\"warnings\":[" + warnings + "]}\n"
+    let ok = report.status == 0 && errors == 0
+    let output = if options.page > 0 { agent_page(mut items, errors, ok, options.page) }
+        else { agent_compact(mut items, errors, ok) }
+    return output
 }
 
 fn lint_snapshot_json(items: Vec[DriverToolDiagnostic]) -> String {

@@ -1,0 +1,99 @@
+package kova_stage1
+
+import bmeta_emit
+import driver_check
+import driver_cli
+import driver_diag_agent
+import host_platform
+import runtime_abi
+import sema_json.{AGENT_TRACE_ENV}
+import std.collections.{Vec}
+import std.process.{Cmd}
+import std.text.{split_once, trim}
+
+fn agent_cli_error(message: String, write: fn(String) -> bool, status: i64) -> i64 {
+    let line = "{\"code\":\"E0000\",\"loc\":\"<cli>:1:1\",\"msg\":" + bmeta_quote(agent_message(message)) + "}\n"
+    let _written = write(line + agent_summary(false, 1, 0, 1, 0, 0))
+    return status
+}
+
+pub fn driver_agent_usage(plan: DriverCommandPlan, write: fn(String) -> bool) -> i64 {
+    return agent_cli_error(plan.diagnostics.index_get(0).message, write, DRIVER_USAGE)
+}
+
+fn agent_add_driver_failure(mut diagnostics: Vec[AgentDiagnostic], message: String) {
+    let original = "{\"code\":\"E0000\",\"severity\":\"error\",\"message\":" + bmeta_quote(message) +
+        ",\"file\":\"<cli>\",\"offset\":0,\"length\":0,\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1}"
+    diagnostics.push(AgentDiagnostic { original: original, code: "E0000", file: "<cli>", line: 1, col: 1,
+        message: message, trace: "", warning: false, order: diagnostics.len(), cascade: false })
+}
+
+// Test executables inherit stdout. Read their compiler's envelopes from a
+// private file so fixture output cannot become part of the diagnostic report.
+pub fn driver_agent_run(plan: DriverCommandPlan, compiler: String, write: fn(String) -> bool) -> i64 {
+    let doc_test = driver_has_option(plan, "--doc")
+    let testing = plan.command == "test" && !doc_test
+    let directory = if testing { unsafe { keel_make_temp_dir("kova-agent-") } } else { "" }
+    if testing && directory == "" { return agent_cli_error("cannot create agent diagnostic channel", write, DRIVER_FAILURE) }
+    let sink = if testing { host_path_join(directory, "diagnostics.jsonl") } else { "" }
+    defer {
+        if testing {
+            let _file = unsafe { keel_remove_file(sink) }
+            let _dir = unsafe { keel_remove_dir(directory) }
+        }
+    }
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push(plan.command)
+    args.push(if doc_test { "--json" } else { "--format=json" })
+    if testing {
+        driver_tool_write(sink, "") catch error { return agent_cli_error(error, write, DRIVER_FAILURE) }
+        args.push("--internal-agent-test-diagnostics=" + sink)
+    }
+    for option in plan.options {
+        let name = option.name
+        if name == "--format" || name == "--diagnostic-page" || name == "--explain-trace" { continue }
+        if name == "-D" { args.push("-D" + option.value) }
+        else if driver_flag_option(name) { args.push(name) }
+        else { args.push(name + "=" + option.value) }
+    }
+    if !plan.inputs.is_empty() {
+        args.push("--")
+        for input in plan.inputs { args.push(input) }
+    }
+    let mut diagnostics = Vec[AgentDiagnostic].new()
+    defer diagnostics.destroy()
+    let trace = driver_option(plan, "--explain-trace")
+    let saved = Vec[DriverSavedEnv].new()
+    defer driver_env_restore(saved)
+    if !driver_has_option(plan, "--diagnostic-page") {
+        driver_env_set(saved, AGENT_TRACE_ENV, "1") catch error { return agent_cli_error(error, write, DRIVER_FAILURE) }
+    }
+    let command = Cmd.new(compiler) catch {
+        return agent_cli_error("cannot start compiler", write, DRIVER_FAILURE)
+    }
+    let result = command.args(args).max_output_bytes(9223372036854775807).output() catch {
+        return agent_cli_error("cannot run compiler", write, DRIVER_FAILURE)
+    }
+    defer result.destroy()
+    let output = if testing { driver_tool_read(sink) catch { "" } } else { result.stdout_str() catch { "" } }
+    agent_read_output(output, mut diagnostics)
+    let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+    let mut errors = 0
+    for i in 0..diagnostics.len() { if !diagnostics.index_get(i).warning { errors += 1 } }
+    let mut failure = ""
+    if status != 0 && errors == 0 {
+        let stderr = trim(result.stderr_str() catch { "" })
+        let (first, _) = split_once(stderr, "\n") ?? (stderr, "")
+        failure = if first != "" { trim(first) } else { f"kova {plan.command} exited with status {status}" }
+        agent_add_driver_failure(mut diagnostics, failure)
+        errors += 1
+    }
+    let ok = status == 0 && errors == 0
+    let report = if let Some(code) = trace { agent_trace(mut diagnostics, code, failure) }
+        else if let Some(page) = driver_option(plan, "--diagnostic-page") {
+            agent_page(mut diagnostics, errors, ok, builtin.bitcast[i64](driver_unsigned(page) ?? 1))
+        } else { agent_compact(mut diagnostics, errors, ok) }
+    let _written = write(report)
+    return status
+}
