@@ -4,7 +4,7 @@
 package std.obs.logging.logger
 
 import std.obs.logging.fields.{LogFields, scoped_log_fields}
-import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr, ReservedStreamSlot}
+import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr, QueuedStreamSink, ReservedStreamSlot}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
 import std.obs.trace.{trace_id, span_id}
@@ -64,6 +64,7 @@ pub struct Logger {
     registry: CallsiteRegistry,
     layout: dyn LogLayout,
     sink: dyn LogSink,
+    owned_stream: Option[QueuedStreamSink],
     source: dyn LogContextSource,
 }
 
@@ -95,11 +96,17 @@ impl Logger {
         return overlay
     }
 
+    fn queue(self) -> Option[QueuedStreamSink] {
+        if let Some(queue) = self.owned_stream { return Some(queue) }
+        if let LogDelivery.Queued(queue) = self.sink.delivery() { return Some(queue) }
+        return None
+    }
+
     // A record owns its storage. Snapshot the borrowed entries so a spill
     // never aliases the caller's map or its separately allocated count.
     fn write_enabled(mut self, level: LogLevel, target: String, callsite: Callsite,
         message: String, mut fields: LogFields) -> Result[void, LogErr] {
-        if let LogDelivery.Queued(queue) = self.sink.delivery() {
+        if let Some(queue) = self.queue() {
             let slot = queue.try_reserve() catch error { return Err(LogErr.Sink(error)) }
             defer slot.release()
             return self.encode(level, target, callsite, message, mut fields, Some(slot))
@@ -130,11 +137,16 @@ impl Logger {
     // logger once after emission; the sink remains owned by its creator.
     pub fn new(move filter: LogFilter, move registry: CallsiteRegistry,
         layout: dyn LogLayout, sink: dyn LogSink) -> Logger {
+        let owned_stream: Option[QueuedStreamSink] = match sink.delivery() {
+            LogDelivery.Stream(writer) => Some(QueuedStreamSink.create_default(writer)),
+            _ => None,
+        }
         return Logger {
             filter: move filter,
             registry: move registry,
             layout: layout,
             sink: sink,
+            owned_stream: owned_stream,
             source: ScopedContextSource {},
         }
     }
@@ -147,13 +159,14 @@ impl Logger {
     pub fn with_context_source(move self, source: dyn LogContextSource) -> Logger {
         let Logger {
             filter: move filter, registry: move registry,
-            layout: layout, sink: sink, ..
+            layout: layout, sink: sink, owned_stream: owned_stream, ..
         } = move self
         return Logger {
             filter: move filter,
             registry: move registry,
             layout: layout,
             sink: sink,
+            owned_stream: owned_stream,
             source: source,
         }
     }
@@ -183,11 +196,12 @@ impl Logger {
 
     /// Run from the stream consumer. It may wait for the underlying writer.
     pub fn drain_one(mut self) -> Result[bool, LogSinkErr] {
-        if let LogDelivery.Queued(queue) = self.sink.delivery() { return queue.drain_one() }
+        if let Some(queue) = self.queue() { return queue.drain_one() }
         return Ok(false)
     }
 
     pub fn destroy(move self) -> void {
+        if let Some(queue) = self.owned_stream { queue.destroy() }
         let Logger { filter: move filter, registry: move registry, .. } = move self
         filter.destroy()
         registry.destroy()
