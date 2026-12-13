@@ -330,3 +330,10 @@ fn attempt(fail: bool) -> Result[i64, i64] {
 }
 fn main() { assert(attempt(false).is_ok()); assert(attempt(true).is_err()) }
 """, "rhs\n1\ndone\n2\nrhs\n1\n")
+
+    def test_recursive_receiver(self):
+        for action in ("self.drop()", "drop(move self)", "drop[Ticket](move self)"):
+            self.reject(TICKET.replace('println(f"{self.id}")', action), "E0713", "recursively")
+        self.ok(["check", self.source("transfer.kova",
+            TICKET.replace('println(f"{self.id}")', "release(move self)") +
+            'fn release(move x: Ticket) { println(f"{x.id}") }')])

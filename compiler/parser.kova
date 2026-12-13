@@ -2279,6 +2279,15 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
 // Inference has already captured and moved implicit arguments. For an
 // explicit type argument collect the operand here, using the same move bit.
 // Lower in the caller so the cleanup edges retain the caller's effect scope.
+fn check_recursive_drop(st: CompilerState, pos: i64, receiver: String) {
+    let id = read_state_cell(st.current_fn_id)
+    if id < 0 || operand_binding(st, receiver, false) != 0 { return }
+    let node = ivec_get(st.fn_effect_nodes, id)
+    if node > 0 && st.effect_nodes.index_get(node - 1).drop_impl {
+        report_error_at(st, pos, "E0713", "cannot recursively destroy `self` inside Drop::drop")
+    }
+}
+
 fn lower_prelude_drop(st: CompilerState, pos: i64, template: i64, types: i64, explicit: i64,
                       operands: i64, positions: i64) -> String {
     let ty = ivec_get(types, 0)
@@ -2303,6 +2312,7 @@ fn lower_prelude_drop(st: CompilerState, pos: i64, template: i64, types: i64, ex
         report_error_at(st, pos, "E0713", "cannot drop a borrowed value")
         return "(void)"
     }
+    check_recursive_drop(st, pos, svec_get(ivec_get(operands, 0), 0))
     emit_operand_preludes(st, operands, -1)
     return drop_in_place(st, pos, ty, svec_get(ivec_get(operands, 0), 0))
 }
@@ -3030,6 +3040,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         place_call = true
     }
     if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
+        if id == read_state_cell(st.current_fn_id) { check_recursive_drop(st, pos, receiver) }
         flow_argument(st, operands, 0, pos, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
