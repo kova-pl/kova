@@ -538,6 +538,13 @@ class KovaQueryTests(unittest.TestCase):
         self.assertEqual(result.stdout, self.run_query("--help").stdout)
         self.assertIn(b"--batch", result.stdout)
 
+    def test_error_schema(self):
+        for flags, schema in [((), 2), (("--schema=3",), 3)]:
+            for args in [("a" * 257,), ("Vec", "--bad"), ("Vec",) * 25]:
+                error = json.loads(self.run_query(*args, "--json", *flags, status=2).stdout)
+                self.assertEqual(error["schema_version"], schema)
+                self.assertFalse(error["ok"])
+
     def test_adversarial_queries_and_json_usage_errors(self):
         for key in ('a"b', "a\nb", "::"):
             with self.subTest(key=key[:16]):
@@ -684,8 +691,8 @@ fn main() -> i64 {{
     argv.push("query")
     argv.push("--help")
     if driver_query_cli(argv, "{version}", reject_write, reject_write) != 2 {{ return 5 }}
-    if query_error("error", 1, true, reject_write, reject_write) != 2 {{ return 6 }}
-    if query_error("error", 1, false, reject_write, reject_write) != 2 {{ return 7 }}
+    if query_error("error", 1, true, 3, reject_write, reject_write) != 2 {{ return 6 }}
+    if query_error("error", 1, false, 2, reject_write, reject_write) != 2 {{ return 7 }}
     let mut case = 0
     while case < 3 {{
         let key = if case == 0 {{ "std.collections.vec.push" }} else if case == 1 {{ "offload" }} else {{ "not-a-match" }}
