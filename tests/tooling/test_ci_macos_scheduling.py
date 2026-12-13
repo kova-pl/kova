@@ -509,7 +509,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
 class NightlyWorkflowSchedulingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.text, cls.workflow = load_workflow("nightly.yml")
+        cls.text, cls.workflow = load_workflow("_nightly-build.yml")
         cls.jobs = cls.workflow["jobs"]
 
     def test_macos_admission_job_contract(self):
