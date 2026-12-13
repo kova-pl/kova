@@ -90,8 +90,28 @@ def in_type_context(tokens, idx, match):
     if j < 0:
         return False
     prev = tokens[j].text
-    if prev in (':', '->', 'as'):
+    if prev in ('->', 'as'):
         return True
+    if prev == ':':
+        # Colons also introduce struct literal values. Recognize declarations
+        # and function parameters, rather than assuming every colon is a type.
+        stack = []
+        for k in range(j):
+            if tokens[k].text in ('[', '(', '{'):
+                stack.append(k)
+            elif tokens[k].text in (']', ')', '}') and stack:
+                stack.pop()
+        boundary = stack[-1] if stack else -1
+        segment = tokens[boundary + 1:j]
+        if any(t.text in ('let', 'const', 'static') for t in segment):
+            return True
+        if stack and tokens[stack[-1]].text == '(':
+            opening = stack[-1]
+            return any(t.text == 'fn' for t in tokens[max(0, opening-5):opening])
+        for opening in reversed(stack):
+            if tokens[opening].text == '{':
+                return any(t.text in ('struct', 'enum') for t in tokens[max(0, opening-5):opening])
+        return False
     if prev == '=':
         k = j - 1
         while k >= 0 and tokens[k].text not in (';', '{', '}') and tokens[k].line == tokens[j].line:
@@ -221,6 +241,11 @@ def constructors_and_bytes(source, enabled, extra):
         small = bool(literal and int(args[0].text.replace('_', '')) <= 4096)
         # Follow postfix propagation/catch and inspect the current statement for try.
         after = end + 1
+        # Parenthesized calls can be followed by propagation or a catch.
+        start = i
+        while start > 0 and ts[start-1].text == '(' and match[start-1] == after:
+            start -= 1
+            after += 1
         propagated = after < len(ts) and ts[after].text in ('?', '??', 'catch')
         k = i - 1
         while k >= 0 and ts[k].text not in (';', '{', '}') and ts[k].line == a.line:
@@ -280,7 +305,7 @@ def parse_diagnostics(path):
 
 def apply_diagnostics(source, path, records):
     ts = lex(source)
-    pairs(ts)
+    matching = pairs(ts)
     reports, edits = [], set()
     for file, line, col, name in records:
         if not file or Path(file).resolve() != path.resolve():
@@ -292,21 +317,35 @@ def apply_diagnostics(source, path, records):
             continue
         candidates = []
         stack = []
+        parameter_scopes = set()
         target_stack = None
         for i, token in enumerate(ts):
             if (token.line, token.column) > (line, col) and target_stack is None:
                 target_stack = tuple(stack)
             if token.text == '{':
+                # A nested function parameter may shadow an outer let. Do not
+                # silently make that unrelated outer binding mutable.
+                if name and i and ts[i-1].text == ')':
+                    opening = matching[i-1]
+                    before = ts[max(0, opening-5):opening]
+                    params = ts[opening+1:i-1]
+                    if (any(t.text == 'fn' for t in before) and
+                            any(t.text == name and k+1 < len(params) and
+                                params[k+1].text == ':' for k, t in enumerate(params))):
+                        parameter_scopes.add(i)
                 stack.append(i)
             elif token.text == '}':
                 if stack:
                     stack.pop()
             elif token.text == 'let' and i + 1 < len(ts):
                 binding = ts[i+1]
-                if binding.text == 'mut' or binding.kind != 'ident' or (name and binding.text != name):
+                mutable = binding.text == 'mut'
+                if mutable and i + 2 < len(ts):
+                    binding = ts[i+2]
+                if binding.kind != 'ident' or (name and binding.text != name):
                     continue
                 if (binding.line, binding.column) <= (line, col) or (token.line, token.column) == (line, col):
-                    candidates.append((tuple(stack), token, binding))
+                    candidates.append((tuple(stack), token, binding, mutable))
         if target_stack is None:
             target_stack = tuple(stack)
         candidates = [c for c in candidates if target_stack[:len(c[0])] == c[0]]
@@ -314,8 +353,11 @@ def apply_diagnostics(source, path, records):
         if not name:
             candidates = [c for c in candidates if c[1].line == line and c[1].column == col or c[2].line == line and c[2].column == col]
         if candidates:
-            scope, token, binding = max(candidates, key=lambda c: (len(c[0]), c[1].start))
-            edits.add((token.end, token.end, ' mut'))
+            scope, token, binding, mutable = max(candidates, key=lambda c: (len(c[0]), c[1].start))
+            if any(scope_id in parameter_scopes for scope_id in target_stack[len(scope):]):
+                reports.append(dict(rule='mut', line=line, column=col, status='ambiguous', reason='a function parameter shadows the binding'))
+            elif not mutable:
+                edits.add((token.end, token.end, ' mut'))
         else:
             reports.append(dict(rule='mut', line=line, column=col, status='ambiguous', reason='binding declaration not resolved'))
     return replace(source, edits), reports
