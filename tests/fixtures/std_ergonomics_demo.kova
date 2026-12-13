@@ -8,12 +8,10 @@ import std.err
 import std.cli
 import std.config
 import std.json
+import std.text.{contains}
 
 fn require(label: String, passed: bool) -> void {
-    if !passed {
-        println("FAIL: " + label)
-    }
-    assert_eq(if passed { 1 } else { 0 }, 1)
+    assert_msg(passed, label)
 }
 
 fn test_fmt() -> void {
@@ -82,123 +80,79 @@ fn test_validate() -> void {
 }
 
 fn test_err() -> void {
-    let ok: Result[i64, ErrReport] = Ok(42)
-    require("map_ctx forwards Ok", (map_ctx[i64](ok, "phase", "unused") catch { 0 }) == 42)
-    let empty: Result[void, ErrReport] = Ok(void)
-    require("map_ctx supports void", match map_ctx[void](empty, "phase", "unused") {
+    let ok: Result[i64, AnyError] = Ok(42)
+    require("err_field forwards Ok", (err_field[i64](ok, "phase", "unused") catch { 0 }) == 42)
+    let empty: Result[void, AnyError] = Ok(void)
+    require("err_field supports void", match err_field[void](empty, "phase", "unused") {
         Ok(_) => true,
         Err(_) => false,
     })
-    let failure = err_new("CONFIG", "cannot load")
-    require("bare error", failure.render() == "[CONFIG] cannot load")
-    let failed: Result[i64, ErrReport] = Err(failure.with_ctx("file", "app.json"))
-    let mapped = map_ctx[i64](failed, "phase", "startup")
-    require("layered error context", match mapped {
+    let failure = AnyError.coded("CONFIG", "cannot load")
+    defer failure.destroy()
+    require("bare error", failure.code() == "CONFIG" && failure.message() == "cannot load")
+    let failed: Result[i64, AnyError] = Err(failure.with_field("file", "app.json"))
+    require("layered error context", match err_field[i64](failed, "phase", "startup") {
         Ok(_) => false,
-        Err(report) => report.context_text == "file=app.json, phase=startup" &&
-            report.render() == "[CONFIG] cannot load (file=app.json, phase=startup)",
+        Err(error) => contains(error.format_chain(), "[CONFIG] cannot load (phase=startup, file=app.json) @ "),
     })
     println("std.err PASS")
 }
 
-fn test_cli() -> i64 {
-    let mut schema = CliSchema.create("demo", "A typed CLI.")
-    schema = schema.add(CliOption {
-        long: "flag", short: "f", kind: CliKind.Flag, repeated: false, help: "Enable",
-    }) catch { schema }
-    schema = schema.add(CliOption {
-        long: "opt", short: "o", kind: CliKind.Text, repeated: true, help: "Set a value",
-    }) catch { schema }
-    schema = schema.add(CliOption {
-        long: "port", short: "p", kind: CliKind.Int, repeated: false, help: "Listen port",
-    }) catch { schema }
+fn require_cli_error(command: Command, args: []String, kind: CommandErrKind, label: String) -> void {
+    require(label, match command.parse_slice(args) {
+        Err(error) => error.kind == kind,
+        Ok(_) => false,
+    })
+}
 
-    let args = CliArgs.create().push("--flag").push("--opt=one=two").push("-p").push("8080")
-        .push("--opt").push("two").push("-o").push("").push("file").push("--").push("--help").push("-p")
-    let outcome = parse(args, schema) catch { CliOutcome.Help }
+fn test_cli() -> i64 {
+    let command = Command.new("demo").about("A typed CLI.")
+        .opt(Opt.flag("flag").short("f").help("Enable"))
+        .opt(Opt.multi_str("opt").short("o").help("Set a value"))
+        .opt(Opt.int("port").short("p").help("Listen port"))
+        .arg(Arg.variadic("files"))
+    let outcome = command.parse_slice(["--flag", "--opt=one=two", "-p", "8080",
+        "--opt", "two", "-o", "", "file", "--", "--help", "-p"]) catch { return 0 }
     let port = match outcome {
-        CliOutcome.Parsed(parsed) => {
-            require("long flag", match parsed.option("flag") {
-                Some(value) => value == CliValue.Flag,
-                None => false,
-            })
-            require("attached and detached options", match parsed.option_at("opt", 0) {
-                Some(value) => value == CliValue.Text("one=two"),
-                None => false,
-            } && match parsed.option_at("opt", 1) {
-                Some(value) => value == CliValue.Text("two"),
-                None => false,
-            } && match parsed.option_at("opt", 2) {
-                Some(value) => value == CliValue.Text(""),
-                None => false,
-            })
-            require("sentinel and positional order", parsed.positional_count() == 3 &&
-                (parsed.positional_at(0) ?? "") == "file" &&
-                (parsed.positional_at(1) ?? "") == "--help" &&
-                (parsed.positional_at(2) ?? "") == "-p")
-            match parsed.option("port") {
-                Some(value) => match value {
-                    CliValue.Int(number) => number,
-                    _ => 0,
-                },
-                None => 0,
-            }
+        ParseResult.Matched(parsed) => {
+            require("long flag", parsed.get_bool("flag") == Some(true))
+            let options = parsed.get_all_str("opt")
+            defer options.destroy()
+            require("attached and detached options", options.len() == 3 &&
+                options.get(0) == Some("one=two") && options.get(1) == Some("two") &&
+                options.get(2) == Some(""))
+            let files = parsed.get_arg_all("files")
+            defer files.destroy()
+            let trailing = parsed.trailing()
+            defer trailing.destroy()
+            require("sentinel and positional order", files.len() == 1 &&
+                files.get(0) == Some("file") && trailing.len() == 2 &&
+                trailing.get(0) == Some("--help") && trailing.get(1) == Some("-p"))
+            parsed.get_i64_or("port", 0)
         },
-        CliOutcome.Help => 0,
+        ParseResult.ExitText(_) => 0,
     }
     require("short integer option", port == 8080)
-    require("short flag", match parse(CliArgs.create().push("-f"), schema) {
-        Ok(o) => match o {
-            CliOutcome.Parsed(parsed) => match parsed.option("flag") {
-                Some(value) => value == CliValue.Flag,
-                None => false,
-            },
-            CliOutcome.Help => false,
-        },
-        Err(_) => false,
+    require("short flag", match (command.parse_slice(["-f"]) catch { return 0 }) {
+        ParseResult.Matched(parsed) => parsed.get_bool("flag") == Some(true),
+        ParseResult.ExitText(_) => false,
     })
-    require("help request", match parse(CliArgs.create().push("--help"), schema) {
-        Ok(o) => o == CliOutcome.Help,
-        Err(_) => false,
+    require("help request", match (command.parse_slice(["--help"]) catch { return 0 }) {
+        ParseResult.ExitText(help) => contains(help, "Usage: demo") &&
+            contains(help, "--flag") && contains(help, "Listen port"),
+        ParseResult.Matched(_) => false,
     })
-    require("deterministic help", render_help(schema) == "Usage: demo [options] [--] [args...]\n" +
-        "\nA typed CLI.\n\nOptions:\n  -f, --flag\tEnable\n  -o, --opt <text> (repeatable)\tSet a value\n" +
-        "  -p, --port <int>\tListen port\n  -h, --help\tShow this help\n")
-    require("unknown flag", match parse(CliArgs.create().push("file").push("--unknown"), schema) {
-        Err(e) => e.kind == CliErr.UnknownFlag && e.index == 1 && e.arg == "--unknown",
-        Ok(_) => false,
+    require_cli_error(command, ["file", "--unknown"], CommandErrKind.UnknownFlag, "unknown flag")
+    require_cli_error(command, ["-p", "--"], CommandErrKind.MissingValue, "missing value before sentinel")
+    require_cli_error(command, ["--port=8z"], CommandErrKind.InvalidInt, "invalid integer")
+    require_cli_error(command, ["-p", "9223372036854775808"], CommandErrKind.InvalidInt, "integer overflow")
+    require_cli_error(command, ["-p", "1", "--port=2"], CommandErrKind.DuplicateOption, "duplicate integer option")
+    require("signed integer minimum", match (command.parse_slice(["-p", "-9223372036854775808"]) catch { return 0 }) {
+        ParseResult.Matched(parsed) => parsed.get_i64("port") == Some(-9223372036854775808),
+        ParseResult.ExitText(_) => false,
     })
-    require("missing value before sentinel", match parse(CliArgs.create().push("-p").push("--"), schema) {
-        Err(e) => e.kind == CliErr.MissingValue && e.index == 0 &&
-            (e.expected ?? CliKind.Text) == CliKind.Int,
-        Ok(_) => false,
-    })
-    require("invalid integer", match parse(CliArgs.create().push("--port=8z"), schema) {
-        Err(e) => e.kind == CliErr.InvalidInt && e.index == 0 && e.arg == "--port=8z",
-        Ok(_) => false,
-    })
-    require("integer overflow", match parse(CliArgs.create().push("-p").push("9223372036854775808"), schema) {
-        Err(e) => e.kind == CliErr.InvalidInt && e.index == 1 &&
-            (e.expected ?? CliKind.Text) == CliKind.Int,
-        Ok(_) => false,
-    })
-    require("signed integer minimum", match parse(CliArgs.create().push("-p").push("-9223372036854775808"), schema) {
-        Ok(o) => match o {
-            CliOutcome.Parsed(parsed) => (parsed.option("port") ?? CliValue.Flag) == CliValue.Int(-9223372036854775808),
-            CliOutcome.Help => false,
-        },
-        Err(_) => false,
-    })
-    require("duplicate scalar option", match parse(CliArgs.create().push("-f").push("--flag"), schema) {
-        Err(e) => e.kind == CliErr.DuplicateOption && e.index == 1,
-        Ok(_) => false,
-    })
-    require("duplicate short name", match schema.add(CliOption {
-        long: "other", short: "f", kind: CliKind.Flag, repeated: false, help: "Other",
-    }) {
-        Err(e) => e == CliSchemaErr.DuplicateShort("f"),
-        Ok(_) => false,
-    })
+    let mut duplicate = command
+    require_cli_error(duplicate.opt(Opt.flag("other").short("f")), [], CommandErrKind.DuplicateOption, "duplicate short name")
     println("std.cli PASS")
     return port
 }

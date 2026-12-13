@@ -186,6 +186,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = discovery_annotation_targets(name)
+        validate_todo_argument(st, entry, target)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
             str_eq(annotation_import_package(st, name, pos), "") {
             report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
@@ -229,7 +230,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
         if str_eq(name, "context_value") {
-            report_error_at(st, pos, "E0702", "`@context_value` is retired; use `Key[T]`")
+            report_error_at(st, pos, "E0702", "`@context_value` is retired; pass a capability explicitly")
         } else if str_eq(name, "value") {
             report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
         } else if str_eq(name, "may_suspend") {
@@ -246,7 +247,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
             report_error_at(st, pos, "E0809", "preview feature is not enabled")
         } else {
-            if str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") {
+            if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
                 validate_annotation_policy(st, records, entry, name)
             } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
                 validate_policy_arguments(st, entry, name)
@@ -301,6 +302,21 @@ fn find_member_name(names: i64, name: String) -> i64 {
     return -1
 }
 
+fn struct_has_invariant(st: CompilerState, pos: i64) -> bool {
+    return annotation_named(st, pos - 1, "invariant") != 0 ||
+        (metadata_declaration(st, pos) &&
+            sym_index_find(st.bmeta_invariant_types, package_symbol(package_name(st, pos), token_text(st, pos))) >= 0)
+}
+
+fn check_struct_invariant_access(st: CompilerState, pos: i64, ty: i64) {
+    let declaration = ivec_get(aggregate_entry(st, ty), 0)
+    if !same_package(st, token_package(st, pos), token_package(st, declaration)) &&
+        struct_has_invariant(st, declaration) {
+        report_error_at(st, pos, "E0935", "[HIR_VOM_INVARIANT_SEAL] `" + aggregate_base_name(st, ty) +
+            "` carries an `@invariant` seal; use its public constructor")
+    }
+}
+
 fn check_named_type_access(st: CompilerState, pos: i64, ty: i64) {
     let kind = aggregate_kind(st, ty)
     if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
@@ -320,7 +336,7 @@ fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
     let mut i = ivec_get(index, 2)
     while i < ivec_len(st.type_aliases) {
         let alias = ivec_get(st.type_aliases, i)
-        sym_index_insert(index, token_text(st, ivec_get(alias, 0)), alias)
+        sym_index_insert(index, package_declaration_name(st, ivec_get(alias, 0)), alias)
         i += 1
     }
     ivec_set(index, 2, i)
@@ -329,28 +345,101 @@ fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
     return found
 }
 
+struct TypeAliasDependency {
+    alias: i64,
+    pos: i64,
+}
+
+// Check declaration dependencies before parsing any of their type arguments.
+// Exit entries keep the comptime declaration path in sync with the DFS stack.
+fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool {
+    let saved = cur_pos(st)
+    let depth = read_state_cell(st.comptime_declaration_depth)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.comptime_declaration_depth, depth)
+    }
+    let work = Vec[TypeAliasDependency].new()
+    defer work.destroy()
+    let visited = HashSet[i64].create()
+    defer visited.destroy()
+    work.push(TypeAliasDependency { alias: alias, pos: pos })
+    while let Some(edge) = work.pop() {
+        if edge.pos < 0 {
+            comptime_leave_declaration(st)
+            let _visited = visited.insert(edge.alias)
+            continue
+        }
+        if visited.contains(edge.alias) { continue }
+        if !comptime_enter_declaration(st, edge.pos, ivec_get(edge.alias, 0)) { return true }
+        work.push(TypeAliasDependency { alias: edge.alias, pos: -1 })
+        collect_type_alias_dependencies(st, edge.alias, work)
+    }
+    return false
+}
+
 fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64 {
-    let name_pos = ivec_get(alias, 0)
-    let parameters = ivec_get(alias, 1)
-    let name = token_text(st, name_pos)
-    check_type_decl_access(st, pos, name_pos, ivec_get(alias, 3), "type alias")
-    if ivec_len(parameters) != ivec_len(args) {
-        report_error_at(st, pos, "E0202", "incorrect number of type arguments for alias `" + name + "`")
-        return -1
-    }
-    if ivec_get(alias, 4) != 0 {
-        report_error_at(st, pos, "E0202", "cyclic type alias `" + name + "`")
-        return -1
-    }
+    let saved = cur_pos(st)
+    let depth = read_state_cell(st.comptime_declaration_depth)
     let request = read_state_cell(st.alias_request)
-    if request < 0 {
-        write_state_cell(st.alias_request, pos)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.comptime_declaration_depth, depth)
+        write_state_cell(st.alias_request, request)
     }
-    ivec_set(alias, 4, 1)
-    let target = resolve_signature_type(st, ivec_get(alias, 2), parameters, args)
-    ivec_set(alias, 4, 0)
-    write_state_cell(st.alias_request, request)
-    return target
+    let mut current = alias
+    let mut use_pos = pos
+    let mut substitutions = args
+    while true {
+        let name_pos = ivec_get(current, 0)
+        let parameters = ivec_get(current, 1)
+        check_type_decl_access(st, use_pos, name_pos, ivec_get(current, 3), "type alias")
+        if ivec_len(parameters) != ivec_len(substitutions) {
+            report_error_at(st, use_pos, "E0202", "incorrect number of type arguments for alias `" +
+                token_text(st, name_pos) + "`")
+            return -1
+        }
+        if !comptime_enter_declaration(st, use_pos, name_pos) { return -1 }
+        if read_state_cell(st.alias_request) < 0 { write_state_cell(st.alias_request, pos) }
+        let target = ivec_get(current, 2)
+        let (next, next_args) = plain_type_alias_target(st, target, parameters, substitutions)
+        if next == 0 { return resolve_signature_type(st, target, parameters, substitutions) }
+        current = next
+        use_pos = target
+        substitutions = next_args
+    }
+    return -1
+}
+
+// Follow a direct alias application, carrying its resolved arguments forward.
+fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
+    if ivec_get(st.tok_kinds, pos) != TOK_IDENT || read_state_cell(st.active_trait) >= 0 { return (0, 0) }
+    let name = token_text(st, pos)
+    if name == "Self" || name == "own" || name == "ref" || name == "dyn" ||
+        name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return (0, 0) }
+    let saved = cur_pos(st)
+    defer set_pos(st, saved)
+    set_pos(st, pos + 1)
+    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "std.config" { return (0, 0) }
+    let resolved = resolve_package_type_name(st, pos, name)
+    let next = lookup_type_alias(st, resolved)
+    if next == 0 { return (0, 0) }
+    let args_pos = cur_pos(st)
+    if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+    let suffix = peek_kind(st)
+    if suffix == TOK_PIPE || suffix == TOK_BANG { return (0, 0) }
+    set_pos(st, args_pos)
+    let mut args = 0
+    if peek_kind(st) == TOK_LBRACKET {
+        let old_params = read_state_cell(st.active_type_params)
+        let old_args = read_state_cell(st.active_type_args)
+        write_state_cell(st.active_type_params, parameters)
+        write_state_cell(st.active_type_args, substitutions)
+        args = parse_parameter_arguments(st, ivec_get(next, 1), 0)
+        write_state_cell(st.active_type_params, old_params)
+        write_state_cell(st.active_type_args, old_args)
+    }
+    return (next, args)
 }
 
 fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> bool {
@@ -519,9 +608,6 @@ fn mangle_type(st: CompilerState, out: i64, ty: i64) {
             mangle_type(st, out, ivec_get(types, i))
             i += 1
         }
-    } else if kind == AGG_KEY {
-        buf_push_str(out, "K" + i64_text(context_key_id(st, ty)) + "$")
-        mangle_type(st, out, type_component(st, ty, 0))
     } else {
         let members = member_types(st, ty)
         buf_push_str(out, "U" + i64_text(ivec_len(members)) + "$")
@@ -551,7 +637,7 @@ fn lookup_aggregate_template(st: CompilerState, name: String) -> i64 {
     let mut i = ivec_get(index, 2)
     while i < ivec_len(templates) {
         let entry = ivec_get(templates, i)
-        sym_index_insert(index, token_text(st, ivec_get(entry, 0)), entry)
+        sym_index_insert(index, package_declaration_name(st, ivec_get(entry, 0)), entry)
         i += 1
     }
     ivec_set(index, 2, i)
@@ -588,7 +674,7 @@ fn new_aggregate(st: CompilerState, pos: i64, name: String, kind: i64, args: i64
     return ivec_push(aggregate_table(st), entry) + first_aggregate_type()
 }
 
-fn hash_context_key(name: String) -> i64 {
+fn hash_stack_storage_site(name: String) -> i64 {
     let mut hash = 1
     let mut i = 0
     while i < str_len(name) {
@@ -627,7 +713,65 @@ fn parsed_result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
 
 // Each named @value declaration checks its own members. Layout validation
 // walks the same by-value edges and rejects any cycles between declarations.
+fn estimate_static_type_bytes(st: CompilerState, ty: i64, depth: i64) -> i64 {
+    if ty < 0 || depth > 8 { return 0 }
+    if ty == TY_VOID { return 0 }
+    if ty == TY_BOOL || ty == 6 || ty == 9 { return 1 }
+    if ty == 7 || ty == 10 { return 2 }
+    if ty == 8 || ty == 11 || ty == 15 || ty == 16 { return 4 }
+    if ty == 17 || ty == 18 { return 16 }
+    if ty == TY_STRING { return 24 }
+    if ty < first_aggregate_type() { return 8 }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_REF || kind == AGG_RAW_POINTER { return 8 }
+    if kind == AGG_SLICE || kind == AGG_CLOSURE || kind == 7 { return 16 }
+    if kind == AGG_ARRAY {
+        let elem = estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+        return elem * type_component(st, ty, 1)
+    }
+    if kind == AGG_OPTION {
+        return 8 + estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+    }
+    if kind == AGG_RESULT {
+        let ok_sz = estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+        let err_sz = estimate_static_type_bytes(st, type_component(st, ty, 1), depth + 1)
+        return 8 + (if ok_sz > err_sz { ok_sz } else { err_sz })
+    }
+    if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_TUPLE {
+        let members = member_types(st, ty)
+        let mut sum: i64 = 0
+        let mut i: i64 = 0
+        while i < ivec_len(members) {
+            let fsz = estimate_static_type_bytes(st, ivec_get(members, i), depth + 1)
+            sum += fsz
+            i += 1
+        }
+        return sum
+    }
+    if kind == AGG_ENUM {
+        let variants = member_types(st, ty)
+        let mut max_v: i64 = 0
+        let mut i: i64 = 0
+        while i < ivec_len(variants) {
+            let payloads = ivec_get(variants, i)
+            let mut vsz: i64 = 0
+            let mut j: i64 = 0
+            while j < ivec_len(payloads) {
+                vsz += estimate_static_type_bytes(st, ivec_get(payloads, j), depth + 1)
+                j += 1
+            }
+            if vsz > max_v { max_v = vsz }
+            i += 1
+        }
+        return 8 + max_v
+    }
+    return 8
+}
+
 fn validate_view_members(st: CompilerState, entry: i64) {
+    // Plain aggregates may hold raw slices. Lexical escape checks follow the
+    // borrow through their fields, while named @view types retain their rules.
+    if entry >= 0 { return }
     if has_decl_flag(ivec_get(entry, 7), 8) {
         return
     }

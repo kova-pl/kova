@@ -1,0 +1,115 @@
+package kova_stage1
+
+import build_dag
+import build_fetch
+import host_project_build_manifest
+import llvm_lower_link.{lil_symbol_tool}
+import runtime_abi.{host_path_join, host_path_basename}
+import std.collections.{HashMap, Vec}
+import std.process.{Cmd}
+import std.text.{trim_ascii}
+import std.sys.workspace.{ManifestEntry}
+
+fn hpb_native_package(project: HpbProject) -> String {
+    return if project.manifest.name == "" { host_path_basename(project.root) } else { project.manifest.name }
+}
+
+fn hpb_claim_domains(project: HpbProject, domains: HashMap[String, String]) -> Result[void, String] {
+    let owner = hpb_native_package(project)
+    let library = project.manifest.links_native
+    if library != "" { try hpb_claim_domain(domains, try fetch_native_library_key(library), owner) }
+    if project.root == "" { return Ok(void) }
+    let manifest = host_path_join(project.root, "native/singletons")
+    if !hpb_is_file(manifest) { return Ok(void) }
+    let lines = hpb_lines(try hpb_read(manifest, HPB_FILE_LIMIT))
+    defer lines.destroy()
+    for line in lines {
+        let domain = trim_ascii(line)
+        if domain == "" || build_text_starts(domain, "#") { continue }
+        if !fetch_clean(domain) { return Err("invalid native singleton declared by " + owner) }
+        try hpb_claim_domain(domains, domain, owner)
+    }
+    return Ok(void)
+}
+
+fn hpb_claim_domain(domains: HashMap[String, String], domain: String, owner: String) -> Result[void, String] {
+    if let Some(prior) = domains.get(domain) {
+        if prior != owner { return Err(fetch_native_conflict("singleton or ABI domain", domain, prior, owner)) }
+    } else { let _prior = domains.insert(domain, owner) }
+    return Ok(void)
+}
+
+fn hpb_claim_artifacts(artifacts: Vec[ManifestEntry], project: HpbProject, objects: Vec[String], first: i64) {
+    let owner = hpb_native_package(project)
+    for i in first..objects.len() {
+        artifacts.push(ManifestEntry { name: owner, value: objects.index_get(i) })
+    }
+}
+
+fn hpb_native_symbol(line: String, macho: bool) -> String {
+    if macho {
+        // The POSIX nm format renders Mach-O weak definitions as ordinary text/data.
+        if !build_text_contains(line, " external ") || build_text_contains(line, " weak ") ||
+            build_text_contains(line, "(undefined)") || build_text_contains(line, "(common)") { return "" }
+        let mut start = line.len()
+        while start > 0 && build_text_at(line, start - 1) > 32 { start -= 1 }
+        if start < line.len() && build_text_at(line, start) == 95 { start += 1 }
+        return build_text_slice(line, start, line.len())
+    }
+    let mut end = 0
+    while end < line.len() && build_text_at(line, end) > 32 { end += 1 }
+    if end == 0 { return "" }
+    let mut kind = end
+    while kind < line.len() && build_text_at(line, kind) <= 32 { kind += 1 }
+    if kind + 1 >= line.len() || build_text_at(line, kind + 1) > 32 { return "" }
+    if !build_text_contains("ABDGIRSTi", build_text_slice(line, kind, kind + 1)) { return "" }
+    return build_text_slice(line, 0, end)
+}
+
+fn hpb_native_symbol_tool(macho: bool) -> String {
+    let configured = hpb_env("NM")
+    if configured != "" { return configured }
+    if hpb_os() == "windows" { return "llvm-nm" }
+    let tool = lil_symbol_tool("llvm-nm", "nm")
+    return if tool != "" { tool } else if macho { "nm" } else { "llvm-nm" }
+}
+
+fn hpb_check_native_symbols(artifacts: Vec[ManifestEntry]) -> Result[void, String] {
+    // The caller supplies package artifacts. Toolchain and runtime archives
+    // are added separately by the backend.
+    if artifacts.is_empty() { return Ok(void) }
+    let owner = artifacts.index_get(0).name
+    let mut multiple = false
+    for artifact in artifacts {
+        if artifact.name != owner { multiple = true; break }
+    }
+    if !multiple { return Ok(void) }
+    let symbols = HashMap[String, String].new()
+    defer symbols.destroy()
+    let macho = hpb_os() == "macos"
+    let tool = hpb_native_symbol_tool(macho)
+    let limit = 33554432
+    for artifact in artifacts {
+        let detail_prefix = "cannot inspect native symbols in " + artifact.value + " owned by " + artifact.name
+        let cmd = Cmd.new(tool) catch { return Err(detail_prefix + " with " + tool) }
+        let output = cmd.arg(if macho { "-m" } else { "-P" }).arg("-g").arg(artifact.value)
+            .timeout_ms(120000).max_output_bytes(limit).output() catch { return Err(detail_prefix + " with " + tool) }
+        defer output.destroy()
+        if !output.success() {
+            let detail = output.stderr_str() catch { "" }
+            return Err(detail_prefix + " with " + tool + ": " + trim_ascii(detail))
+        }
+        if output.stdout_len() >= limit { return Err(detail_prefix + ": symbol output exceeds the inspection limit") }
+        let raw = output.stdout_str() catch { return Err(detail_prefix + ": invalid symbol output") }
+        let lines = hpb_lines(raw)
+        defer lines.destroy()
+        for line in lines {
+            let symbol = hpb_native_symbol(trim_ascii(line), macho)
+            if symbol == "" { continue }
+            if let Some(prior) = symbols.get(symbol) {
+                if prior != artifact.name { return Err(fetch_native_conflict("strong symbol", symbol, prior, artifact.name)) }
+            } else { let _prior = symbols.insert(symbol, artifact.name) }
+        }
+    }
+    return Ok(void)
+}

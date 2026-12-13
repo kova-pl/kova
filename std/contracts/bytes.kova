@@ -1,15 +1,94 @@
-//! Formal contract specifications for `std.bytes` 24-byte buffer & slice operations (KOV-889).
+//! Formal contract specifications for `std.bytes`, `std.bytes.wire`, `std.alloc`,
+//! `std.http.hpack`, `std.unicode.text`, and `std.net.address`.
 
 package std.contracts.bytes
 
+import std.contracts.math.{requires, ensures, proves, complexity}
+
+@ensures(expr: "result == (len >= 0 && start >= 0 && start <= end_idx && end_idx <= len)")
+@proves(fact: "std.contracts.bytes.spec_bytes_slice_requires: subslice_within_live_len")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_bytes_slice_requires(len: i64, start: i64, end_idx: i64) -> bool {
     return len >= 0 && start >= 0 && start <= end_idx && end_idx <= len
 }
 
+@requires(expr: "start >= 0 && end_idx >= start")
+@ensures(expr: "result == (out_len == end_idx - start && out_len >= 0)")
+@proves(fact: "std.contracts.bytes.spec_bytes_slice_ensures: exact_slice_length_conservation")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_bytes_slice_ensures(start: i64, end_idx: i64, out_len: i64) -> bool {
     return out_len == end_idx - start && out_len >= 0
 }
 
+@requires(expr: "old_len >= 0 && extra >= 0 && old_len <= 4611686018427387903 && extra <= 4611686018427387903")
+@ensures(expr: "result == (new_len == old_len && new_cap >= old_len + extra)")
+@proves(fact: "std.contracts.bytes.spec_bytes_reserve_ensures: reserve_preserves_len_and_covers_extra")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_bytes_reserve_ensures(old_len: i64, new_len: i64, extra: i64, new_cap: i64) -> bool {
     return extra >= 0 && new_len == old_len && new_cap >= old_len + extra
+}
+
+// `std.bytes.wire.verify_range`: overflow-free subrange check + 4-byte frame alignment.
+@requires(expr: "total_len >= 0")
+@ensures(expr: "result ==> (start >= 0 && length >= 0 && start <= total_len && length <= total_len - start && start % 4 == 0)")
+@proves(fact: "std.contracts.bytes.spec_wire_frame_range_valid: aligned_4byte_and_no_add_overflow")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_wire_frame_range_valid(total_len: i64, start: i64, length: i64) -> bool {
+    if start < 0 || length < 0 || start > total_len || length > total_len - start {
+        return false
+    }
+    return start % 4 == 0
+}
+
+// `std.alloc.FixedBufferAllocator`: bump allocation produces disjoint `[start, start + size)` within capacity.
+@requires(expr: "old_used >= 0 && capacity >= old_used && capacity <= 1048576 && aligned_start >= old_used && size >= 0 && size <= 1048576")
+@ensures(expr: "(result < 0 ==> result == -1) && (result >= 0 ==> (result == aligned_start + size && aligned_start >= old_used && result <= capacity))")
+@proves(fact: "std.contracts.bytes.spec_bump_alloc_advance: monotonic_non_overlapping_region_within_capacity")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_bump_alloc_advance(old_used: i64, aligned_start: i64, size: i64, capacity: i64) -> i64 {
+    if aligned_start > capacity - size {
+        return -1
+    }
+    return aligned_start + size
+}
+
+// `std.http.hpack.decode_integer`: RFC 7541 7-bit continuation step guard prevents signed 64-bit overflow.
+@requires(expr: "value >= 0 && octet_idx >= 0 && octet_idx <= 7 && byte >= 0 && byte <= 255")
+@ensures(expr: "(result >= 0 ==> result >= value) && (result < 0 ==> result == -1)")
+@proves(fact: "std.contracts.bytes.spec_hpack_varint_accumulate: rfc7541_varint_never_overflows_i64")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_hpack_varint_accumulate(value: i64, octet_idx: i64, byte: i64) -> i64 {
+    let digit = byte & 127
+    if digit == 0 {
+        return value
+    }
+    let shift_bits = 7 * octet_idx
+    let term = digit << shift_bits
+    if term > 9223372036854775807 - value {
+        return -1
+    }
+    return value + term
+}
+
+// `std.unicode.text.utf8`: RFC 3629 non-overlong width thresholds & UTF-16 surrogate exclusion.
+@requires(expr: "width >= 1 && width <= 4")
+@ensures(expr: "result ==> (code >= 0 && code <= 1114111 && !(code >= 55296 && code <= 57343) && (width == 1 ==> code < 128) && (width == 2 ==> (code >= 128 && code < 2048)) && (width == 3 ==> (code >= 2048 && code < 65536)) && (width == 4 ==> code >= 65536))")
+@proves(fact: "std.contracts.bytes.spec_utf8_canonical_scalar: canonical_width_no_overlong_no_surrogate")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_utf8_canonical_scalar(code: i64, width: i64) -> bool {
+    if code < 0 || code > 1114111 || (code >= 55296 && code <= 57343) {
+        return false
+    }
+    if width == 1 { return code < 128 }
+    if width == 2 { return code >= 128 && code < 2048 }
+    if width == 3 { return code >= 2048 && code < 65536 }
+    return code >= 65536
+}
+
+// `std.net.address.IpPrefix`: canonical CIDR masking is idempotent (`(ip & mask) & mask == ip & mask`).
+@ensures(expr: "(result & mask) == result")
+@proves(fact: "std.contracts.bytes.spec_ipv4_canonical_idempotent: cidr_network_mask_projection_idempotent")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_ipv4_canonical_idempotent(addr_u32: u32, mask: u32) -> u32 {
+    return addr_u32 & mask
 }

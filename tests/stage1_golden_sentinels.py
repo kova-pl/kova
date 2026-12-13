@@ -162,10 +162,8 @@ def stage_bundled_compiler(compiler, destination):
 
 def prepare_bundled_extension(compiler, work, project):
     bundle = work / "extension-bundle"
-    if os.name == "nt":
-        shutil.copytree(ROOT / "std", bundle / "std")
-    else:
-        (bundle / "std").symlink_to(ROOT / "std", target_is_directory=True)
+    shutil.copytree(ROOT / "std", bundle / "std")
+    if os.name != "nt":
         (bundle / "lib").symlink_to(compiler.parent, target_is_directory=True)
     write_fixture(bundle / "x/bundle_probe/bundle_probe.kova",
                   "package x.bundle_probe\npub fn bundled_answer() -> i64 { return 42 }\n")

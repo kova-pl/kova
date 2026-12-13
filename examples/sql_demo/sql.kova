@@ -1,0 +1,328 @@
+//! Experimental SQL demo — Pure Keel SQL identifier validation, statements, and guarded transactions
+
+package sql_demo.sql
+
+import parser
+import storage
+import engine
+import std.collections.{Vec}
+import std.text.{byte_at}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
+
+pub enum SqlErr {
+    InvalidIdentifier,
+    EmptyTable,
+    Runtime(String),
+}
+
+impl SqlErr {
+    pub fn message(self) -> String {
+        return match self {
+            SqlErr.InvalidIdentifier => "invalid SQL identifier",
+            SqlErr.EmptyTable => "empty SQL table",
+            SqlErr.Runtime(message) => message,
+        }
+    }
+}
+
+pub fn sql_validate_ident(ident: String) -> Result[i64, SqlErr] {
+    let n = ident.len()
+    if n <= 0 {
+        return Err(SqlErr.InvalidIdentifier)
+    }
+    let first = byte_at(ident, 0)
+    if !is_ident_start(first) {
+        return Err(SqlErr.InvalidIdentifier)
+    }
+    let mut i = 1
+    while i < n {
+        let ch = byte_at(ident, i)
+        if !is_ident_char(ch) {
+            return Err(SqlErr.InvalidIdentifier)
+        }
+        i += 1
+    }
+    return Ok(n)
+}
+
+pub fn sql_build_select_eq_i64(table: String, col: String, filter_col: String, val: i64) -> Result[String, SqlErr] {
+    let _t = try sql_validate_ident(table)
+    let _c = try sql_validate_ident(col)
+    let _f = try sql_validate_ident(filter_col)
+    return Ok(f"SELECT {col} FROM {table} WHERE {filter_col} = {val}")
+}
+
+fn sql_byte(statement: String, pos: i64) -> i64 {
+    return byte_at(statement, pos)
+}
+
+fn sql_param_neighbor(ch: i64) -> bool {
+    return is_ident_char(ch) || ch == 36 || ch >= 128
+}
+
+fn sql_keyword(statement: String, start: i64, keyword: String) -> bool {
+    let mut i = 0
+    while i < keyword.len() {
+        let byte = sql_byte(statement, start + i)
+        let upper = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
+        if upper != sql_byte(keyword, i) { return false }
+        i += 1
+    }
+    return !sql_param_neighbor(sql_byte(statement, start + i))
+}
+
+fn sql_tx_control(statement: String, pos: i64) -> bool {
+    return sql_keyword(statement, pos, "BEGIN") || sql_keyword(statement, pos, "START") ||
+        sql_keyword(statement, pos, "COMMIT") || sql_keyword(statement, pos, "END") ||
+        sql_keyword(statement, pos, "ROLLBACK") || sql_keyword(statement, pos, "ABORT") ||
+        sql_keyword(statement, pos, "SAVEPOINT") || sql_keyword(statement, pos, "RELEASE") ||
+        sql_keyword(statement, pos, "PREPARE")
+}
+
+// File paths name the durable journal. Transactions run on the native
+// thread that begins them. Finish the transaction before yielding that
+// thread to other tasks. Use defer db.close() to release the file lock.
+@unique
+pub struct SqlDb {
+    ticket: SqlTicket,
+    arena: ArenaMgr,
+}
+
+impl SqlDb {
+    @io
+    pub fn open(path: String) -> Result[SqlDb, SqlErr] {
+        let Some(arena) = ArenaMgr.try_create(0) else { return Err(sql_oom()) }
+        let Some(reference) = ArenaRef[Option[SqlConnection]].try_alloc(arena) else {
+            arena.destroy()
+            return Err(sql_oom())
+        }
+        let connection = SqlConnection.open(path) catch error {
+            arena.destroy()
+            return Err(error)
+        }
+        unsafe { ptr_store[Option[SqlConnection]](builtin.lossy_to[i64](reference.address()), 0, Some(connection)) }
+        return Ok(SqlDb { ticket: SqlTicket { reference: reference }, arena: arena })
+    }
+
+    @io
+    pub fn open_memory() -> Result[SqlDb, SqlErr] {
+        return SqlDb.open(":memory:")
+    }
+
+    @io
+    pub fn exec(self, sql: String) -> Result[i64, SqlErr] {
+        return sql_exec(self.ticket, sql)
+    }
+
+    @io
+    pub fn prepare(self, sql: String) -> Result[SqlStmt, SqlErr] {
+        return sql_prepare(self.ticket, sql)
+    }
+
+    // Return the first column of the first row, or None if there is no row.
+    @io
+    pub fn query_i64(self, sql: String) -> Result[Option[i64], SqlErr] {
+        let stmt = try self.prepare(sql)
+        defer stmt.finalize()
+        let has_row = try stmt.step()
+        if !has_row { return Ok(None) }
+        let value = try stmt.col_i64(0)
+        return Ok(Some(value))
+    }
+
+    @io
+    pub fn query_text(self, sql: String) -> Result[Option[String], SqlErr] {
+        let stmt = try self.prepare(sql)
+        defer stmt.finalize()
+        let has_row = try stmt.step()
+        if !has_row { return Ok(None) }
+        let value = try stmt.col_text(0)
+        return Ok(Some(value))
+    }
+
+    @io
+    pub fn query_str(self, sql: String) -> Result[Option[String], SqlErr] {
+        return self.query_text(sql)
+    }
+
+    @io
+    pub fn exec_in_tx(self, sql_list: []String) -> Result[void, SqlErr] {
+        let mut statements = Vec[String].new()
+        defer statements.destroy()
+        for statement in sql_list {
+            statements.push(statement)
+        }
+        let tx = try self.transaction()
+        defer tx.rollback_if_uncommitted()
+        for statement in statements {
+            try tx.exec(statement)
+        }
+        return tx.commit()
+    }
+
+    @io
+    pub fn exec_tx(self, sql_list: []String) -> Result[void, SqlErr] {
+        self.exec_in_tx(sql_list) catch error {
+            return Err(match error {
+                SqlErr.Runtime(message) => SqlErr.Runtime(message + ""),
+                _ => error,
+            })
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn begin(self) -> Result[void, SqlErr] {
+        return sql_transaction(self.ticket, SqlCommand.Begin)
+    }
+
+    @io
+    pub fn transaction(self) -> Result[TxGuard, SqlErr] {
+        try self.begin()
+        return Ok(TxGuard { ticket: self.ticket, active: UnsafeCell[bool].create(true) })
+    }
+
+    @io
+    pub fn commit(self) -> Result[void, SqlErr] {
+        return sql_transaction(self.ticket, SqlCommand.Commit)
+    }
+
+    @io
+    pub fn rollback(self) -> Result[void, SqlErr] {
+        return sql_transaction(self.ticket, SqlCommand.Rollback)
+    }
+
+    @io
+    pub fn close(move self) -> void { self.destroy() }
+
+    fn destroy(self) -> void {
+        if let Some(connection) = self.ticket.invalidate() { connection.close() }
+        let arena = self.arena
+        arena.destroy()
+    }
+}
+
+fn sql_prepare(ticket: SqlTicket, sql: String) -> Result[SqlStmt, SqlErr] {
+    let db = try ticket.acquire()
+    defer db.release()
+    return Ok(SqlStmt { prepared: try SqlPrepared.prepare(db, sql) })
+}
+
+fn sql_exec(ticket: SqlTicket, sql: String) -> Result[i64, SqlErr] {
+    let stmt = try sql_prepare(ticket, sql)
+    defer stmt.finalize()
+    return stmt.exec()
+}
+
+fn sql_transaction(ticket: SqlTicket, command: SqlCommand) -> Result[void, SqlErr] {
+    let db = try ticket.acquire()
+    defer db.release()
+    return db.transaction(command)
+}
+
+// Use one statement per caller, or serialize its bind/exec/step/read
+// sequence. Parameters are one-based and columns are zero-based.
+@unique
+pub struct SqlStmt {
+    prepared: SqlPrepared,
+}
+
+impl SqlStmt {
+    @io
+    pub fn bind_i64(self, idx: i64, value: i64) -> Result[void, SqlErr] {
+        return self.prepared.bind(idx, SqlLiteral.Int(value))
+    }
+
+    @io
+    pub fn bind_text(self, idx: i64, value: String) -> Result[void, SqlErr] {
+        return self.prepared.bind(idx, SqlLiteral.Text(value))
+    }
+
+    @io
+    pub fn bind_bool(self, idx: i64, value: bool) -> Result[void, SqlErr] {
+        return self.bind_i64(idx, if value { 1 } else { 0 })
+    }
+
+    @io
+    pub fn exec(self) -> Result[i64, SqlErr] { return self.prepared.exec() }
+
+    @io
+    pub fn step(self) -> Result[bool, SqlErr] { return self.prepared.step() }
+
+    @io
+    pub fn col_i64(self, col: i64) -> Result[i64, SqlErr] {
+        let stmt = self.prepared
+        stmt.db.lock.lock()
+        defer stmt.db.lock.unlock()
+        let value = try stmt.column_locked(col)
+        return value.integer()
+    }
+
+    @io
+    pub fn col_text(self, col: i64) -> Result[String, SqlErr] {
+        let stmt = self.prepared
+        stmt.db.lock.lock()
+        defer stmt.db.lock.unlock()
+        let value = try stmt.column_locked(col)
+        if let SqlValue.Text(text) = value { return text.copy_string() }
+        return Err(sql_error("column is not a TEXT value"))
+    }
+
+    @io
+    pub fn finalize(move self) -> void { self.destroy() }
+
+    fn destroy(self) -> void { self.prepared.finalize() }
+}
+
+// Keep the database open and use the guard for transaction control until
+// commit or rollback. Like SqlDb.begin(), the guard stays on its native thread.
+pub struct TxGuard {
+    ticket: SqlTicket,
+    active: UnsafeCell[bool],
+}
+
+impl TxGuard {
+    @io
+    pub fn exec(self, sql: String) -> Result[i64, SqlErr] {
+        if !self.active.get() { return Err(SqlErr.Runtime("transaction is closed")) }
+        let mut pos = 0
+        while sql_space(sql_byte(sql, pos)) { pos += 1 }
+        if sql_tx_control(sql, pos) {
+            return Err(SqlErr.Runtime("use TxGuard methods for transaction control"))
+        }
+        return sql_exec(self.ticket, sql)
+    }
+
+    @io
+    pub fn commit(self) -> Result[void, SqlErr] {
+        if !self.active.get() { return Err(SqlErr.Runtime("transaction is closed")) }
+        try sql_transaction(self.ticket, SqlCommand.Commit)
+        self.active.set(false)
+        return Ok(void)
+    }
+
+    @io
+    pub fn rollback(self) -> Result[void, SqlErr] {
+        if !self.active.get() { return Ok(void) }
+        try sql_transaction(self.ticket, SqlCommand.Rollback)
+        self.active.set(false)
+        return Ok(void)
+    }
+
+    // Register immediately after begin to cover early returns and try failures.
+    @io
+    pub fn rollback_if_uncommitted(self) -> void {
+        self.rollback() catch {}
+    }
+}
+
+
+// Finish an open, synchronous transaction. The guard rolls back if the body
+// returns an error or commit fails.
+@io
+pub fn in_tx[T](tx: TxGuard, body: fn(TxGuard) -> Result[T, SqlErr]) -> Result[T, SqlErr] {
+    defer tx.rollback_if_uncommitted()
+    let result = try body(tx)
+    try tx.commit()
+    return Ok(result)
+}

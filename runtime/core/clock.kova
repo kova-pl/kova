@@ -1,0 +1,167 @@
+//! Single-driver manual clock and stable timer ordering for rt_test.h.
+
+package rt.core.clock
+
+import rt.core.replay.{kova_time_add_delay}
+
+extern "C" fn memset(address: usize, value: i32, count: usize) -> usize
+extern "C" fn memmove(destination: usize, source: usize, count: usize) -> usize
+extern "C" fn malloc(bytes: usize) -> usize
+extern "C" fn free(address: usize)
+
+type KovaTimerCallback = extern "C" fn(usize)
+
+@repr(.c)
+struct KovaTimerEntry {
+    fire_at_ns: i64,
+    callback: usize,
+    callback_ctx: usize,
+    fired: bool,
+    id: u64,
+}
+
+@repr(.c)
+struct KovaManualClock {
+    now_ns: i64,
+    timers: [64]KovaTimerEntry,
+    timer_count: usize,
+    next_timer_id: u64,
+    advancing: bool,
+}
+
+const KOVA_CLOCK_TIMERS: i64 = 8
+const KOVA_TIMER_CAPACITY: i64 = 64
+const KOVA_CLOCK_COUNT: i64 = 2568
+const KOVA_CLOCK_NEXT: i64 = 2576
+const KOVA_CLOCK_ADVANCING: i64 = 2584
+const KOVA_TIMER_CALLBACK: i64 = 8
+const KOVA_TEST_DOMAIN_CLOCK: i64 = 40
+
+fn kova_clock_load[T](address: i64) -> T { return unsafe { ptr_load[T](address, 0) } }
+fn kova_clock_store[T](address: i64, value: T) { unsafe { ptr_store[T](address, 0, value) } }
+
+@export("keel_manual_clock_init")
+fn kova_clock_init(clock: i64, now: i64) {
+    let _zeroed = unsafe { memset(builtin.lossy_to[usize](clock), 0, sizeof[KovaManualClock]() as usize) }
+    kova_clock_store[i64](clock, now)
+    kova_clock_store[u64](clock + KOVA_CLOCK_NEXT, 1)
+}
+
+@export("keel_manual_clock_now")
+fn kova_clock_now(clock: i64) -> i64 {
+    return if clock == 0 { 0 } else { kova_clock_load[i64](clock) }
+}
+
+@export("keel_manual_clock_schedule_timer")
+fn kova_schedule_timer(clock: i64, delay: i64, callback: usize, callback_ctx: usize) -> u64 {
+    if clock == 0 { return 0 }
+    let id = kova_clock_load[u64](clock + KOVA_CLOCK_NEXT)
+    let count = builtin.lossy_to[i64](kova_clock_load[usize](clock + KOVA_CLOCK_COUNT))
+    if id == 0 || count == KOVA_TIMER_CAPACITY { return 0 }
+    let deadline = kova_time_add_delay(kova_clock_now(clock), delay)
+    let timers = clock + KOVA_CLOCK_TIMERS
+    let mut index = count
+    unsafe {
+        while index > 0 {
+            let previous = ptr_load[KovaTimerEntry](timers, index - 1)
+            if previous.fire_at_ns <= deadline { break }
+            ptr_store[KovaTimerEntry](timers, index, previous)
+            index -= 1
+        }
+        ptr_store[KovaTimerEntry](timers, index, KovaTimerEntry {
+            fire_at_ns: deadline, callback: callback, callback_ctx: callback_ctx, fired: false, id: id,
+        })
+    }
+    kova_clock_store[usize](clock + KOVA_CLOCK_COUNT, builtin.lossy_to[usize](count + 1))
+    kova_clock_store[u64](clock + KOVA_CLOCK_NEXT, id.wrapping_add(1))
+    return id
+}
+
+@export("keel_manual_clock_schedule")
+fn kova_clock_schedule(clock: i64, delay: i64, callback: usize, callback_ctx: usize) -> bool {
+    return kova_schedule_timer(clock, delay, callback, callback_ctx) != 0
+}
+
+fn kova_remove_timer(clock: i64, index: i64, count: i64) {
+    let entry_bytes = sizeof[KovaTimerEntry]()
+    let address = clock + KOVA_CLOCK_TIMERS + index * entry_bytes
+    kova_clock_store[usize](clock + KOVA_CLOCK_COUNT, builtin.lossy_to[usize](count - 1))
+    let _moved = unsafe {
+        memmove(builtin.lossy_to[usize](address), builtin.lossy_to[usize](address + entry_bytes),
+            builtin.lossy_to[usize]((count - index - 1) * entry_bytes))
+    }
+}
+
+@export("keel_manual_clock_cancel")
+fn kova_clock_cancel(clock: i64, timer_id: u64) -> bool {
+    if clock == 0 || timer_id == 0 { return false }
+    let count = builtin.lossy_to[i64](kova_clock_load[usize](clock + KOVA_CLOCK_COUNT))
+    let timers = clock + KOVA_CLOCK_TIMERS
+    for index in 0..count {
+        let timer = unsafe { ptr_load[KovaTimerEntry](timers, index) }
+        if timer.id == timer_id {
+            kova_remove_timer(clock, index, count)
+            return true
+        }
+    }
+    return false
+}
+
+@export("keel_manual_clock_advance")
+fn kova_clock_advance(clock: i64, delta: i64) -> usize {
+    if clock == 0 || delta < 0 || kova_clock_load[bool](clock + KOVA_CLOCK_ADVANCING) { return 0 }
+    let until = kova_time_add_delay(kova_clock_now(clock), delta)
+    let timers = clock + KOVA_CLOCK_TIMERS
+    kova_clock_store[bool](clock + KOVA_CLOCK_ADVANCING, true)
+    let mut fired: usize = 0
+    let mut count = builtin.lossy_to[i64](kova_clock_load[usize](clock + KOVA_CLOCK_COUNT))
+    while count != 0 {
+        let timer = kova_clock_load[KovaTimerEntry](timers)
+        if timer.fire_at_ns > until { break }
+        let callback = kova_clock_load[KovaTimerCallback](timers + KOVA_TIMER_CALLBACK)
+        kova_remove_timer(clock, 0, count)
+        kova_clock_store[i64](clock, timer.fire_at_ns)
+        if timer.callback != 0 { unsafe { callback(timer.callback_ctx) } }
+        fired = fired.wrapping_add(1)
+        count = builtin.lossy_to[i64](kova_clock_load[usize](clock + KOVA_CLOCK_COUNT))
+    }
+    kova_clock_store[i64](clock, until)
+    kova_clock_store[bool](clock + KOVA_CLOCK_ADVANCING, false)
+    return fired
+}
+
+@export("keel_std_test_domain_clock")
+fn kova_std_domain_clock(domain: i64) -> i64 {
+    return if domain == 0 { 0 } else { domain + KOVA_TEST_DOMAIN_CLOCK }
+}
+
+@export("keel_std_test_domain_clock_create")
+fn kova_std_create_clock(start_ns: i64) -> i64 {
+    let clock = builtin.lossy_to[i64](unsafe { malloc(sizeof[KovaManualClock]() as usize) })
+    if clock != 0 { kova_clock_init(clock, start_ns) }
+    return clock
+}
+
+@export("keel_std_test_domain_clock_destroy")
+fn kova_std_destroy_clock(clock: i64) {
+    unsafe { free(builtin.lossy_to[usize](clock)) }
+}
+
+@export("keel_std_test_domain_clock_now")
+fn kova_std_clock_now(clock: i64) -> i64 { return kova_clock_now(clock) }
+
+@export("keel_std_test_domain_clock_advance")
+fn kova_std_clock_advance(clock: i64, delta: i64) -> i64 {
+    return builtin.lossy_to[i64](kova_clock_advance(clock, delta))
+}
+
+@export("keel_std_test_domain_clock_schedule")
+fn kova_std_clock_schedule(clock: i64, delay: i64) -> u64 { return kova_schedule_timer(clock, delay, 0, 0) }
+
+@export("keel_std_test_domain_clock_schedule_callback")
+fn kova_std_clock_schedule_callback(clock: i64, delay: i64, callback: usize) -> u64 {
+    return kova_schedule_timer(clock, delay, callback, 0)
+}
+
+@export("keel_std_test_domain_clock_cancel")
+fn kova_std_clock_cancel(clock: i64, timer: u64) -> i32 { return if kova_clock_cancel(clock, timer) { 1 } else { 0 } }

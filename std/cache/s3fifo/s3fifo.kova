@@ -2,9 +2,10 @@
 
 package std.collections
 
+import std.mem.{ArenaMgr}
 import std.collections.{HashKey, HashMap, Vec, VecDeque}
 import std.sync.{SyncErr}
-import std.task.{is_canceled}
+import std.task.{__cache_callback_owner, is_canceled}
 import gate
 import flight
 
@@ -29,7 +30,7 @@ fn reserve_cache_queue(queue: VecDeque, needed: i64) -> void {
     let data = allocate_words(next_capacity)
     let mut i = 0
     while i < queue.len() {
-        store_word(data, i, queue.get(i))
+        store_word(data, i, queue.raw_get(i))
         i += 1
     }
     unsafe { keel_collection_words_destroy(load_word(state, data_word())) }
@@ -82,7 +83,10 @@ impl[K: HashKey, V] CacheShard[K, V] {
         let mut state = map_load_header(header)
         if state.used >= state.capacity - state.capacity / 4 {
             let capacity = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
-            state = self.entries.rehash(state, capacity)
+            state = self.entries.rehash_checked(state, capacity) catch {
+                assert_msg(false, "could not rehash reserved S3-FIFO slots")
+                return
+            }
         }
         let mask = state.capacity - 1
         let mut bucket = hash & mask
@@ -92,7 +96,7 @@ impl[K: HashKey, V] CacheShard[K, V] {
         if map_read_slot(state.slots, bucket) == map_empty_slot() { state.used += 1 }
         let dense = state.length
         map_store_entry[K, Resident[V]](state.entries, dense, MapEntry[K, Resident[V]] {
-            hash: hash, key: key, value: resident,
+            hash: hash, key: key, value: resident, bucket: bucket, alive: true,
         })
         state.length += 1
         unsafe { keel_typed_buf_set_len(state.entries, state.length) }
@@ -101,18 +105,13 @@ impl[K: HashKey, V] CacheShard[K, V] {
     }
 
     // Remove a probed resident while holding the shard gate. The slot for
-    // the moved dense entry can be found by index using its stored hash.
+    // the moved dense entry is recorded in its bucket.
     fn remove_resident_at(self, mut state: MapHeader, bucket: i64, dense: i64) -> void {
         let last = state.length - 1
         if dense != last {
             let moved = map_entry_at[K, Resident[V]](state.entries, last)
-            let mask = state.capacity - 1
-            let mut moved_bucket = moved.hash & mask
-            while map_read_slot(state.slots, moved_bucket) != last {
-                moved_bucket = (moved_bucket + 1) & mask
-            }
             map_store_entry[K, Resident[V]](state.entries, dense, moved)
-            map_write_slot(state.slots, moved_bucket, dense)
+            map_write_slot(state.slots, moved.bucket, dense)
         }
         unsafe { keel_typed_buf_set_len(state.entries, last) }
         map_write_slot(state.slots, bucket, map_tombstone_slot())
@@ -291,7 +290,8 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
     }
 
     fn shard(self, hash: i64) -> CacheShard[K, V] {
-        return self.shards.index_get(hash & (self.shards.len() - 1))
+        // Bucket probing uses low hash bits; route using independent high bits.
+        return self.shards.index_get((hash >> 60) & (self.shards.len() - 1))
     }
 
     pub fn get(self, key: K) -> Option[V] {
@@ -314,7 +314,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let hash = self.hash(key)
         if let Some(existing) = self.shard(hash).get(key) { return existing }
         let task = unsafe { keel_task_current_exec() }
-        let weight = with (CACHE_CALLBACK_TASK: task) { self.weigher(key, value) }
+        let weight = __cache_callback_owner().with(task, || { self.weigher(key, value) })
         return self.admit(key, hash, value, builtin.to[i64](weight), None) ?? value
     }
 
@@ -474,8 +474,6 @@ struct EvictionStep {
 }
 extern "C" fn keel_task_current_exec() -> i64
 
-const CACHE_CALLBACK_TASK: Key[i64] = Key[i64] {}
-
 enum CacheLookup[V] {
     Hit(V),
     ReentrantWait,
@@ -555,7 +553,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let task = unsafe { keel_task_current_exec() }
         // Scoped values may be inherited by spawned tasks. Only reject
         // nested waits on the task executing the callback.
-        let inside_callback = (context.get(CACHE_CALLBACK_TASK) ?? -1) == task
+        let inside_callback = __cache_callback_owner().get_or(-1) == task
         let Some(lookup) = shard.begin_flight(key, inside_callback) else { return Err(CacheLoadErr.Aborted) }
         return match lookup {
             CacheLookup.Hit(value) => Ok(value),
@@ -574,7 +572,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
                 shard.finish_flight(key, flight, FlightOutcome[V].Error(error))
             }
         }
-        let outcome = with (CACHE_CALLBACK_TASK: task) { self.load_value(key, hash, flight, loader) }
+        let outcome = __cache_callback_owner().with(task, || { self.load_value(key, hash, flight, loader) })
         shard.finish_flight(key, flight, outcome)
         finished = true
         return outcome.result()
@@ -605,5 +603,41 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         defer shard.gate.unlock()
         let Some(active) = shard.flights.get(key) else { return 0 }
         return active.flight.state.index_get(0).users - 1
+    }
+}
+
+fn shard_test_weight(_key: i64, _value: i64) -> u32 { return 1 }
+
+@test("shards distribute sequential keys and retain short bucket probes")
+fn shard_distribution_and_probes() -> void {
+    let cache = S3FifoCache[i64, i64].create(2048, 2048, shard_test_weight)
+    defer cache.destroy()
+    // Each miss uses arena space for the weigher closure and task-local ID. Keep the
+    // cache heap-backed and budget the temporary captures separately.
+    let scratch = ArenaMgr.create(2048 * 512)
+    defer scratch.destroy()
+    with (mem: scratch) { fill_shards(cache) }
+    let mut shard_index = 0
+    let mut probes = 0
+    while shard_index < cache.shards.len() {
+        let shard = cache.shards.index_get(shard_index)
+        let state = map_load_header(shard.entries.header.raw())
+        assert(state.length >= 80 && state.length <= 180)
+        let mut dense = 0
+        while dense < state.length {
+            let entry = map_entry_at[i64, Resident[i64]](state.entries, dense)
+            probes += (entry.bucket - (entry.hash & (state.capacity - 1))) & (state.capacity - 1)
+            dense += 1
+        }
+        shard_index += 1
+    }
+    assert(probes < 2048 * 2)
+}
+
+fn fill_shards(cache: S3FifoCache[i64, i64]) -> void {
+    let mut key = 0
+    while key < 2048 {
+        let _ = cache.get_or_insert(key, key)
+        key += 1
     }
 }

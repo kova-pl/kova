@@ -1,0 +1,63 @@
+// Cross-function copies must survive immediate scratch destruction.
+import std.mem.{ArenaMgr}
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+
+struct Pod { count: i64, ready: bool }
+struct Payload { values: Vec[i64], text: String }
+
+fn child() -> Vec[i64] {
+    let values = Vec[i64].new()
+    values.push(42)
+    return values
+}
+
+fn child_text() -> String { return "dynamic arena-backed string: " + "abcdefghijklmnopqrstuvwxyz" }
+fn child_pod() -> Pod { return Pod { count: 42, ready: true } }
+
+fn evacuated_child() -> Vec[i64] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) { scratch.evacuate(child()) }
+}
+
+fn owned_child() -> Result[Bytes, i64] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        let copied = Bytes.owned_from_str(child_text()) catch { return Err(1) }
+        Ok(copied)
+    }
+}
+
+fn main() -> i64 {
+    let evacuated = evacuated_child()
+    assert_eq(evacuated.index_get(0), 42)
+    evacuated.destroy()
+    let heap = owned_child() catch { return 3 }
+    assert_eq(heap.to_str() catch { return 4 }, "dynamic arena-backed string: abcdefghijklmnopqrstuvwxyz")
+    heap.destroy()
+    let scratch = ArenaMgr.create(65536)
+    let count = with (mem: scratch) {
+        let local = child()
+        assert_eq(local.index_get(0), 42)
+        local.index_get(0)
+    }
+    let pod = with (mem: scratch) { child_pod() }
+    let copied = with (mem: scratch) {
+        scratch.evacuate(Payload { values: child(), text: child_text() })
+    }
+    let owned = with (mem: scratch) {
+        Bytes.owned_from_str(child_text()) catch { return 1 }
+    }
+    scratch.destroy()
+    assert_eq(count, 42)
+    assert_eq(pod.count, 42)
+    assert(pod.ready)
+    assert_eq(copied.values.index_get(0), 42)
+    assert_eq(copied.text, "dynamic arena-backed string: abcdefghijklmnopqrstuvwxyz")
+    assert_eq(owned.to_str() catch { return 2 }, "dynamic arena-backed string: abcdefghijklmnopqrstuvwxyz")
+    copied.values.destroy()
+    owned.destroy()
+    return 0
+}

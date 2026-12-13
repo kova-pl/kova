@@ -1,0 +1,230 @@
+//! Format a single cold error view using bounded preorder cursors.
+package rt.err.cold_render
+
+import rt.err.cold_layout.{KovaColdErrorView, KovaColdErrorPrefix, KovaColdErrorFrame,
+                           kova_cold_view, kova_cold_first}
+import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_load_usize}
+
+extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn keel_trap(message: String)
+extern "C" fn keel_str_byte_len(text: String) -> i64
+extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
+extern "C" fn kova_cold_try_record(packet: *mut void, size: usize) -> usize
+extern "C" fn kova_cold_out_of_memory() -> i64
+
+struct KovaColdRender {
+    data: usize,
+    length: usize,
+    overflow: bool,
+}
+
+@io
+fn kova_cold_literal(text: String) -> usize {
+    return builtin.lossy_to[usize](unsafe { keel_str_address(text) })
+}
+
+fn kova_cold_read_byte(address: usize) -> u8 {
+    return unsafe { *ptr.from_addr[*const u8](address) }
+}
+
+fn kova_cold_store_byte(address: usize, byte: u8) {
+    unsafe {
+        let cell = ptr.from_addr[*mut u8](address)
+        *cell = byte
+    }
+}
+
+fn kova_cold_reserve(mut out: KovaColdRender, count: usize) -> KovaColdRender {
+    // Reserve one additional byte for the NUL terminator.
+    if count >= (0 as usize).wrapping_sub(1) - out.length {
+        out.overflow = true
+    } else {
+        out.length += count
+    }
+    return out
+}
+
+@io
+fn kova_cold_write(out: KovaColdRender, source: usize, count: usize) -> KovaColdRender {
+    let updated = kova_cold_reserve(out, count)
+    if out.data != 0 && !updated.overflow {
+        unsafe { memcpy(out.data + out.length, source, count) }
+    }
+    return updated
+}
+
+fn kova_cold_write_byte(out: KovaColdRender, byte: u8) -> KovaColdRender {
+    let updated = kova_cold_reserve(out, 1)
+    if out.data != 0 && !updated.overflow { kova_cold_store_byte(out.data + out.length, byte) }
+    return updated
+}
+
+@io
+fn kova_cold_append(out: KovaColdRender, text: String) -> KovaColdRender {
+    let address = unsafe { keel_str_address(text) }
+    let count = unsafe { keel_str_byte_len(text) }
+    return kova_cold_write(out, builtin.lossy_to[usize](address), builtin.lossy_to[usize](count))
+}
+
+fn kova_cold_number(out: KovaColdRender, value: u32) -> KovaColdRender {
+    let mut digits: [10]u8 = [0; 10]
+    let mut index = 10
+    let mut remaining = value
+    while true {
+        index -= 1
+        digits[index] = 48 + builtin.lossy_to[u8](remaining % 10)
+        remaining /= 10
+        if remaining == 0 { break }
+    }
+    let mut updated = out
+    while index < 10 {
+        updated = kova_cold_write_byte(updated, digits[index])
+        index += 1
+    }
+    return updated
+}
+
+fn kova_cold_hex(digit: u8) -> u8 {
+    return if digit < 10 { 48 + digit } else { 87 + digit }
+}
+
+@io
+fn kova_cold_text(mut out: KovaColdRender, text: *const u8, json: bool) -> KovaColdRender {
+    if json { out = kova_cold_write_byte(out, 34) }
+    let mut cursor = builtin.addr(text)
+    let mut start = cursor
+    while true {
+        let byte = kova_cold_read_byte(cursor)
+        if byte == 0 { break }
+        if byte < 32 || byte == 92 || (json && byte == 34) {
+            out = kova_cold_write(out, start, cursor - start)
+            out = kova_cold_write_byte(out, 92)
+            if byte < 32 {
+                out = kova_cold_append(out, "u00")
+                out = kova_cold_write_byte(out, kova_cold_hex(byte >> 4))
+                out = kova_cold_write_byte(out, kova_cold_hex(byte & 15))
+            } else {
+                out = kova_cold_write_byte(out, byte)
+            }
+            start = cursor + 1
+        }
+        cursor += 1
+    }
+    out = kova_cold_write(out, start, cursor - start)
+    if json { out = kova_cold_write_byte(out, 34) }
+    return out
+}
+
+@io
+fn kova_cold_render_ascii(handle: i64, last: *const KovaColdErrorFrame, mut out: KovaColdRender) -> KovaColdRender {
+    let mut depth: i64 = 0
+    let mut task_cause = false
+    let first = kova_cold_first(handle)
+    let mut frame = first
+    while builtin.addr(frame) != 0 {
+        let current = unsafe { *frame }
+        if builtin.addr(frame) != builtin.addr(first) { out = kova_cold_write_byte(out, 10) }
+        for _ in 0..depth { out = kova_cold_append(out, "  ") }
+        if task_cause { out = kova_cold_append(out, "caused by: ") }
+        out = kova_cold_write_byte(out, 91)
+        out = kova_cold_text(out, current.code, false)
+        out = kova_cold_append(out, "] ")
+        out = kova_cold_text(out, current.message, false)
+        let mut field = current.fields
+        while builtin.addr(field) != 0 {
+            let entry = unsafe { *field }
+            let separator = if builtin.addr(field) == builtin.addr(current.fields) { " (" } else { ", " }
+            out = kova_cold_append(out, separator)
+            let key = builtin.addr(entry.key)
+            if key != 0 && kova_cold_read_byte(key) != 0 {
+                out = kova_cold_text(out, entry.key, false)
+                out = kova_cold_write_byte(out, 61)
+            }
+            out = kova_cold_text(out, entry.value, false)
+            field = entry.next
+        }
+        if builtin.addr(current.fields) != 0 { out = kova_cold_write_byte(out, 41) }
+        out = kova_cold_append(out, " @ ")
+        out = kova_cold_number(out, current.site_id)
+        if builtin.addr(frame) == builtin.addr(last) { break }
+        depth += current.step
+        task_cause = current.next_task_cause
+        frame = current.next
+    }
+    return out
+}
+
+@io
+fn kova_cold_render_json(handle: i64, last: *const KovaColdErrorFrame, mut out: KovaColdRender) -> KovaColdRender {
+    let mut depth: i64 = 0
+    let mut frame = kova_cold_first(handle)
+    while builtin.addr(frame) != 0 {
+        let current = unsafe { *frame }
+        out = kova_cold_append(out, "{\"code\":")
+        out = kova_cold_text(out, current.code, true)
+        out = kova_cold_append(out, ",\"message\":")
+        out = kova_cold_text(out, current.message, true)
+        out = kova_cold_append(out, ",\"site_id\":")
+        out = kova_cold_number(out, current.site_id)
+        out = kova_cold_append(out, ",\"fields\":[")
+        let mut field = current.fields
+        while builtin.addr(field) != 0 {
+            let entry = unsafe { *field }
+            if builtin.addr(field) != builtin.addr(current.fields) { out = kova_cold_write_byte(out, 44) }
+            out = kova_cold_append(out, "{\"key\":")
+            if builtin.addr(entry.key) != 0 { out = kova_cold_text(out, entry.key, true) }
+            else { out = kova_cold_append(out, "null") }
+            out = kova_cold_append(out, ",\"value\":")
+            out = kova_cold_text(out, entry.value, true)
+            if entry.opaque { out = kova_cold_append(out, ",\"opaque\":true}") }
+            else { out = kova_cold_append(out, ",\"opaque\":false}") }
+            field = entry.next
+        }
+        out = kova_cold_append(out, "],\"causes\":[")
+        let next: usize = if builtin.addr(frame) == builtin.addr(last) { 0 } else { builtin.addr(current.next) }
+        let step = if next != 0 { current.step } else { -depth }
+        if step <= 0 {
+            for _ in step..1 { out = kova_cold_append(out, "]}") }
+            if next != 0 { out = kova_cold_write_byte(out, 44) }
+        }
+        depth += step
+        frame = unsafe { ptr.from_addr[*const KovaColdErrorFrame](next) }
+    }
+    return out
+}
+
+@io
+fn kova_cold_render(handle: i64, last: *const KovaColdErrorFrame, json: bool, data: usize) -> KovaColdRender {
+    let out = KovaColdRender { data: data, length: 0, overflow: false }
+    return if json { kova_cold_render_json(handle, last, out) } else { kova_cold_render_ascii(handle, last, out) }
+}
+
+@io
+pub fn kova_cold_format(handle: i64, json: bool) -> *const u8 {
+    let empty = kova_cold_literal("\0missing cold error format result")
+    if handle == 0 {
+        let text = if json { kova_cold_literal("null\0missing cold error") } else { empty }
+        return unsafe { ptr.from_addr[*const u8](text) }
+    }
+    let view: *const KovaColdErrorView = kova_cold_view(handle)
+    let prefix = unsafe { (*view).prefix }
+    let cache_offset = sizeof[KovaColdErrorPrefix]() + sizeof[KovaColdErrorFrame]()
+    let address = builtin.addr(view) + builtin.lossy_to[usize](cache_offset)
+    let cache = address + (if json { builtin.lossy_to[usize](sizeof[*const u8]()) } else { 0 })
+    unsafe {
+        let cached = atomic_load_usize(cache, .Acquire)
+        if cached != 0 { return ptr.from_addr[*const u8](cached) }
+        let sizing = kova_cold_render(handle, prefix.last_leaf, json, 0)
+        if sizing.overflow {
+            keel_trap("cold error format overflow")
+            return ptr.from_addr[*const u8](empty)
+        }
+        let data = kova_cold_try_record(prefix.packet, sizing.length + 1)
+        if data == 0 { return kova_cold_format(kova_cold_out_of_memory(), json) }
+        let output = kova_cold_render(handle, prefix.last_leaf, json, data)
+        kova_cold_store_byte(data + output.length, 0)
+        // A racing buffer remains owned by the packet and is freed with it.
+        if atomic_cmpxchg_usize_raw(cache, 0, data, 0) { return ptr.from_addr[*const u8](data) }
+        return ptr.from_addr[*const u8](atomic_load_usize(cache, .Acquire))
+    }
+}

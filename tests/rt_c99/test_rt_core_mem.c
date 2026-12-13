@@ -13,6 +13,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
+#include "../../runtime/native/rt_mem_internal.h"
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_core.h"
@@ -52,6 +53,33 @@ int64_t keel_arena_live(void* arena);
 const char* keel_str_concat(const char* a, const char* b);
 const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end);
 #define ARRAY_COUNT(items) (sizeof(items) / sizeof((items)[0]))
+
+static void test_runtime_core_native_layout(void) {
+    /* Native records accessed by the Kova core are caller-owned C structs. */
+    assert(sizeof(keel_budget_ledger_t) == 32);
+    assert(offsetof(keel_budget_ledger_t, direct_used) == 16);
+    assert(sizeof(keel_domain_t) == 504 && offsetof(keel_domain_t, shutdown_hooks) == 80);
+    assert(offsetof(keel_domain_t, capability_ceiling) == 464 && offsetof(keel_domain_t, budget_ledger) == 472);
+    assert(sizeof(keel_task_scope_t) == 80 && offsetof(keel_task_scope_t, budget_ledger) == 48);
+    assert(offsetof(keel_cleanup_node_t, armed) == 28);
+    assert(offsetof(keel_scoped_slot_t, dispose) == 48 && sizeof(keel_cap_scope_t) == 72);
+    assert(sizeof(keel_fatal_packet_t) == 416 && offsetof(keel_fatal_packet_t, pcs) == 344);
+    assert(offsetof(keel_fatal_packet_t, holding_shared_lock) == 408);
+    assert(sizeof(keel_timer_entry_t) == 40 && offsetof(keel_manual_clock_t, timer_count) == 2568);
+    assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t, domain) == 2632);
+    assert(offsetof(keel_test_domain_t, prev_domain) == 3160);
+    assert(sizeof(keel_alloc_track_entry_t) == 72 && offsetof(keel_alloc_track_entry_t, create_site_pcs) == 40);
+    assert(sizeof(keel_alloc_track_summary_t) == 32);
+    assert(sizeof(keel_sim_node_t) == 48 && sizeof(keel_sim_event_t) == 72);
+    assert(offsetof(keel_sim_universe_t, nodes) == 32 && offsetof(keel_sim_universe_t, events) == 1064);
+    assert(offsetof(keel_sim_universe_t, trace_hash) == 20544 && sizeof(keel_sim_universe_t) == 20560);
+    assert(sizeof(keel_sim_file_t) == 131122 && offsetof(keel_sim_storage_t, file_count) == 2097952);
+    assert(sizeof(keel_sim_decision_t) == 40 && offsetof(keel_sim_decision_log_t, decisions) == 16);
+    assert(sizeof(keel_sim_decision_log_t) == 10256 && sizeof(keel_sim_replay_outcome_t) == 24);
+    assert(sizeof(keel_sim_shrink_result_t) == 10296);
+    assert(sizeof(keel_ephemeral_probe_hit_t) == 144);
+}
+
 static size_t checked_out_chunks(void) { return keel_global_chunk_pool_stats().checked_out; }
 
 static keel_os_thread_t start_thread(keel_os_thread_fn_t fn, void* arg) { keel_os_thread_t thread; assert(keel_os_thread_start(&thread, fn, arg)); return thread; }
@@ -102,6 +130,30 @@ static void test_atomic_budget(void) {
     join_threads(workers, ARRAY_COUNT(workers)); assert(atomic_load(&race.accepted) == 1 && keel_domain_budget_used(&domain) == 1 && shared_scope.budget_used == 1);
     assert(!keel_task_budget_charge(&shared_scope, INT64_MAX)); assert(keel_task_budget_release(&shared_scope, 1) && keel_domain_budget_used(&domain) == 0);
     assert(!keel_task_budget_release(&shared_scope, 1)); keel_domain_shutdown(&domain); assert(!keel_task_budget_charge(&shared_scope, 1));
+}
+
+static void test_budget_ledger_rolls_back_ancestors(void) {
+    keel_budget_ledger_t root, branch, first, second;
+    keel_budget_ledger_init(&root, NULL, 10);
+    keel_budget_ledger_init(&branch, &root, INT64_MAX);
+    keel_budget_ledger_init(&first, &branch, 9);
+    keel_budget_ledger_init(&second, &branch, 9);
+
+    assert(keel_budget_ledger_try_charge(&first, 7));
+    assert(!keel_budget_ledger_try_charge(&second, 4));
+    assert(keel_budget_ledger_used(&second) == 0);
+    assert(keel_budget_ledger_used(&branch) == 7 && keel_budget_ledger_used(&root) == 7);
+    assert(keel_budget_ledger_remaining(&first) == 2 && keel_budget_ledger_remaining(&second) == 3);
+    assert(!keel_budget_ledger_release(&branch, 1) && !keel_budget_ledger_release(&second, 1));
+    assert(keel_budget_ledger_try_charge(&second, 3) && keel_budget_ledger_remaining(&branch) == 0);
+    assert(keel_budget_ledger_release(&first, 7) && keel_budget_ledger_release(&second, 3));
+    assert(keel_budget_ledger_used(&branch) == 0 && keel_budget_ledger_used(&root) == 0);
+
+    keel_budget_ledger_init(&root, NULL, INT64_MAX);
+    assert(keel_budget_ledger_try_charge(&root, INT64_MAX));
+    assert(!keel_budget_ledger_try_charge(&root, 1));
+    assert(keel_budget_ledger_release(&root, INT64_MAX));
+    assert(keel_budget_ledger_remaining(&root) == INT64_MAX);
 }
 typedef struct { keel_task_scope_t* scope; atomic_uint *start, *ready; } FullScopeWorker;
 static void charge_full_scope(void* arg) {
@@ -476,20 +528,21 @@ static void coroutine_scope_churn_task(void* arg) {
         keel_chunk_mgr_t* outer = keel_arena_create(400 * 1024); keel_chunk_mgr_t* inner = keel_arena_create(200 * 1024); keel_mem_push(outer); assert(keel_mem_has_scoped_arena() && keel_mem_scoped_arena() == outer);
         const char* outer_text = keel_str_concat("outer", " text"); assert(keel_chunk_validate((keel_managed_ref_t){(char*)outer_text, outer->generation})); keel_mem_push(inner);
         const char* inner_text = keel_str_concat("inner", " text"); assert(keel_mem_scoped_arena() == inner && keel_chunk_validate((keel_managed_ref_t){(char*)inner_text, inner->generation}));
-        keel_ctx_push(iteration % 7 + 1, inner_text); assert(keel_ctx_get(iteration % 7 + 1) == inner_text); keel_ctx_pop(iteration % 7 + 1);
-        assert(keel_ctx_get(iteration % 7 + 1) == NULL); keel_mem_pop(); assert(keel_mem_scoped_arena() == outer);
+        keel_evidence_binding_t binding;
+        keel_ctx_evidence_t entry = {(uint64_t)(iteration % 7) + 1, inner_text};
+        keel_evidence_ctx_push(&binding.frame, &binding.cleanup, &entry);
+        assert(keel_evidence_manager_get(entry.type_id) == inner_text);
+        keel_evidence_ctx_pop(&binding.frame, &binding.cleanup);
+        assert(keel_evidence_manager_get(entry.type_id) == NULL); keel_mem_pop(); assert(keel_mem_scoped_arena() == outer);
         keel_mem_pop(); assert(!keel_mem_has_scoped_arena()); keel_arena_destroy(inner); keel_arena_destroy(outer);
     }
-    // Exercise the dynamically spilled tiers beyond the inline capacities.
+    // Exercise nested memory scopes after repeated frame reuse.
     keel_chunk_mgr_t* arenas[12] = {0};
     for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) { keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); arenas[i] = arena; }
     assert(keel_mem_scoped_arena() == arenas[ARRAY_COUNT(arenas) - 1]);
     for (size_t i = ARRAY_COUNT(arenas); i > 0; --i) { assert(keel_mem_scoped_arena() == arenas[i - 1]); keel_mem_pop(); }
     assert(!keel_mem_has_scoped_arena());
     for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) keel_arena_destroy(arenas[i]);
-    for (uint64_t id = 1; id <= 20; ++id) keel_ctx_push(id, (const void*)id);
-    for (uint64_t id = 20; id > 0; --id) { assert(keel_ctx_get(id) == (const void*)id); keel_ctx_pop(id); }
-    assert(keel_ctx_get(1) == NULL);
 }
 
 static void test_coroutine_scoped_arena_churn(void) {
@@ -537,7 +590,7 @@ static void test_scoped_string_buffers(void) {
     assert(strcmp(expanded, "reused") == 0 && keel_chunk_mgr_stats(outer).used_bytes == before_free.used_bytes); uint64_t generation = outer->generation;
     keel_mem_pop(); keel_chunk_mgr_dispose(outer); assert(!keel_chunk_validate((keel_managed_ref_t){(char*)expanded, generation}) && checked_out_chunks() == baseline);
 }
-static const uint64_t context_key = 17;
+static const uint64_t context_slot = 8;
 static const uint64_t worker_timeout_ns = UINT64_C(10000000000);
 static bool same_thread(keel_os_thread_id_t a, keel_os_thread_id_t b) {
 #if defined(_WIN32)
@@ -550,18 +603,23 @@ typedef struct { TestSignal entered, leave; keel_os_thread_id_t id; } BlockedWor
 static void blocked_worker_init(BlockedWorker* worker) { signal_init(&worker->entered); signal_init(&worker->leave); }
 static void blocked_worker_destroy(BlockedWorker* worker) { signal_destroy(&worker->leave); signal_destroy(&worker->entered); }
 static void block_worker(void* arg) {
-    BlockedWorker* worker = arg; assert(!keel_ctx_get(context_key)); worker->id = keel_os_thread_id();
+    BlockedWorker* worker = arg; assert(!keel_evidence_manager_get(context_slot)); worker->id = keel_os_thread_id();
     signal_release(&worker->entered); assert(signal_acquire(&worker->leave, worker_timeout_ns));
 }
 typedef struct { keel_ws_sched_t* scheduler; BlockedWorker original_worker; TestSignal migrated; keel_os_thread_id_t from, to; } ContextMigration;
 static void migrate_context(void* arg) {
     ContextMigration* test = arg; keel_context_frame_t* original_frame = keel_current_frame(); keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
-    keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(outer && inner && !original_frame->mem_mgr && !keel_ctx_get(context_key)); int first = 1, second = 2;
-    keel_mem_push(outer); keel_ctx_push(context_key, &first); keel_mem_push(inner); keel_ctx_push(context_key, &second);
+    keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(outer && inner && !original_frame->mem_mgr && !keel_evidence_manager_get(context_slot)); int first = 1, second = 2;
+    keel_evidence_binding_t first_scope, second_scope;
+    keel_ctx_evidence_t first_entry = {context_slot, &first}, second_entry = {context_slot, &second};
+    keel_mem_push(outer);
+    keel_evidence_ctx_push(&first_scope.frame, &first_scope.cleanup, &first_entry);
+    keel_mem_push(inner);
+    keel_evidence_ctx_push(&second_scope.frame, &second_scope.cleanup, &second_entry);
     test->from = keel_os_thread_id(); assert(keel_ws_sched_spawn(test->scheduler, block_worker, &test->original_worker) == KEEL_SPAWN_OK); keel_coro_yield();
-    test->to = keel_os_thread_id(); assert(!same_thread(test->from, test->to) && keel_mem_current() == inner && keel_current_frame()->mem_mgr == inner && keel_ctx_get(context_key) == &second); keel_ctx_pop(context_key);
-    keel_mem_pop(); assert(keel_mem_current() == outer && keel_ctx_get(context_key) == &first); keel_mem_pop(); keel_ctx_pop(context_key);
-    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_ctx_get(context_key)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer); signal_release(&test->migrated);
+    test->to = keel_os_thread_id(); assert(!same_thread(test->from, test->to) && keel_mem_current() == inner && keel_current_frame()->mem_mgr == inner && keel_evidence_manager_get(context_slot) == &second); keel_evidence_ctx_pop(&second_scope.frame, &second_scope.cleanup);
+    keel_mem_pop(); assert(keel_mem_current() == outer && keel_evidence_manager_get(context_slot) == &first); keel_mem_pop(); keel_evidence_ctx_pop(&first_scope.frame, &first_scope.cleanup);
+    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_evidence_manager_get(context_slot)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer); signal_release(&test->migrated);
 }
 typedef struct { keel_chunk_mgr_t* arena; int* allocation; } InheritedArena;
 static void allocate_in_inherited_arena(void* arg) {
@@ -580,14 +638,19 @@ static void check_virtual_root_arena(void* arg) {
 }
 
 static void test_migrating_context(void) {
-    uint64_t baseline = checked_out_chunks(); int value = 1; keel_ctx_push(context_key, &value); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
-    keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_ctx_get(context_key) == &value);
+    uint64_t baseline = checked_out_chunks();
+    int value = 1;
+    keel_evidence_binding_t scope;
+    keel_ctx_evidence_t entry = {context_slot, &value};
+    keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_evidence_manager_get(context_slot) == &value);
     BlockedWorker other_worker; blocked_worker_init(&other_worker); assert(keel_ws_sched_spawn(scheduler, block_worker, &other_worker) == KEEL_SPAWN_OK && signal_acquire(&other_worker.entered, worker_timeout_ns));
     ContextMigration migration = {0}; blocked_worker_init(&migration.original_worker); signal_init(&migration.migrated); migration.scheduler = scheduler;
     assert(keel_ws_sched_spawn(scheduler, migrate_context, &migration) == KEEL_SPAWN_OK && signal_acquire(&migration.original_worker.entered, worker_timeout_ns)); signal_release(&other_worker.leave);
     assert(signal_acquire(&migration.migrated, worker_timeout_ns) && same_thread(migration.from, migration.original_worker.id) && same_thread(migration.to, other_worker.id));
-    signal_release(&migration.original_worker.leave); keel_ws_sched_destroy(scheduler); assert(keel_mem_current() == arena && keel_ctx_get(context_key) == &value); keel_mem_pop();
-    keel_ctx_pop(context_key); keel_chunk_mgr_dispose(arena); keel_os_thread_t raw_thread = start_thread(check_os_root_arena, NULL); keel_os_thread_join(raw_thread);
+    signal_release(&migration.original_worker.leave); keel_ws_sched_destroy(scheduler); assert(keel_mem_current() == arena && keel_evidence_manager_get(context_slot) == &value); keel_mem_pop();
+    keel_evidence_ctx_pop(&scope.frame, &scope.cleanup); keel_chunk_mgr_dispose(arena); keel_os_thread_t raw_thread = start_thread(check_os_root_arena, NULL); keel_os_thread_join(raw_thread);
     assert(checked_out_chunks() == baseline); scheduler = keel_ws_sched_create(2, 4); assert(scheduler && keel_ws_sched_spawn(scheduler, check_virtual_root_arena, NULL) == KEEL_SPAWN_OK);
     keel_ws_sched_destroy(scheduler); assert(checked_out_chunks() == baseline + 1); keel_rt_domain_shutdown(); assert(checked_out_chunks() == baseline);
     signal_destroy(&migration.migrated); blocked_worker_destroy(&migration.original_worker); blocked_worker_destroy(&other_worker);
@@ -662,6 +725,45 @@ static void set_track_alloc_env(const char* category) {
     assert(_putenv_s("KEEL_TRACK_ALLOC", category ? category : "") == 0);
 #else
     assert((category ? setenv("KEEL_TRACK_ALLOC", category, 1) : unsetenv("KEEL_TRACK_ALLOC")) == 0);
+#endif
+}
+
+/* Leak sanitizers exercise this with no scoped arena, where report strings use malloc. */
+#if defined(__has_feature)
+#if __has_feature(leak_sanitizer) || (__has_feature(address_sanitizer) && defined(__linux__))
+#define KOVA_TEST_LSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+#define KOVA_TEST_LSAN 1
+#endif
+#if defined(KOVA_TEST_LSAN)
+extern int __lsan_do_recoverable_leak_check(void);
+#endif
+static void test_tracking_only_domain_destroy(void) {
+    char* saved = save_track_alloc_env();
+    const char* path = getenv("KEEL_TEST_EVIDENCE_OUT");
+    char* saved_path = NULL;
+    if (path) { saved_path = malloc(strlen(path) + 1); assert(saved_path); strcpy(saved_path, path); }
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TEST_EVIDENCE_OUT", "") == 0);
+#else
+    assert(unsetenv("KEEL_TEST_EVIDENCE_OUT") == 0);
+#endif
+    set_track_alloc_env("1");
+    for (int i = 0; i < 32; ++i) {
+        const int64_t domain = keel_std_test_domain_create(19); assert(domain);
+        keel_std_test_domain_destroy(domain);
+    }
+    keel_alloc_track_disable(); keel_alloc_track_reset(); set_track_alloc_env(saved); free(saved);
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TEST_EVIDENCE_OUT", saved_path ? saved_path : "") == 0);
+#else
+    assert((saved_path ? setenv("KEEL_TEST_EVIDENCE_OUT", saved_path, 1) : unsetenv("KEEL_TEST_EVIDENCE_OUT")) == 0);
+#endif
+    free(saved_path);
+#if defined(KOVA_TEST_LSAN)
+    assert(__lsan_do_recoverable_leak_check() == 0);
 #endif
 }
 
@@ -795,8 +897,59 @@ static bool same_deliveries(const SimReplay* a, const SimReplay* b) {
 }
 
 static void test_deterministic_sim_replay(void) {
-    SimReplay first = run_sim_replay(2026, 0x51); SimReplay second = run_sim_replay(2026, 0x51); assert(first.hash && first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
+    SimReplay first = run_sim_replay(2026, 0x51);
+    SimReplay second = run_sim_replay(2026, 0x51);
+    assert(first.hash == UINT64_C(15384028677881716744));
+    assert(first.drops == 252 && first.delivery_count == 268);
+    assert(first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
     assert(first.hash != run_sim_replay(2027, 0x51).hash); assert(first.hash != run_sim_replay(2026, 0x52).hash);
+}
+
+static void test_decision_log_canonical_hash(void) {
+    keel_sim_decision_log_t log;
+    keel_sim_decision_log_init(&log);
+    assert(keel_sim_decision_log_push(&log, (keel_sim_decision_t){KEEL_SIM_STEP_TASK, 0, 42, 4, {0}}));
+    assert(keel_sim_decision_log_push(&log, (keel_sim_decision_t){
+        KEEL_SIM_PAYLOAD_BYTES, 3, 7, 0, {0, 255, 42, 99},
+    }));
+    assert(log.decisions[1].payload[3] == 0);
+    assert(log.transcript_hash == UINT64_C(15716018144929430051));
+    assert(log.transcript_hash == keel_sim_decision_log_hash(&log));
+    log.decisions[1].payload_len = KEEL_SIM_DECISION_PAYLOAD_CAP + 1;
+    assert(keel_sim_decision_log_hash(&log) == 0);
+}
+
+static uint64_t fuzz_replay_hash;
+static size_t fuzz_replay_calls;
+static bool fuzz_fail_at_four;
+
+static bool fuzz_replay_probe(const uint8_t* bytes, size_t length, keel_test_domain_t* domain) {
+    assert(domain->seed == (99 ^ fuzz_replay_calls));
+    fuzz_replay_hash = (fuzz_replay_hash ^ length) * UINT64_C(1099511628211);
+    for (size_t i = 0; i < length; ++i) {
+        fuzz_replay_hash = (fuzz_replay_hash ^ bytes[i]) * UINT64_C(1099511628211);
+    }
+    return fuzz_replay_calls++ != 4 || !fuzz_fail_at_four;
+}
+
+static void test_fuzz_replay_and_bench_percentiles(void) {
+    int64_t samples[] = {7, INT64_MAX, 2, -9, 0, INT64_MIN, -4, 3, 2, 1};
+    const keel_bench_stats_t stats = keel_bench_compute_percentiles(samples, ARRAY_COUNT(samples));
+    assert(stats.iterations == ARRAY_COUNT(samples) && stats.p50_ns == 2);
+    assert(stats.p99_ns == INT64_MAX && stats.p999_ns == INT64_MAX);
+    assert(samples[0] == INT64_MIN && samples[ARRAY_COUNT(samples) - 1] == INT64_MAX);
+    assert(keel_black_box_i64(INT64_MIN) == INT64_MIN);
+
+    uint64_t failed = UINT64_MAX;
+    fuzz_replay_hash = UINT64_C(14695981039346656037);
+    assert(keel_fuzz_run(99, 32, fuzz_replay_probe, &failed));
+    assert(fuzz_replay_calls == 32 && failed == UINT64_MAX);
+    assert(fuzz_replay_hash == UINT64_C(8374620358459105130));
+
+    fuzz_replay_calls = 0;
+    fuzz_fail_at_four = true;
+    assert(!keel_fuzz_run(99, 32, fuzz_replay_probe, &failed));
+    assert(fuzz_replay_calls == 5 && failed == 4);
 }
 typedef struct { int handler_calls; const char *kind, *message; int64_t holding_lock; bool ran_after_trap; } TrapProbe;
 static const TrapProbe empty_trap_probe = {.holding_lock = -1};
@@ -808,16 +961,26 @@ static int64_t isolate_handler(void* ctx, const char* kind, const char* msg, int
 static int64_t trap_boom(void* arg) { if (arg) ((TrapProbe*)arg)->ran_after_trap = false; keel_trap("boom"); if (arg) ((TrapProbe*)arg)->ran_after_trap = true; return 99; }
 static int64_t return_forty_two(void* arg) { (void)arg; return 42; }
 typedef struct { keel_chunk_mgr_t *outer, *inner; const int *outer_context, *inner_context; TrapProbe probe; } TrapScene;
-static int64_t push_scopes_then_trap(void* arg) { TrapScene* scene = arg; keel_mem_push(scene->inner); keel_ctx_push(context_key, scene->inner_context); return trap_boom(&scene->probe); }
+static int64_t push_scopes_then_trap(void* arg) {
+    TrapScene* scene = arg;
+    keel_evidence_binding_t scope;
+    keel_ctx_evidence_t entry = {context_slot, scene->inner_context};
+    keel_mem_push(scene->inner);
+    keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
+    return trap_boom(&scene->probe);
+}
 
 static void test_trap_isolation(void) {
     int outer_value = 1, inner_value = 2; TrapScene scene = {.outer_context = &outer_value, .inner_context = &inner_value, .probe = empty_trap_probe};
     scene.outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); scene.inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(scene.outer && scene.inner); keel_mem_push(scene.outer);
-    keel_ctx_push(context_key, scene.outer_context); int64_t trapped = -1; const int64_t result = keel_rt_trap_try_call(push_scopes_then_trap, &scene, isolate_handler, &scene.probe, &trapped);
+    keel_evidence_binding_t scope;
+    keel_ctx_evidence_t entry = {context_slot, scene.outer_context};
+    keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
+    int64_t trapped = -1; const int64_t result = keel_rt_trap_try_call(push_scopes_then_trap, &scene, isolate_handler, &scene.probe, &trapped);
     assert(result == 0 && trapped == 1); assert(!scene.probe.ran_after_trap && scene.probe.handler_calls == 1);
     assert(scene.probe.kind && strcmp(scene.probe.kind, "RuntimeTrap") == 0 && scene.probe.message && strcmp(scene.probe.message, "boom") == 0 && scene.probe.holding_lock == 0);
-    assert(strcmp(keel_rt_last_trap_message(), "boom") == 0); assert(keel_current_frame()->mem_mgr == scene.outer && keel_mem_current() == scene.outer && keel_ctx_get(context_key) == scene.outer_context);
-    keel_ctx_pop(context_key); keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && !keel_ctx_get(context_key));
+    assert(strcmp(keel_rt_last_trap_message(), "boom") == 0); assert(keel_current_frame()->mem_mgr == scene.outer && keel_mem_current() == scene.outer && keel_evidence_manager_get(context_slot) == scene.outer_context);
+    keel_evidence_ctx_pop(&scope.frame, &scope.cleanup); keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && !keel_evidence_manager_get(context_slot));
     trapped = -1; assert(keel_rt_trap_try_call(return_forty_two, NULL, isolate_handler, &scene.probe, &trapped) == 42 && trapped == 0); trapped = -1;
     assert(keel_rt_trap_try_call(trap_boom, NULL, NULL, NULL, &trapped) == 0 && trapped == 1 && strcmp(keel_rt_last_trap_message(), "boom") == 0);
     assert(keel_rt_trap_try_call(trap_boom, NULL, NULL, NULL, NULL) == 0); keel_chunk_mgr_dispose(scene.inner); keel_chunk_mgr_dispose(scene.outer);
@@ -922,6 +1085,7 @@ static void test_custom_mem_manager(void) {
     BumpState bump = {.limit = bump_capacity}; const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used);
     assert(handle != 0 && (handle & 1) == 1 && keel_custom_mem_mgr_used(handle) == 0); void* active = (void*)(uintptr_t)handle; keel_mem_push(active);
     assert(keel_mem_current() == active && keel_mem_has_scoped_arena()); int* numbers = keel_arena_alloc(NULL, sizeof(int) * 4); *numbers = 7; char* text = keel_rt_alloc_cstr(8);
+    keel_stage_mem_trace("custom-manager-test");
     strcpy(text, "custom"); const char* joined = keel_str_concat("cu", "stom!"); assert((uintptr_t)numbers % 16 == 0 && bump.allocs == 3 && *numbers == 7 && strcmp(text, "custom") == 0 && strcmp(joined, "custom!") == 0);
     assert(keel_custom_mem_mgr_used(handle) == bump.used && keel_arena_used(active) == bump.used && keel_arena_live(active) == 0);
     const int64_t remaining = bump.limit - bump.used; assert(!keel_rt_alloc_cstr((size_t)(remaining + 1))); TrapProbe probe = empty_trap_probe; int64_t trapped = -1;
@@ -965,6 +1129,35 @@ static void check_island_trap(keel_isolated_fn fn, void* arg, const char* messag
 }
 typedef char ChunkHeaderFitsCacheLine[(sizeof(keel_chunk_hdr_t) <= 64) ? 1 : -1];
 typedef struct { keel_island_t* island; void* root; } RootUpdate;
+static int64_t release_missing_foreign_borrow(void* arg) {
+    (void)arg;
+    keel_foreign_borrow_release(5, 17);
+    return 0;
+}
+
+static void test_foreign_borrow_shard_survives_trap(void) {
+    check_island_trap(release_missing_foreign_borrow, NULL, "no active foreign borrow for owner");
+    assert(keel_foreign_borrow_acquire(5, 17, 1));
+    assert(!keel_foreign_borrow_acquire(5, 17, 1));
+    assert(keel_foreign_borrow_count(5, 17) == 1);
+    assert(keel_foreign_borrow_count(5, 18) == 0);
+    keel_foreign_borrow_release(5, 17);
+    assert(keel_foreign_borrow_count(5, 17) == 0);
+}
+
+static void test_external_buffer_claim_consumed_once(void) {
+    uint64_t first = kova_external_buffer_claim();
+    uint64_t second = kova_external_buffer_claim();
+    assert(first && second && first != second);
+    assert(keel_foreign_borrow_acquire(first, 0, 1));
+    assert(kova_external_buffer_take_claim(first));
+    assert(!kova_external_buffer_take_claim(first));
+    assert(keel_foreign_borrow_count(first, 0) == 1);
+    keel_foreign_borrow_release(first, 0);
+    assert(kova_external_buffer_take_claim(second));
+    assert(!kova_external_buffer_take_claim(0));
+}
+
 static void unpin_source_island(void* arg) { keel_island_unpin_mut(arg, 17); }
 static void read_frozen_root(void* arg) { keel_island_t* handle = arg; const unsigned char* value = keel_island_get_root(handle); assert(*value == 11); keel_island_release_frozen(handle); }
 static int64_t set_foreign_island_root(void* arg) { const RootUpdate* update = (const RootUpdate*)arg; keel_island_set_root(update->island, update->root); return 0; }
@@ -1154,6 +1347,77 @@ static void test_chunk_quarantine(void) {
     }
     int status = 0; assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
 }
+
+static keel_arena_memory_t arena_memory(void) {
+    keel_arena_memory_t stats;
+    keel_mem_arena_memory(&stats);
+    assert(stats.committed_bytes == stats.live_bytes + stats.cached_bytes + stats.quarantine_bytes);
+    return stats;
+}
+
+static unsigned char* touch_arena_span(keel_chunk_mgr_t* manager, size_t bytes) {
+    unsigned char* span = keel_chunk_mgr_alloc(manager, bytes).ptr;
+    assert(span);
+    memset(span, 0x51, bytes);
+    return span;
+}
+
+static void churn_arena_worker(void* arg) {
+    (void)arg;
+    enum { epochs = 24, churn_per_epoch = 128, warm_epochs = 3 };
+    const uint64_t idle_live = arena_memory().live_bytes;
+    uint64_t warm_commit = 0, warm_rss = 0;
+    for (unsigned epoch = 0; epoch < epochs; ++epoch) {
+        for (unsigned cycle = 0; cycle < churn_per_epoch; ++cycle) {
+            keel_mem_set_sanitize(false);
+            keel_chunk_mgr_t* arena = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+            keel_island_t* island = keel_island_create(10 * KEEL_CHUNK_SIZE);
+            assert(arena && island);
+            for (unsigned i = 0; i < 12; ++i) touch_arena_span(arena, 60 * 1024);
+            touch_arena_span(arena, 96 * 1024);
+            unsigned char* root = touch_arena_span(island->chunk_mgr, 60 * 1024);
+            for (unsigned i = 1; i < 6; ++i) touch_arena_span(island->chunk_mgr, 60 * 1024);
+            touch_arena_span(island->chunk_mgr, 96 * 1024);
+            keel_island_set_root(island, root);
+            assert(keel_island_freeze(island) == island);
+            if (cycle == 0) {
+                assert(arena_memory().live_bytes == idle_live + 22 * KEEL_CHUNK_SIZE);
+            }
+            keel_chunk_mgr_dispose(arena);
+            assert(((const unsigned char*)keel_island_get_root(island))[60 * 1024 - 1] == 0x51);
+            keel_mem_set_sanitize(true);
+            keel_island_release_frozen(island);
+        }
+        const keel_arena_memory_t sample = arena_memory();
+        assert(sample.live_bytes == idle_live);
+        assert(sample.cached_bytes > 0);
+        assert(sample.quarantine_bytes == 8 * KEEL_CHUNK_SIZE);
+#if defined(__APPLE__) || defined(__linux__)
+        assert(sample.resident_bytes > 0);
+#endif
+        if (epoch < warm_epochs) {
+            if (sample.committed_bytes > warm_commit) warm_commit = sample.committed_bytes;
+            if (sample.resident_bytes > warm_rss) warm_rss = sample.resident_bytes;
+        } else {
+            /* Capacity is deterministic. Allow resident fluctuations from the
+             * OS allocator and page accounting, including arena metadata. */
+            assert(sample.committed_bytes <= warm_commit);
+            assert(sample.resident_bytes <= warm_rss + 4 * 1024 * 1024);
+        }
+    }
+}
+
+static void test_arena_memory_plateau(void) {
+    /* The runtime reads the quarantine environment once per process. */
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(setenv("KEEL_SANITIZE_QUARANTINE", "1", 1) == 0);
+        keel_os_thread_join(start_thread(churn_arena_worker, NULL));
+        _exit(0);
+    }
+    expect_child_exit(child, 0);
+}
 #endif
 static void test_json_string_runs(void) {
     char text[24]; const int64_t address = (int64_t)(uintptr_t)text;
@@ -1170,12 +1434,14 @@ static void test_json_string_runs(void) {
 
 int main(void) {
     static void (*const tests[])(void) = {
+        test_runtime_core_native_layout,
 #if defined(_WIN32)
         test_other_fiber_exit_preserves_cache,
 #else
-        test_chunk_quarantine,
+        test_chunk_quarantine, test_arena_memory_plateau,
 #endif
-        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_exhausted_scopes_leave_domain_capacity,
+        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_budget_ledger_rolls_back_ancestors,
+        test_exhausted_scopes_leave_domain_capacity,
         test_domain_shutdown, test_concurrent_allocator_audit, test_fatal_packet,
         test_fatal_emission, test_private_arena_reuse, test_private_arena_promotion,
         test_private_arena_thread_caches, test_cross_thread_arena_sharing, test_private_retirement_race,
@@ -1184,14 +1450,16 @@ int main(void) {
         test_scoped_string_scalar_helpers, test_scoped_byte_alignment, test_scoped_string_buffers,
         test_os_task_inherited_arena, test_migrating_context,
         test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
-        test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
-        test_deterministic_sim_replay, test_trap_isolation, test_nested_trap_isolation,
+        test_allocation_tracking_environment, test_tracking_only_domain_destroy, test_domain_resource_tracking, test_public_test_domain_frame_binding,
+        test_deterministic_sim_replay, test_decision_log_canonical_hash, test_fuzz_replay_and_bench_percentiles,
+        test_trap_isolation, test_nested_trap_isolation,
         test_err_mgr_scope, test_nested_err_depth_restore,
 #if !defined(_WIN32)
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
-        test_custom_mem_descriptor_reuse, test_modal_islands, test_modal_island_retirement,
+        test_custom_mem_descriptor_reuse, test_foreign_borrow_shard_survives_trap,
+        test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
         test_local_gc_cycles_and_poisoning, test_local_gc_deep_graph, test_local_gc_exact_island_edges,
         test_local_gc_quiescence, test_local_gc_layouts,
     };

@@ -1,0 +1,361 @@
+//! Pure-Kovar 4-level 64-slot bitmap-indexed hierarchical monotonic timer wheel with
+//! $O(1)$ bucket classification, generation-checked anti-ABA cancellation, and cross-level
+//! cascade demotion (KOV-633).
+//!
+//! Level spans (6 bits = 64 buckets per level):
+//! - Level 0: delta `[0, 64)` ticks             (shift 0)
+//! - Level 1: delta `[64, 4096)` ticks          (shift 6)
+//! - Level 2: delta `[4096, 262144)` ticks      (shift 12)
+//! - Level 3: delta `[262144, 16777216)`+ ticks (shift 18, clamped at bucket 63 for far horizon)
+
+package tests.models.rt_sched.timer_wheel
+
+@repr(.u8)
+pub enum TimerOpStatus {
+    Ok,
+    PoolFull,
+    StaleGeneration,
+    NotActive,
+}
+
+@repr(.c)
+pub struct WheelBucketCoord {
+    pub level: u8,
+    pub bucket: u8,
+}
+
+@repr(.c)
+pub struct TimerEntry {
+    pub deadline_tick: u64,
+    pub task_id: u64,
+    pub timer_epoch: u64,
+    pub level: u8,
+    pub bucket: u8,
+    pub active: u8,
+    pub expired: u8,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct TimerHandle {
+    pub slot_index: u32,
+    pub reserved_u32: u32,
+    pub timer_epoch: u64,
+}
+
+@repr(.c)
+pub struct TimerWheel4 {
+    pub current_tick: u64,
+    pub level0_bitmap: u64,
+    pub level1_bitmap: u64,
+    pub level2_bitmap: u64,
+    pub level3_bitmap: u64,
+    pub e0: TimerEntry,
+    pub e1: TimerEntry,
+    pub e2: TimerEntry,
+    pub e3: TimerEntry,
+    pub active_count: u32,
+    pub cascade_count: u32,
+}
+
+@repr(.c)
+pub struct TimerRegisterOutcome {
+    pub wheel: TimerWheel4,
+    pub handle: TimerHandle,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct TimerAdvanceOutcome {
+    pub wheel: TimerWheel4,
+    pub expired_count: u32,
+    pub expired_task_ids: [4]u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn timer_status_code(status: TimerOpStatus) -> u8 {
+    return match status {
+        TimerOpStatus.Ok => builtin.lossy_to[u8](0),
+        TimerOpStatus.PoolFull => builtin.lossy_to[u8](1),
+        TimerOpStatus.StaleGeneration => builtin.lossy_to[u8](2),
+        TimerOpStatus.NotActive => builtin.lossy_to[u8](3),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn empty_timer_entry() -> TimerEntry {
+    return TimerEntry {
+        deadline_tick: builtin.lossy_to[u64](0),
+        task_id: builtin.lossy_to[u64](0),
+        timer_epoch: builtin.lossy_to[u64](1),
+        level: builtin.lossy_to[u8](0),
+        bucket: builtin.lossy_to[u8](0),
+        active: builtin.lossy_to[u8](0),
+        expired: builtin.lossy_to[u8](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_timer_wheel_4(start_tick: u64) -> TimerWheel4 {
+    return TimerWheel4 {
+        current_tick: start_tick,
+        level0_bitmap: builtin.lossy_to[u64](0),
+        level1_bitmap: builtin.lossy_to[u64](0),
+        level2_bitmap: builtin.lossy_to[u64](0),
+        level3_bitmap: builtin.lossy_to[u64](0),
+        e0: empty_timer_entry(),
+        e1: empty_timer_entry(),
+        e2: empty_timer_entry(),
+        e3: empty_timer_entry(),
+        active_count: builtin.lossy_to[u32](0),
+        cascade_count: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_timer_wheel_bucket(now_tick: u64, deadline_tick: u64) -> WheelBucketCoord {
+    if deadline_tick <= now_tick {
+        return WheelBucketCoord { level: builtin.lossy_to[u8](0), bucket: builtin.truncate[u8](now_tick & 63) }
+    }
+    let delta = deadline_tick - now_tick
+    if delta < (builtin.lossy_to[u64](64)) {
+        return WheelBucketCoord { level: builtin.lossy_to[u8](0), bucket: builtin.truncate[u8](deadline_tick & 63) }
+    }
+    if delta < (builtin.lossy_to[u64](4096)) {
+        return WheelBucketCoord {
+            level: builtin.lossy_to[u8](1),
+            bucket: builtin.truncate[u8]((deadline_tick >> 6) & 63),
+        }
+    }
+    if delta < (builtin.lossy_to[u64](262144)) {
+        return WheelBucketCoord {
+            level: builtin.lossy_to[u8](2),
+            bucket: builtin.truncate[u8]((deadline_tick >> 12) & 63),
+        }
+    }
+    let b3 = (deadline_tick >> (builtin.lossy_to[u64](18))) & (builtin.lossy_to[u64](63))
+    return WheelBucketCoord { level: builtin.lossy_to[u8](3), bucket: builtin.truncate[u8](b3) }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn get_entry(w: TimerWheel4, idx: u32) -> TimerEntry {
+    if idx == (builtin.lossy_to[u32](0)) { return w.e0 }
+    if idx == (builtin.lossy_to[u32](1)) { return w.e1 }
+    if idx == (builtin.lossy_to[u32](2)) { return w.e2 }
+    return w.e3
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn set_entry(w: TimerWheel4, idx: u32, e: TimerEntry) -> TimerWheel4 {
+    let mut next = w
+    if idx == (builtin.lossy_to[u32](0)) {
+        next.e0 = e
+    } else if idx == (builtin.lossy_to[u32](1)) {
+        next.e1 = e
+    } else if idx == (builtin.lossy_to[u32](2)) {
+        next.e2 = e
+    } else {
+        next.e3 = e
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn recompute_wheel_bitmaps(w: TimerWheel4) -> TimerWheel4 {
+    let mut next = w
+    let mut b0: u64 = builtin.lossy_to[u64](0)
+    let mut b1: u64 = builtin.lossy_to[u64](0)
+    let mut b2: u64 = builtin.lossy_to[u64](0)
+    let mut b3: u64 = builtin.lossy_to[u64](0)
+    let mut idx: u32 = builtin.lossy_to[u32](0)
+    while idx < (builtin.lossy_to[u32](4)) {
+        let e = get_entry(next, idx)
+        if e.active != (builtin.lossy_to[u8](0)) {
+            let bit: u64 = (builtin.lossy_to[u64](1)) << ((e.bucket & (builtin.lossy_to[u8](63))) as u64)
+            if e.level == (builtin.lossy_to[u8](0)) {
+                b0 = b0 | bit
+            } else if e.level == (builtin.lossy_to[u8](1)) {
+                b1 = b1 | bit
+            } else if e.level == (builtin.lossy_to[u8](2)) {
+                b2 = b2 | bit
+            } else {
+                b3 = b3 | bit
+            }
+        }
+        idx = idx + (builtin.lossy_to[u32](1))
+    }
+    next.level0_bitmap = b0
+    next.level1_bitmap = b1
+    next.level2_bitmap = b2
+    next.level3_bitmap = b3
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn wheel_register_timer(
+    w: TimerWheel4,
+    deadline_tick: u64,
+    task_id: u64,
+) -> TimerRegisterOutcome {
+    let mut idx: u32 = builtin.lossy_to[u32](0)
+    while idx < (builtin.lossy_to[u32](4)) {
+        let mut e = get_entry(w, idx)
+        if e.active == (builtin.lossy_to[u8](0)) {
+            let coord = classify_timer_wheel_bucket(w.current_tick, deadline_tick)
+            e.deadline_tick = deadline_tick
+            e.task_id = task_id
+            e.level = coord.level
+            e.bucket = coord.bucket
+            e.active = builtin.lossy_to[u8](1)
+            e.expired = builtin.lossy_to[u8](0)
+            let handle = TimerHandle {
+                slot_index: idx,
+                reserved_u32: builtin.lossy_to[u32](0),
+                timer_epoch: e.timer_epoch,
+            }
+            let mut next = set_entry(w, idx, e)
+            next.active_count = next.active_count + (builtin.lossy_to[u32](1))
+            next = recompute_wheel_bitmaps(next)
+            return TimerRegisterOutcome {
+                wheel: next,
+                handle: handle,
+                status_code: timer_status_code(TimerOpStatus.Ok),
+            }
+        }
+        idx = idx + (builtin.lossy_to[u32](1))
+    }
+    return TimerRegisterOutcome {
+        wheel: w,
+        handle: TimerHandle {
+            slot_index: builtin.lossy_to[u32](0),
+            reserved_u32: builtin.lossy_to[u32](0),
+            timer_epoch: builtin.lossy_to[u64](0),
+        },
+        status_code: timer_status_code(TimerOpStatus.PoolFull),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn wheel_cancel_timer(w: TimerWheel4, handle: TimerHandle) -> TimerRegisterOutcome {
+    if handle.slot_index >= (builtin.lossy_to[u32](4)) {
+        return TimerRegisterOutcome {
+            wheel: w,
+            handle: handle,
+            status_code: timer_status_code(TimerOpStatus.NotActive),
+        }
+    }
+    let mut e = get_entry(w, handle.slot_index)
+    if e.timer_epoch != handle.timer_epoch {
+        return TimerRegisterOutcome {
+            wheel: w,
+            handle: handle,
+            status_code: timer_status_code(TimerOpStatus.StaleGeneration),
+        }
+    }
+    if e.active == (builtin.lossy_to[u8](0)) {
+        return TimerRegisterOutcome {
+            wheel: w,
+            handle: handle,
+            status_code: timer_status_code(TimerOpStatus.NotActive),
+        }
+    }
+    e.active = builtin.lossy_to[u8](0)
+    e.timer_epoch = e.timer_epoch + (builtin.lossy_to[u64](1))
+    let mut next = set_entry(w, handle.slot_index, e)
+    if next.active_count > (builtin.lossy_to[u32](0)) {
+        next.active_count = next.active_count - (builtin.lossy_to[u32](1))
+    }
+    next = recompute_wheel_bitmaps(next)
+    return TimerRegisterOutcome {
+        wheel: next,
+        handle: handle,
+        status_code: timer_status_code(TimerOpStatus.Ok),
+    }
+}
+
+// Advances monotonic `current_tick` to `now_tick` (monotonic clamp if `now_tick <= current_tick`),
+// expires all active timers with `deadline_tick <= now_tick`, and cascades remaining upper-level
+// timers downward into finer wheel levels as their remaining delta shrinks.
+@pure
+@no_alloc
+@no_suspend
+pub fn wheel_advance_to_tick(w: TimerWheel4, now_tick: u64) -> TimerAdvanceOutcome {
+    return wheel_advance_with_budget(w, now_tick, 4)
+}
+
+// Due timers that cannot be delivered this turn stay armed for the next turn.
+@pure
+@no_alloc
+@no_suspend
+pub fn wheel_advance_with_budget(w: TimerWheel4, now_tick: u64, wake_budget: u32) -> TimerAdvanceOutcome {
+    let target_tick = if now_tick > w.current_tick { now_tick } else { w.current_tick }
+    let mut next = w
+    next.current_tick = target_tick
+
+    let mut expired_count: u32 = builtin.lossy_to[u32](0)
+    let mut wake_count: u32 = builtin.lossy_to[u32](0)
+    let mut expired_task_ids: [4]u64 = [0; 4]
+
+    let mut idx: u32 = builtin.lossy_to[u32](0)
+    while idx < (builtin.lossy_to[u32](4)) {
+        let mut e = get_entry(next, idx)
+        if e.active != (builtin.lossy_to[u8](0)) {
+            let mut duplicate = false
+            let mut prior: u32 = 0
+            while prior < expired_count {
+                if expired_task_ids[builtin.to[i64](prior)] == e.task_id {
+                    duplicate = true
+                }
+                prior = prior + 1
+            }
+            if e.deadline_tick <= target_tick && (duplicate || wake_count < wake_budget) {
+                e.active = builtin.lossy_to[u8](0)
+                e.expired = builtin.lossy_to[u8](1)
+                e.timer_epoch = e.timer_epoch + (builtin.lossy_to[u64](1))
+                expired_task_ids[builtin.to[i64](expired_count)] = e.task_id
+                expired_count = expired_count + (builtin.lossy_to[u32](1))
+                if !duplicate {
+                    wake_count = wake_count + (builtin.lossy_to[u32](1))
+                }
+                if next.active_count > (builtin.lossy_to[u32](0)) {
+                    next.active_count = next.active_count - (builtin.lossy_to[u32](1))
+                }
+            } else {
+                let new_coord = classify_timer_wheel_bucket(target_tick, e.deadline_tick)
+                if new_coord.level < e.level {
+                    next.cascade_count = next.cascade_count + (builtin.lossy_to[u32](1))
+                }
+                e.level = new_coord.level
+                e.bucket = new_coord.bucket
+            }
+            next = set_entry(next, idx, e)
+        }
+        idx = idx + (builtin.lossy_to[u32](1))
+    }
+
+    next = recompute_wheel_bitmaps(next)
+    return TimerAdvanceOutcome {
+        wheel: next,
+        expired_count: expired_count,
+        expired_task_ids: expired_task_ids,
+    }
+}

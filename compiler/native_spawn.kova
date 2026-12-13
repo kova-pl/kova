@@ -6,38 +6,17 @@ import aggregates
 import move_flow
 import hir_frontend
 import kinds
+import native_cleanup
 
 fn task_spawn_owner(st: CompilerState, owner: i64) -> bool {
     if aggregate_kind(st, owner) != 1 || !str_eq(package_name(st, ivec_get(aggregate_entry(st, owner), 0)), "std.task") {
         return false
     }
     let name: String = aggregate_base_name(st, owner)
-    return str_eq(name, "TaskMgr") || str_eq(name, "TaskScope")
+    return name == "TaskMgr" || name == "TaskScope" || name == "LimitMgr"
 }
 
-// Distinguish the callable overload before parsing the argument, so closures
-// see a void return context and legacy arguments keep their i64 context.
-fn spawn_has_one_argument(st: CompilerState) -> bool {
-    if peek_kind(st) == 41 || peek_kind(st) == 0 { return false }
-    let mut depth: i64 = 0
-    let mut look: i64 = 0
-    while peek_kind_at(st, look) != 0 {
-        let kind: i64 = peek_kind_at(st, look)
-        if depth == 0 {
-            if kind == 41 { return true }
-            if kind == 44 { return peek_kind_at(st, look + 1) == 41 }
-        }
-        if kind == 40 || kind == 91 || kind == 123 {
-            depth += 1
-        } else if kind == 41 || kind == 93 || kind == 125 {
-            depth -= 1
-        }
-        look += 1
-    }
-    return false
-}
-
-fn parse_spawn_operand(st: CompilerState, signature: i64) -> String {
+fn parse_spawn_operand(st: CompilerState, signature: i64, permitted: bool) -> String {
     let mut offset: i64 = 0
     if at_kw(st, "move") { offset = 1 }
     let kind: i64 = peek_kind_at(st, offset)
@@ -47,7 +26,7 @@ fn parse_spawn_operand(st: CompilerState, signature: i64) -> String {
     let expected: i64 = read_state_cell(st.expected_expr_ty)
     write_state_cell(st.expected_expr_ty, signature)
     if offset != 0 { advance(st) }
-    let value: String = parse_closure_with_policy(st, true, false)
+    let value: String = parse_closure_with_policy(st, true, false, permitted)
     write_state_cell(st.expected_expr_ty, expected)
     return value
 }
@@ -59,10 +38,53 @@ fn check_spawn_buffer_capture(st: CompilerState, pos: i64, binding: i64, ty: i64
     }
 }
 
-fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, receiver: String, method: i64) -> String {
+// The closure owns independent bindings. Its moves must not disarm the
+// caller's cleanup records. The caller's records are disarmed at commit.
+fn own_spawn_capture(st: CompilerState, binding: i64) {
+    if !type_is_unique(st, var_type(st, binding)) { return }
+    let graph = read_state_cell(st.move_flow)
+    let tracked = ivec_get(graph, 2)
+    let obligations = ivec_get(graph, 8)
+    let pos = ivec_get(st.var_positions, binding)
+    let mut i = 0
+    while i < ivec_len(tracked) {
+        if ivec_get(tracked, i) == pos {
+            ivec_set(obligations, i, FLOW_OWNED_CAPTURE)
+            return
+        }
+        i += 1
+    }
+    let _binding = ivec_push(tracked, pos)
+    let _obligation = ivec_push(obligations, FLOW_OWNED_CAPTURE)
+}
+
+fn spawn_payload_matches(st: CompilerState, owner: i64, ty: i64, has_env: bool) -> bool {
+    let payload = ivec_get(aggregate_arguments(st, owner), 0)
+    if !has_env { return payload == ty }
+    let captures = member_types(st, ty)
+    let count = ivec_len(captures) - 2
+    if count == 1 { return payload == ivec_get(captures, 2) }
+    if aggregate_kind(st, payload) != AGG_TUPLE { return false }
+    let fields = member_types(st, payload)
+    if ivec_len(fields) != count { return false }
+    let mut i = 0
+    while i < count {
+        if ivec_get(fields, i) != ivec_get(captures, i + 2) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, receiver: String, method: i64,
+                    permitted: bool) -> String {
     let flags: i64 = ivec_get(st.fn_flags, method)
     check_decl_access(st, pos, ivec_get(st.fn_positions, method), flags, "method", "call")
-    check_call_effects(st, pos, "spawn", declared_effect_mask(flags))
+    let method_name = if permitted { "spawn_with_permit" } else { "spawn" }
+    check_resolved_call_effects(st, pos, method, method_name, declared_effect_mask(flags), false)
+    if permitted && read_state_cell(st.guard_depth) > 0 {
+        report_error_at(st, pos, "E0845", "match guard cannot commit a spawn permit")
+    }
+    let limited = aggregate_base_name(st, owner) == "LimitMgr"
     let handle: i64 = lookup_member(st, owner, "handle")
     let arg_pos: i64 = cur_pos(st)
     let signature: i64 = function_type(st, pos, ivec_new(), 3, 0)
@@ -70,8 +92,9 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
     write_state_cell(st.inline_mode, 1)
     let saved: i64 = begin_capture(st)
     let manager: String = temporary_value(st, receiver_ty, receiver)
-    let value: String = parse_spawn_operand(st, signature)
+    let value: String = parse_spawn_operand(st, signature, permitted)
     let ty: i64 = get_last_ty(st)
+    check_scoped_borrow_transfer(st, arg_pos, ty, value, true)
     let has_env: bool = aggregate_kind(st, ty) == 17
     let mut actual: i64 = ty
     if has_env { actual = type_component(st, ty, 0) }
@@ -81,7 +104,11 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
     if !crossing {
         report_error_at(st, arg_pos, "E0905", "spawn result must satisfy ModeCrossing")
     }
-    let valid: bool = crossing && require_type(st, arg_pos, signature, actual, "spawn callable")
+    let mut valid: bool = crossing && require_type(st, arg_pos, signature, actual, "spawn callable")
+    if permitted && !spawn_payload_matches(st, owner, ty, has_env) {
+        report_error_at(st, arg_pos, "E0202", "spawn permit payload type must match the callable's captures in order of first use")
+        valid = false
+    }
     if has_env && (modal_package(st, pos) || read_state_cell(st.island_frame) != 0) {
         let captures = member_types(st, ty)
         let mut i = 2
@@ -104,24 +131,33 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
         report_error_at(st, arg_pos, "E0712", "a spawn closure cannot capture an escaping `@view`")
     } else if type_reaches(st, ty, 4, ivec_new()) {
         report_error_at(st, arg_pos, "E0707", "a spawn closure cannot capture a local memory manager")
-    } else if type_is_unique(st, ty) {
+    } else if !permitted && type_is_unique(st, ty) {
         report_error_at(st, arg_pos, "E0714", "a spawn closure cannot transfer an `@unique` resource across failed admission")
     }
-    check_placement_escape(st, arg_pos, placement_depth(st, ty, value), 0)
+    check_placement_origin_escape(st, arg_pos, placement_origin(st, ty, value), 0)
     let _comma: bool = consume_kind(st, 44)
     let _close: bool = expect_kind(st, 41, "`)` after the spawn callable")
     let mut call: String = "(void)"
     if valid {
+        // The callback can perform I/O after admission. Attribute it to the
+        // spawn even though its body runs in a different task.
+        note_indirect_io(st, pos, "spawn callback", value, function_effects(st, actual))
         let scoped: bool = str_eq(aggregate_base_name(st, owner), "TaskScope")
-        let trampoline: String = emit_spawn_trampoline(st, ty, scoped)
-        let env: String = temporary_value(st, 0, "(BOX_ALLOC " + value + ")")
         let receiver_handle: String = "(field " + manager + " handle " + i64_text(handle) + ")"
-        let mut op: String = "SPAWN_CLOSURE"
-        if scoped { op = "SCOPE_SPAWN_CLOSURE" }
-        let spawn: String = "(" + op + " " + receiver_handle + " " + trampoline + " " + env + ")"
-        let status: String = temporary_value(st, 0, "(ifexpr i64 (bin == " + env + " (int 0)) (int 1) " + spawn + ")")
-        emit_stmt(st, "IF", "if", " (bin != " + status + " (int 0)) (block (expr (BOX_FREE " + env + ")))")
-        call = "(call spawn_result " + status + ")"
+        let trampoline: String = emit_spawn_trampoline(st, ty, scoped, permitted)
+        if permitted {
+            flow_move_operand(st, pos, receiver)
+            call = emit_spawn_permit_commit(st, arg_pos, ty, value, receiver_handle, trampoline)
+        } else if limited {
+            call = emit_limit_spawn(st, method, manager, trampoline, value)
+        } else {
+            let env: String = temporary_value(st, 0, "(BOX_ALLOC " + value + ")")
+            let op = if scoped { "SCOPE_SPAWN_CLOSURE" } else { "SPAWN_CLOSURE" }
+            let spawn: String = "(" + op + " " + receiver_handle + " " + trampoline + " " + env + ")"
+            let status: String = temporary_value(st, 0, "(ifexpr i64 (bin == " + env + " (int 0)) (int 1) " + spawn + ")")
+            emit_stmt(st, "IF", "if", " (bin != " + status + " (int 0)) (block (expr (BOX_FREE " + env + ")))")
+            call = "(call spawn_result " + status + ")"
+        }
     }
     let body: String = end_capture(st, saved)
     write_state_cell(st.inline_mode, mode)
@@ -130,9 +166,22 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
     return "(with_expr " + ty_to_kir(st, ret) + " none " + kir_block(body, call) + ")"
 }
 
-fn emit_spawn_trampoline(st: CompilerState, ty: i64, scoped: bool) -> String {
-    let id: i64 = read_state_cell(st.next_closure)
-    write_state_cell(st.next_closure, id + 1)
+fn emit_limit_spawn(st: CompilerState, method: i64, manager: String, trampoline: String, value: String) -> String {
+    let result_ty = fn_ret(st, method)
+    let result_kir = ty_to_kir(st, result_ty)
+    let env = temporary_value(st, 0, "(BOX_ALLOC " + value + ")")
+    let callback = "(FN_ADDR (fnptr:((i64)):(void)) " + trampoline + ")"
+    let spawn = "(call limit_spawn_closure " + manager + " " + callback + " " + env + ")"
+    let result = temporary_value(st, result_ty,
+        "(ifexpr " + result_kir + " (bin == " + env + " (int 0)) (call spawn_result (int 1)) " + spawn + ")")
+    let error_ty = ty_to_kir(st, type_component(st, result_ty, 1))
+    let rejected = "(match_expr bool " + result + " (arm ok:_:void (bool 0)) (arm err:_:" + error_ty + " (bool 1)))"
+    emit_stmt(st, "IF", "if", " " + rejected + " (block (expr (BOX_FREE " + env + ")))")
+    return result
+}
+
+fn emit_spawn_trampoline(st: CompilerState, ty: i64, scoped: bool, permitted: bool) -> String {
+    let id: i64 = next_closure_id(st)
     let mut name: String = "__keel_spawn_trampoline_" + i64_text(id)
     let mut abi: String = " void $raw_env:i64"
     let mut ret: String = ""
@@ -143,8 +192,13 @@ fn emit_spawn_trampoline(st: CompilerState, ty: i64, scoped: bool) -> String {
     }
     let value: String = "(var $env)"
     let kir: String = ty_to_kir(st, ty)
-    let mut body: String = "FN " + name + abi + "\nLET $env " + kir + " (BOX_LOAD " + kir + " (var $raw_env))\n" +
-        "EXPR (BOX_FREE (var $raw_env))\nEXPR "
+    let mut body: String = "FN " + name + abi + "\n" + cgu_helper_annotation(st)
+    if permitted {
+        body = body + spawn_permit_take_env(st, ty, true)
+    } else {
+        body = body + "LET $env " + kir + " (BOX_LOAD " + kir + " (var $raw_env))\nEXPR (BOX_FREE (var $raw_env))\n"
+    }
+    body = body + "EXPR "
     if aggregate_kind(st, ty) == 17 {
         let params: i64 = buf_new()
         let mut i: i64 = 0
@@ -159,4 +213,50 @@ fn emit_spawn_trampoline(st: CompilerState, ty: i64, scoped: bool) -> String {
     }
     let _declaration: i64 = svec_push(st.closure_functions, body + ret + "\nENDFN")
     return name
+}
+
+fn spawn_permit_take_env(st: CompilerState, ty: i64, load: bool) -> String {
+    let mut body = ""
+    if load {
+        let kir = ty_to_kir(st, ty)
+        body = "LET $env " + kir + " (PTR_LOAD " + kir + " (call keel_vthread_spawn_permit_storage (var $raw_env)) (int 0))\n"
+    }
+    return body + "EXPR (BOX_FREE (var $raw_env))\n"
+}
+
+fn spawn_capture_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
+    let owner = pointee_type(st, ty)
+    let mut id = container_method(st, pos, value, owner, "destroy")
+    if id < 0 { id = container_method(st, pos, value, owner, "close") }
+    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != 1 || fn_ret(st, id) != TY_VOID {
+        report_error_at(st, pos, "E0910", "owned spawn capture requires a resource with a `destroy()` or `close()` method returning void")
+        return -1
+    }
+    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(st.fn_positions, id)), owner, 1)
+    return id
+}
+
+fn emit_spawn_permit_commit(st: CompilerState, pos: i64, ty: i64, value: String, handle: String, run: String) -> String {
+    let drop = run + "_drop"
+    let has_env = aggregate_kind(st, ty) == 17
+    let mut body = "FN " + drop + " void $raw_env:i64\n" + cgu_helper_annotation(st) + spawn_permit_take_env(st, ty, has_env)
+    if has_env {
+        let captures = member_types(st, ty)
+        let mut i = 2
+        while i < ivec_len(captures) {
+            let captured = ivec_get(captures, i)
+            if type_is_unique(st, captured) {
+                let index = i64_text(i - 2)
+                let field = "(field (var $env) capture" + index + " " + index + ")"
+                let destructor = spawn_capture_destructor(st, pos, captured, field)
+                if destructor >= 0 { body = body + "EXPR " + container_call(st, destructor, field, "") + "\n" }
+            }
+            i += 1
+        }
+    }
+    let _drop = svec_push(st.closure_functions, body + "ENDFN")
+    let kir = ty_to_kir(st, ty)
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE " + kir + " (call keel_vthread_spawn_permit_storage " + handle + ") (int 0) " + value + ")")
+    let callback = "(FN_ADDR (fnptr:((i64)):(void)) "
+    return "(call keel_vthread_spawn_permit_commit " + handle + " " + callback + run + ") " + callback + drop + "))"
 }

@@ -1,0 +1,130 @@
+//! Opt-in collection resource observation at mutation boundaries.
+
+package std.collections
+
+import std.contracts.sim_caps.{ClockCap}
+
+@repr(.u8)
+pub enum CollectionResourceOp {
+    Grow,
+    Spill,
+    Rehash,
+    Compact,
+    CapacityRejected,
+    BudgetRejected,
+    AllocationRejected,
+    StaleHandleRejected,
+}
+
+pub trait CollectionResourceSink {
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, timestamp_ns: i64, elapsed_ns: i64) -> void
+}
+
+/// The backing limit applies to each growth request, in bytes. The allocator
+/// owns committed and retained byte accounting.
+pub struct CollectionObserver {
+    sink: Option[dyn CollectionResourceSink],
+    backing_limit: u64,
+}
+
+impl CollectionObserver {
+    @no_alloc
+    @no_suspend
+    pub fn new() -> CollectionObserver {
+        return CollectionObserver.disabled()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn with_sink(sink: dyn CollectionResourceSink, backing_limit: u64) -> CollectionObserver {
+        return CollectionObserver { sink: Some(sink), backing_limit: backing_limit }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn disabled() -> CollectionObserver {
+        return CollectionObserver { sink: None, backing_limit: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn enabled(self) -> bool { return self.sink.is_some() }
+
+    @no_alloc
+    @no_suspend
+    pub fn begin(self) -> i64 {
+        if !self.enabled() { return 0 }
+        return ClockCap.live().now_mono_ns()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn permits_backing(self, count: i64, stride: i64) -> bool {
+        if !self.enabled() { return true }
+        if count < 0 || stride <= 0 { return false }
+        return builtin.bitcast[u64](count) <= self.backing_limit / builtin.bitcast[u64](stride)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn permits_elements[T](self, count: i64) -> bool {
+        return self.permits_backing(count, contiguous_stride[T]())
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn complete(self, operation: CollectionResourceOp, started_ns: i64) {
+        if let Some(sink) = self.sink {
+            let now = ClockCap.live().now_mono_ns()
+            let elapsed = if now >= started_ns { now - started_ns } else { 0 }
+            sink.publish(operation, now, elapsed)
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn reject(self, operation: CollectionResourceOp) {
+        if let Some(sink) = self.sink {
+            sink.publish(operation, ClockCap.live().now_mono_ns(), 0)
+        }
+    }
+}
+
+@no_suspend
+fn reserve_observed_storage(buffer: TypedBuffer, needed: i64, stride: i64,
+    observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+    if needed < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+    if !observer.enabled() {
+        if unsafe { keel_typed_buf_reserve(buffer, needed) } == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(void)
+    }
+    let current = unsafe { keel_typed_buf_cap(buffer) }
+    if needed <= current { return Ok(void) }
+    // Match the typed-buffer runtime's geometric growth when testing the backing limit.
+    let zero: usize = 0
+    let native_max = builtin.to[u64](~zero)
+    let byte_max: u64 = if native_max < 9223372036854775807 { native_max } else { 9223372036854775807 }
+    let capacity_max = byte_max / builtin.lossy_to[u64](stride)
+    let old = builtin.lossy_to[u64](current)
+    if builtin.lossy_to[u64](needed) > capacity_max {
+        observer.reject(CollectionResourceOp.CapacityRejected)
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    let predicted = if old <= capacity_max / 2 && needed < current * 2 { current * 2 } else { needed }
+    if !observer.permits_backing(predicted, stride) {
+        observer.reject(CollectionResourceOp.BudgetRejected)
+        return Err(CollectionErrorKind.BudgetExceeded)
+    }
+
+    let started = observer.begin()
+    if unsafe { keel_typed_buf_reserve(buffer, needed) } == 0 {
+        observer.reject(CollectionResourceOp.AllocationRejected)
+        return Err(CollectionErrorKind.AllocationFailed)
+    }
+    observer.complete(CollectionResourceOp.Grow, started)
+    return Ok(void)
+}

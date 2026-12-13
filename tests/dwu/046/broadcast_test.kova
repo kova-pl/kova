@@ -5,8 +5,8 @@ package std.sync.broadcast
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.broadcast.{Broadcast, BroadcastErr}
-import std.sync.{ChannelOf, Completion, Mutex}
-import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
+import std.sync.{Channel, Completion, Mutex}
+import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
 
 @no_suspend
@@ -275,7 +275,7 @@ fn test_timeout_wakeup() -> void {
         Ok(_) => {},
         Err(_) => { require("timeout wakeup send", false) },
     }
-    require("timeout receiver scope join", scope.join() == 0)
+    require("timeout receiver scope join", scope.join().is_ok())
     require("timeout wakeup result", result.get() == 77)
     require("timeout wakeup is prompt", monotonic_now_ns() - started < 500000000)
 }
@@ -308,7 +308,7 @@ fn test_receiver_close_wakes_wait() -> void {
     while channel.waiting_count() < 1 && monotonic_now_ns() < deadline {}
     require("receiver close waiter is parked", channel.waiting_count() == 1)
     receiver.close()
-    require("receiver close scope join", scope.join() == 0)
+    require("receiver close scope join", scope.join().is_ok())
     require("receiver close wakes recv", closed_count.get() == 1)
     require("receiver close unsubscribes", channel.subscriber_count() == 0)
 }
@@ -354,7 +354,7 @@ fn test_receiver_destroy_wakes_wait() -> void {
         Err(_) => { require("receiver destroy task spawn", false) },
     }
 
-    require("receiver destroy scope join", scope.join() == 0)
+    require("receiver destroy scope join", scope.join().is_ok())
     require("destroy wakes receive after owner teardown", closed.get())
 }
 
@@ -406,7 +406,7 @@ fn test_receiver_destroy_with_queued_recv() -> void {
         Err(_) => { require("destroy and receive queue behind the gate", false) },
     }
     gate.unlock()
-    require("queued receive scope join", scope.join() == 0)
+    require("queued receive scope join", scope.join().is_ok())
 }
 
 fn test_overlapping_blocking_receives() -> void {
@@ -442,7 +442,7 @@ fn test_overlapping_blocking_receives() -> void {
         Ok(_) => {},
         Err(_) => { require("overlapping receive send", false) },
     }
-    require("overlapping receive scope join", scope.join() == 0)
+    require("overlapping receive scope join", scope.join().is_ok())
     require("first blocking receive gets the message", result.get() == 17)
     require("receive registration cleared after wake", !receiver.is_waiting())
     match receiver.recv_timeout(0) {
@@ -476,7 +476,7 @@ fn test_sticky_receive_cancellation() -> void {
         Ok(_) => {},
         Err(_) => { require("sticky cancellation task spawn", false) },
     }
-    let _ = scope.join()
+    scope.join() catch { assert(false) }
     require("canceled task can destroy its receiver", channel.subscriber_count() == 0)
 }
 
@@ -512,7 +512,7 @@ fn test_parked_receive_cancellation(timed: bool) -> void {
     let joined = scope.join()
     let hits = unsafe { keel_rt_audit_oom_hits() }
     unsafe { keel_rt_audit_oom_disarm() }
-    require("parked receive scope was canceled", joined == -1)
+    require("parked receive scope was canceled", joined == Err(SpawnErr.ShuttingDown))
     require("receive reacquires without allocating shield scratch", hits == 0)
     require("canceled receive clears its registration", !receiver.is_waiting())
     match receiver.recv_timeout(0) {
@@ -543,9 +543,9 @@ fn test_close_wakes_after_drain() -> void {
     defer channel.destroy()
     let first = channel.subscribe()
     let second = channel.subscribe()
-    let first_values = ChannelOf[i64].create(8)
+    let first_values = Channel[i64].create(8)
     defer first_values.destroy()
-    let second_values = ChannelOf[i64].create(8)
+    let second_values = Channel[i64].create(8)
     defer second_values.destroy()
     let closed_count = Mutex[i64].create(0)
     defer closed_count.destroy()
@@ -614,7 +614,7 @@ fn test_close_wakes_after_drain() -> void {
     while channel.waiting_count() < 2 && monotonic_now_ns() < deadline {}
     require("both receivers drained and parked", channel.waiting_count() == 2)
     channel.close()
-    require("close wake scope join", scope.join() == 0)
+    require("close wake scope join", scope.join().is_ok())
     require("both receivers observed close", closed_count.get() == 2)
 
     let mut first_count = 0
@@ -640,9 +640,9 @@ fn test_concurrent_senders_and_receivers() -> void {
     defer channel.destroy()
     let first = channel.subscribe()
     let second = channel.subscribe()
-    let first_values = ChannelOf[i64].create(256)
+    let first_values = Channel[i64].create(256)
     defer first_values.destroy()
-    let second_values = ChannelOf[i64].create(256)
+    let second_values = Channel[i64].create(256)
     defer second_values.destroy()
     let errors = Mutex[i64].create(0)
     defer errors.destroy()
@@ -717,7 +717,7 @@ fn test_concurrent_senders_and_receivers() -> void {
         Err(_) => { require("concurrent second receiver spawn", false) },
     }
 
-    require("concurrent scope join", scope.join() == 0)
+    require("concurrent scope join", scope.join().is_ok())
     require("concurrent operations have no errors", errors.get() == 0)
 
     let first_seen = Vec[i64].with_capacity(200)

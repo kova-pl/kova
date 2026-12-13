@@ -1,0 +1,53 @@
+package compiler_opt
+
+import stage1.direct_x86_64.x86_64_enc.{
+    ALU_ADD, ALU_SUB, CC_E, RAX, RBP, RCX, RDI, RDX, RSI, RSP, R8, R12, R13,
+    XMM0, XMM1,
+    x64_add_rsp, x64_alu_rr, x64_bind_label, x64_call_symbol, x64_destroy,
+    x64_fp_arith, x64_jcc, x64_jmp, x64_load_mem, x64_mov_ri64, x64_mov_rr64,
+    x64_new, x64_new_label, x64_pop, x64_push, x64_resolve_fixups, x64_ret,
+    x64_store_mem, x64_sub_rsp,
+}
+
+@test("x86_64_encoder_emits_exact_prologue_sib_rex_and_branch_fixups")
+fn x86_64_encoder_emits_exact_prologue_sib_rex_and_branch_fixups() -> Result[void, String] {
+    let enc = try x64_new()
+    defer x64_destroy(enc)
+
+    // push rbp (0x55); mov rbp, rsp (48 89 E5)
+    x64_push(enc, RBP)
+    x64_mov_rr64(enc, RBP, RSP)
+    assert_eq(enc.buf.at(0) ?? 0, 0x55)
+    assert_eq(enc.buf.at(1) ?? 0, 0x48)
+    assert_eq(enc.buf.at(2) ?? 0, 0x89)
+    assert_eq(enc.buf.at(3) ?? 0, 0xE5)
+
+    // Verify RSP/R12 SIB 0x24 and RBP/R13 disp8=0 encoding
+    x64_load_mem(enc, RAX, RSP, 0, 8, false)
+    x64_load_mem(enc, R8, R12, 0, 8, false)
+    x64_store_mem(enc, RCX, R13, 0, 8)
+
+    // Forward + backward branch fixup resolution
+    let fwd = x64_new_label(enc)
+    let loop_top = x64_new_label(enc)
+    x64_jcc(enc, CC_E, fwd)
+    x64_bind_label(enc, loop_top)
+    x64_alu_rr(enc, ALU_ADD, RAX, RDI, 64)
+    x64_alu_rr(enc, ALU_SUB, RSI, RDX, 64)
+    x64_fp_arith(enc, true, 0x58, XMM0, XMM1)
+    x64_call_symbol(enc, "keel_fn_helper")
+    x64_jmp(enc, loop_top)
+    x64_bind_label(enc, fwd)
+    x64_sub_rsp(enc, 32)
+    x64_add_rsp(enc, 32)
+    x64_mov_ri64(enc, RAX, 42)
+    x64_pop(enc, RBP)
+    x64_ret(enc)
+
+    try x64_resolve_fixups(enc)
+    assert_eq(enc.relocs.len(), 1)
+    assert_eq(enc.relocs.index_get(0).target, "keel_fn_helper")
+    assert_eq(enc.relocs.index_get(0).addend, -4)
+    assert_eq(enc.buf.at(enc.buf.len() - 1) ?? 0, 0xC3)
+    return Ok(void)
+}

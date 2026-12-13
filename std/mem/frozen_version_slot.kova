@@ -1,0 +1,409 @@
+//! KOV-405 (Memory M4): Production `FrozenVersionSlot[T]`, per-operation `FrozenLease[T]`,
+//! retired-generation budget backpressure, and decoupled heap-stable control block lifecycle.
+
+package std.mem
+
+import core.atomic.{atomic_cmpxchg_u64_raw, atomic_load_u64, atomic_store_u64}
+import std.internal.task.{is_cancelled}
+import std.mem.{FrozenIsland, SharedBuffer, __alloc_state, __free_state}
+
+// Control words 2 and 11 are the publisher gate and metadata lock, respectively.
+const FVS_PUBLISH_GATE: i64 = 16
+const FVS_METADATA_LOCK: i64 = 88
+
+pub enum VersionSlotErr {
+    SlotClosed,
+    AlreadyClosed,
+    ConcurrentPublishRejected,
+    BudgetBackpressure,
+    InvalidCandidateBytes,
+    OutOfMemory,
+    Cancelled,
+}
+
+/// Values stored in a version slot must support an independent reader reference
+/// and release of the slot's owned reference. Plain values return a copy.
+pub trait VersionSlotValue {
+    pub fn retain_version(self) -> Self
+    pub fn release_version(move self) -> void
+}
+
+impl VersionSlotValue for i64 {
+    pub fn retain_version(self) -> i64 { return self }
+    pub fn release_version(move self) -> void {}
+}
+
+impl[T] VersionSlotValue for SharedBuffer[T] {
+    pub fn retain_version(self) -> SharedBuffer[T] { return self.retain() }
+    pub fn release_version(move self) -> void { let _ = (move self).release() }
+}
+
+impl[T] VersionSlotValue for FrozenIsland[T] {
+    pub fn retain_version(self) -> FrozenIsland[T] { return self.retain() }
+    pub fn release_version(move self) -> void { self.destroy() }
+}
+
+/// The sole owner. Call retain before handing slot access to another task.
+@unique
+pub struct FrozenVersionSlot[T] {
+    pub slot_id: u32,
+    handle: FrozenVersionSlotRef[T],
+}
+
+/// A counted slot handle that remains valid after the owner closes the slot.
+@unique
+pub struct FrozenVersionSlotRef[T] {
+    pub slot_id: u32,
+    ctrl_addr: i64,
+}
+
+@unique
+pub struct FrozenLease[T] {
+    pub slot_id: u32,
+    pub epoch: u64,
+    ctrl_addr: i64,
+    box_addr: i64,
+}
+
+@no_suspend
+fn __fvs_lock(ctrl: i64) -> void {
+    let lock = builtin.lossy_to[usize](ctrl + FVS_METADATA_LOCK)
+    while !atomic_cmpxchg_u64_raw(lock, 0, 1, 0) {
+        while atomic_load_u64(lock, .Relaxed) != 0 {}
+    }
+}
+
+@no_suspend
+fn __fvs_unlock(ctrl: i64) -> void {
+    atomic_store_u64(builtin.lossy_to[usize](ctrl + FVS_METADATA_LOCK), 0, .Release)
+}
+
+// Word 0 counts the unique owner, retained handles, and leases. Every operation
+// borrows one of those holders, so even a publisher waiting for the metadata
+// lock stays pinned after owner release. The acquire/release lock serializes
+// holder changes; only the last holder can detach and free the control block.
+// Called with the metadata lock held when a handle or lease is released.
+fn __fvs_release_holder(ctrl: i64) -> bool {
+    let holders = unsafe { ptr_load[i64](ctrl, 0) }
+    unsafe { ptr_store[i64](ctrl, 0, holders - 1) }
+    __fvs_unlock(ctrl)
+    if holders == 1 {
+        __free_state(ctrl)
+        return true
+    }
+    return false
+}
+
+@no_suspend
+fn __fvs_finish_publish(ctrl: i64, gate: usize) -> void {
+    // Clear the gate before the last metadata unlock: no deferred control-block
+    // access may remain once another holder can run its release path.
+    atomic_store_u64(gate, 0, .Release)
+    __fvs_unlock(ctrl)
+}
+
+// The box address is also the identity of a live generation. Reserve padding
+// so even an over-aligned payload can be read while its lease pins the box.
+fn __fvs_alloc_box[T]() -> i64 {
+    let size = if sizeof[T]() > 0 { sizeof[T]() } else { 1 }
+    return __alloc_state(size + alignof[T]() - 1)
+}
+
+fn __fvs_value_addr[T](box: i64) -> i64 {
+    let align = alignof[T]()
+    return (box + align - 1) & (-align)
+}
+
+fn __fvs_drop_box[T: VersionSlotValue](box: i64) -> void {
+    if box == 0 { return }
+    let pointer = unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](__fvs_value_addr[T](box))) }
+    let value = unsafe { *pointer }
+    (move value).release_version()
+    __free_state(box)
+}
+
+// With the metadata lock held, mark the slot closed and detach any unpinned
+// current generation. A pinned generation stays addressable until lease release.
+fn __fvs_close(ctrl: i64) -> i64 {
+    unsafe { ptr_store[i64](ctrl, 1, 1) }
+    if unsafe { ptr_load[i64](ctrl, 4) } != 0 { return 0 }
+    let box = unsafe { ptr_load[i64](ctrl, 9) }
+    unsafe {
+        ptr_store[i64](ctrl, 5, 0)
+        ptr_store[i64](ctrl, 9, 0)
+    }
+    return box
+}
+
+impl[T: VersionSlotValue] FrozenVersionSlot[T] {
+    /// Consumes the initial value, including if construction fails.
+    pub fn new(budget_limit_bytes: i64, move initial: T, initial_bytes: i64) -> Result[FrozenVersionSlot[T], VersionSlotErr] {
+        return FrozenVersionSlot[T].with_id(0, budget_limit_bytes, move initial, initial_bytes)
+    }
+
+    @doc(hidden)
+    pub fn create(slot_id: u32, budget_limit_bytes: i64, move initial: T, initial_bytes: i64) -> Result[FrozenVersionSlot[T], VersionSlotErr] { return FrozenVersionSlot[T].with_id(slot_id, budget_limit_bytes, move initial, initial_bytes) }
+
+    pub fn with_id(slot_id: u32, budget_limit_bytes: i64, move initial: T, initial_bytes: i64) -> Result[FrozenVersionSlot[T], VersionSlotErr] {
+        if initial_bytes < 0 || budget_limit_bytes < initial_bytes {
+            (move initial).release_version()
+            return Err(VersionSlotErr.BudgetBackpressure)
+        }
+        let ctrl = __alloc_state(FVS_METADATA_LOCK + 8)
+        if ctrl == 0 {
+            (move initial).release_version()
+            return Err(VersionSlotErr.OutOfMemory)
+        }
+        let box0 = __fvs_alloc_box[T]()
+        if box0 == 0 {
+            __free_state(ctrl)
+            (move initial).release_version()
+            return Err(VersionSlotErr.OutOfMemory)
+        }
+        let pointer = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](__fvs_value_addr[T](box0))) }
+        unsafe {
+            *pointer = move initial
+            ptr_store[i64](ctrl, 0, 1)
+            ptr_store[i64](ctrl, 1, 0)
+            ptr_store[i64](ctrl, 3, 1)
+            ptr_store[i64](ctrl, 4, 0)
+            ptr_store[i64](ctrl, 5, initial_bytes)
+            ptr_store[i64](ctrl, 6, 0)
+            ptr_store[i64](ctrl, 7, 0)
+            ptr_store[i64](ctrl, 8, budget_limit_bytes)
+            ptr_store[i64](ctrl, 9, box0)
+            ptr_store[i64](ctrl, 10, 0)
+        }
+        atomic_store_u64(builtin.lossy_to[usize](ctrl + FVS_PUBLISH_GATE), 0, .Relaxed)
+        atomic_store_u64(builtin.lossy_to[usize](ctrl + FVS_METADATA_LOCK), 0, .Relaxed)
+        return Ok(FrozenVersionSlot[T] {
+            slot_id: slot_id,
+            handle: FrozenVersionSlotRef[T] { slot_id: slot_id, ctrl_addr: ctrl },
+        })
+    }
+
+    @must_use("retained slot handle must be explicitly released")
+    pub fn retain(self) -> FrozenVersionSlotRef[T] {
+        let ctrl = self.handle.ctrl_addr
+        __fvs_lock(ctrl)
+        let holders = unsafe { ptr_load[i64](ctrl, 0) }
+        unsafe { ptr_store[i64](ctrl, 0, holders + 1) }
+        __fvs_unlock(ctrl)
+        return FrozenVersionSlotRef[T] { slot_id: self.slot_id, ctrl_addr: ctrl }
+    }
+
+    @must_use("FrozenLease must be explicitly used and released")
+    pub fn acquire_lease(self) -> Result[FrozenLease[T], VersionSlotErr] {
+        return self.handle.acquire_lease()
+    }
+
+    @must_use("publish result must be checked for budget backpressure or closed slot")
+    pub fn publish(self, move candidate: T, candidate_bytes: i64) -> Result[u64, VersionSlotErr] {
+        return self.handle.publish(move candidate, candidate_bytes)
+    }
+
+    pub fn active_budget_bytes(self) -> i64 {
+        return self.handle.active_budget_bytes()
+    }
+
+    pub fn close(self) -> Result[void, VersionSlotErr] {
+        let ctrl = self.handle.ctrl_addr
+        __fvs_lock(ctrl)
+        if unsafe { ptr_load[i64](ctrl, 1) } != 0 {
+            __fvs_unlock(ctrl)
+            return Err(VersionSlotErr.AlreadyClosed)
+        }
+        let box = __fvs_close(ctrl)
+        __fvs_unlock(ctrl)
+        __fvs_drop_box[T](box)
+        return Ok(void)
+    }
+
+    pub fn release_slot_owner(move self) -> void {
+        (move self).destroy()
+    }
+
+    pub fn destroy(move self) -> void {
+        let FrozenVersionSlot { slot_id: _sid, handle: move handle } = move self
+        let _ = (move handle).release_handle(true)
+    }
+}
+
+impl[T: VersionSlotValue] FrozenVersionSlotRef[T] {
+    @must_use("FrozenLease must be explicitly used and released")
+    pub fn acquire_lease(self) -> Result[FrozenLease[T], VersionSlotErr] {
+        let ctrl = self.ctrl_addr
+        __fvs_lock(ctrl)
+        defer __fvs_unlock(ctrl)
+        if unsafe { ptr_load[i64](ctrl, 1) } != 0 {
+            return Err(VersionSlotErr.SlotClosed)
+        }
+        let holders = unsafe { ptr_load[i64](ctrl, 0) }
+        let cur_leases = unsafe { ptr_load[i64](ctrl, 4) }
+        let epoch = unsafe { ptr_load[i64](ctrl, 3) }
+        let cur_box = unsafe { ptr_load[i64](ctrl, 9) }
+        unsafe {
+            ptr_store[i64](ctrl, 0, holders + 1)
+            ptr_store[i64](ctrl, 4, cur_leases + 1)
+        }
+        return Ok(FrozenLease[T] {
+            slot_id: self.slot_id,
+            epoch: builtin.lossy_to[u64](epoch),
+            ctrl_addr: ctrl,
+            box_addr: cur_box,
+        })
+    }
+
+    // Called with the publisher gate and metadata lock held.
+    fn prepare_box(self, candidate_bytes: i64) -> Result[i64, VersionSlotErr] {
+        let ctrl = self.ctrl_addr
+        if unsafe { ptr_load[i64](ctrl, 1) } != 0 {
+            return Err(VersionSlotErr.SlotClosed)
+        }
+        if is_cancelled() { return Err(VersionSlotErr.Cancelled) }
+
+        let cur_leases = unsafe { ptr_load[i64](ctrl, 4) }
+        let cur_bytes = unsafe { ptr_load[i64](ctrl, 5) }
+        let ret_leases = unsafe { ptr_load[i64](ctrl, 6) }
+        let ret_bytes = unsafe { ptr_load[i64](ctrl, 7) }
+        let budget = unsafe { ptr_load[i64](ctrl, 8) }
+
+        let retained_old_bytes = if cur_leases > 0 { cur_bytes } else { 0 }
+        let live_ret_bytes = if ret_leases > 0 { ret_bytes } else { 0 }
+        if (ret_leases > 0 && cur_leases > 0) || candidate_bytes > budget - retained_old_bytes - live_ret_bytes {
+            return Err(VersionSlotErr.BudgetBackpressure)
+        }
+
+        let box = __fvs_alloc_box[T]()
+        if box == 0 { return Err(VersionSlotErr.OutOfMemory) }
+        return Ok(box)
+    }
+
+    /// Consumes the candidate on success and on every rejection.
+    @must_use("publish result must be checked for budget backpressure or closed slot")
+    pub fn publish(self, move candidate: T, candidate_bytes: i64) -> Result[u64, VersionSlotErr] {
+        if candidate_bytes < 0 {
+            (move candidate).release_version()
+            return Err(VersionSlotErr.InvalidCandidateBytes)
+        }
+        let ctrl = self.ctrl_addr
+        let gate = builtin.lossy_to[usize](ctrl + FVS_PUBLISH_GATE)
+        if !atomic_cmpxchg_u64_raw(gate, 0, 1, 0) {
+            __fvs_lock(ctrl)
+            let closed = unsafe { ptr_load[i64](ctrl, 1) } != 0
+            __fvs_unlock(ctrl)
+            (move candidate).release_version()
+            if closed { return Err(VersionSlotErr.SlotClosed) }
+            return Err(VersionSlotErr.ConcurrentPublishRejected)
+        }
+        __fvs_lock(ctrl)
+        let new_box = self.prepare_box(candidate_bytes) catch error {
+            __fvs_finish_publish(ctrl, gate)
+            (move candidate).release_version()
+            return Err(error)
+        }
+        if is_cancelled() {
+            __fvs_finish_publish(ctrl, gate)
+            __free_state(new_box)
+            (move candidate).release_version()
+            return Err(VersionSlotErr.Cancelled)
+        }
+        let pointer = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](__fvs_value_addr[T](new_box))) }
+        unsafe { *pointer = move candidate }
+
+        let cur_leases = unsafe { ptr_load[i64](ctrl, 4) }
+        let cur_bytes = unsafe { ptr_load[i64](ctrl, 5) }
+        let old_box = unsafe { ptr_load[i64](ctrl, 9) }
+        let next_epoch = unsafe { ptr_load[i64](ctrl, 3) } + 1
+        unsafe {
+            if cur_leases > 0 {
+                ptr_store[i64](ctrl, 6, cur_leases)
+                ptr_store[i64](ctrl, 7, cur_bytes)
+                ptr_store[i64](ctrl, 10, old_box)
+            }
+            ptr_store[i64](ctrl, 3, next_epoch)
+            ptr_store[i64](ctrl, 4, 0)
+            ptr_store[i64](ctrl, 5, candidate_bytes)
+            ptr_store[i64](ctrl, 9, new_box)
+        }
+        __fvs_finish_publish(ctrl, gate)
+        if cur_leases == 0 { __fvs_drop_box[T](old_box) }
+        return Ok(builtin.lossy_to[u64](next_epoch))
+    }
+
+    pub fn active_budget_bytes(self) -> i64 {
+        let ctrl = self.ctrl_addr
+        __fvs_lock(ctrl)
+        defer __fvs_unlock(ctrl)
+        let cur_b = if unsafe { ptr_load[i64](ctrl, 1) } != 0 && unsafe { ptr_load[i64](ctrl, 4) } == 0 {
+            0
+        } else {
+            unsafe { ptr_load[i64](ctrl, 5) }
+        }
+        let ret_b = if unsafe { ptr_load[i64](ctrl, 6) } > 0 { unsafe { ptr_load[i64](ctrl, 7) } } else { 0 }
+        return cur_b + ret_b
+    }
+
+    pub fn destroy(move self) -> void {
+        let _ = (move self).release()
+    }
+
+    /// Release this handle and report whether it reclaimed the slot.
+    pub fn release(move self) -> bool {
+        return (move self).release_handle(false)
+    }
+
+    fn release_handle(move self, close_slot: bool) -> bool {
+        let FrozenVersionSlotRef { slot_id: _sid, ctrl_addr: ctrl } = move self
+        __fvs_lock(ctrl)
+        let box = if close_slot { __fvs_close(ctrl) } else { 0 }
+        let reclaimed = __fvs_release_holder(ctrl)
+        __fvs_drop_box[T](box)
+        return reclaimed
+    }
+}
+
+impl[T: VersionSlotValue] FrozenLease[T] {
+    /// Each call returns a reference owned by the caller.
+    pub fn get(self) -> T {
+        let pointer = unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](__fvs_value_addr[T](self.box_addr))) }
+        return unsafe { (*pointer).retain_version() }
+    }
+
+    pub fn destroy(move self) -> void {
+        (move self).release()
+    }
+
+    pub fn release(move self) -> void {
+        let FrozenLease {
+            slot_id: _sid,
+            epoch: epoch,
+            ctrl_addr: ctrl,
+            box_addr: box_addr,
+        } = move self
+        __fvs_lock(ctrl)
+        let mut detached_box: i64 = 0
+        let cur_box = unsafe { ptr_load[i64](ctrl, 9) }
+        if box_addr == cur_box && builtin.lossy_to[i64](epoch) == unsafe { ptr_load[i64](ctrl, 3) } {
+            let next_cur = unsafe { ptr_load[i64](ctrl, 4) } - 1
+            unsafe { ptr_store[i64](ctrl, 4, next_cur) }
+            if next_cur == 0 && unsafe { ptr_load[i64](ctrl, 1) } != 0 {
+                detached_box = __fvs_close(ctrl)
+            }
+        } else {
+            let next_ret = unsafe { ptr_load[i64](ctrl, 6) } - 1
+            if next_ret == 0 {
+                detached_box = unsafe { ptr_load[i64](ctrl, 10) }
+                unsafe {
+                    ptr_store[i64](ctrl, 6, 0)
+                    ptr_store[i64](ctrl, 7, 0)
+                    ptr_store[i64](ctrl, 10, 0)
+                }
+            } else {
+                unsafe { ptr_store[i64](ctrl, 6, next_ret) }
+            }
+        }
+        let _ = __fvs_release_holder(ctrl)
+        __fvs_drop_box[T](detached_box)
+    }
+}

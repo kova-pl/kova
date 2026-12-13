@@ -1,0 +1,339 @@
+// Opaque handles for compiler-lowered channel and synchronization operations.
+package rt.sync.resource_abi
+
+import rt.atomic.{atomic_exchange_u64, atomic_store_u64}
+import rt.sync.obs.{sync_comutex_event}
+
+const INIT_FAILED: i32 = 6
+const WAIT_OK: i32 = 1
+const SHARE_CHANNEL: i64 = 1
+const SHARE_MUTEX: i64 = 2
+const SHARE_SEMAPHORE: i64 = 3
+const SHARE_COMPLETION: i64 = 4
+const MAX_SIZE: usize = 18446744073709551615
+const MAX_SEQUENCE: i64 = 9223372036854775807
+
+@repr(.c)
+struct Share {
+    next: usize,
+    handle: i64,
+    kind: i64,
+    token: i64,
+}
+
+@repr(.c)
+struct SendPermit {
+    channel: i64,
+    box: usize,
+    storage: usize,
+    size: usize,
+    word: i64,
+}
+
+extern "C" fn malloc(bytes: usize) -> usize
+extern "C" fn calloc(count: usize, bytes: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn memcpy(dest: usize, source: usize, bytes: usize) -> usize
+extern "C" fn kova_sync_share_storage() -> usize
+extern "C" fn kova_sync_malloc_alignment() -> usize
+extern "C" fn keel_task_ambient_cancel() -> usize
+extern "C" fn keel_mpmc_chan_create(capacity: usize) -> i64
+extern "C" fn keel_mpmc_chan_create_with_permits(capacity: usize) -> i64
+extern "C" fn keel_mpmc_chan_close(channel: i64)
+extern "C" fn keel_mpmc_chan_destroy(channel: i64)
+extern "C" fn keel_mpmc_chan_send_wait(channel: i64, value: i64, cancel: usize, deadline: i64) -> i32
+extern "C" fn keel_mpmc_chan_recv_wait(channel: i64, slot: i64, cancel: usize, deadline: i64) -> i32
+extern "C" fn keel_mpmc_chan_try_recv(channel: i64, slot: i64) -> bool
+extern "C" fn keel_mpmc_chan_reserve_wait(channel: i64, cancel: usize, deadline: i64) -> i32
+extern "C" fn keel_mpmc_chan_finish_permit(channel: i64, send: bool, value: i64)
+extern "C" fn keel_comutex_init(mutex: usize)
+extern "C" fn keel_comutex_lock(mutex: i64, cancel: usize, deadline: i64) -> i32
+extern "C" fn keel_comutex_unlock(mutex: i64)
+extern "C" fn keel_semaphore_init(semaphore: usize, permits: i64)
+extern "C" fn keel_semaphore_acquire_wait(semaphore: i64, cancel: usize, deadline: i64) -> i32
+extern "C" fn keel_semaphore_release(semaphore: i64)
+extern "C" fn keel_completion_init(completion: usize)
+extern "C" fn keel_completion_complete(completion: i64)
+extern "C" fn keel_completion_wait(completion: i64, cancel: usize, deadline: i64) -> i32
+
+fn resource_read[T](address: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](address) }
+}
+
+fn resource_write[T](address: usize, value: T) {
+    unsafe {
+        let slot = ptr.from_addr[*mut T](address)
+        *slot = value
+    }
+}
+
+fn share_lock() -> usize {
+    let gate = unsafe { kova_sync_share_storage() }
+    while atomic_exchange_u64(gate, 1) != 0 {}
+    return gate
+}
+
+fn share_unlock(gate: usize) { atomic_store_u64(gate, 0, .Release) }
+
+@export("keel_sync_export_handle")
+fn export_handle(handle: i64, kind: i64) -> i64 {
+    if handle == 0 { return 0 }
+    let candidate = unsafe { malloc(sizeof[Share]() as usize) }
+    let gate = share_lock()
+    let first = resource_read[usize](gate + 8)
+    let mut cursor = first
+    while cursor != 0 {
+        let share = resource_read[Share](cursor)
+        if share.handle == handle && share.kind == kind {
+            share_unlock(gate)
+            unsafe { free(candidate) }
+            return share.token
+        }
+        cursor = share.next
+    }
+    let sequence = resource_read[i64](gate + 16)
+    if candidate == 0 || sequence == MAX_SEQUENCE {
+        share_unlock(gate)
+        unsafe { free(candidate) }
+        return 0
+    }
+    let token = sequence + 1
+    resource_write[i64](gate + 16, token)
+    resource_write[Share](candidate, Share { next: first, handle: handle, kind: kind, token: token })
+    resource_write[usize](gate + 8, candidate)
+    share_unlock(gate)
+    return token
+}
+
+@export("keel_sync_import_handle")
+fn import_handle(token: i64, kind: i64) -> i64 {
+    let gate = share_lock()
+    let mut cursor = resource_read[usize](gate + 8)
+    while cursor != 0 {
+        let share = resource_read[Share](cursor)
+        if share.token == token && share.kind == kind {
+            share_unlock(gate)
+            return share.handle
+        }
+        cursor = share.next
+    }
+    share_unlock(gate)
+    return 0
+}
+
+fn unshare_handle(handle: i64, kind: i64) {
+    let gate = share_lock()
+    let mut link = gate + 8
+    let mut cursor = resource_read[usize](link)
+    while cursor != 0 {
+        let share = resource_read[Share](cursor)
+        if share.handle == handle && share.kind == kind {
+            resource_write[usize](link, share.next)
+            break
+        }
+        link = cursor
+        cursor = share.next
+    }
+    share_unlock(gate)
+    unsafe { free(cursor) }
+}
+
+@export("keel_vthread_chan_create")
+fn chan_create(capacity: i64) -> i64 {
+    return if capacity < 0 { 0 } else { unsafe { keel_mpmc_chan_create(builtin.lossy_to[usize](capacity)) } }
+}
+
+@export("keel_vthread_chan_close")
+fn chan_close(channel: i64) { if channel != 0 { unsafe { keel_mpmc_chan_close(channel) } } }
+
+@export("keel_vthread_chan_destroy")
+fn chan_destroy(channel: i64) { unsafe { keel_mpmc_chan_destroy(channel) } }
+
+@export("keel_vthread_chan_send")
+fn chan_send(channel: i64, value: i64) -> i64 {
+    if channel == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_mpmc_chan_send_wait(channel, value, 0, 0) } as i64
+}
+
+@export("keel_vthread_chan_recv")
+fn chan_recv(channel: i64, slot: i64) -> i64 {
+    if channel == 0 || slot == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_mpmc_chan_recv_wait(channel, slot, 0, 0) } as i64
+}
+
+@export("keel_vthread_chan_try_recv")
+fn chan_try_recv(channel: i64, slot: i64) -> i64 {
+    if channel == 0 || slot == 0 { return 0 }
+    return if unsafe { keel_mpmc_chan_try_recv(channel, slot) } { 1 } else { 0 }
+}
+
+@export("keel_vthread_slot_create")
+fn slot_create() -> i64 { return builtin.lossy_to[i64](unsafe { calloc(1, sizeof[i64]() as usize) }) }
+
+@export("keel_vthread_slot_value")
+fn slot_value(slot: i64) -> i64 { return resource_read[i64](builtin.lossy_to[usize](slot)) }
+
+@export("keel_vthread_slot_destroy")
+fn slot_destroy(slot: i64) { unsafe { free(builtin.lossy_to[usize](slot)) } }
+
+@export("keel_sync_chan_create_with_permits")
+fn chan_create_permit(capacity: i64) -> i64 {
+    if capacity < 0 { return 0 }
+    return unsafe { keel_mpmc_chan_create_with_permits(builtin.lossy_to[usize](capacity)) }
+}
+
+@export("keel_sync_chan_reserve")
+fn chan_reserve(channel: i64, deadline: i64, size: i64, alignment: i64, out: i64) -> i64 {
+    if channel == 0 || out == 0 || size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 {
+        return INIT_FAILED as i64
+    }
+    let bytes = builtin.lossy_to[usize](size)
+    let align = builtin.lossy_to[usize](alignment)
+    let header = sizeof[SendPermit]() as usize
+    let mask = align - 1
+    let mut extra: usize = 0
+    if align > unsafe { kova_sync_malloc_alignment() } {
+        if bytes > MAX_SIZE - header - mask { return INIT_FAILED as i64 }
+        extra = bytes + mask
+    }
+    let permit = unsafe { calloc(1, header + extra) }
+    if permit == 0 { return INIT_FAILED as i64 }
+    let mut box: usize = 0
+    if size > 8 {
+        box = unsafe { malloc(bytes) }
+        if box == 0 {
+            unsafe { free(permit) }
+            return INIT_FAILED as i64
+        }
+    }
+    // The ring owns a malloc-compatible box after commit. Until then, an
+    // over-aligned payload lives inside the permit's tail.
+    let storage: usize = if extra != 0 { ((permit + header) + mask) & ~mask }
+        else if box != 0 { box } else { permit + 32 }
+    resource_write[SendPermit](permit, SendPermit { channel: channel, box: box, storage: storage,
+        size: bytes, word: 0 })
+    let status = unsafe { keel_mpmc_chan_reserve_wait(channel, keel_task_ambient_cancel(), deadline) }
+    if status == WAIT_OK { resource_write[i64](builtin.lossy_to[usize](out), builtin.lossy_to[i64](permit)) }
+    else { unsafe { free(box); free(permit) } }
+    return status as i64
+}
+
+@export("keel_sync_permit_storage")
+fn permit_storage(handle: i64) -> i64 {
+    return builtin.lossy_to[i64](resource_read[SendPermit](builtin.lossy_to[usize](handle)).storage)
+}
+
+@export("keel_sync_permit_send")
+fn permit_send(handle: i64) {
+    let address = builtin.lossy_to[usize](handle)
+    let permit = resource_read[SendPermit](address)
+    let slot = if permit.box == 0 { address + 32 } else { permit.box }
+    unsafe {
+        if slot != permit.storage { memcpy(slot, permit.storage, permit.size) }
+        let value = if permit.box == 0 { resource_read[i64](slot) } else { builtin.lossy_to[i64](permit.box) }
+        keel_mpmc_chan_finish_permit(permit.channel, true, value)
+        free(address)
+    }
+}
+
+@export("keel_sync_permit_abort")
+fn permit_abort(handle: i64) {
+    let address = builtin.lossy_to[usize](handle)
+    let permit = resource_read[SendPermit](address)
+    unsafe {
+        keel_mpmc_chan_finish_permit(permit.channel, false, 0)
+        free(permit.box)
+        free(address)
+    }
+}
+
+@export("keel_sync_chan_send")
+fn sync_chan_send(channel: i64, value: i64) -> i64 {
+    if channel == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_mpmc_chan_send_wait(channel, value, keel_task_ambient_cancel(), 0) } as i64
+}
+
+@export("keel_sync_chan_recv")
+fn sync_chan_recv(channel: i64, slot: i64) -> i64 {
+    if channel == 0 || slot == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_mpmc_chan_recv_wait(channel, slot, keel_task_ambient_cancel(), 0) } as i64
+}
+
+@export("keel_sync_chan_destroy")
+fn sync_chan_destroy(channel: i64) {
+    unshare_handle(channel, SHARE_CHANNEL)
+    chan_destroy(channel)
+}
+
+@export("keel_sync_mutex_create")
+fn sync_mutex_create() -> i64 {
+    let mutex = unsafe { malloc(sizeof[bool]() as usize) }
+    if mutex != 0 { unsafe { keel_comutex_init(mutex) } }
+    return builtin.lossy_to[i64](mutex)
+}
+
+@export("keel_sync_mutex_lock")
+fn sync_mutex_lock(mutex: i64) -> i64 {
+    if mutex == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_comutex_lock(mutex, 0, 0) } as i64
+}
+
+@export("keel_sync_mutex_unlock")
+fn sync_mutex_unlock(mutex: i64) { if mutex != 0 { unsafe { keel_comutex_unlock(mutex) } } }
+
+@export("keel_sync_mutex_destroy")
+fn sync_mutex_destroy(mutex: i64) {
+    let address = builtin.lossy_to[usize](mutex)
+    unshare_handle(mutex, SHARE_MUTEX)
+    if address != 0 { sync_comutex_event(address, 0, 3) }
+    unsafe { free(address) }
+}
+
+@export("keel_sync_sem_create")
+fn sync_sem_create(permits: i64) -> i64 {
+    if permits < 0 { return 0 }
+    let semaphore = unsafe { malloc(32) }
+    if semaphore != 0 { unsafe { keel_semaphore_init(semaphore, permits) } }
+    return builtin.lossy_to[i64](semaphore)
+}
+
+@export("keel_sync_sem_acquire")
+fn sync_sem_acquire(semaphore: i64) -> i64 {
+    if semaphore == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_semaphore_acquire_wait(semaphore, 0, 0) } as i64
+}
+
+@export("keel_sync_sem_release")
+fn sync_sem_release(semaphore: i64) {
+    if semaphore != 0 { unsafe { keel_semaphore_release(semaphore) } }
+}
+
+@export("keel_sync_sem_destroy")
+fn sync_sem_destroy(semaphore: i64) {
+    unshare_handle(semaphore, SHARE_SEMAPHORE)
+    unsafe { free(builtin.lossy_to[usize](semaphore)) }
+}
+
+@export("keel_sync_completion_create")
+fn sync_completion_create() -> i64 {
+    let completion = unsafe { malloc(32) }
+    if completion != 0 { unsafe { keel_completion_init(completion) } }
+    return builtin.lossy_to[i64](completion)
+}
+
+@export("keel_sync_completion_complete")
+fn sync_completion_complete(completion: i64) {
+    if completion != 0 { unsafe { keel_completion_complete(completion) } }
+}
+
+@export("keel_sync_completion_wait")
+fn sync_completion_wait(completion: i64) -> i64 {
+    if completion == 0 { return INIT_FAILED as i64 }
+    return unsafe { keel_completion_wait(completion, keel_task_ambient_cancel(), 0) } as i64
+}
+
+@export("keel_sync_completion_destroy")
+fn sync_completion_destroy(completion: i64) {
+    unshare_handle(completion, SHARE_COMPLETION)
+    unsafe { free(builtin.lossy_to[usize](completion)) }
+}

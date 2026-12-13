@@ -4,7 +4,8 @@ import runtime_abi
 import state
 import bmeta
 import snapshot_forms
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, PIR_EFFECT_ALLOC, PIR_EFFECT_IMPURE}
 
 const BODY_SUSPENDS: i64 = 1
 const BODY_ALLOCATES: i64 = 2
@@ -185,7 +186,8 @@ fn body_cold_constructor(name: String) -> bool {
 
 fn body_allocator(name: String) -> bool {
     return str_eq(name, "malloc") || str_eq(name, "calloc") || str_eq(name, "realloc") ||
-        str_eq(name, "keel_arena_create") || str_eq(name, "keel_arena_alloc") || str_eq(name, "keel_mem_alloc")
+        str_eq(name, "keel_arena_create") || str_eq(name, "keel_arena_alloc") || str_eq(name, "keel_mem_alloc") ||
+        str_eq(name, "keel_str_concat")
 }
 
 fn body_baseline_output(name: String) -> bool {
@@ -245,11 +247,13 @@ fn body_operand(b: SnapshotBody, form: SnapshotForm, i: i64) -> String {
     if str_eq(head, "field") {
         return body_operand(b, form, first) + "." + body_token(form, body_next(form, first))
     }
-    if str_eq(head, "cast") { return body_operand(b, form, body_next(form, first)) }
+    if str_eq(head, "cast") || str_eq(head, "bitcast") { return body_operand(b, form, body_next(form, first)) }
     if str_eq(head, "FN_ADDR") { return body_display(b, body_token(form, body_next(form, first))) }
-    if str_eq(head, "struct") || str_eq(head, "struct_spread") { return body_token(form, first) }
+    if str_eq(head, "struct") || str_eq(head, "struct_view") || str_eq(head, "struct_spread") {
+        return body_token(form, first)
+    }
     if str_eq(head, "call") { return body_display_type(body_return_type(b, body_token(form, first))) }
-    if str_eq(head, "PTR_LOAD") || str_eq(head, "with_expr") { return body_display_type(body_token(form, first)) }
+    if str_eq(head, "PTR_LOAD") || str_eq(head, "PTR_LOAD_VERIFIED") || str_eq(head, "PTR_LOAD_VERIFIED_INVARIANT") || str_eq(head, "with_expr") { return body_display_type(body_token(form, first)) }
     if str_eq(head, "int") { return "i64" }
     if str_eq(head, "str") { return "String" }
     if str_eq(head, "scalar") { return body_token(form, first) }
@@ -286,6 +290,7 @@ fn body_direct(w: SnapshotWalk, form: SnapshotForm, first: i64) {
     if str_eq(name, "keel_err_mgr_pop") { body_pop_scope(w) }
     if str_eq(name, "keel_island_get_root") {
         body_push_scope(w, body_scope(w, "island", body_operand(w.body, form, first + 1)))
+        body_pop_scope(w)
     }
     if str_eq(name, "keel_rt_trap_try_call") && str_eq(body_token(form, first + 2), "FN_ADDR") {
         body_call(w, body_token(form, body_next(form, first + 3)), "direct", true)
@@ -306,7 +311,7 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
     let mut child_count = 0
     let mut refs = 0
     let mut fields = 0
-    let record = str_eq(head, "struct") || str_eq(head, "struct_spread")
+    let record = str_eq(head, "struct") || str_eq(head, "struct_view") || str_eq(head, "struct_spread")
     while i < end {
         if str_eq(body_token(form, i), "(") {
             let after = body_next(form, i)
@@ -347,8 +352,8 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
     else if str_eq(head, "likely") || str_eq(head, "unlikely") {
         body_call(w, "__keel_" + head, "direct", true)
         body_effect(w, 7)
-    } else if str_eq(head, "INVOKE") { body_indirect(w, form, first) }
-    else if str_eq(head, "dyn_call") {
+    } else if str_eq(head, "INVOKE") || str_eq(head, "INVOKE_NOSUSPEND") { body_indirect(w, form, first) }
+    else if str_eq(head, "dyn_call") || str_eq(head, "dyn_call_nosuspend") {
         let target = "dyn " + body_token(form, first) + "#" + body_token(form, first + 1)
         let decl = body_link_declaration(w.body, target)
         let contract = if decl >= 0 { ivec_get(w.body.contracts, decl) } else { 0 }
@@ -370,6 +375,8 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
         return SnapshotManagedValue { refs: owner, fields: last_child.fields, ty: "ref:" + last_child.ty, object: true }
     } else if str_eq(head, "TYPED_ALLOC") {
         body_allocation(w, "new", false)
+    } else if str_eq(head, "SLICE_LITERAL") {
+        if body_next(form, first) < end { body_allocation(w, "slice", false) }
     } else if str_eq(head, "BOX_ALLOC") {
         body_allocation(w, "box", false)
     } else if str_eq(head, "FMT_SPEC") || str_eq(head, "fmt_spec") ||
@@ -497,7 +504,13 @@ fn body_collect(b: SnapshotBody, forms: Vec[SnapshotInstruction]) {
     if w.function >= 0 { body_problem(b, "unterminated function " + w.name) }
 }
 
-fn body_effect_records(b: SnapshotBody) -> String {
+fn body_effect_records(b: SnapshotBody, verified: HashMap[String, u64]) -> String {
+    let shared = builtin.bitcast[i64](PIR_EFFECT_SUSPEND | PIR_EFFECT_ALLOC | PIR_EFFECT_IMPURE)
+    for i in 0..svec_len(b.functions) {
+        if let Some(mask) = verified.get(svec_get(b.functions, i)) {
+            ivec_set(b.effects, i, (ivec_get(b.effects, i) & ~shared) | (builtin.bitcast[i64](mask) & shared))
+        }
+    }
     let mut changed = true
     while changed {
         changed = false
@@ -505,10 +518,11 @@ fn body_effect_records(b: SnapshotBody) -> String {
         while i < ivec_len(b.effects) {
             let before = ivec_get(b.effects, i)
             let mut after = before
+            let inherited = if verified.contains(svec_get(b.functions, i)) { ~shared } else { ~0 }
             let deps = ivec_get(b.dependencies, i)
             let mut j = 0
             while j < ivec_len(deps) {
-                after = after | ivec_get(b.effects, ivec_get(deps, j))
+                after = after | (ivec_get(b.effects, ivec_get(deps, j)) & inherited)
                 j += 1
             }
             ivec_set(b.effects, i, after)
@@ -832,7 +846,7 @@ fn body_managed_value(w: SnapshotWalk, form: SnapshotForm, head: String, first: 
             return SnapshotManagedValue { manager: BODY_MANAGER_REQUEST, ty: "mem" }
         }
         return body_unknown_value(body_return_type(w.body, arg))
-    } else if str_eq(head, "PTR_LOAD") || str_eq(head, "ARRAY_GET") {
+    } else if str_eq(head, "PTR_LOAD") || str_eq(head, "PTR_LOAD_VERIFIED") || str_eq(head, "PTR_LOAD_VERIFIED_INVARIANT") || str_eq(head, "ARRAY_GET") {
         return body_unknown_value(arg)
     } else if str_eq(head, "wrap") {
         let mut wrapped = right

@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import hir_frontend
 import state
 import scalar_literals
 import comptime_vm
@@ -69,6 +70,9 @@ fn const_operand_matches(declared: i64, actual: i64, array: bool) -> bool {
 // Generic arguments must retain the exact declared scalar identity.
 fn checked_const_argument(st: CompilerState, pos: i64, value: i64, scalar: i64, array: bool) -> i64 {
     if value < 0 { return value }
+    // A generic impl head uses a binder in place of a concrete const argument.
+    // const_operand_named already checks the binder's declared scalar type.
+    if !array && aggregate_kind(st, value) == 14 { return value }
     let actual: i64 = type_component(st, value, 0)
     let bits: i64 = type_component(st, value, 1)
     if !const_operand_matches(scalar, actual, array) {
@@ -80,31 +84,6 @@ fn checked_const_argument(st: CompilerState, pos: i64, value: i64, scalar: i64, 
         return -1
     }
     return value
-}
-
-fn forward_const_literal(st: CompilerState, name: String, scalar: i64, array: bool) -> i64 {
-    let mut module: i64 = 0
-    while module < ivec_len(st.module_starts) {
-        let mut i: i64 = ivec_get(st.module_starts, module)
-        let mut depth: i64 = 0
-        while ivec_get(st.tok_kinds, i) != 0 {
-            let kind: i64 = ivec_get(st.tok_kinds, i)
-            if depth == 0 && str_eq(token_text(st, i), "const") && str_eq(token_text(st, i + 1), name) &&
-                ivec_get(st.tok_kinds, i + 2) == 58 && ivec_get(st.tok_kinds, i + 4) == 61 {
-                let actual: i64 = scalar_type(token_text(st, i + 3))
-                let end_kind: i64 = ivec_get(st.tok_kinds, i + 6)
-                if const_operand_matches(scalar, actual, array) &&
-                    (end_kind == 59 || end_kind == 0 || token_line(st, i + 6) > token_line(st, i + 5)) {
-                    return const_raw_literal(st, i + 5, actual)
-                }
-            }
-            if kind == 91 || kind == 40 || kind == 123 { depth += 1 }
-            if kind == 93 || kind == 41 || kind == 125 { depth -= 1 }
-            i += 1
-        }
-        module += 1
-    }
-    return -1
 }
 
 fn const_operand_named(st: CompilerState, pos: i64, name: String, scalar: i64, array: bool) -> i64 {
@@ -124,12 +103,8 @@ fn const_operand_named(st: CompilerState, pos: i64, name: String, scalar: i64, a
     }
     let entry: i64 = comptime_constant_named(st, name)
     if entry == 0 {
-        let before: i64 = error_count(st)
-        let forward: i64 = forward_const_literal(st, name, scalar, array)
-        if forward < 0 && before == error_count(st) {
-            report_error_at(st, pos, "E0872", "const operand must name a compile-time scalar constant")
-        }
-        return forward
+        report_error_at(st, pos, "E0872", "const operand must name a compile-time scalar constant")
+        return -1
     }
     check_decl_access(st, pos, ivec_get(entry, 0), ivec_get(entry, 6), "constant", "read")
     let declared: i64 = ivec_get(entry, 3)
@@ -137,8 +112,49 @@ fn const_operand_named(st: CompilerState, pos: i64, name: String, scalar: i64, a
         report_error_at(st, pos, "E0872", "const operand has an incompatible scalar type")
         return -1
     }
-    let value: ComptimeValue = comptime_constant(comptime_vm(st), entry, pos, 0)
+    let vm = comptime_vm(st)
+    let value = comptime_constant(vm, entry, pos, 0)
+    if read_state_cell(vm.failed) != 0 { return -1 }
     return canonical_const_argument(st, pos, value.ty, value.bits)
+}
+
+fn array_type_has_element_prefix(st: CompilerState) -> bool {
+    let mut offset = 0
+    let mut nested = 0
+    while true {
+        let kind = peek_kind_at(st, offset)
+        if kind == 0 { return false }
+        if nested == 0 {
+            if kind == 59 { return true }
+            if kind == 93 || kind == 125 || kind == 61 { return false }
+        }
+        if kind == 91 || kind == 40 { nested += 1 }
+        if kind == 93 || kind == 41 { nested -= 1 }
+        offset += 1
+    }
+    return false
+}
+
+fn evaluate_array_length(st: CompilerState) -> i64 {
+    let pos = cur_pos(st)
+    skip_const_operand(st)
+    let end = cur_pos(st)
+    set_pos(st, pos)
+    let vm = comptime_vm(st)
+    let value = comptime_evaluate_span(vm, end, 0)
+    if read_state_cell(vm.failed) != 0 {
+        set_pos(st, end)
+        return -1
+    }
+    if value.result != 0 || !is_integer_type(value.ty) {
+        report_error_at(st, pos, "E0872", "array length must be a compile-time integer")
+        return -1
+    }
+    if value.bits < 0 {
+        report_error_at(st, pos, "E0873", "array length is negative or out of range")
+        return -1
+    }
+    return value.bits
 }
 
 fn skip_const_operand(st: CompilerState) {
@@ -272,8 +288,8 @@ fn fixed_array_stride(st: CompilerState, ty: i64) -> i64 {
     if kind == 8 || kind == 18 || (kind == 12 && !c_function_pointer(st, ty)) { return 16 }
     if ty == 4 { return 8 }
     if ty == 15 || ty == 16 { return 4 }
-    if kind == 9 || kind == 12 || kind == 21 || ty == 1 { return integer_bit_width(14) / 8 }
-    let bytes: i64 = integer_bit_width(ty) / 8
+    if kind == 9 || kind == 12 || kind == 21 || ty == 1 { return configured_integer_bit_width(st, 14) / 8 }
+    let bytes: i64 = configured_integer_bit_width(st, ty) / 8
     if bytes > 0 { return bytes }
     return 1
 }
@@ -321,15 +337,21 @@ fn fixed_array_literal(st: CompilerState, ty: i64, values: i64, start: i64) -> S
         i += 1
     }
     buf_push_str(out, ")")
-    return buf_as_str(out)
+    return hir_frontend_construct(st, buf_as_str(out), ty, "ARRAY_LIT",
+        fixed_array_name(st, ty), "", -1, 0, values, start, count)
 }
 
 fn fixed_array_repeat(st: CompilerState, ty: i64, value: String) -> String {
-    return f"(ARRAY_REPEAT {fixed_array_name(st, ty)} {value})"
+    let name = fixed_array_name(st, ty)
+    let rendered = f"(ARRAY_REPEAT {name} {value})"
+    if st.hir_frontend_capture.is_none() { return rendered }
+    let values = svec_new()
+    let _value = svec_push(values, value)
+    return hir_frontend_construct(st, rendered, ty, "ARRAY_REPEAT", name, "", -1, 0, values, 0, 1)
 }
 
 fn fixed_array_get(st: CompilerState, ty: i64, value: String, index: String) -> String {
-    return f"(ARRAY_GET {value} {index})"
+    return hir_frontend_index(st, f"(ARRAY_GET {value} {index})", type_component(st, ty, 0), value, index)
 }
 
 fn fixed_array_index(st: CompilerState, pos: i64, ty: i64, base: String, index: String) -> String {
@@ -362,38 +384,35 @@ fn emit_fixed_array_accessors(st: CompilerState) {
     return
 }
 
-fn fixed_array_set(st: CompilerState, ty: i64, array: String, index: String, item: String) -> String {
-    return f"{array} {index} {item}"
-}
-
 fn save_fixed_array_place(st: CompilerState, pos: i64, places: i64, ty: i64, array: String, index: String) -> String {
     if !fixed_array_index_in_bounds(st, ty, index) {
         report_error_at(st, pos, "E0202", "fixed array index is out of bounds")
         return "(void)"
     }
-    let offset_name: String = new_temporary(st)
-    emit_stmt(st, "LET", "let", f" {offset_name} i64 {index}")
-    let offset: String = f"(var {offset_name})"
-    let value_name: String = new_temporary(st)
-    emit_stmt(st, "LET", "let", f" {value_name} {ty_to_kir(st, type_component(st, ty, 0))} {fixed_array_get(st, ty, array, offset)}")
-    let value: String = f"(var {value_name})"
+    let offset = temporary_value(st, 0, index)
+    let value = temporary_value(st, type_component(st, ty, 0), fixed_array_get(st, ty, array, offset))
     let _array: i64 = svec_push(places, array)
     let _index: i64 = svec_push(places, offset)
     let _value: i64 = svec_push(places, value)
     return value
 }
 
-fn write_fixed_array_places(st: CompilerState, places: i64) {
+fn write_fixed_array_places(st: CompilerState, places: i64, scoped: bool) {
     let mut i: i64 = svec_len(places) / 3
     while i > 0 {
         i -= 1
         let array: String = svec_get(places, i * 3)
         let index: String = svec_get(places, i * 3 + 1)
         let value: String = svec_get(places, i * 3 + 2)
-        if inline_statements(st) {
-            emit_stmt(st, "SET", "set", f" {array} (ARRAY_WITH {array} {index} {value})")
+        let mut form = "array_set"
+        if scoped { form = "ARRAY_SET" }
+        let args = f" {array} {index} {value}"
+        if inline_statements(st) && !scoped {
+            let updated = hir_frontend_array_write(st, "ARRAY_WITH", args, array, index, value)
+            hir_frontend_statement(st, "SET", "set", f" {array} {updated}", "", "", "", array, updated)
         } else {
-            emit_stmt(st, "ARRAY_SET", "array_set", f" {fixed_array_set(st, 0, array, index, value)}")
+            let updated = hir_frontend_array_write(st, "ARRAY_SET", args, array, index, value)
+            hir_frontend_statement(st, "ARRAY_SET", form, args, "", "", "", "", updated)
         }
     }
 }

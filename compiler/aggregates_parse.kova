@@ -56,15 +56,26 @@ fn parse_type(st: CompilerState) -> i64 {
 
 fn parse_primary_type(st: CompilerState) -> i64 {
     let pos = cur_pos(st)
+    if peek_kind(st) == TOK_DERIVE_TYPE { return parse_derived_type(st) }
     if consume_kind(st, TOK_STAR) {
         let mutable = consume_kw(st, "mut")
-        if !mutable { let _const = consume_kw(st, "const") }
+        if !mutable && !consume_kw(st, "const") && !metadata_declaration(st, pos) {
+            report_syntax_migration(st, pos, "pointer")
+        }
         return raw_pointer_type(st, pos, parse_primary_type(st), mutable)
     }
     if consume_kind(st, TOK_LBRACKET) {
         if consume_kind(st, TOK_RBRACKET) {
             let writable = consume_kw(st, "mut")
             return slice_type(st, pos, parse_primary_type(st), writable)
+        }
+        if array_type_has_element_prefix(st) {
+            let element = parse_type(st)
+            if !expect_kind(st, TOK_SEMI, "`;` before array length") { return -1 }
+            let length = evaluate_array_length(st)
+            let _close = expect_kind(st, TOK_RBRACKET, "`]` after array length")
+            if length < 0 || element < 0 { return -1 }
+            return fixed_array_type(st, pos, length, element)
         }
         let length = parse_const_argument(st, 14, true)
         let _close = expect_kind(st, TOK_RBRACKET, "`]` after array length")
@@ -113,10 +124,11 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     if consume_kw(st, "dyn") {
         let trait_pos = cur_pos(st)
-        let name = peek_text(st)
+        let mut name = peek_text(st)
         if !expect_kind(st, TOK_IDENT, "a trait name after `dyn`") {
             return -1
         }
+        name = resolve_package_type_name(st, trait_pos, name)
         let trait_ty = lookup_trait(st, name)
         if trait_ty < 0 {
             report_error_at(st, pos, "E0202", "unknown trait `" + name + "`")
@@ -130,6 +142,10 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     let name = peek_text(st)
     advance(st)
+    if name == "own" && ivec_get(st.tok_kinds, pos + 1) == TOK_IDENT {
+        report_syntax_migration(st, pos, "own")
+        return parse_primary_type(st)
+    }
     if peek_kind(st) == TOK_DOT && str_eq(package_name(st, pos), "std.config") {
         let binding = meta_binding_find(st, name)
         if binding >= 0 && meta_binding_index(st, binding, 1) == META_WIRE_FIELD {
@@ -181,7 +197,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         let slot = find_member_name(trait_assoc_names(st, trait_ty), name)
         if slot >= 0 { return resolve_associated_slot(st, pos, trait_ty, slot) }
     }
-    if str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") {
+    if str_eq(name, "Option") || str_eq(name, "Result") {
         if !consume_kind(st, TOK_LBRACKET) || peek_kind(st) == TOK_RBRACKET {
             report_error_at(st, pos, "E0202", "`" + name + "` requires type arguments")
             return -1
@@ -193,8 +209,6 @@ fn parse_primary_type(st: CompilerState) -> i64 {
                 return -1
             }
             ty = parsed_result_type(st, pos, inner, parse_type(st))
-        } else if str_eq(name, "Key") {
-            ty = key_type(st, pos, inner, 0)
         } else if inner == unresolved_non_value_type() {
             ty = inner
         } else {
@@ -203,8 +217,13 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         let _close = expect_kind(st, TOK_RBRACKET, "`]` after type arguments")
         return ty
     }
+    let name = resolve_package_type_name(st, pos, name)
     let alias = lookup_type_alias(st, name)
     if alias != 0 {
+        if type_alias_dependency_cycle(st, alias, pos) {
+            if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+            return -1
+        }
         let mut args = 0
         if peek_kind(st) == TOK_LBRACKET {
             args = parse_parameter_arguments(st, ivec_get(alias, 1), 0)
@@ -214,11 +233,12 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     if peek_kind(st) == TOK_LBRACKET {
         return instantiate_aggregate(st, pos, name, parse_parameter_arguments(st, ivec_get(lookup_aggregate_template(st, name), 2), 0))
     }
-    let scalar = scalar_type(name)
-    if scalar >= 0 {
-        return scalar
-    }
+    let scalar = source_scalar_type(st, pos, name)
+    if scalar >= 0 { return scalar }
     let ty = lookup_aggregate(st, name)
+    if ty < 0 && channel_template(st, name, lookup_aggregate_template(st, name)) {
+        return default_channel(st, pos, name)
+    }
     if ty < 0 {
         if lookup_aggregate_template(st, name) != 0 {
             report_error_at(st, pos, "E0202", "missing type arguments for `" + name + "`")
@@ -231,15 +251,123 @@ fn parse_primary_type(st: CompilerState) -> i64 {
 }
 
 fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
+    return read_function_type(st, pos, effects, false)
+}
+
+// Callable types already intern their effect word with the signature. Reserve
+// its low byte for effects and use the remaining bits for mutable parameters.
+fn scoped_mut_cb_mask(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_FN { return 0 }
+    return function_effects(st, ty) >> 8
+}
+
+fn scoped_mut_parameter(mask: i64, index: i64) -> bool {
+    return index < 55 && (mask & (1 << index)) != 0
+}
+
+fn scoped_mut_type_error(st: CompilerState, pos: i64) {
+    report_error_at(st, pos, "E0943", "scoped mutable callback escapes. Pass it directly to a `fn(mut T) -> R` parameter.")
+}
+
+fn scoped_mut_callback_mismatch(st: CompilerState, pos: i64) {
+    report_error_at(st, pos, "E0202", "callback `mut` parameters do not match; hint: " +
+        "pass a scoped closure with matching mutable parameters and add `mut` at the call site, " +
+        "or use a value-taking callback type and return a new value instead of mutating the parameter")
+}
+
+// Type spans are also reparsed for generic specialization and metadata
+// stubs. Recognize their enclosing named parameter list in the token stream.
+fn scoped_mut_parameter_type(st: CompilerState, pos: i64) -> bool {
+    if pos < 3 || ivec_get(st.tok_kinds, pos - 1) != TOK_COLON { return false }
+    let mut cursor = pos - 3
+    let mut depth = 0
+    while cursor >= 0 {
+        let kind = ivec_get(st.tok_kinds, cursor)
+        if kind == TOK_LBRACE || kind == TOK_RBRACE { return false }
+        if kind == TOK_RPAREN || kind == TOK_RBRACKET { depth += 1 }
+        if kind == TOK_LPAREN || kind == TOK_LBRACKET {
+            if depth == 0 {
+                if kind != TOK_LPAREN || cursor < 2 { return false }
+                cursor -= 1
+                if ivec_get(st.tok_kinds, cursor) == TOK_RBRACKET {
+                    depth = 1
+                    cursor -= 1
+                    while cursor >= 0 && depth > 0 {
+                        let bracket = ivec_get(st.tok_kinds, cursor)
+                        if bracket == TOK_RBRACKET { depth += 1 }
+                        if bracket == TOK_LBRACKET { depth -= 1 }
+                        cursor -= 1
+                    }
+                }
+                return cursor > 0 && ivec_get(st.tok_kinds, cursor) == TOK_IDENT &&
+                    token_text(st, cursor - 1) == "fn"
+            }
+            depth -= 1
+        }
+        cursor -= 1
+    }
+    return false
+}
+
+const SCOPED_MUT_INFER_RETURN: i64 = 16
+
+// Read the mutability and return span even when a generic parameter has
+// not been specialized yet.
+fn scoped_mut_type_syntax(st: CompilerState, start: i64) -> (i64, i64) {
+    if start < 0 { return (0, -1) }
+    let mut i = start
+    if ivec_get(st.tok_kinds, i) == TOK_AT {
+        while ivec_get(st.tok_kinds, i) == TOK_AT && ivec_get(st.tok_kinds, i + 1) == TOK_IDENT {
+            i += 2
+        }
+    }
+    if token_text(st, i) != "fn" || ivec_get(st.tok_kinds, i + 1) != TOK_LPAREN { return (0, -1) }
+    i += 2
+    let mut depth = 0
+    let mut param = 0
+    let mut first = true
+    let mut mask = 0
+    while ivec_get(st.tok_kinds, i) != TOK_EOF {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 && kind == TOK_RPAREN {
+            return (mask, if ivec_get(st.tok_kinds, i + 1) == TOK_ARROW { i + 2 } else { -1 })
+        }
+        if depth == 0 && first {
+            if param < 55 && token_text(st, i) == "mut" { mask = mask | (1 << param) }
+            first = false
+        }
+        if kind == TOK_LPAREN || kind == TOK_LBRACKET { depth += 1 }
+        if kind == TOK_RPAREN || kind == TOK_RBRACKET { depth -= 1 }
+        if depth == 0 && kind == TOK_COMMA {
+            param += 1
+            first = true
+        }
+        i += 1
+    }
+    return (0, -1)
+}
+
+fn read_function_type(st: CompilerState, pos: i64, effects: i64, infer_return: bool) -> i64 {
     if !expect_kind(st, TOK_LPAREN, "`(` before function-type parameters") {
         return -1
     }
     let params = ivec_new()
+    let mut mask = 0
     while peek_kind(st) != TOK_RPAREN && peek_kind(st) != TOK_EOF {
         let param_pos = cur_pos(st)
-        let ty = parse_type(st)
+        let mutable = consume_kw(st, "mut")
+        let mut ty = parse_type(st)
         if ty == TY_VOID {
             report_error_at(st, param_pos, "E0202", "a function-type parameter cannot be void")
+        }
+        if mutable {
+            let index = ivec_len(params)
+            if index >= 55 {
+                report_error_at(st, param_pos, "E0943", "scoped mutable parameter exceeds the signature mask. Split the callback.")
+            } else {
+                mask = mask | (1 << index)
+            }
+            ty = raw_pointer_type(st, param_pos, ty, true)
         }
         let _param = ivec_push(params, ty)
         if !consume_kind(st, TOK_COMMA) {
@@ -257,7 +385,15 @@ fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
         report_error_at(st, cur_pos(st), "E0701", "insert `->` before the explicit return type")
         ret = parse_type(st)
     }
-    return function_type(st, pos, params, ret, effects)
+    if mask == 0 { return function_type(st, pos, params, ret, effects) }
+    if has_decl_flag(effects, 8) || (!infer_return && !scoped_mut_parameter_type(st, pos)) {
+        scoped_mut_type_error(st, pos)
+    }
+    let contract = effects | 1 | (mask << 8)
+    if infer_return && ret < 0 {
+        return function_type(st, pos, params, TY_VOID, contract | SCOPED_MUT_INFER_RETURN)
+    }
+    return function_type(st, pos, params, ret, contract)
 }
 
 fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64 {
@@ -269,6 +405,24 @@ fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64
         i += 1
     }
     return -1
+}
+
+fn parse_trait_bound(st: CompilerState, resolve: bool) -> (String, i64) {
+    let pos = cur_pos(st)
+    let name = peek_text(st)
+    if !expect_kind(st, TOK_IDENT, "a trait bound") { return (name, -1) }
+    let qualified = qualified_package(st, token_package(st, pos))
+    let mut resolved = if resolve { resolve_package_type_name(st, pos, name) } else { name }
+    let mut spelling = token_text(st, cur_pos(st) - 1)
+    let mut unresolved_qualifier = false
+    while consume_kind(st, TOK_DOT) {
+        spelling = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a trait name") { return (spelling, -1) }
+        if qualified { unresolved_qualifier = true } else { resolved = spelling }
+    }
+    if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+    let trait_ty = if resolve && !unresolved_qualifier { lookup_trait(st, resolved) } else { -1 }
+    return (spelling, trait_ty)
 }
 
 fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
@@ -296,19 +450,10 @@ fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
         } else if consume_kind(st, TOK_COLON) {
             let mut more = true
             while more {
-                let mut bound_pos = cur_pos(st)
-                if !expect_kind(st, TOK_IDENT, "a trait bound") {
-                    return parameters
-                }
-                while consume_kind(st, TOK_DOT) {
-                    bound_pos = cur_pos(st)
-                    let _part = expect_kind(st, TOK_IDENT, "a trait name")
-                }
+                let bound_pos = cur_pos(st)
+                let (_name, trait_ty) = parse_trait_bound(st, validate_bounds)
                 if validate_bounds {
-                    check_named_type_access(st, bound_pos, lookup_trait(st, token_text(st, bound_pos)))
-                }
-                if peek_kind(st) == TOK_LBRACKET {
-                    skip_type_arguments(st)
+                    check_named_type_access(st, bound_pos, trait_ty)
                 }
                 more = consume_kind(st, TOK_PLUS)
             }
@@ -348,16 +493,7 @@ fn validate_trait_bounds(st: CompilerState) {
         set_pos(st, ivec_get(check, 1))
         let mut more = true
         while more {
-            let mut name = peek_text(st)
-            advance(st)
-            while consume_kind(st, TOK_DOT) {
-                name = peek_text(st)
-                advance(st)
-            }
-            if peek_kind(st) == TOK_LBRACKET {
-                skip_type_arguments(st)
-            }
-            let trait_ty = lookup_trait(st, name)
+            let (name, trait_ty) = parse_trait_bound(st, true)
             if trait_ty < 0 || !implements_trait(st, trait_ty, owner) {
                 report_error_at(st, ivec_get(check, 0), "E0210", "type " + type_name(st, owner) + " does not implement trait `" + name + "`")
             }
@@ -380,6 +516,136 @@ fn skip_type_arguments(st: CompilerState) {
     }
     if depth != 0 {
         report_error_at(st, cur_pos(st), "E0101", "expected `]` after type arguments")
+    }
+}
+
+struct TypeAliasRhsList {
+    close: i64,
+    parameters: i64,
+    argument: i64,
+    function_parameters: bool,
+    associated_bindings: bool,
+}
+
+// Walk the RHS without lowering types or evaluating const operands. The list
+// stack lets nested arguments, tuples, arrays, and callbacks expose their type
+// names without nesting calls to parse_type or crossing into the next item.
+fn collect_type_alias_dependencies(st: CompilerState, alias: i64, mut work: Vec[TypeAliasDependency]) {
+    let suppression = read_state_cell(st.suppress_diagnostics)
+    write_state_cell(st.suppress_diagnostics, 1)
+    defer write_state_cell(st.suppress_diagnostics, suppression)
+    let lists = Vec[TypeAliasRhsList].new()
+    defer lists.destroy()
+    let first_edge = work.len()
+    let parameters = ivec_get(alias, 1)
+    set_pos(st, ivec_get(alias, 2))
+    let mut list = TypeAliasRhsList { close: TOK_EOF, parameters: 0, argument: 0,
+        function_parameters: false, associated_bindings: false }
+    let mut start_item = true
+    let mut need_type = true
+    while peek_kind(st) != TOK_EOF {
+        if !need_type || peek_kind(st) == list.close {
+            if consume_kind(st, TOK_PIPE) || consume_kind(st, TOK_BANG) {
+                need_type = true
+                continue
+            }
+            if list.close == TOK_EOF { break }
+            if consume_kind(st, TOK_COMMA) {
+                list.argument += 1
+                start_item = true
+                need_type = true
+                continue
+            }
+            if list.close == TOK_RBRACKET && consume_kind(st, TOK_SEMI) { skip_const_operand(st) }
+            let close = cur_pos(st)
+            if !consume_kind(st, list.close) { break }
+            need_type = list.function_parameters &&
+                (consume_kind(st, TOK_ARROW) || starts_arrowless_return(st, close, true))
+            let Some(parent) = lists.pop() else { break }
+            list = parent
+            start_item = false
+            continue
+        }
+        if start_item {
+            start_item = false
+            if const_parameter_type(st, ivec_get(list.parameters, list.argument)) >= 0 {
+                skip_const_operand(st)
+                need_type = false
+                continue
+            }
+            if list.function_parameters { let _mutable = consume_kw(st, "mut") }
+            if list.associated_bindings && peek_kind(st) == TOK_IDENT && peek_kind_at(st, 1) == TOK_EQ {
+                set_pos(st, cur_pos(st) + 2)
+            }
+        }
+        if consume_kind(st, TOK_STAR) {
+            if !consume_kw(st, "mut") { let _constant = consume_kw(st, "const") }
+            continue
+        }
+        if consume_kw(st, "ref") {
+            let _qualifier = consume_ref_qualifier(st)
+            continue
+        }
+        if at_kw(st, "own") && peek_kind_at(st, 1) == TOK_IDENT { advance(st); continue }
+
+        let mut nested = TypeAliasRhsList { close: TOK_RBRACKET, parameters: 0, argument: 0,
+            function_parameters: false, associated_bindings: false }
+        if consume_kind(st, TOK_LBRACKET) {
+            if consume_kind(st, TOK_RBRACKET) {
+                let _mutable = consume_kw(st, "mut")
+                continue
+            }
+            if !array_type_has_element_prefix(st) {
+                skip_const_operand(st)
+                if !consume_kind(st, TOK_RBRACKET) { break }
+                continue
+            }
+        } else if peek_kind(st) == TOK_LPAREN || peek_kind(st) == TOK_AT || at_kw(st, "fn") || at_kw(st, "extern") {
+            if consume_kw(st, "extern") && !consume_kind(st, TOK_STR) { break }
+            while consume_kind(st, TOK_AT) {
+                if read_annotation(st) == 0 { break }
+            }
+            nested.function_parameters = consume_kw(st, "fn")
+            if !consume_kind(st, TOK_LPAREN) { break }
+            nested.close = TOK_RPAREN
+        } else {
+            nested.associated_bindings = consume_kw(st, "dyn")
+            let pos = cur_pos(st)
+            let name = peek_text(st)
+            if consume_kind(st, TOK_DERIVE_TYPE) { need_type = false; continue }
+            if !consume_kind(st, TOK_IDENT) { break }
+            let trait_ty = read_state_cell(st.active_trait)
+            if name == "Self" && (trait_ty >= 0 || read_state_cell(st.active_impl_owner) >= 0) {
+                if consume_kind(st, TOK_DOT) { let _member = consume_kind(st, TOK_IDENT) }
+            } else if type_parameter_index(st, parameters, name) < 0 &&
+                (trait_ty < 0 || find_member_name(trait_assoc_names(st, trait_ty), name) < 0) {
+                let resolved = resolve_package_type_name(st, pos, name)
+                if !nested.associated_bindings && name != "Option" && name != "Result" {
+                    let dependency = lookup_type_alias(st, resolved)
+                    if dependency != 0 {
+                        work.push(TypeAliasDependency { alias: dependency, pos: pos })
+                        nested.parameters = ivec_get(dependency, 1)
+                    } else if peek_kind(st) == TOK_LBRACKET {
+                        nested.parameters = ivec_get(lookup_aggregate_template(st, resolved), 2)
+                    }
+                }
+            }
+            if !consume_kind(st, TOK_LBRACKET) { need_type = false; continue }
+        }
+        lists.push(list)
+        list = nested
+        start_item = true
+    }
+
+    // The work stack pops the first RHS reference first.
+    let mut left = first_edge
+    let mut right = work.len() - 1
+    while left < right {
+        let edge = work.index_get(left)
+        work.index_set(left, work.index_get(right))
+        work.index_set(right, edge)
+        left += 1
+        right -= 1
     }
 }
 
@@ -408,10 +674,11 @@ fn parse_parameter_arguments(st: CompilerState, parameters: i64, offset: i64) ->
 }
 
 fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -> i64 {
-    if str_eq(name, "Channel") {
-        let channel = lookup_aggregate(st, "Channel")
-        if is_std_channel(st, channel, "Channel") && lookup_aggregate_template(st, "ChannelOf") != 0 {
-            return instantiate_channel(st, pos, channel, args)
+    if let Some(arena) = st.contract_declaration_arena {
+        let mut declaration = st
+        declaration.contract_declaration_arena = None
+        return with (mem: arena) {
+            instantiate_aggregate(declaration, pos, name, copy_number_row(args))
         }
     }
     let template = lookup_aggregate_template(st, name)
@@ -428,6 +695,8 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
     if has_unresolved_type_arguments(args) {
         return -1
     }
+    if channel_template(st, name, template) &&
+        !validate_channel_element(st, pos, ivec_get(args, 0)) { return -1 }
     // Legacy standard-library layouts still use the original collections for
     // internal storage. Enforce the newer collections' checks at every site.
     let legacy_storage = legacy_collection_storage_name(name) && str_starts_with(package_name(st, pos), "std.")
@@ -477,6 +746,7 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
     write_state_cell(st.active_type_args, old_args)
     write_state_cell(st.aggregate_specialization_depth, depth)
     write_state_cell(st.alias_request, request)
+    if depth == 0 && _ok { synthesize_pending_generic_derives(st) }
     return ty
 }
 
@@ -501,7 +771,7 @@ fn struct_field_default_value(st: CompilerState, pos: i64, field_ty: i64, start:
     let saved = cur_pos(st)
     set_pos(st, start)
     let vm = comptime_vm(st)
-    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let value = comptime_root_expression(vm, pos, 1, 0)
     if read_state_cell(vm.failed) == 0 {
         let coerced = comptime_coerce(vm, pos, field_ty, value)
         if read_state_cell(vm.failed) == 0 {
@@ -529,14 +799,17 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
     }
     let saved = cur_pos(st)
     let saved_diagnostics = read_state_cell(st.suppress_diagnostics)
-    write_state_cell(st.suppress_diagnostics, 1)
+    let errors = error_count(st)
+    if saved_diagnostics == 0 {
+        write_state_cell(st.suppress_diagnostics, DIAGNOSTICS_CYCLES_ONLY)
+    }
     set_pos(st, start)
     // Preserve the field default's direct concatenation restriction without
     // changing the evaluation of constants and comptime functions it calls.
     let mut vm = comptime_vm(st)
     vm.field_default_start = start
     vm.field_default_end = end
-    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let value = comptime_evaluate_span(vm, end, 0)
     let mut pure = read_state_cell(vm.failed) == 0 && cur_pos(st) == end
     let mut coerced = pure
     let mut actual = value.ty
@@ -547,6 +820,8 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
     }
     write_state_cell(st.suppress_diagnostics, saved_diagnostics)
     set_pos(st, saved)
+    // A dependency cycle is already diagnosed at the edge that closed it.
+    if error_count(st) != errors { return false }
     if !pure {
         report_error_at(st, pos, "E0804", "struct field default must be a pure compile-time constant")
         return false

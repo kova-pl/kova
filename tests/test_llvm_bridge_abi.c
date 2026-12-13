@@ -106,6 +106,41 @@ static void load_plain(keel_llvm_bridge_cgu *cgu)
     free(bytes);
 }
 
+static void test_module_builder(const char *directory)
+{
+    const keel_llvm_bridge_cgu_options options = native_options();
+    keel_llvm_bridge_cgu *cgu = create(&options);
+    void *module = NULL;
+    void *duplicate;
+    char output[4096];
+
+    CHECK(keel_llvm_bridge_module_api(1) != NULL);
+    CHECK(keel_llvm_bridge_module_api(0) == NULL);
+    STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "builder.kova", &module, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    CHECK(module != NULL);
+    duplicate = module;
+    STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "second.kova", &duplicate, &error),
+           KEEL_LLVM_BRIDGE_INVALID_STATE);
+    CHECK(duplicate == NULL);
+    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_NONE, &error),
+           KEEL_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(keel_llvm_bridge_cgu_optimize(cgu, 2, &error), KEEL_LLVM_BRIDGE_OK);
+    make_path(output, sizeof(output), directory, "built module.ll");
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, output, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(output, "builder.kova", sizeof("builder.kova") - 1));
+    CHECK(remove(output) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    cgu = create(&options);
+    STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "abandoned.kova", &module, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    keel_llvm_bridge_cgu_destroy(cgu);
+}
+
 static void test_coff_o0_dead_code(const char *directory, keel_llvm_bridge_target target)
 {
     const char ir[] = "declare void @unused_coff_dependency()\n"
@@ -825,6 +860,7 @@ int main(int argc, char **argv)
     test_x86_target();
 #endif
     test_lifecycle(directory, has_wasm);
+    test_module_builder(directory);
     if (has_wasm) {
         test_fatal_emission(directory);
         test_fatal_link(directory, wasm64_bitcode);

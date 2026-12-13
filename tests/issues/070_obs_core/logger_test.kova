@@ -5,14 +5,16 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.obs.logging.fields.{LogFields}
 import std.obs.logging.logger.{
-    LOG_CONTEXT, LogContext, LogContextSource, Logger, LoggerErr,
+    with_log_context, LogContext, LogContextSource, Logger, LoggerErr,
 }
 import std.obs.logging.output.{
-    JsonLayout, LogSink, LogSinkErr,
+    JsonLayout, LogDelivery, LogErr, LogSink, LogSinkErr, LogWriteFn, QueuedStreamSink, StreamSink,
 }
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
 import std.text.{contains}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -54,6 +56,8 @@ impl CountingSink {
 }
 
 impl LogSink for CountingSink {
+    fn delivery(self) -> LogDelivery { return LogDelivery.Direct }
+
     pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
         let count = self.write_count()
         let _ = self.writes.set(0, count + 1)
@@ -229,26 +233,26 @@ fn scoped_ambient_context_nests_restores_and_disappears() -> void {
     let mut logger = new_logger(LogLevel.Info, sink)
     defer logger.destroy()
 
-    with (LOG_CONTEXT: LogContext.create("outer", "outer-span")) {
+    with_log_context[void](LogContext.create("00000000000000010000000000000002", "0000000000000003"), || {
         assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
         emit_ok(logger, LogLevel.Info, Callsite.create(7), "outer", one_field())
         let outer = sink.text()
         assert_eq(outer,
-            "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"outer\",\"fields\":{\"n\":1,\"trace_id\":\"outer\",\"span_id\":\"outer-span\"}}\n")
+            "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"outer\",\"fields\":{\"n\":1,\"trace_id\":\"00000000000000010000000000000002\",\"span_id\":\"0000000000000003\"}}\n")
         sink.clear()
 
-        with (LOG_CONTEXT: LogContext.create("inner", "inner-span")) {
+        with_log_context[void](LogContext.create("00000000000000040000000000000005", "0000000000000006"), || {
             assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
             emit_ok(logger, LogLevel.Info, Callsite.create(7), "inner", one_field())
             assert_eq(sink.text(),
-                "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"inner\",\"fields\":{\"n\":1,\"trace_id\":\"inner\",\"span_id\":\"inner-span\"}}\n")
-        }
+                "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"inner\",\"fields\":{\"n\":1,\"trace_id\":\"00000000000000040000000000000005\",\"span_id\":\"0000000000000006\"}}\n")
+        })
         sink.clear()
         assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
         emit_ok(logger, LogLevel.Info, Callsite.create(7), "restored", one_field())
         assert_eq(sink.text(),
-            "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"restored\",\"fields\":{\"n\":1,\"trace_id\":\"outer\",\"span_id\":\"outer-span\"}}\n")
-    }
+            "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"restored\",\"fields\":{\"n\":1,\"trace_id\":\"00000000000000010000000000000002\",\"span_id\":\"0000000000000003\"}}\n")
+    })
     sink.clear()
     assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
     emit_ok(logger, LogLevel.Info, Callsite.create(7), "absent", one_field())
@@ -289,27 +293,27 @@ fn reused_spilled_fields_keep_per_context_correlation() -> void {
     defer fields.destroy()
     assert_eq(fields.len(), 9)
 
-    with (LOG_CONTEXT: LogContext.create("trace-a", "span-a")) {
+    with_log_context[void](LogContext.create("00000000000000010000000000000002", "0000000000000003"), || {
         assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
         emit_ok(logger, LogLevel.Info, Callsite.create(7), "first", fields)
-    }
+    })
     let first = sink.text()
-    assert_eq(contains(first, "\"trace_id\":\"trace-a\""), true)
-    assert_eq(contains(first, "\"span_id\":\"span-a\""), true)
+    assert_eq(contains(first, "\"trace_id\":\"00000000000000010000000000000002\""), true)
+    assert_eq(contains(first, "\"span_id\":\"0000000000000003\""), true)
     assert_eq(fields.len(), 9)
     assert_eq(fields.get("trace_id").is_none(), true)
     assert_eq(fields.get("span_id").is_none(), true)
 
     sink.clear()
-    with (LOG_CONTEXT: LogContext.create("trace-b", "span-b")) {
+    with_log_context[void](LogContext.create("00000000000000040000000000000005", "0000000000000006"), || {
         assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
         emit_ok(logger, LogLevel.Info, Callsite.create(7), "second", fields)
-    }
+    })
     let second = sink.text()
-    assert_eq(contains(second, "\"trace_id\":\"trace-b\""), true)
-    assert_eq(contains(second, "\"span_id\":\"span-b\""), true)
-    assert_eq(contains(second, "trace-a"), false)
-    assert_eq(contains(second, "span-a"), false)
+    assert_eq(contains(second, "\"trace_id\":\"00000000000000040000000000000005\""), true)
+    assert_eq(contains(second, "\"span_id\":\"0000000000000006\""), true)
+    assert_eq(contains(second, "\"trace_id\":\"00000000000000010000000000000002\""), false)
+    assert_eq(contains(second, "\"span_id\":\"0000000000000003\""), false)
     assert_eq(fields.len(), 9)
 }
 
@@ -335,4 +339,81 @@ fn eight_inline_fields_emit_without_promotion_or_leak() -> void {
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
     assert_eq(source.read_count(), 1)
     assert_eq(sink.write_count(), 1)
+}
+
+@test("stream producers finish while a consumer stalls and reject frames before enqueue")
+fn test_queued_stream_logger() {
+    let started = Channel.create(1)
+    defer started.destroy()
+    let release = Channel.create(1)
+    defer release.destroy()
+    let writer: LogWriteFn = move |frame| {
+        started.send(frame.len()) catch { return Err(LogSinkErr.WriteFailed) }
+        let _ = release.recv() catch { return Err(LogSinkErr.WriteFailed) }
+        return Ok(void)
+    }
+    let queue = QueuedStreamSink.create(writer, 1, 128) catch { assert(false); return }
+    defer queue.destroy()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    defer release.close()
+    let mut registry = CallsiteRegistry.create()
+    let site = Callsite.create(42)
+    assert(registry.register(site, "test").is_ok())
+    let source = new_counting_source(None)
+    defer source.destroy()
+    let mut logger = Logger.create(LogFilter.create(LogLevel.Info), registry, JsonLayout.create(), queue)
+        .with_context_source(source)
+    defer logger.destroy()
+
+    assert(logger.emit_enabled(LogLevel.Info, site, "first", LogFields.empty()).is_ok())
+    assert(manager.spawn(move || {
+        let drained = queue.drain_one() catch { assert(false); return }
+        assert(drained)
+    }).is_ok())
+    let deadline = monotonic_now_ns() + 2000000000
+    let mut first = started.try_recv()
+    while first.is_none() && monotonic_now_ns() < deadline { first = started.try_recv() }
+    let Some(written) = first else { assert(false); return }
+    assert(written > 0 && written <= 128)
+
+    // The raw message fits, but JSON escaping pushes the frame past its budget.
+    let mut escaped = ""
+    for _i in 0..48 { escaped = escaped + "\n" }
+    match logger.emit_enabled(LogLevel.Info, site, escaped, LogFields.empty()) {
+        Err(LoggerErr.Layout(LogErr.Sink(LogSinkErr.FrameTooLarge))) => {},
+        _ => assert(false),
+    }
+    assert(logger.emit_enabled(LogLevel.Info, site, "pending", LogFields.empty()).is_ok())
+    assert_eq(source.read_count(), 3)
+    match logger.emit_enabled(LogLevel.Info, site, escaped, LogFields.empty()) {
+        Err(LoggerErr.Layout(LogErr.Sink(LogSinkErr.QueueFull))) => {},
+        _ => assert(false),
+    }
+    assert_eq(source.read_count(), 3)
+    assert(release.send(1).is_ok())
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+
+    assert(release.send(1).is_ok())
+    let drained = logger.drain_one() catch { assert(false); return }
+    assert(drained)
+    assert(started.try_recv().is_some())
+    let empty = logger.drain_one() catch { assert(false); return }
+    assert(!empty)
+}
+
+@test("logger defers StreamSink writer failures to the consumer")
+fn test_stream_sink_logger() {
+    let mut registry = CallsiteRegistry.create()
+    let site = Callsite.create(42)
+    assert(registry.register(site, "test").is_ok())
+    let writer: LogWriteFn = |_frame| { return Err(LogSinkErr.WriteFailed) }
+    let sink = StreamSink.create(writer)
+    let mut logger = Logger.create(LogFilter.create(LogLevel.Info), registry, JsonLayout.create(), sink)
+    defer logger.destroy()
+    assert(logger.emit_enabled(LogLevel.Info, site, "deferred", LogFields.empty()).is_ok())
+    match logger.drain_one() {
+        Err(LogSinkErr.WriteFailed) => {},
+        _ => assert(false),
+    }
 }

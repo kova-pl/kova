@@ -12,6 +12,89 @@ struct HirFnId { slot: i64, }
 struct HirBindingId { slot: i64, }
 struct HirIslandId { slot: i64, }
 
+// Expressions produced by the source parser after type resolution.
+// Operands refer to earlier entries in this function's expression pool.
+enum HirFrontendValue {
+    Integer(u64),
+    Text(String),
+    Boolean(bool),
+    Binding(String),
+    Unary(String, i64),
+    Binary(String, i64, i64),
+    Call(String, i64, i64),
+    OperandForm(String, i64, i64),
+    Cast(i64),
+    Closure(String, String, String, i64, i64),
+    If(i64, i64, i64),
+    Construct(String, String, String, String, i64, i64),
+    Field(i64, String, String),
+    Index(i64, i64),
+    Length(i64),
+    IndexLiteral(u64),
+    Block(i64, i64, i64, bool),
+    Wrap(String, i64, i64),
+    StackWords(String, i64, u64, bool),
+    Recover(String, i64, String, String, i64),
+    With(i64),
+    WithMemory(i64, String, i64),
+    Match(i64, i64, i64),
+}
+
+struct HirFrontendExpr {
+    type_name: String,
+    value: HirFrontendValue,
+}
+
+struct HirFrontendArgument {
+    value: i64,
+    field: String = "",
+}
+
+struct HirFrontendStmt {
+    opcode: String,
+    binding: String = "",
+    operator: String = "",
+    binding_type: String = "",
+    place: i64 = -1,
+    value: i64 = -1,
+    line: i64,
+}
+
+struct HirFrontendMatchArm {
+    pattern: String,
+    tag: i64 = 0,
+    tag_text: String = "",
+    enum_name: String = "",
+    branch: i64 = -1,
+}
+
+struct HirFrontendInlineStmt {
+    buffer: i64,
+    rendered: String,
+    statement: HirFrontendStmt,
+}
+
+struct HirFrontendBody {
+    symbol: String,
+    expressions: Vec[HirFrontendExpr],
+    arguments: Vec[HirFrontendArgument],
+    statements: Vec[HirFrontendStmt],
+    inline_blocks: Vec[HirFrontendStmt],
+    match_arms: Vec[HirFrontendMatchArm],
+    result_type: String,
+    without_kir: bool = false,
+}
+
+struct HirFrontendCapture {
+    expressions: Vec[(String, HirFrontendExpr)],
+    arguments: Vec[HirFrontendArgument],
+    statements: Vec[HirFrontendStmt],
+    inline_blocks: Vec[HirFrontendStmt],
+    match_arms: Vec[HirFrontendMatchArm],
+    inline_statements: Vec[HirFrontendInlineStmt],
+    statement_buffer: i64 = -1,
+}
+
 const HIR_TY_I64: i64 = 1
 const HIR_TY_I32: i64 = 2
 const HIR_TY_U64: i64 = 3
@@ -37,6 +120,17 @@ const HIR_TY_FROZEN_ISLAND: i64 = 22
 const HIR_TY_SLOT_MAP: i64 = 23
 const HIR_TY_HANDLE: i64 = 24
 const HIR_TY_VEC: i64 = 25
+const HIR_TY_I8: i64 = 26
+const HIR_TY_I16: i64 = 27
+const HIR_TY_U16: i64 = 28
+const HIR_TY_ISIZE: i64 = 29
+const HIR_TY_USIZE: i64 = 30
+const HIR_TY_F32: i64 = 31
+const HIR_TY_CHAR: i64 = 32
+const HIR_TY_I128: i64 = 33
+const HIR_TY_U128: i64 = 34
+const HIR_TY_ARRAY: i64 = 35
+const HIR_TY_FN_PTR: i64 = 36
 
 const HIR_REF_NONE: i64 = 0
 const HIR_REF_MUT: i64 = 1
@@ -68,6 +162,12 @@ struct HirVariant {
     fields: Vec[HirField],
 }
 
+struct HirCallableType {
+    result: HirTypeId,
+    params: Vec[HirTypeId],
+    effects: i64,
+}
+
 struct HirType {
     kind: i64,
     name: String,
@@ -76,6 +176,8 @@ struct HirType {
     // values these slots hold the element/root/tag and error/value arguments.
     element: HirTypeId = HirTypeId { slot: -1 },
     second: HirTypeId = HirTypeId { slot: -1 },
+    array_len: i64 = -1,
+    callable: Option[HirCallableType] = None,
     slice_mut: bool = false,
     is_view: bool = false,
     kir_type: String = "",
@@ -87,6 +189,9 @@ struct HirType {
     has_raw_slice_field: bool = false,
     has_any_error_field: bool = false,
     is_arena_allocated: bool = false,
+    repr_c: bool = false,
+    has_invariant_seal: bool = false,
+    has_frozen_backing: bool = false,
     fields: Vec[HirField],
     variants: Vec[HirVariant],
 }
@@ -157,6 +262,15 @@ struct HirExpr {
     projection: i64 = HIR_PROJECTION_NONE,
     may_trap: bool = false,
     may_cancel: bool = false,
+}
+
+// An atomic expression is resolved before KIR emission. The ordering operands
+// are compile-time values and never enter the runtime operand list.
+struct HirAtomic {
+    op: String,
+    width: String,
+    success: String,
+    failure: String,
 }
 
 const HIR_STMT_LET: i64 = 1
@@ -253,8 +367,12 @@ struct HirDiagnostic {
 }
 
 fn hir_module(name: String) -> HirModule {
+    return hir_module_with_types(name, HirTypeTable { rows: Vec[HirType].new() })
+}
+
+fn hir_module_with_types(name: String, types: HirTypeTable) -> HirModule {
     return HirModule {
-        name: name, types: HirTypeTable { rows: Vec[HirType].new() },
+        name: name, types: types,
         exprs: Vec[HirExpr].new(), stmts: Vec[HirStmt].new(),
         bodies: Vec[HirBody].new(), functions: Vec[HirFn].new(),
         islands: Vec[HirIsland].new(),

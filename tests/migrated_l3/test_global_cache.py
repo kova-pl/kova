@@ -221,7 +221,7 @@ def single_function_edit(value: int) -> str:
 class GlobalCacheCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="keel-global-cache-py-")
-        self.work = Path(self.tmp.name)
+        self.work = Path(self.tmp.name).resolve()
         self.cache = self.work / "cache"
         self.tmpdir = self.work / "tmp"
         self.tmpdir.mkdir()
@@ -230,9 +230,14 @@ class GlobalCacheCase(unittest.TestCase):
             "KEEL_CGU_COUNT": "4",
             "KEEL_CGU_CACHE": "1",
             "KEEL_CORO_MODE": "stackful",
+            "KOVA_CACHE_DIR": "",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
+            "KEEL_CACHE_DIR": "",
             "KEEL_GLOBAL_CACHE_DIR": str(self.cache),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),
-            "KEEL_FRONTEND_CACHE": "0",
+            # Exercise serialized KIR and the CGU manifest, including deserialization on misses.
+            "KEEL_FRONTEND_CACHE": "1",
+            "KEEL_NOOP_FASTPATH": "0",
             "HOME": str(self.work / "home"),
             "XDG_CACHE_HOME": str(self.work / "home" / ".cache"),
             "TMPDIR": str(self.tmpdir),
@@ -270,7 +275,7 @@ class GlobalCacheCase(unittest.TestCase):
             ["cache", "info", "--format=json", f"--global-cache-dir={self.cache}"],
             env=self.env,
         )
-        self.assertEqual(json.loads(result.stdout)["global_cache"], str(self.cache),
+        self.assertEqual(Path(json.loads(result.stdout)["global_cache"]), self.cache,
                          transcript(result))
 
     def make_worktree(self, name: str) -> Path:
@@ -281,6 +286,7 @@ class GlobalCacheCase(unittest.TestCase):
 
     def build(self, worktree: Path, output: str = "program", *options: str,
               env: dict | None = None, expect_cold: bool | None = None):
+        output += SUFFIX
         arguments = [
             "build", "main.kova", "--timings", "--json",
             f"--global-cache-dir={self.cache}", *options, "-o", output,
@@ -365,7 +371,7 @@ class GlobalCacheCase(unittest.TestCase):
         warm_binary, _, _ = self.build(first, expect_cold=False)
         self.assertEqual(warm_binary, first_binary)
         move_binary, moved, _ = self.build(second, expect_cold=False)
-        self.assertEqual(move_binary, second / "program")
+        self.assertEqual(move_binary, second / f"program{SUFFIX}")
         self.assertEqual(moved["cgu_total"], cold["cgu_total"], moved)
         self.assertEqual(moved["cgu_hits"], moved["cgu_total"], moved)
         self.assertEqual(moved["cgu_misses"], 0, moved)
@@ -495,6 +501,9 @@ class GlobalCacheCase(unittest.TestCase):
         worktree = self.make_worktree("worktree-manifest")
         _, cold, _ = self.build(worktree, expect_cold=True)
         manifest = self.manifest()
+        if os.name == "nt":
+            # Windows requires clearing the read-only attribute before deletion.
+            manifest.chmod(stat.S_IWRITE)
         manifest.unlink()
         binary, fallback, _ = self.build(worktree)
         self.assertEqual(fallback["cgu_hits"], fallback["cgu_total"], fallback)

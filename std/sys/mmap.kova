@@ -1,0 +1,161 @@
+//! Read-only mapping and suspend-frame reclamation authorization.
+
+package std.sys.mmap
+
+pub enum PageLeaseErr {
+    MisalignedPage,
+    WritableMappingRejected,
+    InFlightExternalAccess,
+    AlreadyFinalized,
+}
+
+pub const PAGE_STATE_ACTIVE: i32 = 1
+pub const PAGE_STATE_CANCEL_REQUESTED: i32 = 2
+pub const PAGE_STATE_EXTERNAL_ACCESS_ENDED: i32 = 3
+pub const PAGE_STATE_FINALIZED_ONCE: i32 = 4
+
+/// Linear authorization token, not an OS mapping owner. Transitions only report
+/// permission to unmap; the caller performs the physical unmap after Ok(true).
+/// Uniqueness is per token, not per numeric cookie: the trusted mapping owner
+/// must issue exactly one token per mapping lifetime and report external access
+/// ended only after all users have quiesced. Cookies are not globally registered.
+/// Register `defer token.destroy()` when only discarding the authorization.
+@unique
+pub struct PageLease {
+    mapping_cookie: u64,
+    byte_len: usize,
+    page_align: usize,
+    state: i32,
+}
+
+impl PageLease {
+    /// Validate mapping metadata and mint an authorization. The caller must own
+    /// the mapping and must not mint another token for the same live mapping.
+    /// This constructor neither creates nor validates an OS mapping.
+    pub fn map_readonly_checked(cookie: u64, byte_len: usize, page_align: usize, writable: bool) -> Result[PageLease, PageLeaseErr] {
+        if writable {
+            return Err(PageLeaseErr.WritableMappingRejected)
+        }
+        if page_align < 4096 || (page_align & (page_align - 1)) != 0 {
+            return Err(PageLeaseErr.MisalignedPage)
+        }
+        return Ok(PageLease {
+            mapping_cookie: cookie,
+            byte_len: byte_len,
+            page_align: page_align,
+            state: PAGE_STATE_ACTIVE,
+        })
+    }
+
+    pub fn request_cancel(move self) -> PageLease {
+        let PageLease { mapping_cookie, byte_len, page_align, state } = move self
+        let next = if state == PAGE_STATE_ACTIVE { PAGE_STATE_CANCEL_REQUESTED } else { state }
+        return PageLease { mapping_cookie, byte_len, page_align, state: next }
+    }
+
+    pub fn mark_external_access_ended(move self) -> PageLease {
+        let PageLease { mapping_cookie, byte_len, page_align, state } = move self
+        let can_end = state == PAGE_STATE_ACTIVE || state == PAGE_STATE_CANCEL_REQUESTED
+        let next = if can_end { PAGE_STATE_EXTERNAL_ACCESS_ENDED } else { state }
+        return PageLease { mapping_cookie, byte_len, page_align, state: next }
+    }
+
+    /// Consume the current token and return its successor plus the transition
+    /// result. Inspect Ok(true) before physically unmapping. On either error the
+    /// successor retains its state; finalized successors can never reactivate.
+    /// Consume the successor too, for example with `defer successor.destroy()`.
+    pub fn finalize_unmap_once(move self) -> (PageLease, Result[bool, PageLeaseErr]) {
+        if self.state == PAGE_STATE_FINALIZED_ONCE {
+            return (move self, Err(PageLeaseErr.AlreadyFinalized))
+        }
+        if self.state != PAGE_STATE_EXTERNAL_ACCESS_ENDED {
+            return (move self, Err(PageLeaseErr.InFlightExternalAccess))
+        }
+        let PageLease { mapping_cookie, byte_len, page_align, .. } = move self
+        return (PageLease { mapping_cookie, byte_len, page_align, state: PAGE_STATE_FINALIZED_ONCE }, Ok(true))
+    }
+
+    /// Consume only the authorization token; safe in defer, including in-flight
+    /// states. Does not unmap, end external access, or report a transition.
+    /// Use finalize_unmap_once when an unmap authorization must be inspected.
+    pub fn destroy(move self) -> void {
+        let PageLease { state: _state, .. } = move self
+    }
+}
+
+/// Linear cancellation/reclamation authorization, not a frame allocation owner.
+/// The frame owner must mint one ledger per frame generation, route completions
+/// to that ledger, and physically free only when try_reclaim_frame returns true.
+/// Generations are caller supplied, not a global registry of live frames.
+@unique
+pub struct SuspendFrameCancelLedger {
+    state: SuspendFrameCancelState,
+}
+
+struct SuspendFrameCancelState {
+    frame_gen: u64,
+    pinned_for_ffi: bool,
+    cancel_requested: bool,
+    external_access_ended: bool,
+    cleanup_suspended_count: i64,
+    cleanup_completed_count: i64,
+    physically_freed: bool,
+}
+
+impl SuspendFrameCancelLedger {
+    /// The caller must own this frame generation's sole reclamation authority.
+    @no_alloc
+    @no_suspend
+    pub fn new(frame_gen: u64, pinned_for_ffi: bool) -> SuspendFrameCancelLedger {
+        return SuspendFrameCancelLedger { state: SuspendFrameCancelState {
+            frame_gen: frame_gen,
+            pinned_for_ffi: pinned_for_ffi,
+            cancel_requested: false,
+            external_access_ended: !pinned_for_ffi,
+            cleanup_suspended_count: 0,
+            cleanup_completed_count: 0,
+            physically_freed: false,
+        } }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn on_late_io_completion(move self, completion_gen: u64) -> (SuspendFrameCancelLedger, bool) {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        if completion_gen != ledger.frame_gen {
+            return (SuspendFrameCancelLedger { state: ledger }, false)
+        }
+        ledger.external_access_ended = true
+        return (SuspendFrameCancelLedger { state: ledger }, true)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn run_cleanup_with_resuspend(move self) -> SuspendFrameCancelLedger {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        ledger.cleanup_suspended_count += 1
+        ledger.cleanup_completed_count += 1
+        return SuspendFrameCancelLedger { state: ledger }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn try_reclaim_frame(move self) -> (SuspendFrameCancelLedger, bool) {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        if ledger.physically_freed || !ledger.external_access_ended || ledger.cleanup_completed_count != 1 {
+            return (SuspendFrameCancelLedger { state: ledger }, false)
+        }
+        ledger.physically_freed = true
+        return (SuspendFrameCancelLedger { state: ledger }, true)
+    }
+
+    /// Consume only the tracking token, including with `defer token.destroy()`.
+    /// Does not free a frame or run cleanup. Use try_reclaim_frame and inspect
+    /// its boolean when physical reclamation is required; consume its successor.
+    pub fn destroy(move self) -> void {
+        let SuspendFrameCancelLedger { state: _state } = move self
+    }
+}

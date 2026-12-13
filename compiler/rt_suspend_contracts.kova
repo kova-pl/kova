@@ -1,0 +1,106 @@
+package stage1.rt_suspend_contracts
+
+import std.text.{byte_at, byte_slice, find_byte_offset, starts_with}
+
+// These calls have dedicated stackless lowering in llvm_ir_stackless_emit.
+pub const LIS_YIELD: String = "keel_coro_yield"
+pub const LIS_SLEEP: String = "keel_io_reactor_sleep_ns"
+pub const LIS_RECV: String = "keel_sync_chan_recv"
+pub const LIS_CHUNK: String = "keel_wasm_require_chunk"
+
+pub fn rt_has_stackless_suspend_lowering(name: String) -> bool {
+    return name == LIS_YIELD || name == LIS_SLEEP || name == LIS_RECV ||
+        name == "keel_sync_chan_send" || name == LIS_CHUNK
+}
+
+// These ABI calls can yield, park, or invoke a suspending callback. The
+// stackless planner must fall back because it has no lowering for them.
+const STACKFUL_SUSPEND: [62]String = [
+    "keel_coro_park_with_waker",
+    "keel_io_reactor_wait_fd",
+    "keel_io_reactor_destroy",
+    "keel_reactor_wait_fd",
+    "keel_reactor_sleep_ns",
+    "keel_reactor_destroy",
+    "keel_tcp_accept",
+    "keel_tcp_connect_loopback",
+    "keel_tcp_connect_addr",
+    "keel_tcp_listen_addr",
+    "keel_tcp_send_bytes",
+    "keel_tcp_send_str",
+    "keel_tcp_recv_bytes",
+    "keel_tcp_recv_str",
+    "keel_sync_chan_reserve",
+    "keel_sync_mutex_lock",
+    "keel_sync_sem_acquire",
+    "keel_sync_completion_wait",
+    "keel_mutex_lock",
+    "keel_rwlock_read_lock",
+    "keel_rwlock_write_lock",
+    "keel_completion_wait",
+    "keel_shutdown_wait",
+    "keel_comutex_lock",
+    "keel_semaphore_acquire_wait",
+    "keel_upgradable_rwlock_read_wait",
+    "keel_upgradable_rwlock_write_wait",
+    "keel_upgradable_rwlock_upgradable_wait",
+    "keel_upgradable_rwlock_upgrade_wait",
+    "keel_once_call",
+    "keel_once_map_get_wait",
+    "keel_singleflight_do",
+    "keel_singleflight_do_wait",
+    "keel_oneshot_i64_recv_wait",
+    "keel_watch_i64_changed_wait",
+    "keel_broadcast_i64_recv_wait",
+    "keel_mpmc_chan_reserve_wait",
+    "keel_mpmc_chan_send_wait",
+    "keel_mpmc_chan_recv_wait",
+    "keel_select_wait",
+    "keel_abi_select_wait",
+    "keel_abi_select_wait_fair",
+    "keel_abi_select_wait_inline",
+    "keel_abi_select_wait_inline_ex",
+    "keel_vthread_chan_recv",
+    "keel_vthread_chan_send",
+    "keel_vthread_select",
+    "keel_vthread_join",
+    "keel_vthread_destroy",
+    "keel_vthread_scope_join",
+    "keel_vthread_scope_join_error",
+    "keel_vthread_scope_destroy",
+    "keel_vscope_join",
+    "keel_vscope_destroy",
+    "keel_vsupervisor_drain",
+    "keel_vsupervisor_destroy",
+    "keel_task_scope_join_all",
+    "keel_task_scope_race",
+    "keel_task_scope_guard_leave",
+    "keel_supervisor_shutdown_and_drain",
+    "keel_ffi_offload_blocking",
+    "keel_vthread_offload_cpu",
+]
+
+pub fn is_suspend_primitive(name: String) -> bool {
+    if !starts_with(name, "keel_") { return false }
+    if rt_has_stackless_suspend_lowering(name) { return true }
+    for i in 0..STACKFUL_SUSPEND.len() {
+        if name == STACKFUL_SUSPEND[i] { return true }
+    }
+    return false
+}
+
+// Cheap KIR prefilter. A text match can trigger verification, but the parsed
+// callers and effects determine whether a suspension actually exists.
+pub fn kir_mentions_suspend_primitive(text: String) -> bool {
+    let mut cursor = 0
+    while let Some(start) = find_byte_offset(text, "keel_", cursor) {
+        cursor = start + 5
+        while true {
+            let c = byte_at(text, cursor)
+            if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { break }
+            cursor += 1
+        }
+        if is_suspend_primitive(byte_slice(text, start, cursor)) { return true }
+    }
+    return false
+}

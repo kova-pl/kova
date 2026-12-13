@@ -1,0 +1,336 @@
+package rt.net.dns
+
+import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_fetch_sub_u32, atomic_load_usize,
+                 atomic_store_usize, atomic_load_bool, atomic_store_bool}
+import rt.mem.allocation.{calloc, free}
+import rt.net.egress.{check, read, write}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock,
+                        keel_os_mutex_unlock, keel_os_cond_create}
+
+pub extern "C" fn keel_default_reactor() -> usize
+pub extern "C" fn keel_cancel_current() -> usize
+pub extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+pub extern "C" fn kova_pal_net_next(address: usize) -> usize
+pub extern "C" fn freeaddrinfo(address: usize)
+extern "C" fn kova_pal_net_lookup(host: usize, service: usize, udp: bool, numeric: bool) -> usize
+extern "C" fn kova_pal_net_name(address: usize, text: usize, capacity: i32) -> bool
+extern "C" fn keel_os_thread_start(thread: usize, entry: extern "C" fn(usize), context: usize) -> bool
+extern "C" fn keel_os_thread_detach(thread: usize)
+extern "C" fn kova_pal_net_dns_cell() -> usize
+extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
+extern "C" fn keel_os_cond_signal(cond: *mut void)
+extern "C" fn keel_os_cond_destroy(cond: *mut void)
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn keel_completion_init(done: usize)
+extern "C" fn keel_completion_complete(done: usize)
+extern "C" fn keel_completion_wait(done: usize, cancel: usize, deadline: i64) -> i32
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_rt_alloc_cstr(bytes: usize) -> usize
+extern "C" fn kova_core_empty_cstr() -> usize
+extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn getenv(name: String) -> usize
+extern "C" fn strlen(text: usize) -> usize
+extern "C" fn memcpy(out: usize, from: usize, size: usize) -> usize
+
+pub const DESTINATION: i32 = 0
+pub const BIND: i32 = 1
+const OFFLOAD: i32 = 2
+const HOST_CAPACITY: usize = 1025
+
+@repr(.c)
+struct Job {
+    done: [4]usize,
+    refs: u32,
+    abandoned: bool,
+    udp: bool,
+    addresses: usize,
+    host: [1025]u8,
+    service: [6]u8,
+}
+
+@repr(.c)
+struct Queue {
+    gate: *mut void,
+    available: *mut void,
+    slots: usize,
+    capacity: usize,
+}
+
+@repr(.c)
+struct Cursor { head: usize, count: usize }
+
+fn cursor_at(queue: *mut Queue) -> usize { return builtin.addr(queue) + sizeof[Queue]() as usize }
+
+const INITIALIZING: usize = 1
+const FAILED: usize = 2
+const JOB_ADDRESSES: usize = 40
+const JOB_HOST: usize = 48
+
+fn job_refs(job: usize) -> usize { return job + sizeof[[4]usize]() as usize }
+fn job_abandoned(job: usize) -> usize { return job_refs(job) + 4 }
+
+fn release(job: usize) {
+    if atomic_fetch_sub_u32(job_refs(job), 1) == 1 {
+        let addresses = read[usize](job + JOB_ADDRESSES)
+        unsafe {
+            if addresses != 0 { freeaddrinfo(addresses) }
+            free(job)
+        }
+    }
+}
+
+fn wait(job: usize, cancel: usize, deadline: i64) -> usize {
+    let mut addresses: usize = 0
+    if unsafe { keel_completion_wait(job, cancel, deadline) } == 1 {
+        addresses = read[usize](job + JOB_ADDRESSES)
+        write[usize](job + JOB_ADDRESSES, 0)
+    } else {
+        atomic_store_bool(job_abandoned(job), true, .Release)
+    }
+    release(job)
+    return addresses
+}
+
+fn worker(queue: *mut Queue) {
+    unsafe {
+        let gate = (*queue).gate
+        while true {
+            keel_os_mutex_lock(gate)
+            let cursor = cursor_at(queue)
+            let mut state = read[Cursor](cursor)
+            while state.count == 0 {
+                let _ = keel_os_cond_wait((*queue).available, gate, 0)
+                state = read[Cursor](cursor)
+            }
+            let slot = (*queue).slots + state.head * sizeof[usize]() as usize
+            let job = read[usize](slot)
+            write[usize](slot, 0)
+            state.head = (state.head + 1) % (*queue).capacity
+            state.count -= 1
+            write[Cursor](cursor, state)
+            keel_os_mutex_unlock(gate)
+
+            if !atomic_load_bool(job_abandoned(job), .Acquire) {
+                let host = job + JOB_HOST
+                let udp = read[bool](job_abandoned(job) + 1)
+                write[usize](job + JOB_ADDRESSES, kova_pal_net_lookup(host, host + HOST_CAPACITY, udp, false))
+            }
+            // Publish before releasing the worker's reference. Cancellation only
+            // drops the waiter reference, so a resolver already running can finish.
+            keel_completion_complete(job)
+            release(job)
+        }
+    }
+}
+
+fn setting(name: String, fallback: usize, maximum: usize) -> usize {
+    let mut cursor = unsafe { getenv(name) }
+    if cursor == 0 { return fallback }
+    let mut number: usize = 0
+    while read[u8](cursor) != 0 {
+        let digit = read[u8](cursor)
+        if digit < 48 || digit > 57 { return fallback }
+        number = number * 10 + builtin.lossy_to[usize](digit - 48)
+        if number > maximum { return fallback }
+        cursor += 1
+    }
+    return if number == 0 { fallback } else { number }
+}
+
+fn init() -> usize {
+    let workers = setting("KEEL_DNS_WORKERS", 4, 32)
+    let capacity = setting("KEEL_DNS_QUEUE_CAPACITY", 512, 4096)
+    let gate = keel_os_mutex_create()
+    if builtin.addr(gate) == 0 { return 0 }
+    let available = keel_os_cond_create()
+    if builtin.addr(available) == 0 {
+        keel_os_mutex_delete(gate)
+        return 0
+    }
+    let header = (sizeof[Queue]() + sizeof[Cursor]()) as usize
+    let handle_offset = header + capacity * sizeof[usize]() as usize
+    let address = unsafe { calloc(1, handle_offset + sizeof[usize]() as usize) }
+    if address != 0 {
+        write[Queue](address, Queue { gate: gate, available: available, slots: address + header, capacity: capacity })
+        let entry: extern "C" fn(usize) = |arg: usize| { worker(unsafe { ptr.from_addr[*mut Queue](arg) }) }
+        let mut started: usize = 0
+        // pthread_t and Win64 HANDLE fit in one native word.
+        let thread = address + handle_offset
+        while started < workers && unsafe { keel_os_thread_start(thread, entry, address) } {
+            unsafe { keel_os_thread_detach(read[usize](thread)) }
+            started += 1
+        }
+        if started > 0 { return address }
+        unsafe { free(address) }
+    }
+    unsafe { keel_os_cond_destroy(available); free(builtin.addr(available)) }
+    keel_os_mutex_delete(gate)
+    return 0
+}
+
+fn queue() -> *mut Queue {
+    let cell = unsafe { kova_pal_net_dns_cell() }
+    let mut address = atomic_load_usize(cell, .Acquire)
+    if address == 0 && atomic_cmpxchg_usize_raw(cell, 0, INITIALIZING, 0) {
+        address = init()
+        atomic_store_usize(cell, if address == 0 { FAILED } else { address }, .Release)
+    } else {
+        while address <= INITIALIZING {
+            unsafe { keel_carrier_spin_yield() }
+            address = atomic_load_usize(cell, .Acquire)
+        }
+    }
+    return unsafe { ptr.from_addr[*mut Queue](if address == FAILED { 0 } else { address }) }
+}
+
+fn create(host: usize, length: usize, service: usize, udp: bool) -> usize {
+    let job = unsafe { calloc(1, sizeof[Job]() as usize) }
+    if job == 0 { return 0 }
+    write[u32](job_refs(job), 2)
+    unsafe {
+        write[bool](job_abandoned(job) + 1, udp)
+        keel_completion_init(job)
+        let _ = memcpy(job + JOB_HOST, host, length + 1)
+        let _ = memcpy(job + JOB_HOST + HOST_CAPACITY, service, strlen(service) + 1)
+    }
+    return job
+}
+
+fn enqueue(queue: *mut Queue, job: usize) -> bool {
+    unsafe {
+        let cursor = cursor_at(queue)
+        let mut state = read[Cursor](cursor)
+        if state.count == (*queue).capacity { return false }
+        let tail = (state.head + state.count) % (*queue).capacity
+        write[usize]((*queue).slots + tail * sizeof[usize]() as usize, job)
+        state.count += 1
+        write[Cursor](cursor, state)
+        keel_os_cond_signal((*queue).available)
+        return true
+    }
+}
+
+fn port_text(port: i64, out: usize) {
+    let mut digits: usize = 1
+    let mut remaining = port
+    while remaining >= 10 { digits += 1; remaining /= 10 }
+    write[u8](out + digits, 0)
+    remaining = port
+    while digits > 0 {
+        digits -= 1
+        write[u8](out + digits, builtin.lossy_to[u8](remaining % 10) + 48)
+        remaining /= 10
+    }
+}
+
+pub fn resolve(host: usize, port: i64, udp: bool, mode: i32) -> usize {
+    if host == 0 || read[u8](host) == 0 || port < 0 || port > 65535 || unsafe { keel_default_reactor() } == 0 {
+        return 0
+    }
+    let mut length: usize = 0
+    while length < HOST_CAPACITY && read[u8](host + length) != 0 { length += 1 }
+    if length == HOST_CAPACITY { return 0 }
+    let cancel = unsafe { keel_cancel_current() }
+    if unsafe { keel_cancel_is_canceled(cancel) } { return 0 }
+
+    let text = unsafe { calloc(1, 6) }
+    if text == 0 { return 0 }
+    defer { unsafe { free(text) } }
+    port_text(port, text)
+    if mode != OFFLOAD {
+        let literal = unsafe { kova_pal_net_lookup(host, text, udp, true) }
+        if literal != 0 { return literal }
+    }
+    // An IP rule cannot authorize a listener's hostname lookup.
+    if mode == BIND && !check(host, port, 0, false) { return 0 }
+    let q = queue()
+    if builtin.addr(q) == 0 { return 0 }
+    let job = create(host, length, text, udp)
+    if job == 0 { return 0 }
+    let gate = unsafe { (*q).gate }
+    unsafe { keel_os_mutex_lock(gate) }
+    let queued = enqueue(q, job)
+    unsafe { keel_os_mutex_unlock(gate) }
+    if !queued {
+        unsafe { free(job) }
+        return 0
+    }
+    return wait(job, cancel, 0)
+}
+
+pub fn burst_for_test() -> i64 {
+    if unsafe { keel_default_reactor() } == 0 { return 0 }
+    let q = queue()
+    if builtin.addr(q) == 0 { return 0 }
+    let mut jobs: [256]usize = [0; 256]
+    let mut count = 0
+    let host = builtin.lossy_to[usize](unsafe { keel_str_address("localhost") })
+    let service = builtin.lossy_to[usize](unsafe { keel_str_address("80") })
+    let gate = unsafe { (*q).gate }
+    unsafe { keel_os_mutex_lock(gate) }
+    while count < 256 {
+        let job = create(host, 9, service, false)
+        if job == 0 || !enqueue(q, job) {
+            unsafe { free(job) }
+            break
+        }
+        jobs[count] = job
+        count += 1
+    }
+    unsafe { keel_os_mutex_unlock(gate) }
+    let deadline = builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() } + 15000000000)
+    let mut completed: i64 = 0
+    for i in 0..count {
+        let addresses = wait(jobs[i], 0, deadline)
+        if addresses != 0 {
+            completed += 1
+            unsafe { freeaddrinfo(addresses) }
+        }
+    }
+    return completed
+}
+
+pub fn resolve_host(host: usize, port: i64) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if !check(host, port, 0, true) { return empty }
+    let addresses = resolve(host, port, false, OFFLOAD)
+    if addresses == 0 { return empty }
+    let buffer = unsafe { calloc(1, HOST_CAPACITY) }
+    if buffer == 0 {
+        unsafe { freeaddrinfo(addresses) }
+        return empty
+    }
+    defer { unsafe { free(buffer) } }
+    let mut size: usize = 0
+    let mut addr = addresses
+    while addr != 0 {
+        if check(host, port, addr, false) && unsafe { kova_pal_net_name(addr, buffer, 1025) } {
+            let extra = unsafe { strlen(buffer) } + 1
+            if extra > (~(0 as usize)) - size {
+                unsafe { freeaddrinfo(addresses) }
+                return empty
+            }
+            size += extra
+        }
+        addr = unsafe { kova_pal_net_next(addr) }
+    }
+    let result: usize = if size == 0 { 0 } else { unsafe { keel_rt_alloc_cstr(size - 1) } }
+    if result != 0 {
+        let mut used: usize = 0
+        addr = addresses
+        while addr != 0 {
+            if check(host, port, addr, false) && unsafe { kova_pal_net_name(addr, buffer, 1025) } {
+                let length = unsafe { strlen(buffer) }
+                if length >= size - used { break }
+                let _ = unsafe { memcpy(result + used, buffer, length) }
+                used += length
+                write[u8](result + used, 10)
+                used += 1
+            }
+            addr = unsafe { kova_pal_net_next(addr) }
+        }
+        write[u8](result + (if used == 0 { 0 } else { used - 1 }), 0)
+    }
+    unsafe { freeaddrinfo(addresses) }
+    return if result == 0 { empty } else { result }
+}

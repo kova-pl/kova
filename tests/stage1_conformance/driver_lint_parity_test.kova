@@ -1,31 +1,40 @@
 package kova_stage1
 
-// Copy compiler/*.kova and this file into a private directory, then run
-// kova check/run driver_lint_parity_test.kova. Optional argv[1] is the native
-// compiler for live Kovar parity against C++ lint and semantic body facts.
+// Run a copy beside compiler/kova_s1.kova. Optional argv[1] is the native
+// compiler for live parity with semantic body facts.
 import driver_fmt_lint
 import driver_check
 import runtime_abi
 import std.collections.{Vec}
+import std.crypto.{sha256_hex}
 import std.mem.{ArenaMgr}
 import std.json.{JsonBuilder, JsonCursor}
-import std.text.{contains, starts_with}
-import std.os.{args, run_process}
+import std.text.{contains, ends_with, starts_with}
+import std.process.{Cmd, current_args}
 
 extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+
+fn stage1_version() -> String { return "driver-lint-parity" }
+fn host_content_sha256(text: String) -> String { return sha256_hex(text) }
 
 fn parity_ok[T](result: Result[T, String]) -> T {
     return result catch error { assert_msg(false, error); parity_ok(result) }
 }
 fn parity_empty(path: String) -> Result[String, String] { return Ok("{\"diagnostics\":[],\"lints\":[]}") }
 fn parity_write(path: String, text: String) { parity_ok(driver_tool_write(path, text)) }
+fn parity_invalid_options(inputs: Vec[String], options: DriverLintOptions) {
+    let report = driver_lint_run(inputs, options, parity_empty)
+    defer driver_lint_run_destroy(report)
+    assert_eq(report.status, 2)
+}
 fn parity_has(report: DriverLintRun, code: String) -> bool {
     for warning in report.warnings { if warning.diagnostic.code == code { return true } }; return false
 }
 fn parity_process(program: String, arguments: Vec[String]) -> String {
-    let output = run_process(program, arguments, 4194304, 120000000000) catch { assert_msg(false, "process failed: " + program); return "" }
-    defer output.destroy(); assert_msg(output.exit_code == 0 && !output.timed_out && !output.signaled, "process status: " + program)
-    return output.stdout.to_str() catch { assert_msg(false, "process UTF-8"); "" }
+    let command = Cmd.new(program) catch { assert_msg(false, "invalid program: " + program); return "" }
+    let output = command.args(arguments).max_output_bytes(4194304).output() catch { assert_msg(false, "process failed: " + program); return "" }
+    defer output.destroy(); assert_msg(output.success(), "process status: " + program)
+    return output.stdout_str() catch { assert_msg(false, "process UTF-8"); "" }
 }
 fn parity_format(source: String) -> String {
     if source == "broken" { return "KEELFMTE1\ninvalid source" }
@@ -36,7 +45,7 @@ fn parity_fmt(root: String) {
     assert_eq(check.status, 1); assert_msg(contains(check.output, "No newline at end of file"), "stdin EOF marker")
     assert_msg(!contains(check.output, "\n<stdin>\n"), "stdin check has no path listing"); driver_fmt_report_destroy(check)
     let diff = driver_format_stdin_source("fn main(){}", DriverFmtOptions { check: false, diff: true }, parity_format)
-    assert_eq(diff.status, 0); assert_msg(contains(diff.output, "+fn main() {}\nfn main() {}\n"), "native stdin emits diff followed by formatted text"); driver_fmt_report_destroy(diff)
+    assert_eq(diff.status, 0); assert_msg(ends_with(diff.output, "+fn main() {}\n"), "stdin diff ends with the added line"); driver_fmt_report_destroy(diff)
     let invalid = driver_format_stdin_source("broken", DriverFmtOptions { check: false, diff: false }, parity_format)
     assert_eq(invalid.status, 2); assert_eq(invalid.diagnostics.len(), 1); driver_fmt_report_destroy(invalid)
     let clean = driver_format_stdin_source("fn main() {}\n", DriverFmtOptions { check: true, diff: true }, parity_format)
@@ -65,7 +74,7 @@ fn parity_fmt(root: String) {
     parity_write(root + "/explicit.txt", "fn main(){}")
     inputs.clear(); inputs.push(root + "/explicit.txt")
     let explicit = driver_format_paths(inputs, DriverFmtOptions { check: true, diff: false }, parity_format)
-    assert_eq(explicit.status, 1); driver_fmt_report_destroy(explicit)
+    assert_eq(explicit.status, 2); driver_fmt_report_destroy(explicit)
 }
 
 fn parity_rule_snapshot(path: String) -> Result[String, String] {
@@ -97,6 +106,10 @@ fn parity_rules(root: String) {
     let reversed = Vec[DriverToolDiagnostic].new(); defer reversed.destroy()
     parity_ok(driver_collect_lint("{\"lints\":[{\"code\":\"W0102\",\"severity\":\"warning\",\"message\":\"same\",\"fix_title\":\"keep fix\"}],\"diagnostics\":[{\"code\":\"W0102\",\"severity\":\"warning\",\"message\":\"same\"}]}", path, reversed))
     assert_eq(reversed.len(), 1); assert_msg(reversed.index_get(0).fix_title == "keep fix", "JSON field order cannot discard richer lint metadata")
+    reversed.clear()
+    parity_ok(driver_collect_lint("{\"diagnostics\":[{\"code\":\"W0102\",\"severity\":\"warning\",\"message\":\"compiler warning\"}],\"lints\":[]}", path, reversed))
+    assert_eq(reversed.len(), 1)
+    assert_msg(reversed.index_get(0).rule == "unused_variables", "mapped diagnostics survive an empty lint array")
     let missing_inputs = Vec[String].new(); defer missing_inputs.destroy(); missing_inputs.push(root + "/missing.kova")
     let legacy_missing = driver_lint_paths(missing_inputs, false, parity_empty)
     assert_eq(legacy_missing.status, 1); driver_lint_report_destroy(legacy_missing)
@@ -125,7 +138,8 @@ fn parity_progressive(root: String) {
     assert_eq(plain.warnings.len(), 1); assert_msg(parity_has(plain, "W1201"), "Kovar batch concatenation default warning"); driver_lint_run_destroy(plain)
     let hinted = driver_lint_run(inputs, DriverLintOptions { ai_hints: true, no_baseline: true }, parity_empty)
     defer driver_lint_run_destroy(hinted)
-    for code in ["W1201", "W1202", "W1203", "W1204"] { assert_msg(parity_has(hinted, code), "progressive rule " + code) }
+    for code in ["W1201", "W1203", "W1204"] { assert_msg(parity_has(hinted, code), "progressive rule " + code) }
+    assert_msg(!parity_has(hinted, "W1202"), "English substring rule is retired")
     let strict = driver_lint_run(inputs, DriverLintOptions { strict_ai: true, no_baseline: true }, parity_empty)
     assert_eq(strict.status, 0); assert_msg(parity_has(strict, "W1203"), "native strict AI is an alias for AI hints"); driver_lint_run_destroy(strict)
     parity_write(path, "// fn fake() { while true { new Buffer {} } }\n" +
@@ -163,8 +177,8 @@ fn parity_semantic(root: String) {
 
 fn parity_baseline(root: String) {
     parity_write(root + "/mod.kova", "Mod {name: \"kovar\"}\n")
-    assert_msg(driver_lint_finding_id("src/kovar.kova", "W_TAIL_ALLOC_IN_LOOP", "build_batch", "  text = text ++ \"x\" ") == "e3dd7aae6d35", "native FNV-1a ID and whitespace normalization")
-    let file = root + "/baseline.kova"; let ledger = root + "/keel.baseline.json"
+    assert_msg(driver_lint_finding_id("src/kovar.kova", "W_TAIL_ALLOC_IN_LOOP", "build_batch", "  text = text ++ \"x\" ") == "383039513af7", "v1 baseline FNV-1a ID and whitespace normalization")
+    let file = root + "/baseline.kova"; let ledger = root + "/kova.baseline.json"
     let source = "pub fn batch() { while true { let text = \"a\" ++ \"b\" } }\n"
     parity_write(file, source)
     let link_args = Vec[String].new(); defer link_args.destroy(); link_args.push(file); link_args.push(root + "/lint-link.kova")
@@ -188,10 +202,10 @@ fn parity_baseline(root: String) {
     assert_eq(moved.status, 0); assert_msg(moved.warnings.index_get(0).finding_id == id, "line movement preserves native finding id"); driver_lint_run_destroy(moved)
     let no_base = driver_lint_run(inputs, DriverLintOptions { deny_warnings: true, no_baseline: true }, parity_empty)
     assert_eq(no_base.status, 1); driver_lint_run_destroy(no_base)
-    for invalid_options in [DriverLintOptions { ack_all: true, reason: " \t" }, DriverLintOptions { ack: id, ack_all: true, reason: "why" },
-        DriverLintOptions { ack_all: true, no_baseline: true, reason: "why" }, DriverLintOptions { ack: "absent", reason: "why" }] {
-        let invalid = driver_lint_run(inputs, invalid_options, parity_empty); assert_eq(invalid.status, 2); driver_lint_run_destroy(invalid)
-    }
+    parity_invalid_options(inputs, DriverLintOptions { ack_all: true, reason: " \t" })
+    parity_invalid_options(inputs, DriverLintOptions { ack: id, ack_all: true, reason: "why" })
+    parity_invalid_options(inputs, DriverLintOptions { ack_all: true, no_baseline: true, reason: "why" })
+    parity_invalid_options(inputs, DriverLintOptions { ack: "absent", reason: "why" })
     parity_write(file, "pub fn batch() {}\n")
     let stale = driver_lint_run(inputs, DriverLintOptions { show_acked: true }, parity_empty)
     assert_eq(stale.stale_baseline_count, 1); assert_eq(stale.status, 0); assert_msg(parity_has(stale, "W1206"), "stale confirmation visible on request"); driver_lint_run_destroy(stale)
@@ -209,7 +223,7 @@ fn parity_baseline(root: String) {
     let retained = parity_ok(driver_lint_read_baseline(nested_path)); assert_eq(retained.len(), 1); retained.destroy()
     // A partial run prunes only successfully inspected files.
     let scoped = Vec[DriverLintBaselineEntry].new(); defer scoped.destroy()
-    scoped.push(DriverLintBaselineEntry { id: "old", file: "baseline.kova" }); scoped.push(DriverLintBaselineEntry { id: "keep", file: "other.kova" })
+    scoped.push(DriverLintBaselineEntry { id: "old", rule: "unused_variables", file: "baseline.kova" }); scoped.push(DriverLintBaselineEntry { id: "keep", rule: "unused_variables", file: "other.kova" })
     let warnings = Vec[DriverLintFinding].new(); defer warnings.destroy(); let analyzed = Vec[String].new(); defer analyzed.destroy(); analyzed.push("baseline.kova")
     driver_lint_prune_baseline(scoped, warnings, analyzed); assert_eq(scoped.len(), 1); assert_msg(scoped.index_get(0).id == "keep", "uninspected baseline retained")
     parity_write(ledger, "{\"schema_version\":99,\"entries\":[]}")
@@ -218,13 +232,14 @@ fn parity_baseline(root: String) {
     parity_write(file, "@allow(W_TAIL_ALLOC_IN_LOOP, reason: \"intentional cold batch\")\n" + source)
     let inline_source = parity_ok(driver_tool_read(file))
     let inline = driver_lint_run_overlay(inputs, DriverLintOptions { deny_warnings: true, no_baseline: true, show_acked: true }, |path: String, overlay: String| {
-        assert_msg(!contains(overlay, "@allow") && str_len(overlay) == str_len(inline_source), "allow hidden in memory with byte offsets preserved")
-        assert_msg(contains(overlay, "\n"), "overlay preserves line boundaries"); return parity_empty(path)
+        assert_msg(overlay == inline_source, "semantic analysis receives the original inline policy")
+        return parity_empty(path)
     })
     assert_eq(inline.status, 0); assert_eq(inline.acked_count, 1); assert_msg(inline.warnings.index_get(0).ack_status == "acked_inline", "audited inline allow"); driver_lint_run_destroy(inline)
     parity_write(file, "@allow(W_TAIL_ALLOC_IN_LOOP)\n" + source)
     let missing_reason = driver_lint_run(inputs, DriverLintOptions { deny_warnings: true, no_baseline: true }, parity_empty)
     assert_eq(missing_reason.status, 1); driver_lint_run_destroy(missing_reason)
+    parity_write(file, "pub fn batch() {}\n")
     let hard = driver_lint_run(inputs, DriverLintOptions { ack_all: true, reason: "cannot hide errors" }, |path: String| { return Ok("{\"diagnostics\":[{\"code\":\"E0202\",\"severity\":\"error\",\"message\":\"bad type\"}],\"lints\":[]}") })
     assert_eq(hard.status, 1); assert_eq(hard.errors.len(), 1); assert_eq(hard.acked_count, 0); driver_lint_run_destroy(hard)
 }
@@ -253,8 +268,8 @@ fn parity_suite() -> i64 {
     defer { unsafe { keel_fs_os_destroy(fs) }; let _removed = unsafe { keel_remove_dir(root) } }
     parity_fmt(root); parity_rules(root); parity_progressive(root); parity_semantic(root); parity_baseline(root)
     let _manifest_removed = unsafe { keel_fs_os_remove(fs, "mod.kova") }
-    let argv = args(); defer argv.destroy(); if argv.len() > 1 { parity_live(root, argv.index_get(1)) }
-    for name in ["fmt.kova", "fmt-link.kova", "fmt-clean-link.kova", "lint-link.kova", "explicit.txt", "ledger/nested/confirmed.json", "ledger/nested", "ledger", "rules.kova", "kovar.kova", "semantic.kova", "baseline.kova", "keel.baseline.json", "live.kova"] { let _removed = unsafe { keel_fs_os_remove(fs, name) } }
+    let argv = current_args(); defer argv.destroy(); if argv.len() > 1 { parity_live(root, argv.index_get(1)) }
+    for name in ["fmt.kova", "fmt-link.kova", "fmt-clean-link.kova", "lint-link.kova", "explicit.txt", "ledger/nested/confirmed.json", "ledger/nested", "ledger", "rules.kova", "kovar.kova", "semantic.kova", "baseline.kova", "kova.baseline.json", "live.kova"] { let _removed = unsafe { keel_fs_os_remove(fs, name) } }
     println("driver lint parity passed"); return 0
 }
 

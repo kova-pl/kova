@@ -1,0 +1,42 @@
+package conformance.coro_dual_entry_borrow_before
+
+import std.task.{TaskMgr}
+import std.mem.{ArenaMgr}
+
+extern "C" fn keel_coro_yield()
+extern "C" fn keel_sl_stats_spawned() -> i64
+
+struct Window {
+    value: i64,
+}
+
+fn worker(value: i64) {
+    let data: [3]i64 = [value, 22, 33]
+    let slice = data[1..3]
+    let view = Window { value: slice[0] }
+    let saved = view.value
+    unsafe { keel_coro_yield() }
+    assert_eq(saved, 22)
+}
+
+fn use_arena_view() {
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    with (mem: arena) {
+        let view = new Window { value: 42 }
+        let saved = view.value
+        unsafe { keel_coro_yield() }
+        assert_eq(saved, 42)
+    }
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    use_arena_view()
+    let saved = 11
+    mgr.spawn(move || { worker(saved) }) catch { assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)
+    return 0
+}

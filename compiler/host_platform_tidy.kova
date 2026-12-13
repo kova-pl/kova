@@ -4,7 +4,7 @@ package kova_stage1
 import host_platform_timings
 import host_project_build
 
-import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry,
+import std.sys.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry,
     manifest_lower_hex, build_manifest_destroy, workspace_manifest_destroy,
     parse_manifest, inherit_workspace_dependency,
     manifest_dependency_destroy, BuildOptionValue}
@@ -40,11 +40,11 @@ fn hps_children(path: String) -> Vec[String] {
 }
 
 fn hps_walk_tidy(root: String, fs: i64, relative: String, files: Vec[String]) {
-    let names = hps_children(if relative == "" { root } else { path_join(root, relative) })
+    let names = hps_children(if relative == "" { root } else { host_path_join(root, relative) })
     defer names.destroy()
     for name in names {
         if name == "" { continue }
-        let path = if relative == "" { name } else { path_join(relative, name) }
+        let path = if relative == "" { name } else { host_path_join(relative, name) }
         if unsafe { keel_fs_os_is_dir(fs, path) } != 0 {
             if name != "target" && !driver_excluded_directory(name) { hps_walk_tidy(root, fs, path, files) }
         } else if name != "mod.kova" &&
@@ -63,7 +63,7 @@ fn hps_tidy_scan(root: String, manifest_source: String, imports: Vec[String], mo
         let arena = ArenaMgr.create(9223372036854775807)
         defer arena.destroy()
         // The caller's sets outlive this per-file scanner.
-        let source = try driver_tool_read(path_join(root, file))
+        let source = try driver_tool_read(host_path_join(root, file))
         let stem = str_slice(file, 0, str_len(file) - 5)
         let path = if str_starts_with(stem, "src/") { str_slice(stem, 4, str_len(stem)) } else { stem }
         hps_add(modules, replace_all(path, "/", "."))
@@ -126,7 +126,7 @@ struct HpsLocalPackage { alias: String, package: String, root: String, version: 
 fn hps_local_package(root: String, alias: String, out: Vec[HpsLocalPackage], replace: bool) -> Result[void, String] {
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Ok(void) }
-    let manifest = try parse_manifest(try driver_tool_read(path_join(root, leaf)))
+    let manifest = try parse_manifest(try driver_tool_read(host_path_join(root, leaf)))
     defer build_manifest_destroy(manifest)
     let name = if alias == "" { manifest.name } else { alias }
     let item = HpsLocalPackage { alias: name, package: manifest.name, root: root, version: manifest.version, fingerprint: manifest.fingerprint }
@@ -146,7 +146,7 @@ fn hps_tidy_members(dir: String, pattern: Vec[String], offset: i64, out: Vec[Hps
     if offset == pattern.len() { return hps_local_package(dir, "", out, false) }
     let member = pattern.index_get(offset)
     if member == "" || member == "." { return hps_tidy_members(dir, pattern, offset + 1, out) }
-    if member != "*" { return hps_tidy_members(path_join(dir, member), pattern, offset + 1, out) }
+    if member != "*" { return hps_tidy_members(host_path_join(dir, member), pattern, offset + 1, out) }
     let fs = unsafe { keel_fs_os_open(dir) }
     if fs == 0 { return Ok(void) }
     defer { unsafe { keel_fs_os_destroy(fs) } }
@@ -154,7 +154,7 @@ fn hps_tidy_members(dir: String, pattern: Vec[String], offset: i64, out: Vec[Hps
     defer children.destroy()
     for child in children {
         if child != "" && unsafe { keel_fs_os_is_dir(fs, child) } != 0 {
-            try hps_tidy_members(path_join(dir, child), pattern, offset + 1, out)
+            try hps_tidy_members(host_path_join(dir, child), pattern, offset + 1, out)
         }
     }
     return Ok(void)
@@ -174,10 +174,10 @@ fn hps_tidy_discover(root: String, workspace: Vec[HpsLocalPackage], cached: Vec[
             defer members.destroy()
             try hpb_members(selected, members)
             for member in members { try hps_local_package(member, "", workspace, false) }
-            for item in manifest.overrides { try hps_local_package(hps_canonical(path_join(dir, item.value)), item.name, workspace, true) }
+            for item in manifest.overrides { try hps_local_package(hps_canonical(host_path_join(dir, item.value)), item.name, workspace, true) }
             break
         }
-        let parent = path_dirname(dir)
+        let parent = host_path_dirname(dir)
         if parent == dir { break }
         dir = parent
     }
@@ -186,12 +186,12 @@ fn hps_tidy_discover(root: String, workspace: Vec[HpsLocalPackage], cached: Vec[
     if fs != 0 {
         defer { unsafe { keel_fs_os_destroy(fs) } }
         if unsafe { keel_fs_os_is_dir(fs, cache) } != 0 {
-            let children = hps_children(path_join(root, cache))
+            let children = hps_children(host_path_join(root, cache))
             defer children.destroy()
             for child in children {
-                let relative = path_join(cache, child)
+                let relative = host_path_join(cache, child)
                 if child != "" && unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
-                    try hps_local_package(path_join(root, relative), "", cached, false)
+                    try hps_local_package(host_path_join(root, relative), "", cached, false)
                 }
             }
         }
@@ -203,8 +203,8 @@ fn hps_tidy_find(root: String, alias: String, workspace: Vec[HpsLocalPackage], c
     for item in workspace { if item.alias == alias { return Ok(Some(item)) } }
     let siblings = Vec[HpsLocalPackage].new()
     defer siblings.destroy()
-    try hps_local_package(path_join(path_dirname(root), alias), "", siblings, false)
-    try hps_local_package(path_join(root, alias), "", siblings, false)
+    try hps_local_package(host_path_join(host_path_dirname(root), alias), "", siblings, false)
+    try hps_local_package(host_path_join(root, alias), "", siblings, false)
     for item in siblings { if item.alias == alias { return Ok(Some(item)) } }
     for item in cached { if item.alias == alias { return Ok(Some(item)) } }
     return Ok(None)
@@ -234,7 +234,7 @@ fn hps_manifest_string(value: String) -> String {
     defer { unsafe { keel_buf_free(out) } }
     buf_push_byte(out, 34)
     let mut i = 0
-    while i < value.len {
+    while i < value.len() {
         let byte = build_text_at(value, i)
         if byte == 34 || byte == 92 { buf_push_byte(out, 92); buf_push_byte(out, byte) }
         else if byte == 10 { buf_push_str(out, "\\n") }
@@ -398,14 +398,14 @@ fn hps_tidy_alias(state: HpsTidyLock, alias: String, package: String) {
 }
 
 fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: ManifestDependency) -> Result[String, String] {
-    let path = if hps_absolute_path(hps_path(dep.path)) { dep.path } else { path_join(declaring, dep.path) }
+    let path = if hps_absolute_path(hps_path(dep.path)) { dep.path } else { host_path_join(declaring, dep.path) }
     let root = hps_canonical(path)
     if hps_has(state.visiting, root) { return Err("cyclic tidy dependency at " + root) }
     state.visiting.push(root)
     defer { let _removed = state.visiting.pop() }
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Err("cannot find mod.kova in " + root) }
-    let package = try parse_manifest(try driver_tool_read(path_join(root, leaf)))
+    let package = try parse_manifest(try driver_tool_read(host_path_join(root, leaf)))
     if (dep.package != "" && dep.package != package.name) ||
         (dep.fingerprint != 0 && package.fingerprint != 0 && dep.fingerprint != package.fingerprint) ||
         !fetch_version_matches(dep.version, package.version) {
@@ -416,7 +416,8 @@ fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: ManifestDepende
         hash: try hpb_dependency_digest(root, false), url: "path:" + path_relative(state.root, root),
         lazy: dep.lazy, git_revision: "", links_native: package.links_native, options: fetch_options_copy(dep.options),
         capabilities: package.capabilities, dependencies: Vec[ManifestEntry].new() }
-    for group in [package.deps, package.build_deps] {
+    for index in 0..2 {
+        let group = if index == 0 { package.deps } else { package.build_deps }
         for dependency in group {
             let version = try hps_tidy_dependency(state, root, dependency)
             let mut duplicate = false
@@ -494,19 +495,19 @@ fn hps_tidy_orphans(root: String, lock: FetchLock, orphans: Vec[String]) {
         hps_add(packages, entry.name)
         hps_add(active, entry.name)
         if str_len(entry.git_revision) >= 12 { hps_add(active, entry.name + "-" + str_slice(entry.git_revision, 0, 12)) }
-        if str_starts_with(entry.url, "path:") { hps_add(active, path_basename(str_slice(entry.url, 5, entry.url.len))) }
+        if str_starts_with(entry.url, "path:") { hps_add(active, host_path_basename(str_slice(entry.url, 5, entry.url.len()))) }
     }
-    let names = hps_children(path_join(root, cache))
+    let names = hps_children(host_path_join(root, cache))
     defer names.destroy()
     for name in names {
         if name == "" || name == "files" || name == "gen" || name == "actions" || name == "cas" ||
             name == "build_cfg.kova" || name == "graph.key" || hps_has(active, name) { continue }
-        let relative = path_join(cache, name)
+        let relative = host_path_join(cache, name)
         if unsafe { keel_fs_os_is_dir(fs, relative) } == 0 { continue }
-        let package = path_join(root, relative)
+        let package = host_path_join(root, relative)
         let leaf = hpb_manifest_file(package)
         if leaf == "" { continue }
-        let text = driver_tool_read(path_join(package, leaf)) catch { continue }
+        let text = driver_tool_read(host_path_join(package, leaf)) catch { continue }
         let manifest = parse_manifest(text) catch { continue }
         if !hps_has(packages, manifest.name) { orphans.push(relative) }
         build_manifest_destroy(manifest)
@@ -514,12 +515,12 @@ fn hps_tidy_orphans(root: String, lock: FetchLock, orphans: Vec[String]) {
 }
 
 fn hps_tidy_remove(root: String, fs: i64, relative: String) -> Result[void, String] {
-    let path = path_join(root, relative)
+    let path = host_path_join(root, relative)
     if unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
         let names = hps_children(path)
         defer names.destroy()
         for name in names {
-            if name != "" { try hps_tidy_remove(root, fs, path_join(relative, name)) }
+            if name != "" { try hps_tidy_remove(root, fs, host_path_join(relative, name)) }
         }
     }
     if unsafe { keel_fs_os_remove(fs, relative) } != 0 { return Err("cannot prune " + path) }
@@ -531,12 +532,17 @@ struct HpsTidyReport {
     manifest_changed: bool, lock_changed: bool,
 }
 
+fn hps_tidy_lock_group(state: HpsTidyLock, root: String, group: Vec[ManifestDependency]) -> Result[void, String] {
+    for dep in group { let _version = try hps_tidy_dependency(state, root, dep) }
+    return Ok(void)
+}
+
 fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, String] {
     let root = hps_canonical(driver_find_project_root(project))
     if root == "" { return Err("cannot find mod.kova from " + project) }
     let leaf = hpb_manifest_file(root)
     let modern = true
-    let file = path_join(root, leaf)
+    let file = host_path_join(root, leaf)
     let original = try driver_tool_read(file)
     let manifest = try parse_manifest(original)
     let work: Option[HpbWorkspace] = if modern { try hpb_find_workspace(root) } else { None }
@@ -564,7 +570,10 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     }
     let removed = Vec[String].new()
     let declared = Vec[String].new()
-    for group in [manifest.deps, manifest.dev_deps, manifest.build_deps] {
+    for index in 0..3 {
+        let group = if index == 0 { manifest.deps }
+            else if index == 1 { manifest.dev_deps }
+            else { manifest.build_deps }
         hps_tidy_group(group, external, removed, declared)
     }
     let mut i = 0
@@ -599,24 +608,24 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     let rendered = if removed.is_empty() && added.is_empty() { original }
         else {
             let prefix = if build_text_at(original, manifest.record_start) == 46 { "." } else { "" }
-            str_slice(original, 0, manifest.record_start) + prefix + str_slice(record, 0, record.len - 1) +
-                str_slice(original, manifest.record_end, original.len)
+            str_slice(original, 0, manifest.record_start) + prefix + str_slice(record, 0, record.len() - 1) +
+                str_slice(original, manifest.record_end, original.len())
         }
     let round_trip = parse_manifest(rendered) catch error { return Err("internal tidy manifest error: " + error) }
     defer build_manifest_destroy(round_trip)
     if hps_tidy_manifest(round_trip) != record { return Err("internal tidy manifest error: rewritten package differs") }
     let owner = match work { Some(w) => w.root, None => root }
     let lock_name = "kova.lock"
-    let lock_path = path_join(owner, lock_name)
+    let lock_path = host_path_join(owner, lock_name)
     let lock_exists = hps_regular(lock_path)
     let old_lock = if lock_exists { try driver_tool_read(lock_path) } else { "" }
     let prior = try fetch_prior(owner)
     let next = FetchLock { entries: Vec[FetchLockEntry].new() }
     let sync = HpsTidyLock { root: owner, lock_name: lock_name, workspace: work, prior: prior, next: next,
         visiting: Vec[String].new(), aliases: Vec[ManifestEntry].new() }
-    for group in [manifest.deps, manifest.dev_deps, manifest.build_deps] {
-        for dep in group { let _version = try hps_tidy_dependency(sync, root, dep) }
-    }
+    try hps_tidy_lock_group(sync, root, manifest.deps)
+    try hps_tidy_lock_group(sync, root, manifest.dev_deps)
+    try hps_tidy_lock_group(sync, root, manifest.build_deps)
     hps_tidy_transitive(sync)
     // Other workspace members can still need pins that this member no longer uses.
     if work.is_some() {
@@ -663,30 +672,34 @@ fn hps_json_array(values: Vec[String]) -> String {
     return buf_as_str(out) + ""
 }
 
-fn hps_tidy_cli(args: Vec[String]) -> i64 {
+fn hps_tidy_cli(args: Vec[String], fix_imports: fn(String, bool, bool) -> i64) -> i64 {
     let mut project = ""
     let mut check = false
+    let mut fix = false
     let mut json = false
     for arg in args {
         if arg == "--check" { check = true }
+        else if arg == "--fix" { fix = true }
         else if arg == "--json" || arg == "--format=json" { json = true }
         else if arg == "--help" || arg == "-h" {
-            return if stage1_stdout("Usage: kova tidy [project_dir] [--check] [--format=json|--json]\n") { 0 } else { 2 }
+            return if stage1_stdout("Usage: kova tidy [project_dir] [--check] [--format=json|--json]\n       kova tidy --fix [file_or_directory] [--check] [--json]\n") { 0 } else { 2 }
         } else if arg != "" && !str_starts_with(arg, "-") && project == "" { project = arg }
         else {
             let _written = stage1_stderr("tidy: invalid argument: " + arg + "\n")
             return 2
         }
     }
+    if fix { return fix_imports(if project == "" { "." } else { project }, check, json) }
     let report = hps_tidy_project(if project == "" { "." } else { project }, check) catch error {
         let _written = stage1_stderr("tidy: " + error + "\n")
         return 2
     }
     let changed = report.manifest_changed || report.lock_changed || !report.added.is_empty() ||
         !report.removed.is_empty() || !report.orphans.is_empty()
-    for values in [report.added, report.removed, report.orphans, report.unresolved] {
-        values.sort_by(|a: String, b: String| { return build_less(a, b) })
-    }
+    report.added.sort_by_no_suspend(build_less)
+    report.removed.sort_by_no_suspend(build_less)
+    report.orphans.sort_by_no_suspend(build_less)
+    report.unresolved.sort_by_no_suspend(build_less)
     if json {
         if !stage1_stdout("{\"root\":" + bmeta_quote(report.root) + ",\"changed\":" + bmeta_bool(changed) +
             ",\"manifest_changed\":" + bmeta_bool(report.manifest_changed) + ",\"lockfile_changed\":" +
@@ -707,8 +720,8 @@ fn hps_tidy_cli(args: Vec[String]) -> i64 {
 }
 
 // args excludes argv[0] and the tidy subcommand.
-pub fn host_run_tidy(args: Vec[String]) -> i64 {
+pub fn host_run_tidy(args: Vec[String], fix_imports: fn(String, bool, bool) -> i64) -> i64 {
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
-    return with (mem: arena) { hps_tidy_cli(args) }
+    return with (mem: arena) { hps_tidy_cli(args, fix_imports) }
 }

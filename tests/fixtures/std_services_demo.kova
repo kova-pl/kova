@@ -1,3 +1,4 @@
+import std.bytes.{Bytes}
 //! End-to-end checks for the Milestone 3B standard library.
 
 import std.http
@@ -8,6 +9,13 @@ import std.task
 import std.sync
 import std.encoding
 
+fn fixture_body(text: String) -> Bytes {
+    return Bytes.from_str(text) catch {
+        assert_msg(false, "allocate test body")
+        fixture_body("")
+    }
+}
+
 fn require(label: String, passed: bool) -> void {
     if !passed {
         println("FAIL: " + label)
@@ -17,14 +25,14 @@ fn require(label: String, passed: bool) -> void {
 
 fn http_parsers() -> Result[void, HttpErr] {
     let post = HttpRequest {
-        method: "POST", path: "/echo", query: "name=Keel", headers: "hOsT: localhost", body: "猫",
+        method: "POST", path: "/echo", query: "name=Keel", headers: "hOsT: localhost", body: fixture_body("猫"),
     }
     let wire = try format_http_request(post)
     let decoded = try parse_http_request(wire)
     require("request round-trip", decoded.method == "POST" && decoded.path == "/echo" &&
-        decoded.query == "name=Keel" && decoded.body == "猫" && contains(wire, "Content-Length: 3\r\n"))
+        decoded.query == "name=Keel" && (decoded.body_text() catch { "" }) == "猫" && contains(wire, "Content-Length: 3\r\n"))
     let response = try parse_http_response(try format_http_response(HttpResponse.created("猫")))
-    require("response round-trip", response.status == 201 && response.body == "猫")
+    require("response round-trip", response.status == 201 && (response.body_text() catch { "" }) == "猫")
     require("response constructors", HttpResponse.ok("ok").status == 200 &&
         HttpResponse.bad_request("invalid").status == 400)
 
@@ -57,13 +65,13 @@ fn http_parsers() -> Result[void, HttpErr] {
         Ok(_) => false,
     })
     require("response header injection rejected", match format_http_response(HttpResponse {
-        status: 200, content_type: "text/plain\r\nX-Injected: true", body: "",
+        status: 200, content_type: "text/plain\r\nX-Injected: true", headers: "", body: fixture_body(""),
     }) {
         Err(e) => e == HttpErr.Malformed,
         Ok(_) => false,
     })
     require("request target injection rejected", match format_http_request(HttpRequest {
-        method: "GET", path: "/\r\nX-Injected: true", query: "", headers: "Host: localhost", body: "",
+        method: "GET", path: "/\r\nX-Injected: true", query: "", headers: "Host: localhost", body: fixture_body(""),
     }) {
         Err(e) => e == HttpErr.Malformed,
         Ok(_) => false,
@@ -89,13 +97,13 @@ fn serve_http(ready: Channel) -> Result[void, HttpErr] {
 
     let get = try server.accept_request()
     require("wire GET request", get.request.method == "GET" && get.request.path == "/health" &&
-        get.request.query == "mode=live" && get.request.body == "")
+        get.request.query == "mode=live" && (get.request.body_text() catch { "" }) == "")
     try get.respond(HttpResponse.json("{\"status\":\"ok\"}"))
 
     let post = try server.accept_request()
     require("wire POST request", post.request.method == "POST" && post.request.path == "/echo" &&
-        contains(post.request.headers, "Content-Type: application/json") && post.request.body == echo_json())
-    try post.respond(HttpResponse.json(post.request.body))
+        contains(post.request.headers, "Content-Type: application/json") && (post.request.body_text() catch { "" }) == echo_json())
+    try post.respond(HttpResponse.json((post.request.body_text() catch { "" })))
 
     let missing = try server.accept_request()
     require("wire missing route", missing.request.method == "GET" && missing.request.path == "/missing")
@@ -118,7 +126,7 @@ fn test_http() -> void {
     defer ready.destroy()
     let mgr = TaskMgr.isolated(2, 4)
     defer mgr.destroy()
-    mgr.spawn(1, ready.task_arg()) catch { require("spawn HTTP worker", false) }
+    mgr.spawn_entry(1, ready.task_arg()) catch { require("spawn HTTP worker", false) }
     let port = ready.recv() catch {
         require("receive listener port", false)
         return
@@ -128,7 +136,7 @@ fn test_http() -> void {
         return
     }
     require("GET response", get.status == 200 && get.content_type == "application/json" &&
-        get.body == "{\"status\":\"ok\"}")
+        (get.body_text() catch { "" }) == "{\"status\":\"ok\"}")
 
     let payload = echo_json()
     require("POST exceeds one TCP receive", byte_len(payload) > 4096)
@@ -136,13 +144,13 @@ fn test_http() -> void {
         require("send loopback POST", false)
         return
     }
-    require("POST response", post.status == 200 && post.content_type == "application/json" && post.body == payload)
+    require("POST response", post.status == 200 && post.content_type == "application/json" && (post.body_text() catch { "" }) == payload)
 
     let missing = HttpClient.get_loopback(port, "/missing") catch {
         require("send missing route GET", false)
         return
     }
-    require("404 response", missing.status == 404 && missing.body == "route not found")
+    require("404 response", missing.status == 404 && (missing.body_text() catch { "" }) == "route not found")
     require("HTTP worker joined", mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1)
     println("std.http PASS (loopback GET 200, POST 200, GET 404)")
 }

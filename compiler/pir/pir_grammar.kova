@@ -1,0 +1,142 @@
+package stage1.pir.pir_grammar
+
+import pir_model.{PirError}
+
+pub const PIR_NOP: u16 = 0
+pub const PIR_BLOCK: u16 = 1
+pub const PIR_PARAM: u16 = 2
+pub const PIR_CONST: u16 = 3
+pub const PIR_COPY: u16 = 4
+pub const PIR_LOAD: u16 = 5
+pub const PIR_STORE: u16 = 6
+pub const PIR_ADD: u16 = 7
+pub const PIR_SUB: u16 = 8
+pub const PIR_MUL: u16 = 9
+pub const PIR_DIV: u16 = 10
+pub const PIR_EQ: u16 = 11
+pub const PIR_LT: u16 = 12
+pub const PIR_CALL: u16 = 13
+pub const PIR_SWITCH: u16 = 14
+pub const PIR_AGGREGATE: u16 = 15
+pub const PIR_EXTRACT: u16 = 16
+pub const PIR_INSERT: u16 = 17
+pub const PIR_JUMP: u16 = 18
+pub const PIR_BRANCH: u16 = 19
+pub const PIR_RETURN: u16 = 20
+pub const PIR_UNREACHABLE: u16 = 21
+pub const PIR_PHI: u16 = 22
+pub const PIR_ALLOCA: u16 = 23
+pub const PIR_CAST: u16 = 24
+pub const PIR_ADDRESS_OF: u16 = 25
+pub const PIR_CALL_RESOLVED: u16 = 26
+
+pub enum PirSlot {
+    Zero,
+    Ordinal,
+    Block,
+    Value,
+    Literal,
+    Symbol,
+    Callee,
+    MaybeValue,
+}
+
+pub enum PirResult {
+    Void,
+    Typed,
+    Optional,
+}
+
+pub enum PirExtra {
+    None,
+    Call,
+    Switch,
+    Aggregate,
+    Phi,
+}
+
+pub struct PirGrammar {
+    pub name: String,
+    pub result: PirResult,
+    pub op0: PirSlot,
+    pub op1: PirSlot,
+    pub op2: PirSlot,
+    pub extra: PirExtra,
+}
+
+fn fixed(name: String, result: PirResult, op0: PirSlot, op1: PirSlot, op2: PirSlot) -> PirGrammar {
+    return PirGrammar { name: name, result: result, op0: op0, op1: op1, op2: op2, extra: PirExtra.None }
+}
+
+fn extra(name: String, result: PirResult, list: PirExtra) -> PirGrammar {
+    return PirGrammar {
+        name: name, result: result, op0: PirSlot.Zero, op1: PirSlot.Zero,
+        op2: PirSlot.Zero, extra: list,
+    }
+}
+
+// A typed result has both a result_id and a Type operand. A void result
+// has PIR_NONE in both fields. The optional Call result allows either form.
+// Flags are zero in v1. Ordinals are zero-based scalar immediates.
+// Blocks are pod-local labels. Value slots index a Value or Literal operand.
+pub fn pir_grammar(opcode: u16) -> Result[PirGrammar, PirError] {
+    return match opcode {
+        0 => Ok(fixed("nop", .Void, .Zero, .Zero, .Zero)),
+        1 => Ok(fixed("block", .Void, .Block, .Zero, .Zero)),
+        2 => Ok(fixed("param", .Typed, .Ordinal, .Zero, .Zero)),
+        3 => Ok(fixed("const", .Typed, .Literal, .Zero, .Zero)),
+        4 => Ok(fixed("copy", .Typed, .Value, .Zero, .Zero)),
+        5 => Ok(fixed("load", .Typed, .Value, .Zero, .Zero)),
+        6 => Ok(fixed("store", .Void, .Value, .Value, .Zero)),
+        7 => Ok(fixed("add", .Typed, .Value, .Value, .Zero)),
+        8 => Ok(fixed("sub", .Typed, .Value, .Value, .Zero)),
+        9 => Ok(fixed("mul", .Typed, .Value, .Value, .Zero)),
+        10 => Ok(fixed("div", .Typed, .Value, .Value, .Zero)),
+        11 => Ok(fixed("eq", .Typed, .Value, .Value, .Zero)),
+        12 => Ok(fixed("lt", .Typed, .Value, .Value, .Zero)),
+        13 => Ok(extra("call", .Optional, .Call)),
+        14 => Ok(extra("switch", .Void, .Switch)),
+        15 => Ok(extra("aggregate", .Typed, .Aggregate)),
+        16 => Ok(fixed("extract", .Typed, .Value, .Ordinal, .Zero)),
+        17 => Ok(fixed("insert", .Typed, .Value, .Ordinal, .Value)),
+        18 => Ok(fixed("jump", .Void, .Block, .Zero, .Zero)),
+        19 => Ok(fixed("branch", .Void, .Value, .Block, .Block)),
+        20 => Ok(fixed("return", .Void, .MaybeValue, .Zero, .Zero)),
+        21 => Ok(fixed("unreachable", .Void, .Zero, .Zero, .Zero)),
+        22 => Ok(extra("phi", .Typed, .Phi)),
+        23 => Ok(fixed("alloca", .Typed, .Value, .Zero, .Zero)),
+        24 => Ok(fixed("cast", .Typed, .Value, .Zero, .Zero)),
+        25 => Ok(fixed("address_of", .Typed, .Symbol, .Zero, .Zero)),
+        26 => Ok(PirGrammar {
+            name: "call_resolved", result: .Optional, op0: .Zero, op1: .Zero, op2: .Symbol, extra: .Call,
+        }),
+        _ => Err(PirError.InvalidRecord),
+    }
+}
+
+// The extra pool is indexed in u32 words: op0 = start, op1 = len.
+// A resolved call uses op2 for the known body symbol. Other extra forms use zero.
+// Call      [callee, arg0, arg1, ...] where callee is Symbol (direct) or Value (indirect)
+// Switch    [selector, default_block, literal0, block0, ...]
+// Aggregate [field0, field1, ...] in type layout order
+// Phi       [predecessor0, value0, predecessor1, value1, ...]
+pub fn pir_extra_shape(kind: PirExtra, len: u32) -> bool {
+    return match kind {
+        PirExtra.None => false,
+        PirExtra.Call => len >= 1,
+        PirExtra.Switch => len >= 2 && len % 2 == 0,
+        PirExtra.Aggregate => true,
+        PirExtra.Phi => len >= 2 && len % 2 == 0,
+    }
+}
+
+pub fn pir_extra_slot(kind: PirExtra, index: i64) -> PirSlot {
+    return match kind {
+        PirExtra.None => PirSlot.Zero,
+        PirExtra.Call => if index == 0 { PirSlot.Callee } else { PirSlot.Value },
+        PirExtra.Switch => if index == 0 { PirSlot.Value }
+            else if index % 2 == 0 { PirSlot.Literal } else { PirSlot.Block },
+        PirExtra.Aggregate => PirSlot.Value,
+        PirExtra.Phi => if index % 2 == 0 { PirSlot.Block } else { PirSlot.Value },
+    }
+}

@@ -1,25 +1,49 @@
-//! Growable and bounded vectors.
+//! Growable and bounded vectors aligned with COL-00, COL-01, COL-06 & COL-07.
 
 package std.collections
 
+import std.contracts.collections.{spec_slice_range_valid}
+
 extern "C" fn keel_typed_buf_clone_owned(buffer: TypedBuffer) -> TypedBuffer
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_check_unpinned(buffer: TypedBuffer) -> void
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_begin(buffer: TypedBuffer) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_end(buffer: TypedBuffer) -> void
+
+@no_alloc
+@no_suspend
+fn vec_push_capacity(count: i64, capacity: i64) -> i64 {
+    let doubled = if capacity <= 0 { 8 } else {
+        if capacity > 4611686018427387903 { count + 1 } else { capacity * 2 }
+    }
+    return if doubled > count { doubled } else { count + 1 }
+}
 
 // Elements live in one aligned contiguous allocation. Growth preserves all
 // initialized elements. With mem scoped to an arena, both the header and its
-// storage belong to that arena and destroy becomes a no-op.
+// storage belong to that arena and destroy/release becomes a no-op.
 pub struct Vec[T] {
     handle: TypedBuffer,
 }
 
 impl[T] Vec[T] {
+    @no_suspend
     pub fn new() -> Vec[T] {
-        return Vec[T].create()
-    }
-
-    pub fn create() -> Vec[T] {
         return Vec[T].with_capacity(0)
     }
 
+    @doc(hidden)
+    @no_suspend
+    pub fn create() -> Vec[T] { return Vec[T].new() }
+
+    @no_suspend
     pub fn with_capacity(capacity: i64) -> Vec[T] {
         assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
         return Vec[T] {
@@ -27,7 +51,20 @@ impl[T] Vec[T] {
         }
     }
 
-    // Heap-backed even inside a memory scope. Destroy the vector after its last use.
+    /// COL-00 / COL-06 / BC-02: Fallible constructor binding to the active memory
+    /// manager scope (arena if scoped, heap otherwise) without trapping on OOM or negative capacity.
+    pub fn try_with_capacity(capacity: i64) -> Result[Vec[T], CollectionErrorKind] {
+        if capacity < 0 {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let handle = unsafe { keel_typed_buf_create(contiguous_stride[T](), contiguous_align[T](), capacity) }
+        if handle == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(Vec[T] { handle: handle })
+    }
+
+    // Heap-backed even inside a memory scope. Destroy/release the vector after its last use.
     pub fn try_owned_with_capacity(capacity: i64) -> Option[Vec[T]] {
         let handle = unsafe { keel_typed_buf_create_owned(contiguous_stride[T](), contiguous_align[T](), capacity) }
         if handle == 0 { return None }
@@ -36,19 +73,25 @@ impl[T] Vec[T] {
 
     // Copy the initialized elements into independent heap storage. As with
     // clone(), element values are copied shallowly and keep their lifetimes.
-    // Destroy the returned vector after its last use. None indicates OOM.
+    // Destroy/release the returned vector after its last use. None indicates OOM.
     pub fn try_clone_owned(self) -> Option[Vec[T]] {
         let handle = unsafe { keel_typed_buf_clone_owned(self.handle) }
         if handle == 0 { return None }
         return Some(Vec[T] { handle: handle })
     }
 
+    @no_alloc
     @no_suspend
+    @requires(expr: "self.handle == 0 || buf_alive(self.handle)")
+    @ensures(expr: "(self.handle == 0 ==> result == 0) && (self.handle != 0 ==> (result == buf_len(self.handle) && result >= 0))")
+    @proves(fact: "std.collections.Vec.len: header_word1_matches_logical_len_without_uaf")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn len(self) -> i64 {
         // The first two i64 words in typed_buf_t are the data address and length.
         return if self.handle == 0 { 0 } else { unsafe { ptr_load[i64](self.handle, 1) } }
     }
 
+    @no_alloc
     @no_suspend
     pub fn capacity(self) -> i64 {
         return unsafe { keel_typed_buf_cap(self.handle) }
@@ -61,28 +104,95 @@ impl[T] Vec[T] {
         return unsafe { keel_typed_buf_is_arena_backed(self.handle) } == 1
     }
 
+    pub fn resource_stats(self) -> CollectionResourceStats {
+        let len = self.len()
+        let cap = self.capacity()
+        return CollectionResourceStats {
+            live_len: len,
+            reserved_capacity: cap,
+            backing_units: cap,
+            reclaimable_slots: cap - len,
+            arena_backed: self.is_arena_backed(),
+        }
+    }
+
     @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle) && needed >= 0 && needed <= 1048576")
+    @ensures(expr: "buf_alive(self.handle) && buf_len(self.handle) == old(buf_len(self.handle)) && buf_cap(self.handle) >= needed && buf_cap(self.handle) >= old(buf_cap(self.handle))")
+    @proves(fact: "std.collections.Vec.reserve: capacity_monotonic_and_elements_preserved")
+    @complexity(steps: "O(N)_on_realloc", max_allocs: 1)
     pub fn reserve(self, needed: i64) -> void {
+        self.check_unpinned()
         assert_eq(if needed >= 0 { 1 } else { 0 }, 1)
         typed_buffer_reserve(self.handle, needed)
     }
 
     pub fn try_reserve(self, needed: i64) -> bool {
+        self.check_unpinned()
         return unsafe { keel_typed_buf_reserve(self.handle, needed) } != 0
     }
 
+    /// Reserve backing storage with explicit owner-attributed diagnostics.
+    @no_suspend
+    pub fn reserve_observed(self, needed: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        self.check_unpinned()
+        return reserve_observed_storage(self.handle, needed, contiguous_stride[T](), observer)
+    }
+
+    /// COL-00 / COL-06: Overflow-checked `reserve_additional(additional)` ensuring
+    /// at least `len + additional` total slots without trapping on arithmetic overflow
+    /// or allocator rejection.
+    @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle) && additional >= 0 && additional <= 524288 && buf_len(self.handle) <= 524288")
+    @ensures(expr: "buf_alive(self.handle) && buf_len(self.handle) == old(buf_len(self.handle)) && (result.is_ok ==> buf_cap(self.handle) >= old(buf_len(self.handle)) + additional)")
+    @proves(fact: "std.collections.Vec.reserve_additional: checked_overflow_and_fallible_reservation")
+    @complexity(steps: "O(N)_on_realloc", max_allocs: 1)
+    pub fn reserve_additional(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        self.check_unpinned()
+        if additional < 0 {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let cur_len = self.len()
+        if cur_len > 9223372036854775807 - additional {
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        let target = cur_len + additional
+        if target <= self.capacity() {
+            return Ok(void)
+        }
+        if unsafe { keel_typed_buf_reserve(self.handle, target) } == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
     @no_suspend
     fn read(self, index: i64) -> T {
         return unsafe { ptr_load[T](ptr_load[i64](self.handle, 0), index) }
     }
 
+    @no_alloc
+    @no_suspend
+    fn check_unpinned(self) -> void {
+        unsafe { keel_typed_buf_check_unpinned(self.handle) }
+    }
+
+    // The caller must check the pin before writing or hold the mutable range pin.
+    @no_alloc
     @no_suspend
     fn write(self, index: i64, value: T) -> void {
         unsafe { ptr_store[T](ptr_load[i64](self.handle, 0), index, value) }
     }
 
     @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle) && buf_len(self.handle) < 524288")
+    @ensures(expr: "buf_alive(self.handle) && buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_cap(self.handle) >= buf_len(self.handle) && buf_at(self.handle, old(buf_len(self.handle))) == value")
+    @ensures(expr: "buf_frame_range(self.handle, 0, old(buf_len(self.handle)))")
+    @proves(fact: "std.collections.Vec.push: initializes_slot_before_set_len_and_preserves_prefix")
+    @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn push(self, value: T) -> void {
+        self.check_unpinned()
         let index = self.len()
         if index == self.capacity() {
             let next = if index == 0 { 8 } else { index * 2 }
@@ -92,8 +202,170 @@ impl[T] Vec[T] {
         unsafe { keel_typed_buf_set_len(self.handle, index + 1) }
     }
 
+    /// COL-00 / COL-06: Fallible growth `try_push` — attempts checked capacity
+    /// expansion if full, and returns unconsumed `value` on allocation failure.
     @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle) && buf_len(self.handle) < 524288")
+    @ensures(expr: "buf_alive(self.handle) && buf_frame_range(self.handle, 0, old(buf_len(self.handle)))")
+    @ensures(expr: "(result.is_ok ==> (buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_at(self.handle, old(buf_len(self.handle))) == value)) && (!result.is_ok ==> (buf_len(self.handle) == old(buf_len(self.handle)) && result.err.value == value))")
+    @proves(fact: "std.collections.Vec.try_push: strong_exception_safety_returns_unconsumed_value_on_oom")
+    @complexity(steps: "O(1)_amortized", max_allocs: 1)
+    pub fn try_push(self, value: T) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        let index = self.len()
+        let cap = self.capacity()
+        if index >= cap {
+            let next = vec_push_capacity(index, cap)
+            if unsafe { keel_typed_buf_reserve(self.handle, next) } == 0 {
+                return Err(CapacityRejected[T] {
+                    kind: CollectionErrorKind.AllocationFailed,
+                    value: value,
+                })
+            }
+        }
+        self.write(index, value)
+        unsafe { keel_typed_buf_set_len(self.handle, index + 1) }
+        return Ok(void)
+    }
+
+    /// Fallible push that reports an actual growth or rejection to the observer.
+    @no_suspend
+    pub fn try_push_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        if !observer.enabled() { return self.try_push(value) }
+        let count = self.len()
+        let cap = self.capacity()
+        if count >= cap {
+            let needed = vec_push_capacity(count, cap)
+            self.reserve_observed(needed, observer) catch kind {
+                return Err(CapacityRejected[T] { kind: kind, value: value })
+            }
+        }
+        return self.push_reserved(value)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_reserved_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        let outcome = self.push_reserved(value)
+        if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return outcome
+    }
+
+    /// COL-00 / COL-01 / COL-06 canonical `Vec.push_reserved`:
+    /// Strictly prohibits container backing growth (`max_allocs: 0`, zero relocation).
+    /// On `len == cap`, preserves logical contents & capacity and returns `value`
+    /// unconsumed inside `CapacityRejected[T]`.
+    @no_alloc
+    @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "buf_alive(self.handle) && buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, old(buf_len(self.handle)))")
+    @ensures(expr: "(old(buf_len(self.handle)) >= old(buf_cap(self.handle)) ==> (!result.is_ok && buf_len(self.handle) == old(buf_len(self.handle)) && result.err.value == value)) && (old(buf_len(self.handle)) < old(buf_cap(self.handle)) ==> (result.is_ok && buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_at(self.handle, old(buf_len(self.handle))) == value))")
+    @proves(fact: "std.collections.Vec.push_reserved: zero_alloc_zero_relocation_and_returns_unconsumed_value_when_full")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn push_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        let index = self.len()
+        if index >= self.capacity() {
+            return Err(CapacityRejected[T] {
+                kind: CollectionErrorKind.CapacityExceeded,
+                value: value,
+            })
+        }
+        self.write(index, value)
+        unsafe { keel_typed_buf_set_len(self.handle, index + 1) }
+        return Ok(void)
+    }
+
+    /// COL-00 / COL-06: `insert_reserved(index, value)` — inserts at `index` in `[0, len]`
+    /// strictly without reallocating (`max_allocs: 0`). Returns unconsumed `value` on
+    /// `IndexOutOfRange` or `CapacityExceeded`.
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @loop_invariant(expr: "cursor >= index && cursor <= count && buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, index) && forall_range(k, index, cursor, buf_at(self.handle, k) == old(buf_at(self.handle, k))) && forall_range(k, cursor + 1, count + 1, buf_at(self.handle, k) == old(buf_at(self.handle, k - 1)) && buf_init(self.handle, k))")
+    @decreases(measure: "cursor - index")
+    @ensures(expr: "buf_cap(self.handle) == old(buf_cap(self.handle)) && ((index < 0 || index > old(buf_len(self.handle)) || old(buf_len(self.handle)) >= old(buf_cap(self.handle))) ==> (!result.is_ok && buf_len(self.handle) == old(buf_len(self.handle)) && result.err.value == value)) && ((index >= 0 && index <= old(buf_len(self.handle)) && old(buf_len(self.handle)) < old(buf_cap(self.handle))) ==> (result.is_ok && buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_at(self.handle, index) == value && buf_frame_range(self.handle, 0, index) && forall_range(k, index + 1, buf_len(self.handle), buf_at(self.handle, k) == old(buf_at(self.handle, k - 1)))))")
+    @proves(fact: "std.collections.Vec.insert_reserved: zero_alloc_order_preserving_shift_right_and_unconsumed_value_on_error")
+    @complexity(steps: "O(n)", max_allocs: 0)
+    pub fn insert_reserved(self, index: i64, value: T) -> Result[void, InsertRejected[T]] {
+        self.check_unpinned()
+        let count = self.len()
+        if index < 0 || index > count {
+            return Err(InsertRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        if count >= self.capacity() {
+            return Err(InsertRejected[T] {
+                kind: CollectionErrorKind.CapacityExceeded,
+                value: value,
+            })
+        }
+        let mut cursor = count
+        while cursor > index {
+            self.write(cursor, self.read(cursor - 1))
+            cursor -= 1
+        }
+        self.write(index, value)
+        unsafe { keel_typed_buf_set_len(self.handle, count + 1) }
+        return Ok(void)
+    }
+
+    /// COL-00 / COL-06: Fallible growing `insert(index, value)` returning unconsumed
+    /// `value` on out-of-range index or allocation failure.
+    pub fn insert(self, index: i64, value: T) -> Result[void, InsertRejected[T]] {
+        self.check_unpinned()
+        let count = self.len()
+        if index < 0 || index > count {
+            return Err(InsertRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        if count >= self.capacity() {
+            let cap = self.capacity()
+            let next = if cap <= 0 { 8 } else { cap * 2 }
+            if unsafe { keel_typed_buf_reserve(self.handle, next) } == 0 {
+                return Err(InsertRejected[T] {
+                    kind: CollectionErrorKind.AllocationFailed,
+                    value: value,
+                })
+            }
+        }
+        return self.insert_reserved(index, value)
+    }
+
+    /// COL-00 / COL-01 / COL-06: `replace(index, value)` — replaces an existing element
+    /// in place without hidden destruction, returning the previous element on `Ok(old_val)`
+    /// or returning the unconsumed incoming `value` on `Err(ReplaceRejected)`.
+    @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "buf_len(self.handle) == old(buf_len(self.handle)) && buf_cap(self.handle) == old(buf_cap(self.handle))")
+    @ensures(expr: "((index < 0 || index >= buf_len(self.handle)) ==> (!result.is_ok && result.err.value == value && buf_frame_range(self.handle, 0, buf_len(self.handle)))) && ((index >= 0 && index < buf_len(self.handle)) ==> (result.is_ok && result.value == old(buf_at(self.handle, index)) && buf_at(self.handle, index) == value && forall_range(k, 0, buf_len(self.handle), implies(k != index, buf_at(self.handle, k) == old(buf_at(self.handle, k))))))")
+    @proves(fact: "std.collections.Vec.replace: returns_old_owner_without_implicit_drop_or_returns_input_on_oob")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        self.check_unpinned()
+        if !self.contains_index(index) {
+            return Err(ReplaceRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        let previous = self.read(index)
+        self.write(index, value)
+        return Ok(previous)
+    }
+
+    @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "(old(buf_len(self.handle)) == 0 ==> (!result.is_some && buf_len(self.handle) == 0)) && (old(buf_len(self.handle)) > 0 ==> (result.is_some && buf_len(self.handle) == old(buf_len(self.handle)) - 1 && result.value == old(buf_at(self.handle, buf_len(self.handle) - 1))))")
+    @ensures(expr: "buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, buf_len(self.handle))")
+    @proves(fact: "std.collections.Vec.pop: never_reads_uninitialized_or_oob_memory_and_never_shrinks")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn pop(self) -> Option[T] {
+        self.check_unpinned()
         let len = self.len()
         if len == 0 { return None }
         let value = self.read(len - 1)
@@ -109,7 +381,14 @@ impl[T] Vec[T] {
         return self.get(self.len() - 1)
     }
 
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @loop_invariant(expr: "cursor >= index && cursor < count && buf_len(self.handle) == count && buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, index) && forall_range(k, index, cursor, buf_at(self.handle, k) == old(buf_at(self.handle, k + 1))) && forall_range(k, cursor + 1, count, buf_at(self.handle, k) == old(buf_at(self.handle, k)))")
+    @decreases(measure: "count - cursor")
+    @ensures(expr: "buf_cap(self.handle) == old(buf_cap(self.handle)) && ((index < 0 || index >= old(buf_len(self.handle))) ==> (!result.is_some && buf_len(self.handle) == old(buf_len(self.handle)))) && ((index >= 0 && index < old(buf_len(self.handle))) ==> (result.is_some && result.value == old(buf_at(self.handle, index)) && buf_len(self.handle) == old(buf_len(self.handle)) - 1 && buf_frame_range(self.handle, 0, index) && forall_range(k, index, buf_len(self.handle), buf_at(self.handle, k) == old(buf_at(self.handle, k + 1)))))")
+    @proves(fact: "std.collections.Vec.remove: preserves_prefix_and_shifts_suffix_left_exactly_without_shrinking")
+    @complexity(steps: "O(n)", max_allocs: 0)
     pub fn remove(self, index: i64) -> Option[T] {
+        self.check_unpinned()
         let count = self.len()
         if index < 0 || index >= count { return None }
         let value = self.read(index)
@@ -122,7 +401,12 @@ impl[T] Vec[T] {
         return Some(value)
     }
 
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "buf_cap(self.handle) == old(buf_cap(self.handle)) && ((index < 0 || index >= old(buf_len(self.handle))) ==> (!result.is_some && buf_len(self.handle) == old(buf_len(self.handle)))) && ((index >= 0 && index < old(buf_len(self.handle))) ==> (result.is_some && result.value == old(buf_at(self.handle, index)) && buf_len(self.handle) == old(buf_len(self.handle)) - 1))")
+    @proves(fact: "std.collections.Vec.swap_remove: o1_removal_in_bounds_and_initialized")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn swap_remove(self, index: i64) -> Option[T] {
+        self.check_unpinned()
         let count = self.len()
         if index < 0 || index >= count { return None }
         let value = self.read(index)
@@ -134,7 +418,14 @@ impl[T] Vec[T] {
         return Some(value)
     }
 
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @loop_invariant(expr: "left >= 0 && right == count - 1 - left && left <= count && buf_len(self.handle) == count && forall_range(k, 0, left, buf_at(self.handle, k) == old(buf_at(self.handle, count - 1 - k))) && forall_range(k, right + 1, count, buf_at(self.handle, k) == old(buf_at(self.handle, count - 1 - k))) && forall_range(k, left, right + 1, buf_at(self.handle, k) == old(buf_at(self.handle, k)))")
+    @decreases(measure: "right - left")
+    @ensures(expr: "buf_len(self.handle) == old(buf_len(self.handle)) && forall_range(k, 0, buf_len(self.handle), buf_at(self.handle, k) == old(buf_at(self.handle, buf_len(self.handle) - 1 - k)))")
+    @proves(fact: "std.collections.Vec.reverse: exact_in_place_element_reversal_and_termination")
+    @complexity(steps: "O(n)", max_allocs: 0)
     pub fn reverse(self) -> void {
+        self.check_unpinned()
         let count = self.len()
         let mut left = 0
         let mut right = count - 1
@@ -148,6 +439,7 @@ impl[T] Vec[T] {
     }
 
     pub fn extend(self, other: Vec[T]) -> void {
+        self.check_unpinned()
         let count = other.len()
         let mut index = 0
         while index < count {
@@ -164,6 +456,81 @@ impl[T] Vec[T] {
             index += 1
         }
         return output
+    }
+
+    /// COL-00 / COL-06: Explicit `shrink_to_fit` returning a compacted owner
+    /// whose capacity matches `len()`, releasing the oversized backing buffer
+    /// (pop/remove/clear never shrink implicitly).
+    pub fn shrink_to_fit(self) -> Vec[T] {
+        self.check_unpinned()
+        let count = self.len()
+        if self.capacity() <= count {
+            return self
+        }
+        let compact = Vec[T].with_capacity(count)
+        let mut index = 0
+        while index < count {
+            compact.push(self.read(index))
+            index += 1
+        }
+        self.destroy()
+        return compact
+    }
+
+    pub fn shrink_to_fit_observed(self, observer: CollectionObserver) -> Vec[T] {
+        self.check_unpinned()
+        if !observer.enabled() { return self.shrink_to_fit() }
+        if self.capacity() <= self.len() { return self }
+        let started = observer.begin()
+        let compact = self.shrink_to_fit()
+        observer.complete(CollectionResourceOp.Compact, started)
+        return compact
+    }
+
+    /// Visit the live elements of a half-open range. The runtime iteration
+    /// pin rejects changes through any Vec alias during the visit.
+    pub fn for_each_range(self, start: i64, end: i64, visit: fn(T) -> void) -> Result[void, CollectionErrorKind] {
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        for index in start..end { visit(self.read(index)) }
+        return Ok(void)
+    }
+
+    /// Transform a half-open range in place while pinning it against alias writes.
+    pub fn for_each_range_mut(mut self, start: i64, end: i64, transform: fn(T) -> T) -> Result[void, CollectionErrorKind] {
+        self.check_unpinned()
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        for index in start..end { self.write(index, transform(self.read(index))) }
+        return Ok(void)
+    }
+
+    /// Consume the vector from last to first, blocking alias writes during each visit.
+    pub fn into_each(move self, visit: fn(T) -> void) {
+        self.check_unpinned()
+        while let Some(value) = self.pop() {
+            // Pop changes the length, so pin after removing the element.
+            unsafe { keel_typed_buf_iter_begin(self.handle) }
+            visit(value)
+            unsafe { keel_typed_buf_iter_end(self.handle) }
+        }
+        self.destroy()
+    }
+
+    @no_suspend
+    pub fn swap(self, first: i64, second: i64) -> bool {
+        self.check_unpinned()
+        if !self.contains_index(first) || !self.contains_index(second) { return false }
+        let saved = self.read(first)
+        self.write(first, self.read(second))
+        self.write(second, saved)
+        return true
     }
 
     pub fn filter(self, pred: fn(T) -> bool) -> Vec[T] {
@@ -200,7 +567,9 @@ impl[T] Vec[T] {
     }
 
     // Iterative heapsort: O(N log N) time and O(1) auxiliary storage.
+    @effects_of(less)
     pub fn sort_by(self, less: fn(T, T) -> bool) -> void {
+        self.check_unpinned()
         let count = self.len()
         if count < 2 { return }
         let mut root = count / 2
@@ -218,6 +587,12 @@ impl[T] Vec[T] {
         }
     }
 
+    @effects_of(less)
+    pub fn sort_by_no_suspend(self, less: @no_suspend fn(T, T) -> bool) -> void {
+        self.sort_by(less)
+    }
+
+    @effects_of(less)
     fn sift_down(self, root: i64, end: i64, less: fn(T, T) -> bool) -> void {
         let mut parent = root
         while parent * 2 + 1 < end {
@@ -241,6 +616,7 @@ impl[T] Vec[T] {
         }
     }
 
+    @no_alloc
     @no_suspend
     fn contains_index(self, index: i64) -> bool {
         // A negative index becomes larger than any valid length.
@@ -248,27 +624,73 @@ impl[T] Vec[T] {
     }
 
     @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "((index < 0 || index >= buf_len(self.handle)) ==> !result.is_some) && ((index >= 0 && index < buf_len(self.handle)) ==> (result.is_some && result.value == buf_at(self.handle, index)))")
+    @proves(fact: "std.collections.Vec.get: bitcast_u64_bounds_check_prevents_negative_and_oob_load")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn get(self, index: i64) -> Option[T] {
         if !self.contains_index(index) { return None }
         return Some(self.read(index))
     }
 
     @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "buf_len(self.handle) == old(buf_len(self.handle)) && ((index < 0 || index >= buf_len(self.handle)) ==> !result) && ((index >= 0 && index < buf_len(self.handle)) ==> (result && buf_at(self.handle, index) == value))")
+    @ensures(expr: "forall_range(k, 0, buf_len(self.handle), implies(k != index, buf_at(self.handle, k) == old(buf_at(self.handle, k))))")
+    @proves(fact: "std.collections.Vec.set: in_place_write_preserves_len_and_other_slots")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn set(self, index: i64, value: T) -> bool {
+        self.check_unpinned()
         if !self.contains_index(index) { return false }
         self.write(index, value)
         return true
     }
 
     @no_suspend
+    @requires(expr: "self.handle != 0 && buf_alive(self.handle)")
+    @ensures(expr: "buf_len(self.handle) == 0 && buf_cap(self.handle) == old(buf_cap(self.handle))")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn clear(self) -> void {
+        self.check_unpinned()
         unsafe { keel_typed_buf_clear(self.handle) }
     }
 
-    pub fn destroy(self) -> void {
+    /// Explicit element cleanup before resetting length (`COL-00` / `COL-06`),
+    /// preserving backing capacity.
+    pub fn clear_with(self, cleanup: fn(T) -> void) -> void {
+        self.check_unpinned()
+        while let Some(value) = self.pop() {
+            cleanup(value)
+        }
+    }
+
+    /// COL-00 / COL-06 canonical `release`: consumes owner and releases backing
+    /// allocation (does not promise OS RSS reduction).
+    @requires(expr: "self.handle == 0 || buf_alive(self.handle)")
+    @ensures(expr: "self.handle != 0 ==> !buf_alive(self.handle)")
+    @proves(fact: "std.collections.Vec.release: consumes_owner_and_frees_backing_once")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn release(self) -> void {
+        self.check_unpinned()
         unsafe { keel_typed_buf_destroy(self.handle) }
     }
 
+    pub fn release_with(self, cleanup: fn(T) -> void) -> void {
+        self.check_unpinned()
+        self.clear_with(cleanup)
+        self.release()
+    }
+
+    @requires(expr: "self.handle == 0 || buf_alive(self.handle)")
+    @ensures(expr: "self.handle != 0 ==> !buf_alive(self.handle)")
+    @proves(fact: "std.collections.Vec.destroy: single_release_no_double_free")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn destroy(self) -> void {
+        self.check_unpinned()
+        unsafe { keel_typed_buf_destroy(self.handle) }
+    }
+
+    @no_alloc
     @no_suspend
     pub fn index_get(self, index: i64) -> T {
         return self.iter_get(index)
@@ -276,6 +698,7 @@ impl[T] Vec[T] {
 
     @no_suspend
     pub fn index_set(mut self, index: i64, value: T) -> void {
+        self.check_unpinned()
         if !self.contains_index(index) {
             assert_msg(false, "Vec index out of bounds")
             return
@@ -285,6 +708,7 @@ impl[T] Vec[T] {
 
     pub fn iter_len(self) -> i64 { return self.len() }
 
+    @no_alloc
     @no_suspend
     pub fn iter_get(self, index: i64) -> T {
         if !self.contains_index(index) {
@@ -294,13 +718,17 @@ impl[T] Vec[T] {
     }
 }
 
-// Fixed capacity: try_push never reallocates and reports overflow instead.
+// Fixed capacity: push / push_reserved / try_push never reallocates and reports overflow instead.
 pub struct BoundedVec[T] {
     handle: OpaqueHandle[TypedBufferTag],
     max_len: i64,
 }
 
 impl[T] BoundedVec[T] {
+    pub fn new(max_len: i64) -> BoundedVec[T] {
+        return BoundedVec[T].with_capacity(max_len)
+    }
+
     pub fn with_capacity(max_len: i64) -> BoundedVec[T] {
         assert_eq(if max_len >= 0 { 1 } else { 0 }, 1)
         return BoundedVec[T] {
@@ -310,14 +738,20 @@ impl[T] BoundedVec[T] {
         }
     }
 
+    @no_suspend
     pub fn len(self) -> i64 {
         return unsafe { keel_typed_buf_len(self.handle.raw()) }
     }
 
+    @ensures(expr: "result == self.max_len")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn capacity(self) -> i64 {
         return self.max_len
     }
 
+    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= buf_len(self.handle.word) && self.max_len <= 1048576")
+    @ensures(expr: "result == self.max_len - buf_len(self.handle.word) && result >= 0")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn remaining(self) -> i64 {
         return self.max_len - self.len()
     }
@@ -330,6 +764,37 @@ impl[T] BoundedVec[T] {
         return self.len() >= self.max_len
     }
 
+    /// COL-00 / COL-07 fixed-capacity `push`: returns unconsumed `value` on `CapacityExceeded`
+    /// with zero reallocation (`max_allocs: 0`).
+    @no_suspend
+    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= 0 && self.max_len == buf_cap(self.handle.word)")
+    @ensures(expr: "buf_cap(self.handle.word) == old(buf_cap(self.handle.word)) && buf_frame_range(self.handle.word, 0, old(buf_len(self.handle.word)))")
+    @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result.is_ok && buf_len(self.handle.word) == old(buf_len(self.handle.word)) && result.err.value == value)) && (old(buf_len(self.handle.word)) < self.max_len ==> (result.is_ok && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
+    @proves(fact: "std.collections.BoundedVec.push: fixed_capacity_returns_unconsumed_value_when_full")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn push(self, value: T) -> Result[void, CapacityRejected[T]] {
+        let length = self.len()
+        if length >= self.max_len {
+            return Err(CapacityRejected[T] {
+                kind: CollectionErrorKind.CapacityExceeded,
+                value: value,
+            })
+        }
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, value) }
+        unsafe { keel_typed_buf_set_len(self.handle.raw(), length + 1) }
+        return Ok(void)
+    }
+
+    @no_suspend
+    pub fn push_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(value)
+    }
+
+    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= 0 && self.max_len == buf_cap(self.handle.word)")
+    @ensures(expr: "buf_cap(self.handle.word) == old(buf_cap(self.handle.word)) && buf_frame_range(self.handle.word, 0, old(buf_len(self.handle.word)))")
+    @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result && buf_len(self.handle.word) == old(buf_len(self.handle.word)))) && (old(buf_len(self.handle.word)) < self.max_len ==> (result && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
+    @proves(fact: "std.collections.BoundedVec.try_push: fixed_capacity_zero_realloc_and_overflow_safe")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn try_push(self, value: T) -> bool {
         let length = self.len()
         if length >= self.max_len {
@@ -340,6 +805,29 @@ impl[T] BoundedVec[T] {
         return true
     }
 
+    @no_suspend
+    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= buf_len(self.handle.word)")
+    @ensures(expr: "buf_len(self.handle.word) == old(buf_len(self.handle.word)) && ((index < 0 || index >= buf_len(self.handle.word)) ==> (!result.is_ok && result.err.value == value)) && ((index >= 0 && index < buf_len(self.handle.word)) ==> (result.is_ok && result.value == old(buf_at(self.handle.word, index)) && buf_at(self.handle.word, index) == value))")
+    @proves(fact: "std.collections.BoundedVec.replace: in_bounds_swap_returns_old_or_returns_input")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        let length = self.len()
+        if index < 0 || index >= length {
+            return Err(ReplaceRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        let ptr = unsafe { keel_typed_buf_data(self.handle.raw()) }
+        let previous = unsafe { ptr_load[T](ptr, index) }
+        unsafe { ptr_store[T](ptr, index, value) }
+        return Ok(previous)
+    }
+
+    @requires(expr: "buf_alive(self.handle.word)")
+    @ensures(expr: "(old(buf_len(self.handle.word)) == 0 ==> (!result.is_some && buf_len(self.handle.word) == 0)) && (old(buf_len(self.handle.word)) > 0 ==> (result.is_some && buf_len(self.handle.word) == old(buf_len(self.handle.word)) - 1 && result.value == old(buf_at(self.handle.word, buf_len(self.handle.word) - 1))))")
+    @proves(fact: "std.collections.BoundedVec.pop: never_reads_uninitialized_space")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn pop(self) -> Option[T] {
         let length = self.len()
         if length == 0 {
@@ -350,6 +838,10 @@ impl[T] BoundedVec[T] {
         return Some(value)
     }
 
+    @requires(expr: "buf_alive(self.handle.word)")
+    @ensures(expr: "((index < 0 || index >= buf_len(self.handle.word)) ==> !result.is_some) && ((index >= 0 && index < buf_len(self.handle.word)) ==> (result.is_some && result.value == buf_at(self.handle.word, index)))")
+    @proves(fact: "std.collections.BoundedVec.get: strict_bounds_and_init_read")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn get(self, index: i64) -> Option[T] {
         if index < 0 || index >= self.len() {
             return None
@@ -370,6 +862,18 @@ impl[T] BoundedVec[T] {
         return unsafe { ptr_load[T](keel_typed_buf_data(self.handle.raw()), index) }
     }
 
+    @requires(expr: "self.handle.word == 0 || buf_alive(self.handle.word)")
+    @ensures(expr: "self.handle.word != 0 ==> !buf_alive(self.handle.word)")
+    @proves(fact: "std.collections.BoundedVec.release: single_release_no_double_free")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn release(self) -> void {
+        unsafe { keel_typed_buf_destroy(self.handle.raw()) }
+    }
+
+    @requires(expr: "self.handle.word == 0 || buf_alive(self.handle.word)")
+    @ensures(expr: "self.handle.word != 0 ==> !buf_alive(self.handle.word)")
+    @proves(fact: "std.collections.BoundedVec.destroy: single_release_no_double_free")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn destroy(self) -> void {
         unsafe { keel_typed_buf_destroy(self.handle.raw()) }
     }

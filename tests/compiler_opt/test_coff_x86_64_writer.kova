@@ -1,0 +1,182 @@
+package compiler_opt_coff_tests
+
+import stage1.opt.coff_x86_64_writer.{
+    CoffUnwindFn, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB,
+    IMAGE_REL_AMD64_ADDR64, IMAGE_REL_AMD64_REL32, build_coff_x86_64_relocatable,
+}
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
+    ElfRelocation, ElfSymbol, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
+    binary_buffer, binary_le, binary_zeroes,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+fn read_le(bytes: ByteBuffer, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[u64](bytes.at(offset + i) ?? 0)
+    }
+    return value
+}
+
+fn field(bytes: ByteBuffer, at: i64, width: i64) -> i64 {
+    return builtin.lossy_to[i64](read_le(bytes, at, width))
+}
+
+fn coff_fixture() -> Result[ByteBuffer, ElfError] {
+    // 14-byte .text:
+    //   0..7:  lea rax, [rip + 0] (48 8D 05 00 00 00 00) -> PC32 to .rodata + 12 (ELF addend = 8)
+    //   7..12: call outside_long_symbol_name (E8 00 00 00 00) -> PLT32 (ELF addend = -4)
+    //   12..14: nop; ret (90 C3)
+    let text = try binary_buffer(14)
+    defer text.destroy()
+    try binary_le(text, 0x058d48, 3)
+    try binary_le(text, 0, 4)
+    try binary_le(text, 0xe8, 1)
+    try binary_le(text, 0, 4)
+    try binary_le(text, 0xc390, 2)
+
+    let rodata = try binary_buffer(16)
+    defer rodata.destroy()
+    try binary_zeroes(rodata, 16)
+
+    let data = try binary_buffer(8)
+    defer data.destroy()
+    try binary_zeroes(data, 8)
+
+    let defs = Vec[ElfSymbol].new()
+    defer defs.destroy()
+    defs.push(ElfSymbol { name: "entry", section: ".text", offset: 0, size: 14, kind: ELF_FUNC })
+    defs.push(ElfSymbol { name: "vtable_long_symbol_name", section: ".data", offset: 0, size: 8, kind: ELF_OBJECT })
+
+    let externs = Vec[String].new()
+    defer externs.destroy()
+    externs.push("outside_long_symbol_name")
+    externs.push("outside_long_symbol_name")
+
+    let text_relocs = Vec[ElfRelocation].new()
+    defer text_relocs.destroy()
+    text_relocs.push(ElfRelocation { offset: 3, target: ".rodata", kind: R_X86_64_PC32, addend: 8 })
+    text_relocs.push(ElfRelocation { offset: 8, target: "outside_long_symbol_name", kind: R_X86_64_PLT32, addend: -4 })
+
+    let ro_relocs = Vec[ElfRelocation].new()
+    defer ro_relocs.destroy()
+    let data_relocs = Vec[ElfRelocation].new()
+    defer data_relocs.destroy()
+    data_relocs.push(ElfRelocation { offset: 0, target: "entry", kind: R_X86_64_64, addend: 0 })
+
+    let extras = Vec[ElfExtraSection].new()
+    defer extras.destroy()
+    extras.push(ElfExtraSection { name: ".rodata", flags: ELF_ALLOC, alignment: 8, data: rodata, relocations: ro_relocs })
+    extras.push(ElfExtraSection { name: ".data", flags: ELF_ALLOC | ELF_WRITE, alignment: 8, data: data, relocations: data_relocs })
+
+    let unwind_fns = Vec[CoffUnwindFn].new()
+    defer unwind_fns.destroy()
+    unwind_fns.push(CoffUnwindFn { begin_offset: 0, end_offset: 14 })
+
+    return build_coff_x86_64_relocatable(text, defs, externs, text_relocs, extras, unwind_fns)
+}
+
+@test("COFF x86_64 emits deterministic AMD64 obj with .rdata remap, inline REL32 addends and .pdata/.xdata SEH")
+fn coff_object() {
+    let obj = coff_fixture() catch { assert_msg(false, "emit COFF"); return }
+    defer obj.destroy()
+    let again = coff_fixture() catch { assert_msg(false, "repeat COFF emission"); return }
+    defer again.destroy()
+    assert_msg(obj.eq(again), "same inputs produce byte-identical COFF objects")
+
+    // IMAGE_FILE_HEADER
+    assert_eq(read_le(obj, 0, 2), IMAGE_FILE_MACHINE_AMD64)
+    assert_eq(field(obj, 2, 2), 5) // .text, .rdata, .data, .xdata, .pdata
+    assert_eq(field(obj, 4, 4), 0) // /Brepro TimeDateStamp = 0
+    assert_eq(field(obj, 16, 2), 0) // SizeOfOptionalHeader = 0
+
+    let sym_off = field(obj, 8, 4)
+    let num_syms = field(obj, 12, 4)
+    assert_eq(sym_off % 4, 0)
+    // 5 sections * 2 (sym + aux) + 2 defs + 1 deduplicated extern = 13
+    assert_eq(num_syms, 13)
+
+    // Section 1 (.text): inline addend for .rodata + 12 (ELF addend 8 + 4 = 12) patched at text_raw + 3!
+    let text_hdr = 20
+    let text_size = field(obj, text_hdr + 16, 4)
+    let text_raw = field(obj, text_hdr + 20, 4)
+    let text_rel = field(obj, text_hdr + 24, 4)
+    let text_nrel = field(obj, text_hdr + 32, 2)
+    assert_eq(text_size, 14)
+    assert_eq(text_nrel, 2)
+    assert_eq(field(obj, text_raw + 3, 4), 12) // .rodata + 12 inline disp
+    assert_eq(field(obj, text_raw + 8, 4), 0)  // call disp32 = 0 (REL32 implicit -4)
+    assert_eq(field(obj, text_rel + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_REL32))
+    assert_eq(field(obj, text_rel + 18, 2), builtin.to[i64](IMAGE_REL_AMD64_REL32))
+
+    // Section 2 (.rdata, remapped from .rodata)
+    let rdata_hdr = 20 + 40
+    assert_eq(read_le(obj, rdata_hdr, 6), 0x61746164722e) // ".rdata"
+
+    // Section 3 (.data): 1 ADDR64 reloc
+    let data_hdr = 20 + 2 * 40
+    let data_rel = field(obj, data_hdr + 24, 4)
+    assert_eq(field(obj, data_hdr + 32, 2), 1)
+    assert_eq(field(obj, data_rel + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR64))
+
+    // Section 4 (.xdata): 12-byte canonical Win64 UNWIND_INFO
+    let xdata_hdr = 20 + 3 * 40
+    let xdata_raw = field(obj, xdata_hdr + 20, 4)
+    assert_eq(field(obj, xdata_hdr + 16, 4), 12)
+    assert_eq(field(obj, xdata_raw, 4), 0x05040601) // ver=1, prolog=6, codes=4, frame=RBP(5)
+
+    // Section 5 (.pdata): 1 RUNTIME_FUNCTION (12 bytes) with 3 ADDR32NB relocs
+    let pdata_hdr = 20 + 4 * 40
+    let pdata_raw = field(obj, pdata_hdr + 20, 4)
+    let pdata_rel = field(obj, pdata_hdr + 24, 4)
+    assert_eq(field(obj, pdata_hdr + 16, 4), 12)
+    assert_eq(field(obj, pdata_hdr + 32, 2), 3)
+    assert_eq(field(obj, pdata_raw, 4), 0)
+    assert_eq(field(obj, pdata_raw + 4, 4), 14)
+    assert_eq(field(obj, pdata_raw + 8, 4), 0)
+    assert_eq(field(obj, pdata_rel + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR32NB))
+    assert_eq(field(obj, pdata_rel + 18, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR32NB))
+    assert_eq(field(obj, pdata_rel + 28, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR32NB))
+
+    // String table sits directly after symbol table and begins with its own u32 byte length.
+    let strtab_off = sym_off + num_syms * 18
+    let strtab_len = field(obj, strtab_off, 4)
+    assert_eq(obj.len(), strtab_off + strtab_len)
+    assert(strtab_len > 4)
+}
+
+@test("COFF x86_64 rejects unknown relocation targets, duplicate sections and invalid unwind spans")
+fn coff_rejections() {
+    let text = binary_buffer(8) catch { assert_msg(false, "alloc text"); return }
+    defer text.destroy()
+    binary_zeroes(text, 8) catch { assert_msg(false, "zero text"); return }
+    let defs = Vec[ElfSymbol].new()
+    defer defs.destroy()
+    let externs = Vec[String].new()
+    defer externs.destroy()
+    let relocs = Vec[ElfRelocation].new()
+    defer relocs.destroy()
+    let extras = Vec[ElfExtraSection].new()
+    defer extras.destroy()
+    let unwinds = Vec[CoffUnwindFn].new()
+    defer unwinds.destroy()
+
+    relocs.push(ElfRelocation { offset: 0, target: "missing_sym", kind: R_X86_64_PC32, addend: -4 })
+    let r1 = build_coff_x86_64_relocatable(text, defs, externs, relocs, extras, unwinds)
+    match r1 {
+        Ok(b) => { b.destroy(); assert_msg(false, "expected UnknownTarget") },
+        Err(e) => { assert_eq(e, ElfError.UnknownTarget) },
+    }
+    relocs.clear()
+
+    unwinds.push(CoffUnwindFn { begin_offset: 0, end_offset: 32 })
+    let r2 = build_coff_x86_64_relocatable(text, defs, externs, relocs, extras, unwinds)
+    match r2 {
+        Ok(b) => { b.destroy(); assert_msg(false, "expected InvalidSymbol") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+}

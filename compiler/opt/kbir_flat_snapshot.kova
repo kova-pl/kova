@@ -2,11 +2,14 @@ package stage1.opt.kbir_flat_snapshot
 
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
-import std.text.scan.{byte_len}
+import std.text.scan.{byte_at, byte_len, byte_slice}
 import state_schema_v1.{StateSnapshotKind, STATE_SCHEMA_HEADER_BYTES, state_schema_write_header, state_schema_open_header}
 import std.compress.types.{DecompressLimits}
 import std.compress.lz4.{lz4_block_compress_into, lz4_block_decompress_into}
 
+// KBIR and StateSnapshotKind keep their current cache wire formats.
+// stage1.pir.kpir_codec owns executable PIR records and their normalized
+// body digests. Migrate snapshot consumers through a versioned conversion.
 const KBIR_MAGIC: u64 = 0x0000015249424b
 const KBIR_VERSION: u64 = 1
 const KBIR_HEADER_BYTES: i64 = 64
@@ -425,17 +428,17 @@ pub fn open_kbir_snapshot(data: Bytes) -> Result[KbirView, KbirError] {
 // backend still consumes emitted KIR, including its ordering and source maps.
 // The cache verifies the content address before calling the decoder.
 pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i64) -> Result[Bytes, KbirError] {
-    if text.len == 0 || text.len > limit { return Err(KbirError.TooLarge) }
+    if text.len() == 0 || text.len() > limit { return Err(KbirError.TooLarge) }
     let input = Bytes.owned_from_str(text) catch { return Err(KbirError.OutOfMemory) }
     defer input.destroy()
-    let out = Bytes.owned_with_capacity(STATE_SCHEMA_HEADER_BYTES + text.len + text.len / 255 + 16) catch {
+    let out = Bytes.owned_with_capacity(STATE_SCHEMA_HEADER_BYTES + text.len() + text.len() / 255 + 16) catch {
         return Err(KbirError.OutOfMemory)
     }
     let mut success = false
     defer { if !success { out.destroy() } }
     out.set_len(STATE_SCHEMA_HEADER_BYTES)
     lz4_block_compress_into(out, input, 0, input.len()) catch { return Err(KbirError.OutOfMemory) }
-    state_schema_write_header(out, kind, text.len, out.len() - STATE_SCHEMA_HEADER_BYTES) catch {
+    state_schema_write_header(out, kind, text.len(), out.len() - STATE_SCHEMA_HEADER_BYTES) catch {
         return Err(KbirError.InvalidLayout)
     }
     success = true
@@ -451,4 +454,183 @@ pub fn open_compiler_snapshot(kind: StateSnapshotKind, data: Bytes, limit: i64) 
     if out.len() != decoded { return Err(KbirError.InvalidLayout) }
     let text = out.to_str() catch { return Err(KbirError.InvalidText) }
     return Ok(text)
+}
+
+const KBIR_SPAN_MAGIC: u64 = 0x0000015053424b
+const KBIR_SPAN_HEADER_BYTES: i64 = 32
+const KBIR_SPAN_ROW_BYTES: i64 = 24
+
+pub struct KbirFnSpan {
+    pub name: String,
+    pub byte_start: i64,
+    pub byte_end: i64,
+}
+
+// Single-pass zero-split_vec KIR function span scanner.
+// Scans line boundaries directly over UTF-8 bytes without allocating a line Vec.
+pub fn scan_kir_function_spans(kir: String) -> Result[Vec[KbirFnSpan], KbirError] {
+    let total = byte_len(kir)
+    if total == 0 { return Err(KbirError.InvalidText) }
+    let spans = Vec[KbirFnSpan].new()
+    let seen = HashMap[String, i64].new()
+    defer seen.destroy()
+    let mut ok = false
+    defer { if !ok { spans.destroy() } }
+
+    let mut pos: i64 = 0
+    let mut in_fn = false
+    let mut cur_name: String = ""
+    let mut fn_start: i64 = 0
+
+    while pos < total {
+        let line_start = pos
+        while pos < total && byte_at(kir, pos) != 10 { pos += 1 }
+        let mut content_end = pos
+        if content_end > line_start && byte_at(kir, content_end - 1) == 13 {
+            content_end -= 1
+        }
+        if pos < total && byte_at(kir, pos) == 10 { pos += 1 }
+        let line_end = pos
+        let line_len = content_end - line_start
+
+        if !in_fn && line_start == 0 && line_len == 0 {
+            return Err(KbirError.InvalidText)
+        }
+        let is_fn_hdr = line_len > 3 &&
+            byte_at(kir, line_start) == 70 &&
+            byte_at(kir, line_start + 1) == 78 &&
+            byte_at(kir, line_start + 2) == 32
+        if is_fn_hdr {
+            if in_fn { return Err(KbirError.InvalidFunctionSpan) }
+            let name_start = line_start + 3
+            let mut name_end = name_start
+            while name_end < content_end {
+                let ch = byte_at(kir, name_end)
+                if ch == 32 || ch == 9 { break }
+                name_end += 1
+            }
+            if name_end == name_start { return Err(KbirError.InvalidFunctionSpan) }
+            let name = byte_slice(kir, name_start, name_end)
+            if seen.contains(name) { return Err(KbirError.InvalidFunctionSpan) }
+            let _ins = seen.insert(name, 1)
+            in_fn = true
+            cur_name = name
+            fn_start = line_start
+            continue
+        }
+        let is_endfn = line_len == 5 &&
+            byte_at(kir, line_start) == 69 &&
+            byte_at(kir, line_start + 1) == 78 &&
+            byte_at(kir, line_start + 2) == 68 &&
+            byte_at(kir, line_start + 3) == 70 &&
+            byte_at(kir, line_start + 4) == 78
+        if is_endfn && in_fn {
+            spans.push(KbirFnSpan { name: cur_name, byte_start: fn_start, byte_end: line_end })
+            in_fn = false
+            cur_name = ""
+        }
+    }
+    if in_fn { return Err(KbirError.InvalidFunctionSpan) }
+    ok = true
+    return Ok(spans)
+}
+
+pub fn encode_kbir_span_index(spans: Vec[KbirFnSpan]) -> Result[Bytes, KbirError] {
+    let count = spans.len()
+    let pool_start = KBIR_SPAN_HEADER_BYTES + count * KBIR_SPAN_ROW_BYTES
+    if align8(pool_start + 1) > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
+    let data = Bytes.owned_with_capacity(pool_start + count * 24 + 8) catch {
+        return Err(KbirError.OutOfMemory)
+    }
+    let mut ok = false
+    defer { if !ok { data.destroy() } }
+    data.set_len(pool_start + 1)
+    data.set(pool_start, 0) catch { return Err(KbirError.InvalidLayout) }
+
+    let mut row_at = KBIR_SPAN_HEADER_BYTES
+    for span in spans {
+        if span.byte_start < 0 || span.byte_end < span.byte_start {
+            return Err(KbirError.InvalidFunctionSpan)
+        }
+        let name_len = byte_len(span.name)
+        let name_off = if name_len == 0 { 0 } else {
+            let start = data.len() - pool_start
+            data.append_str(span.name) catch { return Err(KbirError.OutOfMemory) }
+            data.push_byte(0) catch { return Err(KbirError.OutOfMemory) }
+            start
+        }
+        try put_slot(data, row_at, name_off)
+        try put_slot(data, row_at + 4, name_len)
+        try put(data, row_at + 8, 8, builtin.bitcast[u64](span.byte_start))
+        try put(data, row_at + 16, 8, builtin.bitcast[u64](span.byte_end))
+        row_at += KBIR_SPAN_ROW_BYTES
+    }
+    let pool_len = data.len() - pool_start
+    let total = align8(data.len())
+    while data.len() < total {
+        data.push_byte(0) catch { return Err(KbirError.OutOfMemory) }
+    }
+    try put(data, 0, 8, KBIR_SPAN_MAGIC)
+    try put_slot(data, 8, total)
+    try put_slot(data, 12, count)
+    try put_slot(data, 16, pool_start)
+    try put_slot(data, 20, pool_len)
+    /* Compute checksum over rows + string pool [32..total) */
+    let mut hash: u64 = 0x9e3779b97f4a7c15
+    let mut at = KBIR_SPAN_HEADER_BYTES
+    while at < total {
+        hash = (hash ^ word(data, at, 8)).wrapping_mul(0x94d049bb133111eb)
+        at += 8
+    }
+    try put(data, 24, 8, hash)
+    ok = true
+    return Ok(data)
+}
+
+pub fn decode_kbir_span_index(data: Bytes) -> Result[Vec[KbirFnSpan], KbirError] {
+    if data.len() < KBIR_SPAN_HEADER_BYTES { return Err(KbirError.TooSmall) }
+    if word(data, 0, 8) != KBIR_SPAN_MAGIC { return Err(KbirError.BadMagic) }
+    let total = slot(data, 8)
+    let count = slot(data, 12)
+    let pool_start = slot(data, 16)
+    let pool_len = slot(data, 20)
+    if total != data.len() || count < 0 ||
+        pool_start != KBIR_SPAN_HEADER_BYTES + count * KBIR_SPAN_ROW_BYTES ||
+        pool_len <= 0 || align8(pool_start + pool_len) != total {
+        return Err(KbirError.InvalidLayout)
+    }
+    let mut hash: u64 = 0x9e3779b97f4a7c15
+    let mut at = KBIR_SPAN_HEADER_BYTES
+    while at < total {
+        hash = (hash ^ word(data, at, 8)).wrapping_mul(0x94d049bb133111eb)
+        at += 8
+    }
+    if word(data, 24, 8) != hash { return Err(KbirError.ChecksumMismatch) }
+
+    let out = Vec[KbirFnSpan].new()
+    let mut ok = false
+    defer { if !ok { out.destroy() } }
+    let mut i = 0
+    while i < count {
+        let row = KBIR_SPAN_HEADER_BYTES + i * KBIR_SPAN_ROW_BYTES
+        let name_off = slot(data, row)
+        let name_len = slot(data, row + 4)
+        let b_start = builtin.bitcast[i64](word(data, row + 8, 8))
+        let b_end = builtin.bitcast[i64](word(data, row + 16, 8))
+        if name_off < 0 || name_len < 0 || name_off + name_len >= pool_len ||
+            b_start < 0 || b_end < b_start {
+            return Err(KbirError.InvalidStringReference)
+        }
+        let name = if name_len == 0 { "" } else {
+            let slice = data.slice(pool_start + name_off, pool_start + name_off + name_len) catch {
+                return Err(KbirError.OutOfMemory)
+            }
+            defer slice.destroy()
+            slice.to_str() catch { return Err(KbirError.InvalidText) }
+        }
+        out.push(KbirFnSpan { name: name, byte_start: b_start, byte_end: b_end })
+        i += 1
+    }
+    ok = true
+    return Ok(out)
 }

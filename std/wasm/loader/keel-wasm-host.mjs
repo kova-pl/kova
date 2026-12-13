@@ -37,8 +37,19 @@ function resultAt(entry, memory, slot) {
   }
 }
 
-export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints) {
+export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints, rtEnv = {}) {
   const pending = new Map(), decoder = new TextDecoder()
+  // Let portable crypto load before the host supplies an entropy provider.
+  rtEnv.keel_crypto_random_buffer = out => {
+    if (!out) return -1
+    if (!rtEnv.keel_bytes_capacity(out)) return 0
+    const data = rtEnv.keel_bytes_data(out) >>> 0
+    const length = Number(rtEnv.keel_bytes_len(out))
+    new Uint8Array(memory.buffer, data, length).fill(0)
+    rtEnv.keel_bytes_commit(out, 0n)
+    return -3
+  }
+
   const idAt = address => {
     const bytes = new Uint8Array(memory.buffer)
     address >>>= 0

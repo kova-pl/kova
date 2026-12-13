@@ -73,11 +73,12 @@ pub fn main() -> i64 {
     let part = text[0..2]
     let offset = sizeof[Point]() as i64
     let bump = move |v: i64| -> i64 { v + 1 }
-    let mut counts = HashMap[String, i64].create()
+    let counts = HashMap[String, i64].create()
+    defer counts.destroy()
     let _inserted = counts.insert("a", 1)
-    for (key, value) in counts {
-        assert(key != "")
-        assert_msg(value > 0, "positive")
+    for entry in counts {
+        assert(entry.key != "")
+        assert_msg(entry.value > 0, "positive")
     }
     if part.len() > 0 { return untyped + paired + offset + bump(1) + scaled }
     return untyped
@@ -178,7 +179,7 @@ try {
         workspaceFolders: [{ name: 'lsp demo', uri: rootUri }]
     });
     assert.equal(initialized.serverInfo.name, 'kova');
-    assert.equal(initialized.serverInfo.version, '0.4.5');
+    assert.equal(initialized.serverInfo.version, '0.4.7');
     assert.equal(initialized.capabilities.positionEncoding, 'utf-16');
     const capabilities = initialized.capabilities;
     for (const name of ['hoverProvider', 'definitionProvider', 'referencesProvider', 'documentSymbolProvider',

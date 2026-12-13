@@ -1,0 +1,211 @@
+//! Native `kova-verify` / `kova verify` CLI Executable (100% Pure Kova, Zero Python).
+//!
+//! Usage:
+//!   kova verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]
+//!   kova-verify verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]
+//!   kova-verify verify-receipt <receipt.json> <analysis.json>
+//!   kova-verify diagnose <receipt.json> --failed-check=<tag>
+
+package kova_verify
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.fs.{path_join}
+import std.process.{current_args, current_pid, exit}
+import json_ast.{str_has_prefix, str_sub}
+import verifier_driver.{
+    default_kova_bin, default_tmp_dir, default_z3_bin,
+    diagnose_incident_from_receipt, fs_read_any, fs_remove_any, fs_write_any,
+    render_receipt_json, run_kova_emit_analysis, verify_analysis_json_str_opts,
+    verify_receipt_matches_analysis,
+}
+
+fn print_usage() -> void {
+    println("kova-verify (pure-Kova annotation-driven formal verifier)")
+    println("  kova verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]")
+    println("  kova-verify verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]")
+    println("  kova-verify verify-receipt <receipt.json> <analysis.json>")
+    println("  kova-verify diagnose <receipt.json> --failed-check=<tag>")
+}
+
+fn main() -> void {
+    let argv = current_args()
+    if argv.len() < 2 {
+        print_usage()
+        exit(2)
+        return
+    }
+    let first = argv.index_get(1)
+    if first == "--help" || first == "-h" || first == "help" {
+        print_usage()
+        return
+    }
+    let mut subcmd = first
+    let mut arg_start: i64 = 2
+    if first != "verify" && first != "verify-receipt" && first != "diagnose" {
+        subcmd = "verify"
+        arg_start = 1
+    }
+
+    if subcmd == "verify" {
+        let targets = Vec[String].create()
+        let mut pre_analysis = ""
+        let mut emit_receipt = ""
+        let mut filter = ""
+        let mut solver_proof = false
+        let mut i = arg_start
+        while i < argv.len() {
+            let a = argv.index_get(i)
+            if str_has_prefix(a, "--analysis-json=") {
+                pre_analysis = str_sub(a, 16, a.len())
+            } else if str_has_prefix(a, "--emit-receipt=") {
+                emit_receipt = str_sub(a, 15, a.len())
+            } else if str_has_prefix(a, "--filter=") {
+                filter = str_sub(a, 9, a.len())
+            } else if a == "--solver-proof" || a == "--kernel-check" {
+                solver_proof = true
+            } else {
+                targets.push(a)
+            }
+            i += 1
+        }
+        let tmp_dir = default_tmp_dir()
+        let mut analysis_path = pre_analysis
+        let mut cleanup_analysis = false
+        if analysis_path == "" {
+            if targets.len() == 0 {
+                println("error: `kova verify` requires at least one .keel/.kova file or --analysis-json=<path>")
+                exit(2)
+                return
+            }
+            analysis_path = path_join(tmp_dir, "kova_analysis_" + fmt_i64(current_pid()) + ".json")
+            cleanup_analysis = true
+            let kova_bin = default_kova_bin()
+            if let Err(e) = run_kova_emit_analysis(kova_bin, targets, analysis_path) {
+                println("error: " + e)
+                exit(1)
+                return
+            }
+        }
+        let analysis_txt = fs_read_any(analysis_path) catch {
+            if cleanup_analysis { fs_remove_any(analysis_path) }
+            println("error: failed to read analysis JSON at " + analysis_path)
+            exit(1)
+            return
+        }
+        if cleanup_analysis {
+            fs_remove_any(analysis_path)
+        }
+
+        let summary = verify_analysis_json_str_opts(analysis_txt, filter, default_z3_bin(), tmp_dir, solver_proof) catch {
+            println("error: failed to parse or verify analysis JSON")
+            exit(1)
+            return
+        }
+
+        println("[kova-verify] build_identity=" + summary.identity.identity_fingerprint +
+            " target=" + summary.identity.target_triple +
+            " compiler=" + summary.identity.compiler_version)
+        let mut ri = 0
+        while ri < summary.reports.len() {
+            let r = summary.reports.index_get(ri)
+            let proof_tag = if r.solver_proof_parsed { " solver_proof_parsed=" + fmt_i64(r.proof_cert_steps) + "steps" } else { "" }
+            println("  [" + r.verdict + "|" + r.evidence_tier + "|" + r.smt_logic + proof_tag + "] " + r.qualified_name +
+                " (" + fmt_i64(r.discharged_vcs) + "/" + fmt_i64(r.total_vcs) + " VCs)")
+            if r.failure_detail.len() > 0 {
+                println("    reason: " + r.failure_detail)
+            }
+            if r.counterexample_model.len() > 0 {
+                println("    counterexample:\n" + r.counterexample_model)
+            }
+            ri += 1
+        }
+        println("[kova-verify] summary: functions=" + fmt_i64(summary.total_functions) +
+            " discovered=" + fmt_i64(summary.discovered_functions) +
+            " excluded=" + fmt_i64(summary.excluded_functions) +
+            " proved=" + fmt_i64(summary.proved_functions) +
+            " refinement=" + fmt_i64(summary.refinement_proven_functions) +
+            " model=" + fmt_i64(summary.model_proven_functions) +
+            " kernel_checked=" + fmt_i64(summary.kernel_checked_functions) +
+            " solver_proof_parsed=" + fmt_i64(summary.solver_proof_parsed_functions) +
+            " trusted=" + fmt_i64(summary.trusted_functions) +
+            " refuted=" + fmt_i64(summary.refuted_functions) +
+            " unknown=" + fmt_i64(summary.unknown_functions) +
+            " vcs=" + fmt_i64(summary.discharged_vcs) + "/" + fmt_i64(summary.total_vcs) +
+            " all_passed=" + (if summary.all_passed { "true" } else { "false" }))
+
+        if emit_receipt.len() > 0 {
+            let rec_txt = render_receipt_json(summary)
+            if let Err(we) = fs_write_any(emit_receipt, rec_txt) {
+                println("error: " + we)
+                exit(1)
+                return
+            }
+            println("[kova-verify] receipt written: " + emit_receipt)
+        }
+        if !summary.all_passed {
+            exit(1)
+        }
+        return
+    }
+
+    if subcmd == "verify-receipt" {
+        if argv.len() < 4 {
+            println("error: usage: kova-verify verify-receipt <receipt.json> <analysis.json>")
+            exit(2)
+            return
+        }
+        let rec_txt = fs_read_any(argv.index_get(2)) catch {
+            println("error: cannot read receipt JSON")
+            exit(1)
+            return
+        }
+        let ana_txt = fs_read_any(argv.index_get(3)) catch {
+            println("error: cannot read analysis JSON")
+            exit(1)
+            return
+        }
+        let ok = verify_receipt_matches_analysis(rec_txt, ana_txt) catch { false }
+        if ok {
+            println("[kova-verify] receipt identity VALID & matches current build")
+            return
+        }
+        println("[kova-verify] receipt identity MISMATCH or invalid")
+        exit(1)
+        return
+    }
+
+    if subcmd == "diagnose" {
+        if argv.len() < 3 {
+            println("error: usage: kova-verify diagnose <receipt.json> --failed-check=<tag>")
+            exit(2)
+            return
+        }
+        let rec_path = argv.index_get(2)
+        let mut failed_tag = ""
+        let mut i = 3
+        while i < argv.len() {
+            let a = argv.index_get(i)
+            if str_has_prefix(a, "--failed-check=") {
+                failed_tag = str_sub(a, 15, a.len())
+            }
+            i += 1
+        }
+        let rec_txt = fs_read_any(rec_path) catch {
+            println("error: cannot read receipt JSON")
+            exit(1)
+            return
+        }
+        let diag = diagnose_incident_from_receipt(rec_txt, failed_tag) catch {
+            println("error: failed to diagnose receipt")
+            exit(1)
+            return
+        }
+        println("[kova-verify:diagnose] severity=" + diag.severity)
+        println("  " + diag.summary)
+        return
+    }
+
+    print_usage()
+    exit(2)
+}

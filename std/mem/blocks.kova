@@ -1,0 +1,346 @@
+//! PSC S1 / C2 Safe System Memory Blocks: `BufferBuilder[T] -> Block[T] -> SharedBuffer[T]`.
+//! Backed by true hardware-aligned contiguous slabs in `std.mem` with shared control-block refcounting
+//! and zero cyclic dependency on `std.collections`.
+
+package std.mem
+
+pub enum BlockErr {
+    BudgetExceeded,
+    InvalidAlignment,
+    SizeOverflow,
+    LiveLeaseConflict,
+    SharedThawForbidden,
+    CapacityFull,
+    IncompleteInit,
+    OutOfBounds,
+}
+
+@unique
+pub struct BufferBuilder[T] {
+    pub alloc_id: u64,
+    pub owner_pool_id: u32,
+    alignment: i64,
+    capacity: i64,
+    initialized_len: i64,
+    ctrl_addr: i64,
+}
+
+@unique
+pub struct Block[T] {
+    pub alloc_id: u64,
+    pub owner_pool_id: u32,
+    alignment: i64,
+    len: i64,
+    active_leases: i64,
+    data_ptr: i64,
+    ctrl_addr: i64,
+}
+
+@unique
+pub struct SharedBuffer[T] {
+    pub alloc_id: u64,
+    pub owner_pool_id: u32,
+    alignment: i64,
+    slice_offset: i64,
+    slice_len: i64,
+    data_ptr: i64,
+    ctrl_addr: i64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_valid_block_alignment(align: i64) -> bool {
+    return align > 0 && align <= 4096 && (align & (align - 1)) == 0
+}
+
+// Both inputs are nonnegative and alignment is a power of two.
+fn gcd_pow2(alignment: i64, byte_offset: i64) -> i64 {
+    let mod_align = byte_offset & (alignment - 1)
+    return if mod_align == 0 { alignment } else { mod_align & -mod_align }
+}
+
+impl[T] BufferBuilder[T] {
+    @inline(always)
+    pub fn len(self) -> i64 { return self.initialized_len }
+
+    @inline(always)
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    @inline(always)
+    pub fn capacity(self) -> i64 { return self.capacity }
+
+    @inline(always)
+    pub fn alignment(self) -> i64 { return self.alignment }
+
+    pub fn new(capacity: i64, alignment: i64) -> Result[BufferBuilder[T], BlockErr] {
+        return BufferBuilder[T].with_ids(0, 0, capacity, alignment)
+    }
+
+    @doc(hidden)
+    pub fn create(alloc_id: u64, owner_pool_id: u32, capacity: i64, alignment: i64) -> Result[BufferBuilder[T], BlockErr] { return BufferBuilder[T].with_ids(alloc_id, owner_pool_id, capacity, alignment) }
+
+    pub fn with_ids(alloc_id: u64, owner_pool_id: u32, capacity: i64, alignment: i64) -> Result[BufferBuilder[T], BlockErr] {
+        if !is_valid_block_alignment(alignment) || alignment < alignof[T]() { return Err(BlockErr.InvalidAlignment) }
+        if capacity < 0 { return Err(BlockErr.SizeOverflow) }
+        let size = sizeof[T]()
+        let elem_sz = if size > 0 { size } else { 1 }
+        let Some(total_bytes) = capacity.checked_mul(elem_sz) else { return Err(BlockErr.SizeOverflow) }
+        let Some(_padded) = total_bytes.checked_add(alignment) else { return Err(BlockErr.SizeOverflow) }
+        let ctrl = __block_slab_create(capacity, elem_sz, alignment)
+        if ctrl == 0 { return Err(BlockErr.BudgetExceeded) }
+        return Ok(BufferBuilder[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            capacity: capacity,
+            initialized_len: 0,
+            ctrl_addr: ctrl,
+        })
+    }
+
+    pub fn write_next(mut self, value: T) -> Result[void, BlockErr] {
+        if self.initialized_len >= self.capacity { return Err(BlockErr.CapacityFull) }
+        unsafe { ptr_store[T](__block_slab_data_addr(self.ctrl_addr), self.initialized_len, value) }
+        self.initialized_len += 1
+        return Ok(void)
+    }
+
+    pub fn finish(move self) -> Result[Block[T], BlockErr] {
+        let BufferBuilder {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            capacity: capacity,
+            initialized_len: initialized_len,
+            ctrl_addr: ctrl_addr,
+        } = move self
+        if initialized_len != capacity {
+            let _freed = __block_slab_release(ctrl_addr)
+            return Err(BlockErr.IncompleteInit)
+        }
+        return Ok(Block[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            len: capacity,
+            active_leases: 0,
+            data_ptr: __block_slab_data_addr(ctrl_addr),
+            ctrl_addr: ctrl_addr,
+        })
+    }
+
+    pub fn destroy(move self) -> void {
+        let BufferBuilder {
+            alloc_id: _a,
+            owner_pool_id: _p,
+            alignment: _al,
+            capacity: _c,
+            initialized_len: _i,
+            ctrl_addr: ctrl_addr,
+        } = move self
+        let _freed = __block_slab_release(ctrl_addr)
+    }
+}
+
+impl[T] Block[T] {
+    pub fn new(move builder: BufferBuilder[T]) -> Result[Block[T], BlockErr] {
+        return (move builder).finish()
+    }
+
+    @inline(always)
+    pub fn len(self) -> i64 { return self.len }
+
+    @inline(always)
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    @inline(always)
+    pub fn alignment(self) -> i64 { return self.alignment }
+
+    @inline(always)
+    pub fn active_leases(self) -> i64 { return self.active_leases }
+
+    pub fn set(mut self, index: i64, value: T) -> Result[void, BlockErr] {
+        if self.active_leases != 0 { return Err(BlockErr.LiveLeaseConflict) }
+        if index < 0 || index >= self.len { return Err(BlockErr.OutOfBounds) }
+        unsafe { ptr_store[T](self.data_ptr, index, value) }
+        return Ok(void)
+    }
+
+    @inline(always)
+    pub fn raw_data_addr(self) -> i64 { return self.data_ptr }
+
+    pub fn freeze(move self) -> Result[SharedBuffer[T], BlockErr] {
+        let Block {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            len: len,
+            active_leases: active_leases,
+            data_ptr: data_ptr,
+            ctrl_addr: ctrl_addr,
+        } = move self
+        if active_leases != 0 {
+            let _ = __block_slab_release(ctrl_addr)
+            return Err(BlockErr.LiveLeaseConflict)
+        }
+        __block_slab_publish(ctrl_addr, len)
+        return Ok(SharedBuffer[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            slice_offset: 0,
+            slice_len: len,
+            data_ptr: data_ptr,
+            ctrl_addr: ctrl_addr,
+        })
+    }
+
+    pub fn destroy(move self) -> void {
+        let Block {
+            alloc_id: _a,
+            owner_pool_id: _p,
+            alignment: _al,
+            len: _n,
+            active_leases: _l,
+            data_ptr: _,
+            ctrl_addr: ctrl_addr,
+        } = move self
+        let _freed = __block_slab_release(ctrl_addr)
+    }
+}
+
+impl[T: BitwiseCopy] Block[T] {
+    @inline(always)
+    pub fn get(self, index: i64) -> Result[T, BlockErr] {
+        if index < 0 || index >= self.len { return Err(BlockErr.OutOfBounds) }
+        return Ok(unsafe { ptr_load[T](self.data_ptr, index) })
+    }
+
+    @effects_of(transform)
+    pub fn map_in_place(move self, transform: fn(T) -> T) -> Result[Block[T], BlockErr] {
+        if self.active_leases != 0 {
+            (move self).destroy()
+            return Err(BlockErr.LiveLeaseConflict)
+        }
+        let mut i: i64 = 0
+        while i < self.len {
+            let cur = unsafe { ptr_load[T](self.data_ptr, i) }
+            let next = transform(cur)
+            unsafe { ptr_store[T](self.data_ptr, i, next) }
+            i += 1
+        }
+        return Ok(move self)
+    }
+}
+
+impl[T] SharedBuffer[T] {
+    pub fn new(move block: Block[T]) -> Result[SharedBuffer[T], BlockErr] {
+        return (move block).freeze()
+    }
+
+    pub fn ref_count(self) -> i64 {
+        return __block_slab_ref_count(self.ctrl_addr)
+    }
+
+    @inline(always)
+    pub fn len(self) -> i64 { return self.slice_len }
+
+    @inline(always)
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    @inline(always)
+    pub fn offset(self) -> i64 { return self.slice_offset }
+
+    @inline(always)
+    pub fn alignment(self) -> i64 { return self.alignment }
+
+    pub fn retain(self) -> SharedBuffer[T] {
+        let _rc = __block_slab_retain(self.ctrl_addr)
+        return SharedBuffer[T] {
+            alloc_id: self.alloc_id,
+            owner_pool_id: self.owner_pool_id,
+            alignment: self.alignment,
+            slice_offset: self.slice_offset,
+            slice_len: self.slice_len,
+            data_ptr: self.data_ptr,
+            ctrl_addr: self.ctrl_addr,
+        }
+    }
+
+    pub fn slice(self, offset: i64, length: i64) -> Result[SharedBuffer[T], BlockErr] {
+        if offset < 0 || length < 0 { return Err(BlockErr.OutOfBounds) }
+        let Some(end) = offset.checked_add(length) else { return Err(BlockErr.OutOfBounds) }
+        if end > self.slice_len { return Err(BlockErr.OutOfBounds) }
+        let byte_offset = offset * sizeof[T]()
+        let sub_align = gcd_pow2(self.alignment, byte_offset)
+        let elem_align = alignof[T]()
+        let _rc = __block_slab_retain(self.ctrl_addr)
+        return Ok(SharedBuffer[T] {
+            alloc_id: self.alloc_id,
+            owner_pool_id: self.owner_pool_id,
+            alignment: if sub_align >= elem_align { sub_align } else { elem_align },
+            slice_offset: self.slice_offset + offset,
+            slice_len: length,
+            data_ptr: self.data_ptr + byte_offset,
+            ctrl_addr: self.ctrl_addr,
+        })
+    }
+
+    /// Thaw a uniquely owned full buffer. A shared or sliced buffer is returned intact.
+    pub fn try_thaw(move self) -> Result[Block[T], SharedBuffer[T]] {
+        if __block_slab_ref_count(self.ctrl_addr) != 1 || self.slice_offset != 0 ||
+            self.slice_len != __block_slab_initialized_len(self.ctrl_addr) {
+            return Err(move self)
+        }
+        let SharedBuffer { alloc_id, owner_pool_id, alignment, slice_offset: _, slice_len, data_ptr, ctrl_addr } = move self
+        return Ok(Block[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            len: slice_len,
+            active_leases: 0,
+            data_ptr: data_ptr,
+            ctrl_addr: ctrl_addr,
+        })
+    }
+
+    pub fn destroy(move self) -> void {
+        let _ = (move self).release()
+    }
+
+    pub fn release(move self) -> bool {
+        let SharedBuffer { alloc_id: _a, owner_pool_id: _p, alignment: _al, slice_offset: _o, slice_len: _n, data_ptr: _, ctrl_addr } = move self
+        return __block_slab_release(ctrl_addr)
+    }
+}
+
+impl[T: BitwiseCopy] SharedBuffer[T] {
+    @inline(always)
+    pub fn get(self, index: i64) -> Result[T, BlockErr] {
+        if index < 0 || index >= self.slice_len { return Err(BlockErr.OutOfBounds) }
+        return Ok(unsafe { ptr_load[T](self.data_ptr, index) })
+    }
+
+    pub fn into_unique_block_or_clone(move self, new_alloc_id: u64) -> Result[Block[T], BlockErr] {
+        let block = (move self).try_thaw() catch buf {
+            let mut builder = BufferBuilder[T].create(new_alloc_id, buf.owner_pool_id, buf.slice_len, buf.alignment) catch error {
+                (move buf).destroy()
+                return Err(error)
+            }
+            let mut i: i64 = 0
+            while i < buf.slice_len {
+                let item = unsafe { ptr_load[T](buf.data_ptr, i) }
+                builder.write_next(item) catch error {
+                    (move builder).destroy()
+                    (move buf).destroy()
+                    return Err(error)
+                }
+                i += 1
+            }
+            (move buf).destroy()
+            return (move builder).finish()
+        }
+        return Ok(move block)
+    }
+}

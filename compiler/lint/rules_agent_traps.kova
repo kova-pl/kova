@@ -1,0 +1,249 @@
+package kova_stage1
+
+import state
+import runtime_abi
+import hir
+import hir_frontend
+import kinds
+import scalar_literals
+import snapshot_forms
+import lint.registry
+import driver_tool_inputs
+import std.collections.{Vec}
+
+struct LintBlockingCall {
+    caller: i64,
+    pos: i64,
+    name: String,
+}
+
+struct LintFallback {
+    binding: i64,
+    use_pos: i64,
+    initializer_start: i64,
+    initializer_end: i64,
+    statement: i64,
+    safe_to_skip: bool,
+}
+
+fn lint_source_rule(st: CompilerState, pos: i64) -> bool {
+    return st.hir_lint_findings.is_some() && pos >= 0 &&
+        !lint_bundled_file(st, pos, svec_get(st.tok_files, pos))
+}
+
+fn hir_lint_report(st: CompilerState, code: String, message: String, pos: i64) {
+    let Some(out) = st.hir_lint_findings else { return }
+    if lint_source_rule(st, pos) { lint_at(st, out, code, message, pos) }
+}
+
+fn lint_production_placeholder(st: CompilerState, pos: i64) {
+    let caller = read_state_cell(st.current_fn_id)
+    if caller >= 0 && lint_source_rule(st, pos) && function_annotation(st, caller, "test") == 0 {
+        hir_lint_report(st, "W1105", "replace the production placeholder with an implementation or assertion", pos)
+    }
+}
+
+fn lint_recovery(st: CompilerState, pos: i64, option: String, catching: bool, body: String,
+                 tail: String, branch_pos: i64) {
+    if !lint_source_rule(st, pos) { return }
+    if catching {
+        if aggregate_kind(st, read_state_cell(st.return_ty)) == AGG_RESULT && body == "" &&
+            ((ivec_get(st.tok_kinds, branch_pos + 1) == 3 && token_text(st, branch_pos + 1) == "" &&
+                token_text(st, branch_pos + 2) == "}") ||
+             (token_text(st, branch_pos + 1) == "-" && token_text(st, branch_pos + 2) == "1" &&
+                token_text(st, branch_pos + 3) == "}")) {
+            hir_lint_report(st, "W1102", "sentinel fallback hides an error in this Result-returning function", pos)
+        }
+        return
+    }
+    if ivec_get(st.tok_kinds, pos) != TOK_QUESTION_QUESTION { return }
+    let graph = read_state_cell(st.move_flow)
+    if graph == 0 { return }
+    let candidates = ivec_get(graph, 15)
+    let option_binding = operand_binding(st, option, false)
+    let option_pos = if option_binding < 0 { -1 } else { ivec_get(st.var_positions, option_binding) }
+    if str_starts_with(option, "(wrap some ") {
+        hir_lint_report(st, "W1107", "fallback is unreachable because the Option is always Some", pos)
+    }
+    let binding = operand_binding(st, tail, false)
+    let binding_pos = if binding < 0 { -1 } else { ivec_get(st.var_positions, binding) }
+    let mut index = 0
+    while index < ivec_len(candidates) {
+        let declaration = ivec_get(candidates, index)
+        let kind = ivec_get(candidates, index + 3)
+        if declaration == option_pos && kind == 1 {
+            hir_lint_report(st, "W1107", "fallback is unreachable because the Option is always Some", pos)
+        }
+        if declaration == binding_pos && kind >= 2 && body == "" && cur_pos(st) == branch_pos + 1 {
+            st.lint_fallbacks.push(LintFallback {
+                binding: declaration, use_pos: branch_pos, initializer_start: ivec_get(candidates, index + 1),
+                initializer_end: ivec_get(candidates, index + 2), statement: read_state_cell(st.kir_stmt_pos),
+                safe_to_skip: kind == 3,
+            })
+        }
+        index += 4
+    }
+}
+
+// Purity alone permits recursion and traps. Prove the entire callee body is
+// a single scalar literal return before skipping its evaluation on Some.
+fn lint_literal_producer(st: CompilerState, id: i64) -> bool {
+    if id < 0 || function_annotation(st, id, "aspect") != 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 32) ||
+        ivec_len(fn_param_types(st, id)) != 0 { return false }
+    for i in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        if ivec_get(declaration, 0) != id { continue }
+        let body = ivec_get(ivec_get(declaration, 1), 7)
+        if body < 0 || token_text(st, body + 1) != "return" || token_text(st, body + 3) != "}" {
+            return false
+        }
+        let ty = fn_ret(st, id)
+        let kind = ivec_get(st.tok_kinds, body + 2)
+        let literal = token_text(st, body + 2)
+        return (kind == TOK_INT && is_integer_type(ty)) || (kind == TOK_FLOAT && is_float_type(ty)) ||
+            (ty == 2 && (literal == "true" || literal == "false"))
+    }
+    return false
+}
+
+fn lint_record_initializer(st: CompilerState, binding: i64, first: i64, last: i64, value: String) {
+    if !lint_source_rule(st, binding) || read_state_cell(st.move_flow) == 0 ||
+        token_text(st, binding - 1) != "let" { return }
+    let direct = kir_direct_target(value)
+    let mut kind = 0
+    if str_starts_with(value, "(wrap some ") {
+        kind = 1
+    } else if direct != "" {
+        let id = lookup_fn(st, direct)
+        kind = if value == "(call " + direct + ")" && last == first + 3 &&
+            ivec_get(st.tok_kinds, first + 1) == 40 && ivec_get(st.tok_kinds, first + 2) == 41 &&
+            lint_literal_producer(st, id) { 3 } else { 2 }
+    } else if token_text(st, first) == "new" {
+        kind = 2
+    }
+    if kind == 0 { return }
+    let candidates = ivec_get(read_state_cell(st.move_flow), 15)
+    let _binding = ivec_push(candidates, binding)
+    let _first = ivec_push(candidates, first)
+    let _last = ivec_push(candidates, last)
+    let _kind = ivec_push(candidates, kind)
+}
+
+fn lint_fallback_edits(st: CompilerState, out: Vec[DriverToolDiagnostic]) {
+    for candidate in st.lint_fallbacks {
+        let pos = candidate.use_pos
+        let binding = candidate.binding
+        let file = svec_get(st.tok_files, pos)
+        let source = lint_source(st, file)
+        let start = token_offset(st, binding - 1)
+        let end = token_offset(st, pos) + str_len(token_text(st, pos))
+        let value_end = token_offset(st, candidate.initializer_end - 1) + str_len(token_text(st, candidate.initializer_end - 1))
+        let statement = candidate.statement
+        let copy_start = token_offset(st, statement)
+        let gap = str_slice(source, value_end, copy_start)
+        let mut adjacent = statement >= candidate.initializer_end && token_line(st, statement) > token_line(st, binding)
+        for i in 0..str_len(gap) {
+            let ch = str_at(gap, i)
+            if ch != 32 && ch != 9 && ch != 10 && ch != 13 { adjacent = false }
+        }
+        // Restrict changes to adjacent simple uses of an initializer
+        // which can be skipped and whose binding has no other references.
+        let simple = token_text(st, pos - 1) == "??" && ivec_get(st.tok_kinds, pos - 2) == 1 &&
+            ((statement == pos - 3 && token_text(st, statement) == "return") ||
+             (statement == pos - 5 && token_text(st, statement) == "let" && token_text(st, statement + 2) == "="))
+        let fix = candidate.safe_to_skip && adjacent && simple && lint_reference_target_count(st, binding) == 1
+        let replacement = if fix {
+            str_slice(source, copy_start, token_offset(st, pos)) +
+                str_slice(source, token_offset(st, candidate.initializer_start), value_end)
+        } else { "" }
+        lint_push(st, out, driver_lint_rule("W1104"), "W1104",
+            "fallback is evaluated eagerly; move the call or allocation into the lazy `??` operand",
+            file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)),
+            if fix { "Evaluate the fallback lazily" } else { "" }, start, end, replacement)
+    }
+}
+
+fn lint_match_wildcard(st: CompilerState, ty: i64, pos: i64, prior_routes: i64, plans: i64) {
+    if !lint_source_rule(st, pos) || aggregate_kind(st, ty) != AGG_ENUM { return }
+    let names = member_names(st, ty)
+    if svec_len(names) < 2 || svec_len(names) > 8 { return }
+    let mut missing = ""
+    for i in 0..svec_len(names) {
+        let name = svec_get(names, i)
+        let key = aggregate_base_name(st, ty) + "." + name
+        let mut explicit = false
+        for j in 0..ivec_len(prior_routes) {
+            let plan = ivec_get(plans, j)
+            if svec_get(plan, 3) != "" { continue }
+            let keys = ivec_get(prior_routes, j)
+            for k in 0..svec_len(keys) {
+                let covered = svec_get(keys, k)
+                if covered == key || covered == name { explicit = true }
+            }
+        }
+        if !explicit { missing = if missing == "" { name } else { missing + ", " + name } }
+    }
+    if missing != "" { hir_lint_report(st, "W1103", "wildcard masks variants: " + missing, pos) }
+}
+
+fn lint_record_blocking(st: CompilerState, pos: i64, callee: i64) {
+    if !lint_source_rule(st, pos) || callee < 0 { return }
+    let declaration = ivec_get(st.fn_positions, callee)
+    if declaration < 0 { return }
+    let name = token_text(st, declaration)
+    let package = package_name(st, declaration)
+    let foreign = is_extern_c(ivec_get(st.fn_flags, callee))
+    let blocking = foreign && (name == "sleep" || name == "usleep" || name == "nanosleep" ||
+        name == "read" || name == "write" || name == "pread" || name == "pwrite" ||
+        name == "fread" || name == "fwrite" || name == "accept" || name == "connect" || name == "poll")
+    let file_io = package == "std.fs" &&
+        (name == "open" || name == "open_file" || name == "read" || name == "read_to_string" ||
+         name == "read_bytes" || name == "read_into" || name == "pread" || name == "readdir" ||
+         name == "write" || name == "write_all" || name == "write_atomic" || name == "write_bytes_atomic" ||
+         name == "pwrite" || name == "append")
+    let sleep = (package == "std.time" || package == "std.sys") && name == "sleep_blocking"
+    if blocking || file_io || sleep {
+        st.lint_blocking_calls.push(LintBlockingCall { caller: current_suspend_scope(st), pos: pos, name: name })
+    }
+}
+
+fn lint_blocking_calls(st: CompilerState) {
+    for call in st.lint_blocking_calls {
+        if contains_number(st.suspend_roots, call.caller) ||
+            (call.caller >= 0 && function_annotation(st, call.caller, "may_suspend") != 0) {
+            hir_lint_report(st, "W1106", "blocking call `" + call.name + "` stalls a suspending function", call.pos)
+        }
+    }
+}
+
+fn lint_identical_match_arm(st: CompilerState, arms: i64, prior: i64, pos: i64) {
+    let bodies = ivec_get(arms, 1)
+    let tails = ivec_get(arms, 0)
+    let index = ivec_len(prior)
+    let body = svec_get(bodies, index)
+    let tail = svec_get(tails, index)
+    if body == "" && tail == "" { return }
+    for i in 0..index {
+        let plan = ivec_get(prior, i)
+        if svec_get(plan, 2) == "" && svec_get(plan, 3) == "" &&
+            body == svec_get(bodies, i) && tail == svec_get(tails, i) {
+            hir_lint_report(st, "W1006", "match arm has the same body as an earlier arm", pos)
+            return
+        }
+    }
+}
+
+fn lint_integer_cast(st: CompilerState, pos: i64, value: String, source: i64, target: i64) {
+    if !lint_source_rule(st, pos) { return }
+    let Some(number) = scalar_integer_constant(st, value, source) else { return }
+    let unsigned = is_unsigned_type(target)
+    let width = integer_bit_width_for_target(target, configured_pointer_width(st))
+    let outside = if width > 64 { unsigned && number < 0 } else {
+        let one: i128 = 1
+        let limit = one << builtin.to[i128](if unsigned { width } else { width - 1 })
+        number < (if unsigned { 0 } else { -limit }) || number >= limit
+    }
+    if outside {
+        hir_lint_report(st, "W1107", "constant is outside the target integer range and will wrap", pos)
+    }
+}

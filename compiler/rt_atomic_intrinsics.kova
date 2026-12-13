@@ -1,69 +1,100 @@
-//! Stage-1 `rt.atomic` LLVM 23 atomic instruction lowering & zero-C-symbol verifier (KOV-525).
-//!
-//! Recognizes the 17 `__kovar_llvm_atomic_*` intrinsics declared in `package rt.atomic`,
-//! rejects unauthorized declarations outside `rt.atomic` (`E0926`), emits KIR metadata,
-//! and binds the runtime archive’s LLVM 23 `load atomic`, `store atomic`, `atomicrmw`, `cmpxchg`,
-//! and `fence` implementations without C runtime wrappers.
-
+//! Operation, type, and ordering rules shared by TypedHIR and KIR verification.
 package stage1.rt_atomic_intrinsics
 
-import std.text.scan.{starts_with}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 
-pub fn is_rt_atomic_intrinsic_symbol(symbol: String) -> bool {
-    return starts_with(symbol, "__kovar_llvm_atomic_")
+// The suffix fixes the value type independently of the target's pointer type.
+pub struct AtomicIntrinsic {
+    pub op: String,
+    pub width: String,
 }
 
-pub fn rt_atomic_llvm_op_kind(symbol: String) -> String {
-    if symbol == "__kovar_llvm_atomic_load_u32_relaxed" {
-        return "load_atomic_i32_monotonic"
+pub fn threaded_wasm_atomic_target(triple: String) -> bool {
+    return (starts_with(triple, "wasm32-") || starts_with(triple, "wasm64-")) && ends_with(triple, "-threads")
+}
+
+pub fn is_rt_atomic_intrinsic_symbol(symbol: String) -> bool {
+    return starts_with(symbol, "__kova_atomic_")
+}
+
+pub fn inline_atomic_op(op: String, width: String) -> bool {
+    if width == "void" { return op == "fence" || op == "compiler_fence" || op == "spin_hint" }
+    if width == "i8" || width == "i16" || width == "i32" || width == "i64" || width == "isize" {
+        return op == "fetch_min" || op == "fetch_max"
     }
-    if symbol == "__kovar_llvm_atomic_load_u32_acquire" {
-        return "load_atomic_i32_acquire"
-    }
-    if symbol == "__kovar_llvm_atomic_load_u32_seq_cst" {
-        return "load_atomic_i32_seq_cst"
-    }
-    if symbol == "__kovar_llvm_atomic_load_u64_relaxed" {
-        return "load_atomic_i64_monotonic"
-    }
-    if symbol == "__kovar_llvm_atomic_load_u64_acquire" {
-        return "load_atomic_i64_acquire"
-    }
-    if symbol == "__kovar_llvm_atomic_load_u64_seq_cst" {
-        return "load_atomic_i64_seq_cst"
-    }
-    if symbol == "__kovar_llvm_atomic_store_u32_relaxed" {
-        return "store_atomic_i32_monotonic"
-    }
-    if symbol == "__kovar_llvm_atomic_store_u32_release" {
-        return "store_atomic_i32_release"
-    }
-    if symbol == "__kovar_llvm_atomic_store_u32_seq_cst" {
-        return "store_atomic_i32_seq_cst"
-    }
-    if symbol == "__kovar_llvm_atomic_store_u64_relaxed" {
-        return "store_atomic_i64_monotonic"
-    }
-    if symbol == "__kovar_llvm_atomic_store_u64_release" {
-        return "store_atomic_i64_release"
-    }
-    if symbol == "__kovar_llvm_atomic_store_u64_seq_cst" {
-        return "store_atomic_i64_seq_cst"
-    }
-    if symbol == "__kovar_llvm_atomic_fetch_add_u64_acq_rel" {
-        return "atomicrmw_add_i64_acq_rel"
-    }
-    if symbol == "__kovar_llvm_atomic_fetch_sub_u32_acq_rel" {
-        return "atomicrmw_sub_i32_acq_rel"
-    }
-    if symbol == "__kovar_llvm_atomic_cmpxchg_u64_acq_rel" {
-        return "cmpxchg_i64_acq_rel_acquire"
-    }
-    if symbol == "__kovar_llvm_atomic_cmpxchg_u32_acq_rel" {
-        return "cmpxchg_i32_acq_rel_acquire"
-    }
-    if symbol == "__kovar_llvm_atomic_fence_acq_rel" {
-        return "fence_acq_rel"
+    if width != "u8" && width != "u16" && width != "u32" && width != "u64" && width != "usize" { return false }
+    return op == "load" || op == "store" || atomic_is_compare_exchange(op) || atomic_rmw_opcode(op) != ""
+}
+
+pub fn inline_atomic_intrinsic(symbol: String) -> AtomicIntrinsic {
+    let name = byte_slice(symbol, 14, byte_len(symbol))
+    if inline_atomic_op(name, "void") { return AtomicIntrinsic { op: name, width: "void" } }
+    let mut split = byte_len(name) - 1
+    while split >= 0 && byte_at(name, split) != 95 { split -= 1 }
+    if split < 0 { return AtomicIntrinsic { op: "", width: "" } }
+    let op = byte_slice(name, 0, split)
+    let width = byte_slice(name, split + 1, byte_len(name))
+    return if inline_atomic_op(op, width) { AtomicIntrinsic { op: op, width: width } }
+        else { AtomicIntrinsic { op: "", width: "" } }
+}
+
+pub fn atomic_is_compare_exchange(op: String) -> bool {
+    return op == "cmpxchg" || op == "cmpxchg_weak"
+}
+
+pub fn atomic_rmw_opcode(op: String) -> String {
+    if op == "exchange" { return "xchg" }
+    if op == "fetch_add" || op == "fetch_sub" || op == "fetch_and" || op == "fetch_or" || op == "fetch_xor" ||
+        op == "fetch_min" || op == "fetch_max" {
+        return byte_slice(op, 6, byte_len(op))
     }
     return ""
+}
+
+pub fn atomic_runtime_arity(op: String) -> i64 {
+    if atomic_is_compare_exchange(op) { return 4 }
+    if op == "load" { return 1 }
+    if op == "store" || atomic_rmw_opcode(op) != "" { return 2 }
+    return 0
+}
+
+pub fn atomic_order(variant: String) -> String {
+    if variant == "Relaxed" { return "monotonic" }
+    if variant == "Acquire" { return "acquire" }
+    if variant == "Release" { return "release" }
+    if variant == "AcqRel" { return "acq_rel" }
+    if variant == "SeqCst" { return "seq_cst" }
+    return ""
+}
+
+pub fn atomic_default_failure(success: String) -> String {
+    if success == "release" { return "monotonic" }
+    if success == "acq_rel" { return "acquire" }
+    return success
+}
+
+pub fn atomic_valid_orders(op: String, success: String, failure: String) -> bool {
+    if op == "spin_hint" { return success == "none" && failure == "none" }
+    if success != "monotonic" && success != "acquire" && success != "release" &&
+        success != "acq_rel" && success != "seq_cst" { return false }
+    if atomic_is_compare_exchange(op) {
+        return failure == "monotonic" ||
+            (failure == "acquire" && (success == "acquire" || success == "acq_rel" || success == "seq_cst")) ||
+            (failure == "seq_cst" && success == "seq_cst")
+    }
+    if failure != "none" { return false }
+    if op == "load" { return success != "release" && success != "acq_rel" }
+    if op == "store" { return success != "acquire" && success != "acq_rel" }
+    if op == "fence" || op == "compiler_fence" { return success != "monotonic" }
+    return true
+}
+
+pub fn atomic_result_type(op: String, width: String) -> String {
+    if atomic_is_compare_exchange(op) { return "bool" }
+    if op == "store" { return "void" }
+    return width
+}
+
+pub fn atomic_operand_type(op: String, width: String, index: i64) -> String {
+    return if index == 0 || (index == 3 && atomic_is_compare_exchange(op)) { "usize" } else { width }
 }

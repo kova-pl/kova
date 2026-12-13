@@ -7,9 +7,8 @@ import channel
 import std.collections.{Vec}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
 import std.internal.rt.{keel_sync_completion_destroy}
-import std.internal.rt.{keel_sync_mutex_create, keel_sync_mutex_lock}
-import std.internal.rt.{keel_sync_mutex_unlock, keel_sync_mutex_destroy}
 import std.internal.rt.{keel_task_ambient_cancel}
+import std.internal.sync.{CoMutex}
 
 extern "C" fn keel_sync_sem_create(permits: i64) -> i64
 extern "C" fn keel_sync_sem_acquire(semaphore: i64) -> i64
@@ -18,53 +17,6 @@ extern "C" fn keel_sync_sem_destroy(semaphore: i64) -> void
 
 extern "C" fn keel_sync_completion_wait(completion: i64) -> i64
 extern "C" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_ns: i64) -> i32
-struct MutexTag {}
-
-pub struct CoMutex {
-    handle: OpaqueHandle[MutexTag],
-    owned: bool,
-}
-
-impl CoMutex {
-    pub fn create() -> CoMutex {
-        let handle = unsafe { keel_sync_mutex_create() }
-        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return CoMutex { handle: OpaqueHandle[MutexTag].from_raw(handle), owned: true }
-    }
-
-    pub fn try_create() -> Option[CoMutex] {
-        let handle = unsafe { keel_sync_mutex_create() }
-        if handle == 0 { return None }
-        return Some(CoMutex { handle: OpaqueHandle[MutexTag].from_raw(handle), owned: true })
-    }
-
-    pub fn task_arg(self) -> i64 {
-        return share_for_task(self.handle.raw(), 2)
-    }
-
-    pub fn from_task_arg(token: i64) -> Option[CoMutex] {
-        let handle = unsafe { keel_sync_import_handle(token, 2) }
-        if handle == 0 {
-            return None
-        }
-        return Some(CoMutex { handle: OpaqueHandle[MutexTag].from_raw(handle), owned: false })
-    }
-
-    // Lock acquisition is uncancellable. Pair it with unlock.
-    pub fn lock(self) -> void {
-        assert_eq(unsafe { keel_sync_mutex_lock(self.handle.raw()) }, 1)
-    }
-
-    pub fn unlock(self) -> void {
-        unsafe { keel_sync_mutex_unlock(self.handle.raw()) }
-    }
-
-    pub fn destroy(self) -> void {
-        assert_eq(if self.owned { 1 } else { 0 }, 1)
-        unsafe { keel_sync_mutex_destroy(self.handle.raw()) }
-    }
-}
-
 struct SemaphoreTag {}
 
 pub struct Semaphore {
@@ -73,11 +25,14 @@ pub struct Semaphore {
 }
 
 impl Semaphore {
-    pub fn create(permits: i64) -> Semaphore {
+    pub fn new(permits: i64) -> Semaphore {
         let handle = unsafe { keel_sync_sem_create(permits) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return Semaphore { handle: OpaqueHandle[SemaphoreTag].from_raw(handle), owned: true }
     }
+
+    @doc(hidden)
+    pub fn create(permits: i64) -> Semaphore { return Semaphore.new(permits) }
 
     pub fn task_arg(self) -> i64 {
         return share_for_task(self.handle.raw(), 3)
@@ -114,11 +69,14 @@ pub struct Completion {
 }
 
 impl Completion {
-    pub fn create() -> Completion {
+    pub fn new() -> Completion {
         let handle = unsafe { keel_sync_completion_create() }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return Completion { handle: OpaqueHandle[CompletionTag].from_raw(handle), owned: true }
     }
+
+    @doc(hidden)
+    pub fn create() -> Completion { return Completion.new() }
 
     pub fn try_create() -> Option[Completion] {
         let handle = unsafe { keel_sync_completion_create() }
@@ -188,12 +146,15 @@ pub struct Mutex[T] {
 }
 
 impl[T] Mutex[T] {
-    pub fn create(initial: T) -> Mutex[T] {
+    pub fn new(initial: T) -> Mutex[T] {
         return Mutex[T] {
             gate: CoMutex.create(),
             cell: sync_cell_create[T](initial),
         }
     }
+
+    @doc(hidden)
+    pub fn create(initial: T) -> Mutex[T] { return Mutex[T].new(initial) }
 
     pub fn get(self) -> T {
         self.gate.lock()
@@ -245,9 +206,12 @@ pub struct Once {
 }
 
 impl Once {
-    pub fn create() -> Once {
+    pub fn new() -> Once {
         return Once { gate: CoMutex.create(), done: sync_i64_cell_create(0) }
     }
+
+    @doc(hidden)
+    pub fn create() -> Once { return Once.new() }
 
     pub fn call_once(self, f: fn() -> void) -> bool {
         self.gate.lock()
@@ -283,13 +247,16 @@ pub struct WaitGroup {
 }
 
 impl WaitGroup {
-    pub fn create() -> WaitGroup {
+    pub fn new() -> WaitGroup {
         return WaitGroup {
             gate: CoMutex.create(),
             count_cell: sync_i64_cell_create(0),
             finished: Completion.create(),
         }
     }
+
+    @doc(hidden)
+    pub fn create() -> WaitGroup { return WaitGroup.new() }
 
     fn add_checked(self, delta: i64) -> bool {
         self.gate.lock()
@@ -341,5 +308,25 @@ impl WaitGroup {
         gate.destroy()
         count_cell.destroy()
         finished.destroy()
+    }
+}
+
+
+// Stage-0 validates this schema before the self-hosted compiler can enforce the effect.
+@annotation(targets: [.struct])
+struct sync_lock_guard {}
+
+@sync_lock_guard
+pub struct SyncRwLockWriteGuard {
+    pub lock_id: u64,
+    pub owner_task_id_gen: u64,
+    pub active: bool,
+}
+
+impl SyncRwLockWriteGuard {
+    @no_alloc
+    @no_suspend
+    pub fn unlock(mut self) -> void {
+        self.active = false
     }
 }

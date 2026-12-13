@@ -1,0 +1,113 @@
+package rt.coro.stack_quota
+
+@repr(.c)
+struct Stack {
+    next: usize,
+    base: usize,
+    bytes: usize,
+    guard: usize,
+    slab: usize,
+    used: bool,
+}
+
+@repr(.c)
+struct StackStats {
+    total_allocated: u64,
+    pool_reused: u64,
+    live_stacks: usize,
+    cached_stacks: usize,
+    reclaimed_pages: u64,
+    freeze_count: u64,
+    thaw_count: u64,
+    frozen_live: usize,
+    frozen_bytes_live: usize,
+    frozen_bytes_peak: usize,
+    pin_promotions: u64,
+}
+
+@repr(.c)
+struct StackQuota {
+    head: usize,
+    cached: usize,
+    stats: StackStats,
+}
+
+extern "C" fn kova_stack_os_create(count: usize) -> *mut Stack
+extern "C" fn kova_stack_os_destroy(stack: *mut Stack)
+extern "C" fn kova_stack_os_reclaim(stack: *mut Stack)
+extern "C" fn keel_os_mutex_lock(gate: *mut void)
+extern "C" fn keel_os_mutex_unlock(gate: *mut void)
+
+const GUARDED_BATCH: usize = 8
+
+@export("kova_stack_quota_acquire")
+fn quota_acquire(quota: *mut StackQuota, gate: *mut void, capacity: usize) -> *mut Stack {
+    unsafe {
+        keel_os_mutex_lock(gate)
+        let mut current = *quota
+        // Reserve a burst in one mapping when active use reaches the quota.
+        // Every extra slot counts against the same limit as an idle stack.
+        if current.head == 0 && capacity >= GUARDED_BATCH && current.stats.live_stacks >= capacity {
+            let batch = kova_stack_os_create(GUARDED_BATCH)
+            if builtin.addr(batch) != 0 {
+                current.head = builtin.addr(batch)
+                current.cached = GUARDED_BATCH
+                current.stats.total_allocated += GUARDED_BATCH as u64
+            }
+        }
+        if current.head != 0 {
+            let stack = ptr.from_addr[*mut Stack](current.head)
+            let mut entry = *stack
+            current.head = entry.next
+            current.cached -= 1
+            current.stats.cached_stacks = current.cached
+            if entry.used { current.stats.pool_reused += 1 }
+            entry.used = true
+            *stack = entry
+            current.stats.live_stacks += 1
+            *quota = current
+            keel_os_mutex_unlock(gate)
+            return stack
+        }
+        keel_os_mutex_unlock(gate)
+
+        let stack = kova_stack_os_create(1)
+        if builtin.addr(stack) != 0 {
+            let mut entry = *stack
+            entry.used = true
+            *stack = entry
+            keel_os_mutex_lock(gate)
+            current = *quota
+            current.stats.total_allocated += 1
+            current.stats.live_stacks += 1
+            *quota = current
+            keel_os_mutex_unlock(gate)
+        }
+        return stack
+    }
+}
+
+@export("kova_stack_quota_release")
+fn quota_release(quota: *mut StackQuota, gate: *mut void, stack: *mut Stack,
+                 cache: bool, capacity: usize, watermark: usize) {
+    unsafe {
+        keel_os_mutex_lock(gate)
+        let mut current = *quota
+        current.stats.live_stacks -= 1
+        if cache && current.cached < capacity {
+            if current.cached >= watermark { kova_stack_os_reclaim(stack) }
+            let mut entry = *stack
+            entry.next = current.head
+            *stack = entry
+            current.head = builtin.addr(stack)
+            current.cached += 1
+            current.stats.cached_stacks = current.cached
+            *quota = current
+            keel_os_mutex_unlock(gate)
+            return
+        }
+        *quota = current
+        keel_os_mutex_unlock(gate)
+        kova_stack_os_destroy(stack)
+    }
+}

@@ -1,6 +1,6 @@
 package kova_stage1
 
-import std.text.{replace_all}
+import std.text.{find_byte_offset, replace_all}
 
 // The frozen bootstrap seed requires the lowercase C ABI spelling.
 
@@ -18,14 +18,20 @@ extern "C" fn keel_rt_host_os() -> String
 extern "C" fn keel_rt_host_arch() -> String
 extern "C" fn keel_rt_host_win_crt() -> String
 extern "C" fn keel_rt_host_build_directory() -> String
+extern "C" fn keel_rt_host_unlock_file(lock: i64)
 extern "C" fn keel_rt_host_realpath(path: String) -> String
+extern "C" fn keel_rt_host_resolve_leaf(path: String, is_link: *mut i32) -> String
 extern "C" fn keel_rt_host_copy_file_mode(source: String, destination: String) -> i32
 extern "C" fn keel_rt_host_dir_open(path: String) -> i64
 extern "C" fn keel_rt_host_dir_next(directory: i64, kind: *mut i64) -> String
 extern "C" fn keel_rt_host_dir_close(directory: i64)
+extern "C" fn keel_rt_host_cpu_count() -> i64
+extern "C" fn keel_rt_host_total_memory_bytes() -> i64
+extern "C" fn keel_rt_host_avail_memory_bytes() -> i64
 extern "C" fn keel_path_realpath(path: String) -> String
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn keel_stage_mem_trace(phase: String)
 @pure
 extern "C" fn keel_str_byte_len(s: String) -> i64
 @pure
@@ -39,6 +45,7 @@ extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
 extern "C" fn keel_buf_push_i64_r(h: i64, v: i64) -> i64
 @pure
 extern "C" fn keel_buf_as_str(h: i64) -> String
+@no_suspend
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 extern "C" fn keel_ivec_new() -> i64
 extern "C" fn keel_ivec_push(h: i64, v: i64) -> i64
@@ -54,6 +61,10 @@ extern "C" fn keel_monotonic_now_ns() -> i64
 extern "C" fn keel_wall_now_ns() -> i64
 
 // ── Safe wrappers over C runtime primitives ───────────────────────────────────
+
+fn stage_mem_mark(enabled: bool, phase: String) {
+    if enabled { unsafe { keel_stage_mem_trace(phase) } }
+}
 
 fn str_len(s: String) -> i64 {
     return unsafe { keel_str_byte_len(s) }
@@ -72,12 +83,14 @@ fn str_eq(a: String, b: String) -> bool {
 }
 
 fn str_starts_with(s: String, prefix: String) -> bool {
-    let sl: i64 = str_len(s)
-    let pl: i64 = str_len(prefix)
-    if sl < pl {
-        return false
+    let length = str_len(prefix)
+    if str_len(s) < length { return false }
+    let mut i = 0
+    while i < length {
+        if str_at(s, i) != str_at(prefix, i) { return false }
+        i += 1
     }
-    return str_eq(str_slice(s, 0, pl), prefix)
+    return true
 }
 
 fn ivec_new() -> i64 {
@@ -153,7 +166,7 @@ fn has_drive_root(path: String) -> bool {
         str_at(path, 1) == 58 && (separator == 47 || separator == 92)
 }
 
-fn path_dirname(path: String) -> String {
+fn host_path_dirname(path: String) -> String {
     let windows = unsafe { keel_rt_host_os() } == "windows"
     let mut i: i64 = str_len(path) - 1
     while i >= 0 {
@@ -173,14 +186,25 @@ fn path_dirname(path: String) -> String {
     return str_slice(path, 0, i)
 }
 
-fn path_join(dir: String, tail: String) -> String {
+fn path_unc_share_end(path: String) -> i64 {
+    if !str_starts_with(path, "//") { return -1 }
+    let Some(separator) = find_byte_offset(path, "/", 2) else { return -1 }
+    let end = find_byte_offset(path, "/", separator + 1) ?? { path.len() }
+    let server = str_slice(path, 2, separator)
+    let share = str_slice(path, separator + 1, end)
+    if server == "" || server == "." || server == ".." || server == "?" ||
+        share == "" || share == "." || share == ".." { return -1 }
+    return end
+}
+
+fn host_path_join(dir: String, tail: String) -> String {
     if str_at(dir, str_len(dir) - 1) == 47 {
         return f"{dir}{tail}"
     }
     return f"{dir}/{tail}"
 }
 
-fn path_basename(path: String) -> String {
+fn host_path_basename(path: String) -> String {
     let mut i: i64 = str_len(path) - 1
     while i >= 0 {
         let byte: i64 = str_at(path, i)
@@ -193,7 +217,7 @@ fn path_basename(path: String) -> String {
 }
 
 fn path_stem(path: String) -> String {
-    let base: String = path_basename(path)
+    let base: String = host_path_basename(path)
     let mut dot: i64 = -1
     let mut i: i64 = 1
     while i < str_len(base) {
@@ -210,11 +234,11 @@ fn path_relative(dir: String, path: String) -> String {
     let mut ancestor: String = dir
     let mut up: String = ""
     while true {
-        let prefix: String = path_join(ancestor, "")
+        let prefix: String = host_path_join(ancestor, "")
         if str_starts_with(path, prefix) {
             return f"{up}{str_slice(path, str_len(prefix), str_len(path))}"
         }
-        let parent: String = path_dirname(ancestor)
+        let parent: String = host_path_dirname(ancestor)
         if str_eq(parent, ancestor) {
             break
         }
@@ -228,7 +252,7 @@ fn canonical_file(path: String) -> String {
     if unsafe { keel_file_exists(path) } == 0 || unsafe { keel_file_exists(f"{path}/.") } != 0 {
         return ""
     }
-    let resolved: String = unsafe { keel_path_realpath(path) }
+    let resolved: String = unsafe { keel_rt_host_realpath(path) }
     if str_eq(resolved, "") || str_starts_with(resolved, "/") {
         return resolved
     }
@@ -253,9 +277,22 @@ fn host_root_path(path: String) -> String {
     return if unsafe { keel_rt_host_os() } == "windows" { replace_all(resolved, "\\", "/") } else { resolved }
 }
 
+// Canonicalize existing ancestors of virtual paths while preserving missing suffixes.
+fn host_weak_path(path: String) -> String {
+    let real = host_root_path(path)
+    if real != "" { return real }
+    let parent = host_path_dirname(path)
+    if parent == path { return path }
+    let base = host_weak_path(parent)
+    let leaf = host_path_basename(path)
+    if leaf == ".." { return host_path_dirname(base) }
+    if leaf == "." || leaf == "" { return base }
+    return host_path_join(base, leaf)
+}
+
 fn host_root_has_std(root: String) -> bool {
     if root == "" { return false }
-    let directory = unsafe { keel_rt_host_dir_open(path_join(root, "std")) }
+    let directory = unsafe { keel_rt_host_dir_open(host_path_join(root, "std")) }
     if directory == 0 { return false }
     unsafe { keel_rt_host_dir_close(directory) }
     return true
@@ -264,11 +301,14 @@ fn host_root_has_std(root: String) -> bool {
 fn host_installed_root() -> String {
     let configured = host_root_path(unsafe { keel_env_get("KEEL_INSTALLED_ROOT") })
     if host_root_has_std(configured) { return configured }
-    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    return host_executable_distribution(host_root_path(unsafe { keel_rt_host_executable() }))
+}
+
+fn host_executable_distribution(executable: String) -> String {
     if executable == "" { return "" }
-    let prefix = path_dirname(path_dirname(executable))
+    let prefix = host_path_dirname(host_path_dirname(executable))
     if host_root_has_std(prefix) { return prefix }
-    let shared = path_join(prefix, "share/kova")
+    let shared = host_path_join(prefix, "share/kova")
     return if host_root_has_std(shared) { shared } else { "" }
 }
 
@@ -281,20 +321,20 @@ fn host_source_root() -> String {
     let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
     let mut result = host_source_ancestor(executable)
     if result == "" { result = host_source_ancestor(response) }
-    if result == "" { result = host_source_ancestor(path_join(host_root_path("."), "kova")) }
+    if result == "" { result = host_source_ancestor(host_path_join(host_root_path("."), "kova")) }
     return result
 }
 
 fn host_source_ancestor(path: String) -> String {
     if path == "" { return "" }
-    let mut dir = path_dirname(path)
+    let mut dir = host_path_dirname(path)
     while true {
         if host_root_has_std(dir) &&
-            (unsafe { keel_file_exists(path_join(dir, "runtime/abi/include/keel/runtime/rt_types.h")) } != 0 ||
-             unsafe { keel_file_exists(path_join(dir, "include/keel/runtime/rt_types.h")) } != 0) {
+            (unsafe { keel_file_exists(host_path_join(dir, "runtime/abi/include/keel/runtime/rt_types.h")) } != 0 ||
+             unsafe { keel_file_exists(host_path_join(dir, "include/keel/runtime/rt_types.h")) } != 0) {
             return dir
         }
-        let parent = path_dirname(dir)
+        let parent = host_path_dirname(dir)
         if dir == parent { return "" }
         dir = parent
     }

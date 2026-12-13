@@ -1,0 +1,202 @@
+//! KOV-1317 & C-Unknown (KOV-1317-ext): `kova diff effects`, complete `Escape-Hatch Diff`
+//! (`unsafe`, `wrapping_*`, `lossy_to`, fixed truncation buffers, `let _ =` drops),
+//! and `--top-unknowns` Top-20 Unknown Effect Blocker Leverage Ranking.
+
+package kova_stage1.diagnostics
+
+import std.collections.{Vec}
+import stage1.diagnostics.effect_diff_tokens.{effect_diff_escape_counts}
+
+pub const TOP_UNKNOWNS_DEFAULT_LIMIT: i64 = 20
+
+pub struct FnEffectSnapshot {
+    pub symbol: String,
+    pub is_public: bool,
+    pub l1_effect_mask: i64,
+    pub l2_impl_hash: String,
+    pub l3_abi_class: String,
+    pub analysis_covered: bool,
+}
+
+pub struct EscapeHatchCounts {
+    pub unsafe_blocks: i64,
+    pub wrapping_ops: i64,
+    pub lossy_casts: i64,
+    pub fixed_truncations: i64,
+    pub discarded_results: i64,
+}
+
+pub struct UnknownCallEdge {
+    pub caller_symbol: String,
+    pub callee_symbol: String,
+    pub is_unmodeled_ffi: bool,
+    pub caller_negative_contract_mask: i64,
+    pub transitive_blocked_callers: i64,
+    pub sample_call_chain: String,
+}
+
+pub struct UnknownBlockerRankEntry {
+    pub rank: i64,
+    pub callee_symbol: String,
+    pub is_unmodeled_ffi: bool,
+    pub direct_blocked_callers: i64,
+    pub transitive_blocked_contracts: i64,
+    pub leverage_score: i64,
+    pub sample_call_chain: String,
+}
+
+pub struct EffectDiffSummary {
+    pub public_promise_widened: i64,
+    pub private_impl_changed: i64,
+    pub l3_abi_drifted: i64,
+    pub analysis_coverage_dropped: i64,
+    pub escape_hatch_delta: EscapeHatchCounts,
+}
+
+pub fn count_escape_hatches_in_source(source: String) -> EscapeHatchCounts {
+    let (unsafe_blocks, wrapping_ops, lossy_casts, fixed_truncations, discarded_results) =
+        effect_diff_escape_counts(source)
+    return EscapeHatchCounts {
+        unsafe_blocks: unsafe_blocks,
+        wrapping_ops: wrapping_ops,
+        lossy_casts: lossy_casts,
+        fixed_truncations: fixed_truncations,
+        discarded_results: discarded_results,
+    }
+}
+
+pub fn escape_hatch_poison_detected(delta: EscapeHatchCounts) -> bool {
+    return delta.unsafe_blocks > 0 || delta.wrapping_ops > 0 ||
+        delta.lossy_casts > 0 || delta.fixed_truncations > 0 ||
+        delta.discarded_results > 0
+}
+
+pub fn compute_effect_diff(before: Vec[FnEffectSnapshot], after: Vec[FnEffectSnapshot],
+                           before_esc: EscapeHatchCounts, after_esc: EscapeHatchCounts) -> EffectDiffSummary {
+    let mut pub_widened: i64 = 0
+    let mut priv_changed: i64 = 0
+    let mut abi_drifted: i64 = 0
+    let mut cov_dropped: i64 = 0
+    let mut i: i64 = 0
+    while i < before.len() {
+        let b = before.index_get(i)
+        let mut j: i64 = 0
+        while j < after.len() {
+            let a = after.index_get(j)
+            if a.symbol == b.symbol {
+                if b.is_public && (b.l1_effect_mask & a.l1_effect_mask) != b.l1_effect_mask {
+                    pub_widened += 1
+                }
+                if b.analysis_covered && a.analysis_covered && b.l2_impl_hash != a.l2_impl_hash {
+                    priv_changed += 1
+                }
+                if b.is_public && b.l3_abi_class != a.l3_abi_class {
+                    abi_drifted += 1
+                }
+                if b.analysis_covered && !a.analysis_covered {
+                    cov_dropped += 1
+                }
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return EffectDiffSummary {
+        public_promise_widened: pub_widened,
+        private_impl_changed: priv_changed,
+        l3_abi_drifted: abi_drifted,
+        analysis_coverage_dropped: cov_dropped,
+        escape_hatch_delta: EscapeHatchCounts {
+            unsafe_blocks: after_esc.unsafe_blocks - before_esc.unsafe_blocks,
+            wrapping_ops: after_esc.wrapping_ops - before_esc.wrapping_ops,
+            lossy_casts: after_esc.lossy_casts - before_esc.lossy_casts,
+            fixed_truncations: after_esc.fixed_truncations - before_esc.fixed_truncations,
+            discarded_results: after_esc.discarded_results - before_esc.discarded_results,
+        },
+    }
+}
+
+// C-Unknown: `--top-unknowns` Top-20 leverage leaderboard so developers/Agents know which
+// unmodeled FFI bindings unblock the most negative contracts (`@pure`/`@no_alloc`/`@no_suspend`) first.
+pub fn rank_top_unknown_blockers(edges: Vec[UnknownCallEdge], max_items: i64) -> Vec[UnknownBlockerRankEntry] {
+    let limit = if max_items > 0 && max_items <= TOP_UNKNOWNS_DEFAULT_LIMIT { max_items } else { TOP_UNKNOWNS_DEFAULT_LIMIT }
+    let agg = Vec[UnknownBlockerRankEntry].new()
+    let mut i: i64 = 0
+    while i < edges.len() {
+        let e = edges.index_get(i)
+        let mut found_idx: i64 = -1
+        let mut k: i64 = 0
+        while k < agg.len() {
+            if agg.index_get(k).callee_symbol == e.callee_symbol {
+                found_idx = k
+                break
+            }
+            k += 1
+        }
+        let add_trans = if e.transitive_blocked_callers > 0 { e.transitive_blocked_callers } else { 1 }
+        if found_idx >= 0 {
+            let prev = agg.index_get(found_idx)
+            let next_direct = prev.direct_blocked_callers + 1
+            let next_trans = prev.transitive_blocked_contracts + add_trans
+            agg.set(found_idx, UnknownBlockerRankEntry {
+                rank: 0,
+                callee_symbol: prev.callee_symbol,
+                is_unmodeled_ffi: prev.is_unmodeled_ffi || e.is_unmodeled_ffi,
+                direct_blocked_callers: next_direct,
+                transitive_blocked_contracts: next_trans,
+                leverage_score: next_trans * 10 + next_direct,
+                sample_call_chain: prev.sample_call_chain,
+            })
+        } else {
+            agg.push(UnknownBlockerRankEntry {
+                rank: 0,
+                callee_symbol: e.callee_symbol,
+                is_unmodeled_ffi: e.is_unmodeled_ffi,
+                direct_blocked_callers: 1,
+                transitive_blocked_contracts: add_trans,
+                leverage_score: add_trans * 10 + 1,
+                sample_call_chain: e.sample_call_chain,
+            })
+        }
+        i += 1
+    }
+
+    // Selection sort Top-N (N <= 20) descending by leverage_score, tie-breaking lexicographically.
+    let out = Vec[UnknownBlockerRankEntry].new()
+    let used = Vec[bool].new()
+    defer used.destroy()
+    let mut u: i64 = 0
+    while u < agg.len() {
+        used.push(false)
+        u += 1
+    }
+    let mut picked: i64 = 0
+    while picked < limit && picked < agg.len() {
+        let mut best_idx: i64 = -1
+        let mut m: i64 = 0
+        while m < agg.len() {
+            if !used.index_get(m) {
+                if best_idx < 0 || agg.index_get(m).leverage_score > agg.index_get(best_idx).leverage_score {
+                    best_idx = m
+                }
+            }
+            m += 1
+        }
+        if best_idx < 0 { break }
+        used.set(best_idx, true)
+        let winner = agg.index_get(best_idx)
+        picked += 1
+        out.push(UnknownBlockerRankEntry {
+            rank: picked,
+            callee_symbol: winner.callee_symbol,
+            is_unmodeled_ffi: winner.is_unmodeled_ffi,
+            direct_blocked_callers: winner.direct_blocked_callers,
+            transitive_blocked_contracts: winner.transitive_blocked_contracts,
+            leverage_score: winner.leverage_score,
+            sample_call_chain: winner.sample_call_chain,
+        })
+    }
+    agg.destroy()
+    return out
+}

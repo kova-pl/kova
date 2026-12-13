@@ -5,8 +5,11 @@ import state
 import lexer
 import move_flow
 import kinds
-import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol, rt_atomic_llvm_op_kind}
+import lint.registry
+import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import rt_pkg_policy.{is_rt_package_name}
+import std.collections.{Vec}
+import opt.scc_batch_switch.{scc_dependency_batches}
 
 // Argument slices allow intrinsic and schema checks to share the same
 // named-argument grammar, including either spelling of its separator.
@@ -74,7 +77,9 @@ fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
 fn annotation_policy_rule(st: CompilerState, entry: i64) -> String {
     let first = ivec_get(annotation_arguments(st, entry), 0)
     if first == 0 || ivec_get(first, 0) >= 0 { return "" }
-    return annotation_word_argument(st, first)
+    let name = annotation_word_argument(st, first)
+    let slug = driver_lint_rule(name)
+    return if slug == "" { name } else { slug }
 }
 
 fn hard_diagnostic_name(name: String) -> bool {
@@ -89,11 +94,74 @@ fn hard_diagnostic_name(name: String) -> bool {
 
 fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
     let entries = annotations_at(st, subject)
-    if entries == 0 { return parent }
+    let mut found = false
+    let mut i = 0
+    while i < ivec_len(entries) {
+        let name = annotation_name(ivec_get(entries, i))
+        if name == "allow" || name == "expect" || name == "deny" || name == "forbid" { found = true; break }
+        i += 1
+    }
+    if !found { return parent }
     let scope = ivec_new()
     let _records = ivec_push(scope, entries)
     let _parent = ivec_push(scope, parent)
     return scope
+}
+
+fn record_lint_policy_range(st: CompilerState, first: i64, last: i64) {
+    let scope = read_state_cell(st.policy_scope)
+    if scope == 0 || read_state_cell(st.emit_lints) == 0 { return }
+    let _first = ivec_push(st.lint_policy_ranges, first)
+    let _last = ivec_push(st.lint_policy_ranges, last)
+    let _scope = ivec_push(st.lint_policy_ranges, scope)
+}
+
+fn known_policy_rule(rule: String) -> bool {
+    return driver_lint_rule(rule) != ""
+}
+
+fn register_expect_annotation(st: CompilerState, entry: i64, rule: String) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.expect_entries) {
+        if ivec_get(ivec_get(st.expect_entries, i), 0) == ivec_get(entry, 0) { return }
+        i += 1
+    }
+    let _e = ivec_push(st.expect_entries, entry)
+    let _r = svec_push(st.expect_rules, rule)
+    let _f = ivec_push(st.expect_fulfilled, 0)
+}
+
+fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry = ivec_get(records, i)
+        if str_eq(annotation_name(entry), "expect") && str_eq(annotation_policy_rule(st, entry), rule) {
+            let mut j: i64 = 0
+            while j < ivec_len(st.expect_entries) {
+                if ivec_get(ivec_get(st.expect_entries, j), 0) == ivec_get(entry, 0) {
+                    ivec_set(st.expect_fulfilled, j, 1)
+                    return true
+                }
+                j += 1
+            }
+            register_expect_annotation(st, entry, rule)
+            ivec_set(st.expect_fulfilled, ivec_len(st.expect_fulfilled) - 1, 1)
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn fulfill_active_expect(st: CompilerState, pos: i64, rule: String) -> bool {
+    let mut scope = read_state_cell(st.policy_scope)
+    while scope != 0 {
+        if fulfill_expect_in_records(st, ivec_get(scope, 0), rule) { return true }
+        scope = ivec_get(scope, 1)
+    }
+    let module = token_package(st, pos)
+    let package_token = ivec_get(st.module_package_attributes, module)
+    return fulfill_expect_in_records(st, annotations_at(st, package_token), rule)
 }
 
 fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
@@ -102,11 +170,16 @@ fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
     while i < ivec_len(records) {
         let annotation = ivec_get(records, i)
         let name = annotation_name(annotation)
-        if (str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid")) &&
+        if (str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid")) &&
             str_eq(annotation_policy_rule(st, annotation), rule) {
             if str_eq(name, "forbid") { return POLICY_FORBID }
-            result = POLICY_ALLOW
-            if str_eq(name, "deny") { result = POLICY_DENY }
+            if str_eq(name, "expect") {
+                result = POLICY_EXPECT
+            } else if str_eq(name, "deny") {
+                result = POLICY_DENY
+            } else {
+                result = POLICY_ALLOW
+            }
         }
         i += 1
     }
@@ -131,20 +204,24 @@ fn effective_policy(st: CompilerState, pos: i64, rule: String) -> i64 {
 
 fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name: String) {
     let pos = ivec_get(entry, 0)
+    write_state_cell(st.has_warning_policies, 1)
     let rule = annotation_policy_rule(st, entry)
     if hard_diagnostic_name(rule) {
         report_error_at(st, pos, "E0807", "policy cannot govern hard language error " + rule)
-    } else if !str_eq(rule, "must_use") && !str_eq(rule, "deprecated") {
+    } else if !known_policy_rule(rule) {
         report_error_at(st, pos, "E0808", "unknown policy rule `" + rule + "`")
-    } else if str_eq(name, "allow") {
+    } else if str_eq(name, "allow") || str_eq(name, "expect") {
         let texts = annotation_arguments(st, entry)
         let reason = annotation_argument_named(st, texts, "reason")
         if !annotation_string_argument(st, reason) || annotation_blank(token_text(st, ivec_get(reason, 1))) {
-            report_error_at(st, pos, "E0805", "`@allow` requires a nonblank reason")
+            report_error_at(st, pos, "E0805", "`@" + name + "` requires a nonblank reason")
         }
         if effective_policy(st, pos, rule) == POLICY_FORBID ||
             policy_in_records(st, records, rule) == POLICY_FORBID {
-            report_error_at(st, pos, "E0806", "cannot allow forbidden rule `" + rule + "`")
+            report_error_at(st, pos, "E0806", "cannot " + name + " forbidden rule `" + rule + "`")
+        }
+        if str_eq(name, "expect") {
+            register_expect_annotation(st, entry, rule)
         }
     }
 }
@@ -173,7 +250,14 @@ fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
 }
 
 fn warn_policy(st: CompilerState, pos: i64, rule: String, message: String) {
-    let policy = effective_policy(st, pos, rule)
+    emit_policy_warning(st, pos, rule, message, effective_policy(st, pos, rule))
+}
+
+fn emit_policy_warning(st: CompilerState, pos: i64, rule: String, message: String, policy: i64) {
+    if policy == POLICY_EXPECT {
+        let _ok = fulfill_active_expect(st, pos, rule)
+        return
+    }
     if policy >= POLICY_DENY {
         report_error_at(st, pos, "E0809", message)
     } else if policy != POLICY_ALLOW {
@@ -206,7 +290,7 @@ fn function_annotation(st: CompilerState, id: i64, name: String) -> i64 {
 const SIGNATURE_EFFECT_PARAM: i64 = 14
 
 fn signature_effect_parameter(signature: i64) -> i64 {
-    return ivec_get(signature, SIGNATURE_EFFECT_PARAM) - 1
+    return ivec_get(signature, SIGNATURE_EFFECT_PARAM)
 }
 
 fn declared_callable_parameter(st: CompilerState, signature: i64, index: i64) -> bool {
@@ -225,27 +309,68 @@ fn declared_callable_parameter(st: CompilerState, signature: i64, index: i64) ->
     return false
 }
 
+// The callback mask occupies 16 bits. Signatures and fn_effect_params store
+// its zero-extended value in the compiler's integer vectors.
+fn effect_param_bit(index: i64) -> u16 {
+    if index < 0 || index >= 16 { return 0 }
+    let one: u16 = 1
+    return one << builtin.lossy_to[u16](index)
+}
+
+fn effect_param_selected(mask: i64, index: i64) -> bool {
+    return (mask & builtin.to[i64](effect_param_bit(index))) != 0
+}
+
 fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -> i64 {
-    let entry = annotation_named(st, function_subject(st, name_pos), "effects_of")
-    if entry == 0 { return -1 }
-    let name = ivec_get(entry, 1)
+    let subject = function_subject(st, name_pos)
+    let records = annotations_at(st, subject)
     let positions = ivec_get(signature, 1)
-    if name + 1 == ivec_get(entry, 2) && ivec_get(st.tok_kinds, name) == TOK_IDENT {
-        let mut i = 0
-        while i < ivec_len(positions) {
-            if str_eq(token_text(st, ivec_get(positions, i)), token_text(st, name)) &&
-                declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
-                return i
+    let mut mask: u16 = 0
+    let mut r = 0
+    while r < ivec_len(records) {
+        let entry = ivec_get(records, r)
+        if str_eq(annotation_name(entry), "effects_of") {
+            let start = ivec_get(entry, 1)
+            let end = ivec_get(entry, 2)
+            let mut pos = start
+            let mut found_any = false
+            while pos < end {
+                let kind = ivec_get(st.tok_kinds, pos)
+                if kind == TOK_COMMA {
+                    pos += 1
+                    continue
+                }
+                let mut matched = -1
+                if kind == TOK_IDENT {
+                    let mut i = 0
+                    while i < ivec_len(positions) {
+                        if str_eq(token_text(st, ivec_get(positions, i)), token_text(st, pos)) &&
+                            declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
+                            matched = i
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                if matched >= 0 && matched < 16 {
+                    mask = mask | effect_param_bit(matched)
+                    found_any = true
+                } else {
+                    report_error_at(st, pos, "E0914", "`@effects_of` requires the name of a callable parameter (index < 16)")
+                }
+                pos += 1
             }
-            i += 1
+            if !found_any {
+                report_error_at(st, ivec_get(entry, 0), "E0914", "`@effects_of` requires at least one callable parameter name")
+            }
         }
+        r += 1
     }
-    report_error_at(st, ivec_get(entry, 0), "E0914", "`@effects_of` requires the name of a callable parameter")
-    return -1
+    return builtin.to[i64](mask)
 }
 
 fn effect_parameter_index(st: CompilerState, id: i64) -> i64 {
-    return if id >= 0 { ivec_get(st.fn_effect_params, id) } else { -1 }
+    return if id >= 0 { ivec_get(st.fn_effect_params, id) } else { 0 }
 }
 
 fn call_effect_requirements(st: CompilerState) -> i64 {
@@ -253,13 +378,33 @@ fn call_effect_requirements(st: CompilerState) -> i64 {
     return if read_state_cell(st.guard_depth) > 0 { add_decl_flag(effects, 1) } else { effects }
 }
 
-fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
+fn forwarded_effect_parameter(st: CompilerState, value: String) -> bool {
     let id = read_state_cell(st.current_fn_id)
-    let source = effect_parameter_index(st, id)
-    if source >= 0 && current_suspend_scope(st) == id && operand_binding(st, value, false) == source {
+    let mask = effect_parameter_index(st, id)
+    return mask != 0 && current_suspend_scope(st) == id &&
+        effect_param_selected(mask, operand_binding(st, value, false))
+}
+
+fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
+    if forwarded_effect_parameter(st, value) {
         return effects | declared_effect_mask(read_state_cell(st.current_fn_flags))
     }
     return effects
+}
+
+// KOV-1316: Anti-AppEnv god-object guard: `@composition_root` structs may only be
+// accepted by `main` or functions explicitly annotated with `@composition_root`.
+fn check_composition_root_leak(st: CompilerState, pos: i64, fn_name: String, fn_subject: i64, param_ty: i64) {
+    if str_eq(fn_name, "main") || annotation_named(st, fn_subject, "composition_root") != 0 {
+        return
+    }
+    if aggregate_kind(st, param_ty) == AGG_STRUCT {
+        let entry = aggregate_entry(st, param_ty)
+        if entry != 0 && annotation_named(st, ivec_get(entry, 0) - 1, "composition_root") != 0 {
+            report_error_at(st, pos, "E0806",
+                "`@composition_root` type cannot leak into non-root function `" + fn_name + "` (pass narrow capability handles instead)")
+        }
+    }
 }
 
 fn effect_callback_expectation(st: CompilerState, pos: i64, ty: i64, required: i64) -> i64 {
@@ -292,7 +437,7 @@ fn kir_direct_target(value: String) -> String {
     return str_slice(value, 6, end)
 }
 
-fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
+fn must_use_annotation(st: CompilerState, value: String, ty: i64) -> i64 {
     let name = kir_direct_target(value)
     let id = lookup_fn(st, name)
     let mut annotation = function_annotation(st, id, "must_use")
@@ -300,12 +445,18 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
         aggregate_kind(st, ty) <= AGG_ENUM {
         annotation = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "must_use")
     }
-    if annotation != 0 {
+    return annotation
+}
+
+fn check_must_use(st: CompilerState, pos: i64, annotation: i64) {
+    if annotation == 0 { return }
+    let policy = effective_policy(st, pos, "must_use")
+    if read_state_cell(st.emit_lints) == 0 || policy == POLICY_EXPECT || policy >= POLICY_DENY {
         warn_policy(st, pos, "must_use", "unused value: " + template_text(token_text(st, ivec_get(annotation, 1))))
     }
 }
 
-fn export_symbol(st: CompilerState, entry: i64, fallback: String) -> String {
+fn export_symbol(st: CompilerState, entry: i64, id: i64) -> String {
     let symbol = annotation_arg(st, entry, "symbol")
     if symbol >= 0 { return token_text(st, symbol) }
     let name = annotation_arg(st, entry, "name")
@@ -319,7 +470,9 @@ fn export_symbol(st: CompilerState, entry: i64, fallback: String) -> String {
         }
         i += 1
     }
-    return fallback
+    let pos = ivec_get(st.fn_positions, id)
+    return if qualified_package(st, token_package(st, pos)) { token_text(st, pos) }
+        else { svec_get(st.fn_names, id) }
 }
 
 fn valid_export_symbol(symbol: String) -> bool {
@@ -381,7 +534,7 @@ fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool) -> bool {
 fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, allow_transparent: bool, depth: i64) -> bool {
     if ty < 0 || depth > MAX_C_LAYOUT_DEPTH { return false }
     if ty == TY_VOID { return allow_void }
-    if (is_integer_type(ty) && integer_bit_width(ty) <= 64) || is_float_type(ty) ||
+    if (is_integer_type(ty) && configured_integer_bit_width(st, ty) <= 64) || is_float_type(ty) ||
         ty == TY_CHAR || ty == TY_BOOL || ty == TY_STRING ||
         aggregate_kind(st, ty) == AGG_RAW_POINTER { return true }
     if c_function_pointer(st, ty) {
@@ -423,27 +576,38 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     let flags = ivec_get(st.fn_flags, id)
     let pos = ivec_get(st.fn_positions, id)
     let defining_pkg = package_name(st, pos)
+    if qualified_package(st, token_package(st, pos)) && has_decl_flag(flags, 16) && !is_extern_c(flags) {
+        emit_line(st, prefix + "package_abi")
+    }
     if external && is_extern_c(flags) && str_eq(defining_pkg, "std.math") {
         emit_line(st, prefix + "wasm_math_intrinsic")
     }
-    if is_rt_atomic_intrinsic_symbol(name) {
-        let op = rt_atomic_llvm_op_kind(name)
-        if !external || !is_extern_c(flags) || !str_eq(defining_pkg, "rt.atomic") || str_eq(op, "") {
-            report_error_at(st, pos, "E0926", "unauthorized or unknown `rt.atomic` LLVM intrinsic `" + name + "`")
-        } else {
-            emit_line(st, "; @rt-atomic-intrinsic " + signature_name + " " + op)
-        }
-    }
-    if has_decl_flag(flags, 128) && is_rt_package_name(defining_pkg) {
+    if (has_decl_flag(flags, 128) && is_rt_package_name(defining_pkg)) ||
+        (str_starts_with(name, "$impl.") && has_decl_flag(effect_mask(flags), 1)) {
         emit_line(st, prefix + "no_suspend")
     }
     let hint = function_annotation(st, id, "inline")
-    if hint != 0 {
+    if function_annotation(st, id, "no_sanitize") != 0 {
+        emit_line(st, prefix + "no_sanitize")
+    } else if hint != 0 {
         let mode = annotation_mode(st, hint)
         let mut attr = "inlinehint"
         if str_eq(mode, "always") { attr = "alwaysinline" }
         if str_eq(mode, "never") { attr = "noinline" }
         emit_line(st, prefix + attr)
+    } else if !external && (has_decl_flag(flags, 1) || has_decl_flag(flags, 64)) {
+        let ptypes = fn_param_types(st, id)
+        let mut has_small_struct = false
+        let mut pi: i64 = 0
+        while pi < ivec_len(ptypes) {
+            let pty = ivec_get(ptypes, pi)
+            if is_struct_type(st, pty) && estimate_static_type_bytes(st, pty, 0) <= 64 {
+                has_small_struct = true
+                break
+            }
+            pi += 1
+        }
+        if has_small_struct { emit_line(st, prefix + "inlinehint") }
     }
     if function_annotation(st, id, "cold") != 0 { emit_line(st, prefix + "cold") }
     if function_annotation(st, id, "hot") != 0 { emit_line(st, prefix + "hot") }
@@ -459,7 +623,7 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
         compatible = c_abi_type(st, param, false)
         i += 1
     }
-    let symbol = export_symbol(st, exporting, name)
+    let symbol = export_symbol(st, exporting, id)
     if !compatible || str_eq(name, "main") {
         report_error_at(st, pos, "E0817", "export signature or symbol is incompatible with the C ABI")
         return
@@ -562,4 +726,433 @@ fn cache_invariant_callee_allowed(callee_flags: i64, callee_effect_mask: i64) ->
         return callee_effect_mask == 0
     }
     return false
+}
+
+
+// W-Lock (KOV-1316-ext): Detect `@sync_lock_guard` structs and report local `@no_suspend`
+// violations with full suspending call-chain attribution (0 runtime cost).
+fn type_is_sync_lock_guard(st: CompilerState, ty: i64) -> bool {
+    if aggregate_kind(st, ty) != AGG_STRUCT { return false }
+    let entry = aggregate_entry(st, ty)
+    if entry == 0 { return false }
+    return annotation_named(st, ivec_get(entry, 0) - 1, "sync_lock_guard") != 0
+}
+
+fn report_sync_lock_guard_suspend(st: CompilerState, call_pos: i64, guard_var: String,
+                                  guard_type: String, suspend_chain: String) {
+    report_error_at(st, call_pos, "E0975",
+        "cannot suspend while `@sync_lock_guard` `" + guard_var + "` (" + guard_type +
+        ") is live in lexical scope; suspend chain: " + suspend_chain)
+}
+
+// Body facts record possible effects. This mask is local to semantic checking
+// and is independent of the declaration mask, KIR attributes and cache inputs.
+const BODY_EFFECT_SUSPEND: i64 = 1
+const BODY_EFFECT_ALLOC: i64 = 2
+const BODY_EFFECT_IMPURE: i64 = 4
+const BODY_EFFECT_IO: i64 = 8
+const BODY_EFFECT_ALL: i64 = 15
+
+fn bundled_effect_declaration(st: CompilerState, pos: i64) -> bool {
+    return pos >= 0 && contains_number(st.bundled_effect_modules, token_package(st, pos))
+}
+
+fn add_effect_node(st: CompilerState, flags: i64, pos: i64, name: String) -> i64 {
+    st.effect_nodes.push(BodyEffectNode {
+        flags: flags, pos: pos, name: name, edges: Vec[BodyEffectEdge].new(), mask: 0,
+    })
+    return st.effect_nodes.len()
+}
+
+fn function_effect_node(st: CompilerState, id: i64) -> i64 {
+    let existing = ivec_get(st.fn_effect_nodes, id)
+    if existing != 0 { return existing }
+    let pos = ivec_get(st.fn_positions, id)
+    let node = add_effect_node(st, ivec_get(st.fn_flags, id), pos, token_text(st, pos))
+    ivec_set(st.fn_effect_nodes, id, node)
+    return node
+}
+
+fn add_effect_edge(st: CompilerState, edge: BodyEffectEdge) {
+    let scope = read_state_cell(st.effect_scope)
+    if scope != 0 && edge.mask != 0 && read_state_cell(st.suppress_diagnostics) == 0 {
+        st.effect_nodes.index_get(scope - 1).edges.push(edge)
+    }
+}
+
+fn note_body_effect(st: CompilerState, pos: i64, name: String, mask: i64) {
+    add_effect_edge(st, BodyEffectEdge { target: 0, mask: mask, pos: pos, name: name })
+}
+
+fn set_body_effect_contract(st: CompilerState, node_id: i64, pure_closure: bool, trait_no_io: bool) {
+    let mut node = st.effect_nodes.index_get(node_id - 1)
+    node.pure_closure = pure_closure
+    node.trait_no_io = trait_no_io
+    let _stored = st.effect_nodes.set(node_id - 1, node)
+}
+
+fn body_effect_dependency(st: CompilerState, pos: i64, name: String, node: i64, mask: i64) {
+    let edge = BodyEffectEdge { target: node, mask: mask, pos: pos, name: name }
+    add_effect_edge(st, edge)
+    let callback = read_state_cell(st.checking_effect_argument) != 0
+    let required = (if callback { call_effect_requirements(st) }
+        else { declared_effect_mask(read_state_cell(st.current_fn_flags)) }) & mask
+    if required != 0 && read_state_cell(st.suppress_diagnostics) == 0 {
+        st.effect_checks.push(BodyEffectCheck {
+            edge: edge, required: required, template: read_state_cell(st.template_depth) > 0, callback: callback,
+        })
+    }
+}
+
+fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
+    let pos = ivec_get(st.fn_positions, id)
+    if !bundled_effect_declaration(st, pos) { return false }
+    let owner = package_name(st, pos)
+    let name = token_text(st, pos)
+    if (owner == "core.atomic" || owner == "rt.atomic") && is_rt_atomic_intrinsic_symbol(name) {
+        return true
+    }
+    // These operations use process-local memory and retain their declared
+    // allocation and suspension guarantees.
+    if owner == "std.internal.allocation" && (name == "malloc" || name == "free") {
+        return true
+    }
+    if owner == "std.mem" &&
+        (name == "keel_mem_cell_alloc" || name == "keel_island_create_root" ||
+         name == "keel_arena_create" || name == "keel_arena_alloc" || name == "keel_local_gc_create") {
+        return true
+    }
+    if owner == "std.internal.rt" &&
+        (name == "keel_chunk_mgr_create" || name == "keel_chunk_mgr_alloc" || name == "keel_str_slice_cstr" ||
+         name == "keel_str_eq_cstr" || name == "keel_bytes_data" || name == "keel_bytes_commit" ||
+         name == "keel_bytes_len" || name == "keel_bytes_at" || name == "keel_task_local_pop") {
+        return true
+    }
+    if owner == "std.bytes" &&
+        (name == "keel_bytes_create" || name == "keel_bytes_create_owned" ||
+         name == "keel_bytes_from_str" || name == "keel_bytes_from_str_owned" ||
+         name == "keel_bytes_evacuate" || name == "keel_bytes_destroy" ||
+         name == "keel_bytes_capacity" || name == "keel_bytes_clear" || name == "keel_bytes_reserve" ||
+         name == "keel_bytes_is_arena_backed" || name == "keel_bytes_push" || name == "keel_bytes_append" ||
+         name == "keel_bytes_append_str" || name == "keel_bytes_set" || name == "keel_bytes_slice" ||
+         name == "keel_bytes_slice_owned" || name == "keel_bytes_eq" || name == "keel_bytes_starts_with" ||
+         name == "keel_bytes_ends_with" || name == "keel_bytes_index_of_byte" ||
+         name == "keel_bytes_valid_text" || name == "keel_bytes_to_str" || name == "keel_bytes_has_text" ||
+         name == "keel_bytes_snapshot_text") {
+        return true
+    }
+    if owner == "std.collections" &&
+        (name == "keel_typed_buf_create" || name == "keel_typed_buf_create_owned" ||
+         name == "keel_typed_buf_clone_owned" || name == "keel_typed_buf_data" || name == "keel_typed_buf_len" ||
+         name == "keel_typed_buf_cap" || name == "keel_typed_buf_reserve" || name == "keel_typed_buf_set_len" ||
+         name == "keel_typed_buf_clear" || name == "keel_typed_buf_destroy" ||
+         name == "keel_typed_buf_is_arena_backed" || name == "keel_typed_buf_check_unpinned" ||
+         name == "keel_typed_buf_iter_begin" || name == "keel_typed_buf_iter_end") {
+        return true
+    }
+    if owner == "std.json" &&
+        (name == "keel_buf_take_text_value" || name == "keel_json_format_f64" ||
+         name == "keel_json_parse_f64" || name == "keel_json_decimal_point") {
+        return true
+    }
+    if owner == "std.task" &&
+        (name == "keel_task_local_create" || name == "keel_task_local_push" || name == "keel_task_local_get") {
+        return true
+    }
+    if owner == "std.obs.narrow_cap" &&
+        (name == "keel_retry_counter_init" || name == "keel_retry_counter_load" ||
+         name == "keel_retry_counter_try_debit") {
+        return true
+    }
+    // The shipped runtime's explicit pure C declarations model in-process
+    // operations such as buffers and scalar math, even if they allocate.
+    return has_decl_flag(flags, 32)
+}
+
+fn infer_private_effects(st: CompilerState, pos: i64, id: i64) -> bool {
+    let decl = ivec_get(st.fn_positions, id)
+    let flags = ivec_get(st.fn_flags, id)
+    return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(st, decl) &&
+        !has_decl_flag(flags, 16) && !has_decl_flag(flags, DECL_EFFECTS_OF) &&
+        same_package(st, token_package(st, pos), token_package(st, decl))
+}
+
+fn bounded_diagnostic_entry(st: CompilerState, id: i64) -> bool {
+    let decl = ivec_get(st.fn_positions, id)
+    if !bundled_effect_declaration(st, decl) || metadata_declaration(st, decl) { return false }
+    let package = package_name(st, decl)
+    let name = token_text(st, decl)
+    if package == "core.obs.log_export" { return name == "export_log_submit_bounded" }
+    if package != "std.obs" || !has_receiver(st, id) { return false }
+    let receiver = aggregate_base_name(st, ivec_get(fn_param_types(st, id), 0))
+    if receiver == "SelfBoundedLogger" { return name == "emit_bounded" }
+    return receiver == "Logger" &&
+        (name == "emit_at" || name == "debug" || name == "info" || name == "warn" || name == "error" ||
+         name == "debug_msg" || name == "info_msg" || name == "warn_msg" || name == "error_msg")
+}
+
+fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: String, effects: i64, lazy: bool) {
+    let flags = ivec_get(st.fn_flags, id)
+    let decl = ivec_get(st.fn_positions, id)
+    let explicit_io = has_decl_flag(flags, DECL_IO)
+    if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
+        note_body_effect(st, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+    }
+    if !lazy && read_state_cell(st.effect_scope) != 0 && infer_private_effects(st, pos, id) {
+        let caller = read_state_cell(st.current_fn_id)
+        // Scoped fields become part of the diagnostic record. Keep their
+        // allocation, suspension and I/O effects visible to the log caller.
+        let captures_log_fields = caller >= 0 && name == "scoped_log_fields" &&
+            package_name(st, decl) == "std.obs" && bundled_effect_declaration(st, decl) &&
+            bounded_diagnostic_entry(st, caller)
+        let mask = if captures_log_fields { BODY_EFFECT_ALL & ~BODY_EFFECT_IMPURE } else { BODY_EFFECT_ALL }
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), mask)
+        // Guard and lock checking still uses the point-of-call contract and
+        // liveness. Inferred facts here only discharge function annotations.
+        if !has_decl_flag(effects, 1) {
+            if read_state_cell(st.guard_depth) > 0 {
+                report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
+            }
+            check_live_sync_lock_guards(st, pos, name)
+        }
+        return
+    }
+    if !explicit_io && !lazy && read_state_cell(st.effect_scope) != 0 && bounded_diagnostic_entry(st, id) {
+        // Follow the actual bounded logging path on this target. The caller's
+        // operands and the callee's allocation and suspension checks still run.
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+        check_call_effects(st, pos, name, effects | BODY_EFFECT_IMPURE)
+        return
+    }
+    if !explicit_io { note_resolved_io_body(st, pos, id, name) }
+    check_call_effects(st, pos, name, effects)
+}
+
+fn note_resolved_io_body(st: CompilerState, pos: i64, id: i64, name: String) {
+    let decl = ivec_get(st.fn_positions, id)
+    let flags = ivec_get(st.fn_flags, id)
+    if read_state_cell(st.effect_scope) != 0 && decl >= 0 && !is_extern_c(flags) &&
+        !metadata_declaration(st, decl) &&
+        (!has_decl_flag(flags, 16) || bundled_effect_declaration(st, decl)) {
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO)
+    }
+}
+
+fn remember_effect_callable(st: CompilerState, value: String, target: i64) -> String {
+    if target != 0 && (read_state_cell(st.effect_scope) != 0 || read_state_cell(st.contract_context) != 0) {
+        let encoded = if target > 0 { target * 2 } else { -target * 2 + 1 }
+        sym_index_insert(st.callable_effect_index, value, encoded)
+    }
+    return value
+}
+
+fn effect_callable(st: CompilerState, value: String) -> i64 {
+    if str_starts_with(value, "(var ") && str_at(value, str_len(value) - 1) == 41 {
+        let name = str_slice(value, 5, str_len(value) - 1)
+        let mut binding = var_count(st) - 1
+        while binding >= 0 {
+            if str_eq(svec_get(st.var_kir_names, binding), name) {
+                return ivec_get(st.var_effect_nodes, binding)
+            }
+            binding -= 1
+        }
+    }
+    let encoded = sym_index_find(st.callable_effect_index, value)
+    if encoded < 0 { return 0 }
+    return if encoded % 2 == 0 { encoded / 2 } else { -(encoded / 2) }
+}
+
+fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
+    let target = effect_callable(st, value)
+    if target > 0 {
+        let decl = ivec_get(st.fn_positions, target - 1)
+        let callee = if decl < 0 { svec_get(st.fn_names, target - 1) } else { token_text(st, decl) }
+        check_resolved_call_effects(st, pos, target - 1, callee, effects, false)
+    } else if target < 0 && read_state_cell(st.effect_scope) != 0 {
+        body_effect_dependency(st, pos, name, -target, BODY_EFFECT_ALL)
+        if !has_decl_flag(effects, 1) { check_live_sync_lock_guards(st, pos, name) }
+        if read_state_cell(st.guard_depth) > 0 { validate_call_effects(st, pos, name, effects) }
+    } else {
+        if !forwarded_effect_parameter(st, value) && (!has_decl_flag(effects, 4) || has_decl_flag(effects, 8)) {
+            note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
+        }
+        check_call_effects(st, pos, name, effects)
+    }
+}
+
+fn note_indirect_io(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
+    if forwarded_effect_parameter(st, value) { return }
+    let target = effect_callable(st, value)
+    if target > 0 {
+        let id = target - 1
+        let flags = ivec_get(st.fn_flags, id)
+        if has_decl_flag(flags, DECL_IO) || ivec_get(st.fn_positions, id) < 0 ||
+            (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
+            note_body_effect(st, pos, name, BODY_EFFECT_IO)
+        } else {
+            note_resolved_io_body(st, pos, id, name)
+        }
+    } else if target < 0 {
+        body_effect_dependency(st, pos, name, -target, BODY_EFFECT_IO)
+    } else if !has_decl_flag(effects, 4) || has_decl_flag(effects, 8) {
+        note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
+    }
+}
+
+fn effect_edge_mask(st: CompilerState, edge: BodyEffectEdge) -> i64 {
+    if edge.target == 0 { return edge.mask }
+    return edge.mask & st.effect_nodes.index_get(edge.target - 1).mask
+}
+
+fn infer_effect_component(st: CompilerState, members: Vec[i64]) {
+    let mut changed = true
+    while changed {
+        changed = false
+        for member in members {
+            let mut node = st.effect_nodes.index_get(member)
+            let mut mask = node.mask
+            for edge in node.edges { mask = mask | effect_edge_mask(st, edge) }
+            if mask != node.mask {
+                node.mask = mask
+                let _stored = st.effect_nodes.set(member, node)
+                changed = true
+            }
+        }
+    }
+}
+
+// Tarjan orders components after their dependencies. Masked edges can
+// carry different facts even inside one component, so solve each to a fixed point.
+fn infer_body_effects(st: CompilerState) {
+    let count = st.effect_nodes.len()
+    let dependencies = Vec[Vec[i64]].with_capacity(count)
+    let roots = Vec[i64].with_capacity(count)
+    defer { dependencies.destroy(); roots.destroy() }
+    for index in 0..count {
+        let targets = Vec[i64].new()
+        for edge in st.effect_nodes.index_get(index).edges {
+            if edge.target != 0 { targets.push(edge.target - 1) }
+        }
+        dependencies.push(targets)
+        roots.push(index)
+    }
+    match scc_dependency_batches(dependencies, roots) {
+        Ok(batches) => {
+            for members in batches { infer_effect_component(st, members); members.destroy() }
+            batches.destroy()
+        },
+        Err(_) => {
+            // All graph edges are allocated by add_effect_node.
+            // If this invariant fails, conservatively withhold every guarantee.
+            for index in roots {
+                let mut node = st.effect_nodes.index_get(index)
+                node.mask = BODY_EFFECT_ALL
+                let _stored = st.effect_nodes.set(index, node)
+            }
+        },
+    }
+    for targets in dependencies { targets.destroy() }
+}
+
+fn effect_trace(st: CompilerState, start: i64, mask: i64) -> String {
+    let seen = ivec_new()
+    for _ in 0..st.effect_nodes.len() { let _unused = ivec_push(seen, 0) }
+    let queue = Vec[i64].new()
+    let paths = Vec[String].new()
+    defer { queue.destroy(); paths.destroy() }
+    queue.push(start)
+    paths.push("")
+    ivec_set(seen, start - 1, 1)
+    let mut next: i64 = 0
+    while next < queue.len() {
+        let node = st.effect_nodes.index_get(queue.index_get(next) - 1)
+        let prefix = paths.index_get(next)
+        for edge in node.edges {
+            if (effect_edge_mask(st, edge) & mask) == 0 { continue }
+            if edge.target == 0 { return prefix + edge.name }
+            if ivec_get(seen, edge.target - 1) == 0 {
+                ivec_set(seen, edge.target - 1, 1)
+                let target = st.effect_nodes.index_get(edge.target - 1)
+                queue.push(edge.target)
+                paths.push(prefix + target.name + " -> ")
+            }
+        }
+        next += 1
+    }
+    return "unknown effect"
+}
+
+fn validate_body_effects(st: CompilerState) {
+    infer_body_effects(st)
+    for check in st.effect_checks {
+        let missing = effect_edge_mask(st, check.edge) & check.required
+        if missing == 0 { continue }
+        let effect = if (missing & BODY_EFFECT_SUSPEND) != 0 { BODY_EFFECT_SUSPEND }
+            else if (missing & BODY_EFFECT_ALLOC) != 0 { BODY_EFFECT_ALLOC } else { BODY_EFFECT_IMPURE }
+        let code = if check.callback { "E0914" }
+            else if check.template { "E0834" }
+            else if effect == BODY_EFFECT_SUSPEND { "E0220" }
+            else if effect == BODY_EFFECT_ALLOC { "E0219" } else { "E0209" }
+        let guarantee = if effect == BODY_EFFECT_SUSPEND { "@no_suspend" }
+            else if effect == BODY_EFFECT_ALLOC { "@no_alloc" } else { "@pure" }
+        let node = st.effect_nodes.index_get(check.edge.target - 1)
+        report_error_at(st, check.edge.pos, code, "`" + guarantee + "` violation: " +
+            node.name + " -> " + effect_trace(st, check.edge.target, effect))
+    }
+    for index in 0..st.effect_nodes.len() {
+        let node = st.effect_nodes.index_get(index)
+        if (node.mask & BODY_EFFECT_SUSPEND) != 0 && node.pos >= 0 &&
+            annotation_named(st, function_subject(st, node.pos), "no_sanitize") != 0 {
+            report_error_at(st, node.pos, "E0922", "`@no_sanitize` function may suspend: " +
+                node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_SUSPEND))
+        }
+        if bundled_effect_declaration(st, node.pos) { continue }
+        if node.generic_definition { validate_generic_body_effects(st, node, index + 1) }
+        if (node.mask & BODY_EFFECT_IO) == 0 { continue }
+        if node.pure_closure {
+            report_error_at(st, node.pos, "E0209", "`@pure` closure may perform I/O: " +
+                effect_trace(st, index + 1, BODY_EFFECT_IO))
+        }
+        let flags = node.flags
+        if has_decl_flag(flags, DECL_IO) { continue }
+        if node.trait_no_io {
+            report_error_at(st, node.pos, "E0238", "method `" + node.name +
+                "` may perform I/O through a non-`@io` trait contract: " +
+                node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_IO))
+        } else if has_decl_flag(flags, 16) || has_decl_flag(flags, 32) {
+            let io_trace = effect_trace(st, index + 1, BODY_EFFECT_IO)
+            report_error_at(st, node.pos, "E0238", "function `" + node.name +
+                "` requires `@io`: " + node.name + " -> " + io_trace)
+        }
+    }
+}
+
+fn validate_generic_body_effects(st: CompilerState, node: BodyEffectNode, id: i64) {
+    let missing = node.mask & declared_effect_mask(node.flags)
+    if (missing & BODY_EFFECT_ALLOC) != 0 {
+        report_error_at(st, node.pos, "E0219", "`@no_alloc` violation: " +
+            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_ALLOC))
+    }
+    if (missing & BODY_EFFECT_SUSPEND) != 0 {
+        report_error_at(st, node.pos, "E0220", "`@no_suspend` violation: " +
+            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_SUSPEND))
+    }
+    if (missing & BODY_EFFECT_IMPURE) != 0 && (node.mask & BODY_EFFECT_IO) == 0 {
+        report_error_at(st, node.pos, "E0209", "`@pure` violation: " +
+            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_IMPURE))
+    }
+}
+
+fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
+    let node = ivec_get(st.fn_effect_nodes, id)
+    if node != 0 && bundled_effect_declaration(st, ivec_get(st.fn_positions, id)) {
+        let mask = st.effect_nodes.index_get(node - 1).mask
+        if (mask & BODY_EFFECT_IO) != 0 {
+            return add_decl_flag(flags & ~32, DECL_IO)
+        }
+        if (mask & BODY_EFFECT_IMPURE) == 0 && bounded_diagnostic_entry(st, id) {
+            return add_decl_flag(flags, 32)
+        }
+    }
+    return flags
 }

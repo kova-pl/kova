@@ -1,0 +1,163 @@
+//! Exercises the memory baseline receipt against synthetic runtime state.
+
+package tests.models.rt_mem_probe
+
+import std.collections.{Vec}
+import tests.models.rt_mem.arena.{init_arena_chunk, init_arena_state, try_arena_alloc}
+import tests.models.rt_mem.frozen_slot.{
+    compute_slot_resident_bytes, explain_version_entry_retention, init_frozen_version_slot,
+    retention_reason_code, slot_acquire_lease, slot_admit_candidate, slot_publish_candidate,
+}
+import tests.models.rt_mem.island.{IslandCluster4, compute_deduped_retained_bytes_4, init_arena_island}
+import rt.obs.ledger.{account_retain_alloc, init_owner_ledger}
+import stage1.diagnostics.mem_support_matrix.{
+    CarrierBackendKind, MemOperationKind, MemResourceShape, NativeTargetTriple,
+    MEM_RUNTIME_ABI_EPOCH, MEM_M0_CONTRACT_VERSION, evaluate_mem_matrix_cell,
+}
+import stage1.obs_runtime_contract.{
+    BuildProfile, CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
+    EntityKind, EntityRef, ResultCost, ResultStatus, RuntimeResultEnvelope, ShardSampleMeta,
+    runtime_result_schema_v1,
+}
+
+pub fn execute_mem_m0_readonly_probe(
+    process_incarnation: String,
+    build_id: String,
+    target: NativeTargetTriple,
+    backend: CarrierBackendKind,
+    profile: BuildProfile,
+    shape: MemResourceShape,
+    op: MemOperationKind,
+) -> RuntimeResultEnvelope {
+    let eval = evaluate_mem_matrix_cell(target, backend, profile, shape, op)
+    let subject = EntityRef {
+        process_incarnation: process_incarnation,
+        kind: EntityKind.Island,
+        local_id: 1,
+        generation: 1,
+    }
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = Vec[String].create()
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+
+    if mem_support_verdict_name(eval.verdict) != "supported" {
+        missing.push(eval.reason_code)
+        if byte_len(eval.upstream_blocker) > 0 && eval.upstream_blocker != "none" {
+            missing.push(eval.upstream_blocker)
+        }
+        let err_status = if mem_support_verdict_name(eval.verdict) == "unsupported" {
+            ResultStatus.Unsupported
+        } else {
+            ResultStatus.Unavailable
+        }
+        return RuntimeResultEnvelope {
+            schema: runtime_result_schema_v1(),
+            status: err_status,
+            error_code: eval.reason_code,
+            lifecycle: CaptureLifecycle.Sealed,
+            subject: subject,
+            build_id: build_id,
+            code_epoch: MEM_RUNTIME_ABI_EPOCH,
+            symbolization_available: false,
+            window_start_ns: 1000,
+            window_end_ns: 1000,
+            scope: CaptureScope.SingleEntity,
+            consistency: CaptureConsistency.EntityConsistent,
+            shards: shards,
+            coverage: CoverageSummary {
+                missing: missing,
+                dropped_ranges: dropped,
+                truncation: "none",
+            },
+            data_summary_json: "",
+            next_cursor: "",
+            available_queries: queries,
+            cost: ResultCost { work_units: 1, copied_bytes: 0, charged_attempts: 1 },
+        }
+    }
+
+    let chunk = init_arena_chunk(builtin.lossy_to[usize](0x100000), builtin.lossy_to[usize](8192), builtin.bitcast[u64](1), false)
+    let arena0 = init_arena_state(builtin.bitcast[u64](1), builtin.bitcast[u64](1), builtin.bitcast[u64](8192), builtin.lossy_to[usize](4096), chunk)
+    let alloc_res = try_arena_alloc(arena0, builtin.lossy_to[usize](512), builtin.lossy_to[usize](16))
+    let ledger0 = init_owner_ledger(builtin.bitcast[u64](1), builtin.bitcast[u64](1), builtin.bitcast[u64](1), builtin.bitcast[u64](1000))
+    let ledger1 = account_retain_alloc(
+        ledger0,
+        alloc_res.next_state.requested_bytes,
+        alloc_res.next_state.committed_bytes,
+        builtin.bitcast[u64](2000),
+    )
+
+    let n0 = init_arena_island(builtin.bitcast[u64](1), builtin.bitcast[u64](1), builtin.bitcast[u64](1024))
+    let empty_i = init_arena_island(builtin.bitcast[u64](0), builtin.bitcast[u64](0), builtin.bitcast[u64](0))
+    let cluster = IslandCluster4 { n0: n0, n1: empty_i, n2: empty_i, n3: empty_i }
+    let dedup_bytes = compute_deduped_retained_bytes_4(cluster, builtin.lossy_to[usize](0))
+
+    let slot0 = init_frozen_version_slot(builtin.bitcast[u64](9), builtin.bitcast[u64](1), builtin.bitcast[u64](16384))
+    let adm1 = slot_admit_candidate(slot0, builtin.bitcast[u64](2048), false)
+    let pub1 = slot_publish_candidate(
+        adm1.slot,
+        adm1.ticket,
+        builtin.bitcast[u64](1),
+        builtin.bitcast[u64](10),
+        builtin.bitcast[u64](1),
+        builtin.truncate[u32](0),
+    )
+    let acq1 = slot_acquire_lease(pub1.slot, builtin.bitcast[u64](9), builtin.bitcast[u64](1))
+    let adm2 = slot_admit_candidate(acq1.slot, builtin.bitcast[u64](1024), false)
+    let pub2 = slot_publish_candidate(
+        adm2.slot,
+        adm2.ticket,
+        builtin.bitcast[u64](2),
+        builtin.bitcast[u64](11),
+        builtin.bitcast[u64](1),
+        builtin.truncate[u32](0),
+    )
+    let resident_bytes = compute_slot_resident_bytes(pub2.slot)
+    let retired_reason = retention_reason_code(explain_version_entry_retention(pub2.slot.retired))
+
+    shards.push(
+        ShardSampleMeta {
+            producer_id: 0,
+            epoch: 1,
+            sampled_at_ns: 2000,
+            stale: false,
+            in_systemstack: false,
+            missed_slots: false,
+        },
+    )
+    queries.push("mem.owner_ledger.v1")
+    queries.push("mem.island_summary.v1")
+    queries.push("mem.frozen_slot_summary.v1")
+
+    let req_i64 = builtin.lossy_to[i64](ledger1.requested_bytes)
+    let dedup_i64 = builtin.lossy_to[i64](dedup_bytes)
+    let res_i64 = builtin.lossy_to[i64](resident_bytes)
+    let reason_i64 = builtin.lossy_to[i64](retired_reason)
+    let summary = f"{{\"contract\":\"{MEM_M0_CONTRACT_VERSION}\",\"arena_requested_bytes\":{req_i64},\"island_deduped_bytes\":{dedup_i64},\"slot_resident_bytes\":{res_i64},\"retired_reason_code\":{reason_i64}}}"
+
+    return RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: ResultStatus.Ok,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: subject,
+        build_id: build_id,
+        code_epoch: MEM_RUNTIME_ABI_EPOCH,
+        symbolization_available: false,
+        window_start_ns: 1000,
+        window_end_ns: 2000,
+        scope: CaptureScope.SingleEntity,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: "none",
+        },
+        data_summary_json: summary,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost { work_units: 4, copied_bytes: 192, charged_attempts: 1 },
+    }
+}

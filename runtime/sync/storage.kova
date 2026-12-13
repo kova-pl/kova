@@ -1,0 +1,79 @@
+// Process-lifetime storage for legacy resources and cancellation subscriptions.
+package rt.sync.storage
+
+import rt.atomic.{atomic_load_usize, atomic_store_usize, atomic_cmpxchg_usize_raw}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_cond_create}
+
+const SHARDS: usize = 64
+const INITIALIZING: usize = 1
+
+@repr(.c)
+pub struct WaitQueue { pub head: usize, pub tail: usize, pub count: usize }
+
+@repr(.c)
+pub struct WaitSource { pub gate: *mut void, pub queue: WaitQueue, pub flights: usize }
+
+@repr(.c)
+pub struct CancelRegistry { pub gate: *mut void, pub drained: *mut void, pub head: *mut usize }
+
+@repr(.c)
+struct Storage { registry: CancelRegistry, subscriptions: usize, shards: [64]WaitSource }
+
+extern "C" fn keel_os_sync_storage() -> usize
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn calloc(count: usize, size: usize) -> usize
+extern "C" fn abort()
+
+fn shards_at(storage: usize) -> usize {
+    return storage + (sizeof[CancelRegistry]() + sizeof[usize]()) as usize
+}
+
+fn initialize_storage() -> usize {
+    unsafe {
+        let storage = calloc(1, sizeof[Storage]() as usize)
+        if storage == 0 { abort() }
+        let gate = keel_os_mutex_create()
+        let drained = keel_os_cond_create()
+        if builtin.addr(gate) == 0 || builtin.addr(drained) == 0 { abort() }
+        let head = ptr.from_addr[*mut usize](storage + sizeof[CancelRegistry]() as usize)
+        let registry = ptr.from_addr[*mut CancelRegistry](storage)
+        *registry = CancelRegistry { gate: gate, drained: drained, head: head }
+
+        let mut shard: usize = 0
+        while shard < SHARDS {
+            let source = ptr.from_addr[*mut WaitSource](shards_at(storage) + shard * (sizeof[WaitSource]() as usize))
+            let mutex = keel_os_mutex_create()
+            if builtin.addr(mutex) == 0 { abort() }
+            *source = WaitSource { gate: mutex, queue: WaitQueue { head: 0, tail: 0, count: 0 }, flights: 0 }
+            shard += 1
+        }
+        return storage
+    }
+}
+
+fn process_storage() -> usize {
+    let cell = unsafe { keel_os_sync_storage() }
+    let mut storage = atomic_load_usize(cell, .Acquire)
+    if storage > INITIALIZING { return storage }
+    if storage == 0 && atomic_cmpxchg_usize_raw(cell, 0, INITIALIZING, 0) {
+        storage = initialize_storage()
+        atomic_store_usize(cell, storage, .Release)
+        return storage
+    }
+    while storage <= INITIALIZING {
+        unsafe { keel_carrier_spin_yield() }
+        storage = atomic_load_usize(cell, .Acquire)
+    }
+    return storage
+}
+
+pub fn cancel_registry() -> *const CancelRegistry {
+    return unsafe { ptr.from_addr[*const CancelRegistry](process_storage()) }
+}
+
+pub fn source_for(owner: usize) -> usize {
+    // Stack primitives have no destructor. Colliding resources share a gate
+    // and queue, and the pump picks waiters by their original owner address.
+    let shard = ((owner >> 3) ^ (owner >> 10)) % SHARDS
+    return shards_at(process_storage()) + shard * (sizeof[WaitSource]() as usize)
+}

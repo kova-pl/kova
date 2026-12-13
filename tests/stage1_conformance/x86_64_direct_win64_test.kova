@@ -1,0 +1,66 @@
+package kova_stage1
+
+import direct_x86_64.dir_lower.{
+    DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target, direct_x86_64_object,
+    direct_x86_64_object_for_target, direct_x86_64_object_for_target_with_stats,
+    direct_x86_64_windows_target,
+}
+import std.collections.{Vec}
+
+@test("direct_x86_64_lowers_win64_coff_structs_floats_closures_vtables_and_multi_args")
+fn direct_x86_64_lowers_win64_coff_structs_floats_closures_vtables_and_multi_args() -> Result[void, String] {
+    assert(direct_x86_64_windows_target("x86_64-pc-windows-msvc"))
+    assert(direct_x86_64_windows_target("windows-x86_64"))
+    assert(!direct_x86_64_linux_target("x86_64-pc-windows-msvc"))
+
+    let kir =
+        "KIR 2\n" +
+        "STRUCT Small4 a:i16 b:i16\n" +
+        "STRUCT Vec2 x:i64 y:i64\n" +
+        "ENUM Shape Box((i64),(i64)) Dot\n" +
+        "FN sum6 i64 a:i64 b:i64 c:i64 d:i64 e:i64 f:i64\n" +
+        "  RET (bin + (bin + (bin + (var a) (var b)) (bin + (var c) (var d))) (bin + (var e) (var f)))\n" +
+        "ENDFN\n" +
+        "FN make_small struct:Small4 x:i16 y:i16\n" +
+        "  RET (struct Small4 a= (var x) b= (var y))\n" +
+        "ENDFN\n" +
+        "FN add_vec struct:Vec2 a:struct:Vec2 b:struct:Vec2\n" +
+        "  RET (struct Vec2 x= (bin + (field (var a) x 0) (field (var b) x 0)) y= (bin + (field (var a) y 1) (field (var b) y 1)))\n" +
+        "ENDFN\n" +
+        "FN scale_f64 f64 x:f64 y:f64\n" +
+        "  RET (bin + (bin * (var x) (var y)) (float 0.5))\n" +
+        "ENDFN\n" +
+        "FN main i64\n" +
+        "  LET s6 i64 (call sum6 (int 1) (int 2) (int 3) (int 4) (int 5) (int 6))\n" +
+        "  LET sm struct:Small4 (call make_small (scalar i16 3) (scalar i16 4))\n" +
+        "  LET p struct:Vec2 (call add_vec (struct Vec2 x= (int 10) y= (int 5)) (struct Vec2 x= (int 9) y= (int 7)))\n" +
+        "  LET f i64 (cast i64 (call scale_f64 (float 2.5) (float 4.0)))\n" +
+        "  RET (bin + (bin + (var s6) (field (var p) x 0)) (bin + (cast i64 (field (var sm) a 0)) (var f)))\n" +
+        "ENDFN\n"
+
+    // 1. Windows x64 COFF output
+    let stats = Vec[i64].new()
+    defer stats.destroy()
+    let coff = try direct_x86_64_object_for_target_with_stats(kir, "win64_smoke.kova", DIRECT_X86_64_WINDOWS, Some(stats))
+    defer coff.destroy()
+    assert(coff.len() > 256)
+    assert_eq(stats.len(), 1)
+    assert(stats.index_get(0) > 0)
+    // IMAGE_FILE_MACHINE_AMD64 = 0x8664 (LE: 0x64, 0x86), TimeDateStamp = 0
+    assert_eq(coff.at(0) ?? 0, 0x64)
+    assert_eq(coff.at(1) ?? 0, 0x86)
+    assert_eq(coff.at(4) ?? 0, 0)
+    assert_eq(coff.at(5) ?? 0, 0)
+    assert_eq(coff.at(6) ?? 0, 0)
+    assert_eq(coff.at(7) ?? 0, 0)
+
+    // 2. Linux ELF64 default API remains 100% preserved
+    let elf = try direct_x86_64_object(kir, "linux_smoke.kova")
+    defer elf.destroy()
+    assert_eq(elf.at(0) ?? 0, 0x7F)
+    assert_eq(elf.at(1) ?? 0, 69)
+    assert_eq(elf.at(2) ?? 0, 76)
+    assert_eq(elf.at(3) ?? 0, 70)
+    assert_eq(elf.at(18) ?? 0, 62)
+    return Ok(void)
+}

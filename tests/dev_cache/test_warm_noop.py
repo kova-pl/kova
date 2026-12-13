@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -55,11 +56,11 @@ def exercise(compiler: Path, root: Path) -> None:
     manifest = workspace / "mod.kova"
     manifest.write_text(MANIFEST, encoding="utf-8")
     (sources / "main.kova").write_text(
-        'package warm_noop\nimport leaf\npub fn main() -> i64 { message(); return 0 }\n',
+        'package warm_noop\nimport leaf\n@io\npub fn main() -> i64 { message(); return 0 }\n',
         encoding="utf-8",
     )
     source = leaf / "leaf.kova"
-    source.write_text('package leaf\npub fn message() { println("one") }\n', encoding="utf-8")
+    source.write_text('package leaf\n@io\npub fn message() { println("one") }\n', encoding="utf-8")
     output = workspace / ("program.exe" if os.name == "nt" else "program")
     cache = root / "cache"
     env = dict(
@@ -75,11 +76,16 @@ def exercise(compiler: Path, root: Path) -> None:
         KEEL_CGU_COUNT="",
         KEEL_NO_CACHE="0",
         KEEL_NOOP_FASTPATH="1",
+        KEEL_VERIFY_MIDEND="0",
         KEEL_BENCH_BUILD="0",
         KEEL_BENCH_COUNTERS_OUT="",
         KEEL_CRASH_OUT="",
         KEEL_DEBUG_FRONTEND="1",
+        KOVA_CACHE_GC_INTERVAL_SECONDS="3600",
     )
+    # Finish initial cache maintenance before comparing filesystem snapshots.
+    cache.mkdir()
+    checked_run([compiler, "cache", "gc"], cwd=workspace, env=env)
 
     last_stderr = ""
 
@@ -100,6 +106,13 @@ def exercise(compiler: Path, root: Path) -> None:
         assert not timing.get("noop_fastpath"), (timing, last_stderr)
         assert timing["project_resolve_us"] > 0, (timing, last_stderr)
 
+    def miss_after_mutation() -> None:
+        # Let Windows advance past the write's FILETIME tick. The compiler
+        # skips manifest publication for inputs as new as the capture start.
+        if os.name == "nt":
+            time.sleep(0.025)
+        miss(build())
+
     def hit(timing: dict, *, restored: bool = False) -> None:
         assert timing.get("noop_fastpath") is True, (timing, last_stderr)
         assert timing["noop_restored"] is restored, timing
@@ -108,7 +121,7 @@ def exercise(compiler: Path, root: Path) -> None:
     def program(expected: str) -> None:
         assert checked_run([output]).stdout.strip() == expected
 
-    miss(build())
+    miss_after_mutation()
     before = snapshot(root)
     hit(build())
     assert snapshot(root) == before, "intact hit rewrote cache or output files"
@@ -124,7 +137,7 @@ def exercise(compiler: Path, root: Path) -> None:
     debug_object = output.with_name(output.name + ".o")
     if debug_object.exists():
         debug_object.unlink()
-        miss(build())
+        miss_after_mutation()
         assert debug_object.is_file()
         hit(build())
 
@@ -135,7 +148,7 @@ def exercise(compiler: Path, root: Path) -> None:
     if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         # Check change time by restoring the recorded modification time.
         os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    miss(build())
+    miss_after_mutation()
     program("onE")
     hit(build())
 
@@ -145,17 +158,17 @@ def exercise(compiler: Path, root: Path) -> None:
 
     extra = leaf / "extra.kova"
     extra.write_text("package leaf\npub fn extra() -> i64 { return 1 }\n", encoding="utf-8")
-    miss(build())
+    miss_after_mutation()
     hit(build())
     extra.unlink()
-    miss(build())
+    miss_after_mutation()
     hit(build())
 
     (workspace / "kova.lock").write_text("# added lockfile\n", encoding="utf-8")
-    miss(build())
+    miss_after_mutation()
     hit(build())
     manifest.write_text(MANIFEST.replace("0.1.0", "0.1.1"), encoding="utf-8")
-    miss(build())
+    miss_after_mutation()
     hit(build())
 
     miss(build(changes={"KEEL_NO_CACHE": "1"}))
@@ -180,13 +193,15 @@ def exercise(compiler: Path, root: Path) -> None:
         "wall_ns": timing["total_wall_us"] * 1000,
     }, timing
 
+    # Refresh the original memo if the other timing invocation changed the output stamp.
+    build()
     hit(build())
     executable = output.read_bytes()
     stat = output.stat()
     output.write_bytes(bytes([executable[0] ^ 1]) + executable[1:])
     if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         os.utime(output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    miss(build())
+    miss_after_mutation()
     program("onE")
     hit(build())
 
@@ -196,17 +211,19 @@ def exercise(compiler: Path, root: Path) -> None:
              if blob.stat().st_size == len(executable) and blob.read_bytes() == executable]
     assert blobs, "linked executable was not published to the CAS"
     for blob in blobs:
+        blob.chmod(0o600)
         blob.write_bytes(b"corrupt")
     output.unlink()
-    miss(build())
+    miss_after_mutation()
     program("onE")
     hit(build())
 
     bundles = list(cache.glob("cas/std-kbm3-*.kbm3"))
     assert bundles, "stdlib input bundle was not created"
     for bundle in bundles:
+        bundle.chmod(0o600)
         bundle.write_bytes(b"corrupt")
-    miss(build())
+    miss_after_mutation()
     hit(build())
 
     # Exercise a native dependency reported by the linker on hosts with cc.
@@ -218,7 +235,7 @@ def exercise(compiler: Path, root: Path) -> None:
         checked_run([cc, "-c", native, "-o", native_object])
         (sources / "main.kova").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
-            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            '@io\npub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
         )
         # One linker argument per option, as in the regular driver.
@@ -238,7 +255,7 @@ def exercise(compiler: Path, root: Path) -> None:
         library = root / "marker.lib"
         (sources / "main.kova").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
-            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            '@io\npub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
         )
 

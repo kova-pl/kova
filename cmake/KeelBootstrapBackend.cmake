@@ -40,6 +40,14 @@ function(keel_read_bootstrap_backend rsp inputs error)
                 (entry_lower MATCHES "\\.(a|lib|o|obj|so(\\.[0-9]+)*|dylib|tbd|dll)$" AND
                  NOT (CMAKE_HOST_WIN32 AND entry_lower MATCHES "\\.lib$"))))
                 list(APPEND paths "${path}")
+                # lil_find_native_runtime_libs adds the split Kova runtime
+                # beside libkeel_rt.a when self-linking from a build tree.
+                if(entry_lower MATCHES "(^|/)libkeel_rt[.]a$")
+                    get_filename_component(runtime_dir "${path}" DIRECTORY)
+                    if(EXISTS "${runtime_dir}/libkova_rt_core.a")
+                        list(APPEND paths "${runtime_dir}/libkova_rt_core.a")
+                    endif()
+                endif()
             endif()
         endif()
     endforeach()

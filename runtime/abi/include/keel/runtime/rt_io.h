@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -51,6 +52,9 @@ typedef enum {
 /* Only runtime-allocated buffers can be submitted. A data borrow ends at
  * submission or free. The state accessor is intended for diagnostics. */
 keel_iobuf_t* keel_iobuf_alloc(size_t size);
+/* The caller keeps the arena handle live during allocation. The buffer's
+ * pin keeps storage live through user ownership and kernel completion. */
+keel_iobuf_t* keel_iobuf_alloc_arena(keel_chunk_mgr_t* arena, size_t size);
 bool keel_iobuf_free(keel_iobuf_t* buf);
 void* keel_iobuf_data(keel_iobuf_t* buf);
 size_t keel_iobuf_size(const keel_iobuf_t* buf);
@@ -179,6 +183,15 @@ keel_io_err_t keel_offload_pool_run(keel_offload_pool_t* pool, keel_blocking_fn_
 /* Virtual threads park for admission and completion on the process-wide
  * pool. Raw threads and callers without an available pool run inline. */
 int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg);
+
+
+/* W-Time (KOV-1318-ext / KOV-1323-ext): Tiered OS PAL non-zero minimum 1-tick timeout clamping. */
+int keel_pal_clamp_legacy_ms(uint64_t ns);
+void keel_pal_clamp_timespec_ns(uint64_t ns, int64_t* out_sec, int64_t* out_nsec);
+#if defined(__linux__)
+struct epoll_event;
+int keel_pal_epoll_wait_tiered(int epfd, struct epoll_event* events, int maxevents, uint64_t ns);
+#endif
 
 #ifdef __cplusplus
 }

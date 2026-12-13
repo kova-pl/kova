@@ -24,6 +24,13 @@ impl HashKey for CollisionKey {
     pub fn equal(self, other: CollisionKey) -> bool { return self.value == other.value }
 }
 
+fn fixture_body(text: String) -> Bytes {
+    return Bytes.from_str(text) catch {
+        assert_msg(false, "allocate test body")
+        fixture_body("")
+    }
+}
+
 fn require(ok: bool, message: String) -> void {
     if !ok {
         println(message)
@@ -166,8 +173,12 @@ fn test_udp_and_dns() -> Result[void, NetErr] {
     defer sender.close()
     let receiver = try UdpSocket.bind("::1", 0)
     defer receiver.close()
-    assert_eq(try sender.send_to("::1", receiver.local_port(), "UDP"), 3)
-    require(receiver.recv_from(8) == "UDP", "UDP payload")
+    let bytes = fixture_body("UDP")
+    defer bytes.destroy()
+    assert_eq(try sender.send_to("::1", receiver.local_port(), bytes), 3)
+    let received = try receiver.recv_from(8)
+    defer received.destroy()
+    require(received.eq(bytes), "UDP payload")
     return Ok(void)
 }
 
@@ -179,16 +190,10 @@ fn reply_http(server: HttpServer, expected_host: String) -> Result[void, HttpErr
     return conn.respond(HttpResponse.ok(request.path), false)
 }
 
-fn connect_http(host: String, port: i64) -> Result[HttpClientConn, HttpErr] {
-    let arena = ArenaMgr.create(4096)
-    defer arena.destroy()
-    return with (mem: arena) { HttpClientConn.connect(host + "", port) }
-}
-
 fn test_http(bind_host: String, connect_host: String, authority_host: String) -> Result[void, HttpErr] {
     let mut server = try HttpServer.bind(bind_host, 0)
     defer server.close()
-    let client = try connect_http(connect_host, server.port())
+    let client = try HttpClientConn.connect(connect_host, server.port())
     defer client.close()
     let expected_host = authority_host + ":" + fmt_i64(server.port())
     let manager = TaskMgr.isolated(1, 2)
@@ -199,8 +204,8 @@ fn test_http(bind_host: String, connect_host: String, authority_host: String) ->
         reply_http(server, expected_host) catch { require(false, "HTTP server exchange") }
     }) catch { require(false, "spawn HTTP server") }
     let response = try client.get("/public")
-    require(response.status == 200 && response.body == "/public", "HTTP client response")
-    assert_eq(scope.join(), 0)
+    require(response.status == 200 && (response.body_text() catch { "" }) == "/public", "HTTP client response")
+    assert(scope.join().is_ok())
     return Ok(void)
 }
 
@@ -294,7 +299,7 @@ fn test_tls() -> void {
         Ok(_) => {},
         Err(_) => { require(false, "TLS client exchange") },
     }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     println("TLS handshake and binary exchange passed")
 }
 

@@ -1,0 +1,156 @@
+#include "carrier_heartbeat.h"
+#include "keel/runtime/rt_internal.h"
+
+/* A native carrier or reactor owns this slot for its entire thread lifetime. */
+static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
+#if defined(__linux__)
+#include "flight_recorder.h"
+static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t* shared_heartbeat;
+static KEEL_THREAD_LOCAL keel_flight_carrier_state_t* shared_heartbeat_state;
+static KEEL_THREAD_LOCAL unsigned heartbeat_users;
+#endif
+
+keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
+#if defined(__linux__)
+    if (shared_heartbeat) return shared_heartbeat;
+#endif
+    return &carrier_heartbeat;
+}
+
+void keel_heartbeat_attach(void) {
+#if defined(__linux__)
+    if (heartbeat_users++ == 0)
+        shared_heartbeat = keel_obs_flight_attach(&shared_heartbeat_state);
+#endif
+}
+
+void keel_heartbeat_detach(void) {
+#if defined(__linux__)
+    if (--heartbeat_users == 0 && shared_heartbeat_state) {
+        keel_obs_flight_detach(shared_heartbeat_state);
+        shared_heartbeat_state = NULL;
+        shared_heartbeat = NULL;
+    }
+#endif
+}
+
+static void heartbeat_begin(void) {
+#if defined(__linux__)
+    if (shared_heartbeat_state) {
+        _Atomic uint64_t* seq = &shared_heartbeat_state->sequence;
+        atomic_store_explicit(seq, atomic_load_explicit(seq, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+    }
+#endif
+}
+
+static void heartbeat_end(void) {
+#if defined(__linux__)
+    if (shared_heartbeat_state) {
+        _Atomic uint64_t* seq = &shared_heartbeat_state->sequence;
+        atomic_store_explicit(seq, atomic_load_explicit(seq, memory_order_relaxed) + 1,
+                              memory_order_release);
+    }
+#endif
+}
+
+static void heartbeat_store_sites(keel_carrier_heartbeat_128b_t* slot, uint32_t site,
+                                  const uint32_t* sites) {
+    atomic_store_explicit(&slot->last_site_id, site, memory_order_relaxed);
+    for (unsigned i = 0; i < 4; ++i)
+        atomic_store_explicit(&slot->async_sites[i], sites ? sites[i] : 0, memory_order_relaxed);
+}
+
+void keel_heartbeat_sites(uint32_t site, const uint32_t* sites) {
+    heartbeat_begin();
+    heartbeat_store_sites(keel_carrier_hb128_current(), site, sites);
+    heartbeat_end();
+}
+
+keel_heartbeat_snapshot_t keel_heartbeat_enter(uint64_t now, uint32_t site, const uint32_t* sites) {
+    keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
+    keel_heartbeat_snapshot_t previous = keel_heartbeat_load(slot);
+    heartbeat_begin();
+    heartbeat_store_sites(slot, site, sites);
+    atomic_store_explicit(&slot->in_systemstack, 0, memory_order_relaxed);
+    atomic_store_explicit(&slot->active_state, 1u, memory_order_relaxed);
+    atomic_store_explicit(&slot->running_since_mono_ns, now, memory_order_release);
+    heartbeat_end();
+    return previous;
+}
+
+void keel_heartbeat_leave(keel_heartbeat_snapshot_t previous) {
+    keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
+    heartbeat_begin();
+    if (previous.active)
+        heartbeat_store_sites(slot, previous.site, previous.sites);
+    atomic_store_explicit(&slot->in_systemstack, previous.systemstack, memory_order_relaxed);
+    atomic_store_explicit(&slot->active_state, previous.active, memory_order_relaxed);
+    atomic_store_explicit(&slot->running_since_mono_ns, previous.since, memory_order_release);
+    heartbeat_end();
+}
+
+uint32_t keel_heartbeat_systemstack(uint32_t entering) {
+    keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
+    uint32_t previous = atomic_load_explicit(&slot->in_systemstack, memory_order_relaxed);
+    heartbeat_begin();
+    atomic_store_explicit(&slot->in_systemstack, entering, memory_order_relaxed);
+    heartbeat_end();
+    return previous;
+}
+
+/* ============================================================================
+ * KOV-1315 (S1-2): Unified Heartbeat Slot, 4-Slot Scalar Async Site Flattening
+ * & Signal-Free Watchdog Classifier (zero cross-process frame_head dereference)
+ * ============================================================================ */
+/* R-Spin (KOV-1315-ext): 128B-isolated single-writer CarrierHeartbeatSlot operations.
+ * Strictly avoids `atomic_fetch_add` (`lock xaddq`) and 64B adjacent-line false sharing. */
+#define KEEL_WD_STATE_RUNNING 1
+#define KEEL_WD_STATE_HIGH_EMPTY_SPIN 6
+#define KEEL_WD_STATE_CARRIER_LOAD_SKEW 7
+
+void keel_carrier_hb128_record_task_polled(keel_carrier_heartbeat_128b_t* slot) {
+    uint64_t cur = atomic_load_explicit(&slot->tasks_polled_total, memory_order_relaxed);
+    atomic_store_explicit(&slot->tasks_polled_total, cur + 1u, memory_order_relaxed);
+}
+
+void keel_carrier_hb128_record_io_poll(keel_carrier_heartbeat_128b_t* slot,
+                                       int is_zero_timeout,
+                                       int is_empty_wake) {
+    if (is_zero_timeout) {
+        uint64_t z = atomic_load_explicit(&slot->io_poll_zero_timeout_total, memory_order_relaxed);
+        atomic_store_explicit(&slot->io_poll_zero_timeout_total, z + 1u, memory_order_relaxed);
+    }
+    if (is_empty_wake) {
+        uint64_t e = atomic_load_explicit(&slot->io_poll_empty_wake_total, memory_order_relaxed);
+        atomic_store_explicit(&slot->io_poll_empty_wake_total, e + 1u, memory_order_relaxed);
+    }
+}
+
+int32_t keel_carrier_hb128_record_poll(keel_carrier_heartbeat_128b_t* slot,
+                                       uint64_t tasks_delta,
+                                       uint64_t zero_timeout_delta,
+                                       uint64_t empty_wake_delta,
+                                       uint64_t peer_median_tasks_delta,
+                                       uint32_t active_carriers) {
+    if (slot) {
+        uint64_t t = atomic_load_explicit(&slot->tasks_polled_total, memory_order_relaxed);
+        atomic_store_explicit(&slot->tasks_polled_total, t + tasks_delta, memory_order_relaxed);
+        uint64_t z = atomic_load_explicit(&slot->io_poll_zero_timeout_total, memory_order_relaxed);
+        atomic_store_explicit(&slot->io_poll_zero_timeout_total, z + zero_timeout_delta, memory_order_relaxed);
+        uint64_t e = atomic_load_explicit(&slot->io_poll_empty_wake_total, memory_order_relaxed);
+        atomic_store_explicit(&slot->io_poll_empty_wake_total, e + empty_wake_delta, memory_order_relaxed);
+    }
+    uint64_t empty_polls = zero_timeout_delta + empty_wake_delta;
+    if (empty_polls >= 64u && (tasks_delta == 0u || empty_polls >= tasks_delta * 16u)) {
+        return KEEL_WD_STATE_HIGH_EMPTY_SPIN;
+    }
+    if (active_carriers >= 2u && tasks_delta >= 256u) {
+        uint64_t base = peer_median_tasks_delta > 0u ? peer_median_tasks_delta : 1u;
+        if (tasks_delta >= base * 4u) {
+            return KEEL_WD_STATE_CARRIER_LOAD_SKEW;
+        }
+    }
+    return KEEL_WD_STATE_RUNNING;
+}

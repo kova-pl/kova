@@ -1,0 +1,121 @@
+package rt.os.capture
+
+import rt.mem.allocation.{calloc, free}
+import rt.mem.arena_layout.{at, store}
+import rt.os.process.{Output, Stream, destroy_output, memcpy, run_at}
+
+extern "C" fn memchr(address: usize, byte: i32, length: usize) -> usize
+extern "C" fn keel_bytes_data(buffer: i64) -> usize
+extern "C" fn keel_bytes_capacity(buffer: i64) -> i64
+extern "C" fn keel_bytes_commit(buffer: i64, length: i64)
+pub extern "C" fn keel_cancel_current() -> usize
+
+@repr(.c)
+struct Capture {
+    argc: usize,
+    argv: usize,
+    output: Output,
+}
+
+fn word_size() -> usize { return sizeof[usize]() as usize }
+
+fn slot(capture: *mut Capture, index: usize) -> usize {
+    return unsafe { (*capture).argv + index * word_size() }
+}
+
+fn output(capture: *mut Capture) -> usize {
+    return unsafe { builtin.addr(capture) + 2 * word_size() }
+}
+
+pub fn create(argc: i64) -> i64 {
+    if argc <= 0 || argc as u64 >= ((0 as usize).wrapping_sub(1) / word_size()) as u64 { return 0 }
+    unsafe {
+        let handle = calloc(1, sizeof[Capture]() as usize)
+        if handle == 0 { return 0 }
+        let argv = calloc(argc as usize + 1, word_size())
+        if argv == 0 {
+            free(handle)
+            return 0
+        }
+        store[usize](handle, argc as usize)
+        store[usize](handle + word_size(), argv)
+        return handle as i64
+    }
+}
+
+pub fn set_arg(handle: i64, index: i64, arg: usize, length: i64) -> i32 {
+    if handle == 0 || index < 0 || arg == 0 || length < 0 ||
+        length as u64 >= (0 as usize).wrapping_sub(1) as u64 { return -2 }
+    let capture = at[Capture](handle as usize)
+    let size = length as usize
+    unsafe {
+        if index as u64 >= (*capture).argc as u64 || memchr(arg, 0, size) != 0 { return -2 }
+        let copy = calloc(size + 1, 1)
+        if copy == 0 { return -1 }
+        let _ = memcpy(copy, arg, size)
+        let entry = slot(capture, index as usize)
+        free(*at[usize](entry))
+        store[usize](entry, copy)
+        return 0
+    }
+}
+
+pub fn run(handle: i64, limit: i64, timeout: i64) -> i32 {
+    if handle == 0 || limit < 0 || timeout < 0 ||
+        limit as u64 > (0 as usize).wrapping_sub(1) as u64 { return -2 }
+    let capture = at[Capture](handle as usize)
+    unsafe {
+        let mut index: usize = 0
+        while index < (*capture).argc {
+            if *at[usize](slot(capture, index)) == 0 { return -2 }
+            index += 1
+        }
+        let result = output(capture)
+        destroy_output(result)
+        return run_at((*capture).argv, 0, limit as usize, timeout as u64, keel_cancel_current(), result)
+    }
+}
+
+fn stream(handle: i64, index: i32) -> Stream {
+    let result = at[Output](output(at[Capture](handle as usize)))
+    return unsafe { if index == 0 { (*result).stdout_bytes } else { (*result).stderr_bytes } }
+}
+
+pub fn length(handle: i64, index: i32) -> i64 { return stream(handle, index).len as i64 }
+
+pub fn copy(handle: i64, index: i32, buffer: i64) -> i64 {
+    let bytes = stream(handle, index)
+    unsafe {
+        if keel_bytes_capacity(buffer) as u64 < bytes.len as u64 { return -2 }
+        if bytes.len != 0 { let _ = memcpy(keel_bytes_data(buffer), bytes.data, bytes.len) }
+        keel_bytes_commit(buffer, bytes.len as i64)
+    }
+    return bytes.len as i64
+}
+
+pub fn exit_code(handle: i64) -> i64 {
+    return unsafe { (*at[Capture](handle as usize)).output.exit_code }
+}
+
+pub fn signal_number(handle: i64) -> i32 {
+    return unsafe { (*at[Capture](handle as usize)).output.signal_num }
+}
+
+pub fn timed_out(handle: i64) -> i32 {
+    return unsafe { if (*at[Capture](handle as usize)).output.timed_out { 1 } else { 0 } }
+}
+
+pub fn destroy(handle: i64) {
+    if handle == 0 { return }
+    let capture = at[Capture](handle as usize)
+    unsafe {
+        let mut index: usize = 0
+        while index < (*capture).argc {
+            free(*at[usize](slot(capture, index)))
+            index += 1
+        }
+        free((*capture).argv)
+        destroy_output(output(capture))
+        free(handle as usize)
+    }
+}

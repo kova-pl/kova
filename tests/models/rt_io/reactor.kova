@@ -1,0 +1,354 @@
+//! Layer-1 `rt.io.reactor` cross-platform event-loop turn driver, poll timeout derivation,
+//! generational readiness batch ingestion, and `rt.sched` Chase-Lev + two-phase worker
+//! wakeup closed loop (KOV-743).
+//!
+//! Strictly pure-Kovar `@no_alloc @no_suspend` with zero imports from `std.*` or `stage1.*`.
+
+package tests.models.rt_io.reactor
+
+import tests.models.rt_coro.{TrampolineItem, TrampolinePath, trampoline_path_code}
+import tests.models.rt_io.token_table.{
+    IoDispatchReadyOutcome, IoTokenTable8, dispatch_kernel_ready_token,
+}
+import tests.models.rt_sched.chase_lev.{ChaseLevDeque8, DequeOpOutcome, deque_len, deque_push_bottom}
+import tests.models.rt_sched.timer_wheel.{TimerWheel4, wheel_advance_with_budget}
+import tests.models.rt_sched.worker.{WorkerParkOutcome, WorkerParkState, producer_publish_work_and_notify}
+import rt.io.reactor.{reactor_wakeup_sentinel_token}
+
+@repr(.c)
+pub struct ReactorReadyEvent {
+    pub token: u64,
+    pub ready_mask: u32,
+    pub active: u8,
+    pub reserved_u8: u8,
+    pub reserved_u16: u16,
+}
+
+@repr(.c)
+pub struct ReactorReadyBatch4 {
+    pub ev0: ReactorReadyEvent,
+    pub ev1: ReactorReadyEvent,
+    pub ev2: ReactorReadyEvent,
+    pub ev3: ReactorReadyEvent,
+    pub count: u32,
+    pub reserved_pad: u32,
+}
+
+@repr(.c)
+pub struct ReactorTurnOutcome {
+    pub token_table: IoTokenTable8,
+    pub timer_wheel: TimerWheel4,
+    pub local_deque: ChaseLevDeque8,
+    pub peer_worker: WorkerParkState,
+    pub direct_trampoline: TrampolineItem,
+    pub total_woken_tasks: u32,
+    pub stale_events_dropped: u32,
+    pub should_wake_peer_os: bool,
+    pub reserved_pad0: u8,
+    pub reserved_pad1: u16,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn empty_ready_event() -> ReactorReadyEvent {
+    return ReactorReadyEvent {
+        token: builtin.lossy_to[u64](0),
+        ready_mask: builtin.lossy_to[u32](0),
+        active: builtin.lossy_to[u8](0),
+        reserved_u8: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_ready_event(token: u64, ready_mask: u32) -> ReactorReadyEvent {
+    return ReactorReadyEvent {
+        token: token,
+        ready_mask: ready_mask,
+        active: builtin.lossy_to[u8](1),
+        reserved_u8: builtin.lossy_to[u8](0),
+        reserved_u16: builtin.lossy_to[u16](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_ready_batch_4(
+    ev0: ReactorReadyEvent,
+    ev1: ReactorReadyEvent,
+    ev2: ReactorReadyEvent,
+    ev3: ReactorReadyEvent,
+    count: u32,
+) -> ReactorReadyBatch4 {
+    let clamped = if count > (builtin.lossy_to[u32](4)) { builtin.lossy_to[u32](4) } else { count }
+    return ReactorReadyBatch4 {
+        ev0: ev0,
+        ev1: ev1,
+        ev2: ev2,
+        ev3: ev3,
+        count: clamped,
+        reserved_pad: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn deque_has_runnable(d: ChaseLevDeque8) -> bool {
+    return d.bottom.value > d.top.value
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn min_active_deadline_delta_ms(wheel: TimerWheel4, max_idle_ms: i32) -> i32 {
+    if wheel.active_count == (builtin.lossy_to[u32](0)) {
+        return max_idle_ms
+    }
+    let mut best_delta: u64 = builtin.bitcast[u64](-1)
+    if wheel.e0.active != (builtin.lossy_to[u8](0)) {
+        let d0 = if wheel.e0.deadline_tick > wheel.current_tick {
+            wheel.e0.deadline_tick - wheel.current_tick
+        } else {
+            builtin.lossy_to[u64](0)
+        }
+        if d0 < best_delta {
+            best_delta = d0
+        }
+    }
+    if wheel.e1.active != (builtin.lossy_to[u8](0)) {
+        let d1 = if wheel.e1.deadline_tick > wheel.current_tick {
+            wheel.e1.deadline_tick - wheel.current_tick
+        } else {
+            builtin.lossy_to[u64](0)
+        }
+        if d1 < best_delta {
+            best_delta = d1
+        }
+    }
+    if wheel.e2.active != (builtin.lossy_to[u8](0)) {
+        let d2 = if wheel.e2.deadline_tick > wheel.current_tick {
+            wheel.e2.deadline_tick - wheel.current_tick
+        } else {
+            builtin.lossy_to[u64](0)
+        }
+        if d2 < best_delta {
+            best_delta = d2
+        }
+    }
+    if wheel.e3.active != (builtin.lossy_to[u8](0)) {
+        let d3 = if wheel.e3.deadline_tick > wheel.current_tick {
+            wheel.e3.deadline_tick - wheel.current_tick
+        } else {
+            builtin.lossy_to[u64](0)
+        }
+        if d3 < best_delta {
+            best_delta = d3
+        }
+    }
+    if best_delta == (builtin.lossy_to[u64](0)) {
+        return builtin.lossy_to[i32](0)
+    }
+    let cap_u64 = if max_idle_ms > (builtin.lossy_to[i32](0)) { builtin.lossy_to[u64](max_idle_ms) } else { builtin.lossy_to[u64](0) }
+    if best_delta > cap_u64 {
+        return max_idle_ms
+    }
+    return builtin.truncate[i32](best_delta)
+}
+
+// Derives exact kernel `epoll_pwait` / `kevent64` / `GetQueuedCompletionStatusEx` timeout:
+//   - Returns `0` immediately whenever local `ChaseLevDeque8` already holds runnable work.
+//   - Otherwise clamps to the earliest armed timer deadline in `TimerWheel4` or `max_idle_ms`.
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_reactor_poll_timeout_ms(
+    local_deque: ChaseLevDeque8,
+    timer_wheel: TimerWheel4,
+    max_idle_ms: i32,
+) -> i32 {
+    if deque_has_runnable(local_deque) {
+        return builtin.lossy_to[i32](0)
+    }
+    return min_active_deadline_delta_ms(timer_wheel, max_idle_ms)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn get_batch_event(batch: ReactorReadyBatch4, idx: u32) -> ReactorReadyEvent {
+    return match idx {
+        0 => batch.ev0,
+        1 => batch.ev1,
+        2 => batch.ev2,
+        _ => batch.ev3,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn route_woken_task(
+    task_id: u64,
+    task_epoch: u64,
+    first_direct_id: u64,
+    deque: ChaseLevDeque8,
+) -> DequeOpOutcome {
+    if task_id == (builtin.lossy_to[u64](0)) || task_id == first_direct_id {
+        return DequeOpOutcome {
+            deque: deque,
+            task_id: task_epoch,
+            status_code: builtin.lossy_to[u8](0),
+        }
+    }
+    return deque_push_bottom(deque, task_id)
+}
+
+// Ingests up to 4 kernel readiness notifications + advances `TimerWheel4` to `now_tick`:
+//   - Validates generational tokens via `dispatch_kernel_ready_token` (dropping ABA-stale events).
+//   - Assigns the first woken task to `direct_trampoline` ($O(1)$ symmetric coroutine resume)
+//     and pushes remaining woken tasks into `local_deque` (`ChaseLevDeque8`).
+//   - Notifies `peer_worker` (`producer_publish_work_and_notify`) whenever >1 runnable tasks
+//     become available so idle workers steal immediately without lost wakeups!
+@pure
+@no_alloc
+@no_suspend
+pub fn reactor_ingest_ready_batch(
+    token_table: IoTokenTable8,
+    timer_wheel: TimerWheel4,
+    local_deque: ChaseLevDeque8,
+    peer_worker: WorkerParkState,
+    batch: ReactorReadyBatch4,
+    now_tick: u64,
+) -> ReactorTurnOutcome {
+    let mut tbl = token_table
+    let mut deq = local_deque
+    let mut direct_id: u64 = builtin.lossy_to[u64](0)
+    let mut direct_epoch: u64 = builtin.lossy_to[u64](0)
+    let mut woken_total: u32 = builtin.lossy_to[u32](0)
+    let mut stale_count: u32 = builtin.lossy_to[u32](0)
+
+    let mut idx: u32 = builtin.lossy_to[u32](0)
+    while idx < batch.count {
+        let ev = get_batch_event(batch, idx)
+        if ev.active != (builtin.lossy_to[u8](0)) {
+            let disp: IoDispatchReadyOutcome = dispatch_kernel_ready_token(
+                tbl,
+                ev.token,
+                ev.ready_mask,
+            )
+            tbl = disp.table
+            if disp.stale_dropped {
+                stale_count = stale_count + (builtin.lossy_to[u32](1))
+            }
+            if disp.woken_read_task_id != (builtin.lossy_to[u64](0)) {
+                woken_total = woken_total + (builtin.lossy_to[u32](1))
+                if direct_id == (builtin.lossy_to[u64](0)) {
+                    direct_id = disp.woken_read_task_id
+                    direct_epoch = disp.woken_read_epoch
+                } else {
+                    let pushed = route_woken_task(
+                        disp.woken_read_task_id,
+                        disp.woken_read_epoch,
+                        direct_id,
+                        deq,
+                    )
+                    deq = pushed.deque
+                }
+            }
+            if disp.woken_write_task_id != (builtin.lossy_to[u64](0)) &&
+            disp.woken_write_task_id != disp.woken_read_task_id {
+                woken_total = woken_total + (builtin.lossy_to[u32](1))
+                if direct_id == (builtin.lossy_to[u64](0)) {
+                    direct_id = disp.woken_write_task_id
+                    direct_epoch = disp.woken_write_epoch
+                } else {
+                    let pushed = route_woken_task(
+                        disp.woken_write_task_id,
+                        disp.woken_write_epoch,
+                        direct_id,
+                        deq,
+                    )
+                    deq = pushed.deque
+                }
+            }
+        }
+        idx = idx + (builtin.lossy_to[u32](1))
+    }
+
+    let queued = deque_len(deq)
+    let free_slots = if queued < 8 { 8 - queued } else { 0 }
+    let direct_slot = if direct_id == 0 { builtin.lossy_to[u64](1) } else { builtin.lossy_to[u64](0) }
+    let timer_adv = wheel_advance_with_budget(timer_wheel, now_tick, builtin.lossy_to[u32](free_slots + direct_slot))
+    idx = 0
+    while idx < timer_adv.expired_count {
+        let task_id = timer_adv.expired_task_ids[builtin.to[i64](idx)]
+        let mut duplicate = false
+        let mut prior: u32 = 0
+        while prior < idx {
+            if timer_adv.expired_task_ids[builtin.to[i64](prior)] == task_id {
+                duplicate = true
+            }
+            prior = prior + 1
+        }
+        if task_id != 0 && !duplicate {
+            woken_total = woken_total + (builtin.lossy_to[u32](1))
+            if direct_id == (builtin.lossy_to[u64](0)) {
+                direct_id = task_id
+                direct_epoch = builtin.lossy_to[u64](1)
+            } else {
+                deq = deque_push_bottom(deq, task_id).deque
+            }
+        }
+        idx = idx + 1
+    }
+
+    let mut next_peer = peer_worker
+    let mut wake_peer_os = false
+    if woken_total > (builtin.lossy_to[u32](1)) || deque_has_runnable(deq) {
+        let peer_out: WorkerParkOutcome = producer_publish_work_and_notify(next_peer)
+        next_peer = peer_out.state
+        wake_peer_os = peer_out.should_issue_os_wake
+    }
+
+    let tramp = if direct_id == (builtin.lossy_to[u64](0)) {
+        TrampolineItem {
+            task_id: builtin.lossy_to[u64](0),
+            task_epoch: builtin.lossy_to[u64](0),
+            next_chain_depth: builtin.lossy_to[u32](0),
+            path_code: trampoline_path_code(TrampolinePath.None),
+            active: builtin.lossy_to[u8](0),
+            reserved_u16: builtin.lossy_to[u16](0),
+        }
+    } else {
+        TrampolineItem {
+            task_id: direct_id,
+            task_epoch: direct_epoch,
+            next_chain_depth: if woken_total > (builtin.lossy_to[u32](0)) {
+                woken_total - (builtin.lossy_to[u32](1))
+            } else {
+                builtin.lossy_to[u32](0)
+            },
+            path_code: trampoline_path_code(TrampolinePath.Resume),
+            active: builtin.lossy_to[u8](1),
+            reserved_u16: builtin.lossy_to[u16](0),
+        }
+    }
+
+    return ReactorTurnOutcome {
+        token_table: tbl,
+        timer_wheel: timer_adv.wheel,
+        local_deque: deq,
+        peer_worker: next_peer,
+        direct_trampoline: tramp,
+        total_woken_tasks: woken_total,
+        stale_events_dropped: stale_count,
+        should_wake_peer_os: wake_peer_os,
+        reserved_pad0: builtin.lossy_to[u8](0),
+        reserved_pad1: builtin.lossy_to[u16](0),
+    }
+}

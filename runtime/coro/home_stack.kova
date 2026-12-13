@@ -1,0 +1,87 @@
+package rt.coro.home_stack
+
+@repr(.c)
+struct HomeStack {
+    stack: usize,
+    busy: usize,
+    frozen_count: usize,
+}
+
+extern "C" fn keel_exec_bind_shared(rec: usize, stack: usize, home: usize, worker_home: bool)
+extern "C" fn keel_exec_is_frozen(rec: usize) -> bool
+extern "C" fn keel_exec_on_shared_stack(rec: usize) -> bool
+extern "C" fn keel_exec_home(rec: usize) -> usize
+extern "C" fn keel_exec_promote(rec: usize)
+extern "C" fn keel_exec_thaw(rec: usize, stack: usize) -> bool
+extern "C" fn keel_stack_acquire(pool: usize) -> usize
+extern "C" fn keel_stack_pool_note_pin_promotion(pool: usize)
+
+const RUN: i32 = 0
+const WAIT: i32 = 1
+const RETRY: i32 = 2
+
+@export("kova_home_stack_enabled")
+fn home_stack_enabled() -> bool { return true }
+
+// Phase ownership stays on the home worker. A nonterminal return can leave
+// the VA range in use by an offload, even when the owner is not runnable.
+@export("kova_home_stack_prepare")
+fn home_stack_prepare(state: *mut HomeStack, rec: usize, pool: usize, home: usize, worker_home: bool) -> i32 {
+    unsafe {
+        let mut current = *state
+        let first = keel_exec_home(rec) == 0
+        let frozen = keel_exec_is_frozen(rec)
+        if first || frozen {
+            if current.busy != 0 { return WAIT }
+            if current.stack == 0 {
+                current.stack = keel_stack_acquire(pool)
+                if current.stack == 0 { return RETRY }
+            }
+            if first {
+                keel_exec_bind_shared(rec, current.stack, home, worker_home)
+            } else {
+                if !keel_exec_thaw(rec, current.stack) {
+                    *state = current
+                    return WAIT
+                }
+                if current.frozen_count != 0 { current.frozen_count -= 1 }
+            }
+        }
+        if keel_exec_on_shared_stack(rec) {
+            if current.busy != 0 && current.busy != rec { return WAIT }
+            current.busy = rec
+        }
+        *state = current
+        return RUN
+    }
+}
+
+// Returns true when the dispatcher should wake tasks blocked on this stack.
+@export("kova_home_stack_return")
+fn home_stack_return(state: *mut HomeStack, rec: usize, pool: usize, was_shared: bool) -> bool {
+    unsafe {
+        let mut current = *state
+        if was_shared && keel_exec_is_frozen(rec) { current.frozen_count += 1 }
+        if !keel_exec_on_shared_stack(rec) {
+            if was_shared { current.busy = 0 }
+            *state = current
+            return was_shared
+        }
+        if current.frozen_count != 0 {
+            // Frozen siblings still hold addresses into this range.
+            current.busy = rec
+            *state = current
+            return false
+        }
+        // Promotion keeps the current VA range with the task. This also
+        // covers a failed freeze copy and preserves outstanding I/O pins.
+        keel_exec_promote(rec)
+        current.busy = 0
+        if current.stack != 0 {
+            current.stack = keel_stack_acquire(pool)
+            if current.stack != 0 { keel_stack_pool_note_pin_promotion(pool) }
+        }
+        *state = current
+        return true
+    }
+}

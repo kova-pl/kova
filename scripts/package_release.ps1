@@ -55,7 +55,7 @@ try {
     }
 
     # The compiler's relocatable runtime lookup uses these names on every platform.
-    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub', 'kova_rt_core')) {
+    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"
@@ -64,15 +64,17 @@ try {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }
-    foreach ($pattern in @('libkeel_rt_*_wasm*.a', 'libkova_rt_*_wasm*.a')) {
-        foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter $pattern -File) {
-            Copy-Item -LiteralPath $wasmArchive.FullName -Destination $lib
-        }
+    $coreArchive = Join-Path $build 'libkova_rt_core.a'
+    if (Test-Path -LiteralPath $coreArchive -PathType Leaf) {
+        & python (Join-Path $root 'scripts/package_sdk_runtime.py') $build (Join-Path $lib 'libkeel_rt.a') $coreArchive
+        if ($LASTEXITCODE -ne 0) { throw "Failed to combine native runtime archives ($LASTEXITCODE)." }
     }
-    foreach ($wasiName in @('libkeel_rt_wasip2.a', 'libkova_rt_wasip2.a')) {
-        $wasiArchive = Join-Path $build $wasiName
-        if (Test-Path -LiteralPath $wasiArchive -PathType Leaf) {
-            Copy-Item -LiteralPath $wasiArchive -Destination $lib
+    foreach ($pattern in @('libkeel_rt_*_wasm*.a', 'libkova_rt_*_wasm*.a', 'libkeel_rt_wasip2.a', 'libkova_rt_wasip2.a')) {
+        foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter $pattern -File) {
+            $arch = if ($wasmArchive.Name -like '*_wasm64*.a') { 'wasm64' } else { 'wasm32' }
+            $wasmLib = Join-Path $lib $arch
+            New-Item -ItemType Directory -Force -Path $wasmLib | Out-Null
+            Copy-Item -LiteralPath $wasmArchive.FullName -Destination $wasmLib
         }
     }
     $builtSysroot = Join-Path $build 'sysroot'
@@ -83,12 +85,22 @@ try {
         & python (Join-Path $root 'scripts/build_sysroot_stubs.py') --output-dir (Join-Path $lib 'sysroot') --target windows-x86_64
         if ($LASTEXITCODE -ne 0) { throw "Failed to populate Windows sysroot stubs ($LASTEXITCODE)." }
     }
-    foreach ($asset in @('std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
+    foreach ($asset in @('core', 'std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
         }
     }
+    # Keep the same runtime source surface as the CMake SDK install.
+    $runtimeSources = Get-ChildItem -LiteralPath (Join-Path $root 'runtime') -Recurse -File |
+        Where-Object { $_.Extension -in @('.kova', '.def') }
+    foreach ($source in $runtimeSources) {
+        $relative = $source.FullName.Substring($root.Length + 1)
+        $destination = Join-Path $package $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath $source.FullName -Destination $destination
+    }
+    Copy-Item -LiteralPath (Join-Path $build 'index') -Destination (Join-Path $package 'index') -Recurse
     $include = Join-Path $package 'include'
     New-Item -ItemType Directory -Force -Path $include | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'runtime/abi/include/keel') -Destination $include -Recurse
@@ -150,7 +162,7 @@ try {
     Push-Location -LiteralPath $clean
     try {
         $versionLine = & $compiler --version
-        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)? \(stage1 self-hosted\)$') {
             throw "Package smoke expected Stage-1 kova, got '$versionLine'."
         }
         Write-Host $versionLine
@@ -167,8 +179,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Package smoke offline fetch failed ($LASTEXITCODE)." }
         @'
 package smoke
+import std.collections.resource.semantic
+import std.mem
 import std.sync
 
+@io
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()
@@ -188,15 +203,17 @@ pub fn main() -> i64 {
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        $bundledSync = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/std/sync/sync.kova"))
         $sourceDir = Join-Path $clean 'smoke/src'
-        $bundledFile = $snapshot.files | Where-Object {
+        $resolvedFiles = $snapshot.files | ForEach-Object {
             $path = $_.path
             if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $sourceDir $path }
-            [IO.Path]::GetFullPath($path) -eq $bundledSync
+            [IO.Path]::GetFullPath($path)
         }
-        if (-not $bundledFile) {
-            throw "Package smoke expected bundled $bundledSync in the semantic snapshot."
+        foreach ($path in @('std/sync/sync.kova', 'core/obs/ledger.kova', 'runtime/atomic.kova')) {
+            $bundled = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/$path"))
+            if ($bundled -notin $resolvedFiles) {
+                throw "Package smoke expected bundled $bundled in the semantic snapshot."
+            }
         }
         & node (Join-Path $root 'editors/vscode/test_lsp_stdio.mjs') $compiler
         if ($LASTEXITCODE -ne 0) { throw "Package smoke LSP failed ($LASTEXITCODE)." }

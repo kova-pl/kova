@@ -1,12 +1,12 @@
-//! Channels, typed channels, one-shot channels, and shared wait status.
+//! Typed channels, one-shot channels, and shared wait status.
 
 package std.sync
 
 import std.internal.opaque.{OpaqueHandle}
+import std.internal.sync.{keel_sync_import_handle, share_for_task}
 
 import std.collections.{Vec}
 
-extern "C" fn keel_vthread_chan_create(capacity: i64) -> i64
 extern "C" fn keel_vthread_chan_close(channel: i64) -> void
 extern "C" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
 extern "C" fn keel_vthread_slot_create() -> i64
@@ -26,10 +26,6 @@ extern "C" fn keel_sync_permit_abort(permit: i64) -> void
 extern "C" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
 extern "C" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
 extern "C" fn keel_sync_chan_destroy(channel: i64) -> void
-// Kind arguments match KEEL_SYNC_SHARE_* in rt_keel_abi.h.
-extern "C" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
-extern "C" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
-
 pub enum SyncErr {
     Closed,
     TimedOut,
@@ -55,85 +51,21 @@ fn wait_result(status: i64) -> Result[void, SyncErr] {
     return Err(wait_error(status))
 }
 
-fn share_for_task(handle: i64, kind: i64) -> i64 {
-    let token = unsafe { keel_sync_export_handle(handle, kind) }
-    assert_eq(if token != 0 { 1 } else { 0 }, 1)
-    return token
-}
-
-// Native select reads Channel.handle directly as an ABI word.
-type ChannelWord = i64
-
-// Task arguments are borrowed tokens. Only the owner destroys the channel.
-pub struct Channel {
-    handle: ChannelWord,
+// Native select reads the handle directly. Copies borrow the same channel.
+pub struct Channel[T] {
+    handle: i64,
     owned: bool,
 }
 
-impl Channel {
-    pub fn create(capacity: i64) -> Channel {
-        let handle = unsafe { keel_vthread_chan_create(capacity) }
-        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return Channel { handle: handle, owned: true }
-    }
-
-    pub fn task_arg(self) -> i64 {
-        return share_for_task(self.handle, 1)
-    }
-
-    pub fn from_task_arg(token: i64) -> Option[Channel] {
-        let handle = unsafe { keel_sync_import_handle(token, 1) }
-        if handle == 0 {
-            return None
-        }
-        return Some(Channel { handle: handle, owned: false })
-    }
-
-    pub fn send(self, value: i64) -> Result[void, SyncErr] {
-        return wait_result(unsafe { keel_sync_chan_send(self.handle, value) })
-    }
-
-    pub fn recv(self) -> Result[i64, SyncErr] {
-        let slot = unsafe { keel_vthread_slot_create() }
-        defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
-        if status == 1 {
-            return Ok(unsafe { keel_vthread_slot_value(slot) })
-        }
-        return Err(wait_error(status))
-    }
-
-    pub fn try_recv(self) -> Option[i64] {
-        let slot = unsafe { keel_vthread_slot_create() }
-        defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
-            return Some(unsafe { keel_vthread_slot_value(slot) })
-        }
-        return None
-    }
-
-    pub fn close(self) -> void {
-        unsafe { keel_vthread_chan_close(self.handle) }
-    }
-
-    pub fn destroy(self) -> void {
-        assert_eq(if self.owned { 1 } else { 0 }, 1)
-        unsafe { keel_sync_chan_destroy(self.handle) }
-    }
-}
-
-// Backing declaration for Channel[T]. The plain Channel and Channel[i64]
-// share the scalar API above, including its task argument methods.
-pub struct ChannelOf[T] {
-    raw: Channel,
-}
-
-impl [T] ChannelOf[T] {
-    pub fn create(capacity: i64) -> ChannelOf[T] {
+impl [T] Channel[T] {
+    pub fn new(capacity: i64) -> Channel[T] {
         let handle = unsafe { keel_sync_chan_create_with_permits(capacity) }
-        assert_msg(handle != 0, "cannot allocate typed channel")
-        return ChannelOf[T] { raw: Channel { handle: handle, owned: true } }
+        assert_msg(handle != 0, "cannot allocate channel")
+        return Channel[T] { handle: handle, owned: true }
     }
+
+    @doc(hidden)
+    pub fn create(capacity: i64) -> Channel[T] { return Channel[T].new(capacity) }
 
     pub fn reserve(self) -> Result[SendPermit[T], SyncErr] {
         return self.reserve_deadline(0)
@@ -145,14 +77,14 @@ impl [T] ChannelOf[T] {
     pub fn reserve_deadline(self, deadline_ns: i64) -> Result[SendPermit[T], SyncErr] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        let status = unsafe { keel_sync_chan_reserve(self.raw.handle, deadline_ns, sizeof[T](), alignof[T](), slot) }
+        let status = unsafe { keel_sync_chan_reserve(self.handle, deadline_ns, sizeof[T](), alignof[T](), slot) }
         if status != 1 { return Err(wait_error(status)) }
         return Ok(SendPermit[T] { handle: unsafe { keel_vthread_slot_value(slot) } })
     }
 
     pub fn send(self, value: T) -> Result[void, SyncErr] {
         let slot = __keel_channel_pack[T](value)
-        let status = unsafe { keel_sync_chan_send(self.raw.handle, slot) }
+        let status = unsafe { keel_sync_chan_send(self.handle, slot) }
         if status != 1 {
             __keel_channel_discard[T](slot)
         }
@@ -162,7 +94,7 @@ impl [T] ChannelOf[T] {
     pub fn recv(self) -> Result[T, SyncErr] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        let status = unsafe { keel_sync_chan_recv(self.raw.handle, slot) }
+        let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
         if status == 1 {
             return Ok(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
         }
@@ -172,31 +104,46 @@ impl [T] ChannelOf[T] {
     pub fn try_recv(self) -> Option[T] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        if unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
+        if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
             return Some(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
         }
         return None
     }
 
     pub fn close(self) -> void {
-        self.raw.close()
+        unsafe { keel_vthread_chan_close(self.handle) }
     }
 
     pub fn destroy(self) -> void {
+        assert_msg(self.owned, "only the owner can destroy a channel")
         if sizeof[T]() > 8 {
-            self.raw.close()
+            self.close()
             let slot = unsafe { keel_vthread_slot_create() }
             defer { unsafe { keel_vthread_slot_destroy(slot) } }
-            while unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
+            while unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
                 __keel_channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
             }
         }
-        self.raw.destroy()
+        unsafe { keel_sync_chan_destroy(self.handle) }
     }
 }
 
-// Holds one send credit. Use `using let` to abort automatically on scope exit
-// unless ownership was consumed by send or abort. Resolve permits before destroy.
+// Legacy task tokens are only valid for scalar i64 channels.
+impl Channel[i64] {
+    @doc(hidden)
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 1)
+    }
+
+    @doc(hidden)
+    pub fn from_task_arg(token: i64) -> Option[Channel[i64]] {
+        let handle = unsafe { keel_sync_import_handle(token, 1) }
+        if handle == 0 { return None }
+        return Some(Channel[i64] { handle: handle, owned: false })
+    }
+}
+
+// Holds one send credit. Send or abort the credit before destroying its channel.
 @unique
 @must_use("send or abort the permit")
 pub struct SendPermit[T] {
@@ -234,23 +181,26 @@ impl[T] SendPermit[T] {
 pub struct Oneshot[T] {
     gate: CoMutex,
     state: Vec[i64],
-    channel: ChannelOf[T],
+    channel: Channel[T],
 }
 
 fn oneshot_sent_word() -> i64 { return 0 }
 fn oneshot_closed_word() -> i64 { return 1 }
 
 impl[T] Oneshot[T] {
-    pub fn create() -> Oneshot[T] {
+    pub fn new() -> Oneshot[T] {
         let state = Vec[i64].with_capacity(2)
         state.push(0)
         state.push(0)
         return Oneshot[T] {
             gate: CoMutex.create(),
             state: state,
-            channel: ChannelOf[T].create(1),
+            channel: Channel[T].new(1),
         }
     }
+
+    @doc(hidden)
+    pub fn create() -> Oneshot[T] { return Oneshot[T].new() }
 
     pub fn send(self, value: T) -> Result[void, SyncErr] {
         self.gate.lock()

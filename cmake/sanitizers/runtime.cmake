@@ -45,6 +45,9 @@ function(keel_add_sanitizer_runtime)
         target_compile_options(keel_rt_sanitizer PRIVATE
             "$<TARGET_PROPERTY:${objects},COMPILE_OPTIONS>")
     endforeach()
+    if(KEEL_RUNTIME_SANITIZER STREQUAL "address,undefined")
+        target_compile_definitions(keel_rt_sanitizer PRIVATE KEEL_ASAN_FIBERS=1)
+    endif()
     set_target_properties(keel_rt_sanitizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(keel_rt_sanitizer PUBLIC "${CMAKE_SOURCE_DIR}/runtime/abi/include")
     target_compile_options(keel_rt_sanitizer PUBLIC

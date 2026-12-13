@@ -1,0 +1,109 @@
+// Linux watchdog sampling policy. The PAL supplies cgroup and rusage samples,
+// heartbeat snapshots, a monotonic clock and a cancellable wait.
+package rt.obs.flight_watchdog
+
+import rt.atomic.{atomic_fence_acq_rel, atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
+import rt.obs.host_sampler_linux.{WD_IDLE, WD_RUNNING, WD_STALLED_OVER_5MS, WD_HOST_PREEMPTED, WD_SAMPLER_STALLED}
+
+@repr(.c)
+struct PressureSample {
+    cpu_quota: i64,
+    cpu_period: i64,
+    mem_max: i64,
+    nivcsw: i64,
+    majflt: i64,
+    minflt: i64,
+    cpu_some: u32,
+    io_full: u32,
+    available: u32,
+    cpu_full: u32,
+}
+
+@repr(.c)
+struct HeartbeatSample {
+    since: u64,
+    sequence: u64,
+    active: u32,
+}
+
+@repr(.c)
+struct WatchdogOps {
+    clock: extern "C" fn() -> u64,
+    wait_next: extern "C" fn() -> bool,
+    sample_pressure: extern "C" fn(*mut PressureSample) -> bool,
+    read_heartbeat: extern "C" fn(*const u8, u32, *mut HeartbeatSample) -> usize,
+}
+
+const CPU_SOME: usize = 56
+const CPU_FULL: usize = 68
+
+@export("keel_obs_flight_classify")
+fn flight_classify(since: u64, active: u32, now: u64, last_tick: u64, pressure: usize) -> i32 {
+    if now > last_tick && now - last_tick > 50000000 { return WD_SAMPLER_STALLED }
+    if active == 0 { return WD_IDLE }
+    if since == 0 || now <= since || now - since < 5000000 { return WD_RUNNING }
+    if atomic_load_u32(pressure.wrapping_add(CPU_SOME), .Relaxed) >= 2500 ||
+        atomic_load_u32(pressure.wrapping_add(CPU_FULL), .Relaxed) >= 2500 {
+        return WD_HOST_PREEMPTED
+    }
+    return WD_STALLED_OVER_5MS
+}
+
+fn usage_delta(current: i64, previous: i64) -> u64 {
+    return if current >= previous && previous >= 0 { builtin.lossy_to[u64](current - previous) } else { 0 }
+}
+
+fn publish_pressure(pressure: usize, sample: PressureSample, previous: PressureSample, have_delta: bool) {
+    let seq = atomic_load_u64(pressure, .Relaxed)
+    atomic_store_u64(pressure, seq.wrapping_add(1), .Relaxed)
+    atomic_fence_acq_rel()
+    atomic_store_u64(pressure.wrapping_add(8), builtin.lossy_to[u64](sample.cpu_quota), .Relaxed)
+    atomic_store_u64(pressure.wrapping_add(16), builtin.lossy_to[u64](sample.cpu_period), .Relaxed)
+    atomic_store_u64(pressure.wrapping_add(24), builtin.lossy_to[u64](sample.mem_max), .Relaxed)
+    atomic_store_u64(pressure.wrapping_add(32), if have_delta { usage_delta(sample.nivcsw, previous.nivcsw) } else { 0 }, .Relaxed)
+    atomic_store_u64(pressure.wrapping_add(40), if have_delta { usage_delta(sample.majflt, previous.majflt) } else { 0 }, .Relaxed)
+    atomic_store_u64(pressure.wrapping_add(48), if have_delta { usage_delta(sample.minflt, previous.minflt) } else { 0 }, .Relaxed)
+    atomic_store_u32(pressure.wrapping_add(CPU_SOME), sample.cpu_some, .Relaxed)
+    atomic_store_u32(pressure.wrapping_add(60), sample.io_full, .Relaxed)
+    atomic_store_u32(pressure.wrapping_add(64), sample.available, .Relaxed)
+    atomic_store_u32(pressure.wrapping_add(CPU_FULL), sample.cpu_full, .Relaxed)
+    atomic_store_u64(pressure, seq.wrapping_add(2), .Release)
+}
+
+@export("keel_obs_flight_watchdog_run")
+@io
+fn watchdog_run(header: *const u8, pressure: usize, carriers: u32, callbacks: *const WatchdogOps,
+    sample_slot: *mut PressureSample, heartbeat_slot: *mut HeartbeatSample) {
+    let ops = unsafe { *callbacks }
+    let clock = ops.clock
+    let wait_next = ops.wait_next
+    let sample_pressure = ops.sample_pressure
+    let read_heartbeat = ops.read_heartbeat
+    let mut last_tick = unsafe { clock() }
+    let mut last_sample: u64 = 0
+    let mut have_previous = false
+    let mut previous = PressureSample {
+        cpu_quota: 0, cpu_period: 0, mem_max: 0, nivcsw: 0, majflt: 0, minflt: 0,
+        cpu_some: 0, io_full: 0, available: 0, cpu_full: 0,
+    }
+    while unsafe { wait_next() } {
+        let now = unsafe { clock() }
+        for carrier in 0..builtin.to[i64](carriers) {
+            let slot = unsafe { read_heartbeat(header, builtin.lossy_to[u32](carrier), heartbeat_slot) }
+            if slot != 0 {
+                let heartbeat = unsafe { *heartbeat_slot }
+                let class = flight_classify(heartbeat.since, heartbeat.active, now, last_tick, pressure)
+                atomic_store_u64(slot, (heartbeat.sequence << 3) | builtin.lossy_to[u64](class), .Release)
+            }
+        }
+        last_tick = now
+        if now.wrapping_sub(last_sample) >= 500000000 {
+            let have_usage = unsafe { sample_pressure(sample_slot) }
+            let sample = unsafe { *sample_slot }
+            publish_pressure(pressure, sample, previous, have_usage && have_previous)
+            previous = sample
+            have_previous = have_usage
+            last_sample = now
+        }
+    }
+}

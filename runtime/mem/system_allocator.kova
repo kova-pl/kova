@@ -1,0 +1,70 @@
+// Byte allocator behind the public C allocator vtable.
+package rt.mem.system_allocator
+
+import rt.mem.arena_layout.{store}
+
+extern "C" fn keel_mem_aligned_alloc(align: usize, size: usize) -> usize
+extern "C" fn keel_mem_aligned_free(address: usize)
+extern "C" fn memcpy(destination: usize, source: usize, bytes: usize) -> usize
+
+@repr(.c)
+struct Layout {
+    size: usize,
+    align: usize,
+}
+
+fn set_error(error: usize, value: u32) {
+    if error != 0 { store[u32](error, value) }
+}
+
+fn allocate(layout: Layout, error: usize) -> usize {
+    if layout.size == 0 || layout.align == 0 || (layout.align & (layout.align - 1)) != 0 {
+        set_error(error, 2)
+        return 0
+    }
+    let word = sizeof[usize]() as usize
+    let align = if layout.align < word { word } else { layout.align }
+    let padded = layout.size.wrapping_add(align - 1)
+    if padded < layout.size {
+        set_error(error, 1)
+        return 0
+    }
+    let address = unsafe { keel_mem_aligned_alloc(align, padded & ~(align - 1)) }
+    set_error(error, if address == 0 { 1 } else { 0 })
+    return address
+}
+
+fn reallocate(address: usize, old_size: usize, align: usize, bytes: usize, error: usize) -> usize {
+    if bytes == 0 {
+        unsafe { keel_mem_aligned_free(address) }
+        set_error(error, 0)
+        return 0
+    }
+    let result = allocate(Layout { size: bytes, align: align }, error)
+    if result != 0 && address != 0 {
+        let copy = if old_size < bytes { old_size } else { bytes }
+        unsafe {
+            let _ = memcpy(result, address, copy)
+            keel_mem_aligned_free(address)
+        }
+    }
+    return result
+}
+
+@export("keel_mem_sys_alloc")
+fn sys_alloc(_ctx: usize, layout: Layout, error: usize) -> usize { return allocate(layout, error) }
+
+@export("keel_mem_sys_resize")
+fn sys_resize(_ctx: usize, address: usize, old_size: usize, _align: usize, bytes: usize) -> bool {
+    return address != 0 && bytes <= old_size
+}
+
+@export("keel_mem_sys_realloc")
+fn sys_realloc(_ctx: usize, address: usize, old_size: usize, align: usize, bytes: usize, error: usize) -> usize {
+    return reallocate(address, old_size, align, bytes, error)
+}
+
+@export("keel_mem_sys_free")
+fn sys_free(_ctx: usize, address: usize, _size: usize, _align: usize) {
+    unsafe { keel_mem_aligned_free(address) }
+}

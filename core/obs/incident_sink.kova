@@ -1,0 +1,147 @@
+//! Budget admission for the pre-reserved incident sink shared by runtime and std.diag.
+
+package core.obs.incident_sink
+
+@repr(.u8)
+pub enum IncidentExportState {
+    Idle,
+    SealedAndFlushed,
+    DroppedBudget,
+    DroppedIoBackpressure,
+    FatalNoBundle,
+}
+
+@repr(.c)
+pub struct PreReservedIncidentSink {
+    pub reserved_buf_addr: usize,
+    pub max_bundle_bytes: u64,
+    pub hourly_byte_cap: u64,
+    pub hourly_bytes_used: u64,
+    pub bundles_flushed: u64,
+    pub dropped_budget_count: u64,
+    pub dropped_io_backpressure: u64,
+    pub last_export_state_code: u8,
+    pub shared_retention_mapped: u8,
+    pub supervisor_attached: u8,
+    pub reserved_pad: u8,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct SinkAdmitOutcome {
+    pub sink: PreReservedIncidentSink,
+    pub state_code: u8,
+    pub admitted: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn decode_export_state(code: u8) -> IncidentExportState {
+    if code == builtin.lossy_to[u8](1) {
+        return IncidentExportState.SealedAndFlushed
+    }
+    if code == builtin.lossy_to[u8](2) {
+        return IncidentExportState.DroppedBudget
+    }
+    if code == builtin.lossy_to[u8](3) {
+        return IncidentExportState.DroppedIoBackpressure
+    }
+    if code == builtin.lossy_to[u8](4) {
+        return IncidentExportState.FatalNoBundle
+    }
+    return IncidentExportState.Idle
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn default_max_incident_bundle_bytes() -> u64 {
+    // 256 KiB single-bundle hard ceiling (KOV-399).
+    return builtin.lossy_to[u64](262144)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn export_state_code(st: IncidentExportState) -> u8 {
+    return match st {
+        IncidentExportState.Idle => builtin.lossy_to[u8](0),
+        IncidentExportState.SealedAndFlushed => builtin.lossy_to[u8](1),
+        IncidentExportState.DroppedBudget => builtin.lossy_to[u8](2),
+        IncidentExportState.DroppedIoBackpressure => builtin.lossy_to[u8](3),
+        IncidentExportState.FatalNoBundle => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_pre_reserved_incident_sink(
+    reserved_buf_addr: usize,
+    max_bundle_bytes: u64,
+    hourly_byte_cap: u64,
+    shared_retention_mapped: bool,
+    supervisor_attached: bool,
+) -> PreReservedIncidentSink {
+    let eff_max = if max_bundle_bytes == builtin.lossy_to[u64](0) ||
+    max_bundle_bytes > default_max_incident_bundle_bytes() {
+        default_max_incident_bundle_bytes()
+    } else {
+        max_bundle_bytes
+    }
+    return PreReservedIncidentSink {
+        reserved_buf_addr: reserved_buf_addr,
+        max_bundle_bytes: eff_max,
+        hourly_byte_cap: hourly_byte_cap,
+        hourly_bytes_used: builtin.lossy_to[u64](0),
+        bundles_flushed: builtin.lossy_to[u64](0),
+        dropped_budget_count: builtin.lossy_to[u64](0),
+        dropped_io_backpressure: builtin.lossy_to[u64](0),
+        last_export_state_code: builtin.lossy_to[u8](0),
+        shared_retention_mapped: if shared_retention_mapped { builtin.lossy_to[u8](1) } else { builtin.lossy_to[u8](0) },
+        supervisor_attached: if supervisor_attached { builtin.lossy_to[u8](1) } else { builtin.lossy_to[u8](0) },
+        reserved_pad: builtin.lossy_to[u8](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn admit_incident_bundle_sink(
+    sink: PreReservedIncidentSink,
+    payload_bytes: u64,
+    io_backpressured: bool,
+) -> SinkAdmitOutcome {
+    let mut next = sink
+    if io_backpressured {
+        next.dropped_io_backpressure = next.dropped_io_backpressure + builtin.lossy_to[u64](1)
+        next.last_export_state_code = export_state_code(IncidentExportState.DroppedIoBackpressure)
+        return SinkAdmitOutcome {
+            sink: next,
+            state_code: export_state_code(IncidentExportState.DroppedIoBackpressure),
+            admitted: false,
+        }
+    }
+    if payload_bytes == builtin.lossy_to[u64](0) ||
+    payload_bytes > next.max_bundle_bytes ||
+    next.hourly_bytes_used > next.hourly_byte_cap ||
+    payload_bytes > next.hourly_byte_cap - next.hourly_bytes_used {
+        next.dropped_budget_count = next.dropped_budget_count + builtin.lossy_to[u64](1)
+        next.last_export_state_code = export_state_code(IncidentExportState.DroppedBudget)
+        return SinkAdmitOutcome {
+            sink: next,
+            state_code: export_state_code(IncidentExportState.DroppedBudget),
+            admitted: false,
+        }
+    }
+    next.hourly_bytes_used = next.hourly_bytes_used + payload_bytes
+    next.bundles_flushed = next.bundles_flushed + builtin.lossy_to[u64](1)
+    next.last_export_state_code = export_state_code(IncidentExportState.SealedAndFlushed)
+    return SinkAdmitOutcome {
+        sink: next,
+        state_code: export_state_code(IncidentExportState.SealedAndFlushed),
+        admitted: true,
+    }
+}

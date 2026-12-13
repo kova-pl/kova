@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
@@ -33,7 +35,7 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     # The prebuilt backend configuration only needs the Stage-1 project inputs.
-    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "runtime", "std", "x"}
+    fast_roots = {"CMakeLists.txt", "bootstrap", "cmake", "compiler", "contracts", "core", "runtime", "scripts", "std", "x"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
@@ -74,6 +76,7 @@ def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
         f"""from pathlib import Path
 import os
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -81,10 +84,17 @@ if sys.argv[1:4] != ["build", {STAGE1_ENTRY!r}, "-o"] or len(sys.argv) < 5:
     sys.exit(f"unexpected bootstrap arguments: {{sys.argv[1:]!r}}")
 
 source = Path.cwd()
-env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source), "KEEL_STD_DIR": str(source / "std")}}
-result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2]], env=env)
+env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source),
+       "KEEL_STD_DIR": str(source / "std"), "KOVA_STD_DIR": str(source / "std")}}
+# Exercise the materialized KIR path used by bootstrap builds. The check
+# still resolves the full Stage-1 import graph and verifies the emitted KIR.
+kir = Path(__file__).with_suffix(".kir")
+result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2], "--emit-kir", str(kir)], env=env)
+if result.returncode < 0:
+    sys.exit(f"bootstrap compiler check terminated by {{signal.Signals(-result.returncode).name}}")
 if result.returncode:
     sys.exit(result.returncode)
+kir.unlink()
 
 output = Path(sys.argv[4])
 shutil.copyfile({str(compiler)!r}, output)
@@ -154,15 +164,8 @@ def main() -> None:
         workspace = Path(temporary)
         clone = workspace / "source"
         timed("copy", lambda: copy_source_tree(source, clone, fast=fast))
-        if fast and (compiler.parent.parent / "std").is_dir():
-            from migrated_l3.compiler_sidecar import stage_shared_bridge
-
-            # An installed stdlib takes precedence over the input's source tree.
-            bin_dir = workspace / "bin"
-            bin_dir.mkdir()
-            relocated = Path(shutil.copy2(compiler, bin_dir))
-            stage_shared_bridge(compiler, relocated)
-            compiler = relocated
+        if fast:
+            compiler = stage_distribution_compiler(compiler, clone)
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {
@@ -187,19 +190,19 @@ def main() -> None:
         timed("configure", lambda: run(configure))
 
         build_command = [
-            args.cmake, "--build", str(build), "--target", "kova", "-j", str(args.jobs)
+            args.cmake, "--build", str(build), "-j", str(args.jobs)
         ]
         stage1_output = build / "stage1-bin" / ("kova.exe" if os.name == "nt" else "kova")
         probe_log = probe.with_suffix(".log")
         bootstrap_message = BOOTSTRAP_MESSAGE if fast else COLD_BOOTSTRAP_MESSAGE
         build_number = 0
 
-        def invoke_build(*, expect_failure: bool = False) -> str:
+        def invoke_build(*, target: str = "kova", expect_failure: bool = False) -> str:
             nonlocal build_number
             build_number += 1
             return timed(
                 f"build {build_number}",
-                lambda: run(build_command, expect_failure=expect_failure),
+                lambda: run([*build_command, "--target", target], expect_failure=expect_failure),
             )
 
         def check_build(message: str, *, invoked: bool, runs: int) -> None:
@@ -226,7 +229,9 @@ def main() -> None:
         check_build("changing compiler/tests should leave Stage-1 up to date", invoked=False, runs=2)
 
         vec.unlink()
-        deleted_build = invoke_build(expect_failure=True)
+        # The query index also requires Vec. Build the same Stage-1 edge
+        # directly so an index error cannot preempt the compiler diagnostic.
+        deleted_build = invoke_build(target="keel_stage1_executable", expect_failure=True)
         if "cannot resolve imported module `vec`" not in deleted_build:
             raise AssertionError(f"deleting std/collections/vec.kova did not report the missing import\n{deleted_build}")
 

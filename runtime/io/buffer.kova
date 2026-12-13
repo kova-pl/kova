@@ -1,0 +1,196 @@
+// DMA buffer ownership and arena pins are serialized by the buffer registry.
+package rt.io.buffer
+
+import rt.mem.allocation.{calloc, free}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.io.watch.{at, put, Notify}
+
+pub const OWNED: i32 = 0
+pub const IN_FLIGHT: i32 = 1
+pub const ORPHAN: i32 = 2
+pub const FREED: i32 = 3
+const BUCKETS: usize = 256
+const RESOURCE_RELEASE: u8 = 3
+
+@repr(.c)
+struct Registry { gate: *mut void, count: usize, buckets: [256]usize }
+
+@repr(.c)
+struct Buffer { next: usize, data: usize, size: usize, arena: usize, state: i32 }
+
+const REGISTRY_COUNT: usize = 8
+const REGISTRY_BUCKETS: usize = 16
+const BUFFER_STATE: usize = 32
+
+@no_suspend
+extern "C" fn kova_pal_io_once(index: i32, initialize: extern "C" fn() -> usize) -> usize
+@no_suspend
+extern "C" fn kova_pal_io_page_size() -> usize
+extern "C" fn keel_chunk_mgr_alloc_aligned(arena: usize, size: usize, alignment: usize) -> usize
+extern "C" fn kova_arena_dma_pin(arena: usize, data: usize) -> bool
+extern "C" fn kova_arena_dma_unpin(arena: usize, data: usize) -> bool
+extern "C" fn keel_mem_aligned_alloc(align: usize, size: usize) -> usize
+extern "C" fn keel_mem_aligned_free(data: usize)
+extern "C" fn keel_rt_fatal_trap(message: String)
+extern "C" fn keel_sched_run_cleanup_inline(lane: u8, run: Notify, ctx: usize)
+
+fn init_registry() -> usize {
+    unsafe {
+        let registry = calloc(1, sizeof[Registry]() as usize)
+        if registry == 0 { return 0 }
+        let gate = keel_os_mutex_create()
+        if builtin.addr(gate) == 0 {
+            free(registry)
+            return 0
+        }
+        put[*mut void](registry, gate)
+        return registry
+    }
+}
+
+fn registry_enter() -> usize {
+    unsafe {
+        let registry = kova_pal_io_once(2, init_registry)
+        if registry != 0 { keel_os_mutex_lock((*at[Registry](registry)).gate) }
+        return registry
+    }
+}
+
+fn registry_leave(registry: usize) {
+    unsafe { keel_os_mutex_unlock((*at[Registry](registry)).gate) }
+}
+
+fn link(registry: usize, address: usize) -> *mut usize {
+    let bucket = (address >> 4) % BUCKETS
+    let mut cursor = at[usize](registry + REGISTRY_BUCKETS + bucket * sizeof[usize]() as usize)
+    unsafe {
+        while *cursor != 0 && *cursor != address { cursor = at[usize](*cursor) }
+    }
+    return cursor
+}
+
+// Called after detaching from the registry. A buffer can keep its arena
+// storage alive even after the user destroys the arena handle.
+fn release(address: usize) {
+    let buffer = at[Buffer](address)
+    unsafe {
+        let arena = (*buffer).arena
+        let data = (*buffer).data
+        if arena != 0 {
+            if !kova_arena_dma_unpin(arena, data) { keel_rt_fatal_trap("E0981: missing arena I/O pin") }
+        } else {
+            keel_mem_aligned_free(data)
+        }
+        free(address)
+    }
+}
+
+pub fn alloc_buffer(arena: usize, size: usize) -> usize {
+    if size == 0 || size > 2147483647 { return 0 }
+    unsafe {
+        let align = kova_pal_io_page_size()
+        if align == 0 { return 0 }
+        let address = calloc(1, sizeof[Buffer]() as usize)
+        if address == 0 { return 0 }
+        let mut data: usize = 0
+        if arena != 0 {
+            data = keel_chunk_mgr_alloc_aligned(arena, size, align)
+            if data != 0 && !kova_arena_dma_pin(arena, data) { data = 0 }
+        } else {
+            let padding = align - 1
+            data = keel_mem_aligned_alloc(align, (size + padding) & ~padding)
+        }
+        if data == 0 {
+            free(address)
+            return 0
+        }
+        put[Buffer](address, Buffer { next: 0, data: data, size: size, arena: arena, state: OWNED })
+        let registry = registry_enter()
+        if registry == 0 {
+            release(address)
+            return 0
+        }
+        let slot = link(registry, address)
+        *slot = address
+        let count = at[usize](registry + REGISTRY_COUNT)
+        *count = *count + 1
+        registry_leave(registry)
+        return address
+    }
+}
+
+pub fn move_buffer(address: usize, from: i32, into: i32) -> bool {
+    let registry = registry_enter()
+    if registry == 0 { return false }
+    unsafe {
+        let known = *link(registry, address)
+        let moved = known != 0 && (*at[Buffer](known)).state == from
+        if moved { put[i32](known + BUFFER_STATE, into) }
+        registry_leave(registry)
+        return moved
+    }
+}
+
+pub fn delete_buffer(address: usize, expected: i32) -> bool {
+    let registry = registry_enter()
+    if registry == 0 { return false }
+    unsafe {
+        let slot = link(registry, address)
+        let known = *slot
+        if known == 0 || (*at[Buffer](known)).state != expected {
+            registry_leave(registry)
+            return false
+        }
+        *slot = (*at[Buffer](known)).next
+        put[i32](known + BUFFER_STATE, FREED)
+        let count = at[usize](registry + REGISTRY_COUNT)
+        *count = *count - 1
+        registry_leave(registry)
+        keel_sched_run_cleanup_inline(RESOURCE_RELEASE, release, known)
+        return true
+    }
+}
+
+// Only callers that own an admitted buffer can read these stable fields
+// without the registry gate.
+pub fn admitted_data(address: usize) -> usize { return unsafe { (*at[Buffer](address)).data } }
+pub fn admitted_size(address: usize) -> usize { return unsafe { (*at[Buffer](address)).size } }
+
+pub fn buffer_data(address: usize) -> usize {
+    let registry = registry_enter()
+    if registry == 0 { return 0 }
+    unsafe {
+        let known = *link(registry, address)
+        let data = if known != 0 && (*at[Buffer](known)).state == OWNED { admitted_data(known) } else { 0 }
+        registry_leave(registry)
+        return data
+    }
+}
+
+pub fn buffer_size(address: usize) -> usize {
+    let registry = registry_enter()
+    if registry == 0 { return 0 }
+    let known = unsafe { *link(registry, address) }
+    let size = if known != 0 { admitted_size(known) } else { 0 }
+    registry_leave(registry)
+    return size
+}
+
+pub fn buffer_state(address: usize) -> i32 {
+    let registry = registry_enter()
+    if registry == 0 { return FREED }
+    unsafe {
+        let known = *link(registry, address)
+        let state = if known != 0 { (*at[Buffer](known)).state } else { FREED }
+        registry_leave(registry)
+        return state
+    }
+}
+
+pub fn buffer_live_count() -> usize {
+    let registry = registry_enter()
+    if registry == 0 { return 0 }
+    let count = unsafe { (*at[Registry](registry)).count }
+    registry_leave(registry)
+    return count
+}

@@ -14,7 +14,7 @@ from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
 
 
 BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
-PRODUCTION_TREES = ("compiler", "std", "runtime", "tests")
+PRODUCTION_TREES = ("compiler", "core", "std", "runtime", "tests")
 IDENT = r"[A-Za-z_]\w*"
 COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''
@@ -102,7 +102,7 @@ def mask_comments(source, *, strings=False):
 def c_symbols(source):
     source = mask_comments(source, strings=True)
     # A platform-specific #define can rename a function declarator, as with
-    # KEEL_ENTRY_FALLBACK in rt_keel_abi.c. Inventory both target variants.
+    # KEEL_ENTRY_FALLBACK in rt_coro_pal.c. Inventory both target variants.
     aliases = defaultdict(set)
     for macro, name in re.findall(r"^[ \t]*#define[ \t]+([A-Z_]\w*)[ \t]+([a-z_]\w*)[ \t]*$", source, re.M):
         aliases[macro].add(name)
@@ -147,7 +147,12 @@ def c_inventory(root):
 
 def kova_exports(root):
     exports = set()
-    for path in sorted((root / "runtime").rglob("c_abi_exports.kova")):
+    runtime = root / "runtime"
+    roots = list(runtime.rglob("c_abi_exports.kova"))
+    wait_core = runtime / "sync/wait_core_exports.kova"
+    if wait_core.is_file():
+        roots.append(wait_core)
+    for path in sorted(roots):
         source = mask_comments(read_text(path))
         exports.update(match["alias"] or match["name"] for match in KOVA_EXPORT.finditer(source))
         for match in KOVA_EXTERN.finditer(source):

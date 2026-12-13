@@ -16,6 +16,10 @@ pub const DRIVER_SUCCESS: i64 = 0
 pub const DRIVER_FAILURE: i64 = 1
 pub const DRIVER_USAGE: i64 = 2
 
+pub fn driver_write(text: String, write: fn(String) -> bool, status: i64) -> i64 {
+    if text != "" && !write(text) { return DRIVER_USAGE }; return status
+}
+
 pub struct DriverDiagnostic { code: String, message: String, argument: i64, }
 pub struct DriverOption { name: String, value: String, }
 // Owns all vector storage; strings are immutable values. argv includes argv[0].
@@ -91,10 +95,10 @@ pub fn driver_external_name(command: String) -> bool {
 }
 
 pub fn driver_command_known(command: String) -> bool {
-    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp" ||
-        command == "init" || command == "fetch" || command == "bindgen" || command == "inspect" ||
+    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp" || command == "print-link-args" ||
+        command == "init" || command == "fetch" || command == "bindgen" || command == "inspect" || command == "std" || command == "query" ||
         command == "tidy" || command == "cache" || command == "wasm" || command == "bench" ||
-        command == "debug" || command == "obs" || command == "profile" || command == "resources"
+        command == "debug" || command == "obs" || command == "profile" || command == "resources" || command == "explain" || command == "diff"
 }
 
 fn driver_value_option(name: String) -> bool {
@@ -106,12 +110,12 @@ fn driver_value_option(name: String) -> bool {
         name == "--wasm-chunks" || name == "--wasm-bridge" || name == "--wasm-split-plan" || name == "--wasm-static-manifest" ||
         name == "--wasm-base-url" || name == "--coro-mode" || name == "--sanitize" ||
         name == "--timings-chrome" || name == "--watch-cycles" || name == "--compiler" ||
-        name == "--governance-base" || name == "--governance-evidence" ||
-        name == "--compiler-dev" || name == "--dev-cache-max-bytes" || name == "--emit-ir-diff" || name == "--libc"
+        name == "--base-ref" || name == "--governance-base" || name == "--governance-evidence" || name == "--internal-agent-test-diagnostics" ||
+        name == "--diagnostic-page" || name == "--explain-trace" || name == "--compiler-dev" || name == "--dev-cache-max-bytes" || name == "--emit-ir-diff" || name == "--libc"
 }
 
 fn driver_flag_option(name: String) -> bool {
-    return name == "--syntax-only" || name == "--json" || name == "--dump-ast" || name == "--dump-ir" ||
+    return name == "--syntax-only" || name == "--warn-serial-suspend" || name == "--json" || name == "--dump-ast" || name == "--dump-ir" ||
         name == "--emit-llvm" || name == "--emit-bmeta" || name == "--emit-sema-json" ||
         name == "--release" || name == "--emit-obj" || name == "--export-only" || name == "--wasm-debug" || name == "--wasm-trace" ||
         name == "--apply-plan" || name == "--dry-run" || name == "--verify-perf-lock" ||
@@ -120,41 +124,60 @@ fn driver_flag_option(name: String) -> bool {
         name == "--workspace" || name == "--all-targets" || name == "--watch" || name == "--watch-once" ||
         name == "--batch" ||
         name == "--timings" || name == "--time-report" || name == "--verify-llvm" || name == "--hotpatch" ||
-        name == "--ci-governance" || name == "--ack-all" || name == "--update-wire-ratchet" || name == "--help" || name == "-h"
+        name == "--ci-governance" || name == "--ack-all" || name == "--update-wire-ratchet" || name == "--top-unknowns" || name == "--help" || name == "-h"
 }
 
 fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--backend" { return driver_compile_command(command) }
+    if name == "--internal-agent-test-diagnostics" { return command == "test" }
+    if name == "--diagnostic-page" || name == "--explain-trace" { return command == "check" }
     if name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return command == "build" }
     if name == "--workspace" || name == "-p" || name == "--package" {
         return command == "build" || command == "run" || command == "test"
     }
     if name == "--seed" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" ||
         name == "--compiler" || name == "--batch" { return command == "test" }
+    if name == "--shared" { return command == "build" || command == "check" }
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
-        name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
-    if name == "--probe" || name == "--sanitize" { return command == "run" || command == "test" }
+        name == "--timings-chrome" || name == "--emit-c-header" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
+    if name == "--probe" { return command == "run" || command == "test" }
+    if name == "--sanitize" { return driver_compile_command(command) }
+    if name == "--freestanding-archive" { return command == "build" || command == "check" }
+    if name == "--top-unknowns" { return command == "diff" }
     if name == "--ack-all" { return command == "check" }
     if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" ||
-        name == "--ci-governance" || name == "--governance-base" || name == "--governance-evidence" { return command == "check" }
+        name == "--ci-governance" || name == "--base-ref" || name == "--governance-base" || name == "--governance-evidence" { return command == "check" }
     return true
 }
 
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
-    if name == "--format" { return value == "json" || (command == "doc" && (value == "markdown" || value == "md")) }
+    if name == "--format" {
+        return value == "json" || (value == "agent" && (command == "check" || command == "build" || command == "test" || command == "lint")) ||
+            (command == "doc" && (value == "markdown" || value == "md"))
+    }
+    if name == "--preset" { return value == "minimal" || value == "default" || value == "strict" || value == "agent" }
+    if name == "--diagnostic-page" {
+        let Some(page) = driver_unsigned(value) else { return false }
+        return page > 0 && page <= 9223372036854775807
+    }
     if name == "--seed" { return driver_unsigned(value).is_some() }
     if name == "--watch-cycles" {
         let Some(cycles) = driver_unsigned(value) else { return false }; return cycles > 0 && cycles <= 2147483647
     }
-    if name == "--backend" { return value == "llvm" || value == "direct" }
+    if name == "--backend" { return value == "llvm" || value == "direct" || value == "direct-strict" }
     if name == "--release-symbols" { return value == "none" || value == "line-tables" }
     if name == "--obs-anchors" { return value == "explicit" }
     if name == "--wasm-chunks" { return value == "single" || value == "layered" }
     if name == "--wasm-bridge" { return value == "full" || value == "none" }
     if name == "--coro-mode" { return value == "auto" || value == "stackful" || value == "stackless" }
+    if name == "--freestanding-archive" { return value == "standalone" || value == "layered" }
     if name == "--libc" { return value == "musl" || value == "gnu" || value == "system" }
-    if name == "--sanitize" { return value == "mem" || (command == "test" && value == "mem,quarantine") }
+    if name == "--sanitize" {
+        if command == "build" || command == "check" { return value == "address" || value == "thread" }
+        return ((command == "run" || command == "test") && value == "mem") ||
+            (command == "test" && value == "mem,quarantine")
+    }
     if name == "--emit-mgr-graph" { return value == "json" || value == "dot" || value == "mermaid" }
     if name == "--compiler-dev" {
         let _mode = dev_parse_mode_token(value) catch { return false }
@@ -169,12 +192,31 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
 
 fn driver_validate_plan(plan: DriverCommandPlan) {
     if plan.action == "help" { return }
+    let agent = driver_option(plan, "--format") == Some("agent")
+    let page = driver_has_option(plan, "--diagnostic-page")
+    let trace = driver_has_option(plan, "--explain-trace")
+    if (page || trace) && !agent { driver_bad(plan, -1, "diagnostic expansion requires --format=agent") }
+    if page && trace { driver_bad(plan, -1, "--diagnostic-page and --explain-trace are mutually exclusive") }
+    if agent && (driver_has_option(plan, "--json") || driver_has_option(plan, "--emit-sema-json")) {
+        driver_bad(plan, -1, "--format=agent cannot be combined with another diagnostic format")
+    }
+    if driver_has_option(plan, "--internal-agent-test-diagnostics") && driver_option(plan, "--format") != Some("json") {
+        driver_bad(plan, -1, "internal agent test diagnostics require --format=json")
+    }
+    if agent && driver_has_option(plan, "--watch") && !driver_has_option(plan, "--watch-once") &&
+        !driver_has_option(plan, "--watch-cycles") {
+        driver_bad(plan, -1, "--format=agent with --watch requires --watch-once or --watch-cycles")
+    }
     let target = driver_option(plan, "--target") ?? { "" }
     let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")
     if driver_has_option(plan, "--compiler") && !driver_has_option(plan, "--doc") { driver_bad(plan, -1, "--compiler requires --doc") }
-    if (driver_has_option(plan, "--governance-base") || driver_has_option(plan, "--governance-evidence") || driver_has_option(plan, "--ack-all")) && !driver_has_option(plan, "--ci-governance") {
+    if (driver_has_option(plan, "--base-ref") || driver_has_option(plan, "--governance-base") ||
+        driver_has_option(plan, "--governance-evidence") || driver_has_option(plan, "--ack-all")) && !driver_has_option(plan, "--ci-governance") {
         driver_bad(plan, -1, "governance options require --ci-governance")
+    }
+    if driver_has_option(plan, "--base-ref") && driver_has_option(plan, "--governance-base") {
+        driver_bad(plan, -1, "choose one of --base-ref and --governance-base")
     }
     if driver_has_option(plan, "--analysis-filter") && !driver_has_option(plan, "--emit-analysis") {
         driver_bad(plan, -1, "--analysis-filter requires --emit-analysis")
@@ -183,6 +225,25 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
         driver_bad(plan, -1, "--emit-analysis requires one typed check or build input")
     }
     if driver_has_option(plan, "--probe") && plan.opt_level != 0 { driver_bad(plan, -1, "--probe requires -O0") }
+    if plan.command == "check" && driver_has_option(plan, "--shared") && !driver_has_option(plan, "--emit-llvm") {
+        driver_bad(plan, -1, "check --shared requires --emit-llvm")
+    }
+    let sanitizer = driver_option(plan, "--sanitize") ?? { "" }
+    if sanitizer == "address" || sanitizer == "thread" {
+        if wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm" ||
+            (plan.command == "build" && !driver_has_option(plan, "--emit-obj")) ||
+            (plan.command == "check" && !driver_has_option(plan, "--emit-llvm")) {
+            driver_bad(plan, -1, "address and thread sanitizers require native LLVM build --emit-obj or check --emit-llvm")
+        }
+    }
+    if driver_has_option(plan, "--freestanding-archive") {
+        if (target != "wasm32-unknown-unknown" && target != "wasm64-unknown-unknown") ||
+            (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm" ||
+            (plan.command == "check" && !driver_has_option(plan, "--emit-llvm")) ||
+            chunks != "single" || driver_has_option(plan, "--wasm-trace") {
+            driver_bad(plan, -1, "--freestanding-archive requires freestanding Wasm LLVM build or check --emit-llvm")
+        }
+    }
     if wasm && (plan.command == "run" || plan.command == "test" || driver_has_option(plan, "--shared")) {
         driver_bad(plan, -1, "WebAssembly targets require build and a WebAssembly host")
     }
@@ -230,14 +291,16 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         while p < byte_len(arg) { if byte_at(arg, p) == 61 { equal = p; break }; p += 1 }
         if equal >= 0 { name = byte_slice(arg, 0, equal); value = byte_slice(arg, equal + 1, byte_len(arg)) }
         if name == "--output" && plan.command == "doc" { name = "-o" }
-        let lint_value = plan.command == "lint" && (name == "--baseline" || name == "--ack" || name == "--reason" || name == "--profile" || name == "--obs-manifest")
+        let lint_value = plan.command == "lint" && (name == "--baseline" || name == "--ack" || name == "--reason" || name == "--profile" || name == "--obs-manifest" || name == "--preset" || name == "--since" || name == "--diagnostic-page")
         let lint_host = plan.command == "lint" && (lint_value || name == "--fix" || name == "--no-baseline" ||
-            name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all")
-        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc")
+            name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all" || name == "--changed")
+        let link_args = plan.command == "print-link-args"
+        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc") || (link_args && name == "--target")
         let allowed = lint_host || name == "--help" || name == "-h" ||
             (plan.command == "fmt" && (name == "--check" || name == "--diff" || name == "--stdin")) ||
-            (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json")) ||
-            (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json"))
+            (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json" || name == "--perf-hints")) ||
+            (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json")) ||
+            (link_args && (name == "--target" || name == "--emit-obj-runtime" || name == "--json"))
         if !allowed || (!valued && equal >= 0) { driver_bad(plan, at, "unknown option: " + arg); break }
         if valued && equal < 0 {
             if i >= argv.len() || starts_with(argv.index_get(i), "-") { driver_bad(plan, at, "missing value for " + name); break }
@@ -251,12 +314,18 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         if name == "--help" || name == "-h" { plan.action = "help" }
     }
     if plan.action == "help" { return plan }
+    if plan.command == "lint" && driver_has_option(plan, "--diagnostic-page") && driver_option(plan, "--format") != Some("agent") {
+        driver_bad(plan, -1, "--diagnostic-page requires --format=agent")
+    }
     if plan.command == "doc" {
         if plan.inputs.len() > 1 { driver_bad(plan, -1, "doc expects one file or directory") }
         if driver_has_option(plan, "--html") && plan.json_diagnostics { driver_bad(plan, -1, "--html and --json cannot be combined") }
         if driver_has_option(plan, "--html") && !plan.output_specified { driver_bad(plan, -1, "--html requires -o <output>") }
     }
     if plan.command == "lsp" && !plan.inputs.is_empty() { driver_bad(plan, -1, "lsp takes no operands") }
+    if plan.command == "print-link-args" && !plan.inputs.is_empty() {
+        driver_bad(plan, -1, "print-link-args takes no operands")
+    }
     if plan.command == "fmt" {
         if plan.inputs.is_empty() && !driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "fmt requires a file, directory or --stdin") }
         if !plan.inputs.is_empty() && driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "--stdin cannot be combined with paths") }
@@ -285,7 +354,9 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
         // Host tools and external plugins own their grammars, help, diagnostics
         // and exit statuses. Preserve argv, including delimiters and empty slots.
         plan.action = "tool"
-        if first == "fmt" || first == "lint" || first == "doc" || first == "lsp" { return driver_parse_tool(plan, argv) }
+        if first == "fmt" || first == "lint" || first == "doc" || first == "lsp" || first == "print-link-args" {
+            return driver_parse_tool(plan, argv)
+        }
         plan.action = "host"
         while i < argv.len() { let arg = argv.index_get(i)
             if contains(arg, "\0") { driver_bad(plan, i, "NUL byte in argument"); break }
@@ -325,6 +396,8 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
             if equal >= 0 { name = byte_slice(arg, 0, equal); value = byte_slice(arg, equal + 1, byte_len(arg)) }
             if name == "--emit-mgr-graph" {
                 if equal < 0 { value = "mermaid" }
+            } else if name == "--freestanding-archive" {
+                if equal < 0 { value = "standalone" }
             } else if name == "--compiler-dev" {
                 if equal < 0 { value = "lean-disk" }
             } else if driver_value_option(name) {

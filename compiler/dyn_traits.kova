@@ -15,8 +15,9 @@ fn read_supertraits(st: CompilerState, trait_ty: i64, store: bool) -> bool {
         let pos = cur_pos(st)
         let name = peek_text(st)
         if !expect_kind(st, TOK_IDENT, "a supertrait name") { return false }
+        let target = resolve_package_type_name(st, pos, name)
         if store {
-            let bound = lookup_trait(st, name)
+            let bound = lookup_trait(st, target)
             if bound < 0 {
                 report_error_at(st, pos, "E0202", f"unknown supertrait `{name}`")
             } else {
@@ -125,7 +126,7 @@ fn dyn_type_issue(st: CompilerState, dyn_ty: i64, ty: i64, symbolic: bool) -> i6
         if has_trait_projection(st, bound) { return DYN_ISSUE_PROJECTION }
         return DYN_ISSUE_NONE
     }
-    if kind == AGG_KEY || kind == AGG_SLICE || kind == AGG_ARRAY {
+    if kind == AGG_SLICE || kind == AGG_ARRAY {
         return dyn_type_issue(st, dyn_ty, type_component(st, ty, 0), symbolic)
     }
     let parts = pattern_parts(st, ty)
@@ -234,7 +235,6 @@ fn normalize_dyn_type(st: CompilerState, pos: i64, dyn_ty: i64, ty: i64) -> i64 
     if kind == AGG_REF {
         return managed_ref_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), managed_ref_kind(st, ty))
     }
-    if kind == AGG_KEY { return key_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), context_key_id(st, ty)) }
     if kind == AGG_SLICE { return slice_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), slice_is_mutable(st, ty)) }
     if kind == AGG_ARRAY {
         return fixed_array_type(st, pos, type_component(st, ty, 1), normalize_dyn_type(st, pos, dyn_ty, first))
@@ -324,14 +324,8 @@ fn dyn_impl_bounds(st: CompilerState, entry: i64, owner: i64) -> bool {
             set_pos(st, parameter + 2)
             let mut more = true
             while valid && more {
-                let mut name = peek_text(st)
-                advance(st)
-                while consume_kind(st, TOK_DOT) {
-                    name = peek_text(st)
-                    advance(st)
-                }
-                if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
-                valid = implements_trait(st, lookup_trait(st, name), argument)
+                let (_name, trait_ty) = parse_trait_bound(st, true)
+                valid = implements_trait(st, trait_ty, argument)
                 more = consume_kind(st, TOK_PLUS)
             }
         }
@@ -455,7 +449,10 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
             receiver = f"(struct {name} inner={value})"
         }
     }
-    if ivec_len(member_types(st, dyn_ty)) > 1 || !is_struct_type(st, owner) {
+    // Source impls emit ordinary struct tables during impl processing.
+    // Metadata impls have signatures only, so build their tables on demand.
+    if ivec_len(member_types(st, dyn_ty)) > 1 || !is_struct_type(st, owner) ||
+        metadata_declaration(st, ivec_get(concrete, 0)) {
         require_dyn_vtable(st, dyn_ty, owner)
     }
     set_last_ty(st, dyn_ty)
@@ -489,6 +486,7 @@ fn emit_dyn_contracts(st: CompilerState) {
             }
             i += 1
         }
+        emit_cgu_owner(st, "type", dyn_contract_name(st, dyn_ty), pos)
         emit_line(st, f"{buf_as_str(line)} ]")
         entry += 1
     }
@@ -512,6 +510,9 @@ fn emit_dyn_forwarder(st: CompilerState, wrapper: String, target: String, forwar
     if ret == TY_VOID { stmt = "EXPR" }
     emit_line(st, f"{stmt} (call {target}{args})")
     emit_line(st, "ENDFN")
+    if has_decl_flag(effect_mask(ivec_get(st.fn_flags, fn_id)), 1) {
+        emit_line(st, f"ATTR fn {forwarder} no_suspend")
+    }
 }
 
 fn emit_dyn_box(st: CompilerState, owner: i64, wrapper: String) {
@@ -533,7 +534,11 @@ fn emit_dyn_vtables(st: CompilerState) {
         let boxed = !is_struct_type(st, owner)
         if boxed { emit_dyn_box(st, owner, wrapper) }
         let names = member_names(st, trait_ty)
-        let mut table = f"VTABLE $vtable.{contract}.{wrapper} {contract} {wrapper} ["
+        let implementation = lookup_trait_impl(st, trait_ty, owner)
+        let imported = implementation != 0 && metadata_declaration(st, ivec_get(implementation, 0))
+        let prefix = if imported { "$vtable.import." } else { "$vtable." }
+        let table_name = f"{prefix}{contract}.{wrapper}"
+        let mut table = f"VTABLE {table_name} {contract} {wrapper} ["
         let mut j = 0
         while j < svec_len(names) {
             let method = svec_get(names, j)
@@ -553,6 +558,9 @@ fn emit_dyn_vtables(st: CompilerState) {
                 table = f"{table} {dyn_method_target(signature, target)}"
             }
             j += 1
+        }
+        if st.emit_cgu_sources {
+            if implementation != 0 { emit_cgu_owner(st, "vtable", table_name, ivec_get(implementation, 0)) }
         }
         emit_line(st, f"{table} ]")
         i += 1
@@ -632,6 +640,18 @@ fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragmen
     if !str_starts_with(fragment, "(") { return fragment }
     let parts = kir_fragment_parts(fragment)
     let head = svec_get(parts, 0)
+    if str_eq(head, "call") && str_starts_with(svec_get(parts, 1), "$scoped_mut.address.") &&
+        str_eq(svec_get(parts, 2), receiver.value) {
+        let address = svec_get(parts, 1)
+        if receiver.boxed { return f"(call {address} {receiver.snapshot})" }
+        let name = "$scoped_mut.address.ref." + address
+        let kir = ty_to_kir(st, receiver.owner)
+        let declaration = f"EXT {name} ptr_mut:{kir} ref:{kir}"
+        if find_member_name(st.closure_functions, declaration) < 0 {
+            let _entry = svec_push(st.closure_functions, declaration)
+        }
+        return f"(call {name} {receiver.value})"
+    }
     if str_eq(head, "field") && str_eq(svec_get(parts, 1), receiver.value) && !receiver.boxed {
         return fragment
     }
@@ -666,7 +686,8 @@ fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragmen
     return buf_as_str(out)
 }
 
-fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, ret: i64, body: String) {
+fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, ret: i64, body: String,
+                       no_suspend: bool) {
     let binding = var_kir_name(st, 0)
     let value = f"(var {binding})"
     let boxed = !is_struct_type(st, owner)
@@ -693,6 +714,7 @@ fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, 
         i += 1
     }
     emit_line(st, signature)
-    emit_line(st, f"EXPR (with_expr void none {rewrite_dyn_receiver(st, receiver, kir_block(body, ""))})")
+    emit_line(st, cgu_helper_annotation(st) + f"EXPR (with_expr void none {rewrite_dyn_receiver(st, receiver, kir_block(body, ""))})")
     emit_line(st, "ENDFN")
+    if no_suspend { emit_line(st, f"ATTR fn {name}.$dyn_mut no_suspend") }
 }

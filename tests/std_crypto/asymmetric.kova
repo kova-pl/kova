@@ -1,0 +1,95 @@
+import std.bytes.{ByteBuffer}
+import std.crypto
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+
+fn decode_vector(text: String) -> Result[ByteBuffer, CryptoErr] {
+    let view = hex_decode(text) catch { return Err(CryptoErr.InvalidArgument) }
+    let bytes = view.to_bytes() catch { return Err(CryptoErr.System) }
+    return Ok(bytes)
+}
+
+fn hex(bytes: ByteBuffer) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(bytes))
+}
+
+fn reject(result: Result[ByteBuffer, CryptoErr], expected: CryptoErr) {
+    match result {
+        Ok(bytes) => {
+            bytes.destroy()
+            assert(false)
+        },
+        Err(err) => { assert_eq(err, expected) },
+    }
+}
+
+fn check_x25519() -> Result[void, CryptoErr] {
+    let alice = try decode_vector("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    defer alice.destroy()
+    let bob_public = try decode_vector("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    defer bob_public.destroy()
+    let low_order = try decode_vector("0000000000000000000000000000000000000000000000000000000000000000")
+    defer low_order.destroy()
+    let short_key = try decode_vector("00")
+    defer short_key.destroy()
+    let alice_public = try x25519_public_key(alice)
+    defer alice_public.destroy()
+    assert_eq(hex(alice_public), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    let secret = try x25519_shared_secret(alice, bob_public)
+    defer secret.destroy()
+    assert_eq(hex(secret), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    reject(x25519_shared_secret(alice, low_order), CryptoErr.AuthenticationFailed)
+    low_order.set(0, 1) catch { return Err(CryptoErr.System) }
+    reject(x25519_shared_secret(alice, low_order), CryptoErr.AuthenticationFailed)
+    reject(x25519_shared_secret(alice, short_key), CryptoErr.InvalidArgument)
+    reject(x25519_public_key(short_key), CryptoErr.InvalidArgument)
+    return Ok(void)
+}
+
+fn check_p256() -> Result[void, CryptoErr] {
+    let private_key = try decode_vector("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    defer private_key.destroy()
+    let digest = try decode_vector("af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf")
+    defer digest.destroy()
+    let signature = try decode_vector("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716" +
+        "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    defer signature.destroy()
+    let public_key = try p256_public_key(private_key)
+    defer public_key.destroy()
+    assert_eq(hex(public_key), "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6" +
+        "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    assert(try p256_verify_sha256(public_key, digest, signature))
+    let generated = try p256_sign_sha256(private_key, digest)
+    defer generated.destroy()
+    assert(try p256_verify_sha256(public_key, digest, generated))
+    signature.set(63, 0xa9) catch { return Err(CryptoErr.System) }
+    assert(!(try p256_verify_sha256(public_key, digest, signature)))
+
+    let zero = try decode_vector("0000000000000000000000000000000000000000000000000000000000000000")
+    defer zero.destroy()
+    let order = try decode_vector("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+    defer order.destroy()
+    reject(p256_public_key(zero), CryptoErr.InvalidArgument)
+    reject(p256_sign_sha256(order, digest), CryptoErr.InvalidArgument)
+    public_key.set(0, 2) catch { return Err(CryptoErr.System) }
+    match p256_verify_sha256(public_key, digest, generated) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
+    }
+    return Ok(void)
+}
+
+@test("RFC 7748 X25519 and low-order peer rejection")
+fn x25519_vectors() {
+    check_x25519() catch { assert(false) }
+}
+
+@test("RFC 6979 P-256 public key, signature verification, and invalid inputs")
+fn p256_vectors() {
+    check_p256() catch { assert(false) }
+}
+
+fn main() -> i64 {
+    check_x25519() catch { return 1 }
+    check_p256() catch { return 2 }
+    return 0
+}

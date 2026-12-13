@@ -1,0 +1,180 @@
+import std.err.{isolate}
+import std.obs.{Logger, LogFields, LogLevel, with_log_fields}
+import std.sync.{Completion}
+import std.obs.trace.{trace_id}
+import std.task.{Local, LocalValue, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope, with_cancel_shield}
+import std.time.{MonoInstant}
+import std.text.{contains}
+
+fn early_return(slot: Local[i64]) -> i64 {
+    return slot.get_or(-1)
+}
+
+fn fail(slot: Local[i64]) -> Result[i64, i64] {
+    return Err(slot.get_or(-1))
+}
+
+@test("lexical task-local bindings restore on return, error, and trap")
+fn lexical() -> void {
+    let slot = Local[i64].create()
+    let other = Local[i64].create()
+    assert_msg(slot.get().is_none(), "unbound slot")
+    assert_eq(slot.get_or(42), 42)
+    slot.with(1, || {
+        assert_msg(other.get().is_none(), "slot identities are distinct")
+        assert_eq(slot.with(2, || { return early_return(slot) }), 2)
+        assert_eq(slot.get_or(-1), 1)
+        let result = slot.with(3, || -> Result[i64, i64] {
+            let value = try fail(slot)
+            return Ok(value)
+        })
+        match result {
+            Err(value) => assert_eq(value, 3),
+            Ok(_) => assert_msg(false, "expected propagated error"),
+        }
+        assert_eq(slot.get_or(-1), 1)
+        let trapped = isolate[i64](|| {
+            return slot.with(4, || -> i64 {
+                assert_msg(false, "task-local trap")
+                return 0
+            })
+        })
+        assert_msg(trapped.is_err(), "expected isolated trap")
+        assert_eq(slot.get_or(-1), 1)
+    })
+    assert_msg(slot.get().is_none(), "outer binding restored")
+}
+
+@test("parallel siblings inherit independent snapshots and scoped cancellation")
+fn parallel() -> void {
+    let slot = request_id()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let examined = Completion.create()
+    defer examined.destroy()
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let limit = MonoInstant.now().mono_ns + 10000000000
+    assert_msg(deadline().is_none(), "root deadline unset")
+    assert_msg(!is_cancelled(), "root starts live")
+
+    let result = slot.with("a long immutable request identifier", || {
+        return scope[void](mgr, builtin.bitcast[i64](limit), |children| {
+            assert_msg(children.spawn(move || {
+                assert_msg(slot.get_or("") == "a long immutable request identifier", "first child snapshot")
+                slot.with("first child's private binding", || {
+                    ready.complete()
+                    assert_msg(examined.wait().is_ok(), "second child examined")
+                    assert_msg(slot.get_or("") == "first child's private binding", "private child value")
+                })
+                assert_msg(slot.get_or("") == "a long immutable request identifier", "first child restored")
+            }).is_ok(), "first child admitted")
+
+            assert_msg(children.spawn(move || {
+                assert_msg(ready.wait().is_ok(), "first child ready")
+                assert_msg(slot.get_or("") == "a long immutable request identifier", "sibling snapshot")
+                assert_msg((deadline() ?? 0) == limit, "scope deadline inherited")
+                assert_msg(!is_cancelled(), "sibling starts live")
+                cancel_current()
+                assert_msg(is_cancelled(), "sibling observes its cancellation")
+                examined.complete()
+            }).is_ok(), "second child admitted")
+        })
+    })
+    assert_msg(result.is_ok(), "both children joined")
+    assert_msg(slot.get().is_none(), "parent snapshot restored")
+    assert_msg(!is_cancelled(), "sibling cancellation stays in the child")
+}
+
+@test("a snapshot survives the parent's binding")
+fn deferred_start() -> void {
+    let slot = request_id()
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    slot.with("snapshot outlives parent binding", || {
+        assert_msg(mgr.spawn(move || {
+            assert_msg(slot.get_or("") == "snapshot outlives parent binding", "spawn retained snapshot")
+        }).is_ok(), "child admitted")
+    })
+    assert_msg(slot.get().is_none(), "binding was removed before the child runs")
+    assert_msg(mgr.join(0), "deferred child joined")
+}
+
+@test("logging includes scoped trace and typed fields")
+fn logging() -> void {
+    let logger = Logger.create(LogLevel.Info)
+    let ambient = LogFields.empty().str("request", "scoped").int("status", 7).bool_val("cached", true)
+    let line = trace_id().with("f123456789abcdef0123456789abcdef", || {
+        return with_log_fields[String](ambient, || {
+            return logger.info_line("endpoint", LogFields.empty().int("status", 8))
+        })
+    })
+    assert_msg(contains(line, "\"trace_id\":\"f123456789abcdef0123456789abcdef\""), "trace reached the log")
+    assert_msg(contains(line, "\"request\":\"scoped\""), "task metadata reached the log")
+    assert_msg(contains(line, "\"cached\":true"), "typed boolean survived the snapshot")
+    assert_msg(contains(line, "\"status\":8"), "explicit field overrides task metadata")
+    assert_msg(!contains(logger.info_line("unscoped", LogFields.empty()), "\"request\""), "logging scope restored")
+}
+
+struct Language {
+    tag: String,
+}
+
+impl LocalValue for Language {
+    fn encode_local(self) -> String { return self.tag }
+    fn decode_local(value: String) -> Language { return Language { tag: value } }
+}
+
+@test("task locals preserve unsigned bounds and support user codecs")
+fn typed_values() -> void {
+    let bits = Local[u64].create()
+    let maximum: u64 = 18446744073709551615
+    assert_msg(bits.with(maximum, || { return bits.get_or(0) }) == maximum, "unsigned value round-trips")
+    let language = Local[Language].create()
+    let current = language.with(Language { tag: "en-GB" }, || {
+        return language.get_or(Language { tag: "en" })
+    })
+    assert_msg(current.tag == "en-GB" && language.get().is_none(), "custom immutable value round-trips")
+}
+
+@test("a task inherits cancellation after the spawning scope exits")
+fn deferred_scope_cancellation() -> void {
+    let scoped = TaskMgr.isolated(1, 1)
+    defer scoped.destroy()
+    let deferred = TaskMgr.local(1)
+    defer deferred.destroy()
+    let limit = MonoInstant.now().mono_ns + 10000000000
+
+    let result = scope[void](scoped, builtin.bitcast[i64](limit), |children| {
+        assert_msg(children.spawn(move || {
+            assert_msg(deferred.spawn(move || {
+                assert_msg((deadline() ?? 0) == limit, "the exited scope's deadline is still available")
+                assert_msg(is_cancelled(), "the child observes cancellation on scope destruction")
+            }).is_ok(), "deferred child admitted")
+        }).is_ok(), "scoped child admitted")
+    })
+    assert_msg(result.is_ok(), "spawning scope exited")
+    assert_msg(deferred.join(0), "deferred child joined after the scope exited")
+}
+
+@test("a child can poll scope deadline cancellation before its parent joins")
+fn poll_scope_deadline() -> void {
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+    let limit = MonoInstant.now().mono_ns + 500000000
+
+    let result = scope[void](mgr, builtin.bitcast[i64](limit), |children| {
+        assert_msg(children.spawn(move || {
+            defer finished.complete()
+            while !is_cancelled() && MonoInstant.now().mono_ns < limit + 500000000 {}
+            assert_msg(is_cancelled(), "polling observes expiry before the parent joins")
+            assert_msg(with_cancel_shield[bool](100, || { return !is_cancelled() }),
+                       "a shield masks the expired scope deadline")
+        }).is_ok(), "polling child admitted")
+        assert_msg(finished.wait_until(builtin.bitcast[i64](limit + 3000000000)).is_ok(),
+                   "the child finishes polling before scope join")
+    })
+    assert_msg(result.is_err(), "joining after the deadline reports cancellation")
+}

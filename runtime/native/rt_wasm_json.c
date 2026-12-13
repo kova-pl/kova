@@ -1,5 +1,10 @@
 #include "keel/runtime/rt_wasm.h"
 
+#if defined(KEEL_WASM_LAYERED)
+#include "keel/runtime/rt_types.h"
+#include "rt_json_strings.inc"
+#endif
+
 /* The longest expansion here is a 54-bit integer times 5^1075.
  * Limbs are little-endian in base 10^9. Output digits are big-endian. */
 enum { DECIMAL_DIGITS = 800, DECIMAL_LIMB_BASE = 1000000000 };

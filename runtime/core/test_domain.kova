@@ -1,0 +1,435 @@
+//! Deterministic test domains, resource accounting and allocation evidence.
+
+package rt.core.test_domain
+
+import rt.core.allocation.{
+    KOVA_TRACK_CAP, KOVA_TRACK_DROPPED, KOVA_TRACK_HEAP, KOVA_TRACK_MISSING, KOVA_TRACK_START_TIME,
+    kova_core_lock, kova_core_unlock, kova_track_category, kova_track_disable, kova_track_domain_release,
+    kova_track_enable, kova_track_flags, kova_track_has_live, kova_track_heap_resize, kova_track_lock,
+    kova_track_read, kova_track_record_in_domain, kova_track_slot, kova_track_start, kova_track_storage,
+    kova_track_unlock, kova_track_write,
+}
+import rt.core.replay.{kova_replay_rng_state, kova_replay_rng_value}
+import rt.core.report.{KovaReport, kova_report, kova_report_build_id, kova_report_has_build_id}
+
+extern "C" fn malloc(bytes: usize) -> i64
+extern "C" fn free(address: i64)
+extern "C" fn memset(address: i64, fill: i32, bytes: usize) -> i64
+extern "C" fn getenv(name: String) -> i64
+extern "C" fn keel_current_frame() -> i64
+extern "C" fn keel_manual_clock_init(clock: i64, start: i64)
+extern "C" fn keel_domain_boot(domain: i64, id: u64, limit: i64, source: u64)
+extern "C" fn keel_domain_shutdown(domain: i64)
+extern "C" fn keel_domain_budget_used(domain: i64) -> i64
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_rt_alloc_cstr(bytes: usize) -> i64
+extern "C" fn kova_core_empty_cstr() -> i64
+extern "C" fn kova_core_open_test_evidence() -> i64
+extern "C" fn kova_core_finish_test_evidence(stream: i64, report: i64)
+extern "C" fn kova_core_test_alloc_gate() -> i64
+extern "C" fn kova_core_scheduler_active(scheduler: i64) -> usize
+extern "C" fn kova_core_scheduler_stacks(scheduler: i64) -> usize
+extern "C" fn kova_core_system_alloc(layout: KovaLayout, error: i64) -> i64
+extern "C" fn kova_core_system_resize(ptr: i64, old_size: usize, align: usize, new_size: usize) -> bool
+extern "C" fn kova_core_system_realloc(ptr: i64, old_size: usize, align: usize, new_size: usize, error: i64) -> i64
+extern "C" fn kova_core_system_free(ptr: i64, size: usize, align: usize)
+extern "C" fn kova_core_make_test_allocator(td: i64) -> KovaTestAllocator
+
+pub const KOVA_TEST_DOMAIN_SIZE: usize = 3168
+const KOVA_TEST_SEED: i64 = 0
+const KOVA_TEST_RNG: i64 = 8
+const KOVA_TEST_OBJECTS: i64 = 16
+const KOVA_TEST_HANDLES: i64 = 24
+const KOVA_TEST_TASKS: i64 = 32
+const KOVA_TEST_CLOCK: i64 = 40
+const KOVA_TEST_DOMAIN: i64 = 2632
+const KOVA_TEST_ALLOCATIONS: i64 = 3136
+const KOVA_TEST_ALLOCATED: i64 = 3144
+const KOVA_TEST_SCHEDULER: i64 = 3152
+const KOVA_TEST_PREV_DOMAIN: i64 = 3160
+const KOVA_CLOCK_TIMER_COUNT: i64 = 2568
+const KOVA_FRAME_DOMAIN: i64 = 8
+
+@repr(.c)
+struct KovaLayout {
+    size: usize,
+    align: usize,
+}
+
+@repr(.c)
+struct KovaTestAllocator {
+    context: i64,
+    allocate: i64,
+    resize: i64,
+    reallocate: i64,
+    release: i64,
+}
+
+@export("keel_test_seed_from_environment")
+fn kova_test_environment_seed(seed: u64) -> u64 {
+    let value = unsafe { getenv("KEEL_SIM_SEED") }
+    if value == 0 || kova_track_read[u8](value) == 0 { return seed }
+    let mut offset = 0
+    let mut parsed: u64 = 0
+    while true {
+        let byte = kova_track_read[u8](value + offset)
+        if byte == 0 { return parsed }
+        if byte < 48 || byte > 57 { return seed }
+        let digit = builtin.to[u64](byte - 48)
+        let maximum: u64 = 0xffffffffffffffff
+        if parsed > (maximum - digit) / 10 { return seed }
+        parsed = parsed * 10 + digit
+        offset += 1
+    }
+    return parsed
+}
+
+@export("keel_test_domain_init")
+@io
+pub fn kova_test_init(td: i64, seed: u64) {
+    kova_track_start()
+    let _cleared = unsafe { memset(td, 0, KOVA_TEST_DOMAIN_SIZE) }
+    let state: u64 = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+    let id: u64 = if seed == 0 { 1 } else { seed }
+    kova_track_write[u64](td + KOVA_TEST_SEED, seed)
+    kova_track_write[u64](td + KOVA_TEST_RNG, state)
+    unsafe {
+        keel_manual_clock_init(td + KOVA_TEST_CLOCK, 0)
+        keel_domain_boot(td + KOVA_TEST_DOMAIN, id, 0, seed)
+    }
+}
+
+@export("keel_test_domain_rng_next")
+pub fn kova_test_rng(td: i64) -> u64 {
+    let state = kova_replay_rng_state(kova_track_read[u64](td + KOVA_TEST_RNG))
+    kova_track_write[u64](td + KOVA_TEST_RNG, state)
+    return kova_replay_rng_value(state)
+}
+
+fn kova_test_adjust(td: i64, delta: i64, old_size: usize, new_size: usize) {
+    let gate = unsafe { kova_core_test_alloc_gate() }
+    kova_core_lock(gate)
+    let count = kova_track_read[i64](td + KOVA_TEST_ALLOCATIONS)
+    let bytes = kova_track_read[usize](td + KOVA_TEST_ALLOCATED)
+    kova_track_write[i64](td + KOVA_TEST_ALLOCATIONS, count.wrapping_add(delta))
+    kova_track_write[usize](td + KOVA_TEST_ALLOCATED, bytes.wrapping_sub(old_size).wrapping_add(new_size))
+    kova_core_unlock(gate)
+}
+
+@export("kova_core_test_alloc")
+fn kova_test_alloc(td: i64, layout: KovaLayout, error: i64) -> i64 {
+    let ptr = unsafe { kova_core_system_alloc(layout, error) }
+    if ptr != 0 {
+        kova_test_adjust(td, 1, 0, layout.size)
+        let storage = kova_track_storage()
+        if (kova_track_flags(storage) & KOVA_TRACK_HEAP) != 0 {
+            kova_track_record_in_domain(storage, td + KOVA_TEST_DOMAIN, builtin.bitcast[u64](ptr), KOVA_TRACK_HEAP, layout.size)
+        }
+    }
+    return ptr
+}
+
+@export("kova_core_test_resize")
+fn kova_test_resize(td: i64, ptr: i64, old_size: usize, align: usize, new_size: usize) -> bool {
+    if !unsafe { kova_core_system_resize(ptr, old_size, align, new_size) } { return false }
+    kova_test_adjust(td, 0, old_size, new_size)
+    let storage = kova_track_storage()
+    if kova_track_has_live(storage) {
+        let id = builtin.bitcast[u64](ptr)
+        kova_track_lock(storage)
+        kova_track_heap_resize(storage, id, id, new_size)
+        kova_track_unlock(storage)
+    }
+    return true
+}
+
+@export("kova_core_test_free")
+fn kova_test_free(td: i64, ptr: i64, size: usize, align: usize) {
+    if ptr == 0 { return }
+    kova_track_domain_release(builtin.bitcast[u64](ptr), KOVA_TRACK_HEAP)
+    unsafe { kova_core_system_free(ptr, size, align) }
+    kova_test_adjust(td, -1, size, 0)
+}
+
+@export("kova_core_test_realloc")
+fn kova_test_realloc(td: i64, ptr: i64, old_size: usize, align: usize, new_size: usize, error: i64) -> i64 {
+    if new_size == 0 {
+        kova_test_free(td, ptr, old_size, align)
+        if error != 0 { kova_track_write[u32](error, 0) }
+        return 0
+    }
+    if ptr == 0 { return kova_test_alloc(td, KovaLayout { size: new_size, align: align }, error) }
+    let storage = kova_track_storage()
+    let tracking = kova_track_has_live(storage)
+    if tracking { kova_track_lock(storage) }
+    let replacement = unsafe { kova_core_system_realloc(ptr, old_size, align, new_size, error) }
+    if tracking {
+        if replacement != 0 {
+            kova_track_heap_resize(storage, builtin.bitcast[u64](ptr), builtin.bitcast[u64](replacement), new_size)
+        }
+        kova_track_unlock(storage)
+    }
+    if replacement != 0 { kova_test_adjust(td, 0, old_size, new_size) }
+    return replacement
+}
+
+@export("keel_test_domain_allocator")
+fn kova_test_allocator(td: i64) -> KovaTestAllocator {
+    return unsafe { kova_core_make_test_allocator(td) }
+}
+
+@export("keel_test_domain_watch_scheduler")
+fn kova_test_watch(td: i64, scheduler: i64) {
+    kova_track_write[i64](td + KOVA_TEST_SCHEDULER, scheduler)
+}
+
+struct KovaMetrics {
+    objects: i64,
+    handles: i64,
+    active: i64,
+    scheduled: usize,
+    stacks: usize,
+    allocations: usize,
+    bytes: usize,
+    budget: i64,
+    timers: usize,
+}
+
+fn kova_test_metrics(td: i64) -> KovaMetrics {
+    if td == 0 {
+        return KovaMetrics { objects: 0, handles: 0, active: 0, scheduled: 0, stacks: 0,
+            allocations: 0, bytes: 0, budget: 0, timers: 0 }
+    }
+    let gate = unsafe { kova_core_test_alloc_gate() }
+    kova_core_lock(gate)
+    let allocations = kova_track_read[usize](td + KOVA_TEST_ALLOCATIONS)
+    let bytes = kova_track_read[usize](td + KOVA_TEST_ALLOCATED)
+    kova_core_unlock(gate)
+    let scheduler = kova_track_read[i64](td + KOVA_TEST_SCHEDULER)
+    return KovaMetrics {
+        objects: kova_track_read[i64](td + KOVA_TEST_OBJECTS),
+        handles: kova_track_read[i64](td + KOVA_TEST_HANDLES),
+        active: kova_track_read[i64](td + KOVA_TEST_TASKS),
+        scheduled: if scheduler == 0 { 0 } else { unsafe { kova_core_scheduler_active(scheduler) } },
+        stacks: if scheduler == 0 { 0 } else { unsafe { kova_core_scheduler_stacks(scheduler) } },
+        allocations: allocations, bytes: bytes,
+        budget: unsafe { keel_domain_budget_used(td + KOVA_TEST_DOMAIN) },
+        timers: kova_track_read[usize](td + KOVA_TEST_CLOCK + KOVA_CLOCK_TIMER_COUNT),
+    }
+}
+
+fn kova_test_clean(metrics: KovaMetrics) -> bool {
+    return metrics.objects == 0 && metrics.handles == 0 && metrics.active == 0 &&
+        metrics.scheduled == 0 && metrics.stacks == 0 && metrics.allocations == 0 &&
+        metrics.bytes == 0 && metrics.budget == 0 && metrics.timers == 0
+}
+
+@export("keel_test_domain_audit")
+@io
+pub fn kova_test_audit(td: i64, output: i64, capacity: usize) -> bool {
+    let mut report = kova_report(output, capacity)
+    let metrics = kova_test_metrics(td)
+    if kova_test_clean(metrics) { return true }
+    if output == 0 || capacity == 0 { return false }
+    report.text("TestDomain resource leak: live_objects=")
+    report.signed(metrics.objects)
+    report.text(" open_handles=")
+    report.signed(metrics.handles)
+    report.text(" active_tasks=")
+    report.signed(metrics.active)
+    report.text(" scheduled_tasks=")
+    report.unsigned(builtin.to[u64](metrics.scheduled))
+    report.text(" live_stacks=")
+    report.unsigned(builtin.to[u64](metrics.stacks))
+    report.text(" live_allocations=")
+    report.unsigned(builtin.to[u64](metrics.allocations))
+    report.text(" allocated_bytes=")
+    report.unsigned(builtin.to[u64](metrics.bytes))
+    report.text(" budget_bytes=")
+    report.signed(metrics.budget)
+    report.text(" pending_timers=")
+    report.unsigned(builtin.to[u64](metrics.timers))
+    return false
+}
+
+fn kova_test_json_metrics(mut report: KovaReport, metrics: KovaMetrics) {
+    report.text(",\"metrics\":{\"live_objects\":")
+    report.signed(metrics.objects)
+    report.text(",\"open_handles\":")
+    report.signed(metrics.handles)
+    report.text(",\"active_tasks\":")
+    report.signed(metrics.active)
+    report.text(",\"scheduled_tasks\":")
+    report.unsigned(builtin.to[u64](metrics.scheduled))
+    report.text(",\"live_stacks\":")
+    report.unsigned(builtin.to[u64](metrics.stacks))
+    report.text(",\"live_allocations\":")
+    report.unsigned(builtin.to[u64](metrics.allocations))
+    report.text(",\"allocated_bytes\":")
+    report.unsigned(builtin.to[u64](metrics.bytes))
+    report.text(",\"budget_bytes\":")
+    report.signed(metrics.budget)
+    report.text(",\"pending_timers\":")
+    report.unsigned(builtin.to[u64](metrics.timers))
+    report.byte(125)
+}
+
+@export("keel_test_domain_audit_json")
+fn kova_test_audit_json(td: i64, output: i64, capacity: usize) -> usize {
+    let mut report = kova_report(output, capacity)
+    let build_id = kova_report_build_id()
+    let has_build = kova_report_has_build_id(build_id)
+    let metrics = kova_test_metrics(td)
+    let storage = kova_track_storage()
+    let domain = td + KOVA_TEST_DOMAIN
+    kova_track_lock(storage)
+    let mut attributed = 0
+    let mut attributed_heap: usize = 0
+    let mut missing_pcs = false
+    if td != 0 && kova_track_has_live(storage) {
+        for index in 0..KOVA_TRACK_CAP {
+            let slot = kova_track_slot(storage, index)
+            if slot.domain != domain { continue }
+            attributed += 1
+            if slot.allocation.category == KOVA_TRACK_HEAP { attributed_heap += 1 }
+            if slot.allocation.pcs[0] == 0 { missing_pcs = true }
+        }
+    }
+    let missing_sites = metrics.allocations > attributed_heap
+    let dropped = kova_track_read[u64](storage + KOVA_TRACK_DROPPED)
+    let missing_categories = kova_track_read[u32](storage + KOVA_TRACK_MISSING)
+    let partial = !has_build || missing_sites || missing_pcs || dropped != 0 || missing_categories != 0
+    report.envelope(build_id, if td == 0 { "unavailable" } else if partial { "partial" } else { "ok" })
+    report.text("\"window\":{\"start_mono_ns\":")
+    report.unsigned(kova_track_read[u64](storage + KOVA_TRACK_START_TIME))
+    report.text(",\"end_mono_ns\":")
+    report.unsigned(unsafe { keel_monotonic_now_ns() })
+    report.text("},\"shard_epochs\":[],\"dropped\":")
+    report.unsigned(dropped)
+    report.text(",\"missing\":[")
+    let mut preceding = false
+    if td == 0 { preceding = report.missing("test_domain", preceding) }
+    if !has_build { preceding = report.missing("build_id", preceding) }
+    if missing_sites { preceding = report.missing("heap_sites", preceding) }
+    if missing_pcs { preceding = report.missing("create_site_pcs", preceding) }
+    if dropped != 0 { preceding = report.missing("saturated_tracker", preceding) }
+    for index in 0..6 {
+        if (missing_categories & ((1 as u32) << builtin.lossy_to[u32](index))) == 0 { continue }
+        if preceding { report.byte(44) }
+        report.text("\"uninstrumented_")
+        report.text(kova_track_category(index))
+        report.byte(34)
+        preceding = true
+    }
+    report.text("]},\"data\":{\"clean\":")
+    if td == 0 { report.text("null") } else { report.boolean(kova_test_clean(metrics) && attributed == 0) }
+    kova_test_json_metrics(mut report, metrics)
+    report.text(",\"unattributed_count\":")
+    report.unsigned(dropped)
+    report.text(",\"live_sites\":[")
+    if attributed != 0 {
+        let mut comma = false
+        for index in 0..KOVA_TRACK_CAP {
+            let slot = kova_track_slot(storage, index)
+            if slot.domain != domain { continue }
+            let entry = slot.allocation
+            if comma { report.byte(44) }
+            report.text("{\"resource_id\":")
+            report.unsigned(entry.id)
+            report.text(",\"generation\":")
+            report.unsigned(builtin.to[u64](entry.generation))
+            report.text(",\"category\":\"")
+            for category in 0..6 {
+                if entry.category == ((1 as u32) << builtin.lossy_to[u32](category)) {
+                    report.text(kova_track_category(category))
+                    break
+                }
+            }
+            report.text("\",\"bytes\":")
+            report.unsigned(builtin.to[u64](entry.bytes))
+            report.text(",\"owner_task\":")
+            report.unsigned(entry.owner)
+            report.text(",\"create_owner_task\":")
+            report.unsigned(entry.creator)
+            report.text(",\"transferred\":")
+            report.boolean(entry.owner != entry.creator)
+            report.text(",\"create_site_pcs\":[")
+            for pc in 0..4 {
+                if entry.pcs[pc] == 0 { break }
+                if pc != 0 { report.byte(44) }
+                report.text("\"0x")
+                report.hex(entry.pcs[pc], 1)
+                report.byte(34)
+            }
+            report.text("]}")
+            comma = true
+        }
+    }
+    kova_track_unlock(storage)
+    report.text("]}}")
+    return report.length
+}
+
+@export("keel_std_test_domain_create")
+fn kova_std_test_create(seed: u64) -> i64 {
+    let td = unsafe { malloc(KOVA_TEST_DOMAIN_SIZE) }
+    if td == 0 { return 0 }
+    kova_test_init(td, kova_test_environment_seed(seed))
+    let frame = unsafe { keel_current_frame() }
+    if frame != 0 {
+        kova_track_write[i64](td + KOVA_TEST_PREV_DOMAIN, kova_track_read[i64](frame + KOVA_FRAME_DOMAIN))
+        kova_track_write[i64](frame + KOVA_FRAME_DOMAIN, td + KOVA_TEST_DOMAIN)
+    }
+    return td
+}
+
+fn kova_test_append_evidence(td: i64) {
+    let stream = unsafe { kova_core_open_test_evidence() }
+    if stream == 0 { return }
+    // Allow room for process-wide coverage changes between the two passes.
+    let capacity = kova_test_audit_json(td, 0, 0) + 257
+    let text = unsafe { malloc(capacity) }
+    if text == 0 {
+        unsafe { kova_core_finish_test_evidence(stream, 0) }
+        return
+    }
+    let length = kova_test_audit_json(td, text, capacity)
+    unsafe {
+        kova_core_finish_test_evidence(stream, if length < capacity { text } else { 0 })
+        free(text)
+    }
+}
+
+@export("keel_std_test_domain_destroy")
+fn kova_std_test_destroy(td: i64) {
+    if td == 0 { return }
+    if unsafe { getenv("KEEL_TRACK_ALLOC") } != 0 { kova_test_append_evidence(td) }
+    let domain = td + KOVA_TEST_DOMAIN
+    unsafe { keel_domain_shutdown(domain) }
+    let frame = unsafe { keel_current_frame() }
+    if frame != 0 && kova_track_read[i64](frame + KOVA_FRAME_DOMAIN) == domain {
+        kova_track_write[i64](frame + KOVA_FRAME_DOMAIN, kova_track_read[i64](td + KOVA_TEST_PREV_DOMAIN))
+    }
+    unsafe { free(td) }
+}
+
+@export("keel_std_test_domain_rng_next")
+fn kova_std_test_rng(td: i64) -> u64 { return kova_test_rng(td) }
+
+@export("keel_std_test_domain_audit")
+fn kova_std_test_audit(td: i64) -> i32 { return if kova_test_audit(td, 0, 0) { 1 } else { 0 } }
+
+@export("keel_std_test_domain_audit_json")
+fn kova_std_test_audit_json(td: i64) -> i64 {
+    // The domain is quiescent. Allow room for process-wide coverage changes.
+    let length = kova_test_audit_json(td, 0, 0) + 256
+    let output = unsafe { keel_rt_alloc_cstr(length) }
+    if output != 0 && kova_test_audit_json(td, output, length + 1) <= length { return output }
+    return unsafe { kova_core_empty_cstr() }
+}
+
+@export("keel_std_test_domain_track_alloc")
+fn kova_std_test_track(category: i64) -> i32 { return if kova_track_enable(category) { 1 } else { 0 } }
+
+@export("keel_std_test_domain_stop_tracking")
+fn kova_std_test_stop_tracking() { kova_track_disable() }

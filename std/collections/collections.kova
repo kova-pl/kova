@@ -1,7 +1,15 @@
-//! Hash-key and shared storage primitives for collections.
+//! Hash-key, shared storage primitives, unified error/resource contracts, and BitSet for collections.
+//!
+//! Aligned with COL-00 (Container Charter & Unified API Contract) and COL-01
+//! (Per-Container Behavior, Error & Resource Matrix):
+//!   - Closed side-effect taxonomy (`CollectionErrorKind`, `CapacityRejected[T]`, `InsertRejected[T]`,
+//!     `ReplaceRejected[T]`, `UpsertOutcome[K, V]`)
+//!   - Unconsumed input ownership return on `*_reserved` and fixed-capacity failures
+//!   - Fixed-range `BitSet` (`COL-09`) with zero silent growth and zeroed tail padding bits
 
 package std.collections
 
+import std.contracts.math.{requires, ensures, loop_invariant, decreases, model_invariant, proves, assumes, observes, complexity, trusted}
 import std.internal.opaque.{OpaqueHandle}
 
 import vec
@@ -9,6 +17,84 @@ import map
 import deque_heap
 import priority
 import slotmap
+import slice
+import key
+import resource
+
+/// COL-01 unified container error classification (never conflates missing `Option`,
+/// resource/capacity `Result`, trap, or cancellation into a single `false`).
+pub enum CollectionErrorKind {
+    IndexOutOfRange,
+    CapacityExceeded,
+    BudgetExceeded,
+    AllocationFailed,
+    InvalidHandle,
+    RangeMismatch,
+    SequenceExhausted,
+    UnsupportedCapability,
+}
+
+/// COL-00 / COL-01 single-element capacity or resource rejection carrying back
+/// the unconsumed input `value` so ownership is never silently dropped.
+pub struct CapacityRejected[T] {
+    pub kind: CollectionErrorKind,
+    pub value: T,
+}
+
+/// COL-00 / COL-01 indexed insertion rejection returning both the failure reason
+/// and the unconsumed input `value`.
+pub struct InsertRejected[T] {
+    pub kind: CollectionErrorKind,
+    pub value: T,
+}
+
+/// COL-00 / COL-01 in-place `replace` rejection returning the unconsumed `value`
+/// when an index, key, or generational handle is absent/invalid.
+pub struct ReplaceRejected[T] {
+    pub kind: CollectionErrorKind,
+    pub value: T,
+}
+
+/// COL-01 / COL-11 `HashMap` / `BTreeMap` upsert outcome: when an equal key already
+/// existed, the container keeps its original stored key and returns both the
+/// previous `old_value` and the unconsumed incoming `unadopted_key`.
+pub struct UpsertReplaced[K, V] {
+    pub unadopted_key: K,
+    pub old_value: V,
+}
+
+/// COL-08 `Deque.as_slice_ranges` contiguous segment descriptor (`<= 2` ranges).
+pub struct DequeSliceRanges {
+    pub first_start: i64,
+    pub first_len: i64,
+    pub second_start: i64,
+    pub second_len: i64,
+}
+
+/// Physical segments of a circular buffer, in logical iteration order.
+/// The descriptors are valid for the current layout.
+@no_alloc
+@no_suspend
+pub fn circular_slice_ranges(head: i64, len: i64, capacity: i64) -> DequeSliceRanges {
+    if len == 0 {
+        return DequeSliceRanges { first_start: 0, first_len: 0, second_start: 0, second_len: 0 }
+    }
+    let available = capacity - head
+    let first = if len < available { len } else { available }
+    return DequeSliceRanges {
+        first_start: head, first_len: first, second_start: 0, second_len: len - first,
+    }
+}
+
+/// COL-16 pure deterministic container resource & occupancy observation snapshot
+/// (zero hidden I/O, zero allocation, zero mutation).
+pub struct CollectionResourceStats {
+    pub live_len: i64,
+    pub reserved_capacity: i64,
+    pub backing_units: i64,
+    pub reclaimable_slots: i64,
+    pub arena_backed: bool,
+}
 
 extern "C" fn keel_collection_words_create(count: i64) -> i64
 extern "C" fn keel_collection_words_destroy(address: i64) -> void
@@ -16,23 +102,33 @@ extern "C" fn keel_collection_words_destroy(address: i64) -> void
 extern "C" fn keel_collection_word_load(address: i64, index: i64) -> i64
 @no_suspend
 extern "C" fn keel_collection_word_store(address: i64, index: i64, value: i64) -> void
+@no_suspend
 extern "C" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> TypedBuffer
 extern "C" fn keel_typed_buf_create_owned(elem_size: i64, elem_align: i64, initial_cap: i64) -> TypedBuffer
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_data(buffer: TypedBuffer) -> i64
 @no_suspend
 extern "C" fn keel_typed_buf_len(buffer: TypedBuffer) -> i64
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_cap(buffer: TypedBuffer) -> i64
 @no_suspend
 extern "C" fn keel_typed_buf_reserve(buffer: TypedBuffer, needed_cap: i64) -> i64
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_set_len(buffer: TypedBuffer, new_len: i64) -> void
 @no_suspend
 extern "C" fn keel_typed_buf_clear(buffer: TypedBuffer) -> void
 extern "C" fn keel_typed_buf_destroy(buffer: TypedBuffer) -> void
 extern "C" fn keel_typed_buf_is_arena_backed(buffer: TypedBuffer) -> i32
+@pure
+@no_alloc
+@no_suspend
 extern "C" fn keel_collection_hash_string(text: String) -> i64
+@pure
+@no_alloc
+@no_suspend
 extern "C" fn keel_collection_mix_hash(hash: i64) -> i64
 
 // Both compilers lower Vec evacuation using its first field as an ABI word.
@@ -66,22 +162,32 @@ fn allocate_words(count: i64) -> i64 {
     return address
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn contiguous_size[T]() -> i64 {
     let size = sizeof[T]()
     return if size > 0 { size } else { 1 }
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn contiguous_align[T]() -> i64 {
     let alignment = alignof[T]()
     return if alignment > 0 { alignment } else { 1 }
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn contiguous_stride[T]() -> i64 {
     let size = contiguous_size[T]()
     let alignment = contiguous_align[T]()
     return ((size + alignment - 1) / alignment) * alignment
 }
 
+@no_suspend
 fn typed_buffer_create(size: i64, alignment: i64, capacity: i64) -> TypedBuffer {
     let handle = unsafe { keel_typed_buf_create(size, alignment, capacity) }
     assert_eq(if handle != 0 { 1 } else { 0 }, 1)
@@ -94,47 +200,502 @@ fn typed_buffer_reserve(buffer: TypedBuffer, capacity: i64) -> void {
     assert_eq(if ok != 0 { 1 } else { 0 }, 1)
 }
 
+@no_suspend
+@requires(expr: "current_len >= 0 && additional >= 0 && current_len <= 4611686018427387903 && additional <= 4611686018427387903")
+@ensures(expr: "result.is_ok && result.value == current_len + additional && result.value >= current_len")
+@proves(fact: "std.collections.checked_needed_capacity: overflow_checked_additional_reservation")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn checked_needed_capacity(current_len: i64, additional: i64) -> Result[i64, CollectionErrorKind] {
+    if current_len < 0 || additional < 0 {
+        return Err(CollectionErrorKind.IndexOutOfRange)
+    }
+    if current_len > 9223372036854775807 - additional {
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    return Ok(current_len + additional)
+}
+
+/// BC-04 lossless checked conversion from `usize` to non-negative `i64` without `lossy_to`.
+@no_alloc
+@no_suspend
+pub fn checked_usize_to_i64(n: usize) -> Result[i64, CollectionErrorKind] {
+    let raw = builtin.to[u64](n)
+    let max_i64: u64 = 9223372036854775807
+    if raw > max_i64 {
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    return Ok(builtin.bitcast[i64](raw))
+}
+
+/// BC-04 checked inline capacity conversion (`const N: usize` -> `i64`).
+@no_alloc
+@no_suspend
+pub fn inline_cap_to_i64(n: usize) -> i64 {
+    return match checked_usize_to_i64(n) {
+        Ok(v) => v,
+        Err(_) => {
+            assert_msg(false, "inline capacity exceeds i64::MAX")
+            0
+        },
+    }
+}
+
+/// COL-07 pure fixed-capacity push admissibility predicate (`ArrayVec` / `SmallVec`).
+@no_suspend
+@requires(expr: "len >= 0 && cap >= 0 && len <= cap")
+@ensures(expr: "result == (len < cap)")
+@proves(fact: "std.collections.inline_vec_can_push: fixed_capacity_rejects_at_threshold_without_growth")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn inline_vec_can_push(len: i64, cap: i64) -> bool {
+    return len < cap
+}
+
+/// COL-07 pure overflow-checked spill decision for `SmallVec.reserve(additional)`.
+@no_suspend
+@requires(expr: "cur_len >= 0 && additional >= 0 && inline_cap >= 0 && cur_len <= 4611686018427387903 && additional <= 4611686018427387903")
+@ensures(expr: "result.is_ok && ((cur_len + additional > inline_cap) ==> result.value) && ((cur_len + additional <= inline_cap) ==> !result.value)")
+@proves(fact: "std.collections.small_vec_needs_spill: spills_iff_checked_demand_exceeds_inline_budget")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn small_vec_needs_spill(cur_len: i64, additional: i64, inline_cap: i64) -> Result[bool, CollectionErrorKind] {
+    if cur_len < 0 || additional < 0 {
+        return Err(CollectionErrorKind.IndexOutOfRange)
+    }
+    if cur_len > 9223372036854775807 - additional {
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    return Ok(cur_len + additional > inline_cap)
+}
+
+/// COL-07 monotonic spill invariant: `clear` / `pop` never implicitly demote spilled heap storage back to inline.
+@no_suspend
+@requires(expr: "inline_cap >= 0 && heap_cap >= inline_cap")
+@ensures(expr: "(spilled ==> result == heap_cap) && (!spilled ==> result == inline_cap) && result >= inline_cap")
+@proves(fact: "std.collections.small_vec_cap_after_clear: monotonic_spill_preserves_heap_capacity_across_clear")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn small_vec_cap_after_clear(spilled: bool, inline_cap: i64, heap_cap: i64) -> i64 {
+    return if spilled { heap_cap } else { inline_cap }
+}
+
+/// COL-16 exact division-free rational watermark check (`live_len / reserved_capacity <= limit_permille / 1000`).
+@no_suspend
+@requires(expr: "live_len >= 0 && reserved_capacity >= 0 && live_len <= reserved_capacity && reserved_capacity <= 1073741824 && limit_permille >= 0 && limit_permille <= 1000")
+@ensures(expr: "(reserved_capacity == 0 ==> result == (live_len == 0)) && (limit_permille == 1000 ==> result) && (limit_permille == 0 ==> result == (live_len == 0))")
+@proves(fact: "std.collections.resource_within_watermark_permille: exact_rational_load_watermark_without_division_rounding")
+@observes(obligation: "rt.obs.collection_load_permille <= configured_capacity_watermark")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn resource_within_watermark_permille(live_len: i64, reserved_capacity: i64, limit_permille: i64) -> bool {
+    if reserved_capacity <= 0 || limit_permille <= 0 {
+        return live_len == 0
+    }
+    if limit_permille >= 1000 {
+        return live_len <= reserved_capacity
+    }
+    return live_len * 1000 <= reserved_capacity * limit_permille
+}
+
+/// COL-16 pure deterministic utilization permille (`0..1000`) for runtime resource telemetry.
+@no_suspend
+pub fn resource_utilization_permille(live_len: i64, reserved_capacity: i64) -> i64 {
+    if reserved_capacity <= 0 || live_len <= 0 {
+        return 0
+    }
+    if live_len >= reserved_capacity {
+        return 1000
+    }
+    return (live_len * 1000) / reserved_capacity
+}
+
+/// Hash and equality must depend only on stable key data, with equal keys
+/// producing equal hashes. StableKey enables effect checks for custom keys.
 pub trait HashKey {
     fn hash(self) -> i64
     fn equal(self, other: Self) -> bool
 }
 
 impl HashKey for i64 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return self }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: i64) -> bool { return self == other }
 }
 
 impl HashKey for i32 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.to[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: i32) -> bool { return self == other }
 }
 
 impl HashKey for u32 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.to[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: u32) -> bool { return self == other }
 }
 
 impl HashKey for u64 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.bitcast[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: u64) -> bool { return self == other }
 }
 
 impl HashKey for usize {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.bitcast[i64](builtin.to[u64](self)) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: usize) -> bool { return self == other }
 }
 
 impl HashKey for isize {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.to[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: isize) -> bool { return self == other }
 }
 
 impl HashKey for bool {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return if self { 1 } else { 0 } }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: bool) -> bool { return self == other }
 }
 
 impl HashKey for String {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return unsafe { keel_collection_hash_string(self) } }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: String) -> bool { return self == other }
+}
+
+// ============================================================================
+// COL-09: Fixed-Range BitSet (Explicit Integer Domain, Set Algebra & Zeroed Tail)
+// ============================================================================
+
+@no_suspend
+@requires(expr: "num_bits >= 0 && num_bits <= 4611686018427387904")
+@ensures(expr: "(num_bits == 0 ==> result == 0) && (num_bits > 0 ==> (result == (num_bits + 63) / 64 && result * 64 >= num_bits && (result - 1) * 64 < num_bits))")
+@proves(fact: "std.collections.bitset_word_count: exact_64bit_word_ceiling_without_overflow")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn bitset_word_count(num_bits: i64) -> i64 {
+    if num_bits <= 0 {
+        return 0
+    }
+    return (num_bits - 1) / 64 + 1
+}
+
+@no_suspend
+@requires(expr: "rem_bits >= 0 && rem_bits < 64")
+@ensures(expr: "(rem_bits == 0 ==> result == 18446744073709551615) && (rem_bits > 0 ==> result == (1 << rem_bits) - 1)")
+@proves(fact: "std.collections.bitset_tail_word_mask: exact_padding_clear_mask_for_last_u64_word")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn bitset_tail_word_mask(rem_bits: u64) -> u64 {
+    if rem_bits == 0 {
+        return 18446744073709551615
+    }
+    let one: u64 = 1
+    return (one << rem_bits) - one
+}
+
+@no_suspend
+@ensures(expr: "result >= 0 && result <= 64 && (word == 0 ==> result == 0)")
+@proves(fact: "std.collections.popcount_u64: swar_hamming_weight_bounded_0_to_64")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn popcount_u64(word: u64) -> i64 {
+    let m1: u64 = 6148914691236517205
+    let m2: u64 = 3689348814741910323
+    let m4: u64 = 1085102592571150095
+    let h01: u64 = 72340172838076673
+    let mut x = word - ((word >> 1) & m1)
+    x = (x & m2) + ((x >> 2) & m2)
+    x = (x + (x >> 4)) & m4
+    let sum = (x.wrapping_mul(h01)) >> 56
+    return builtin.bitcast[i64](sum)
+}
+
+/// Fixed integer domain `[0, bit_len)` set (`COL-09`).
+/// Out-of-range operations return `Result[..., CollectionErrorKind]` and never
+/// silently grow the domain; only `resize` changes `bit_len`, keeping all tail
+/// padding bits strictly zeroed.
+pub struct BitSet {
+    words: Vec[u64],
+    num_bits: i64,
+}
+
+impl BitSet {
+    pub fn with_bit_len(num_bits: i64) -> BitSet {
+        assert_msg(num_bits >= 0, "BitSet domain length must be non-negative")
+        let wc = bitset_word_count(num_bits)
+        let words = Vec[u64].with_capacity(wc)
+        let mut i = 0
+        while i < wc {
+            words.push(0)
+            i += 1
+        }
+        return BitSet { words: words, num_bits: num_bits }
+    }
+
+    pub fn new(num_bits: i64) -> BitSet {
+        return BitSet.with_bit_len(num_bits)
+    }
+
+    @doc(hidden)
+    pub fn create(num_bits: i64) -> BitSet { return BitSet.new(num_bits) }
+
+    @no_suspend
+    @ensures(expr: "result == self.num_bits")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn bit_len(self) -> i64 {
+        return self.num_bits
+    }
+
+    @no_suspend
+    fn mask_tail(self) -> void {
+        let wc = self.words.len()
+        if wc <= 0 || self.num_bits <= 0 {
+            return
+        }
+        let rem = builtin.bitcast[u64](self.num_bits % 64)
+        if rem != 0 {
+            let mask = bitset_tail_word_mask(rem)
+            let last = wc - 1
+            let cur = self.words.index_get(last)
+            let _ = self.words.set(last, cur & mask)
+        }
+    }
+
+    @no_suspend
+    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
+    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_some) && ((bit >= 0 && bit < self.num_bits) ==> result.is_some)")
+    @proves(fact: "std.collections.BitSet.get: checked_domain_lookup_never_reads_oob_word")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn get(self, bit: i64) -> Option[bool] {
+        if bit < 0 || bit >= self.num_bits {
+            return None
+        }
+        let w_idx = bit / 64
+        let shift = builtin.bitcast[u64](bit % 64)
+        let one: u64 = 1
+        let word = self.words.index_get(w_idx)
+        return Some(((word >> shift) & one) != 0)
+    }
+
+    @no_suspend
+    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
+    @ensures(expr: "(bit < 0 || bit >= self.num_bits) ==> !result")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn contains(self, bit: i64) -> bool {
+        return match self.get(bit) {
+            Some(flag) => flag,
+            None => false,
+        }
+    }
+
+    @no_suspend
+    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
+    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> (result.is_ok && buf_len(self.words.handle) == old(buf_len(self.words.handle))))")
+    @proves(fact: "std.collections.BitSet.insert: rejects_out_of_domain_bit_without_growth")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn insert(self, bit: i64) -> Result[bool, CollectionErrorKind] {
+        if bit < 0 || bit >= self.num_bits {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let w_idx = bit / 64
+        let shift = builtin.bitcast[u64](bit % 64)
+        let one: u64 = 1
+        let mask = one << shift
+        let old_word = self.words.index_get(w_idx)
+        let was_new = (old_word & mask) == 0
+        let _ = self.words.set(w_idx, old_word | mask)
+        return Ok(was_new)
+    }
+
+    @no_suspend
+    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
+    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> (result.is_ok && buf_len(self.words.handle) == old(buf_len(self.words.handle))))")
+    @proves(fact: "std.collections.BitSet.remove: clears_bit_in_place_without_shrinking_or_growing")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn remove(self, bit: i64) -> Result[bool, CollectionErrorKind] {
+        if bit < 0 || bit >= self.num_bits {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let w_idx = bit / 64
+        let shift = builtin.bitcast[u64](bit % 64)
+        let one: u64 = 1
+        let mask = one << shift
+        let old_word = self.words.index_get(w_idx)
+        let existed = (old_word & mask) != 0
+        let all_ones: u64 = 18446744073709551615
+        let _ = self.words.set(w_idx, old_word & (all_ones ^ mask))
+        return Ok(existed)
+    }
+
+    @no_suspend
+    @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
+    @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> result.is_ok)")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn toggle(self, bit: i64) -> Result[bool, CollectionErrorKind] {
+        if bit < 0 || bit >= self.num_bits {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let w_idx = bit / 64
+        let shift = builtin.bitcast[u64](bit % 64)
+        let one: u64 = 1
+        let mask = one << shift
+        let next_word = self.words.index_get(w_idx) ^ mask
+        let _ = self.words.set(w_idx, next_word)
+        return Ok((next_word & mask) != 0)
+    }
+
+    pub fn count(self) -> i64 {
+        let wc = self.words.len()
+        let mut total = 0
+        let mut i = 0
+        while i < wc {
+            total += popcount_u64(self.words.index_get(i))
+            i += 1
+        }
+        return total
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.count() == 0
+    }
+
+    pub fn clear(self) -> void {
+        let wc = self.words.len()
+        let mut i = 0
+        while i < wc {
+            let _ = self.words.set(i, 0)
+            i += 1
+        }
+    }
+
+    /// Explicit domain resize (`COL-09`); clears newly added bits and masks tail padding.
+    pub fn resize(mut self, new_num_bits: i64) -> Result[BitSet, CollectionErrorKind] {
+        if new_num_bits < 0 {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let new_wc = bitset_word_count(new_num_bits)
+        let out = BitSet.with_bit_len(new_num_bits)
+        let copy_wc = if self.words.len() < new_wc { self.words.len() } else { new_wc }
+        let mut i = 0
+        while i < copy_wc {
+            let _ = out.words.set(i, self.words.index_get(i))
+            i += 1
+        }
+        out.mask_tail()
+        self.words.destroy()
+        return Ok(out)
+    }
+
+    pub fn union(self, other: BitSet) -> Result[BitSet, CollectionErrorKind] {
+        if self.num_bits != other.num_bits {
+            return Err(CollectionErrorKind.RangeMismatch)
+        }
+        let out = BitSet.with_bit_len(self.num_bits)
+        let wc = self.words.len()
+        let mut i = 0
+        while i < wc {
+            let _ = out.words.set(i, self.words.index_get(i) | other.words.index_get(i))
+            i += 1
+        }
+        out.mask_tail()
+        return Ok(out)
+    }
+
+    pub fn intersection(self, other: BitSet) -> Result[BitSet, CollectionErrorKind] {
+        if self.num_bits != other.num_bits {
+            return Err(CollectionErrorKind.RangeMismatch)
+        }
+        let out = BitSet.with_bit_len(self.num_bits)
+        let wc = self.words.len()
+        let mut i = 0
+        while i < wc {
+            let _ = out.words.set(i, self.words.index_get(i) & other.words.index_get(i))
+            i += 1
+        }
+        out.mask_tail()
+        return Ok(out)
+    }
+
+    pub fn difference(self, other: BitSet) -> Result[BitSet, CollectionErrorKind] {
+        if self.num_bits != other.num_bits {
+            return Err(CollectionErrorKind.RangeMismatch)
+        }
+        let out = BitSet.with_bit_len(self.num_bits)
+        let wc = self.words.len()
+        let all_ones: u64 = 18446744073709551615
+        let mut i = 0
+        while i < wc {
+            let _ = out.words.set(i, self.words.index_get(i) & (all_ones ^ other.words.index_get(i)))
+            i += 1
+        }
+        out.mask_tail()
+        return Ok(out)
+    }
+
+    /// Ascending domain order snapshot (`COL-09`).
+    pub fn to_vec(self) -> Vec[i64] {
+        let out = Vec[i64].with_capacity(self.count())
+        let mut b = 0
+        while b < self.num_bits {
+            if self.contains(b) {
+                out.push(b)
+            }
+            b += 1
+        }
+        return out
+    }
+
+    pub fn resource_stats(self) -> CollectionResourceStats {
+        return CollectionResourceStats {
+            live_len: self.count(),
+            reserved_capacity: self.num_bits,
+            backing_units: self.words.len(),
+            reclaimable_slots: self.num_bits - self.count(),
+            arena_backed: self.words.is_arena_backed(),
+        }
+    }
+
+    /// @deprecated(hidden): Use destroy().
+    pub fn release(self) -> void {
+        self.words.destroy()
+    }
+
+    pub fn destroy(self) -> void {
+        self.words.destroy()
+    }
 }

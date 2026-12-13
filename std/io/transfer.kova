@@ -1,0 +1,122 @@
+//! Ownership handoff for completion-based I/O using pinned arena buffers.
+
+package std.io
+
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.mem.{ArenaMgr}
+
+extern "C" fn keel_mem_current() -> usize
+extern "C" fn keel_chunk_mgr_alloc_bytes(handle: usize, bytes: usize) -> usize
+extern "C" fn kova_arena_dma_pin(handle: *mut u8, address: *const u8) -> bool
+extern "C" fn kova_arena_dma_unpin(handle: *mut u8, address: *const u8) -> bool
+
+pub enum IoTransferErr[B] {
+    Returned(IoErr, B),
+    CanceledInFlight(IoErr),
+}
+
+pub enum DmaTransferState {
+    Submitted,
+    OrphanedCanceling,
+    CompletedReady,
+    OrphanQuiesced,
+}
+
+@repr(.c)
+pub struct DmaCompletion {
+    operation: u64,
+}
+
+// OS adapters call this only for a final completion or after immediate
+// submission failure. The extern declaration requires an unsafe call site.
+@internal
+pub extern "C" fn kova_arena_dma_final_completion(operation: u64) -> DmaCompletion
+
+@unique
+pub struct ArenaDmaBuffer {
+    arena: *mut u8,
+    data: *const u8,
+    size: usize,
+}
+
+impl ArenaDmaBuffer {
+    pub fn new(arena: ArenaMgr, size: usize) -> Result[ArenaDmaBuffer, IoErr] {
+        return ArenaDmaBuffer.allocate(arena, size)
+    }
+
+    // Keep the arena handle live through allocation and pin admission.
+    pub fn allocate(arena: ArenaMgr, size: usize) -> Result[ArenaDmaBuffer, IoErr] {
+        if size == 0 { return Err(IoErr.InvalidInput) }
+        let handle = with (mem: arena) { unsafe { keel_mem_current() } }
+        let address = unsafe { keel_chunk_mgr_alloc_bytes(handle, size) }
+        if address == 0 { return Err(IoErr.BufferFull) }
+        let manager = unsafe { ptr.from_addr[*mut u8](handle) }
+        let data = unsafe { ptr.from_addr[*const u8](address) }
+        if !unsafe { kova_arena_dma_pin(manager, data) } { return Err(IoErr.Other) }
+        return Ok(ArenaDmaBuffer { arena: manager, data: data, size: size })
+    }
+
+    pub fn address(self) -> usize { return builtin.addr(self.data) }
+    pub fn len(self) -> usize { return self.size }
+
+    pub fn destroy(move self) -> void {
+        let ArenaDmaBuffer { arena, data, size: _size } = move self
+        assert_msg(unsafe { kova_arena_dma_unpin(arena, data) }, "E0981: arena DMA pin was already released")
+    }
+
+    // Move the buffer into the completion owner before handing its address
+    // to the kernel. The owner must retain the transfer through completion.
+    pub fn submit(move self) -> DmaTransfer {
+        return DmaTransfer {
+            buffer: move self,
+            operation: unsafe { keel_resource_next_incarnation() },
+            phase: DmaTransferState.Submitted,
+        }
+    }
+}
+
+@unique
+pub struct DmaTransfer {
+    buffer: ArenaDmaBuffer,
+    operation: u64,
+    phase: DmaTransferState,
+}
+
+impl DmaTransfer {
+    pub fn operation_id(self) -> u64 { return self.operation }
+    pub fn state(self) -> DmaTransferState { return self.phase }
+
+    // Request cancellation in the OS adapter after detaching the waiter.
+    // The completion owner still holds the buffer and its pin.
+    pub fn cancel(mut self, error: IoErr) -> IoTransferErr[ArenaDmaBuffer] {
+        self.phase = DmaTransferState.OrphanedCanceling
+        return IoTransferErr[ArenaDmaBuffer].CanceledInFlight(error)
+    }
+
+    pub fn complete(move self, completion: DmaCompletion) -> Result[Option[ArenaDmaBuffer], DmaTransfer] {
+        if completion.operation != self.operation { return Err(move self) }
+        let orphaned = match self.phase {
+            DmaTransferState.OrphanedCanceling => true,
+            _ => false,
+        }
+        let phase = if orphaned { DmaTransferState.OrphanQuiesced } else { DmaTransferState.CompletedReady }
+        let DmaTransfer { buffer: move buffer, operation: _id, phase: _submitted } = move self
+        match phase {
+            DmaTransferState.OrphanQuiesced => {
+                (move buffer).destroy()
+                return Ok(None)
+            },
+            _ => { return Ok(Some(move buffer)) },
+        }
+    }
+
+    // A failed submission or final I/O error can return the owned buffer if
+    // the waiter is still attached. The returned buffer owns its pin.
+    pub fn complete_failed(move self, completion: DmaCompletion, error: IoErr) -> Result[IoTransferErr[ArenaDmaBuffer], DmaTransfer] {
+        let returned = try (move self).complete(completion)
+        match move returned {
+            Some(move buffer) => { return Ok(IoTransferErr[ArenaDmaBuffer].Returned(error, move buffer)) },
+            None => { return Ok(IoTransferErr[ArenaDmaBuffer].CanceledInFlight(error)) },
+        }
+    }
+}

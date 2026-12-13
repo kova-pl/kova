@@ -1,0 +1,53 @@
+//! Top-level `rt.mem` subsystem entry bridging Arena/Island/FrozenVersionSlot primitives
+//! with `rt.obs.ledger` owner-bound byte accounting (KOV-632).
+//!
+//! Pure Kovar with zero imports from `std.*` or `stage1.*`.
+
+package tests.models.rt_mem
+
+import tests.models.rt_mem.arena.{ArenaAllocatorState, ArenaAllocOutcome, try_arena_alloc}
+import tests.models.rt_mem.frozen_slot.{FrozenVersionSlot, compute_slot_resident_bytes}
+import tests.models.rt_mem.island.{IslandHeader, can_reclaim_island_storage, can_restore_parent_write_access}
+import rt.obs.ledger.{OwnerResourceLedger, account_retain_alloc, advance_retained_integral}
+
+@pure
+@no_suspend
+pub fn mem_arena_alloc_and_account(
+    arena: ArenaAllocatorState,
+    ledger: OwnerResourceLedger,
+    req_size: usize,
+    align_bytes: usize,
+    now_ns: u64,
+) -> OwnerResourceLedger {
+    let outcome: ArenaAllocOutcome = try_arena_alloc(arena, req_size, align_bytes)
+    if outcome.status_code != (builtin.lossy_to[u8](0)) {
+        return advance_retained_integral(ledger, now_ns)
+    }
+    let newly_committed = if outcome.next_state.committed_bytes > arena.committed_bytes {
+        outcome.next_state.committed_bytes - arena.committed_bytes
+    } else {
+        builtin.lossy_to[u64](0)
+    }
+    return account_retain_alloc(ledger, req_size as u64, newly_committed, now_ns)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn mem_island_write_restorable(island: IslandHeader) -> bool {
+    return can_restore_parent_write_access(island)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn mem_island_reclaimable(island: IslandHeader) -> bool {
+    return can_reclaim_island_storage(island)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn mem_slot_resident_bytes(slot: FrozenVersionSlot) -> u64 {
+    return compute_slot_resident_bytes(slot)
+}

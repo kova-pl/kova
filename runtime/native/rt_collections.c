@@ -198,6 +198,10 @@ KEEL_WASM_ABI void keel_typed_buf_check_version(int64_t handle, uint32_t expecte
         keel_trap(KEEL_RT_TRAP_TEXT("collection changed during iteration"));
 }
 
+KEEL_WASM_ABI void keel_typed_buf_check_unpinned(int64_t handle) {
+    if (handle) collection_check_unpinned(typed_buf(handle)->iter_pin);
+}
+
 KEEL_WASM_ABI void keel_typed_buf_iter_begin(int64_t handle) {
     if (!handle) return;
     typed_buf_t* buffer = typed_buf(handle);

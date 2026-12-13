@@ -1,0 +1,51 @@
+// Linux reactor PAL conformance through the production epoll registration.
+package tests.conformance.rt_io_reactor_linux
+
+import rt.io.reactor.{reactor_wakeup_sentinel_token}
+import rt.sys.mod.{HostOsKind}
+import rt.sys.reactor_posix.{sys_eventfd2_nonblock, sys_fd_close, sys_fd_write}
+import std.mem.{__alloc_state, __free_state}
+
+@repr(.c)
+struct Ready { fd: i64, generation: usize, events: u32, status: i32 }
+
+extern "C" fn kova_pal_poll_open(handles: usize) -> bool
+extern "C" fn kova_pal_poll_close(handles: usize)
+extern "C" fn kova_pal_poll_signal(handles: usize) -> bool
+extern "C" fn kova_pal_poll_ctl(handles: usize, fd: i64, generation: usize, events: u32, enabled: u32) -> i32
+extern "C" fn kova_pal_poll_wait(handles: usize, changes: usize, count: i32, ready: usize, timeout: u64) -> i32
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@test("eventfd wake reservation and explicit epoll one-shot rearm")
+fn test_linux_reactor_wake_event() {
+    let scratch = __alloc_state(32 + 64 * 24)
+    assert(scratch != 0)
+    defer { __free_state(scratch) }
+    let handles = builtin.lossy_to[usize](scratch)
+    let ready = handles + 32
+    assert(unsafe { kova_pal_poll_open(handles) })
+    defer { unsafe { kova_pal_poll_close(handles) } }
+    assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 0) }, 0)
+    assert(unsafe { kova_pal_poll_signal(handles) })
+    assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 100000000) }, 1)
+    let wake = unsafe { ptr_load[Ready](scratch + 32, 0) }
+    assert_eq(wake.generation as u64, reactor_wakeup_sentinel_token())
+    assert_eq(reactor_wakeup_sentinel_token(), 0)
+    assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 0) }, 0)
+
+    let fd = sys_eventfd2_nonblock(HostOsKind.Linux, false, 0)
+    assert_eq(fd.errno, 0)
+    assert(fd.value >= 0 && fd.value <= 2147483647)
+    let descriptor = builtin.truncate[i32](fd.value)
+    defer { let _ = sys_fd_close(HostOsKind.Linux, false, descriptor) }
+    unsafe { ptr_store[u64](scratch + 24, 0, 1) }
+    assert_eq(sys_fd_write(HostOsKind.Linux, false, descriptor, handles + 24, 8).value, 8)
+    assert_eq(unsafe { kova_pal_poll_ctl(handles, fd.value, 1, 1, 0) }, 0)
+    assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 100000000) }, 1)
+    let event = unsafe { ptr_load[Ready](scratch + 32, 0) }
+    assert_eq(event.generation, 1)
+    assert_eq(event.events, 1)
+    assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 0) }, 0)
+    assert_eq(unsafe { kova_pal_poll_ctl(handles, fd.value, 1, 1, 1) }, 0)
+    assert_eq(unsafe { kova_pal_poll_wait(handles, 0, 0, ready, 100000000) }, 1)
+}

@@ -1,6 +1,6 @@
 /*
- * Ultra-thin AArch64 AAPCS64 stackful coroutine switch & Linux/Darwin raw syscall leaves (KOV-526).
- * Zero C runtime state, zero heap allocation, zero libc errno/TLS access.
+ * AArch64 AAPCS64 stackful coroutine switch, Linux syscall leaf, and Darwin
+ * libSystem adapters for calls with variadic arguments on the stack.
  *
  * CoroContextAapcs layout (176 bytes, 16-byte aligned):
  *   0x00..0x48: x19..x28
@@ -68,12 +68,11 @@ KOVAR_SYM(kovar_coro_entry_aapcs):
     .globl KOVAR_SYM(kovar_posix_syscall7)
 KOVAR_SYM(kovar_posix_syscall7):
 #if defined(__APPLE__)
-    cmp     x0, #3
-    and     x16, x1, #0xffffff
+    mov     x0, #-38  // Darwin OS calls go through libSystem.
+    ret
 #else
     cmp     x0, #2
     mov     x8, x1
-#endif
     b.ne    2f
     mov     x0, x2
     mov     x1, x3
@@ -81,20 +80,47 @@ KOVAR_SYM(kovar_posix_syscall7):
     mov     x3, x5
     mov     x4, x6
     mov     x5, x7
-#if defined(__APPLE__)
-    ldr     x6, [sp]  // Seventh kernel argument follows the two dispatcher tags.
-    svc     #0x80
-    b.cc    1f
-    neg     x0,  x0
-1:
-#else
     svc     #0
-#endif
     ret
 2:
     mov     x0, #-38
     ret
+#endif
 
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+    .macro KOVA_DARWIN_VARIADIC name, callee, argument
+    .p2align 2
+    .globl \name
+\name:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    sub     sp, sp, #16
+    str     \argument, [sp]
+    bl      \callee
+    add     sp, sp, #16
+    ldp     x29, x30, [sp], #16
+    ret
+    .endm
+
+    KOVA_DARWIN_VARIADIC _kova_darwin_fcntl_int, _fcntl, x2
+    KOVA_DARWIN_VARIADIC _kova_darwin_openat_mode, _openat, x3
+
+    .p2align 2
+    .globl _kova_darwin_enable_nosigpipe
+_kova_darwin_enable_nosigpipe:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    sub     sp, sp, #16
+    mov     w1, #0xffff  // SOL_SOCKET
+    mov     w2, #0x1022  // SO_NOSIGPIPE
+    mov     w4, #1
+    str     w4, [sp]
+    mov     x3, sp
+    mov     w4, #4
+    bl      _setsockopt
+    add     sp, sp, #16
+    ldp     x29, x30, [sp], #16
+    ret
+#else
     .section .note.GNU-stack,"",@progbits
 #endif

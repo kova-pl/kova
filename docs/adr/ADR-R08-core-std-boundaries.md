@@ -27,6 +27,26 @@ This ADR deliberately adds no compiler or runtime source. Landing the contract
 and auditor now gives R02, R03, and T03 a stable boundary to merge against
 without creating a source dependency on the extraction work.
 
+## Stage A and Stage B SDKs
+
+Stage A uses the explicit Tier 0 inputs in `cmake/std_bootstrap_tier0.txt`.
+The LZ4 and compression-types sources are Tier 0 for the compiler snapshot
+codec even though the release manifest classifies `std.compress` as a battery.
+
+`cmake --build build --target std-precompile` writes package metadata,
+deterministic static archives, and a package manifest under
+`build/std-sdk/std/cache/<triple>/`. Set `KOVA_STD_TARGETS` to a
+semicolon-separated list of supported triples to build multiple overlays.
+Each `kova-std-<triple>.tar.gz` can be extracted over an installed SDK. The
+bundled sources provide generic bodies and legacy package dependency and
+ABI information when compiling consumers.
+
+The SDK's `index/std_capability_index.json` lists Stable and Beta entry
+points using a shared `std.` prefix. Core packages default to Stable and
+batteries default to Beta. A manifest entry may specify its stability
+explicitly. `kova std <package> --compact` reads the corresponding public
+signature slice directly from the installed or build index.
+
 ## Live Inventory and Closure
 
 The baseline was re-derived from the checkout, not copied from the exploratory

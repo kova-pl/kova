@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-// Hierarchical CancelState node embedded in TaskScope
+// Hierarchical cancellation state with legacy ABI storage.
 #define KEEL_CANCEL_MAX_CHILDREN 16
 
 struct keel_cancel_state {
@@ -21,7 +21,7 @@ struct keel_cancel_state {
     int64_t deadline_ns;
     struct keel_cancel_state* parent;
     struct keel_cancel_state* children[KEEL_CANCEL_MAX_CHILDREN];
-    size_t child_count;
+    struct keel_cancel_owner* owner;
     keel_wait_queue_t waiters;
 };
 

@@ -3,16 +3,22 @@ package kova_stage1
 import host_codegen_driver
 import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
+import direct_x86_64.dir_lower.{
+    DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
+    direct_x86_64_windows_target, direct_x86_64_object_for_target,
+    DxHotpatch, direct_x86_64_hotpatch_object, direct_x86_64_hotpatch_body,
+}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
-import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import host_artifact_cache
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_native_object, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
 import host_hotpatch_uds
 import host_driver_tools
 import host_test_runner.{
-    TEST_IMAGE_ROOT_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV, TestTodoCase, TestBatchDecision, TestBatchPlan, TestBatchStaging,
     host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
     host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
 }
@@ -20,7 +26,6 @@ import host_test_runner.{
 import host_platform_services
 
 import host_frontend_cache
-import opt.cacheable_env_key.{cacheable_environment_fingerprint}
 import host_noop_fastpath.{host_noop_build}
 
 import runtime_abi
@@ -53,6 +58,19 @@ import analysis_export
 import syntax
 import fmt_layout
 import kir_verify
+import kir_verify_borrow
+import kpir_reads
+import stage1.pir.kpir_incremental.{KpirDeclarationRead}
+import llvm_kir_module
+import llvm_lower_types
+import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
+import stage1.pir.pir_model.{PirDigest, PirModule, PirReadPools}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate}
+import std.fmt.{fmt_hex_lower}
+import std.crypto.{blake3_hex}
+import kir_lines
 import driver_main
 import driver_cli
 import driver_check
@@ -64,32 +82,196 @@ import driver_stdio
 import build_engine
 import build_fetch
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.mem.{ArenaMgr}
-import std.text.{find_byte_offset, split_vec}
+import std.text.{contains, find_byte_offset, split_vec}
 import kova_s1_frontend
 
-fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
-    let key = frontend_cache_options_key("check-target", opts, project, input)
-    let identity = cacheable_environment_fingerprint("check-source", [key, input])
-    let status = host_frontend_check(project, input, identity, || {
+fn stage1_verify_lowering(opts: CliOptions, testing: bool) -> bool {
+    if testing || opts.verify_llvm { return true }
+    let setting = unsafe { keel_env_get("KEEL_VERIFY_MIDEND") }
+    if setting == "1" { return true }
+    if setting == "0" { return false }
+    let ci = unsafe { keel_env_get("CI") }
+    return opts.opt_level == 0 || (ci != "" && ci != "false" && ci != "0")
+}
+
+fn stage1_verify_emitted_kir(st: CompilerState, kir: String, input: String, verify_lowering: bool) -> bool {
+    defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
+    if verify_lowering {
+        return kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLOSURES) &&
+            kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLEANUP)
+    }
+    return kir_verify_report(st, kir, input)
+}
+
+struct CheckVerification {
+    lines: Vec[String],
+    pir_facts: PirCheckContext,
+    verify_lowering: bool,
+    trace_memory: bool,
+}
+
+fn stage1_verify_check_lines(st: CompilerState, live: Vec[String], input: String,
+                             verify_lowering: bool, frontend: Option[Vec[HirFrontendBody]]) -> bool {
+    defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
+    if verify_lowering {
+        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory, frontend), KIR_VERIFY_CLOSURES) &&
+            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory, frontend), KIR_VERIFY_CLEANUP)
+    }
+    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory, frontend), KIR_VERIFY_FINAL)
+}
+
+fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
+                        verify_final: bool) -> String {
+    let verify_lowering = stage1_verify_lowering(opts, false)
+    let retain = verify_lowering || verify_final
+    let header = Vec[String].new()
+    let body = Vec[String].new()
+    defer { header.destroy(); body.destroy() }
+    let status = compile_program(st, starts, timings, true, opts.build_timings,
+        Some(KirCheckOutput { header: header, body: body, retain: retain }))
+    if status == "" || !retain { return status }
+    let live = Vec[String].new()
+    kir_reachable_lines(header, body, live)
+    stage_mem_mark(st.trace_memory, "kir_reachable_lines")
+    if let Some(plans) = opts.check_verification {
+        plans.push(CheckVerification {
+            lines: live, pir_facts: stage1_pir_check_context(st),
+            verify_lowering: verify_lowering, trace_memory: st.trace_memory,
+        })
+        return status
+    }
+    defer live.destroy()
+    if !stage1_verify_check_lines(st, live, input, verify_lowering, st.hir_frontend_bodies) { return "" }
+    if let Some(codegen) = opts.pir_codegen {
+        if !codegen(st, live) { return "" }
+    } else if opts.analysis_path != "" {
+        if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
+    } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
+    return status
+}
+
+fn stage1_restore_loaded_sources(project: i64, packed: Bytes) {
+    let mut start = 0
+    // The packed list contains NUL separators, which Bytes.to_str rejects.
+    while let Some(end) = packed.index_of_byte(0, start) {
+        if end > start {
+            let path = packed.slice(start, end) catch { return }
+            defer path.destroy()
+            if let Ok(text) = path.to_str() { host_record_loaded_source(project, text) }
+        }
+        start = end + 1
+    }
+}
+
+fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i64) -> i64 {
+    // Direct diagnostics can contain absolute paths or virtual paths in
+    // source spans and messages. Bind the presentation to the checkout.
+    let key = cacheable_environment_fingerprint("check-target-report", [
+        frontend_cache_options_key("check-target", opts, project, input),
+        if opts.json_diagnostics { "json" } else { "human" }, input, host_project_root(project),
+        host_std_root(), host_source_root(), host_installed_root(), hps_real("."), opts.libc_mode,
+    ])
+    let result = host_frontend_check(opts.frontend, project, input, key, false, || {
         let diagnosed = Vec[bool].with_capacity(1)
         defer diagnosed.destroy()
         diagnosed.push(false)
-        return with (HFC_CHECK_DIAGNOSTIC: diagnosed) {
-            let kir = compile_input(input, project, false, opts, 0, 0, 0, true)
-            if kir == "" { ("failed", false) }
-            else { ("ok", !diagnosed.index_get(0)) }
+        let capture = Vec[CheckDiagnosticSnapshot].with_capacity(1)
+        defer capture.destroy()
+        let mut check_options = opts
+        check_options.check_diagnostics = Some(diagnosed)
+        if opts.json_diagnostics { check_options.check_capture = Some(capture) }
+        let diag_buf = Bytes.owned_with_capacity(0) catch { return ("failed", false) }
+        defer diag_buf.destroy()
+        let loaded_buf = Bytes.owned_with_capacity(0) catch { return ("failed", false) }
+        defer loaded_buf.destroy()
+        let verification_arena = ArenaMgr.create(9223372036854775807)
+        let (ok, has_diag) = with (mem: verification_arena) {
+            let frontend_arena = ArenaMgr.create(9223372036854775807)
+            let plans = Vec[CheckVerification].with_capacity(1)
+            check_options.check_verification = Some(plans)
+            let compiled = with (mem: frontend_arena) {
+                let status = compile_input(input, project, false, check_options, timings, 0, 0, true, None)
+                // Keep only reachable forms and the source facts the verifier
+                // needs, so the frontend arena can retire before verification.
+                if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
+                if let Some(snapshot) = capture.pop() { capture.push(frontend_arena.evacuate(snapshot)) }
+                host_snapshot_loaded_sources_into(project, loaded_buf)
+                status != ""
+            }
+            host_reset_loaded_sources(project)
+            frontend_arena.destroy()
+            let mut ok = compiled
+            let mut verifier = st_new(false)
+            verifier.check_diagnostics = Some(diagnosed)
+            write_state_cell(verifier.json_diagnostics, flag(opts.json_diagnostics))
+            if let Some(plan) = plans.get(0) {
+                verifier.trace_memory = plan.trace_memory
+                stage_mem_mark(plan.trace_memory, "frontend_released")
+                let verified = stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, plan.pir_facts.frontend_bodies) &&
+                    kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
+                ok = ok && verified
+            }
+            let has_diag = if let Some(snapshot) = capture.get(0) {
+                diag_buf.append_str(check_diagnostic_json(snapshot, verifier)).is_ok()
+            } else {
+                false
+            }
+            (ok, has_diag)
         }
+        verification_arena.destroy()
+        stage1_restore_loaded_sources(project, loaded_buf)
+        if opts.json_diagnostics {
+            let diagnostic = if has_diag { (diag_buf.to_str() catch { "null" }) + "" } else { "null" }
+            let status = if ok { "0" } else { "1" }
+            let report = "{\"status\":" + status + ",\"diagnostic\":" + diagnostic + "}"
+            return (report, ok && diagnostic != "null")
+        }
+        return if !ok { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
     })
-    return if status == "ok" { 0 } else { 1 }
+    if result.hit && timings != 0 {
+        ivec_set(timings, 15, 1)
+        ivec_set(timings, 16, ivec_get(timings, 16) + 1)
+    }
+    if opts.json_diagnostics {
+        let diagnostic = build_json_raw(result.report, "diagnostic")
+        if diagnostic != "" && diagnostic != "null" { println(diagnostic) }
+        return if build_json_raw(result.report, "status") == "0" { 0 } else { 1 }
+    }
+    return if result.report == "ok" { 0 } else { 1 }
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
-                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool) -> String {
-    let st: CompilerState = st_new(testing)
+                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
+                 todos: Option[Vec[TestTodoCase]]) -> String {
+    let mut st: CompilerState = st_new_with_todos(testing, todos)
+    if opts.check_without_kir || opts.emit_sema_json {
+        st.hir_frontend_bodies = Some(Vec[HirFrontendBody].new())
+    }
+    if opts.check_without_kir && opts.analysis_path == "" {
+        // The check verifier needs source anchors, while CGU body hashes are
+        // consumed by the frontend cache and code generator.
+        if opts.pir_codegen.is_none() { st.emit_cgu_sources = false }
+        st.omit_frontend_body_kir = opts.pir_codegen.is_none() && opts.header_path == "" && !opts.emit_sema_json
+    }
+    if opts.pir_codegen.is_some() {
+        st.kpir_read_capture = Some(KpirReadCapture {
+            rows: Vec[KpirDeclarationRead].new(), seen: HashSet[String].create(), digests: HashMap[String, PirDigest].create(),
+        })
+    }
+    st.collect_bmeta_cleanup = opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
+        st.emit_cgu_sources || opts.wasm_chunks == "layered" || opts.wasm_trace
+    st.trace_memory = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
+    stage_mem_mark(st.trace_memory, "frontend_start")
+    st.std_sdk = host_std_sdk_open(opts.std_sdk)
+    if st.std_sdk.is_some() { st.std_sdk_entries = Some(Vec[HpbStdSdkEntry].new()) }
+    defer { if let Some(entries) = st.std_sdk_entries { entries.destroy() } }
+    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf(false)) }
+    st.check_diagnostics = opts.check_diagnostics
+    st.frontend = opts.frontend
     let retain_locations = read_state_cell(st.emit_kir_locs) != 0
-    let patching = cache_open != 0 && unsafe { host_frontend_mode() } == 2
+    let patching = cache_open != 0 && unsafe { host_frontend_mode(opts.frontend) } == 2
     write_state_cell(st.frontend_caching, cache_open)
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
@@ -102,35 +284,42 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     if opts.json_diagnostics || patching { write_state_cell(st.json_diagnostics, 1) }
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
-    let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
-    if load_program(st, in_path, starts, project) {
-        if timings != 0 { timing_mark(timings, 2) }
+    let loaded = load_program(st, in_path, starts, project)
+    stage_mem_mark(st.trace_memory, "load_program")
+    if loaded {
+        if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
         if opts.syntax_only || opts.dump_ast {
             parse_program_syntax(st, starts, opts.dump_ast)
+            stage_mem_mark(st.trace_memory, "parse_program_syntax")
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }
-            else { kir = compile_program_to_kir(st, starts, timings, check_result_only) }
+            else if opts.check_without_kir {
+                kir = stage1_compile_check(st, starts, in_path, opts, timings, true)
+            }
+            else { kir = compile_program_to_kir(st, starts, timings, check_result_only, opts.build_timings) }
         }
     }
     // Analysis-only callers retain unreachable forms for lint warnings. KIR
     // that can reach a cache or backend must satisfy the emitted contract.
-    if !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
+    if !opts.check_without_kir && !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
         kir = kir_remove_unreachable(kir)
-        if !kir_verify_report(st, kir, in_path) { kir = "" }
-        else if !check_result_only && !retain_locations { kir = kir_strip_locations(kir) }
+        if !stage1_verify_emitted_kir(st, kir, in_path, stage1_verify_lowering(opts, testing)) { kir = "" }
+        if kir != "" && !kir_verify_suspend_borrows(st, kir, in_path) { kir = "" }
+        if kir != "" && !check_result_only && !retain_locations { kir = kir_strip_locations(kir) }
     }
     // A status-only check verifies the emitted forms with their diagnostic
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
-        let _width = unsafe { host_set_pointer_width(previous_width) }
+        if let Some(capture) = opts.check_capture {
+            capture.push(check_diagnostic_snapshot(st, in_path, kir != ""))
+        }
         return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
-    if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
-        if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version()) { kir = "" }
+    if !opts.check_without_kir && error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
+        if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
     }
-    let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
         !(opts.timings && opts.timings_json)
     if patching && emit_success_json && error_count(st) == 0 && !str_eq(kir, "") {
@@ -153,8 +342,8 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") {
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " + diagnostic_json(st, in_path)) }
         }
-        unsafe { host_frontend_disable_patch() }
-        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
+        unsafe { host_frontend_disable_patch(opts.frontend) }
+        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false, todos)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
@@ -165,15 +354,14 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.header_path != "" && !opts.syntax_only && kir != "" {
         stage1_emit_c_header(st, kir, opts.header_path) catch error { cli_error(error); return "" }
     }
-    if cache_open != 0 && !str_eq(kir, "") {
-        let mode: i64 = unsafe { host_frontend_mode() }
-        if mode == 2 {
-            let changed: String = unsafe { host_frontend_changed_package() }
+    if !opts.syntax_only && kir != "" {
+        if patching {
+            let changed: String = unsafe { host_frontend_changed_package(opts.frontend) }
             let changed_meta: String = canonical_bmeta_for(st, changed)
-            let patched = unsafe { host_frontend_patch(kir, changed_meta) }
+            let patched = unsafe { host_frontend_patch(opts.frontend, kir, changed_meta) }
             if patched == 0 {
-                unsafe { host_frontend_disable_patch() }
-                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
+                unsafe { host_frontend_disable_patch(opts.frontend) }
+                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false, todos)
             }
             let mut diagnostics = patch_diagnostics
             if emit_success_json {
@@ -181,28 +369,43 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 append_snapshot_diagnostics(st, true, diagnostics)
             }
             if patched == 2 {
-                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false, todos)
             }
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
-            kir = unsafe { host_frontend_kir() }
-        } else if mode == 0 {
+            kir = unsafe { host_frontend_kir(opts.frontend) }
+        } else if cache_open != 0 || (st.emit_cgu_sources && opts.pir_codegen.is_none()) {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
             let started: i64 = unsafe { keel_monotonic_now_ns() }
-            let manifest_ok: i64 = bmeta_cache_manifest(st)
+            let contracts = buf_new()
+            defer { unsafe { keel_buf_free(contracts) } }
+            let manifest_ok = bmeta_cache_manifest(st, contracts, cache_open != 0, None)
+            if st.emit_cgu_sources { kir = kir + buf_as_str(contracts) }
             if debug != 0 {
                 unsafe { keel_eprintln("[frontend-cache] manifest " + i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) + " us") }
             }
             if manifest_ok != 0 {
-                // Trait lookup can observe implementations outside the edited
-                // module's import closure. Until the cache restores those
-                // implementations, only offer whole-program reuse.
-                let patchable = ivec_len(st.trait_implementations) == 0 &&
-                    ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0
+                // Concrete nominal trait impls obey local-owner coherence (E0720),
+                // so any caller referencing both Trait and ConcreteType already
+                // includes the defining package in its import closure. Only generic
+                // blanket pattern impls (entry[5] != 0) can match unseen receivers.
+                let mut has_blanket_impls = false
+                let mut ti: i64 = 0
+                while ti < ivec_len(st.trait_implementations) {
+                    let impl_entry = ivec_get(st.trait_implementations, ti)
+                    if ivec_get(impl_entry, 5) != 0 {
+                        has_blanket_impls = true
+                        break
+                    }
+                    ti += 1
+                }
+                let patchable = !has_blanket_impls &&
+                    ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0 &&
+                    ivec_get(st.qualified_packages, 1) == 0
                 let shadowed_builtins = frontend_shadowed_builtins(st)
-                let _stored: i64 = unsafe { host_frontend_store(kir, flag(patchable), shadowed_builtins) }
+                let _stored: i64 = unsafe { host_frontend_store(opts.frontend, kir, flag(patchable), shadowed_builtins) }
             }
         }
     }
@@ -227,7 +430,7 @@ fn debug_object_path(project: i64, output: String) -> String {
     if str_eq(root, "") {
         return output + ".o"
     }
-    let object: String = path_join(path_join(host_project_cache_dir(project), "obj"),
+    let object: String = host_path_join(host_path_join(host_project_cache_dir(project), "obj"),
         path_stem(output) + ".o")
     let _created: i64 = unsafe { host_create_output_directory(object) }
     return object
@@ -249,65 +452,353 @@ fn stage1_codegen_project(project: i64) -> i64 {
 }
 
 fn direct_backend_note(opts: CliOptions, message: String) {
-    if opts.backend == "direct" && opts.timings {
+    if (opts.backend == "direct" || opts.backend == "direct-strict") && opts.timings {
         let _written = stage1_stderr("backend: " + message + "\n")
     }
+}
+
+fn stage1_direct_x86_64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only: bool) -> String {
+    if opts.verify_llvm || inspect_ir || opts.coro_mode == "stackless" || opts.sanitize_mem {
+        return ""
+    }
+    if direct_x86_64_linux_target(opts.target) {
+        if emit_obj_only || (host_os() == "linux" && host_arch() == "x86_64") {
+            return DIRECT_X86_64_LINUX
+        }
+        return ""
+    }
+    if direct_x86_64_windows_target(opts.target) {
+        if emit_obj_only || (host_os() == "windows" && host_arch() == "x86_64") {
+            return DIRECT_X86_64_WINDOWS
+        }
+        return ""
+    }
+    if opts.target == "" && host_arch() == "x86_64" {
+        if host_os() == "linux" { return DIRECT_X86_64_LINUX }
+        if host_os() == "windows" { return DIRECT_X86_64_WINDOWS }
+    }
+    return ""
+}
+
+fn stage1_direct_hotpatch_symbol(opts: CliOptions, target: String) -> String {
+    if !opts.hotpatch || target != DIRECT_X86_64_LINUX { return "" }
+    return host_hotpatch_symbol("keel_fn_main")
+}
+
+fn stage1_direct_debug_object(opts: CliOptions, kir: String, input: String, target: String) -> Result[Bytes, String] {
+    let symbol = stage1_direct_hotpatch_symbol(opts, target)
+    if symbol == "" { return direct_x86_64_object_for_target(kir, input, target) }
+    return direct_x86_64_hotpatch_object(kir, input, target, DxHotpatch {
+        symbol: symbol, socket: opts.hotpatch_socket, slot: host_hotpatch_slot(),
+    })
+}
+
+fn stage1_direct_x86_64_format_label(target: String) -> String {
+    if target == DIRECT_X86_64_WINDOWS { return "x86_64 COFF" }
+    return "x86_64 ELF64"
+}
+
+fn stage1_direct_x86_64_obj_suffix(target: String) -> String {
+    if target == DIRECT_X86_64_WINDOWS { return ".obj" }
+    return ".o"
+}
+
+fn stage1_direct_object_path(project: i64, output: String, target: String) -> String {
+    if target != DIRECT_X86_64_WINDOWS {
+        return debug_object_path(project, output)
+    }
+    let root: String = unsafe { host_project_root(project) }
+    if str_eq(root, "") {
+        return output + ".obj"
+    }
+    let object: String = host_path_join(host_path_join(host_project_cache_dir(project), "obj"),
+        path_stem(output) + ".obj")
+    let _created: i64 = unsafe { host_create_output_directory(object) }
+    return object
 }
 
 fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String, input: String,
     output: String, inspect_ir: bool, timings: i64) -> i64 {
     let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-    if opts.backend == "direct" {
-        if opts.target == DIRECT_AARCH64_LINUX && !opts.verify_llvm && !inspect_ir && opts.coro_mode != "stackless" {
+    let strict = opts.backend == "direct-strict"
+    if opts.backend == "direct" || strict {
+        let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, true)
+        if direct_target != "" {
+            match stage1_direct_debug_object(opts, kir, input, direct_target) {
+                Ok(contents) => {
+                    defer contents.destroy()
+                    if unsafe { host_create_output_directory(output) } != 0 { return 1 }
+                    if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
+                    direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + ")")
+                    if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
+                    return 0
+                },
+                Err(reason) => {
+                    if strict { cli_error("direct-strict backend failed: " + reason); return 1 }
+                    direct_backend_note(opts, "direct -> llvm (" + reason + ")")
+                },
+            }
+        } else if opts.target == DIRECT_AARCH64_LINUX && !opts.verify_llvm && !inspect_ir && opts.coro_mode != "stackless" {
             match direct_aarch64_object(kir, input) {
                 Ok(contents) => {
                     defer contents.destroy()
                     if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                     direct_backend_note(opts, "direct (aarch64 ELF64)")
-                    if timings != 0 { backend_timing_span(timings, started) }
+                    if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
                     return 0
                 },
-                Err(reason) => { direct_backend_note(opts, "direct -> llvm (" + reason + ")") },
+                Err(reason) => {
+                    if strict { cli_error("direct-strict backend failed: " + reason); return 1 }
+                    direct_backend_note(opts, "direct -> llvm (" + reason + ")")
+                },
             }
         } else {
+            if strict {
+                cli_error("direct-strict backend does not support the requested target or build flags")
+                return 1
+            }
             direct_backend_note(opts, "direct -> llvm (target or object options require LLVM)")
         }
     }
     if unsafe { host_create_output_directory(output) } != 0 { return 1 }
     let status = host_kir_status(lil_backend_emit_native_object(backend, kir, output, LilBackendOptions {
+        libc_mode: opts.libc_mode,
         target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
-        release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only,
+        release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only, sanitizer: opts.object_sanitizer,
+        freestanding_archive: opts.freestanding_archive,
     }))
     if timings != 0 {
-        backend_timing_span(timings, started)
+        backend_timing_span(opts.build_timings, timings, started)
         capture_backend_timings(timings, backend)
     }
     return status
 }
 
 fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
-    let backend = host_create_llvm_backend()
+    let mut backend = host_create_llvm_backend()
+    backend.cache_services = opts.backend_cache
     defer lil_backend_destroy(backend)
     return compile_target_with_backend(command, opts, project, index, timings, backend)
 }
 
 fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -> i64 {
     if status != 0 || opts.depfile_path == "" { return status }
-    if let Some(targets) = context.get(STAGE1_DEPFILE_TARGETS) {
+    if let Some(targets) = opts.depfile_targets {
         if targets.len() == 0 { targets.push(output) }
     }
     return status
 }
 
-fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
+fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: CliOptions,
+                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase],
+                            test_frontend_arena: Option[ArenaMgr]) -> String {
+    let kir_buf = Bytes.owned_with_capacity(0) catch { return "" }
+    defer kir_buf.destroy()
+    let loaded_buf = Bytes.owned_with_capacity(0) catch { return "" }
+    defer loaded_buf.destroy()
+    let frontend_arena = test_frontend_arena ?? { ArenaMgr.create(9223372036854775807) }
+    let copy_ok = with (mem: frontend_arena) {
+        let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos))
+        let mut ok_append = emitted != ""
+        if ok_append {
+            kir_buf.append_str(emitted) catch { ok_append = false }
+        }
+        host_snapshot_loaded_sources_into(project, loaded_buf)
+        if cache_open != 0 {
+            capture_frontend_timings(opts.frontend, timings)
+            unsafe { host_frontend_end(opts.frontend) }
+        }
+        ok_append
+    }
+    host_reset_loaded_sources(project)
+    if !testing { frontend_arena.destroy() }
+    stage1_restore_loaded_sources(project, loaded_buf)
+    if !copy_ok { return "" }
+    return (kir_buf.to_str() catch { return "" }) + ""
+}
+
+fn stage1_pir_build_eligible(command: String, opts: CliOptions) -> bool {
+    return (command == "build" || command == "run" || command == "test") &&
+        opts.backend == "llvm" && frontend_cache_outputs_eligible(opts) &&
+        opts.kir_path == "" && opts.probe == "" && !opts.hotpatch &&
+        unsafe { keel_env_get("KEEL_FRONTEND_CACHE") } != "1"
+}
+
+fn stage1_pir_digest(digest: PirDigest) -> String {
+    return fmt_hex_lower(builtin.bitcast[i64](digest.word0)) + ":" +
+        fmt_hex_lower(builtin.bitcast[i64](digest.word1)) + ":" +
+        fmt_hex_lower(builtin.bitcast[i64](digest.word2)) + ":" +
+        fmt_hex_lower(builtin.bitcast[i64](digest.word3))
+}
+
+const KPIR_CACHE_LIMIT: i64 = 134217728
+
+fn kpir_cache_path(opts: CliOptions, command: String, input: String) -> String {
+    let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || mode == "0" || mode == "false" || mode == "off" {
+        return ""
+    }
+    let canonical = hfc_canonical(input)
+    if canonical == "" { return "" }
+    let key = blake3_hex(command + "\n" + opts.target + "\n" + i64_text(opts.opt_level) + "\n" + canonical)
+    return "kpir/" + key + ".kpir"
+}
+
+fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String, PirDigest],
+                         readers: HashSet[String]) {
+    let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return }
+    defer bytes.destroy()
+    let previous = kpir_decode(bytes) catch { return }
+    defer previous.destroy()
+    let pools = previous.read_pools()
+    let invalidated = HashSet[u32].create()
+    defer invalidated.destroy()
+    kpir_invalidate(pools, current, invalidated) catch { return }
+    for id in invalidated {
+        let pod = pools.pods.index_get(builtin.to[i64](id))
+        let symbol = pir_symbol(pools, pod.symbol_id) catch { continue }
+        let _added = readers.insert(symbol)
+    }
+}
+
+fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) {
+    let data = kpir_encode(pir) catch { return }
+    defer data.destroy()
+    if data.len() > KPIR_CACHE_LIMIT { return }
+    cache.fs.mkdir_all("kpir") catch { return }
+    cache.fs.write_bytes_atomic(path, data) catch {}
+}
+
+fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
+                         trace: bool) -> Result[void, String] {
+    let reads = HashMap[u32, String].create()
+    defer reads.destroy()
+    for read in pools.decl_reads {
+        let name = kpir_declaration_name(pools, read) catch { return Err("invalid PIR declaration read") }
+        let prefix = reads.get(read.pod) ?? ""
+        let _row = reads.insert(read.pod, prefix + "\n" + name + "=" + stage1_pir_digest(read.digest))
+    }
+    let mut pod = 0
+    for i in 0..module.functions.len() {
+        let mut f = module.functions.index_get(i)
+        if f.body < 0 { continue }
+        let dependencies = reads.get(builtin.truncate[u32](pod)) ?? ""
+        f.pir_cache_key = stage1_pir_digest(pools.pods.index_get(pod).body_blake3) + dependencies
+        f.pir_invalidated = invalidated.contains(f.signature.name)
+        if trace && f.pir_invalidated {
+            unsafe { keel_eprintln("kova kpir invalidated " + f.signature.name) }
+        }
+        if trace && dependencies != "" {
+            unsafe { keel_eprintln("kova kpir reads " + f.signature.name + dependencies) }
+        }
+        let _stored = module.functions.set(i, f)
+        pod += 1
+    }
+    return Ok(void)
+}
+
+fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String, opts: CliOptions, command: String,
+                           run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
+    return lkp_with_frontend_body_source[i64]("", Some(forms), st.hir_frontend_bodies,
+        |source: LkpBodySource| -> Result[i64, String] {
+            let pir = try stage1_verify_pir_source(st, source, input, None)
+            defer pir.destroy()
+            let declarations = source.declarations()
+            // PIR bypasses the serialized KIR manifest. Supply the same package
+            // contracts before projecting type, extern and vtable dependencies.
+            if st.emit_cgu_sources {
+                let _manifest = bmeta_cache_manifest(st, 0, false, Some(declarations.cgu_contracts))
+            }
+            for i in 0..declarations.functions.len() {
+                let mut f = declarations.functions.index_get(i)
+                if f.is_extern { continue }
+                f.body = 0
+                let _updated = declarations.functions.set(i, f)
+            }
+            let module = try lkp_from_pir(declarations, pir)
+            defer lkp_from_pir_destroy(module)
+            let cache_path = kpir_cache_path(opts, command, input)
+            let cache: Option[BuildCas] = if cache_path != "" {
+                let root = hac_global_cache_root(opts.global_cache_dir)
+                if let Ok(open) = build_cas_open(root) { Some(open) } else { None }
+            } else { None }
+            defer { if let Some(open) = cache { build_cas_close(open) } }
+            let invalidated = HashSet[String].create()
+            defer invalidated.destroy()
+            if let Some(open) = cache {
+                if let Some(reads) = st.kpir_read_capture {
+                    kpir_previous_readers(open, cache_path, reads.digests, invalidated)
+                }
+            }
+            try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1")
+            let nodes = Vec[LilKirNode].new()
+            defer nodes.destroy()
+            let mut tls = false
+            for i in 0..forms.len() {
+                let line = forms.index_get(i)
+                tls = tls || str_starts_with(line, "ATTR fn $tls.")
+                try lil_scan_line(nodes, line, i + 1)
+            }
+            try lil_template_types(nodes)
+            stage_mem_mark(st.trace_memory, "pir_default_codegen")
+            let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: tls })
+            stage_mem_mark(st.trace_memory, "pir_default_codegen_finished")
+            if status == 0 {
+                if let Some(open) = cache {
+                    if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
+                        kpir_save_readers(open, cache_path, pir)
+                    }
+                }
+            }
+            return Ok(status)
+        })
+}
+
+fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
+                             backend: LilBackend, input: String, library_output: i64, release_cgus: bool) -> i64 {
+    let testing = command == "test"
+    let todos = Vec[TestTodoCase].new()
+    defer todos.destroy()
+    let arena = opts.depfile_arena ?? { ArenaMgr.create(9223372036854775807) }
+    defer { if opts.depfile_arena.is_none() { arena.destroy() } }
+    let status = Vec[i64].with_capacity(1)
+    defer status.destroy()
+    status.push(1)
+    let mut typed = opts
+    typed.check_without_kir = true
+    typed.pir_codegen = Some(|st: CompilerState, forms: Vec[String]| -> bool {
+        let rc = stage1_with_pir_codegen(st, forms, input, opts, command, |prepared: LilPreparedInput| -> i64 {
+            if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
+            return stage1_finish_target(command, opts, project, index, timings, backend,
+                input, testing, library_output, release_cgus, "", todos, Some(prepared))
+        }) catch message {
+            if error_count(st) == 0 { report_error(st, "E0916", input, 1, 1, message) }
+            return false
+        }
+        let _stored = status.set(0, rc)
+        return true
+    })
+    let emitted = with (mem: arena) {
+        compile_input(input, project, testing, typed, timings, 0, 0, false, Some(todos))
+    }
+    return if emitted == "" { 1 } else { status.index_get(0) }
+}
+
+fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i64, index: i64, timings: i64,
                                backend: LilBackend) -> i64 {
     let input: String = unsafe { host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
     let library_output: i64 = unsafe { host_project_library_output(project) }
+    if command == "build" && library_output != 1 && !opts.emit_obj && !opts.self_link && opts.freestanding_archive == "" &&
+        opts.wasm_chunks == "single" && !opts.wasm_trace && opts.coro_mode == "auto" &&
+        opts.backend == "llvm" && opts.probe == "" && buf_as_str(opts.definitions) == "" {
+        let libc = if opts.libc_mode == "" && (opts.shared || library_output == 2) { "gnu" } else { opts.libc_mode }
+        opts.std_sdk = host_std_sdk_directory(opts.target, libc)
+    }
     let release_cgus = command == "build" && (opts.opt_level == 2 || opts.opt_level == 3) &&
         !wasm_target(opts.target) && library_output == 0 && !opts.shared && !opts.self_link && !opts.emit_obj &&
         !opts.emit_llvm && !opts.dump_ir && opts.graph == "" && opts.object_path == ""
-    if wasm_target(opts.target) && library_output != 0 {
+    if wasm_target(opts.target) && library_output != 0 && opts.freestanding_archive == "" {
         cli_error("WebAssembly targets require an executable build")
         return 2
     }
@@ -318,38 +809,87 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     } else if release_cgus && opts.kir_path == "" && unsafe { keel_env_get("KEEL_KIR_LOCS") } == "" {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "2") }
     }
+    if opts.opt_level == 0 && !opts.self_link && !wasm_target(opts.target) && opts.kir_path == "" {
+        let locs = unsafe { keel_env_get("KEEL_KIR_LOCS") }
+        if locs == "" || locs == "1" {
+            unsafe { keel_rt_set_env("KEEL_KIR_LOCS", if locs == "1" { "3" } else { "2" }) }
+        }
+    }
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
-    if command == "check" && !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
-        !opts.timings && !opts.json_diagnostics && opts.kir_path == "" && opts.probe == "" {
-        return stage1_check_target(input, project, opts)
+    opts.check_without_kir = command == "check" && !opts.syntax_only && !opts.emit_sema_json &&
+        opts.kir_path == "" && !opts.emit_obj && !opts.emit_llvm && !opts.dump_ir && opts.graph == "" &&
+        opts.header_path == "" && opts.wasm_chunks == "single" &&
+        !opts.wasm_trace && opts.probe == "" && opts.obs_anchors == "" && !opts.verify_perf_lock
+    if opts.check_without_kir && !opts.verify_llvm && !standard_input_path(input) &&
+        frontend_cache_outputs_eligible(opts) && opts.depfile_path == "" {
+        return stage1_check_target(input, project, opts, timings)
+    }
+    if stage1_pir_build_eligible(command, opts) {
+        return stage1_compile_pir_target(command, opts, project, index, timings, backend, input, library_output, release_cgus)
     }
     let mut cache_open: i64 = 0
-    if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
+    if opts.std_sdk == "" && !standard_input_path(input) && frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, project, input)
-        cache_open = if opts.depfile_path == "" { host_frontend_begin(project, key) }
-            else { host_frontend_begin_exact(project, key) }
+        cache_open = if opts.depfile_path == "" { host_frontend_begin(opts.frontend, project, key) }
+            else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
-    let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode() } } else { 0 }
-    let kir = if cache_mode == 1 { unsafe { host_frontend_kir() } }
-        else { compile_input(input, project, testing, opts, timings, cache_open, 0, false) }
+    let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
+    // TODO test metadata borrows frontend strings through the test run.
+    let test_frontend_arena: Option[ArenaMgr] =
+        if testing { Some(ArenaMgr.create(9223372036854775807)) } else { None }
+    defer { if let Some(arena) = test_frontend_arena { arena.destroy() } }
+    let todos = Vec[TestTodoCase].new()
+    defer todos.destroy()
+    let kir = if cache_mode == 1 {
+        capture_frontend_timings(opts.frontend, timings)
+        unsafe { host_frontend_kir(opts.frontend) }
+    } else {
+        stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open, todos, test_frontend_arena)
+    }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    if contains(kir, "\nATTR fn $tls.") {
+        if opts.backend == "direct-strict" {
+            cli_error("`@thread_local` requires the LLVM backend")
+            return 1
+        }
+        opts.backend = "llvm"
+    }
+    // The aggregate caller retries per input if any imported test requires isolation.
+    if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
     // compile_input verifies fresh KIR before stripping location comments.
     // Cache hits, spliced programs and appended Wasm contracts need their
     // final form verified here.
     if cache_mode != 0 || opts.wasm_chunks == "layered" || opts.wasm_trace {
-        let verification = st_new(false)
-        write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
-        if !kir_verify_report(verification, kir, input) {
-            if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
-            return 1
+        let verify_arena = ArenaMgr.create(9223372036854775807)
+        let verified = with (mem: verify_arena) {
+            let verification = st_new(false)
+            write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
+            // A patch can introduce suspension in a callee whose caller was reused.
+            if !stage1_verify_emitted_kir(verification, kir, input, stage1_verify_lowering(opts, testing)) ||
+                (cache_mode != 0 && !kir_verify_suspend_borrows(verification, kir, input)) {
+                if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
+                false
+            } else {
+                true
+            }
         }
+        verify_arena.destroy()
+        if !verified { return 1 }
     }
+    return stage1_finish_target(command, opts, project, index, timings, backend,
+        input, testing, library_output, release_cgus, kir, todos, None)
+}
+
+fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
+                        backend: LilBackend, input: String, testing: bool, library_output: i64,
+                        release_cgus: bool, kir: String, todos: Vec[TestTodoCase],
+                        prepared: Option[LilPreparedInput]) -> i64 {
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
-    let split_project = context.get(STAGE1_WASM_SPLIT) ?? { 0 }
+    let split_project = opts.wasm_split_project
     let codegen_project = if uses_codegen_project && split_project == 0 {
         stage1_codegen_project(project)
     } else { split_project }
@@ -360,7 +900,8 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         }
     }
     let snapshot = if uses_codegen_project {
-        stage1_analyze_project_snapshot(input, project, 0, 0)
+        stage1_analyze_project_snapshot(input, project, 0, 0,
+            opts.probe != "" || opts.wasm_chunks == "layered" || opts.wasm_trace)
     } else { "" }
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
@@ -369,9 +910,9 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
             let root = host_project_root(project)
             hws_output_dir(if root == "" { hps_real(".") } else { root })
         } else { opts.output }
-        let status: i64 = unsafe { hcd_wasm_chunks(codegen_project, input, opts.target, opts.opt_level,
+        let status: i64 = unsafe { hcd_wasm_chunks(hcb_hooks(opts.frontend), codegen_project, input, opts.target, opts.opt_level,
             output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot) }
-        if timings != 0 { backend_timing_span(timings, started) }
+        if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
         return stage1_record_depfile_target(status, opts, output)
     }
 
@@ -382,7 +923,9 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     let inspect_ir: bool = opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "")
     if inspect_ir {
         let inspected = lil_backend_inspect_kir_target(backend, kir, LilBackendOptions {
-            opt_level: opts.opt_level, target: opts.target, wasm_debug: opts.wasm_debug,
+            libc_mode: opts.libc_mode,
+            opt_level: opts.opt_level, target: opts.target, wasm_debug: opts.wasm_debug, sanitizer: opts.object_sanitizer,
+            freestanding_archive: opts.freestanding_archive, inspect_shared: opts.shared || library_output == 2,
         }, LilInspectOptions { emit_llvm: opts.emit_llvm, dump_ir: opts.dump_ir, graph_format: opts.graph }) catch message {
             cli_error(message)
             return 1
@@ -397,10 +940,23 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     if opts.header_path != "" && !opts.shared { return stage1_record_depfile_target(0, opts, opts.header_path) }
     if opts.emit_obj {
         let output = if opts.output != "" { opts.output } else { path_stem(input) + ".o" }
-        let status = stage1_emit_native_object(opts, backend, kir, input, output, inspect_ir, timings)
+        let status = if let Some(codegen) = prepared {
+            let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+            if unsafe { host_create_output_directory(output) } != 0 { return 1 }
+            let rc = host_kir_status(lil_backend_emit_native_input(backend, "", Some(codegen), output, LilBackendOptions {
+                libc_mode: opts.libc_mode, target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
+                release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only,
+                sanitizer: opts.object_sanitizer, freestanding_archive: opts.freestanding_archive,
+            }))
+            if timings != 0 {
+                backend_timing_span(opts.build_timings, timings, started)
+                capture_backend_timings(timings, backend)
+            }
+            rc
+        } else { stage1_emit_native_object(opts, backend, kir, input, output, inspect_ir, timings) }
         return stage1_record_depfile_target(status, opts, output)
     }
-    let archive: bool = library_output == 1 && !opts.shared
+    let archive: bool = (library_output == 1 || opts.freestanding_archive != "") && !opts.shared
     let shared: bool = opts.shared || library_output == 2
     if opts.hotpatch_socket != "" && (archive || shared) {
         cli_error("--hotpatch-sock requires a native executable build")
@@ -409,13 +965,17 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
         let status: i64 = unsafe { host_prepare_native_link(project, index, opts.target,
-            flag(testing), libraries, opts.global_cache_dir, flag(archive), shared, release_cgus) }
+            flag(testing), libraries, opts.global_cache_dir, flag(archive), shared, release_cgus, opts.std_sdk) }
         if status != 0 { return status }
         libraries = unsafe { host_native_link_args(project) }
+    } else if opts.std_sdk != "" {
+        let archives = host_std_sdk_archives(project, opts.std_sdk)
+        defer archives.destroy()
+        for path in archives { libraries = libraries + "\n" + path + "\n" }
     }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
-        return unsafe { hcd_run_probe(codegen_project, input, kir, opts.probe, libraries, opts.args_start, flag(testing),
+        return unsafe { hcd_run_probe(hcb_hooks(opts.frontend), codegen_project, input, kir, opts.probe, libraries, opts.libc_mode, opts.args_start, flag(testing),
             flag(opts.test_sim), opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), snapshot) }
     }
     if str_eq(command, "build") {
@@ -428,15 +988,22 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
                 if !shared {
                     output = "a.out"
                     if !str_eq(unsafe { host_executable_suffix() }, "") { output = "a.exe" }
-                    if wasm_target(opts.target) { output = "a.wasm" }
+                    if wasm_target(opts.target) { output = if archive { "a.a" } else { "a.wasm" } }
                 }
             } else if unsafe { host_create_output_directory(output) } != 0 {
                 return 1
             }
         }
-        let object_path = opts.object_path
+        let object_path = if !str_eq(opts.object_path, "") {
+            opts.object_path
+        } else if !str_eq(opts.hotpatch_socket, "") && !archive && !shared && !wasm_target(opts.target) {
+            debug_object_path(project, output)
+        } else {
+            ""
+        }
         let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        if opts.backend == "direct" {
+        let strict_build = opts.backend == "direct-strict"
+        if opts.backend == "direct" || strict_build {
             if opts.target == "wasm32-unknown-unknown" && !opts.wasm_debug && !opts.wasm_trace &&
                 !opts.wasm_bridge_full && !opts.verify_llvm && !inspect_ir && object_path == "" &&
                 libraries == "" && opts.coro_mode != "stackless" {
@@ -445,49 +1012,99 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
                         defer contents.destroy()
                         if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                         direct_backend_note(opts, "direct (wasm32)")
-                        if timings != 0 { backend_timing_span(timings, started) }
+                        if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
                         let status = unsafe { host_finish_project_build(project, index, output) }
                         return stage1_record_depfile_target(status, opts, output)
                     },
-                    Err(reason) => { direct_backend_note(opts, "direct -> llvm (" + reason + ")") },
+                    Err(reason) => {
+                        if strict_build { cli_error("direct-strict backend failed: " + reason); return 1 }
+                        direct_backend_note(opts, "direct -> llvm (" + reason + ")")
+                    },
+                }
+            } else if stage1_direct_x86_64_target(opts, inspect_ir, false) != "" && !opts.wasm_trace &&
+                !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") && !shared && !archive &&
+                opts.opt_level == 0 {
+                let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
+                match stage1_direct_debug_object(opts, kir, input, direct_target) {
+                    Ok(contents) => {
+                        defer contents.destroy()
+                        let obj_out = if !str_eq(object_path, "") { object_path } else { stage1_direct_object_path(project, output, direct_target) }
+                        if unsafe { host_create_output_directory(obj_out) } != 0 { return 1 }
+                        if unsafe { host_create_output_directory(output) } != 0 { return 1 }
+                        if !hcd_write_atomic(obj_out, contents) { cli_error("cannot write " + obj_out); return 2 }
+                        let link_opts = LilBackendOptions {
+                            libc_mode: opts.libc_mode, opt_level: 0, target: direct_target,
+                            keep_object: object_path, self_link: opts.self_link, libraries: libraries,
+                            retain_debug_object: true, global_cache_dir: opts.global_cache_dir,
+                        }
+                        let link_rc = host_kir_status(lil_backend_link_native_object(backend, obj_out, output, link_opts, false, false))
+                        if timings != 0 {
+                            backend_timing_span(opts.build_timings, timings, started)
+                            capture_backend_timings(timings, backend)
+                        }
+                        if link_rc != 0 { return link_rc }
+                        direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + " + native link)")
+                        let finished = unsafe { host_finish_project_build(project, index, output) }
+                        if finished == 0 && opts.hotpatch_socket != "" {
+                            let symbol = stage1_direct_hotpatch_symbol(opts, direct_target)
+                            let body = if symbol == "" { "" } else { direct_x86_64_hotpatch_body(symbol) }
+                            host_hotpatch_publish_with_object(output, obj_out, opts.hotpatch_socket, body)
+                        }
+                        return stage1_record_depfile_target(finished, opts, output)
+                    },
+                    Err(reason) => {
+                        if strict_build { cli_error("direct-strict backend failed: " + reason); return 1 }
+                        direct_backend_note(opts, "direct -> llvm (" + reason + ")")
+                    },
                 }
             } else {
+                if strict_build {
+                    cli_error("direct-strict backend does not support the requested target or build options")
+                    return 1
+                }
                 direct_backend_note(opts, "direct -> llvm (target or build options require LLVM)")
             }
         }
         let options = LilBackendOptions {
+            libc_mode: opts.libc_mode,
             opt_level: opts.opt_level, target: opts.target, keep_object: object_path,
             self_link: opts.self_link, libraries: libraries, verify_llvm: opts.verify_llvm,
             retain_debug_object: !archive && !wasm_target(opts.target) && opts.opt_level == 0,
             release_symbols: opts.release_symbols == "line-tables" && !shared && !archive,
-            wasm_debug: opts.wasm_debug, require_materialization: inspect_ir,
+            wasm_debug: opts.wasm_debug, require_materialization: inspect_ir, freestanding_archive: opts.freestanding_archive,
             global_cache_dir: opts.global_cache_dir,
             release_cgus: release_cgus,
             macho_hotpatch: opts.hotpatch && host_os() == "macos" && host_arch() == "aarch64" &&
-                !archive && !shared && !opts.self_link && object_path == "" && !inspect_ir &&
+                !archive && !shared && !opts.self_link && opts.object_path == "" && !inspect_ir &&
                 !wasm_target(opts.target) && opts.release_symbols != "line-tables",
         }
-        let rc = if opts.wasm_trace {
-            unsafe { hcd_wasm_trace(codegen_project, input, opts.target, opts.opt_level,
+        let rc = if let Some(codegen) = prepared {
+            let kind: u32 = if archive { 0 } else if shared { 2 } else if wasm_target(opts.target) { 3 } else { 1 }
+            host_kir_status(lil_backend_build_input(backend, "", Some(codegen), output, options, kind))
+        } else if opts.wasm_trace {
+            unsafe { hcd_wasm_trace(hcb_hooks(opts.frontend), codegen_project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir, snapshot) }
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
-            unsafe { hcd_observed_build(codegen_project, input, kir, output, object_path, opts.opt_level, libraries,
-                flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")), snapshot) }
+            unsafe { hcd_observed_build(hcb_hooks(opts.frontend), codegen_project, input, kir, output, object_path, opts.opt_level, libraries,
+                opts.libc_mode, flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")), snapshot) }
+        } else if opts.freestanding_archive != "" {
+            host_kir_status(lil_backend_link_wasm_archive(backend, kir, output, options))
         } else if wasm_target(opts.target) {
             host_kir_status(lil_backend_link_wasm_kir_ex(backend, kir, output, options, false))
         } else {
             hcc_link_native(backend, kir, output, options, shared, archive)
         }
-        if timings != 0 { backend_timing_span(timings, started) }
+        if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
             capture_backend_timings(timings, backend)
         }
         if rc != 0 { return rc }
         let finished = unsafe { host_finish_project_build(project, index, output) }
-        if finished == 0 && opts.hotpatch_socket != "" { host_hotpatch_publish(output, opts.hotpatch_socket) }
+        if finished == 0 && opts.hotpatch_socket != "" {
+            host_hotpatch_publish_with_object(output, object_path, opts.hotpatch_socket, "")
+        }
         return stage1_record_depfile_target(finished, opts, output)
     }
-    direct_backend_note(opts, "direct -> llvm (run and test require a native executable)")
     let directory: String = scratch_directory()
     if str_eq(directory, "") { return 1 }
     let image_override: String = if testing { unsafe { keel_env_get(TEST_IMAGE_ROOT_ENV) } } else { "" }
@@ -495,18 +1112,67 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         image_override
     } else { directory + "/program" + unsafe { host_executable_suffix() } }
     if image_override != "" && unsafe { host_create_output_directory(executable) } != 0 { return 1 }
-    let mut rc = host_llvm_link(backend, kir, executable, LilBackendOptions {
-        opt_level: opts.opt_level, keep_object: opts.object_path, libraries: libraries,
-        verify_llvm: opts.verify_llvm, require_materialization: inspect_ir || opts.sanitize_mem,
-        global_cache_dir: opts.global_cache_dir,
-    }, false, false)
+    let mut used_direct_run = false
+    let mut rc: i64 = 1
+    let strict_run = opts.backend == "direct-strict"
+    let direct_run_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
+    if (opts.backend == "direct" || strict_run) && direct_run_target != "" && opts.opt_level == 0 {
+        match direct_x86_64_object_for_target(kir, input, direct_run_target) {
+            Ok(contents) => {
+                defer contents.destroy()
+                let obj_tmp = if !str_eq(opts.object_path, "") {
+                    opts.object_path
+                } else {
+                    directory + "/direct" + stage1_direct_x86_64_obj_suffix(direct_run_target)
+                }
+                if !hcd_write_atomic(obj_tmp, contents) {
+                    let _d = unsafe { keel_remove_dir(directory) }
+                    cli_error("cannot write " + obj_tmp)
+                    return 2
+                }
+                rc = host_kir_status(lil_backend_link_native_object(backend, obj_tmp, executable, LilBackendOptions {
+                    libc_mode: opts.libc_mode, opt_level: 0, target: direct_run_target,
+                    keep_object: opts.object_path, libraries: libraries,
+                    global_cache_dir: opts.global_cache_dir,
+                }, false, false))
+                if str_eq(opts.object_path, "") { let _rm = unsafe { keel_remove_file(obj_tmp) } }
+                direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_run_target) + " run/test)")
+                used_direct_run = true
+            },
+            Err(reason) => {
+                if strict_run {
+                    let _d = unsafe { keel_remove_dir(directory) }
+                    cli_error("direct-strict backend failed: " + reason)
+                    return 1
+                }
+                direct_backend_note(opts, "direct -> llvm (" + reason + ")")
+            },
+        }
+    } else if strict_run {
+        let _d = unsafe { keel_remove_dir(directory) }
+        cli_error("direct-strict backend does not support the requested run/test options")
+        return 1
+    } else if opts.backend == "direct" {
+        direct_backend_note(opts, "direct -> llvm (run and test options require LLVM)")
+    }
+    if !used_direct_run {
+        let options = LilBackendOptions {
+            libc_mode: opts.libc_mode,
+            opt_level: opts.opt_level, keep_object: opts.object_path, libraries: libraries,
+            verify_llvm: opts.verify_llvm, require_materialization: inspect_ir || opts.sanitize_mem,
+            global_cache_dir: opts.global_cache_dir,
+        }
+        rc = if let Some(codegen) = prepared {
+            host_kir_status(lil_backend_build_input(backend, "", Some(codegen), executable, options, 1))
+        } else { host_llvm_link(backend, kir, executable, options, false, false) }
+    }
     if timings != 0 { capture_backend_timings(timings, backend) }
     if rc == 0 {
         let cwd: String = unsafe { host_project_cwd(project) }
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if testing {
             rc = unsafe { host_run_test(executable, cwd, flag(opts.test_sim),
-                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), Some(todos)) }
         } else {
             rc = unsafe { host_run_inherited(executable, opts.args_start, cwd) }
         }
@@ -520,8 +1186,13 @@ fn stage1_analyzer_available() -> i64 {
     return 1
 }
 
-@export(symbol: "keel_stage1_check_analysis")
+@export("keel_stage1_check_analysis")
 fn stage1_check_analysis(input: String, project: i64, target: String, filter: String, path: String) -> String {
+    return stage1_check_analysis_with_sink(input, project, target, filter, path, None)
+}
+
+fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, filter: String,
+    path: String, sink: Option[fn(String) -> i64]) -> String {
     let mut triple = target
     let st = st_new(false)
     write_state_cell(st.json_diagnostics, 1)
@@ -535,7 +1206,6 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
     configure_annotation_target_triple(st, triple)
     write_state_cell(st.analysis_site_index, sym_index_new())
     let starts = ivec_new()
-    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut emitted = false
     if load_program(st, input, starts, project) && error_count(st) == 0 {
         // The loader snapshots sources in the same order as the host records
@@ -548,21 +1218,30 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
             }
             i += 1
         }
-        let kir = compile_program_to_kir(st, starts, 0, false)
+        let kir = compile_program_to_kir(st, starts, 0, false, None)
         if error_count(st) == 0 && !str_eq(kir, "") {
-            emitted = emit_analysis(st, kir, path, filter, stage1_version())
+            emitted = emit_analysis(st, kir, path, filter, stage1_version(), sink)
         }
     }
-    let _width = unsafe { host_set_pointer_width(previous_width) }
     if emitted { return "" }
     return diagnostic_json(st, input)
 }
 
-@export(symbol: "keel_stage1_compile_build_artifact")
+@export("keel_stage1_compile_build_artifact")
 fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
+    return stage1_build_artifact(None, input, project, target, testing)
+}
+
+fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
-    return stage1_frontend(|| { return compile_input(input, project, testing != 0, opts, 0, 0, 0, false) })
+    return stage1_frontend(|scope: HfcScope| {
+        let mut frontend = scope
+        frontend.gc_queue = hfc_gc_queue(parent)
+        let mut options = opts
+        options.frontend = Some(frontend)
+        return compile_input(input, project, testing != 0, options, 0, 0, 0, false, None)
+    })
 }
 
 fn stage1_codegen_overlay_project(project: i64, path: String, text: String) {
@@ -584,12 +1263,10 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
     write_state_cell(st.structured_output, 1)
     write_state_cell(st.json_diagnostics, 1)
     let starts: i64 = ivec_new()
-    let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
-        kir = compile_program_to_kir(st, starts, 0, false)
+        kir = compile_program_to_kir(st, starts, 0, false, None)
     }
-    let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     hir_modal_check_trap_decisions(st)
     if error_count(st) == 0 && !str_eq(kir, "") { return "" }
     let mut i: i64 = 0

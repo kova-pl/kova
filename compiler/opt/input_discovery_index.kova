@@ -311,7 +311,6 @@ fn native_read(root: String, path: String, max_bytes: i64) -> Result[Bytes, Stri
     return Ok(bytes)
 }
 
-@cfg(target_os: "macos", target_arch: "aarch64")
 extern "C" fn keel_host_lstat_raw(path: String, output: *mut HostInputStat) -> i32
 
 @repr(.c)
@@ -324,13 +323,19 @@ struct HostInputStat {
     mode: u32,
 }
 
-@cfg(target_os: "macos", target_arch: "aarch64")
-fn darwin_stat(path: String) -> Result[HostInputStat, String] {
+fn native_input_stat(path: String) -> Result[HostInputStat, String] {
     let storage = Bytes.with_capacity(sizeof[HostInputStat]()) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.destroy()
     let p = unsafe { builtin.ptr_cast[*mut HostInputStat](storage.as_mut_ptr()) }
     if unsafe { keel_host_lstat_raw(path, p) } != 0 { return Err("cannot stat input: " + path) }
     return Ok(unsafe { *p })
+}
+
+pub fn input_native_directory_stamp(path: String) -> i64 {
+    let info = native_input_stat(path) catch { return 0 }
+    if (info.mode & 0xf000) != 0x4000 { return 0 }
+    // Reproducible SDK archives can restore a directory's mtime to epoch.
+    return info.ctime_ns
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
@@ -344,15 +349,15 @@ fn darwin_file_stamp(file: HostInputStat, target: String) -> Result[InputFileSta
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 pub fn input_native_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    return darwin_file_stamp(try darwin_stat(path), path)
+    return darwin_file_stamp(try native_input_stat(path), path)
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn darwin_observe(root: String, path: String) -> Result[InputFileStamp, String] {
     let absolute = root + "/" + path
-    let first = try darwin_stat(absolute)
+    let first = try native_input_stat(absolute)
     let target = try native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })
-    let file = if target == path { first } else { try darwin_stat(root + "/" + target) }
+    let file = if target == path { first } else { try native_input_stat(root + "/" + target) }
     let mut stamp = try darwin_file_stamp(file, target)
     if (first.mode & 0xf000) == 0xa000 { stamp.link_ctime_ns = first.ctime_ns }
     return Ok(stamp)

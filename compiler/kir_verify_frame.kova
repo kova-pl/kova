@@ -1,0 +1,243 @@
+package kova_stage1
+
+import llvm_ir_stackless_types
+import llvm_ir_stackless_plan.{lis_call_args_text, lis_direct_text_call, lis_split_llvm_value}
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with, strip_prefix, trim_ascii}
+
+struct KirFrameBlock {
+    label: String,
+    lines: Vec[String],
+    successors: Vec[String],
+    resume_edges: HashMap[String, bool],
+}
+
+fn kir_frame_block(label: String) -> KirFrameBlock {
+    return KirFrameBlock { label: label, lines: Vec[String].new(), successors: Vec[String].new(),
+        resume_edges: HashMap[String, bool].new() }
+}
+
+fn kir_frame_pointer_operand(line: String, start: i64) -> String {
+    let mut operand = start
+    if starts_with(byte_slice(line, operand, byte_len(line)), "addrspace(") {
+        operand = (find_byte_offset(line, ") ", operand) ?? { return "" }) + 2
+    }
+    if byte_at(line, operand) != 37 { return "" }
+    let name = lis_read_name(line, operand + 1)
+    return "%" + name.name
+}
+
+fn kir_frame_pointer(line: String, start: i64) -> String {
+    let mut depth = 0
+    let mut in_quotes = false
+    let mut cursor = start
+    while cursor < byte_len(line) {
+        let byte = byte_at(line, cursor)
+        if byte == 34 { in_quotes = !in_quotes }
+        if in_quotes {
+            cursor += 1
+            continue
+        }
+        // Aggregate types may contain the same delimiter as the pointer operand.
+        if byte == 44 && depth == 0 && cursor + 6 <= byte_len(line) &&
+            byte_slice(line, cursor, cursor + 6) == ", ptr " {
+            return kir_frame_pointer_operand(line, cursor + 6)
+        }
+        if byte == 123 || byte == 91 || byte == 60 || byte == 40 { depth += 1 }
+        if byte == 125 || byte == 93 || byte == 62 || byte == 41 { depth -= 1 }
+        cursor += 1
+    }
+    return ""
+}
+
+fn kir_frame_derived_pointer(rhs: String) -> String {
+    if starts_with(rhs, "getelementptr ") { return kir_frame_pointer(rhs, 0) }
+    if starts_with(rhs, "bitcast ") || starts_with(rhs, "addrspacecast ") {
+        let operand = find_byte_offset(rhs, " ptr ", 0) ?? { return "" }
+        return kir_frame_pointer_operand(rhs, operand + 5)
+    }
+    return ""
+}
+
+fn kir_frame_call_destination(line: String) -> String {
+    let Some(call) = lis_direct_text_call(line) else { return "" }
+    if !starts_with(call.name, "llvm.memcpy.") && find_byte_offset(line, " sret(", call.end).is_none() { return "" }
+    let args = lis_call_args_text(line, call.end)
+    defer args.destroy()
+    if args.len() == 0 { return "" }
+    let dest = args.index_get(0)
+    if !starts_with(call.name, "llvm.memcpy.") && find_byte_offset(dest, " sret(", 0).is_none() { return "" }
+    let operand = lis_split_llvm_value(dest, true, false).operand
+    return if starts_with(operand, "%") { "%" + lis_read_name(operand, 1).name } else { "" }
+}
+
+fn kir_frame_verify_slot(blocks: Vec[KirFrameBlock], ids: HashMap[String, i64], origin: String,
+                         slot: String, ready: String, result: bool, source: bool,
+                         aliases: HashMap[String, String]) -> Result[void, String] {
+    // Visit paths that still lack a write. Reaching a write eliminates that
+    // path, so at joins a single unwritten predecessor is enough to fail.
+    let queue = Vec[i64].new()
+    let visited = HashMap[i64, bool].new()
+    defer queue.destroy()
+    defer visited.destroy()
+    queue.push(0)
+    let _entry = visited.insert(0, true)
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let state = queue.index_get(cursor)
+        let block = blocks.index_get(state / 2)
+        let resumed = state % 2 != 0
+        cursor += 1
+        if block.label == ready { continue }
+        if result && block.label == origin + "final" {
+            return Err("uninitialized coroutine result slot " + slot + " at " + block.label)
+        }
+        let mut written = false
+        for line in block.lines {
+            let sleep_arm = find_byte_offset(line, "call i32 @keel_sl_reactor_sleep_arm(", 0)
+            // Only writes to the slot itself establish whole-slot initialization.
+            // A derived field pointer may cover just one part of an aggregate.
+            if (starts_with(line, "store ") && kir_frame_pointer(line, 6) == slot) ||
+                (source && kir_frame_call_destination(line) == slot) ||
+                // Parse call arguments relative to the opening parenthesis.
+                (sleep_arm.is_some() && kir_frame_pointer(line, (sleep_arm ?? 0) + 36) == slot) {
+                written = true
+                break
+            }
+            let load = find_byte_offset(line, " = load ", 0)
+            let pointer = kir_frame_pointer(line, load ?? 0)
+            if (!source || resumed) && ((load.is_some() && (aliases.get(pointer) ?? pointer) == slot) ||
+                find_byte_offset(line, "@keel_sl_reactor_sleep_poll(ptr " + slot + ")", 0).is_some()) {
+                return Err("uninitialized coroutine frame slot " + slot + " read in " + block.label)
+            }
+        }
+        if written { continue }
+        for target in block.successors {
+            let index = ids.get(target) ?? { return Err("unknown coroutine successor " + target) }
+            let after_resume = source && (resumed || block.resume_edges.contains(target))
+            let next = index * 2 + (if after_resume { 1 } else { 0 })
+            if visited.contains(next) { continue }
+            let _next = visited.insert(next, true)
+            queue.push(next)
+        }
+    }
+    return Ok(void)
+}
+
+// The emitted switched-resume CFG includes the initial, resume, destroy and
+// final edges. Result slots are written by the child on its completed edge.
+fn kir_verify_frame(lines: Vec[String], prefix: String, completed: HashMap[String, String],
+                    has_result: bool) -> Result[void, String] {
+    let blocks = Vec[KirFrameBlock].new()
+    let ids = HashMap[String, i64].new()
+    let slots = Vec[String].new()
+    let source_slots = Vec[String].new()
+    let loads = Vec[String].new()
+    let parents = HashMap[String, String].new()
+    let derived = Vec[String].new()
+    let aliases = HashMap[String, String].new()
+    let read_slots = HashMap[String, bool].new()
+    defer {
+        for block in blocks {
+            let lines = block.lines
+            let successors = block.successors
+            let resume_edges = block.resume_edges
+            lines.destroy()
+            successors.destroy()
+            resume_edges.destroy()
+        }
+        blocks.destroy()
+        ids.destroy()
+        slots.destroy()
+        source_slots.destroy()
+        loads.destroy()
+        parents.destroy()
+        derived.destroy()
+        aliases.destroy()
+        read_slots.destroy()
+    }
+    let mut suspend_switch = false
+    for line in lines {
+        let size = byte_len(line)
+        if size > 0 && !starts_with(line, " ") && byte_slice(line, size - 1, size) == ":" {
+            let label = byte_slice(line, 0, size - 1)
+            let _id = ids.insert(label, blocks.len())
+            blocks.push(kir_frame_block(label))
+            suspend_switch = false
+            continue
+        }
+        if blocks.len() == 0 { continue }
+        let block = blocks.index_get(blocks.len() - 1)
+        let inst = trim_ascii(line)
+        block.lines.push(inst)
+        if starts_with(inst, "%") {
+            let name = lis_read_name(inst, 1)
+            let assign = find_byte_offset(inst, " = ", name.end) ?? -1
+            if assign >= 0 {
+                let slot = "%" + name.name
+                let rhs = byte_slice(inst, assign + 3, byte_len(inst))
+                if (strip_prefix(slot, "%" + prefix) ?? "") != "" {
+                    if starts_with(rhs, "alloca ") || completed.contains(slot) ||
+                        (find_byte_offset(slot, ".handle.slot", 0).is_some() && starts_with(rhs, "getelementptr ")) {
+                        slots.push(slot)
+                    }
+                } else if block.label == prefix + "entry" && starts_with(rhs, "alloca ") {
+                    source_slots.push(slot)
+                }
+                let parent = kir_frame_derived_pointer(rhs)
+                if parent != "" {
+                    let _parent = parents.insert(slot, parent)
+                    derived.push(slot)
+                }
+                if starts_with(rhs, "load ") { loads.push(kir_frame_pointer(inst, assign)) }
+                if starts_with(rhs, "call i8 @llvm.coro.suspend(") {
+                    // The ramp hands off to the source entry before any source instruction runs.
+                    suspend_switch = slot != "%" + prefix + "initial.state"
+                }
+            }
+        }
+        // Only terminators contain a label operand. Switch cases are on
+        // separate lines in the coroutine emitter.
+        let mut target = find_byte_offset(inst, "label %", 0) ?? -1
+        while target >= 0 {
+            let name = lis_read_name(inst, target + 7)
+            let label = byte_slice(inst, target + 7, name.end)
+            block.successors.push(label)
+            if suspend_switch && (starts_with(inst, "i8 0, label %") || starts_with(inst, "i8 1, label %")) {
+                let _resume = block.resume_edges.insert(label, true)
+            }
+            target = find_byte_offset(inst, "label %", name.end) ?? -1
+        }
+    }
+    if blocks.len() == 0 { return Err("coroutine frame has no entry block") }
+    if has_result { let _result = aliases.insert("%" + prefix + "out", "%" + prefix + "out") }
+    for slot in slots { let _slot = aliases.insert(slot, slot) }
+    for slot in source_slots { let _slot = aliases.insert(slot, slot) }
+    // Block order need not follow dominance order. Resolve chains to a fixed
+    // point, retaining generated frame slots as independent tracked roots.
+    let mut changed = true
+    while changed {
+        changed = false
+        for pointer in derived {
+            if aliases.contains(pointer) { continue }
+            let parent = parents.get(pointer) ?? ""
+            if let Some(base) = aliases.get(parent) {
+                let _alias = aliases.insert(pointer, base)
+                changed = true
+            }
+        }
+    }
+    for pointer in loads {
+        let _read = read_slots.insert(aliases.get(pointer) ?? pointer, true)
+    }
+    if has_result {
+        try kir_frame_verify_slot(blocks, ids, prefix, "%" + prefix + "out", "", true, false, aliases)
+    }
+    for slot in slots {
+        try kir_frame_verify_slot(blocks, ids, prefix, slot, completed.get(slot) ?? "", false, false, aliases)
+    }
+    for slot in source_slots {
+        if read_slots.contains(slot) { try kir_frame_verify_slot(blocks, ids, prefix, slot, "", false, true, aliases) }
+    }
+    return Ok(void)
+}

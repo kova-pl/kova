@@ -7,15 +7,15 @@
 #include "keel/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <string.h>
-#endif
-
-#if !defined(__wasm__)
 #include <locale.h>
 
 const char* keel_json_format_f64(double value, int64_t address) {
     char* buffer = (char*)(uintptr_t)address;
 #if defined(_WIN32)
-    return _gcvt(value, 17, buffer);
+    if (!_gcvt(value, 17, buffer)) return NULL;
+    size_t len = strlen(buffer);
+    if (len && buffer[len - 1] == '.') buffer[len - 1] = '\0';
+    return buffer;
 #else
     return gcvt(value, 17, buffer);
 #endif

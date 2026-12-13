@@ -1,0 +1,286 @@
+package rt.http.wire
+
+import rt.http.pool.{BUCKETS, http_read, http_write, http_registry, http_gate_lock, http_gate_unlock,
+                    http_audit_alloc, http_audit_free, http_pool_release, keel_rt_audit_resize}
+import rt.http.shutdown.{HTTP_IO_FAILED, deadline_after, earlier_deadline, keel_tcp_close, peer_fd,
+                        peer_attached, peer_claim, peer_keep_alive, retire_peer, release_peer}
+
+extern "C" fn keel_str_address(text: String) -> i64
+pub extern "C" fn kova_core_empty_cstr() -> usize
+extern "C" fn keel_tls_close_graceful(tls: i64, deadline: u64) -> i32
+extern "C" fn keel_rt_audit_change_handles(delta: i32)
+extern "C" fn strlen(text: usize) -> usize
+extern "C" fn memcpy(out: usize, from: usize, size: usize) -> usize
+
+pub const HTTP_MALFORMED: i32 = -1
+pub const HTTP_INCOMPLETE: i32 = -2
+pub const HTTP_TOO_LARGE: i32 = -3
+pub const HTTP_OUT_OF_MEMORY: i32 = -7
+const CLOSE_NS: u64 = 100000000
+const REGISTRY_HEADER: usize = 16
+const ENTRY_HEADER: usize = 16
+const MAX_HANDLE: u64 = 9223372036854775807
+const MAX_GENERATION: u64 = 18446744073709551615
+
+@repr(.c)
+pub struct Wire {
+    pub fd: i64,
+    pub tls: i64,
+    pub peer: usize,
+    pub flags: i64,
+    pub writer_generation: u64,
+    pub writer_remaining: i64,
+    pub writer_done: bool,
+    pub header_ns: u64,
+    pub idle_ns: u64,
+    pub scan_deadline: u64,
+    pub scan_first_byte: u64,
+    pub scan_progress_deadline: u64,
+    pub scan_consumed_bytes: u64,
+    pub error: i32,
+    pub received: bool,
+    pub pooled: bool,
+    pub read_ready: bool,
+    pub start: usize,
+    pub end: usize,
+    pub capacity: usize,
+    pub data: usize,
+    pub allocation_size: usize,
+}
+
+pub fn wire_struct_size() -> usize { return ENTRY_HEADER + sizeof[Wire]() as usize }
+
+fn wire_bucket(registry: usize, handle: i64) -> usize {
+    return registry + REGISTRY_HEADER + (builtin.lossy_to[usize](handle) % BUCKETS) * sizeof[usize]() as usize
+}
+
+fn wire_slot(registry: usize, handle: i64) -> usize {
+    let mut slot = wire_bucket(registry, handle)
+    let mut entry = http_read[usize](slot)
+    while entry != 0 && http_read[i64](entry + 8) != handle {
+        slot = entry
+        entry = http_read[usize](slot)
+    }
+    return slot
+}
+
+fn find_wire(handle: i64, remove: bool) -> usize {
+    if handle <= 0 { return 0 }
+    let registry = http_registry()
+    if registry == 0 { return 0 }
+    http_gate_lock(registry)
+    let slot = wire_slot(registry, handle)
+    let entry = http_read[usize](slot)
+    if remove && entry != 0 { http_write[usize](slot, http_read[usize](entry)) }
+    http_gate_unlock(registry)
+    return if entry == 0 { 0 } else { entry + ENTRY_HEADER }
+}
+
+pub fn wire_lookup(handle: i64) -> usize { return find_wire(handle, false) }
+
+fn wire_register(entry: usize) -> i64 {
+    let registry = http_registry()
+    if registry == 0 { return 0 }
+    http_gate_lock(registry)
+    let next = http_read[u64](registry + 8)
+    if next > MAX_HANDLE {
+        http_gate_unlock(registry)
+        return 0
+    }
+    let handle = builtin.lossy_to[i64](next)
+    let bucket = wire_bucket(registry, handle)
+    http_write[u64](registry + 8, next + 1)
+    http_write[i64](entry + 8, handle)
+    http_write[usize](entry, http_read[usize](bucket))
+    http_write[usize](bucket, entry)
+    http_gate_unlock(registry)
+    return handle
+}
+
+fn close_transport(fd: i64, tls: i64, peer: usize) {
+    let mut deadline = deadline_after(CLOSE_NS)
+    if peer != 0 { deadline = earlier_deadline(deadline, retire_peer(peer)) }
+    unsafe {
+        if tls != 0 { let _ = keel_tls_close_graceful(tls, deadline) }
+        else { keel_tcp_close(fd) }
+    }
+    if peer != 0 { release_peer(peer) }
+}
+
+pub fn wire_try_open(fd: i64, tls: i64, host_name: usize, peer: usize) -> i64 {
+    let host = if host_name != 0 { host_name } else { builtin.lossy_to[usize](unsafe { keel_str_address("127.0.0.1") }) }
+    let length = unsafe { strlen(host) } + 1
+    let size = wire_struct_size() + length
+    let entry = http_audit_alloc(size)
+    if entry == 0 {
+        close_transport(fd, tls, peer)
+        return HTTP_OUT_OF_MEMORY as i64
+    }
+
+    let wire = entry + ENTRY_HEADER
+    http_write[Wire](wire, Wire { fd: fd, tls: tls, peer: peer, flags: 1,
+        writer_generation: 0, writer_remaining: 0, writer_done: false, header_ns: 0, idle_ns: 0,
+        scan_deadline: 0, scan_first_byte: 0, scan_progress_deadline: 0, scan_consumed_bytes: 0,
+        error: 0, received: false, pooled: false, read_ready: false, start: 0, end: 0, capacity: 0, data: 0,
+        allocation_size: size })
+    peer_attached(peer)
+    let _ = unsafe { memcpy(entry + wire_struct_size(), host, length) }
+    let handle = wire_register(entry)
+    if handle == 0 {
+        http_audit_free(entry, size)
+        close_transport(fd, tls, peer)
+        return HTTP_OUT_OF_MEMORY as i64
+    }
+    unsafe { keel_rt_audit_change_handles(1) }
+    return handle
+}
+
+pub fn wire_open(fd: i64, tls: i64, host: usize) -> i64 {
+    let result = wire_try_open(fd, tls, host, 0)
+    return if result < 0 { 0 } else { result }
+}
+
+pub fn wire_open_peer(peer: usize, tls: i64) -> i64 {
+    if peer == 0 { return 0 }
+    let result = wire_try_open(peer_fd(peer), tls, 0, peer)
+    return if result < 0 { 0 } else { result }
+}
+
+pub fn wire_clear_buffer(mut state: Wire) -> Wire {
+    if state.data != 0 {
+        if state.pooled {
+            unsafe { keel_rt_audit_resize(state.capacity, 0) }
+            http_pool_release(state.data)
+        } else {
+            http_audit_free(state.data, state.capacity)
+        }
+    }
+    state.data = 0
+    state.capacity = 0
+    state.start = 0
+    state.end = 0
+    state.pooled = false
+    return state
+}
+
+fn wire_close(wire: usize) {
+    if wire == 0 { return }
+    let mut state = http_read[Wire](wire)
+    if state.fd >= 0 {
+        close_transport(state.fd, state.tls, state.peer)
+        state.fd = -1
+        state.error = 0
+        state.peer = 0
+    }
+    http_write[Wire](wire, wire_clear_buffer(state))
+}
+
+pub fn wire_disconnect(handle: i64) { wire_close(wire_lookup(handle)) }
+
+pub fn wire_destroy(handle: i64) {
+    let wire = find_wire(handle, true)
+    if wire == 0 { return }
+    wire_close(wire)
+    http_audit_free(wire - ENTRY_HEADER, http_read[Wire](wire).allocation_size)
+    unsafe { keel_rt_audit_change_handles(-1) }
+}
+
+pub fn wire_host(handle: i64) -> usize {
+    let wire = wire_lookup(handle)
+    return if wire == 0 { unsafe { kova_core_empty_cstr() } } else { wire + sizeof[Wire]() as usize }
+}
+
+pub fn wire_flags(handle: i64) -> i64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return -1 }
+    let state = http_read[Wire](wire)
+    return if state.fd < 0 { -1 } else { state.flags }
+}
+
+pub fn wire_set_flags(handle: i64, flags: i64) {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return }
+    let mut state = http_read[Wire](wire)
+    state.flags = flags
+    http_write[Wire](wire, state)
+}
+
+pub fn wire_writer_begin(handle: i64, limit: i64) -> u64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let mut state = http_read[Wire](wire)
+    if state.fd < 0 || state.writer_generation == MAX_GENERATION { return 0 }
+    state.writer_generation += 1
+    state.writer_remaining = limit
+    state.writer_done = false
+    http_write[Wire](wire, state)
+    return state.writer_generation
+}
+
+fn valid_writer(state: Wire, generation: u64) -> bool {
+    return state.fd >= 0 && generation != 0 && state.writer_generation == generation && !state.writer_done
+}
+
+pub fn wire_writer_take(handle: i64, generation: u64, size: i64) -> i32 {
+    let wire = wire_lookup(handle)
+    if wire == 0 || size < 0 { return HTTP_MALFORMED }
+    let mut state = http_read[Wire](wire)
+    if !valid_writer(state, generation) { return HTTP_MALFORMED }
+    if size == 0 { return 0 }
+    if size > state.writer_remaining {
+        state.writer_done = true
+        http_write[Wire](wire, state)
+        return HTTP_TOO_LARGE
+    }
+    state.writer_remaining -= size
+    http_write[Wire](wire, state)
+    return 0
+}
+
+pub fn wire_writer_finish(handle: i64, generation: u64) -> i32 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let mut state = http_read[Wire](wire)
+    if !valid_writer(state, generation) { return 0 }
+    state.writer_done = true
+    http_write[Wire](wire, state)
+    return 1
+}
+
+pub fn wire_error(handle: i64) -> i32 {
+    let wire = wire_lookup(handle)
+    return if wire == 0 { HTTP_IO_FAILED } else { http_read[Wire](wire).error }
+}
+
+pub fn wire_opened(handle: i64) -> i32 {
+    let wire = wire_lookup(handle)
+    return if wire != 0 && http_read[Wire](wire).fd >= 0 { 1 } else { 0 }
+}
+
+pub fn wire_buffer_capacity(handle: i64) -> i64 {
+    let wire = wire_lookup(handle)
+    return if wire == 0 { 0 } else { builtin.lossy_to[i64](http_read[Wire](wire).capacity) }
+}
+
+pub fn wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return }
+    let mut state = http_read[Wire](wire)
+    state.header_ns = header_ns
+    state.idle_ns = idle_ns
+    http_write[Wire](wire, state)
+}
+
+pub fn wire_claim(handle: i64) -> i32 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let state = http_read[Wire](wire)
+    return if state.fd >= 0 && peer_claim(state.peer) { 1 } else { 0 }
+}
+
+pub fn wire_keep_alive(handle: i64, complete: bool) -> i32 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let state = http_read[Wire](wire)
+    return if state.fd >= 0 && peer_keep_alive(state.peer, complete) { 1 } else { 0 }
+}

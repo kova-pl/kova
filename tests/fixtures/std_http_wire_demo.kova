@@ -2,11 +2,19 @@
 
 package fixtures.std_http_wire_demo
 
-import std.http.{HttpErr, HttpResponse, decode_http_chunks, encode_http_chunks,
+import std.bytes.{Bytes}
+
+import std.http.{HttpErr, HttpResponse, decode_http_chunk_bytes, decode_http_chunks, encode_http_chunks,
     format_http_response, parse_http_response}
-import std.text.{byte_len}
 
 extern "C" fn puts(line: String) -> i32
+
+fn fixture_body(text: String) -> Bytes {
+    return Bytes.from_str(text) catch {
+        assert_msg(false, "allocate test body")
+        fixture_body("")
+    }
+}
 
 fn require(condition: bool, label: String) -> void {
     if !condition { unsafe { puts("FAIL " + label) } }
@@ -23,36 +31,36 @@ fn chunk_codec() -> Result[void, HttpErr] {
         Err(HttpErr.Malformed) => true,
         _ => false,
     }, "reject a bare LF inside chunk metadata")
-    require(match decode_http_chunks("2\r\na\0\r\n0\r\n\r\n", 0) {
-        Err(HttpErr.Malformed) => true,
-        _ => false,
-    }, "reject NUL inside chunk payload")
+    let binary = try decode_http_chunk_bytes("2\r\na\0\r\n0\r\n\r\n", 0)
+    defer binary.destroy()
+    require(binary.len() == 2 && binary.at(0) == Some(97) && binary.at(1) == Some(0),
+        "preserve NUL inside chunk payload")
     return Ok(void)
 }
 
 fn response_codec() -> Result[void, HttpErr] {
-    let response = HttpResponse { status: 200, content_type: "text/plain", body: "hello" }
+    let response = HttpResponse { status: 200, content_type: "text/plain", headers: "", body: fixture_body("hello") }
     let wire = try format_http_response(response)
     require(wire == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n" +
         "Connection: keep-alive\r\n\r\nhello", "response head and body bytes")
     let parsed = try parse_http_response(wire)
     require(parsed.status == 200 && parsed.content_type == "text/plain" &&
-        parsed.body == "hello" && byte_len(parsed.body) == 5, "round-trip response")
-    require(match format_http_response(HttpResponse { status: 204, content_type: "", body: "body" }) {
+        (parsed.body_text() catch { "" }) == "hello" && parsed.body.len() == 5, "round-trip response")
+    require(match format_http_response(HttpResponse { status: 204, content_type: "", headers: "", body: fixture_body("body") }) {
         Err(HttpErr.Malformed) => true,
         _ => false,
     }, "reject body on a no-content response")
     require(match format_http_response(HttpResponse {
-        status: 200, content_type: "text/plain\r\nX-Evil: 1", body: "",
+        status: 200, content_type: "text/plain\r\nX-Evil: 1", headers: "", body: fixture_body(""),
     }) {
         Err(HttpErr.Malformed) => true,
         _ => false,
     }, "reject CRLF in content type")
-    require(match format_http_response(HttpResponse { status: 99, content_type: "", body: "" }) {
+    require(match format_http_response(HttpResponse { status: 99, content_type: "", headers: "", body: fixture_body("") }) {
         Err(HttpErr.Malformed) => true,
         _ => false,
     }, "reject low status")
-    require(match format_http_response(HttpResponse { status: 600, content_type: "", body: "" }) {
+    require(match format_http_response(HttpResponse { status: 600, content_type: "", headers: "", body: fixture_body("") }) {
         Err(HttpErr.Malformed) => true,
         _ => false,
     }, "reject high status")

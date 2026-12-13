@@ -1,15 +1,18 @@
 package kova_stage1
 
 import host_artifact_cache
+import build_cas
 import host_frontend_cache
 import host_platform
 import host_macho_hotpatch
+import build_dag
 import llvm_ir_lower
 import runtime_abi
 import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_backend_pass_stamp}
 import std.collections.{Vec}
 import std.process.{env_get}
+import std.text.{ends_with}
 
 pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String, release: bool) -> Result[String, String] {
     let bytes = try hfc_read_bytes(object, HAC_FILE_LIMIT)
@@ -20,11 +23,41 @@ pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: Str
     return hac_cgu_store(layout, key, bytes, Some(debug), false)
 }
 
-fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
+pub fn hcc_runtime_header_abi() -> Result[String, String] {
+    let configured = unsafe { keel_env_get("RUNTIME_HEADER_ABI_SHA256") }
+    if configured != "" {
+        if !build_digest_valid(configured) { return Err("invalid RUNTIME_HEADER_ABI_SHA256") }
+        return Ok(configured)
+    }
+    let root = host_source_root()
+    if root == "" { return Err("cannot locate runtime ABI headers") }
+    let source = host_path_join(root, "runtime/abi/include/keel/runtime")
+    let directory = if hfc_is_directory(source) { source } else { host_path_join(root, "include/keel/runtime") }
+    let entries = Vec[HfcDirEntry].new()
+    defer entries.destroy()
+    try hfc_directory(directory, entries)
+    entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
+    let material = buf_new()
+    defer { unsafe { keel_buf_free(material) } }
+    for entry in entries {
+        if ends_with(entry.name, ".h") {
+            let digest = try hfc_file_digest(host_path_join(directory, entry.name))
+            buf_push_str(material, digest + "  " + entry.name + "\n")
+        }
+    }
+    let headers = buf_as_str(material)
+    if headers == "" { return Err("cannot fingerprint empty runtime ABI header tree") }
+    return Ok(host_content_sha256(headers))
+}
+
+fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
     let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
-    if mode == "0" || mode == "false" || mode == "off" { return LilCacheConfig {} }
-    let compiler = hfc_cached_compiler_digest() catch { return LilCacheConfig {} }
-    let override = if options.global_cache_dir != "" { options.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
+    if mode == "0" || mode == "false" || mode == "off" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" {
+        return LilCacheConfig {}
+    }
+    let override = options.global_cache_dir
+    let compiler = hfc_scoped_compiler_digest(frontend, override) catch { return LilCacheConfig {} }
+    let runtime_abi = hcc_runtime_header_abi() catch { return LilCacheConfig {} }
     let root = hac_cgu_cache_root(true, compiler, override)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let debug = if options.opt_level == 0 && target.kind == 1 && unsafe { keel_rt_host_os() } == "linux" {
@@ -34,18 +67,37 @@ fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> Li
         f"bridge-23/pass={pipeline_backend_pass_stamp(options.opt_level != 0, options.opt_level)}"
     } else { "bridge-23" }
     let fingerprint = hac_codegen_fingerprint(HacCodegenKey {
-        compiler_digest: compiler, llvm_version: llvm,
+        compiler_digest: compiler, runtime_header_abi: runtime_abi, llvm_version: llvm,
         target: target.triple + "\n" + target.data_layout + "\nlink-kind=" + i64_text(builtin.to[i64](kind)) + "\n" + debug,
         opt_level: options.opt_level, release: options.opt_level != 0, verify: options.verify_llvm,
         coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,
         symbols: if options.release_symbols { 1 } else { 0 }, wasm_debug: options.wasm_debug,
     }, env_get("KEEL_SANITIZE_MEM"), env_get("KEEL_SANITIZE_QUARANTINE"))
-    return LilCacheConfig { root: root, fingerprint: fingerprint }
+    return LilCacheConfig { root: root, fingerprint: fingerprint, gc_queue: hfc_gc_queue(frontend) }
 }
 
-pub fn hcc_cache_services() -> LilCacheServices {
+// Keep a complete KIR manifest as the seed for each compiler ABI generation.
+// Other actions from the same generation remain eligible for LRU eviction.
+fn hcc_register_generation(frontend: Option[HfcScope], root: String, key: String) {
+    let compiler = hfc_scoped_compiler_digest(frontend, root) catch { return }
+    if !build_digest_valid(compiler) { return }
+    let cache = build_cas_open(root) catch { return }
+    defer build_cas_close(cache)
+    hcc_register_generation_seed(cache, compiler, key)
+}
+
+fn hcc_register_generation_seed(cache: BuildCas, compiler: String, key: String) {
+    let marker = CACHE_GC_GENERATIONS + "/" + compiler
+    let previous = build_read_cache_text(cache, marker)
+    if previous == key || hac_generation_complete(cache.fs, previous) || !hac_generation_complete(cache.fs, key) { return }
+    build_publish_cache_text(cache, marker, key) catch {}
+}
+
+pub fn hcc_cache_services(frontend: Option[HfcScope]) -> LilCacheServices {
     return LilCacheServices {
-        configure: hcc_configure,
+        configure: |options: LilBackendOptions, target: LilTarget, kind: u32| {
+            return hcc_configure(frontend, options, target, kind)
+        },
         object_path: |root: String, key: String| { return hac_cgu_object_path(hac_cache_layout(root), key) },
         lookup: |root: String, key: String, dwarf: bool| { return hac_cgu_lookup(hac_cache_layout(root), key, dwarf) },
         lock: |root: String, key: String| { return hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) },
@@ -53,13 +105,19 @@ pub fn hcc_cache_services() -> LilCacheServices {
         publish: |root: String, key: String, object: String, dwo: String, release: bool| {
             return hcc_publish(hac_cache_layout(root), key, object, dwo, release)
         },
-        link_action: Some(hac_cached_link),
+        link_action: Some(|request: LilLinkAction, link: LilLinkFn| {
+            return hac_cached_link(frontend, request, link)
+        }),
         manifest_key: hac_kir_key,
         manifest_lookup: |root: String, key: String, count: i64, dwarf: bool| {
-            return hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            let hit = hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            if hit.is_some() { hcc_register_generation(frontend, root, key) }
+            return hit
         },
         manifest_store: |root: String, key: String, keys: Vec[String]| {
-            return hac_kir_store(hac_cache_layout(root), key, keys)
+            try hac_kir_store(hac_cache_layout(root), key, keys)
+            hcc_register_generation(frontend, root, key)
+            return Ok(void)
         },
     }
 }
@@ -69,10 +127,10 @@ pub fn hcc_link_native(backend: LilBackend, kir: String, output: String, options
     let mut opts = options
     if opts.macho_hotpatch {
         let absolute = hps_absolute(output)
-        let parent = hfc_canonical(path_dirname(absolute))
+        let parent = hfc_canonical(host_path_dirname(absolute))
         let root = hac_global_cache_root(opts.global_cache_dir)
         if parent != "" && root != "" && unsafe { keel_env_get("KEEL_NO_CACHE") } != "1" {
-            let key = mhp_output_key(path_join(parent, path_basename(absolute)))
+            let key = mhp_output_key(host_path_join(parent, host_path_basename(absolute)))
             if let Ok(lock) = hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) {
                 defer hac_unlock_file(lock)
                 return host_llvm_link(backend, kir, output, opts, shared, archive)

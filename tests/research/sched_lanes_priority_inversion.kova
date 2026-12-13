@@ -1,0 +1,81 @@
+//! KOV-1328 (S3-2): Deterministic simulation of fixed 4-lane scheduling
+//! (`CleanupReserve / Foreground / Normal / Background`) under priority-inversion stress
+//! (`Background` holding metadata lock while `Foreground` floods the queue).
+
+package research.sched_lanes_priority_inversion
+
+pub struct FourLaneSim {
+    pub cleanup_q: i64,
+    pub fg_q: i64,
+    pub normal_q: i64,
+    pub bg_q: i64,
+    pub bg_holds_meta_lock: bool,
+    pub fg_blocked_on_meta_lock: bool,
+    pub bg_lock_steps_remaining: i64,
+    pub fg_completed: i64,
+    pub bg_completed: i64,
+    pub cleanup_completed: i64,
+}
+
+@no_alloc
+@no_suspend
+pub fn step_four_lane_with_lock_boost(mut sim: FourLaneSim, tick: i64) -> FourLaneSim {
+    // 1. CleanupReserve always drains first so cancellation/release never deadlocks under overload.
+    if sim.cleanup_q > 0 {
+        sim.cleanup_q -= 1
+        sim.cleanup_completed += 1
+        return sim
+    }
+    // 2. Priority-inversion boost + guaranteed 1-in-8 progress quantum for Background:
+    //    if Foreground is blocked on metadata lock held by Background, boost Background immediately.
+    let bg_turn = (sim.bg_holds_meta_lock && sim.fg_blocked_on_meta_lock) || ((tick & 7) == 7 && sim.bg_q > 0)
+    if bg_turn && (sim.bg_q > 0 || sim.bg_holds_meta_lock) {
+        if sim.bg_holds_meta_lock {
+            sim.bg_lock_steps_remaining -= 1
+            if sim.bg_lock_steps_remaining <= 0 {
+                sim.bg_holds_meta_lock = false
+                sim.fg_blocked_on_meta_lock = false
+                sim.bg_completed += 1
+            }
+        } else {
+            sim.bg_q -= 1
+            sim.bg_completed += 1
+        }
+        return sim
+    }
+    // 3. Foreground lane
+    if sim.fg_q > 0 && !sim.fg_blocked_on_meta_lock {
+        sim.fg_q -= 1
+        sim.fg_completed += 1
+        return sim
+    }
+    // 4. Normal lane fallback
+    if sim.normal_q > 0 {
+        sim.normal_q -= 1
+    }
+    return sim
+}
+
+fn main() -> i64 {
+    let mut sim = FourLaneSim {
+        cleanup_q: 2,
+        fg_q: 10,
+        normal_q: 4,
+        bg_q: 2,
+        bg_holds_meta_lock: true,
+        fg_blocked_on_meta_lock: true,
+        bg_lock_steps_remaining: 3,
+        fg_completed: 0,
+        bg_completed: 0,
+        cleanup_completed: 0,
+    }
+    let mut t: i64 = 0
+    while t < 20 {
+        sim = step_four_lane_with_lock_boost(sim, t)
+        t += 1
+    }
+    // Cleanup drains all 2, Background releases lock (3 boosted steps) & makes progress, Foreground drains all 10!
+    let ok: i64 = if !sim.bg_holds_meta_lock && sim.cleanup_completed == 2 && sim.fg_completed == 10 && sim.bg_completed >= 1 { 1 } else { 0 }
+    print_i64(ok)
+    return 0
+}

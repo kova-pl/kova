@@ -1,0 +1,126 @@
+package kova_stage1
+
+import annotations
+import comptime_vm
+import kinds
+import lexer
+import runtime_abi
+import state
+import stage1.pir.comptime_pir_vm.{ComptimeClosure, CT_CLOSURE_TYPE, CT_CLOSURE_NODE}
+
+const TOK_ASPECT_CAPTURE: i64 = 272
+const TOK_ASPECT_CALLEE: i64 = 273
+
+fn hir_aspect_value(st: CompilerState, entry: i64) -> Option[ComptimeClosure] {
+    let pos = ivec_get(entry, 0)
+    let first = ivec_get(entry, 1)
+    let end = ivec_get(entry, 2)
+    if !hir_contract_syntax(st, entry) { return None }
+    if first >= end || ivec_get(st.tok_kinds, first) != TOK_IDENT ||
+        token_text(st, first) == "static_closure" || ivec_get(st.tok_kinds, first + 1) != TOK_LPAREN {
+        report_error_at(st, pos, "E0812", "@aspect requires a call to a @pure ComptimeClosure factory")
+        return None
+    }
+    let saved = cur_pos(st)
+    defer set_pos(st, saved)
+    set_pos(st, first)
+    let mut vm = comptime_vm(st)
+    vm.aspect = true
+    let value = comptime_root_expression(vm, pos, 1, 0)
+    if read_state_cell(vm.failed) != 0 { return None }
+    if cur_pos(st) != end || value.ty != CT_CLOSURE_TYPE || value.result != 0 ||
+        comptime_node_kind(st, value.node) != CT_CLOSURE_NODE {
+        report_error_at(st, pos, "E0812", "@aspect requires a static ComptimeClosure")
+        return None
+    }
+    return Some(ComptimeClosure { fn_id: value.bits, const_captures: value.node })
+}
+
+fn hir_aspect_inner(st: CompilerState, declaration: i64) -> i64 {
+    let id = ivec_get(declaration, 0)
+    let name = svec_get(st.fn_names, id) + "$inner"
+    let flags = ivec_get(st.fn_flags, id) & ~16
+    let private = reg_fn(st, name, fn_ret(st, id), fn_param_types(st, id), ivec_get(st.fn_positions, id), flags)
+    ivec_set(st.fn_moves, private, ivec_get(st.fn_moves, id))
+    ivec_set(st.fn_param_mut, private, ivec_get(st.fn_param_mut, id))
+    ivec_set(st.fn_effect_params, private, ivec_get(st.fn_effect_params, id))
+    let copy = copy_number_row(declaration)
+    ivec_set(copy, 0, private)
+    return copy
+}
+
+fn hir_aspect_token(st: CompilerState, pos: i64, kind: i64, name: String) {
+    push_tok(st, kind, name, svec_get(st.tok_files, pos), token_line(st, pos),
+        ivec_get(st.tok_cols, pos), token_offset(st, pos))
+}
+
+fn hir_aspect_call_tokens(st: CompilerState, pos: i64, callee: i64, names: i64, captures: i64) {
+    hir_aspect_token(st, pos, TOK_ASPECT_CALLEE, svec_get(st.fn_names, callee))
+    hir_aspect_token(st, pos, TOK_LPAREN, "(")
+    let count = comptime_node_len(st, captures)
+    for i in 0..ivec_len(fn_param_types(st, callee)) {
+        if i > 0 { hir_aspect_token(st, pos, TOK_COMMA, ",") }
+        if i < count {
+            hir_aspect_token(st, pos, TOK_ASPECT_CAPTURE, i64_text(comptime_node_elem(st, captures, i)))
+        } else {
+            if mutable_value_parameter(st, callee, i) { hir_aspect_token(st, pos, TOK_IDENT, "mut") }
+            hir_aspect_token(st, pos, TOK_IDENT, token_text(st, ivec_get(names, i - count)))
+        }
+    }
+    hir_aspect_token(st, pos, TOK_RPAREN, ")")
+}
+
+fn hir_aspect_wrapper(st: CompilerState, declaration: i64, inner: i64, closure: ComptimeClosure, pos: i64) -> i64 {
+    let signature = copy_number_row(ivec_get(declaration, 1))
+    let names = ivec_get(signature, 1)
+    let start = ivec_len(st.tok_kinds)
+    let module = token_package(st, pos)
+    register_recipe_module(st, start, package_name(st, pos), ivec_get(st.internal_source_modules, module))
+    hir_aspect_token(st, pos, TOK_LBRACE, "{")
+    hir_aspect_call_tokens(st, pos, closure.fn_id, names, closure.const_captures)
+    hir_aspect_token(st, pos, TOK_SEMI, ";")
+    if fn_ret(st, inner) != TY_VOID { hir_aspect_token(st, pos, TOK_IDENT, "return") }
+    hir_aspect_call_tokens(st, pos, inner, names, -1)
+    hir_aspect_token(st, pos, TOK_SEMI, ";")
+    hir_aspect_token(st, pos, TOK_RBRACE, "}")
+    hir_aspect_token(st, pos, TOK_EOF, "")
+    ivec_set(signature, 7, start)
+    let wrapper = copy_number_row(declaration)
+    ivec_set(wrapper, 1, signature)
+    return wrapper
+}
+
+fn hir_aspect_validate(st: CompilerState, declaration: i64, entry: i64, closure: ComptimeClosure) -> bool {
+    let pos = ivec_get(entry, 0)
+    let id = ivec_get(declaration, 0)
+    let hook = closure.fn_id
+    let params = fn_param_types(st, id)
+    let hook_params = fn_param_types(st, hook)
+    let count = comptime_node_len(st, closure.const_captures)
+    let forwarded = ivec_len(hook_params) - count
+    if fn_ret(st, hook) != TY_VOID || forwarded < 0 || (forwarded != 0 && forwarded != ivec_len(params)) {
+        report_error_at(st, pos, "E0812", "aspect hook must return void and accept its captures followed by zero or all target parameters")
+        return false
+    }
+    for i in 0..count {
+        if mutable_value_parameter(st, hook, i) || ivec_get(ivec_get(st.fn_moves, hook), i) != 0 {
+            report_error_at(st, pos, "E0812", "aspect capture parameters must be immutable constants")
+            return false
+        }
+    }
+    for i in 0..forwarded {
+        if ivec_get(params, i) != ivec_get(hook_params, count + i) ||
+            (mutable_value_parameter(st, hook, count + i) && !mutable_value_parameter(st, id, i)) {
+            report_error_at(st, pos, "E0812", "aspect hook parameter type or mutability does not match the decorated function")
+            return false
+        }
+    }
+    let names = ivec_get(ivec_get(declaration, 1), 1)
+    for i in 0..ivec_len(names) {
+        if token_text(st, ivec_get(names, i)) == "_" {
+            report_error_at(st, pos, "E0812", "aspect forwarding requires named parameters")
+            return false
+        }
+    }
+    return true
+}

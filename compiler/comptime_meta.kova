@@ -127,6 +127,174 @@ fn meta_require_concrete(st: CompilerState, pos: i64, ty: i64, noun: String) -> 
     return true
 }
 
+fn meta_is_repr_c(st: CompilerState, ty: i64) -> bool {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_C_STRUCT { return true }
+    if kind != AGG_ENUM { return false }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    let repr = annotation_named(st, pos - 1, "repr")
+    return repr != 0 && annotation_mode(st, repr) == "c"
+}
+
+fn layout_witness_recipe(name: String) -> bool {
+    return name == "BitwiseCopy" || name == "AnyBitPattern" || name == "NoPadding"
+}
+
+fn layout_witness_trait(st: CompilerState, ty: i64) -> String {
+    if aggregate_kind(st, ty) != AGG_TRAIT { return "" }
+    let name = aggregate_base_name(st, ty)
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    return if layout_witness_recipe(name) && bundled_mem_declaration(st, pos) { name } else { "" }
+}
+
+fn layout_scalar_sound(ty: i64, recipe: String) -> bool {
+    return is_numeric_type(ty) ||
+        (recipe != "AnyBitPattern" && (ty == TY_BOOL || ty == TY_CHAR)) ||
+        (recipe == "BitwiseCopy" && ty == TY_OPTION_I64)
+}
+
+struct LayoutWitnessQuery {
+    recipe: String,
+    layout: TargetLayoutQuery,
+    seen: i64,
+    results: i64,
+}
+
+fn layout_members_sound(st: CompilerState, members: i64, query: LayoutWitnessQuery, depth: i64) -> bool {
+    for i in 0..ivec_len(members) {
+        if !layout_type_sound(st, ivec_get(members, i), query, depth) { return false }
+    }
+    return true
+}
+
+fn layout_fields_cover_storage(st: CompilerState, ty: i64, layout: TargetLayoutQuery) -> bool {
+    let metrics = target_layout_get(st, layout, ty)
+    let field_count = ivec_len(member_types(st, ty))
+    if ivec_len(metrics) != 2 + 3 * field_count { return false }
+    let mut end = 0
+    for field in 0..field_count {
+        let offset = ivec_get(metrics, 2 + 3 * field)
+        let size = ivec_get(metrics, 3 + 3 * field)
+        if size == 0 { continue }
+        if offset != end { return false }
+        end += size
+    }
+    return end == ivec_get(metrics, 0)
+}
+
+fn layout_aggregate_sound(st: CompilerState, ty: i64, query: LayoutWitnessQuery, depth: i64) -> bool {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_ARRAY {
+        return layout_type_sound(st, type_component(st, ty, 0), query, depth)
+    }
+    if query.recipe == "AnyBitPattern" && kind != AGG_C_STRUCT { return false }
+    let members = member_types(st, ty)
+    if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_TUPLE {
+        if is_struct_type(st, ty) && svec_get(ivec_get(aggregate_entry(st, ty), 4), 1) == "" {
+            return false
+        }
+        return layout_members_sound(st, members, query, depth) &&
+            (query.recipe != "NoPadding" || layout_fields_cover_storage(st, ty, query.layout))
+    }
+    if query.recipe != "BitwiseCopy" { return false }
+    if kind == AGG_ENUM {
+        if svec_get(ivec_get(aggregate_entry(st, ty), 4), 1) == "" { return false }
+        for i in 0..ivec_len(members) {
+            if !layout_members_sound(st, ivec_get(members, i), query, depth) { return false }
+        }
+        return true
+    }
+    return (kind == AGG_OPTION || kind == AGG_RESULT) &&
+        layout_members_sound(st, members, query, depth)
+}
+
+fn layout_type_sound(st: CompilerState, ty: i64, query: LayoutWitnessQuery, depth: i64) -> bool {
+    if ty < first_aggregate_type() { return layout_scalar_sound(ty, query.recipe) }
+    if depth >= 128 || is_impl_pattern(st, ty) || has_trait_projection(st, ty) { return false }
+    let key = i64_text(ty)
+    let known = sym_index_find(query.seen, key)
+    if known >= 0 { return ivec_get(query.results, known) != 0 }
+    // A type still being visited cannot be a finite by-value layout.
+    let slot = ivec_push(query.results, 0)
+    sym_index_insert(query.seen, key, slot)
+    let own_flags = ivec_get(aggregate_entry(st, ty), 7)
+    let sound = !has_decl_flag(own_flags, 4) && layout_aggregate_sound(st, ty, query, depth + 1)
+    if sound { ivec_set(query.results, slot, 1) }
+    return sound
+}
+
+fn layout_witness_sound(st: CompilerState, ty: i64, recipe: String) -> bool {
+    if ty < first_aggregate_type() { return layout_scalar_sound(ty, recipe) }
+    let mut layout = TargetLayoutQuery { declarations: "", triple: "" }
+    if recipe == "NoPadding" {
+        let types = ivec_new()
+        collect_layout_types(st, sym_index_new(), types, ty)
+        layout = target_layout_open(st, types)
+    }
+    let query = LayoutWitnessQuery { recipe: recipe, layout: layout, seen: sym_index_new(), results: ivec_new() }
+    return layout_type_sound(st, ty, query, 0)
+}
+
+fn implements_layout_witness(st: CompilerState, ty: i64, recipe: String) -> bool {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_ENUM {
+        let pos = ivec_get(aggregate_entry(st, ty), 0)
+        if !has_derive_recipe(st, pos - 1, recipe) { return false }
+    }
+    return layout_witness_sound(st, ty, recipe)
+}
+
+fn validate_layout_derive(st: CompilerState, ty: i64, pos: i64, recipe: String) {
+    let name = type_name(st, ty)
+    if recipe == "AnyBitPattern" && aggregate_kind(st, ty) != AGG_C_STRUCT {
+        report_error_at(st, pos, "E0946", "deriving AnyBitPattern requires a C struct; add `@repr(.c)` to `" + name + "`")
+        return
+    }
+    if !layout_witness_sound(st, ty, recipe) {
+        if recipe == "AnyBitPattern" {
+            let fields = member_types(st, ty)
+            for i in 0..ivec_len(fields) {
+                let field = ivec_get(fields, i)
+                if !layout_witness_sound(st, field, recipe) {
+                    report_error_at(st, pos, "E0946", "cannot derive AnyBitPattern for `" + name +
+                        "` with field of type `" + type_name(st, field) + "`")
+                    return
+                }
+            }
+        }
+        let reason = if recipe == "NoPadding" { ": layout contains padding or cannot prove every byte is initialized" }
+            else { ": values cannot be safely copied with this layout" }
+        report_error_at(st, pos, "E0946", "cannot derive " + recipe + " for `" + name + "`" + reason)
+        return
+    }
+    if recipe == "AnyBitPattern" {
+        let entry = aggregate_entry(st, ty)
+        ivec_set(entry, 7, add_decl_flag(ivec_get(entry, 7), DECL_ANY_BIT_PATTERN))
+    }
+}
+
+fn meta_layout_property(name: String) -> bool {
+    return name == "is_repr_c" || name == "is_bitwise_copy_sound" ||
+        name == "is_any_bit_pattern_sound" || name == "has_no_padding"
+}
+
+fn meta_read_layout_property(st: CompilerState, pos: i64, name: String, types: i64, enabled: bool) -> i64 {
+    let closed = expect_kind(st, TOK_LPAREN, "`(` after meta." + name) &&
+        expect_kind(st, TOK_RPAREN, "`)` after meta." + name)
+    if !closed || !enabled { return -1 }
+    if ivec_len(types) != 1 {
+        report_error_at(st, pos, "E0815", "meta." + name + " requires exactly one type argument")
+        return -1
+    }
+    let ty = ivec_get(types, 0)
+    if !meta_require_concrete(st, pos, ty, name) { return -1 }
+    meta_record_reflection(st, ty)
+    if name == "is_repr_c" { return if meta_is_repr_c(st, ty) { 1 } else { 0 } }
+    let recipe = if name == "is_bitwise_copy_sound" { "BitwiseCopy" }
+        else if name == "is_any_bit_pattern_sound" { "AnyBitPattern" } else { "NoPadding" }
+    return if layout_witness_sound(st, ty, recipe) { 1 } else { 0 }
+}
+
 fn meta_require_struct(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool {
     if !meta_require_concrete(st, pos, ty, noun) { return false }
     let kind: i64 = aggregate_kind(st, ty)
@@ -146,10 +314,6 @@ fn meta_require_enum(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool
     return true
 }
 
-fn is_meta_fields(name: String) -> bool {
-    return str_eq(name, "fields") || str_eq(name, "fields_of")
-}
-
 fn meta_prefix_length(st: CompilerState, pos: i64) -> i64 {
     if str_eq(token_text(st, pos), "meta") && ivec_get(st.tok_kinds, pos + 1) == 46 { return 2 }
     if str_eq(token_text(st, pos), "std") && ivec_get(st.tok_kinds, pos + 1) == 46 &&
@@ -158,24 +322,18 @@ fn meta_prefix_length(st: CompilerState, pos: i64) -> i64 {
 }
 
 fn at_meta_source(st: CompilerState) -> bool {
-    return meta_prefix_length(st, cur_pos(st)) > 0 ||
-        (at_kw(st, "fields_of") && peek_kind_at(st, 1) == 91)
+    return meta_prefix_length(st, cur_pos(st)) > 0
 }
 
-fn read_meta_fields(st: CompilerState, pos: i64, explicit_required: bool, enabled: bool) -> i64 {
-    let brackets = consume_kind(st, 91)
-    if !brackets && !expect_kind(st, 40, "`[` or `(` before the field reflection type") { return -1 }
+fn read_meta_fields(st: CompilerState, pos: i64, enabled: bool) -> i64 {
+    if !expect_kind(st, TOK_LPAREN, "`(` before the field reflection type") { return -1 }
     let explicit = consume_kw(st, "comptime")
     let start = cur_pos(st)
     let owner = parse_type(st)
     record_type_reference_span(st, start, cur_pos(st))
-    if brackets {
-        let _close = expect_kind(st, 93, "`]` after the field reflection type") &&
-            expect_kind(st, 40, "`(` after the field reflection type")
-    }
-    let _close = expect_kind(st, 41, "`)` after the field reflection source")
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after the field reflection source")
     if !enabled { return -1 }
-    if !explicit && (explicit_required || !brackets || (is_struct_type(st, owner) && meta_foreign_fields(st, pos, owner))) {
+    if !explicit {
         report_error_at(st, pos, "E0915", "field reflection requires an explicit `comptime` type argument")
         return -1
     }
@@ -239,11 +397,11 @@ fn comptime_field_default(vm: ComptimeVM, owner: i64, index: i64, depth: i64) ->
     let arguments = read_state_cell(st.active_type_args)
     let field_args = aggregate_arguments(st, owner)
     let template = if ivec_len(field_args) == 0 { 0 }
-        else { lookup_aggregate_template(st, aggregate_base_name(st, owner)) }
+        else { lookup_aggregate_template(st, package_declaration_name(st, ivec_get(aggregate_entry(st, owner), 0))) }
     write_state_cell(st.active_type_params, ivec_get(template, 2))
     write_state_cell(st.active_type_args, field_args)
     set_pos(st, ivec_get(info, 1))
-    let value = comptime_expression(vm, comptime_frame(), 1, true, depth + 1)
+    let value = comptime_root_expression(vm, pos, 1, depth + 1)
     if cur_pos(st) != ivec_get(info, 2) {
         comptime_fail(vm, pos, "E0815", "unable to evaluate complete field default")
     }
@@ -290,7 +448,7 @@ fn meta_eval_attribute_expr(st: CompilerState, pos: i64, ty: i64, start: i64) ->
     let saved: i64 = cur_pos(st)
     let vm: ComptimeVM = comptime_vm(st)
     set_pos(st, start)
-    let value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let value: ComptimeValue = comptime_root_expression(vm, pos, 1, 0)
     let coerced: ComptimeValue = comptime_attribute_coerce(vm, pos, ty, value)
     let text: String = comptime_kir_value(st, pos, ty, coerced, 0)
     set_pos(st, saved)
@@ -353,6 +511,7 @@ fn meta_reg_local(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i6
         let _depth: i64 = ivec_push(st.var_depths, read_state_cell(st.scope_depth))
         let _manager: i64 = ivec_push(st.var_managers, 0)
         let _arena: i64 = ivec_push(st.var_arena_depths, 0)
+        let _bytes = ivec_push(st.var_bytes_evidence, -1)
     } else {
         svec_set(st.var_names, id, name)
         ivec_set(st.var_types, id, ty)
@@ -363,6 +522,7 @@ fn meta_reg_local(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i6
         ivec_set(st.var_depths, id, read_state_cell(st.scope_depth))
         ivec_set(st.var_managers, id, 0)
         ivec_set(st.var_arena_depths, id, 0)
+        ivec_set(st.var_bytes_evidence, id, -1)
     }
     write_state_cell(st.var_count, id + 1)
     return id

@@ -71,7 +71,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_full_matrix_") as tmp:
             pkg_dir = Path(tmp)
             for mod in sorted((REPO_ROOT / "compiler/dev_cache").glob("*.kova")):
-                shutil.copy2(mod, pkg_dir / mod.name)
+                (pkg_dir / mod.name).symlink_to(mod)
             dst = pkg_dir / "test_full_unit_and_e2e_matrix.kova"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_full_unit_and_e2e_matrix.kova", dst)
 
@@ -124,7 +124,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_sha_bounds_") as tmp:
             pkg_dir = Path(tmp)
             for mod in ("pass_fingerprint.kova", "chunk_kview.kova", "lean_disk_gc.kova", "lazy_dwarf_link.kova", "macho_adhoc_codesign.kova"):
-                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
+                (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
             tfile = pkg_dir / "test_sha_bounds.kova"
             tfile.write_text(
                 "package dev_cache\nimport macho_adhoc_codesign\nimport std.collections.{Vec}\n"

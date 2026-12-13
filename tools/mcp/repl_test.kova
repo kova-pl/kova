@@ -1,0 +1,87 @@
+package mcp_test
+
+import hir_test
+import std.json.{JsonBuilder, json_get_bool, json_get_string}
+import hir
+import repl
+import transport
+import std.mem.{ArenaMgr}
+import std.text.{byte_len, find_byte_offset}
+
+fn tool_request(code: String) -> String {
+    let mut request = JsonBuilder.create()
+    defer request.close()
+    request.begin_object()
+    request.field_str("jsonrpc", "2.0")
+    request.field_i64("id", 3)
+    request.field_str("method", "tools/call")
+    request.begin_field_object("params")
+    request.field_str("name", "keel_repl")
+    request.begin_field_object("arguments")
+    request.field_str("code", code)
+    request.end_object()
+    request.end_object()
+    request.end_object()
+    return request.finish()
+}
+
+fn cell(session: McpRepl, code: String) -> String {
+    return mcp_repl_eval(session, code, None, None) catch message { assert_msg(false, message); "" }
+}
+
+fn check_repl_session() {
+    let workspace = fixture_hir() catch message { assert_msg(false, message); return }
+    defer mcp_hir_close(workspace)
+    let session = mcp_repl_open(workspace)
+    defer mcp_repl_close(session)
+    let fresh = mcp_repl_open(workspace)
+    defer mcp_repl_close(fresh)
+
+    let code = "const found = k.hir.impls(\"Amount\");"
+    let framing = McpFraming.ContentLength
+    let wire = mcp_encode_frame(framing, tool_request(code)) catch { "" }
+    let following = mcp_encode_frame(framing, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { "" }
+    let Some(exchange) = (mcp_repl_exchange(session, framing, wire + following) catch { None }) else {
+        assert_msg(false, "expected MCP exchange")
+        return
+    }
+    assert_eq(exchange.consumed, byte_len(wire))
+    assert(!exchange.stop)
+    let Some(response) = (mcp_decode_frame(framing, exchange.response ?? { "" }) catch { None }) else {
+        assert_msg(false, "expected a framed response")
+        return
+    }
+    assert_eq(mcp_test_raw(response.body, "/result/isError"), "false")
+    let result = mcp_test_string(response.body, "/result/content/0/text")
+    assert_eq(mcp_test_string(result, "/0/forType"), "Entry")
+    assert_eq(cell(session, "found"), result)
+    assert_eq(cell(session, "k.vars()"), "[\"found\"]")
+    assert_eq(cell(fresh, "k.vars()"), "[]")
+    let truncated = mcp_repl_eval(session, "found", None, Some(5)) catch { "" }
+    assert(mcp_test_bool(truncated, "/truncated"))
+    assert_eq(mcp_test_raw(truncated, "/totalItems"), "1")
+    assert_eq(cell(session, "k.clear(\"found\")"), "null")
+    assert_eq(cell(session, "k.vars()"), "[]")
+    assert(find_byte_offset(cell(session, "k.info(\"hir\")"), "k.hir.purityAudit", 0).is_some())
+    let ignored = (mcp_repl_exchange(session, framing, following) catch { None })
+    assert(match ignored { Some(value) => !value.response.is_some() && !value.stop, _ => false })
+
+    let bad = tool_request("import fs from \"fs\"")
+    let Some(failure) = (mcp_repl_exchange(session, McpFraming.LineJson, bad + "\n") catch { None }) else {
+        assert_msg(false, "expected line-JSON response")
+        return
+    }
+    assert((json_get_bool(failure.response ?? { "" }, "/result/isError") catch { None }) ?? { false })
+    assert(match mcp_repl_eval(session, "k.vars()", Some(2), None) { Err(message) => message == "REPL fuel exhausted", _ => false })
+    assert(match mcp_repl_eval(session, "k.vars(); k.clear()", None, None) { Err(_) => true, _ => false })
+    assert(match mcp_repl_eval(session, "let __proto__ = k.vars()", None, None) { Err(_) => true, _ => false })
+    let stop = mcp_repl_exchange(session, McpFraming.LineJson, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}\n")
+    assert(match stop { Ok(Some(value)) => value.stop && value.response.is_some(), _ => false })
+}
+
+@test("MCP REPL evaluates framed Typed HIR cells with isolated session bindings")
+fn test_mcp_repl_session() {
+    let arena = ArenaMgr.create(8388608)
+    defer arena.destroy()
+    with (mem: arena) { check_repl_session() }
+}

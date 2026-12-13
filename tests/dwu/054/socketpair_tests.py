@@ -10,7 +10,14 @@ import time
 
 import run_tests as tls
 
-PROBE, tls.OPENSSL = sys.argv[1:]
+PROBE, OPENSSL = sys.argv[1:]
+
+
+def frame(opcode=tls.OVERVIEW, body=tls.AUTH, *, flags=0, status=tls.OK, crc=True):
+    data = tls.Frame(opcode, body, flags, status=status).encode()
+    if crc:
+        return data
+    return data[:28] + bytes(4) + data[32:]
 
 
 @contextlib.contextmanager
@@ -47,10 +54,10 @@ def connection(root, served, identity="trusted", cert="server", ca="ca", hostnam
 
 
 def run(root):
-    tls.certificates(root)
-    for request, expected in ((tls.frame(), 0), (tls.frame(1, b""), 0),
-                              (tls.frame(body=tls.AUTH[:-1] + b"\x10"), 3),
-                              (tls.frame(body=b"\x23" + tls.AUTH[1:]), 3)):
+    tls.certificates(root, OPENSSL)
+    for request, expected in ((frame(), tls.OK), (frame(tls.MANIFEST, b""), tls.OK),
+                              (frame(body=tls.AUTH[:-1] + b"\x10"), tls.DENIED),
+                              (frame(body=b"\x23" + tls.AUTH[1:]), tls.DENIED)):
         with connection(root, True) as stream:
             for start in range(0, len(request), 7):
                 stream.sendall(request[start:start + 7])
@@ -64,17 +71,21 @@ def run(root):
             stream.unwrap().close()
     for stall in (False, True):
         with connection(root, False) as stream:
-            tls.unacknowledged_shutdown(stream, stall)
+            stream.sendall(frame())
+            tls.require(tls.receive_frame(stream).status == tls.OK, "unexpected authorization status")
+            if stall:
+                tls.require(stream.recv(1) == b"", "missing TLS close_notify")
+            time.sleep(0.35)
     for options in ({"identity": None}, {"identity": "rogue"}, {"identity": "expired"},
                     {"identity": "wrong-name"}, {"identity": "duplicate-name"},
                     {"identity": "wrong-purpose"}, {"cert": "expired-server"},
                     {"ca": "rogue-ca"}, {"hostname": "localhost"}, {"tls12": True}):
         with connection(root, False, **options) as stream:
             if stream is not None:
-                stream.sendall(tls.frame(1, b""))
+                stream.sendall(frame(tls.MANIFEST, b""))
                 tls.require(stream.recv(1) == b"", "rejected peer received data")
-    for request in (tls.frame(crc=False), tls.frame(flags=1), tls.frame(status=3),
-                    tls.HEADER.pack(tls.MAGIC, 1, 2, 65537, 0, 42, 0, 0), tls.frame()[:5]):
+    for request in (frame(crc=False), frame(flags=1), frame(status=tls.DENIED),
+                    tls.HEADER.pack(tls.MAGIC, 1, tls.OVERVIEW, 65537, 0, 42, 0, 0), frame()[:5]):
         with connection(root, False) as stream:
             stream.sendall(request)
             tls.require(stream.recv(1) == b"", "invalid frame accepted")

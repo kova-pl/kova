@@ -1,0 +1,349 @@
+// Native log queue and bounded JSON encoder. The PAL owns the drain thread
+// and wake descriptor. Payloads stay in the queue, outside the flight ring.
+package rt.obs.native_log
+
+import rt.atomic.{atomic_fetch_add_u64, atomic_load_u32, atomic_load_u64, atomic_spin_hint,
+    atomic_store_u32, kova_atomic_try_acquire_i32}
+
+const LOG_EXPORT_CAPACITY: u32 = 128
+const LOCK: usize = 0
+const SEQUENCE: usize = 8
+const DROPPED: usize = 16
+const HEAD: i64 = 24
+const COUNT: i64 = 28
+const MANUAL: i64 = 32
+const STOPPING: i64 = 33
+const QUEUE: i64 = 40
+const RECORD_BYTES: i64 = 2512
+const MESSAGE: i64 = 72
+const FIELDS: i64 = 208
+const FIELD_BYTES: i64 = 288
+
+// Pointer-free ABI from log_export.h. The compiler-facing records in
+// core.obs.log_export carry the same layout across their FFI boundary.
+@repr(.c)
+pub struct NativeLogAnchor {
+    pub site_id: u32,
+    pub severity: u32,
+    pub span_id: u64,
+    pub log_seq: u64,
+    pub trace_id_hi: u64,
+    pub trace_id_lo: u64,
+    pub mono_ns: u64,
+    pub task_id_gen: u64,
+    pub reserved0: u64,
+}
+
+@repr(.c)
+struct LogText {
+    len: u32,
+    truncated: u32,
+    bytes: [128]u8,
+}
+
+@repr(.c)
+struct LogField {
+    key_id: u32,
+    kind: u32,
+    number: i64,
+    key: LogText,
+    text: LogText,
+}
+
+@repr(.c)
+pub struct NativeLogRecord {
+    pub anchor: NativeLogAnchor,
+    field_count: u32,
+    reserved: u32,
+    message: LogText,
+    fields: [8]LogField,
+}
+
+fn empty_record() -> NativeLogRecord {
+    let zero: u8 = 0
+    let text = LogText { len: 0, truncated: 0, bytes: [zero; 128] }
+    let field = LogField { key_id: 0, kind: 0, number: 0, key: text, text: text }
+    return NativeLogRecord {
+        anchor: NativeLogAnchor { site_id: 0, severity: 0, span_id: 0, log_seq: 0, trace_id_hi: 0,
+            trace_id_lo: 0, mono_ns: 0, task_id_gen: 0, reserved0: 0 },
+        field_count: 0, reserved: 0, message: text, fields: [field; 8],
+    }
+}
+
+@repr(.c)
+pub struct NativeLogSubmission {
+    pub anchor: NativeLogAnchor,
+    pub depth: u64,
+}
+
+extern "C" fn keel_obs_log_pal_state() -> usize
+extern "C" fn keel_obs_log_pal_notify()
+extern "C" fn keel_obs_log_pal_wait() -> bool
+extern "C" fn keel_obs_log_pal_write(address: i64, length: usize)
+extern "C" fn keel_obs_task_envelope_current() -> i64
+extern "C" fn keel_obs_log_pal_site() -> u32
+extern "C" fn keel_carrier_current_owner_id() -> u64
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_utf8_validate(address: i64, length: usize) -> bool
+extern "C" fn strcpy(address: i64, literal: String) -> i64
+extern "C" fn strlen(address: i64) -> usize
+extern "C" fn strncmp(address: i64, literal: String, length: usize) -> i32
+
+extern "C" fn keel_obs_log_pal_flight(anchor: NativeLogAnchor)
+
+fn try_claim(state: usize) -> bool {
+    return kova_atomic_try_acquire_i32(state + LOCK, 0, 1, false)
+}
+
+fn claim(state: usize) {
+    while !try_claim(state) {
+        while atomic_load_u32(state + LOCK, .Relaxed) != 0 { atomic_spin_hint() }
+    }
+}
+
+fn release(state: usize) {
+    atomic_store_u32(state + LOCK, 0, .Release)
+}
+
+fn queue_record(state: i64, slot: u32) -> i64 {
+    return state + QUEUE + builtin.to[i64](slot) * RECORD_BYTES
+}
+
+fn pop(state: i64) -> NativeLogRecord {
+    let count = unsafe { ptr_load[u32](state + COUNT, 0) }
+    if count == 0 { return empty_record() }
+    let head = unsafe { ptr_load[u32](state + HEAD, 0) }
+    return unsafe {
+        let record = ptr_load[NativeLogRecord](queue_record(state, head), 0)
+        ptr_store[u32](state + HEAD, 0, (head + 1) % LOG_EXPORT_CAPACITY)
+        ptr_store[u32](state + COUNT, 0, count - 1)
+        record
+    }
+}
+
+@io
+pub fn native_log_submit(mut record: NativeLogRecord, limit: u32) -> NativeLogSubmission {
+    let envelope = unsafe { keel_obs_task_envelope_current() }
+    let trace_hi = unsafe { ptr_load[u64](envelope, 2) }
+    let trace_lo = unsafe { ptr_load[u64](envelope, 3) }
+    let span = unsafe { ptr_load[u64](envelope, 4) }
+    if trace_hi != 0 || trace_lo != 0 || span != 0 {
+        record.anchor.trace_id_hi = trace_hi
+        record.anchor.trace_id_lo = trace_lo
+        record.anchor.span_id = span
+    }
+    if record.anchor.site_id == 0 {
+        record.anchor.site_id = unsafe { keel_obs_log_pal_site() }
+    }
+    record.anchor.task_id_gen = unsafe { keel_carrier_current_owner_id() }
+    record.anchor.mono_ns = unsafe { keel_monotonic_now_ns() }
+
+    let state = unsafe { keel_obs_log_pal_state() }
+    let locked = try_claim(state)
+    record.anchor.log_seq = atomic_fetch_add_u64(state + SEQUENCE, 1).wrapping_add(1)
+    let mut depth: u32 = 0
+    if locked {
+        let address = builtin.lossy_to[i64](state)
+        let count = unsafe { ptr_load[u32](address + COUNT, 0) }
+        if unsafe { !ptr_load[bool](address + STOPPING, 0) } && count < limit && count < LOG_EXPORT_CAPACITY {
+            let head = unsafe { ptr_load[u32](address + HEAD, 0) }
+            depth = count + 1
+            unsafe {
+                ptr_store[NativeLogRecord](queue_record(address, (head + count) % LOG_EXPORT_CAPACITY), 0, record)
+                ptr_store[u32](address + COUNT, 0, depth)
+                if depth == 1 && !ptr_load[bool](address + MANUAL, 0) { keel_obs_log_pal_notify() }
+            }
+        }
+        release(state)
+    }
+    if depth == 0 { atomic_fetch_add_u64(state + DROPPED, 1) }
+    if record.anchor.severity >= 2 { unsafe { keel_obs_log_pal_flight(record.anchor) } }
+    return NativeLogSubmission { anchor: record.anchor, depth: builtin.to[u64](depth) }
+}
+
+@io
+pub fn native_log_poll() -> NativeLogRecord {
+    let state = unsafe { keel_obs_log_pal_state() }
+    if !try_claim(state) { return empty_record() }
+    let address = builtin.lossy_to[i64](state)
+    unsafe { ptr_store[bool](address + MANUAL, 0, true) }
+    let record = pop(address)
+    release(state)
+    return record
+}
+
+@io
+pub fn native_log_dropped() -> u64 {
+    return atomic_load_u64(unsafe { keel_obs_log_pal_state() } + DROPPED, .Relaxed)
+}
+
+@io
+pub fn native_log_manual(manual: bool) {
+    let state = unsafe { keel_obs_log_pal_state() }
+    claim(state)
+    let address = builtin.lossy_to[i64](state)
+    unsafe {
+        ptr_store[bool](address + MANUAL, 0, manual)
+        if !manual && ptr_load[u32](address + COUNT, 0) > 0 && !ptr_load[bool](address + STOPPING, 0) {
+            keel_obs_log_pal_notify()
+        }
+    }
+    release(state)
+}
+
+@io
+pub fn native_log_stop() {
+    let state = unsafe { keel_obs_log_pal_state() }
+    claim(state)
+    unsafe {
+        ptr_store[bool](builtin.lossy_to[i64](state) + STOPPING, 0, true)
+        keel_obs_log_pal_notify()
+    }
+    release(state)
+}
+
+fn add_byte(out: i64, value: u8) -> i64 {
+    unsafe { ptr_store[u8](out, 0, value) }
+    return out + 1
+}
+
+fn add_literal(out: i64, literal: String) -> i64 {
+    return unsafe { out + builtin.lossy_to[i64](strlen(strcpy(out, literal))) }
+}
+
+fn hex_digit(value: u8) -> u8 {
+    return if value < 10 { value + 48 } else { value + 87 }
+}
+
+fn add_hex64(mut out: i64, value: u64) -> i64 {
+    let mut bit: u64 = 64
+    while bit > 0 {
+        bit -= 4
+        out = add_byte(out, hex_digit(builtin.truncate[u8]((value >> bit) & 15)))
+    }
+    return out
+}
+
+fn add_number(mut out: i64, value: i64) -> i64 {
+    let mut magnitude = builtin.lossy_to[u64](value)
+    if value < 0 {
+        out = add_byte(out, 45)
+        magnitude = (0 as u64).wrapping_sub(magnitude)
+    }
+    let mut place: u64 = 1
+    while place <= magnitude / 10 { place *= 10 }
+    while place > 0 {
+        out = add_byte(out, builtin.truncate[u8](magnitude / place) + 48)
+        magnitude %= place
+        place /= 10
+    }
+    return out
+}
+
+fn add_text(mut out: i64, text: i64) -> i64 {
+    out = add_byte(out, 34)
+    let size = unsafe { ptr_load[u32](text, 0) }
+    let limit = builtin.to[i64](if size < 128 { size } else { 128 as u32 })
+    let bytes = text + 8
+    let utf8 = unsafe { keel_utf8_validate(bytes, builtin.lossy_to[usize](limit)) }
+    for i in 0..limit {
+        let byte = unsafe { ptr_load[u8](bytes, i) }
+        if byte < 32 || (!utf8 && byte >= 128) {
+            out = add_literal(out, "\\u00")
+            out = add_byte(out, hex_digit(byte >> 4))
+            out = add_byte(out, hex_digit(byte & 15))
+        } else {
+            if byte == 34 || byte == 92 { out = add_byte(out, 92) }
+            out = add_byte(out, byte)
+        }
+    }
+    if unsafe { ptr_load[u32](text, 1) } != 0 { out = add_literal(out, "...") }
+    return add_byte(out, 34)
+}
+
+fn exact_key(key: i64, literal: String, size: u32) -> bool {
+    return unsafe { ptr_load[u32](key, 0) == size && ptr_load[u32](key, 1) == 0 &&
+        strncmp(key + 8, literal, builtin.to[usize](size)) == 0 }
+}
+
+fn log_severity(severity: u32) -> String {
+    return match severity {
+        0 => "debug",
+        1 => "info",
+        2 => "warn",
+        _ => "error",
+    }
+}
+
+@io
+fn native_log_encode(line: i64, record: i64) -> usize {
+    let anchor = unsafe { ptr_load[NativeLogAnchor](record, 0) }
+    let mut out = add_literal(line, "{\"level\":\"")
+    out = add_literal(out, log_severity(anchor.severity))
+    out = add_literal(out, "\",\"msg\":")
+    out = add_text(out, record + MESSAGE)
+    out = add_literal(out, ",\"fields\":{")
+    let count = unsafe { ptr_load[u32](record + 64, 0) }
+    let mut i: u32 = 0
+    let mut has_trace = false
+    let mut has_span = false
+    while i < count && i < 8 {
+        if i != 0 { out = add_byte(out, 44) }
+        let field = record + FIELDS + builtin.to[i64](i) * FIELD_BYTES
+        let key_id = unsafe { ptr_load[u32](field, 0) }
+        let kind = unsafe { ptr_load[u32](field, 1) }
+        let number = unsafe { ptr_load[i64](field, 1) }
+        let key = field + 16
+        if key_id != 0 {
+            out = add_byte(out, 34)
+            out = add_number(out, builtin.to[i64](key_id))
+            out = add_byte(out, 34)
+        } else {
+            out = add_text(out, key)
+            has_trace = has_trace || exact_key(key, "trace_id", 8)
+            has_span = has_span || exact_key(key, "span_id", 7)
+        }
+        out = add_byte(out, 58)
+        out = match kind {
+            1 => add_number(out, number),
+            2 => add_literal(out, if number == 0 { "false" } else { "true" }),
+            _ => add_text(out, key + 136),
+        }
+        i += 1
+    }
+    if !has_trace && (anchor.trace_id_hi != 0 || anchor.trace_id_lo != 0) {
+        if i != 0 { out = add_byte(out, 44) }
+        out = add_literal(out, "\"trace_id\":\"")
+        out = add_hex64(out, anchor.trace_id_hi)
+        out = add_hex64(out, anchor.trace_id_lo)
+        out = add_byte(out, 34)
+        i += 1
+    }
+    if !has_span && anchor.span_id != 0 {
+        if i != 0 { out = add_byte(out, 44) }
+        out = add_literal(out, "\"span_id\":\"")
+        out = add_hex64(out, anchor.span_id)
+        out = add_byte(out, 34)
+    }
+    out = add_literal(out, "}}\n")
+    return builtin.lossy_to[usize](out - line)
+}
+
+@io
+pub fn native_log_drain(line: i64, scratch: i64) {
+    let state = unsafe { keel_obs_log_pal_state() }
+    let address = builtin.lossy_to[i64](state)
+    while true {
+        claim(state)
+        let record = if unsafe { ptr_load[bool](address + MANUAL, 0) } { empty_record() } else { pop(address) }
+        let stopping = unsafe { ptr_load[bool](address + STOPPING, 0) }
+        release(state)
+        if record.anchor.log_seq != 0 {
+            unsafe { ptr_store[NativeLogRecord](scratch, 0, record) }
+            let size = native_log_encode(line, scratch)
+            unsafe { keel_obs_log_pal_write(line, size) }
+        } else if stopping || !unsafe { keel_obs_log_pal_wait() } {
+            return
+        }
+    }
+}

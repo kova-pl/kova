@@ -1,0 +1,81 @@
+package rt.net.slow
+
+import rt.mem.allocation.{calloc, free}
+import rt.net.egress.{read, write}
+import rt.net.socket.{local_port}
+
+@repr(.c)
+pub struct TcpInfo {
+    trigger_kind: u32,
+    os_errno: i32,
+    conn_idle_ms: u64,
+    reuse_count: u64,
+    tcp_state: u32,
+    rtt_us: u32,
+    rttvar_us: u32,
+    snd_cwnd: u32,
+    total_retrans: u32,
+    lost_packets: u32,
+    local_port: u32,
+    classification: u32,
+}
+
+@cfg(target_os: "linux")
+extern "C" fn getsockopt(fd: i32, level: i32, option: i32, data: usize, length: usize) -> i32
+
+@cfg(target_os: "linux")
+fn capture(fd: i64, info: *mut TcpInfo) -> i32 {
+    if fd < 0 { return -1 }
+    // Linux UAPI struct tcp_info through tcpi_total_retrans.
+    let storage = unsafe { calloc(27, 4) }
+    if storage == 0 { return -1 }
+    defer { unsafe { free(storage) } }
+    let length = storage + 104
+    write[u32](length, 104)
+    unsafe {
+        if getsockopt(builtin.lossy_to[i32](fd), 6, 11, storage, length) != 0 || read[u32](length) < 104 {
+            return -1
+        }
+        let mut state = *info
+        state.tcp_state = builtin.lossy_to[u32](read[u8](storage))
+        state.lost_packets = read[u32](storage + 32)
+        state.rtt_us = read[u32](storage + 68)
+        state.rttvar_us = read[u32](storage + 72)
+        state.snd_cwnd = read[u32](storage + 80)
+        state.total_retrans = read[u32](storage + 100)
+        *info = state
+    }
+    return 0
+}
+
+@cfg(target_os: "macos")
+fn capture(_fd: i64, _info: *mut TcpInfo) -> i32 { return -1 }
+
+@cfg(target_os: "windows")
+fn capture(_fd: i64, _info: *mut TcpInfo) -> i32 { return -1 }
+
+@cfg(target_os: "unknown")
+fn capture(_fd: i64, _info: *mut TcpInfo) -> i32 { return -1 }
+
+pub fn snapshot(fd: i64, trigger: u32, error: i32, idle_ms: u64, reuse: u64, out: usize) -> i32 {
+    if out == 0 { return -1 }
+    let port = local_port(fd)
+    write[TcpInfo](out, TcpInfo { trigger_kind: trigger, os_errno: error, conn_idle_ms: idle_ms,
+        reuse_count: reuse, tcp_state: 0, rtt_us: 0, rttvar_us: 0, snd_cwnd: 0, total_retrans: 0,
+        lost_packets: 0, local_port: if port > 0 { builtin.lossy_to[u32](port) } else { 0 },
+        classification: 0 })
+    return capture(fd, unsafe { ptr.from_addr[*mut TcpInfo](out) })
+}
+
+pub fn read_snapshot(fd: i64, trigger: u32, error: i32, idle_ms: u64, reuse: u64) -> TcpInfo {
+    let address = unsafe { calloc(1, sizeof[TcpInfo]() as usize) }
+    if address == 0 {
+        return TcpInfo { trigger_kind: trigger, os_errno: error, conn_idle_ms: idle_ms, reuse_count: reuse,
+            tcp_state: 0, rtt_us: 0, rttvar_us: 0, snd_cwnd: 0, total_retrans: 0, lost_packets: 0,
+            local_port: 0, classification: 0 }
+    }
+    let _ = snapshot(fd, trigger, error, idle_ms, reuse, address)
+    let result = read[TcpInfo](address)
+    unsafe { free(address) }
+    return result
+}

@@ -2,27 +2,31 @@
 
 package std.http
 
+import std.bytes.{Bytes}
 import std.net
 import std.tls
 import std.text
 import std.internal.rt
 import octets
 
+@no_suspend
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
 extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
 extern "C" fn keel_http_wire_try_open(fd: i64, tls: i64, host: String) -> i64
-extern "C" fn keel_http_wire_tcp_writer(handle: i64) -> i64
 extern "C" fn keel_http_wire_host(handle: i64) -> String
 extern "C" fn keel_http_wire_scan_begin(handle: i64, track_progress: i32, limit: i64) -> i64
 extern "C" fn keel_http_wire_scan_next(handle: i64, header: i32, limit: i64) -> i64
 extern "C" fn keel_http_wire_scan_data(handle: i64) -> i64
-extern "C" fn keel_http_wire_scan_take(handle: i64, length: i64) -> String
+extern "C" fn keel_http_wire_scan_take(handle: i64, length: i64) -> i64
 extern "C" fn keel_http_wire_read_to_close(handle: i64, max_bytes: i64) -> i64
 extern "C" fn keel_http_wire_scan_fail(handle: i64, error: i32) -> void
 extern "C" fn keel_http_wire_wait_readable(handle: i64) -> i32
-extern "C" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
-extern "C" fn keel_http_wire_tail(text: String, start: i64) -> String
+extern "C" fn keel_http_wire_send_parts(handle: i64, head: String, head_size: i64, body: i64, body_size: i64) -> i64
 extern "C" fn keel_http_wire_flags(handle: i64) -> i64
 extern "C" fn keel_http_wire_set_flags(handle: i64, flags: i64) -> void
+extern "C" fn keel_http_wire_writer_begin(handle: i64, limit: i64) -> u64
+extern "C" fn keel_http_wire_writer_take(handle: i64, generation: u64, size: i64) -> i32
+extern "C" fn keel_http_wire_writer_finish(handle: i64, generation: u64) -> i32
 extern "C" fn keel_http_wire_opened(handle: i64) -> i32
 extern "C" fn keel_http_wire_error(handle: i64) -> i32
 extern "C" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
@@ -62,10 +66,6 @@ fn http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64 {
         offset += 1
     }
     return -1
-}
-
-fn http_wire_empty(frame: String) -> bool {
-    return byte_len(frame) == 0
 }
 
 fn http_strspn(text: String, accept: String) -> i64 {
@@ -112,143 +112,117 @@ pub struct HttpRequest {
     pub query: String,
     // Raw header lines joined by CRLF, with no trailing CRLF.
     pub headers: String,
-    pub body: String,
+    pub body: Bytes,
+}
+
+impl HttpRequest {
+    pub fn body_text(self) -> Result[String, HttpErr] {
+        return Ok(self.body.to_str() catch { return Err(HttpErr.Malformed) })
+    }
 }
 
 pub struct HttpResponse {
     pub status: i64,
     pub content_type: String,
-    pub body: String,
+    // Additional headers, with one CRLF-terminated line per value.
+    pub headers: String,
+    pub body: Bytes,
 }
 
-// Extra response headers are carried separately so the historical
-// HttpResponse { status, content_type, body } literals stay source compatible.
-// Use HttpResponse.with_header(), HttpResponse.redirect(), and the
-// respond_with_headers()/format_http_response_with_headers() entry points.
-pub struct HttpResponseWithHeaders {
-    pub response: HttpResponse,
-    // Pre-formatted `Name: Value\r\n` lines, with a trailing CRLF.
-    pub extra_headers: String,
+fn http_bytes_from_text(text: String) -> Result[Bytes, HttpErr] {
+    return http_copy_bytes(string_base(text), byte_len(text))
+}
+
+fn http_text_bytes(text: String) -> Bytes {
+    return http_bytes_from_text(text) catch {
+        assert_msg(false, "cannot allocate HTTP text body")
+        http_text_bytes("")
+    }
+}
+
+pub fn text_response(status: i64, body: String) -> HttpResponse {
+    return HttpResponse.text(status, body)
 }
 
 impl HttpResponse {
-    pub fn ok(body: String) -> HttpResponse {
-        return HttpResponse { status: 200, content_type: "text/plain; charset=utf-8", body: body }
+    pub fn binary(status: i64, content_type: String, body: Bytes) -> HttpResponse {
+        return HttpResponse { status: status, content_type: content_type, headers: "", body: body }
     }
 
-    pub fn json(body: String) -> HttpResponse {
-        return HttpResponse { status: 200, content_type: "application/json", body: body }
+    pub fn body_text(self) -> Result[String, HttpErr] {
+        return Ok(self.body.to_str() catch { return Err(HttpErr.Malformed) })
     }
+
+    pub fn ok(body: String) -> HttpResponse { return HttpResponse.text(200, body) }
+
+    pub fn json(body: String) -> HttpResponse { return HttpResponse.json_with_status(200, body) }
 
     pub fn json_with_status(status: i64, body: String) -> HttpResponse {
-        return HttpResponse { status: status, content_type: "application/json", body: body }
+        return HttpResponse.binary(status, "application/json", http_text_bytes(body))
     }
 
     pub fn text(status: i64, body: String) -> HttpResponse {
-        return HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: body }
+        return HttpResponse.binary(status, "text/plain; charset=utf-8", http_text_bytes(body))
     }
 
-    pub fn not_found(msg: String) -> HttpResponse {
-        return HttpResponse { status: 404, content_type: "text/plain; charset=utf-8", body: msg }
-    }
+    pub fn not_found(msg: String) -> HttpResponse { return HttpResponse.text(404, msg) }
 
-    pub fn bad_request(msg: String) -> HttpResponse {
-        return HttpResponse { status: 400, content_type: "text/plain; charset=utf-8", body: msg }
-    }
+    pub fn bad_request(msg: String) -> HttpResponse { return HttpResponse.text(400, msg) }
 
-    pub fn created(body: String) -> HttpResponse {
-        return HttpResponse { status: 201, content_type: "text/plain; charset=utf-8", body: body }
-    }
+    pub fn created(body: String) -> HttpResponse { return HttpResponse.text(201, body) }
 
-    // JSON builders use an explicit charset for new call sites. The historical
-    // json()/json_with_status() content types remain unchanged.
     pub fn ok_json(body: String) -> HttpResponse {
-        return HttpResponse { status: 200, content_type: "application/json; charset=utf-8", body: body }
+        return HttpResponse.binary(200, "application/json; charset=utf-8", http_text_bytes(body))
     }
 
     pub fn created_json(body: String) -> HttpResponse {
-        return HttpResponse { status: 201, content_type: "application/json; charset=utf-8", body: body }
+        return HttpResponse.binary(201, "application/json; charset=utf-8", http_text_bytes(body))
     }
 
-    pub fn no_content() -> HttpResponse {
-        return HttpResponse { status: 204, content_type: "text/plain; charset=utf-8", body: "" }
-    }
+    pub fn no_content() -> HttpResponse { return HttpResponse.text(204, "") }
 
-    pub fn unauthorized(msg: String) -> HttpResponse {
-        return HttpResponse { status: 401, content_type: "text/plain; charset=utf-8", body: msg }
-    }
+    pub fn unauthorized(msg: String) -> HttpResponse { return HttpResponse.text(401, msg) }
 
-    pub fn forbidden(msg: String) -> HttpResponse {
-        return HttpResponse { status: 403, content_type: "text/plain; charset=utf-8", body: msg }
-    }
+    pub fn forbidden(msg: String) -> HttpResponse { return HttpResponse.text(403, msg) }
 
-    pub fn internal_error(msg: String) -> HttpResponse {
-        return HttpResponse { status: 500, content_type: "text/plain; charset=utf-8", body: msg }
-    }
+    pub fn internal_error(msg: String) -> HttpResponse { return HttpResponse.text(500, msg) }
 
     pub fn sse(body: String) -> HttpResponse {
-        return HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: body }
+        return HttpResponse.binary(200, "text/event-stream; charset=utf-8", http_text_bytes(body))
     }
 
-    pub fn try_redirect(status: i64, location: String) -> Result[HttpResponseWithHeaders, HttpErr] {
-        if status < 300 || status > 399 || !is_field_value(location) {
+    pub fn try_redirect(status: i64, location: String) -> Result[HttpResponse, HttpErr] {
+        if status < 300 || status > 399 { return Err(HttpErr.Malformed) }
+        return HttpResponse.text(status, "").try_with_header("Location", location)
+    }
+
+    pub fn redirect(status: i64, location: String) -> HttpResponse {
+        return HttpResponse.try_redirect(status, location) catch { HttpResponse.bad_request("invalid redirect target") }
+    }
+
+    pub fn try_with_header(self, name: String, value: String) -> Result[HttpResponse, HttpErr] {
+        if !is_token(name) || !is_field_value(value) || response_header_managed(name) {
             return Err(HttpErr.Malformed)
         }
-        return Ok(HttpResponseWithHeaders {
-            response: HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: "" },
-            extra_headers: "Location: " + location + "\r\n",
-        })
+        let headers = self.headers + name + ": " + value + "\r\n"
+        if byte_len(headers) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
+        return Ok(HttpResponse { status: self.status, content_type: self.content_type, headers: headers, body: self.body })
     }
 
-    // Invalid redirect targets produce a safe 400 response. Use
-    // try_redirect() when the caller needs to observe the rejection.
-    pub fn redirect(status: i64, location: String) -> HttpResponseWithHeaders {
-        return HttpResponse.try_redirect(status, location) catch {
-            HttpResponseWithHeaders {
-                response: HttpResponse.bad_request("invalid redirect target"),
-                extra_headers: "",
-            }
-        }
-    }
-
-    pub fn try_with_header(self, name: String, value: String) -> Result[HttpResponseWithHeaders, HttpErr] {
-        if !is_token(name) || !is_field_value(value) {
-            return Err(HttpErr.Malformed)
-        }
-        return Ok(HttpResponseWithHeaders {
-            response: self,
-            extra_headers: name + ": " + value + "\r\n",
-        })
-    }
-
-    // Invalid header names or values are ignored. Use try_with_header() when
-    // the caller must distinguish a rejected header from an accepted one.
-    pub fn with_header(self, name: String, value: String) -> HttpResponseWithHeaders {
-        return self.try_with_header(name, value) catch {
-            HttpResponseWithHeaders { response: self, extra_headers: "" }
-        }
+    pub fn with_header(self, name: String, value: String) -> HttpResponse {
+        return self.try_with_header(name, value) catch { self }
     }
 }
 
-impl HttpResponseWithHeaders {
-    pub fn try_header(self, name: String, value: String) -> Result[HttpResponseWithHeaders, HttpErr] {
-        if !is_token(name) || !is_field_value(value) {
-            return Err(HttpErr.Malformed)
-        }
-        return Ok(HttpResponseWithHeaders {
-            response: self.response,
-            extra_headers: self.extra_headers + name + ": " + value + "\r\n",
-        })
-    }
-
-    // Invalid header names or values are ignored.
-    pub fn header(self, name: String, value: String) -> HttpResponseWithHeaders {
-        return self.try_header(name, value) catch { self }
-    }
+pub struct HttpLimits {
+    pub body_bytes: i64,
 }
 
-fn max_body_bytes() -> i64 { return 1048576 }
-fn tcp_chunk_bytes() -> i64 { return 4096 }
+impl HttpLimits {
+    pub fn defaults() -> HttpLimits { return HttpLimits { body_bytes: 8388608 } }
+}
+
+fn max_body_bytes() -> i64 { return HttpLimits.defaults().body_bytes }
 fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
 
 fn http_slice(s: String, start: i64, end: i64) -> String {
@@ -385,8 +359,8 @@ fn split_target(target: String) -> RequestTarget {
 
 fn parse_content_length(s: String) -> Result[i64, HttpErr] {
     let length = scan_content_length(string_base(s), 0, byte_len(s))
+    if length == -3 { return Err(HttpErr.MessageTooLarge) }
     if length < 0 { return Err(HttpErr.Malformed) }
-    if length > max_body_bytes() { return Err(HttpErr.MessageTooLarge) }
     return Ok(length)
 }
 
@@ -398,7 +372,8 @@ fn scan_content_length(address: i64, start: i64, end: i64) -> i64 {
     while i < end {
         let digit = scan_byte(address, i) - 48
         if digit < 0 || digit > 9 { return -1 }
-        if length <= max_body_bytes() { length = length * 10 + digit }
+        if length > (9223372036854775807 - digit) / 10 { return -3 }
+        length = length * 10 + digit
         i += 1
     }
     return length
@@ -533,3 +508,28 @@ pub struct RoutedResponse {
     pub allow: String,
 }
 
+
+fn http_bytes_address(bytes: Bytes) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr()))
+}
+
+fn http_append_span(dst: Bytes, address: i64, count: i64) -> Result[void, HttpErr] {
+    if count == 0 { return Ok(void) }
+    let end = dst.len()
+    dst.reserve(count) catch { return Err(HttpErr.OutOfMemory) }
+    unsafe {
+        let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)),
+            ptr.from_addr[*const u8](builtin.lossy_to[usize](address)), builtin.lossy_to[usize](count))
+    }
+    dst.set_len(end + count)
+    return Ok(void)
+}
+
+fn http_copy_bytes(address: i64, count: i64) -> Result[Bytes, HttpErr] {
+    let bytes = Bytes.with_capacity(count) catch { return Err(HttpErr.OutOfMemory) }
+    http_append_span(bytes, address, count) catch error {
+        bytes.destroy()
+        return Err(error)
+    }
+    return Ok(bytes)
+}

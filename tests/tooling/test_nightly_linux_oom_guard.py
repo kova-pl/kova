@@ -9,7 +9,7 @@ except ImportError:
     yaml = None
 
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/nightly.yml"
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/_nightly-build.yml"
 LINUX_BUILD_STEPS = {
     "linux": ("Configure and build", "Verify public compiler bootstrap fixed point"),
     "linux-x64-cold-seed": ("Verify cold-seed bootstrap fixed point",),
@@ -29,6 +29,15 @@ class NightlyLinuxOOMGuardTests(unittest.TestCase):
 
     def test_workflow_parses(self):
         self.assertIsInstance(self.jobs, dict)
+
+    def test_all_cache_keys_are_branch_scoped(self):
+        for job_name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/cache"):
+                    with self.subTest(job=job_name, step=step.get("name")):
+                        for key in ("key", "restore-keys"):
+                            if key in step["with"]:
+                                self.assertTrue(step["with"][key].startswith("nightly-${{ inputs.branch }}-"))
 
     def test_configures_swap_before_building(self):
         for job_name, build_names in LINUX_BUILD_STEPS.items():

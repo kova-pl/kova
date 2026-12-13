@@ -1,0 +1,424 @@
+//! Pure-Kovar chunked bump Arena, explicit logical quota vs committed byte accounting,
+//! failure atomicity, and page-aligned L0 cold-chunk physical page reclamation (KOV-632).
+//!
+//! Architectural invariants:
+//! - Layer-1 `rt.mem.arena` imports only Layer-0 `rt.sys.*` primitives (zero `std.*` / `stage1.*`).
+//! - Separates `logical_quota_bytes`, `requested_bytes`, `committed_bytes`, and `reclaimed_cold_bytes`.
+//! - Never claims physical rollback on bump Arena failure: failed `try_arena_alloc` leaves cursors
+//!   and counters completely unchanged, while committed prefix bytes stay pinned until chunk reset/reclaim.
+
+package tests.models.rt_mem.arena
+
+import rt.sys.mod.{HostOsKind, SysResult, is_page_aligned, round_up_page_size, sys_err, sys_ok}
+import rt.sys.posix.{sys_madvise_dontneed, sys_mmap_anon, sys_munmap}
+import rt.sys.windows.{win_virtual_alloc_rw, win_virtual_decommit, win_virtual_release}
+
+@repr(.u8)
+pub enum ArenaAllocStatus {
+    Ok,
+    ZeroSizeOrBadAlign,
+    QuotaExceeded,
+    ChunkExhausted,
+    ArenaSealed,
+}
+
+@repr(.c)
+pub struct ArenaChunkDesc {
+    pub base_addr: usize,
+    pub capacity_bytes: usize,
+    pub cursor_offset: usize,
+    pub high_water_offset: usize,
+    pub cold_reclaimed_bytes: usize,
+    pub chunk_epoch: u64,
+    pub sealed: u8,
+    pub os_backed: u8,
+    pub reserved_u16: u16,
+    pub reserved_u32: u32,
+}
+
+@repr(.c)
+pub struct ArenaAllocatorState {
+    pub owner_island_id: u64,
+    pub arena_epoch: u64,
+    pub logical_quota_bytes: u64,
+    pub requested_bytes: u64,
+    pub committed_bytes: u64,
+    pub reclaimed_cold_bytes: u64,
+    pub page_size_bytes: usize,
+    pub active_chunk: ArenaChunkDesc,
+    pub alloc_count: u32,
+    pub failed_alloc_count: u32,
+    pub sealed: u8,
+    pub reserved_pad0: u8,
+    pub reserved_pad1: u16,
+    pub reserved_pad2: u32,
+}
+
+@repr(.c)
+pub struct ArenaAllocOutcome {
+    pub next_state: ArenaAllocatorState,
+    pub alloc_addr: usize,
+    pub aligned_padding_bytes: usize,
+    pub status_code: u8,
+}
+
+@repr(.c)
+pub struct ColdPageReclaimSpan {
+    pub reclaim_addr: usize,
+    pub reclaim_len_bytes: usize,
+    pub eligible: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn arena_status_code(status: ArenaAllocStatus) -> u8 {
+    return match status {
+        ArenaAllocStatus.Ok => builtin.lossy_to[u8](0),
+        ArenaAllocStatus.ZeroSizeOrBadAlign => builtin.lossy_to[u8](1),
+        ArenaAllocStatus.QuotaExceeded => builtin.lossy_to[u8](2),
+        ArenaAllocStatus.ChunkExhausted => builtin.lossy_to[u8](3),
+        ArenaAllocStatus.ArenaSealed => builtin.lossy_to[u8](4),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_valid_alignment(align: usize) -> bool {
+    if align == (builtin.lossy_to[usize](0)) {
+        return false
+    }
+    return (align & (align - (builtin.lossy_to[usize](1)))) == (builtin.lossy_to[usize](0))
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn align_up_offset(offset: usize, align: usize) -> usize {
+    let rem = offset % align
+    if rem == (builtin.lossy_to[usize](0)) {
+        return offset
+    }
+    return offset + (align - rem)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_arena_chunk(
+    base_addr: usize,
+    capacity_bytes: usize,
+    chunk_epoch: u64,
+    os_backed: bool,
+) -> ArenaChunkDesc {
+    return ArenaChunkDesc {
+        base_addr: base_addr,
+        capacity_bytes: capacity_bytes,
+        cursor_offset: builtin.lossy_to[usize](0),
+        high_water_offset: builtin.lossy_to[usize](0),
+        cold_reclaimed_bytes: builtin.lossy_to[usize](0),
+        chunk_epoch: chunk_epoch,
+        sealed: builtin.lossy_to[u8](0),
+        os_backed: if os_backed { builtin.lossy_to[u8](1) } else { builtin.lossy_to[u8](0) },
+        reserved_u16: builtin.lossy_to[u16](0),
+        reserved_u32: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_arena_state(
+    owner_island_id: u64,
+    arena_epoch: u64,
+    logical_quota_bytes: u64,
+    page_size_bytes: usize,
+    chunk: ArenaChunkDesc,
+) -> ArenaAllocatorState {
+    return ArenaAllocatorState {
+        owner_island_id: owner_island_id,
+        arena_epoch: arena_epoch,
+        logical_quota_bytes: logical_quota_bytes,
+        requested_bytes: builtin.lossy_to[u64](0),
+        committed_bytes: chunk.capacity_bytes as u64,
+        reclaimed_cold_bytes: builtin.lossy_to[u64](0),
+        page_size_bytes: page_size_bytes,
+        active_chunk: chunk,
+        alloc_count: builtin.lossy_to[u32](0),
+        failed_alloc_count: builtin.lossy_to[u32](0),
+        sealed: builtin.lossy_to[u8](0),
+        reserved_pad0: builtin.lossy_to[u8](0),
+        reserved_pad1: builtin.lossy_to[u16](0),
+        reserved_pad2: builtin.lossy_to[u32](0),
+    }
+}
+
+@pure
+@no_suspend
+pub fn try_arena_alloc(
+    state: ArenaAllocatorState,
+    size_bytes: usize,
+    align_bytes: usize,
+) -> ArenaAllocOutcome {
+    if state.sealed != (builtin.lossy_to[u8](0)) || state.active_chunk.sealed != (builtin.lossy_to[u8](0)) {
+        let mut failed = state
+        failed.failed_alloc_count = failed.failed_alloc_count + (builtin.lossy_to[u32](1))
+        return ArenaAllocOutcome {
+            next_state: failed,
+            alloc_addr: builtin.lossy_to[usize](0),
+            aligned_padding_bytes: builtin.lossy_to[usize](0),
+            status_code: arena_status_code(ArenaAllocStatus.ArenaSealed),
+        }
+    }
+    if size_bytes == (builtin.lossy_to[usize](0)) ||
+    !is_valid_alignment(align_bytes) ||
+    state.active_chunk.base_addr == (builtin.lossy_to[usize](0)) {
+        let mut failed = state
+        failed.failed_alloc_count = failed.failed_alloc_count + (builtin.lossy_to[u32](1))
+        return ArenaAllocOutcome {
+            next_state: failed,
+            alloc_addr: builtin.lossy_to[usize](0),
+            aligned_padding_bytes: builtin.lossy_to[usize](0),
+            status_code: arena_status_code(ArenaAllocStatus.ZeroSizeOrBadAlign),
+        }
+    }
+
+    let cursor = state.active_chunk.base_addr + state.active_chunk.cursor_offset
+    let aligned_addr = align_up_offset(cursor, align_bytes)
+    if cursor < state.active_chunk.base_addr || aligned_addr < cursor {
+        let mut failed = state
+        failed.failed_alloc_count = failed.failed_alloc_count + (builtin.lossy_to[u32](1))
+        return ArenaAllocOutcome {
+            next_state: failed,
+            alloc_addr: builtin.lossy_to[usize](0),
+            aligned_padding_bytes: builtin.lossy_to[usize](0),
+            status_code: arena_status_code(ArenaAllocStatus.ChunkExhausted),
+        }
+    }
+    let aligned_off = aligned_addr - state.active_chunk.base_addr
+    let padding = aligned_off - state.active_chunk.cursor_offset
+    if size_bytes > state.active_chunk.capacity_bytes ||
+    aligned_off > (state.active_chunk.capacity_bytes - size_bytes) {
+        let mut failed = state
+        failed.failed_alloc_count = failed.failed_alloc_count + (builtin.lossy_to[u32](1))
+        return ArenaAllocOutcome {
+            next_state: failed,
+            alloc_addr: builtin.lossy_to[usize](0),
+            aligned_padding_bytes: builtin.lossy_to[usize](0),
+            status_code: arena_status_code(ArenaAllocStatus.ChunkExhausted),
+        }
+    }
+
+    let end_off = aligned_off + size_bytes
+    if state.logical_quota_bytes > (builtin.lossy_to[u64](0)) && (end_off as u64) > state.logical_quota_bytes {
+        let mut failed = state
+        failed.failed_alloc_count = failed.failed_alloc_count + (builtin.lossy_to[u32](1))
+        return ArenaAllocOutcome {
+            next_state: failed,
+            alloc_addr: builtin.lossy_to[usize](0),
+            aligned_padding_bytes: builtin.lossy_to[usize](0),
+            status_code: arena_status_code(ArenaAllocStatus.QuotaExceeded),
+        }
+    }
+
+    let mut next = state
+    next.active_chunk.cursor_offset = end_off
+    if end_off > next.active_chunk.high_water_offset {
+        next.active_chunk.high_water_offset = end_off
+    }
+    next.requested_bytes = next.requested_bytes + (size_bytes as u64)
+    next.alloc_count = next.alloc_count + (builtin.lossy_to[u32](1))
+    return ArenaAllocOutcome {
+        next_state: next,
+        alloc_addr: state.active_chunk.base_addr + aligned_off,
+        aligned_padding_bytes: padding,
+        status_code: arena_status_code(ArenaAllocStatus.Ok),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn seal_arena_for_freeze(state: ArenaAllocatorState) -> ArenaAllocatorState {
+    let mut next = state
+    next.sealed = builtin.lossy_to[u8](1)
+    next.active_chunk.sealed = builtin.lossy_to[u8](1)
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn reset_arena_cursor_keep_backing(state: ArenaAllocatorState) -> ArenaAllocatorState {
+    let mut next = state
+    next.active_chunk.cursor_offset = builtin.lossy_to[usize](0)
+    next.requested_bytes = builtin.lossy_to[u64](0)
+    next.sealed = builtin.lossy_to[u8](0)
+    next.active_chunk.sealed = builtin.lossy_to[u8](0)
+    next.arena_epoch = next.arena_epoch + (builtin.lossy_to[u64](1))
+    next.active_chunk.chunk_epoch = next.active_chunk.chunk_epoch + (builtin.lossy_to[u64](1))
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_cold_reclaim_span(
+    chunk: ArenaChunkDesc,
+    page_size: usize,
+) -> ColdPageReclaimSpan {
+    if chunk.base_addr == (builtin.lossy_to[usize](0)) ||
+    page_size == (builtin.lossy_to[usize](0)) ||
+    !is_page_aligned(chunk.base_addr, page_size) {
+        return ColdPageReclaimSpan {
+            reclaim_addr: builtin.lossy_to[usize](0),
+            reclaim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    // Reclaim only whole pages strictly above `cursor_offset` up to `high_water_offset` rounded up to page boundary.
+    let cold_start_off = if chunk.cursor_offset == 0 { builtin.lossy_to[usize](0) } else {
+        round_up_page_size(chunk.cursor_offset, page_size)
+    }
+    let dirty_end_off = if chunk.high_water_offset == (builtin.lossy_to[usize](0)) {
+        builtin.lossy_to[usize](0)
+    } else {
+        let rounded = round_up_page_size(chunk.high_water_offset, page_size)
+        if rounded > chunk.capacity_bytes { chunk.capacity_bytes } else { rounded }
+    }
+    if dirty_end_off <= cold_start_off {
+        return ColdPageReclaimSpan {
+            reclaim_addr: builtin.lossy_to[usize](0),
+            reclaim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    let len = dirty_end_off - cold_start_off
+    if !is_page_aligned(len, page_size) {
+        return ColdPageReclaimSpan {
+            reclaim_addr: builtin.lossy_to[usize](0),
+            reclaim_len_bytes: builtin.lossy_to[usize](0),
+            eligible: false,
+        }
+    }
+    return ColdPageReclaimSpan {
+        reclaim_addr: chunk.base_addr + cold_start_off,
+        reclaim_len_bytes: len,
+        eligible: true,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn record_cold_reclaim_applied(
+    state: ArenaAllocatorState,
+    reclaimed_len: usize,
+) -> ArenaAllocatorState {
+    let mut next = state
+    next.active_chunk.cold_reclaimed_bytes = next.active_chunk.cold_reclaimed_bytes + reclaimed_len
+    next.active_chunk.high_water_offset = next.active_chunk.cursor_offset
+    next.reclaimed_cold_bytes = next.reclaimed_cold_bytes + (reclaimed_len as u64)
+    return next
+}
+
+// --- Thin `@no_alloc @no_suspend` OS Backing & L0 Physical Page Reclaim Wrappers ---
+
+@no_alloc
+@no_suspend
+@io
+pub fn alloc_arena_os_backing(
+    os: HostOsKind,
+    arm64: bool,
+    min_bytes: usize,
+    page_size: usize,
+) -> SysResult {
+    if min_bytes == (builtin.lossy_to[usize](0)) || page_size == (builtin.lossy_to[usize](0)) {
+        return sys_err(builtin.lossy_to[i32](22))
+    }
+    let aligned_len = round_up_page_size(min_bytes, page_size)
+    match os {
+        .Windows => {
+            return win_virtual_alloc_rw(aligned_len)
+        }
+        .Linux => {
+            return sys_mmap_anon(os, arm64, aligned_len)
+        }
+        .MacOs => {
+            return sys_mmap_anon(os, arm64, aligned_len)
+        }
+        _ => {
+            return sys_err(builtin.lossy_to[i32](38))
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+@io
+pub fn reclaim_arena_cold_pages(
+    os: HostOsKind,
+    arm64: bool,
+    span: ColdPageReclaimSpan,
+    page_size: usize,
+) -> SysResult {
+    if !span.eligible || span.reclaim_len_bytes == (builtin.lossy_to[usize](0)) {
+        return sys_ok(0)
+    }
+    match os {
+        .Windows => {
+            return win_virtual_decommit(span.reclaim_addr, span.reclaim_len_bytes)
+        }
+        .Linux => {
+            return sys_madvise_dontneed(
+                os,
+                arm64,
+                span.reclaim_addr,
+                span.reclaim_len_bytes,
+                page_size,
+            )
+        }
+        .MacOs => {
+            return sys_madvise_dontneed(
+                os,
+                arm64,
+                span.reclaim_addr,
+                span.reclaim_len_bytes,
+                page_size,
+            )
+        }
+        _ => {
+            return sys_err(builtin.lossy_to[i32](38))
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+@io
+pub fn release_arena_os_backing(
+    os: HostOsKind,
+    arm64: bool,
+    base_addr: usize,
+    capacity_bytes: usize,
+    page_size: usize,
+) -> SysResult {
+    if base_addr == (builtin.lossy_to[usize](0)) || capacity_bytes == (builtin.lossy_to[usize](0)) {
+        return sys_err(builtin.lossy_to[i32](22))
+    }
+    match os {
+        .Windows => {
+            return win_virtual_release(base_addr)
+        }
+        .Linux => {
+            return sys_munmap(os, arm64, base_addr, capacity_bytes, page_size)
+        }
+        .MacOs => {
+            return sys_munmap(os, arm64, base_addr, capacity_bytes, page_size)
+        }
+        _ => {
+            return sys_err(builtin.lossy_to[i32](38))
+        }
+    }
+}

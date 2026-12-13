@@ -289,7 +289,7 @@ class WorkflowContractTests(unittest.TestCase):
     DRAFT_PR_ENV = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
     PLATFORM_JOBS = {
         "linux-x64": ("build", "tests", "extras"),
-        "macos-arm64": ("build",),
+        "macos-arm64": ("build", "tests"),
         "windows-x64": ("build", "tests"),
     }
 
@@ -318,7 +318,9 @@ class WorkflowContractTests(unittest.TestCase):
             classify = next(step for step in classifier["steps"] if step.get("id") == "classify")
             classifier = classify["run"]
             verify = next(s for s in cold["steps"] if s.get("name") == "Verify cold-seed bootstrap fixed point")
-            nightly = workflow_jobs("nightly.yml")["linux-x64-cold-seed"]
+            self.assertEqual(workflow_jobs("nightly.yml")["nightly"]["uses"],
+                             "./.github/workflows/_nightly-build.yml")
+            nightly = workflow_jobs("_nightly-build.yml")["linux-x64-cold-seed"]
             nightly_verify = next(s for s in nightly["steps"] if s.get("name") == verify["name"])
             self.assertEqual(verify["env"], {**nightly_verify["env"], "KEEL_CGU_JOBS": "1"})
             for script in (verify["run"], nightly_verify["run"]):

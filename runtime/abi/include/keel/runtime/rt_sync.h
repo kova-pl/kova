@@ -7,26 +7,22 @@
 
 #if defined(__cplusplus)
 #include <atomic>
-#else
-#include <stdatomic.h>
-#endif
-
-#ifdef __cplusplus
+#define KEEL_SYNC_ATOMIC(T) std::atomic<T>
+#define KEEL_SYNC_ASSERT static_assert
 extern "C" {
+#else
+#include <stdalign.h>
+#define KEEL_SYNC_ATOMIC(T) _Atomic(T)
+#define KEEL_SYNC_ASSERT _Static_assert
 #endif
 
 /* Cooperative shared locks. The exclusive owner owns the cleanup node until
  * release. A trap while held poisons and releases the lock before fatal exit. */
 typedef struct {
-#if defined(__cplusplus)
-    std::atomic<int32_t> locked;
-    std::atomic<bool> poisoned;
-    std::atomic<bool> trap_on_poison;
-#else
-    _Atomic int32_t locked;
-    _Atomic bool poisoned;
-    _Atomic bool trap_on_poison;
-#endif
+    KEEL_SYNC_ATOMIC(int32_t) locked;
+    KEEL_SYNC_ATOMIC(bool) poisoned;
+    KEEL_SYNC_ATOMIC(bool) trap_on_poison;
+    KEEL_SYNC_ATOMIC(uint64_t) owner_task_id_gen;
     keel_cleanup_node_t cleanup;
 } keel_mutex_t;
 
@@ -37,15 +33,9 @@ void keel_mutex_unlock(keel_mutex_t* m);
 void keel_mutex_mark_poisoned(keel_mutex_t* m);
 
 typedef struct {
-#if defined(__cplusplus)
-    std::atomic<int32_t> state;
-    std::atomic<bool> poisoned;
-    std::atomic<bool> trap_on_poison;
-#else
-    _Atomic int32_t state;
-    _Atomic bool poisoned;
-    _Atomic bool trap_on_poison;
-#endif
+    KEEL_SYNC_ATOMIC(int32_t) state;
+    KEEL_SYNC_ATOMIC(bool) poisoned;
+    KEEL_SYNC_ATOMIC(bool) trap_on_poison;
     keel_cleanup_node_t cleanup;
 } keel_rwlock_t;
 
@@ -322,6 +312,35 @@ void keel_once_map_destroy(keel_once_map_t* map);
 keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, keel_sf_loader_fn loader,
                                         void* ctx, int64_t* out, keel_cancel_state_t* cancel,
                                         int64_t deadline_ns);
+
+
+/* R-Holder (KOV-1318-ext): Single 64-byte cache-line mutex/lease header co-locating
+ * `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.
+ * Uncontended acquire reserves the state with CAS before inspecting the owner;
+ * O(1) self-reentrant deadlock check runs strictly in the `state != 0` slow path. */
+#define KEEL_HOLDER_LOCK_OK 1
+#define KEEL_HOLDER_LOCK_CONTENDED 0
+#define KEEL_HOLDER_LOCK_SELF_REENTRANT (-1)
+#define KEEL_HOLDER_LOCK_CYCLE_DEADLOCK (-2)
+
+typedef struct keel_mutex_holder64 {
+    alignas(64) KEEL_SYNC_ATOMIC(uint32_t) state;
+    KEEL_SYNC_ATOMIC(uint32_t) waiter_count;
+    KEEL_SYNC_ATOMIC(uint64_t) owner_task_id_gen;
+    uint32_t resource_id;
+    KEEL_SYNC_ATOMIC(uint32_t) hold_site_id;
+    uint64_t resource_gen;
+    KEEL_SYNC_ATOMIC(uint64_t) last_waiter_task_id_gen;
+    uint64_t pad[3];
+} keel_mutex_holder64_t;
+KEEL_SYNC_ASSERT(sizeof(keel_mutex_holder64_t) == 64, "keel_mutex_holder64_t must fit in one 64B cache line");
+
+void keel_mutex_holder64_init(keel_mutex_holder64_t* m, uint32_t resource_id, uint64_t resource_gen);
+int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m, uint64_t self_task_id_gen, uint32_t site_id);
+void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m);
+
+#undef KEEL_SYNC_ATOMIC
+#undef KEEL_SYNC_ASSERT
 
 #ifdef __cplusplus
 }

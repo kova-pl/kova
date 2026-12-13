@@ -1,5 +1,6 @@
 """Exercise dev-cache behavior through the public compiler commands."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,19 @@ ROOT = Path(__file__).resolve().parents[2]
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 
 
+def cache_payload(path):
+    frame, payload = path.read_bytes().split(b"\n", 1)
+    magic, length, _checksum = frame.split(b"\t")
+    if magic != b"keel.cache.v2" or int(length) != len(payload):
+        raise ValueError(f"invalid cache frame: {path}")
+    return payload
+
+
+def cache_frame(relative, payload):
+    checksum = hashlib.sha256(relative.as_posix().encode() + b"\n" + payload).hexdigest()
+    return f"keel.cache.v2\t{len(payload)}\t{checksum}\n".encode() + payload
+
+
 class LiveDevCache(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -26,8 +40,9 @@ class LiveDevCache(unittest.TestCase):
         env = {**os.environ, "KOVA_COMPILER_DEV": "", "KOVA_DEV_CACHE_MAX_BYTES": "",
                "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std"),
                "KEEL_SOURCE_ROOT": str(ROOT),
+               "KOVA_CACHE_DIR": str(self.work / "global"),
                "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global"),
-               "KEEL_CACHE_DIR": str(self.work / "frontend"), **overrides}
+               "KEEL_CACHE_DIR": str(self.work / "global"), **overrides}
         result = subprocess.run([str(COMPILER), *args], cwd=self.work, env=env,
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
@@ -77,7 +92,7 @@ class LiveDevCache(unittest.TestCase):
         env = {"KEEL_NOOP_FASTPATH": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"}
         cold = self.invoke(*cmd, **env)
         self.assertIn("frontend pass fingerprint active", cold.stderr)
-        frame, = (self.work / "frontend" / "frontend-v1" / "kir").glob("*/*.kir")
+        frame, = (self.work / "global" / "frontend-v1" / "kir").glob("*/*.kir")
         before = frame.read_bytes()
         self.assertEqual(int.from_bytes(before[8:16], "little"), 2)
         self.assertEqual(int.from_bytes(before[16:24], "little"), len(before) - 24)
@@ -88,6 +103,8 @@ class LiveDevCache(unittest.TestCase):
 
         broken = frame.with_suffix(".replacement")
         broken.write_bytes(before[:8] + (3).to_bytes(8, "little") + before[16:])
+        if os.name == "nt":
+            frame.chmod(0o600)
         broken.replace(frame)
         recovered = self.invoke(*cmd, **env)
         self.assertNotIn("whole-program frontend cache hit", recovered.stderr)
@@ -121,15 +138,15 @@ class LiveDevCache(unittest.TestCase):
         root = self.work / "global"
         actions = {}
         for action in (root / "ac").glob("*/*"):
-            text = action.read_text()
-            row = text.splitlines()[2].split("\t")
+            payload = cache_payload(action)
+            row = payload.decode().splitlines()[2].split("\t")
             if row[1] == "chunk.wasm":
                 digest = row[0]
-                actions[action] = (text, (root / "cas" / digest[:2] / digest).read_bytes())
+                actions[action] = (payload, (root / "cas" / digest[:2] / digest).read_bytes())
         target = next(path for path, (_, data) in actions.items() if data == expected)
-        other = next(text for text, data in actions.values() if data != expected)
+        other = next(payload for payload, data in actions.values() if data != expected)
         replacement = target.with_suffix(".replacement")
-        replacement.write_text(other)
+        replacement.write_bytes(cache_frame(target.relative_to(root), other))
         if os.name == "nt":
             target.chmod(0o600)
         replacement.replace(target)
@@ -137,7 +154,7 @@ class LiveDevCache(unittest.TestCase):
         checked = self.invoke(*cmd, "--compiler-dev=canary", KEEL_DEBUG_FRONTEND="1", KOVA_DEV_CANARY_SAMPLE_BPS="10000")
         self.assertIn("canary replaced mismatched WASM chunk scores", checked.stderr)
         self.assertEqual(scores.read_bytes(), expected)
-        self.assertEqual(target.read_text(), actions[target][0])
+        self.assertEqual(cache_payload(target), actions[target][0])
 
     def test_cache_verify_enforces_wire_ratchet(self):
         lock = ROOT / "contracts/wire_ratchet.lock"
@@ -187,7 +204,7 @@ class LiveDevCache(unittest.TestCase):
                    "KOVA_CAS_MIRROR_DOMAIN": "ci", "KOVA_CAS_MIRROR_RTT_MS": "0", "KOVA_CAS_MIRROR_MBPS": "10000"}
         self.invoke(*cmd, **options)
         record, = list((root / "link-actions-v2").glob("*/*"))
-        digest = json.loads(record.read_text())["binary"]
+        digest = json.loads(cache_payload(record))["binary"]
         local = root / "cas" / digest[:2] / digest
         binary = local.read_bytes()
         bundle_id = "e" * 64

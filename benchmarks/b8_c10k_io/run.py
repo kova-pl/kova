@@ -215,12 +215,20 @@ def isolate_toolchain(work, compiler, runtime, compact):
     shutil.copy2(runtime, runtime_copy)
     if compact:
         shutil.copy2(compact, compact_copy)
+    for name in ("libkeel_crypto_rt.a", "libkova_rt_core.a"):
+        archive = runtime.parent / name
+        if archive.is_file():
+            shutil.copy2(archive, runtime_copy.parent / name)
+    bridge = compiler.parent / "libkeel_llvm_bridge.dylib"
+    if bridge.is_file():
+        shutil.copy2(bridge, binary.parent / bridge.name)
     return root, binary, runtime_copy, compact_copy
 
 
 def extract_stdlib(work, env, head, toolchain):
     archive = work / "stdlib.tar"
-    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std"], cwd=work, env=env)
+    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std", "core", "runtime"],
+            cwd=work, env=env)
     command(["/usr/bin/tar", "-xf", archive, "-C", toolchain], cwd=work, env=env)
     require((toolchain / "std").is_dir(), f"{head}:std did not extract into the isolated toolchain")
 
@@ -319,8 +327,9 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
                 "executed_compact_runtime_archive": str(compact) if compact else None,
                 "version": keel_version.stdout.strip() if keel_version.returncode == 0 else None,
             },
-            "go": value("go", "version", cwd=work, env=env),
-            "rustc": value("rustc", "-vV", cwd=work, env=env),
+            "go": value("go", "version", cwd=work, env=env) if shutil.which("go", path=env.get("PATH")) else None,
+            "load_generator": "go" if shutil.which("go", path=env.get("PATH")) else "python asyncio",
+            "rustc": value("rustc", "-vV", cwd=work, env=env) if shutil.which("rustc", path=env.get("PATH")) else None,
             "clang": value("clang", "--version", cwd=work, env=env),
             "macos_build": value("sw_vers", "-buildVersion"),
         },
@@ -328,11 +337,19 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
 
 
 def build(work, env, compiler):
-    loadgen = work / "loadgen"
-    command(["go", "build", "-trimpath", "-o", loadgen, SUITE / "loadgen.go"], cwd=work, env=env)
+    if shutil.which("go", path=env.get("PATH")):
+        loadgen = [work / "loadgen"]
+        command(["go", "build", "-trimpath", "-o", loadgen[0], SUITE / "loadgen.go"], cwd=work, env=env)
+    else:
+        print("Go unavailable: skipping Go baseline and using Python load generator", file=sys.stderr)
+        loadgen = [sys.executable, SUITE / "loadgen.py"]
 
     binaries = {}
     for profile, extension in PROFILES.items():
+        tool = {"go": "go", "rust-release": "rustc"}.get(profile)
+        if tool and not shutil.which(tool, path=env.get("PATH")):
+            print(f"{tool} unavailable: skipping {profile} baseline", file=sys.stderr)
+            continue
         print(f"build {profile}", file=sys.stderr, flush=True)
         for workload in ("server", "spawn"):
             output = work / f"{profile}-{workload}"
@@ -407,7 +424,7 @@ def measure_connections(binary, loadgen, width, work, env):
                 match = re.fullmatch(r"ready (\d+)\n", line)
                 require(match and 1 <= int(match[1]) <= 65535, f"invalid server readiness {line!r}")
                 output, _ = command([
-                    loadgen, "-port", match[1], "-connections", str(width),
+                    *loadgen, "-port", match[1], "-connections", str(width),
                     "-requests-per-active", str(REQUESTS_PER_ACTIVE),
                 ], cwd=work, env=env)
                 require(timer.poll() is None, "server exited during the load")
@@ -466,7 +483,7 @@ def summarize(rows, names):
 
 
 def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env):
-    profiles = list(PROFILES)
+    profiles = [profile for profile in PROFILES if (profile, "server") in binaries]
     network = {profile: {str(width): [] for width in widths} for profile in profiles}
     spawn = {profile: [] for profile in profiles}
     for index in range(-WARMUP, rounds):
@@ -622,6 +639,7 @@ def run(args):
         )
         head = value("git", "-C", ROOT, "rev-parse", "HEAD")
         extract_stdlib(work, env, head, toolchain)
+        env.update(KEEL_INSTALLED_ROOT=str(toolchain), KEEL_STD_DIR=str(toolchain / "std"))
         meta = provenance(
             args, source_compiler, source_runtime, source_compact,
             compiler, runtime, compact, toolchain, cores, work, env,

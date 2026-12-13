@@ -1,0 +1,126 @@
+// Growth provenance occupies the unused tail of the 64-byte chunk header.
+package rt.mem.arena_observation
+
+import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_load_u64,
+    atomic_cmpxchg_u64_raw, atomic_load_i64, atomic_cmpxchg_i64_raw}
+import rt.mem.arena_layout.{at, store, Arena, Header, Birth, SLOT_ALIGN}
+
+extern "C" fn keel_mem_obs_storage() -> usize
+extern "C" fn keel_mem_capture_stack_id(caller_pc: u64) -> u32
+extern "C" fn getenv(name: String) -> usize
+extern "C" fn keel_mem_print_warning(used: i64, threshold: i64, budget: i64)
+
+pub const PC_OVERFLOW: u32 = 2049
+const PC_DEPTH: i64 = 4
+const PC_SLOTS: u32 = 2048
+const MAX_OFFSET: usize = 512
+const PADDING: u64 = 18446744073709551615
+
+fn mode_slot() -> usize { return unsafe { keel_mem_obs_storage() } }
+fn warn_slot() -> usize { return mode_slot() + 8 }
+fn word(slot: u32, frame: i64) -> usize {
+    return mode_slot() + 16 + (slot as usize * PC_DEPTH as usize + frame as usize) * sizeof[u64]() as usize
+}
+
+@export("keel_mem_set_obs_mode")
+@io
+pub fn set_obs_mode(mode: u32) { atomic_store_u32(mode_slot(), mode, .Relaxed) }
+
+fn mix(input: u64) -> u64 {
+    let first = (input ^ (input >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let second = (first ^ (first >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return second ^ (second >> 31)
+}
+
+fn pc_at(pcs: usize, frame: i64) -> u64 {
+    return unsafe { *at[u64](pcs + frame as usize * sizeof[u64]() as usize) }
+}
+
+@export("keel_mem_pc_intern")
+fn intern(pcs: usize) -> u32 {
+    if pc_at(pcs, 0) == 0 { return 0 }
+    let mut hash: u64 = 0
+    for frame in 0..PC_DEPTH {
+        let pc = pc_at(pcs, frame)
+        if pc == PADDING { return PC_OVERFLOW }
+        hash = mix(hash ^ pc)
+    }
+    let mask = PC_SLOTS - 1
+    let mut slot = builtin.lossy_to[u32](hash) & mask
+    for _ in 0..(PC_SLOTS as i64) {
+        let mut matched = true
+        // A contender may finish an immutable matching prefix. A skipped
+        // slot has a permanent mismatch, even when a writer is preempted.
+        for frame in 0..PC_DEPTH {
+            let pc = pc_at(pcs, frame)
+            let encoded = if pc == 0 { PADDING } else { pc }
+            let address = word(slot, frame)
+            let seen = atomic_load_u64(address, .Acquire)
+            if seen == encoded { continue }
+            if seen == 0 {
+                if atomic_cmpxchg_u64_raw(address, 0, encoded, 0) { continue }
+                if atomic_load_u64(address, .Acquire) == encoded { continue }
+            }
+            matched = false
+            break
+        }
+        if matched { return slot + 1 }
+        slot = (slot + 1) & mask
+    }
+    return PC_OVERFLOW
+}
+
+@export("keel_mem_pc_lookup")
+fn lookup(id: u32, out: usize) -> bool {
+    if id == 0 || id > PC_SLOTS { return false }
+    let slot = id - 1
+    let last = atomic_load_u64(word(slot, PC_DEPTH - 1), .Acquire)
+    if last == 0 { return false }
+    for frame in 0..PC_DEPTH {
+        let pc = if frame == PC_DEPTH - 1 { last } else { atomic_load_u64(word(slot, frame), .Relaxed) }
+        store[u64](out + frame as usize * sizeof[u64]() as usize, if pc == PADDING { 0 } else { pc })
+    }
+    return true
+}
+
+@io
+pub fn observe_growth(base: usize, arena: Arena, slack: usize, caller_pc: u64) -> usize {
+    if atomic_load_u32(mode_slot(), .Relaxed) == 0 { return 0 }
+    let limit = if slack < MAX_OFFSET { slack } else { MAX_OFFSET }
+    let sample = mix(base as u64 ^ arena.generation)
+    let offset = (sample as usize % (limit / SLOT_ALIGN + 1)) * SLOT_ALIGN
+    let site = unsafe { keel_mem_capture_stack_id(caller_pc) }
+    store[Birth](base + sizeof[Header]() as usize, Birth {
+        origin_mgr_id: arena.mgr_id, pc_stack_id: site, start_offset: offset as u16, reserved: 0,
+    })
+    return offset
+}
+
+fn warn_limit() -> i64 {
+    let mut address = unsafe { getenv("KOVA_ARENA_WARN_BYTES") }
+    if address == 0 { address = unsafe { getenv("KEEL_ARENA_WARN_BYTES") } }
+    if address == 0 { return 0 }
+    let mut value: i64 = 0
+    while true {
+        let byte = unsafe { *at[u8](address) }
+        if byte == 0 { return value }
+        if byte < 48 || byte > 57 { return 0 }
+        let digit = byte as i64 - 48
+        if value > (9223372036854775807 - digit) / 10 { return 0 }
+        value = value * 10 + digit
+        address += 1
+    }
+    return 0
+}
+
+@io
+pub fn warn_high_watermark(used: i64, budget: i64) {
+    let slot = warn_slot()
+    let mut threshold = atomic_load_i64(slot, .Relaxed)
+    if threshold < 0 {
+        let initial = warn_limit()
+        if atomic_cmpxchg_i64_raw(slot, threshold, initial, 0) { threshold = initial }
+        else { threshold = atomic_load_i64(slot, .Relaxed) }
+    }
+    if threshold != 0 && used >= threshold { unsafe { keel_mem_print_warning(used, threshold, budget) } }
+}

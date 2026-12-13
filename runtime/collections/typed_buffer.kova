@@ -1,0 +1,326 @@
+//! Typed buffer and collection word operations used by Vec and HashMap.
+
+package rt.collections.typed_buffer
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64}
+import rt.collections.storage.{
+    account_bytes, account_handles, allocate, allocate_in, allocate_zeroed, allow_allocation,
+    byte_limit, keel_mem_scoped_alloc, keel_trap, memcpy, release, scoped_arena,
+}
+
+@repr(.c)
+struct TypedBuffer {
+    // The compiler loads the data and length words directly.
+    data: i64,
+    len: i64,
+    capacity: usize,
+    element_size: usize,
+    element_align: usize,
+    arena: usize,
+    embedded_bytes: usize,
+    version: u32,
+    pins: u32,
+}
+
+extern "C" fn aligned_alloc(alignment: usize, size: usize) -> usize
+extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> usize
+extern "C" fn _aligned_free(data: usize)
+extern "C" fn keel_wasm_aligned_alloc(alignment: usize, size: usize) -> usize
+
+fn c_aligned_alloc(size: usize, alignment: usize) -> usize {
+    let mask = alignment - 1
+    if size > ~(0 as usize) - mask { return 0 }
+    return unsafe { aligned_alloc(alignment, (size + mask) & ~mask) }
+}
+
+@cfg(target_os: "macos")
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return c_aligned_alloc(size, alignment) }
+
+@cfg(target_os: "linux")
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return c_aligned_alloc(size, alignment) }
+
+@cfg(target_os: "windows")
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return unsafe { _aligned_malloc(size, alignment) } }
+
+@cfg(target_os: "unknown")
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return unsafe { keel_wasm_aligned_alloc(alignment, size) } }
+
+@cfg(target_os: "macos")
+fn aligned_release(data: usize, size: usize) { release(data, size) }
+
+@cfg(target_os: "linux")
+fn aligned_release(data: usize, size: usize) { release(data, size) }
+
+@cfg(target_os: "unknown")
+fn aligned_release(data: usize, size: usize) { release(data, size) }
+
+@cfg(target_os: "windows")
+fn aligned_release(data: usize, size: usize) {
+    unsafe { _aligned_free(data) }
+    account_bytes(size, 0)
+}
+
+fn heap_data(size: usize, alignment: usize) -> usize {
+    if !allow_allocation() { return 0 }
+    let minimum = sizeof[usize]() as usize
+    let data = allocate_aligned(size, if alignment < minimum { minimum } else { alignment })
+    if data != 0 { account_bytes(0, size) }
+    return data
+}
+
+fn buffer_at(handle: i64) -> *mut TypedBuffer {
+    return unsafe { ptr.from_addr[*mut TypedBuffer](builtin.lossy_to[usize](handle)) }
+}
+
+fn check_unpinned(pins: u32) -> bool {
+    if pins == 0 { return true }
+    unsafe { keel_trap("collection mutation while iterator is pinned") }
+    return false
+}
+
+fn release_data(handle: i64, buffer: TypedBuffer) {
+    let data = builtin.lossy_to[usize](buffer.data)
+    let start = builtin.lossy_to[usize](handle) + sizeof[TypedBuffer]() as usize
+    if data != 0 && data.wrapping_sub(start) >= buffer.embedded_bytes {
+        aligned_release(data, buffer.capacity * buffer.element_size)
+    }
+}
+
+fn create(element_size: i64, alignment: i64, capacity: i64, arena: usize) -> i64 {
+    if element_size <= 0 || builtin.lossy_to[u64](element_size) > builtin.to[u64](byte_limit()) ||
+       alignment <= 0 || alignment & (alignment - 1) != 0 ||
+       element_size % alignment != 0 || capacity < 0 {
+        return 0
+    }
+    let address = allocate_in(arena, sizeof[TypedBuffer]() as usize, 16)
+    if address == 0 { return 0 }
+    let handle = builtin.lossy_to[i64](address)
+    let buffer = buffer_at(handle)
+    unsafe {
+        *buffer = TypedBuffer {
+            data: 0, len: 0, capacity: 0, element_size: builtin.lossy_to[usize](element_size),
+            element_align: builtin.lossy_to[usize](alignment), arena: arena,
+            embedded_bytes: 0, version: 0, pins: 0,
+        }
+    }
+    if arena == 0 { account_handles(1) }
+    if reserve(handle, capacity) == 0 {
+        destroy(handle)
+        return 0
+    }
+    return handle
+}
+
+@export("keel_typed_buf_create")
+fn create_scoped(element_size: i64, alignment: i64, capacity: i64) -> i64 {
+    return create(element_size, alignment, capacity, scoped_arena())
+}
+
+@export("keel_typed_buf_create_owned")
+fn create_owned(element_size: i64, alignment: i64, capacity: i64) -> i64 {
+    return create(element_size, alignment, capacity, 0)
+}
+
+@export("keel_typed_buf_clone_owned")
+fn clone_owned(handle: i64) -> i64 {
+    if handle == 0 { return 0 }
+    let source = unsafe { *buffer_at(handle) }
+    if source.len() == 0 {
+        return create_owned(builtin.lossy_to[i64](source.element_size), builtin.lossy_to[i64](source.element_align), 0)
+    }
+    let len = builtin.lossy_to[usize](source.len())
+    let bytes = len * source.element_size
+    let mask = source.element_align - 1
+    let padding = if source.element_align > alignof[TypedBuffer]() as usize { mask } else { 0 }
+    let header_size = sizeof[TypedBuffer]() as usize
+    if bytes > ~(0 as usize) - header_size - padding { return 0 }
+    let embedded = bytes + padding
+    let address = allocate(header_size + embedded)
+    if address == 0 { return 0 }
+
+    let start = address + header_size
+    let data = start + ((0 as usize).wrapping_sub(start) & mask)
+    let target = builtin.lossy_to[i64](address)
+    let buffer = buffer_at(target)
+    unsafe {
+        *buffer = TypedBuffer {
+            data: builtin.lossy_to[i64](data), len: source.len(), capacity: len,
+            element_size: source.element_size, element_align: source.element_align,
+            arena: 0, embedded_bytes: embedded, version: 0, pins: 0,
+        }
+        let _ = memcpy(data, builtin.lossy_to[usize](source.data), bytes)
+    }
+    account_handles(1)
+    return target
+}
+
+@export("keel_typed_buf_data")
+fn data(handle: i64) -> i64 { return if handle == 0 { 0 } else { unsafe { (*buffer_at(handle)).data } } }
+
+@export("keel_typed_buf_len")
+fn length(handle: i64) -> i64 { return if handle == 0 { 0 } else { unsafe { (*buffer_at(handle)).len } } }
+
+@export("keel_typed_buf_cap")
+fn capacity(handle: i64) -> i64 {
+    return if handle == 0 { 0 } else { builtin.lossy_to[i64](unsafe { (*buffer_at(handle)).capacity }) }
+}
+
+@export("keel_typed_buf_reserve")
+fn reserve(handle: i64, needed: i64) -> i64 {
+    if handle == 0 || needed < 0 { return 0 }
+    let ptr = buffer_at(handle)
+    let mut buffer = unsafe { *ptr }
+    if !check_unpinned(buffer.pins) { return 0 }
+    let need = builtin.lossy_to[u64](needed)
+    if need <= builtin.to[u64](buffer.capacity) { return 1 }
+
+    let maximum = byte_limit() / buffer.element_size
+    if need > builtin.to[u64](maximum) { return 0 }
+    let mut capacity = builtin.lossy_to[usize](need)
+    if buffer.capacity <= maximum / 2 && capacity < buffer.capacity * 2 {
+        capacity = buffer.capacity * 2
+    }
+    let size = capacity * buffer.element_size
+    let address = if buffer.arena == 0 { heap_data(size, buffer.element_align) }
+        else { unsafe { keel_mem_scoped_alloc(buffer.arena, size, buffer.element_align) } }
+    if address == 0 { return 0 }
+    if buffer.len != 0 {
+        let _ = unsafe { memcpy(address, builtin.lossy_to[usize](buffer.data),
+                               builtin.lossy_to[usize](buffer.len) * buffer.element_size) }
+    }
+    if buffer.arena == 0 { release_data(handle, buffer) }
+    buffer.data = builtin.lossy_to[i64](address)
+    buffer.capacity = capacity
+    buffer.version = buffer.version.wrapping_add(1)
+    unsafe { *ptr = buffer }
+    return 1
+}
+
+@export("keel_typed_buf_set_len")
+fn set_length(handle: i64, length: i64) {
+    if handle == 0 || length < 0 { return }
+    let ptr = buffer_at(handle)
+    let mut buffer = unsafe { *ptr }
+    if builtin.lossy_to[u64](length) > builtin.to[u64](buffer.capacity) ||
+       length == buffer.len || !check_unpinned(buffer.pins) { return }
+    buffer.len = length
+    buffer.version = buffer.version.wrapping_add(1)
+    unsafe { *ptr = buffer }
+}
+
+@export("keel_typed_buf_clear")
+fn clear(handle: i64) { set_length(handle, 0) }
+
+@export("keel_typed_buf_destroy")
+fn destroy(handle: i64) {
+    if handle == 0 { return }
+    let buffer = unsafe { *buffer_at(handle) }
+    if !check_unpinned(buffer.pins) || buffer.arena != 0 { return }
+    release_data(handle, buffer)
+    release(builtin.lossy_to[usize](handle), sizeof[TypedBuffer]() as usize + buffer.embedded_bytes)
+    account_handles(-1)
+}
+
+@export("keel_typed_buf_version")
+fn version(handle: i64) -> u32 { return if handle == 0 { 0 } else { unsafe { (*buffer_at(handle)).version } } }
+
+@export("keel_typed_buf_check_version")
+fn check_version(handle: i64, expected: u32) {
+    if version(handle) != expected { unsafe { keel_trap("collection changed during iteration") } }
+}
+
+@export("keel_typed_buf_check_unpinned")
+fn check_buffer_unpinned(handle: i64) {
+    if handle != 0 { let _ = check_unpinned(unsafe { (*buffer_at(handle)).pins }) }
+}
+
+@export("keel_typed_buf_iter_begin")
+fn iterator_begin(handle: i64) {
+    if handle == 0 { return }
+    let ptr = buffer_at(handle)
+    let mut buffer = unsafe { *ptr }
+    if buffer.pins == 0xffffffff {
+        unsafe { keel_trap("collection iterator pin overflow") }
+        return
+    }
+    buffer.pins += 1
+    unsafe { *ptr = buffer }
+}
+
+@export("keel_typed_buf_iter_end")
+fn iterator_end(handle: i64) {
+    if handle == 0 { return }
+    let ptr = buffer_at(handle)
+    let mut buffer = unsafe { *ptr }
+    if buffer.pins == 0 {
+        unsafe { keel_trap("collection iterator is not pinned") }
+        return
+    }
+    buffer.pins -= 1
+    unsafe { *ptr = buffer }
+}
+
+@export("keel_typed_buf_is_arena_backed")
+fn is_arena_backed(handle: i64) -> i32 {
+    return if handle != 0 && unsafe { (*buffer_at(handle)).arena != 0 } { 1 } else { 0 }
+}
+
+const WORD_BYTES: usize = 8
+
+@export("keel_collection_words_create")
+fn words_create(count: i64) -> i64 {
+    if count < 0 || builtin.lossy_to[u64](count) > builtin.to[u64](~(0 as usize) / WORD_BYTES - 1) { return 0 }
+    let size = WORD_BYTES + builtin.lossy_to[usize](count) * WORD_BYTES
+    let header = allocate_zeroed(size)
+    if header == 0 { return 0 }
+    unsafe {
+        let prefix = ptr.from_addr[*mut usize](header)
+        *prefix = size
+    }
+    account_handles(1)
+    return builtin.lossy_to[i64](header + WORD_BYTES)
+}
+
+@export("keel_collection_words_destroy")
+fn words_destroy(address: i64) {
+    if address == 0 { return }
+    let header = builtin.lossy_to[usize](address) - WORD_BYTES
+    release(header, unsafe { *ptr.from_addr[*const usize](header) })
+    account_handles(-1)
+}
+
+fn word_address(address: i64, index: i64) -> usize {
+    return builtin.lossy_to[usize](address).wrapping_add(builtin.lossy_to[usize](index).wrapping_mul(WORD_BYTES))
+}
+
+@export("keel_collection_word_load")
+fn word_load(address: i64, index: i64) -> i64 {
+    return builtin.bitcast[i64](atomic_load_u64(word_address(address, index), .Relaxed))
+}
+
+@export("keel_collection_word_store")
+fn word_store(address: i64, index: i64, value: i64) {
+    atomic_store_u64(word_address(address, index), builtin.bitcast[u64](value), .Relaxed)
+}
+
+@export("keel_collection_hash_string")
+fn hash_string(text: *const u8) -> i64 {
+    let address = builtin.lossy_to[i64](builtin.addr(text))
+    let mut hash: u64 = 14695981039346656037
+    let mut index = 0
+    let mut byte = unsafe { ptr_load[u8](address, index) }
+    while byte != 0 {
+        hash = (hash ^ builtin.to[u64](byte)).wrapping_mul(1099511628211)
+        index += 1
+        byte = unsafe { ptr_load[u8](address, index) }
+    }
+    return builtin.bitcast[i64](hash)
+}
+
+@export("keel_collection_mix_hash")
+fn mix_hash(hash: i64) -> i64 {
+    let mut bits = builtin.bitcast[u64](hash)
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return builtin.bitcast[i64](bits ^ (bits >> 31))
+}

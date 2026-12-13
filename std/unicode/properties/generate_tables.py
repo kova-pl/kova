@@ -184,13 +184,15 @@ def _property_aliases_for(aliases: object, name: str) -> tuple[str, ...]:
 def _hex_const(name: str, payload: bytes) -> list[str]:
     encoded = payload.hex()
     chunks = [encoded[index : index + HEX_CHUNK] for index in range(0, len(encoded), HEX_CHUNK)]
-    lines = [f"const {name}: String = ("]
-    for index, chunk in enumerate(chunks):
-        suffix = " ++" if index + 1 < len(chunks) else ""
-        lines.append(f'    "{chunk}"{suffix}')
-    lines.append(")")
-    lines.append("")
-    return lines
+
+    def concat(parts: list[str]) -> str:
+        # Keep intermediate comptime string allocation bounded as the table grows.
+        if len(parts) <= 4:
+            return " +\n    ".join(f'"{part}"' for part in parts)
+        mid = len(parts) // 2
+        return f"({concat(parts[:mid])}) +\n    ({concat(parts[mid:])})"
+
+    return [f"const {name}: String = (", f"    {concat(chunks or [''])}", ")", ""]
 
 
 def _emit_name_table(
@@ -362,7 +364,7 @@ def generate(result: object, digest: str) -> str:
             "",
             "fn data_byte(offset: i64) -> i64 {",
             "    let index = offset * 2",
-            "    if index < 0 || index + 1 >= DATA.len { return 0 }",
+            "    if index < 0 || index + 1 >= DATA.len() { return 0 }",
             "    let base = string_base(DATA)",
             "    let high = builtin.to[i64](unsafe { ptr_load[u8](base, index) })",
             "    let low = builtin.to[i64](unsafe { ptr_load[u8](base, index + 1) })",
@@ -379,7 +381,7 @@ def generate(result: object, digest: str) -> str:
             "}",
             "",
             "fn data_format_ok() -> bool {",
-            "    if DATA.len != " + str(len(blob) * 2) + " { return false }",
+            "    if DATA.len() != " + str(len(blob) * 2) + " { return false }",
             "    return data_byte(0) == 75 && data_byte(1) == 79 && data_byte(2) == 86 &&",
             "    data_byte(3) == 65 && data_byte(4) == 82 && data_byte(5) == 85 &&",
             "    data_byte(6) == 49 && data_byte(7) == 54 &&",
@@ -406,8 +408,8 @@ def generate(result: object, digest: str) -> str:
             "}",
             "",
             "fn loose_eq(left: String, right: String) -> bool {",
-            "    let left_size = left.len",
-            "    let right_size = right.len",
+            "    let left_size = left.len()",
+            "    let right_size = right.len()",
             "    let mut left_index = 0",
             "    let mut right_index = 0",
             "    while true {",

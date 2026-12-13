@@ -1,0 +1,335 @@
+//! Platform file operations for a WAL held open under an exclusive lock.
+
+package sql_demo.sql
+
+import parser
+import std.fs.{path_dirname}
+import std.sys.allocation.{allocate_state, free_state}
+
+struct SqlDescriptor {
+    handle: i64,
+    errno: fn() -> i32,
+}
+
+struct SqlFileOps {
+    close: fn(SqlDescriptor) -> void,
+    seek: fn(SqlDescriptor, i64, i32) -> i64,
+    transfer: fn(SqlDescriptor, i64, i64, bool) -> i64,
+    sync: fn(SqlDescriptor) -> bool,
+    truncate: fn(SqlDescriptor, i64) -> bool,
+}
+
+struct SqlFile {
+    descriptor: SqlDescriptor,
+    ops: SqlFileOps,
+}
+
+struct SqlOpenFile {
+    file: SqlFile,
+    size: i64,
+}
+
+fn sql_file_close(file: SqlFile) -> void { file.ops.close(file.descriptor) }
+
+fn sql_file_seek(file: SqlFile, offset: i64, origin: i32) -> i64 {
+    return file.ops.seek(file.descriptor, offset, origin)
+}
+
+fn sql_file_sync(file: SqlFile) -> bool { return file.ops.sync(file.descriptor) }
+
+fn sql_file_truncate(file: SqlFile, size: i64) -> bool { return file.ops.truncate(file.descriptor, size) }
+
+fn sql_file_all(file: SqlFile, address: i64, count: i64, writing: bool) -> bool {
+    let mut done = 0
+    while done < count {
+        let remaining = count - done
+        let chunk = if remaining > 1048576 { 1048576 } else { remaining }
+        let n = file.ops.transfer(file.descriptor, address + done, chunk, writing)
+        if n <= 0 { return false }
+        done += n
+    }
+    return true
+}
+
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn flock(fd: i32, operation: i32) -> i32
+extern "C" fn fstat(fd: i32, info: i64) -> i32
+extern "C" fn read(fd: i32, buffer: i64, count: usize) -> i64
+extern "C" fn write(fd: i32, buffer: i64, count: usize) -> i64
+extern "C" fn lseek(fd: i32, offset: i64, origin: i32) -> i64
+extern "C" fn fsync(fd: i32) -> i32
+extern "C" fn ftruncate(fd: i32, size: i64) -> i32
+extern "C" fn fcntl(fd: i32, operation: i32) -> i32
+extern "C" fn __error() -> *const i32
+extern "C" fn __errno_location() -> *const i32
+extern "C" fn __openat(dir: i32, path: String, flags: i32, mode: i32) -> i32
+extern "C" fn openat(dir: i32, path: String, flags: i32, mode: i32) -> i32
+extern "C" fn realpath(path: String, buffer: i64) -> String
+extern "C" fn pthread_threadid_np(thread: usize, output: i64) -> i32
+extern "C" fn pthread_self() -> usize
+extern "C" fn gettid() -> i32
+
+@cfg(target_os: "macos")
+fn sql_thread_id() -> u64 {
+    let output = allocate_state(8)
+    if output == 0 { return builtin.lossy_to[u64](unsafe { pthread_self() }) }
+    defer free_state(output)
+    if unsafe { pthread_threadid_np(0, output) } != 0 { return builtin.lossy_to[u64](unsafe { pthread_self() }) }
+    return unsafe { ptr_load[u64](output, 0) }
+}
+
+@cfg(target_os: "linux")
+fn sql_thread_id() -> u64 { return builtin.lossy_to[u64](unsafe { gettid() }) }
+
+@cfg(target_os: "macos")
+fn sql_posix_errno() -> i32 { return unsafe { *__error() } }
+
+@cfg(target_os: "linux")
+fn sql_posix_errno() -> i32 { return unsafe { *__errno_location() } }
+
+@cfg(target_os: "macos")
+fn sql_open_descriptor(path: String, directory: bool) -> i32 {
+    // Darwin arm64 needs the fixed-argument entry point for the creation mode.
+    let flags: i32 = if directory { 0x1000000 | 0x100000 } else { 0x1000000 | 0x200 | 0x4 | 0x2 }
+    return unsafe { __openat(-2, path, flags, 438) }
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn sql_linux_directory_flag() -> i32 { return 0x10000 }
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn sql_linux_directory_flag() -> i32 { return 0x4000 }
+
+@cfg(target_os: "linux")
+fn sql_open_descriptor(path: String, directory: bool) -> i32 {
+    let flags: i32 = if directory { 0x80000 | sql_linux_directory_flag() } else { 0x80000 | 0x800 | 0x40 | 0x2 }
+    return unsafe { openat(-100, path, flags, 438) }
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn sql_posix_mode(info: i64) -> u32 { return builtin.to[u32](unsafe { ptr_load[u16](info + 4, 0) }) }
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn sql_posix_mode(info: i64) -> u32 { return builtin.to[u32](unsafe { ptr_load[u16](info + 8, 0) }) }
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn sql_posix_mode(info: i64) -> u32 { return unsafe { ptr_load[u32](info + 24, 0) } }
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn sql_posix_mode(info: i64) -> u32 { return unsafe { ptr_load[u32](info + 16, 0) } }
+
+fn sql_fd(descriptor: SqlDescriptor) -> i32 { return builtin.truncate[i32](descriptor.handle) }
+
+fn sql_posix_close(descriptor: SqlDescriptor) -> void { let _ = unsafe { close(sql_fd(descriptor)) } }
+
+fn sql_posix_seek(descriptor: SqlDescriptor, offset: i64, origin: i32) -> i64 {
+    while true {
+        let result = unsafe { lseek(sql_fd(descriptor), offset, origin) }
+        if result >= 0 || descriptor.errno() != 4 { return result }
+    }
+    return -1
+}
+
+fn sql_posix_transfer(descriptor: SqlDescriptor, data: i64, count: i64, writing: bool) -> i64 {
+    let length = builtin.lossy_to[usize](count)
+    while true {
+        let result = if writing { unsafe { write(sql_fd(descriptor), data, length) } }
+            else { unsafe { read(sql_fd(descriptor), data, length) } }
+        if result >= 0 || descriptor.errno() != 4 { return result }
+    }
+    return -1
+}
+
+fn sql_sync_fd(descriptor: SqlDescriptor) -> bool {
+    while true {
+        if unsafe { fsync(sql_fd(descriptor)) } == 0 { return true }
+        if descriptor.errno() != 4 { return false }
+    }
+    return false
+}
+
+@cfg(target_os: "macos")
+fn sql_posix_sync(descriptor: SqlDescriptor) -> bool {
+    if !sql_sync_fd(descriptor) { return false }
+    while true {
+        if unsafe { fcntl(sql_fd(descriptor), 51) } == 0 { return true } // F_FULLFSYNC
+        let error = descriptor.errno()
+        if error != 4 { return error == 22 || error == 25 || error == 45 }
+    }
+    return false
+}
+
+@cfg(target_os: "linux")
+fn sql_posix_sync(descriptor: SqlDescriptor) -> bool { return sql_sync_fd(descriptor) }
+
+fn sql_posix_truncate(descriptor: SqlDescriptor, size: i64) -> bool {
+    while true {
+        if unsafe { ftruncate(sql_fd(descriptor), size) } == 0 { return true }
+        if descriptor.errno() != 4 { return false }
+    }
+    return false
+}
+
+struct SqlPosix {
+    open: fn(String, bool) -> i32,
+    mode: fn(i64) -> u32,
+    errno: fn() -> i32,
+    sync: fn(SqlDescriptor) -> bool,
+}
+
+impl SqlPosix {
+    fn descriptor(self, path: String, directory: bool) -> i32 {
+        let mut fd = self.open(path, directory)
+        while fd < 0 && self.errno() == 4 { fd = self.open(path, directory) }
+        return fd
+    }
+
+    fn sync_creation(self, file: SqlFile, path: String) -> bool {
+        // Both POSIX targets use PATH_MAX of at most 4096.
+        let resolved = allocate_state(4096)
+        if resolved == 0 { return false }
+        defer free_state(resolved)
+        let absolute = unsafe { realpath(path, resolved) }
+        if absolute == "" { return false }
+        let fd = self.descriptor(path_dirname(absolute), true)
+        if fd < 0 { return false }
+        let parent = SqlDescriptor { handle: builtin.to[i64](fd), errno: self.errno }
+        defer sql_posix_close(parent)
+        return sql_sync_fd(parent) && sql_file_sync(file)
+    }
+
+    fn open_wal(self, path: String) -> Result[SqlOpenFile, SqlErr] {
+        let info = allocate_state(256)
+        if info == 0 { return Err(sql_error("out of memory")) }
+        defer free_state(info)
+        let fd = self.descriptor(path, false)
+        if fd < 0 { return Err(sql_error("cannot open WAL file")) }
+        let descriptor = SqlDescriptor { handle: builtin.to[i64](fd), errno: self.errno }
+        let mut keep = false
+        defer { if !keep { sql_posix_close(descriptor) } }
+        if unsafe { fstat(fd, info) } != 0 || (self.mode(info) & 0xf000) != 0x8000 {
+            return Err(sql_error("cannot lock WAL file"))
+        }
+        while unsafe { flock(fd, 6) } != 0 { // LOCK_EX | LOCK_NB
+            if self.errno() != 4 { return Err(sql_error("cannot lock WAL file")) }
+        }
+        let ops = SqlFileOps {
+            close: sql_posix_close, seek: sql_posix_seek, transfer: sql_posix_transfer,
+            sync: self.sync, truncate: sql_posix_truncate,
+        }
+        let file = SqlFile { descriptor: descriptor, ops: ops }
+        let size = sql_posix_seek(descriptor, 0, 2)
+        if size < 0 || (size == 0 && !self.sync_creation(file, path)) {
+            return Err(sql_error("cannot prepare WAL file"))
+        }
+        keep = true
+        return Ok(SqlOpenFile { file: file, size: size })
+    }
+}
+
+@cfg(target_os: "macos")
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
+    return SqlPosix { open: sql_open_descriptor, mode: sql_posix_mode, errno: sql_posix_errno, sync: sql_posix_sync }.open_wal(path)
+}
+
+@cfg(target_os: "linux")
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
+    return SqlPosix { open: sql_open_descriptor, mode: sql_posix_mode, errno: sql_posix_errno, sync: sql_posix_sync }.open_wal(path)
+}
+
+extern "C" fn GetCurrentThreadId() -> u32
+extern "C" fn MultiByteToWideChar(page: u32, flags: u32, input: String, length: i32,
+                                  output: i64, capacity: i32) -> i32
+extern "C" fn CreateFileW(path: i64, access: u32, share: u32, security: i64, creation: u32,
+                          flags: u32, template: i64) -> i64
+extern "C" fn GetFileType(handle: i64) -> u32
+extern "C" fn LockFile(handle: i64, offset_low: u32, offset_high: u32, length_low: u32, length_high: u32) -> i32
+extern "C" fn UnlockFile(handle: i64, offset_low: u32, offset_high: u32, length_low: u32, length_high: u32) -> i32
+extern "C" fn CloseHandle(handle: i64) -> i32
+extern "C" fn SetFilePointerEx(handle: i64, distance: i64, position: i64, origin: u32) -> i32
+extern "C" fn ReadFile(handle: i64, data: i64, count: u32, transferred: i64, overlapped: i64) -> i32
+extern "C" fn WriteFile(handle: i64, data: i64, count: u32, transferred: i64, overlapped: i64) -> i32
+extern "C" fn FlushFileBuffers(handle: i64) -> i32
+extern "C" fn SetEndOfFile(handle: i64) -> i32
+
+@cfg(target_os: "windows")
+fn sql_thread_id() -> u64 { return builtin.to[u64](unsafe { GetCurrentThreadId() }) }
+
+fn sql_no_errno() -> i32 { return 0 }
+
+fn sql_windows_close(descriptor: SqlDescriptor) -> void {
+    // Release the range before closing so an immediate reopen can lock it.
+    let _ = unsafe { UnlockFile(descriptor.handle, 0, 0, 0xffffffff, 0xffffffff) }
+    let _ = unsafe { CloseHandle(descriptor.handle) }
+}
+
+fn sql_windows_seek(descriptor: SqlDescriptor, offset: i64, origin: i32) -> i64 {
+    let position = allocate_state(8)
+    if position == 0 { return -1 }
+    defer free_state(position)
+    if unsafe { SetFilePointerEx(descriptor.handle, offset, position, builtin.lossy_to[u32](origin)) } == 0 { return -1 }
+    return unsafe { ptr_load[i64](position, 0) }
+}
+
+fn sql_windows_transfer(descriptor: SqlDescriptor, data: i64, count: i64, writing: bool) -> i64 {
+    let transferred = allocate_state(4)
+    if transferred == 0 { return -1 }
+    defer free_state(transferred)
+    let length = builtin.truncate[u32](count)
+    let ok = if writing { unsafe { WriteFile(descriptor.handle, data, length, transferred, 0) } }
+        else { unsafe { ReadFile(descriptor.handle, data, length, transferred, 0) } }
+    return if ok != 0 { builtin.to[i64](unsafe { ptr_load[u32](transferred, 0) }) } else { -1 }
+}
+
+fn sql_windows_sync(descriptor: SqlDescriptor) -> bool { return unsafe { FlushFileBuffers(descriptor.handle) } != 0 }
+
+fn sql_windows_truncate(descriptor: SqlDescriptor, size: i64) -> bool {
+    return sql_windows_seek(descriptor, size, 0) == size && unsafe { SetEndOfFile(descriptor.handle) } != 0
+}
+
+@cfg(target_os: "windows")
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
+    let length = unsafe { MultiByteToWideChar(65001, 8, path, -1, 0, 0) }
+    if length <= 0 { return Err(sql_error("invalid WAL path")) }
+    let buffer = allocate_state(builtin.to[i64](length) * 2)
+    if buffer == 0 { return Err(sql_error("out of memory")) }
+    defer free_state(buffer)
+    if unsafe { MultiByteToWideChar(65001, 8, path, -1, buffer, length) } != length {
+        return Err(sql_error("invalid WAL path"))
+    }
+    let handle = unsafe { CreateFileW(buffer, 0xc0000000, 3, 0, 4, 0x80, 0) }
+    if handle == -1 { return Err(sql_error("cannot open WAL file")) }
+    if unsafe { GetFileType(handle) } != 1 || unsafe { LockFile(handle, 0, 0, 0xffffffff, 0xffffffff) } == 0 {
+        let _ = unsafe { CloseHandle(handle) }
+        return Err(sql_error("cannot lock WAL file"))
+    }
+    let descriptor = SqlDescriptor { handle: handle, errno: sql_no_errno }
+    let mut keep = false
+    defer { if !keep { sql_windows_close(descriptor) } }
+    let size = sql_windows_seek(descriptor, 0, 2)
+    if size < 0 || (size == 0 && !sql_windows_sync(descriptor)) {
+        return Err(sql_error("cannot prepare WAL file"))
+    }
+    let ops = SqlFileOps {
+        close: sql_windows_close, seek: sql_windows_seek, transfer: sql_windows_transfer,
+        sync: sql_windows_sync, truncate: sql_windows_truncate,
+    }
+    keep = true
+    return Ok(SqlOpenFile { file: SqlFile { descriptor: descriptor, ops: ops }, size: size })
+}
+
+@cfg(target_os: "unknown")
+fn sql_thread_id() -> u64 { return 1 }
+
+@cfg(target_os: "wasip2")
+fn sql_thread_id() -> u64 { return 1 }
+
+@cfg(target_os: "unknown")
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
+    return Err(sql_error("file-backed SQL requires a native target"))
+}
+
+@cfg(target_os: "wasip2")
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
+    return Err(sql_error("file-backed SQL requires a native target"))
+}

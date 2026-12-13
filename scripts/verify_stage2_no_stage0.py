@@ -247,6 +247,8 @@ class SelfTests(unittest.TestCase):
         self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib")
         with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
             self.audit("keel_frontend.lib")
+        with self.assertRaisesRegex(AuditError, "outside the production allowlist"):
+            self.audit("keel_seed_obs_uds.lib")
 
         directory = self.build_dir / "local"
         directory.mkdir()

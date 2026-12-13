@@ -3,7 +3,8 @@
 
 package kova_stage1
 
-import build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put}
+import build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put,
+    build_publish_cache_text, build_read_cache_text}
 import build_dag.{build_digest_valid}
 import std.bytes.{ByteBuffer}
 import std.collections.{HashMap, Vec}
@@ -36,7 +37,7 @@ impl ProjectionCasKey {
 
 fn projection_hex_word(word: u64) -> String {
     let hex = fmt_hex_lower(builtin.bitcast[i64](word))
-    return byte_slice("0000000000000000", 0, 16 - hex.len) + hex
+    return byte_slice("0000000000000000", 0, 16 - hex.len()) + hex
 }
 
 fn projection_field_less(left: ProjectedFieldAccess, right: ProjectedFieldAccess) -> bool {
@@ -202,9 +203,8 @@ impl ProjectionCas {
 
     pub fn store(self, key: ProjectionCasKey, bytes: ByteBuffer) -> Result[String, String] {
         let digest = try self.store_blob(bytes)
-        self.disk.fs.mkdir_all("projection-v1") catch { return Err("cannot create projection cache index") }
         let path = "projection-v1/" + key.hex()
-        self.disk.fs.write_atomic(path, digest) catch { return Err("cannot publish projection cache record") }
+        try build_publish_cache_text(self.disk, path, digest)
         return Ok(digest)
     }
 
@@ -217,8 +217,10 @@ impl ProjectionCas {
 
     pub fn lookup(self, key: ProjectionCasKey) -> Result[Option[ProjectionArtifact], String] {
         let path = "projection-v1/" + key.hex()
-        let digest = self.disk.fs.read_to_string(path, 64) catch { return Ok(None) }
-        return self.lookup_blob(digest)
+        let digest = build_read_cache_text(self.disk, path)
+        let artifact = try self.lookup_blob(digest)
+        if artifact.is_some() { self.disk.fs.touch_cache_hit(path) }
+        return Ok(artifact)
     }
 
     pub fn lookup_blob(self, digest: String) -> Result[Option[ProjectionArtifact], String] {

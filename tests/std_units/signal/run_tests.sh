@@ -16,6 +16,9 @@ scratch="$(mktemp -d "$suite_dir/.signal-test.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" KEEL_GLOBAL_CACHE_DIR="$scratch/cache" KEEL_CACHE_DIR="$scratch/cache"
 export TMP="$scratch" TEMP="$scratch"
+# Cache GC normally runs in a detached process. All cache files here
+# belong to this invocation and are deleted by the exit trap.
+export KOVA_CACHE_GC_INTERVAL_SECONDS=disabled
 cd -- "$scratch"
 
 "${CC:-cc}" -std=c11 -c "$suite_dir/process_signals.c" -o process_signals.o

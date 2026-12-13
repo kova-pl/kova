@@ -70,8 +70,18 @@ bool keel_str_is_island(keel_str_t s);
 /* Copy non-overlapping byte spans. Zero length permits null pointers. */
 void keel_copy_bytes(void* dst, const void* src, size_t len);
 void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
+/* Copies a validated byte span and returns false on allocation failure. */
+bool keel_str_value_try_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
+typedef struct {
+    keel_str_t text;
+    int64_t status;
+} keel_str_snapshot_t;
+/* Copies a validated byte span and reports allocation failure with oom_status. */
+keel_str_snapshot_t keel_str_copy_snapshot(const uint8_t* data, size_t len, int64_t oom_status);
 void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
 void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
+int64_t keel_str_value_byte_len(const keel_str_t* s);
+int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index);
 void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
 bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);
 /* Borrow a C result for the lifetime promised by its FFI function. A null
@@ -91,13 +101,13 @@ const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b);
 /* A cold error owns a packet independent of all memory scopes. Context and
  * fields return immutable views of the same packet. Free the packet exactly
  * once through any view after the last use of every view and borrowed string.
- * Access and edits to a packet must be serialized by its owner. */
+ * Concurrent rendering and pinning require a live packet. Serialize edits and release. */
 typedef int64_t keel_cold_err_t;
 keel_cold_err_t keel_cold_err_new(const char* code, const char* msg, uint32_t site_id);
 keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context, uint32_t site_id);
 keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg, uint32_t site_id);
 /* On success, preserves each nonzero child view in order and transfers its
- * packet once. On failure the caller still owns the children. */
+ * packet once. An OUT_OF_MEMORY result releases the children instead. */
 keel_cold_err_t keel_cold_err_aggregate(const char* code, const char* msg, uint32_t site_id,
                                        const keel_cold_err_t* children, size_t count);
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
@@ -185,6 +195,8 @@ int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx);
  * data pointer are the client's responsibility. */
 uint32_t keel_typed_buf_version(int64_t handle);
 void keel_typed_buf_check_version(int64_t handle, uint32_t expected);
+/* Reject alias writes before touching elements; does not allocate or suspend. */
+void keel_typed_buf_check_unpinned(int64_t handle);
 void keel_typed_buf_iter_begin(int64_t handle);
 void keel_typed_buf_iter_end(int64_t handle);
 

@@ -1,0 +1,149 @@
+//! W-Lock (KOV-1316-ext): Lexical `@sync_lock_guard` liveness interval tracker.
+//! Automatically enforces local `@no_suspend` across every lexical interval where a
+//! synchronous lock guard (`@sync_lock_guard`) remains live, accurately retiring the
+//! guard on lexical block exit or explicit early release (`unlock` / `release` / move-drop)
+//! so subsequent suspending calls in the same function are never falsely rejected.
+
+package kova_stage1
+
+import std.collections.{Vec}
+import std.text.{contains}
+
+pub struct SyncLockGuardBinding {
+    pub var_name: String,
+    pub guard_type_name: String,
+    pub acquire_pos: i64,
+    pub block_depth: i64,
+    pub released_early: bool,
+}
+
+pub struct SyncLockSuspendViolation {
+    pub code: String,
+    pub guard_var: String,
+    pub guard_type: String,
+    pub acquire_pos: i64,
+    pub call_pos: i64,
+    pub suspend_chain: String,
+}
+
+pub struct SyncLockGuardScopeTracker {
+    pub current_depth: i64,
+    pub bindings: Vec[SyncLockGuardBinding],
+    pub violations: Vec[SyncLockSuspendViolation],
+}
+
+pub fn lock_guard_tracker_new() -> SyncLockGuardScopeTracker {
+    return SyncLockGuardScopeTracker {
+        current_depth: 0,
+        bindings: Vec[SyncLockGuardBinding].new(),
+        violations: Vec[SyncLockSuspendViolation].new(),
+    }
+}
+
+pub fn lock_guard_enter_block(mut tracker: SyncLockGuardScopeTracker) -> SyncLockGuardScopeTracker {
+    tracker.current_depth += 1
+    return tracker
+}
+
+pub fn lock_guard_exit_block(mut tracker: SyncLockGuardScopeTracker) -> SyncLockGuardScopeTracker {
+    let mut kept = Vec[SyncLockGuardBinding].new()
+    let mut i: i64 = 0
+    while i < tracker.bindings.len() {
+        let b = tracker.bindings.index_get(i)
+        if b.block_depth < tracker.current_depth && !b.released_early {
+            kept.push(b)
+        }
+        i += 1
+    }
+    let old = tracker.bindings
+    old.destroy()
+    tracker.bindings = kept
+    if tracker.current_depth > 0 {
+        tracker.current_depth -= 1
+    }
+    return tracker
+}
+
+pub fn lock_guard_acquire(mut tracker: SyncLockGuardScopeTracker,
+                          var_name: String, guard_type_name: String, acquire_pos: i64) -> SyncLockGuardScopeTracker {
+    tracker.bindings.push(SyncLockGuardBinding {
+        var_name: var_name,
+        guard_type_name: guard_type_name,
+        acquire_pos: acquire_pos,
+        block_depth: tracker.current_depth,
+        released_early: false,
+    })
+    return tracker
+}
+
+pub fn lock_guard_explicit_release(mut tracker: SyncLockGuardScopeTracker, var_name: String) -> SyncLockGuardScopeTracker {
+    let mut updated = Vec[SyncLockGuardBinding].new()
+    let mut i: i64 = 0
+    while i < tracker.bindings.len() {
+        let b = tracker.bindings.index_get(i)
+        if b.var_name == var_name && !b.released_early {
+            updated.push(SyncLockGuardBinding {
+                var_name: b.var_name,
+                guard_type_name: b.guard_type_name,
+                acquire_pos: b.acquire_pos,
+                block_depth: b.block_depth,
+                released_early: true,
+            })
+        } else {
+            updated.push(b)
+        }
+        i += 1
+    }
+    let old = tracker.bindings
+    old.destroy()
+    tracker.bindings = updated
+    return tracker
+}
+
+pub fn lock_guard_has_live_guard(tracker: SyncLockGuardScopeTracker) -> bool {
+    let mut i: i64 = 0
+    while i < tracker.bindings.len() {
+        let b = tracker.bindings.index_get(i)
+        if !b.released_early && b.block_depth <= tracker.current_depth {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn lock_guard_check_call(mut tracker: SyncLockGuardScopeTracker,
+                             call_pos: i64, callee_may_suspend: bool,
+                             callee_unknown_effect: bool,
+                             suspend_call_chain: String) -> SyncLockGuardScopeTracker {
+    if !callee_may_suspend && !callee_unknown_effect {
+        return tracker
+    }
+    let mut i = tracker.bindings.len()
+    while i > 0 {
+        i -= 1
+        let b = tracker.bindings.index_get(i)
+        if !b.released_early && b.block_depth <= tracker.current_depth {
+            let reason = if callee_unknown_effect && !callee_may_suspend {
+                suspend_call_chain + " [Unknown != No]"
+            } else {
+                suspend_call_chain
+            }
+            tracker.violations.push(SyncLockSuspendViolation {
+                code: "E0975",
+                guard_var: b.var_name,
+                guard_type: b.guard_type_name,
+                acquire_pos: b.acquire_pos,
+                call_pos: call_pos,
+                suspend_chain: reason,
+            })
+            break
+        }
+    }
+    return tracker
+}
+
+pub fn format_lock_guard_violation_d3(v: SyncLockSuspendViolation) -> String {
+    return v.code + ": cannot invoke potentially suspending call while `@sync_lock_guard` `" +
+        v.guard_var + "` (" + v.guard_type + ") is live; suspend chain: " + v.suspend_chain
+}

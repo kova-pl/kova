@@ -5,12 +5,10 @@ package std.sync
 import locks
 
 import std.collections.{HashMap, Vec}
-import std.internal.rt.{keel_sync_mutex_lock}
 
-extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
-extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
-extern "c" fn keel_comutex_try_lock(mutex: i64) -> bool
-extern "c" fn keel_coro_yield() -> void
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "C" fn keel_coro_yield() -> void
 
 pub struct WatchUpdate[T] {
     pub value: T,
@@ -26,13 +24,16 @@ pub struct Watch[T] {
 }
 
 impl[T] Watch[T] {
-    pub fn create(initial: T) -> Watch[T] {
+    pub fn new(initial: T) -> Watch[T] {
         return Watch[T] {
             gate: CoMutex.create(),
             value_cell: sync_cell_create[T](initial),
             version_cell: sync_i64_cell_create(0),
         }
     }
+
+    @doc(hidden)
+    pub fn create(initial: T) -> Watch[T] { return Watch[T].new(initial) }
 
     pub fn send(self, value: T) -> i64 {
         self.gate.lock()
@@ -109,7 +110,7 @@ pub struct SingleFlight[V] {
 }
 
 impl[V] SingleFlight[V] {
-    pub fn create() -> SingleFlight[V] {
+    pub fn new() -> SingleFlight[V] {
         return SingleFlight[V] {
             gate: CoMutex.create(),
             entries: Vec[i64].create(),
@@ -119,6 +120,9 @@ impl[V] SingleFlight[V] {
             calls: HashMap[String, i64].create(),
         }
     }
+
+    @doc(hidden)
+    pub fn create() -> SingleFlight[V] { return SingleFlight[V].new() }
 
     fn entry_index(self, base: i64, offset: i64) -> i64 {
         return base * flight_words_per_entry() + offset
@@ -209,15 +213,14 @@ impl[V] SingleFlight[V] {
     }
 
     fn lock_for_cleanup(self) -> void {
-        let handle = self.gate.handle.raw()
         let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
-        let status = unsafe { keel_sync_mutex_lock(handle) }
+        let locked = self.gate.lock_status()
         unsafe { keel_cancel_shield_leave(previous) }
-        if status == 1 { return }
+        if locked { return }
 
         // An enclosing shield deadline can still expire. Registered callers
         // must finish updating their entry even if a blocking lock fails.
-        while !unsafe { keel_comutex_try_lock(handle) } {
+        while !self.gate.try_lock() {
             unsafe { keel_coro_yield() }
         }
     }

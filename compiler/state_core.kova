@@ -1,11 +1,17 @@
 package kova_stage1
 
+import diag_perf_serial
+
 import opt.generic_gec.{GenericExactEntry}
 import host_frontend_cache
 import runtime_abi
 import hir_modal
 import snapshot_forms
-import std.collections.{Vec}
+import kir_lines
+import kpir_reads
+import host_test_runner.{TestTodoCase}
+import std.collections.{HashMap, Vec}
+import std.mem.{ArenaMgr}
 import rt_pkg_policy.{is_rt_package_name}
 
 // Expression parsers use -1 after a diagnostic. Type lookup also still
@@ -20,6 +26,13 @@ struct StateCell {
     storage: i64,
 }
 
+struct CguEmissionScope {
+    symbol: String,
+    path: String,
+    package_name: String,
+    next_closure: i64 = 0,
+}
+
 struct SuspendEdge {
     caller: i64,
     callee: i64,
@@ -29,6 +42,43 @@ struct LegacySuspendSite {
     pos: i64,
     callee: i64,
     name: String,
+}
+
+struct ThreadLocalDecl {
+    pos: i64,
+    ty: i64,
+    first: i64,
+    end: i64,
+    mutable: bool,
+    destructor: String,
+    pointer: i64 = -1,
+    dtor_id: i64 = -1,
+}
+
+struct BodyEffectEdge {
+    target: i64,
+    mask: i64,
+    pos: i64,
+    name: String,
+}
+
+struct BodyEffectNode {
+    flags: i64,
+    pos: i64,
+    name: String,
+    edges: Vec[BodyEffectEdge],
+    mask: i64,
+    cleanup_edges: Option[i64] = None,
+    pure_closure: bool = false,
+    trait_no_io: bool = false,
+    generic_definition: bool = false,
+}
+
+struct BodyEffectCheck {
+    edge: BodyEffectEdge,
+    required: i64,
+    template: bool,
+    callback: bool,
 }
 
 struct AnalysisSite {
@@ -47,18 +97,44 @@ struct LazyImport {
     item: String,
 }
 
-struct ContextSlot {
-    id: i64,
-    fingerprint: String,
-    canonical: String,
+struct PackageImport {
+    module: i64,
+    position: i64,
+    end: i64,
+    owner: String,
+    path: String,
+    binding: String,
+    item: String,
+    compat_module: i64 = -1,
+    distribution: bool = false,
 }
 
 struct CompilerState {
+    trace_memory: bool = false,
+    std_sdk: Option[HpbStdSdk] = None,
+    std_sdk_entries: Option[Vec[HpbStdSdkEntry]] = None,
+    serial_perf: Option[SerialPerf],
+    frontend: Option[HfcScope] = None,
+    check_diagnostics: Option[Vec[bool]] = None,
+    test_todos: Vec[TestTodoCase],
+    effect_nodes: Vec[BodyEffectNode],
+    effect_checks: Vec[BodyEffectCheck],
+    effect_scope: StateCell,
+    fn_effect_nodes: i64,
+    var_effect_nodes: i64,
+    callable_effect_index: i64,
+    bundled_effect_modules: i64,
+    distribution_source_modules: i64,
+    internal_source_modules: i64,
     // A singleton also records a completed read of an empty stdin stream.
     stdin_source: i64,
     tok_kinds: i64,
     lazy_import_positions: i64,
     lazy_imports: Vec[LazyImport],
+    package_imports: Vec[PackageImport],
+    tidy_call_sites: StateCell,
+    package_import_index: i64,
+    qualified_packages: i64,
     explicit_import_indexes: i64,
     explicit_import_names: i64,
     modal_packages: i64,
@@ -83,8 +159,6 @@ struct CompilerState {
     island_values: i64,
     island_origins: i64,
     var_island_origins: i64,
-    evacuated_from: StateCell,
-    var_evacuation: i64,
     projection_place: StateCell,
     projection_view: StateCell,
     receiver_loans: StateCell,
@@ -107,12 +181,19 @@ struct CompilerState {
     syntax_dump: StateCell,
     snapshot_files: i64,
     source_files: i64,
+    kir_source_paths: HashMap[String, String],
     analysis_site_index: StateCell,
+    analysis_aspect_inners: i64,
     analysis_sites: Vec[AnalysisSite],
+    perf_lint_sites: StateCell,
+    perf_lint_condition: StateCell,
     emit_kir_locs: StateCell,
     emit_cgu_sources: bool,
+    cgu_emission_scopes: Vec[CguEmissionScope],
     kir_stmt_pos: StateCell,
+    kir_inline_location_files: i64 = 0,
     snapshot_file_records: i64,
+    snapshot_record_by_path: i64,
     snapshot_impls: i64,
     snapshot_references: i64,
     snapshot_reference_strings: i64,
@@ -122,6 +203,14 @@ struct CompilerState {
     snapshot_locals: i64,
     snapshot_local_strings: i64,
     snapshot_local_seen: i64,
+    lint_package_unit: bool = false,
+    lint_entry: String = "",
+    lint_allocations: Vec[LintAllocation],
+    hir_lint_findings: Option[Vec[DriverToolDiagnostic]] = None,
+    lint_blocking_calls: Vec[LintBlockingCall],
+    lint_fallbacks: Vec[LintFallback],
+    unreachable_sites: i64,
+    lossy_conversion_sites: i64,
     must_use_sites: i64,
     deprecated_sites: i64,
     deprecated_names: i64,
@@ -133,23 +222,49 @@ struct CompilerState {
     snapshot_body_complete: StateCell,
     emit_lints: StateCell,
     bare_anyerror_sites: i64,
+    bind_sites: i64,
+    bind_locals: Vec[String],
+    expect_entries: i64,
+    expect_rules: i64,
+    expect_fulfilled: i64,
     diagnostic_strings: i64,
     diagnostic_spans: i64,
+    diagnostic_traces: HashMap[i64, String],
 
     annotations: i64,
     schema_applications: i64,
     checked_applications: StateCell,
+    thread_locals: HashMap[String, ThreadLocalDecl],
+    thread_local_order: Vec[String],
+    thread_local_pins: HashMap[i64, i64],
     comptime_constants: i64,
+    comptime_constant_index: i64,
     comptime_signatures: i64,
+    comptime_function_sources: i64,
+    comptime_declaration_stack: i64,
+    comptime_declaration_depth: StateCell,
+    comptime_aggregate_ends: i64,
     comptime_nodes: i64,
-    comptime_bytes: StateCell,
+    comptime_frames: Vec[ComptimeFrame],
+    comptime_texts: Vec[String],
+    comptime_text_bytes: StateCell,
+    comptime_composite_slots: StateCell,
+    comptime_storage_bytes: StateCell,
+    comptime_exhausted: StateCell,
     pending_struct_defaults: i64,
     struct_defaults_sealed: StateCell,
     policy_scope: StateCell,
+    lint_policy_ranges: i64,
+    lint_token_ranges: i64 = 0,
+    has_warning_policies: StateCell,
     export_symbols: i64,
     annotation_name_pass: StateCell,
     target_config: i64,
     diagnostic_context: StateCell,
+    contract_context: StateCell,
+    contract_result_binding: StateCell,
+    contract_declaration_arena: Option[ArenaMgr] = None,
+    checked_contracts: HashMap[i64, String],
     diagnostic_origin: StateCell,
     suppress_diagnostics: StateCell,
     pattern_runtime: i64,
@@ -189,17 +304,19 @@ struct CompilerState {
     var_kir_names: i64,
     var_type_parameters: i64,
     var_positions: i64,
-    var_using_records: i64,
     var_cleanup_places: i64,
     cleanup_addressing: StateCell,
     cleanup_runtime: StateCell,
     cold_error_guards: StateCell,
     island_pin_cleanup: StateCell,
     error_cleanup_used: StateCell,
+    err_site_recording: StateCell,
+    err_site_used: StateCell,
     unwind_defers: StateCell,
     var_depths: i64,
     var_managers: i64,
     var_arena_depths: i64,
+    var_bytes_evidence: i64,
 
     aggregate_index: i64,
     trait_index: i64,
@@ -214,6 +331,7 @@ struct CompilerState {
     type_reach_marks: i64,
     type_reach_generation: StateCell,
     aggregate_templates: i64,
+    generic_derive_cursor: StateCell,
     type_aliases: i64,
     fn_template_names: i64,
     fn_templates: i64,
@@ -222,15 +340,11 @@ struct CompilerState {
     pending_trait_bounds: i64,
     numeric_nodes: i64,
     equality_types: i64,
-    context_keys: i64,
-    imported_keys: i64,
     imported_impls: i64,
     metadata_type_names: i64,
-    context_key_types: i64,
-    context_slots: Vec[ContextSlot],
-    context_dispatch_types: i64,
     closure_structs: i64,
     closure_functions: i64,
+    closure_function_positions: HashMap[i64, i64],
     suspend_edges: Vec[SuspendEdge],
     suspend_roots: i64,
     suspend_sites: Vec[LegacySuspendSite],
@@ -250,6 +364,11 @@ struct CompilerState {
     current_fn_flags: StateCell,
     current_fn_id: StateCell,
     bmeta_contracts: StateCell,
+    collect_bmeta_cleanup: bool = false,
+    bmeta_dependencies: StateCell,
+    bmeta_invariant_types: i64,
+    bmeta_alias_index: i64,
+    bmeta_alias_identities: i64,
     bmeta_contract_hashes: i64,
     frontend_sources: i64,
     frontend_runtime_bodies: i64,
@@ -257,8 +376,19 @@ struct CompilerState {
     ambient_manager_depth: StateCell,
     placed_refs: StateCell,
     placement_depths: StateCell,
+    placement_origins: StateCell,
+    bytes_temporary_evidence: i64,
+    bytes_return_evidence: i64,
+    pending_arena_escapes: i64,
+    max_copy_budget: StateCell,
 
     kir_buf: StateCell,
+    kir_check_lines: Option[Vec[String]] = None,
+    omit_frontend_body_kir: bool = false,
+    hir_frontend_bodies: Option[Vec[HirFrontendBody]] = None,
+    hir_frontend_capture: Option[HirFrontendCapture] = None,
+    kpir_read_capture: Option[KpirReadCapture] = None,
+    kpir_read_function: String = "",
     next_temporary: StateCell,
     inline_mode: StateCell,
     active_type_params: StateCell,
@@ -269,6 +399,7 @@ struct CompilerState {
     suspend_scope: StateCell,
     closure_captures: StateCell,
     closure_base: StateCell,
+    closure_sends: StateCell,
     closure_return_ty: StateCell,
     next_closure: StateCell,
     aggregate_specialization_depth: StateCell,
@@ -335,6 +466,12 @@ fn sym_index_new() -> i64 {
     let _patterns: i64 = ivec_push(index, 0)
     sym_index_fill(index, 16)
     return index
+}
+
+fn copy_number_row(row: i64) -> i64 {
+    let copy = ivec_new()
+    for i in 0..ivec_len(row) { let _item = ivec_push(copy, ivec_get(row, i)) }
+    return copy
 }
 
 fn sym_index_rehash(index: i64, capacity: i64) {
@@ -520,12 +657,25 @@ fn pair_index_find(index: i64, first: i64, second: i64) -> i64 {
 }
 
 fn st_new(running_tests: bool) -> CompilerState {
+    return st_new_with_todos(running_tests, None)
+}
+
+fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> CompilerState {
     let mode = unsafe { keel_env_get("KEEL_KIR_LOCS") }
-    let kir_locs = if mode == "1" { 1 } else { 0 }
+    let kir_locs = if mode == "1" || mode == "3" { 1 } else { 0 }
     return CompilerState {
+        serial_perf: None,
+        lint_blocking_calls: Vec[LintBlockingCall].new(),
+        lint_fallbacks: Vec[LintFallback].new(),
+        lint_allocations: Vec[LintAllocation].new(),
+        test_todos: todos ?? { Vec[TestTodoCase].new() },
         tok_kinds: ivec_new(),
         lazy_import_positions: ivec_new(),
         lazy_imports: Vec[LazyImport].new(),
+        package_imports: Vec[PackageImport].new(),
+        tidy_call_sites: new_state_cell(0),
+        package_import_index: sym_index_new(),
+        qualified_packages: sym_index_new(),
         explicit_import_indexes: ivec_new(),
         explicit_import_names: svec_new(),
         modal_packages: ivec_new(),
@@ -550,8 +700,6 @@ fn st_new(running_tests: bool) -> CompilerState {
         island_values: svec_new(),
         island_origins: ivec_new(),
         var_island_origins: ivec_new(),
-        evacuated_from: new_state_cell(0),
-        var_evacuation: ivec_new(),
         projection_place: new_state_cell(0),
         projection_view: new_state_cell(HIR_REF_NONE),
         receiver_loans: new_state_cell(0),
@@ -574,12 +722,18 @@ fn st_new(running_tests: bool) -> CompilerState {
         syntax_dump: new_state_cell(0),
         snapshot_files: svec_new(),
         source_files: svec_new(),
+        kir_source_paths: HashMap[String, String].new(),
         analysis_site_index: new_state_cell(0),
+        analysis_aspect_inners: ivec_new(),
+        perf_lint_sites: new_state_cell(0),
+        perf_lint_condition: new_state_cell(-1),
         analysis_sites: Vec[AnalysisSite].new(),
         emit_kir_locs: new_state_cell(kir_locs),
-        emit_cgu_sources: mode == "2",
+        emit_cgu_sources: mode == "2" || mode == "3",
+        cgu_emission_scopes: Vec[CguEmissionScope].new(),
         kir_stmt_pos: new_state_cell(-1),
         snapshot_file_records: ivec_new(),
+        snapshot_record_by_path: sym_index_new(),
         snapshot_impls: ivec_new(),
         snapshot_references: ivec_new(),
         snapshot_reference_strings: svec_new(),
@@ -589,6 +743,8 @@ fn st_new(running_tests: bool) -> CompilerState {
         snapshot_locals: ivec_new(),
         snapshot_local_strings: svec_new(),
         snapshot_local_seen: pair_index_new(),
+        unreachable_sites: ivec_new(),
+        lossy_conversion_sites: ivec_new(),
         must_use_sites: ivec_new(),
         deprecated_sites: ivec_new(),
         deprecated_names: svec_new(),
@@ -600,22 +756,46 @@ fn st_new(running_tests: bool) -> CompilerState {
         snapshot_body_complete: new_state_cell(0),
         emit_lints: new_state_cell(1),
         bare_anyerror_sites: ivec_new(),
+        bind_sites: svec_new(),
+        bind_locals: Vec[String].new(),
+        expect_entries: ivec_new(),
+        expect_rules: svec_new(),
+        expect_fulfilled: ivec_new(),
         diagnostic_strings: svec_new(),
         diagnostic_spans: ivec_new(),
+        diagnostic_traces: HashMap[i64, String].new(),
         annotations: ivec_new(),
         schema_applications: ivec_new(),
         checked_applications: new_state_cell(0),
+        thread_locals: HashMap[String, ThreadLocalDecl].new(),
+        thread_local_order: Vec[String].new(),
+        thread_local_pins: HashMap[i64, i64].new(),
         comptime_constants: ivec_new(),
+        comptime_constant_index: sym_index_new(),
         comptime_signatures: ivec_new(),
+        comptime_function_sources: sym_index_new(),
+        comptime_declaration_stack: ivec_new(),
+        comptime_declaration_depth: new_state_cell(0),
+        comptime_aggregate_ends: sym_index_new(),
         comptime_nodes: ivec_new(),
-        comptime_bytes: new_state_cell(0),
+        comptime_frames: Vec[ComptimeFrame].new(),
+        comptime_texts: Vec[String].new(),
+        comptime_text_bytes: new_state_cell(0),
+        comptime_composite_slots: new_state_cell(0),
+        comptime_storage_bytes: new_state_cell(0),
+        comptime_exhausted: new_state_cell(1),
         pending_struct_defaults: ivec_new(),
         struct_defaults_sealed: new_state_cell(0),
         policy_scope: new_state_cell(0),
+        lint_policy_ranges: ivec_new(),
+        has_warning_policies: new_state_cell(0),
         export_symbols: svec_new(),
         annotation_name_pass: new_state_cell(0),
         target_config: svec_new(),
         diagnostic_context: new_state_cell(0),
+        contract_context: new_state_cell(0),
+        contract_result_binding: new_state_cell(-1),
+        checked_contracts: HashMap[i64, String].create(),
         diagnostic_origin: new_state_cell(-1),
         suppress_diagnostics: new_state_cell(0),
         pattern_runtime: svec_new(),
@@ -654,17 +834,19 @@ fn st_new(running_tests: bool) -> CompilerState {
         var_kir_names: svec_new(),
         var_type_parameters: ivec_new(),
         var_positions: ivec_new(),
-        var_using_records: svec_new(),
         var_cleanup_places: svec_new(),
         cleanup_addressing: new_state_cell(0),
         cleanup_runtime: new_state_cell(0),
         cold_error_guards: new_state_cell(0),
         island_pin_cleanup: new_state_cell(0),
         error_cleanup_used: new_state_cell(0),
+        err_site_recording: new_state_cell(0),
+        err_site_used: new_state_cell(0),
         unwind_defers: new_state_cell(0),
         var_depths: ivec_new(),
         var_managers: ivec_new(),
         var_arena_depths: ivec_new(),
+        var_bytes_evidence: ivec_new(),
         aggregate_index: sym_index_new(),
         trait_index: sym_index_new(),
         trait_shadow_names: svec_new(),
@@ -678,6 +860,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         type_reach_marks: ivec_new(),
         type_reach_generation: new_state_cell(0),
         aggregate_templates: ivec_new(),
+        generic_derive_cursor: new_state_cell(0),
         type_aliases: ivec_new(),
         fn_template_names: svec_new(),
         fn_templates: ivec_new(),
@@ -686,15 +869,11 @@ fn st_new(running_tests: bool) -> CompilerState {
         pending_trait_bounds: ivec_new(),
         numeric_nodes: ivec_new(),
         equality_types: ivec_new(),
-        context_keys: ivec_new(),
-        imported_keys: ivec_new(),
         imported_impls: ivec_new(),
         metadata_type_names: svec_new(),
-        context_key_types: ivec_new(),
-        context_slots: Vec[ContextSlot].new(),
-        context_dispatch_types: ivec_new(),
         closure_structs: svec_new(),
         closure_functions: svec_new(),
+        closure_function_positions: HashMap[i64, i64].new(),
         suspend_edges: Vec[SuspendEdge].new(),
         suspend_roots: ivec_new(),
         suspend_sites: Vec[LegacySuspendSite].new(),
@@ -710,9 +889,22 @@ fn st_new(running_tests: bool) -> CompilerState {
         move_flow: new_state_cell(0),
         scope_depth: new_state_cell(0),
         parameter_count: new_state_cell(0),
+        effect_nodes: Vec[BodyEffectNode].new(),
+        effect_checks: Vec[BodyEffectCheck].new(),
+        effect_scope: new_state_cell(0),
+        fn_effect_nodes: ivec_new(),
+        var_effect_nodes: ivec_new(),
+        callable_effect_index: sym_index_new(),
+        bundled_effect_modules: ivec_new(),
+        distribution_source_modules: ivec_new(),
+        internal_source_modules: ivec_new(),
         current_fn_flags: new_state_cell(0),
         current_fn_id: new_state_cell(-1),
         bmeta_contracts: new_state_cell(0),
+        bmeta_dependencies: new_state_cell(0),
+        bmeta_invariant_types: sym_index_new(),
+        bmeta_alias_index: sym_index_new(),
+        bmeta_alias_identities: svec_new(),
         bmeta_contract_hashes: svec_new(),
         frontend_sources: svec_new(),
         frontend_runtime_bodies: ivec_new(),
@@ -720,6 +912,11 @@ fn st_new(running_tests: bool) -> CompilerState {
         ambient_manager_depth: new_state_cell(0),
         placed_refs: new_state_cell(0),
         placement_depths: new_state_cell(0),
+        placement_origins: new_state_cell(0),
+        bytes_temporary_evidence: sym_index_new(),
+        bytes_return_evidence: ivec_new(),
+        pending_arena_escapes: ivec_new(),
+        max_copy_budget: new_state_cell(-1),
         kir_buf: new_state_cell(buf_new()),
         next_temporary: new_state_cell(0),
         inline_mode: new_state_cell(0),
@@ -731,6 +928,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         suspend_scope: new_state_cell(-1),
         closure_captures: new_state_cell(0),
         closure_base: new_state_cell(0),
+        closure_sends: new_state_cell(0),
         closure_return_ty: new_state_cell(0),
         next_closure: new_state_cell(0),
         aggregate_specialization_depth: new_state_cell(0),
@@ -743,8 +941,13 @@ fn st_new(running_tests: bool) -> CompilerState {
 
 fn emit_line(st: CompilerState, s: String) {
     record_snapshot_body_chunk(st, s)
-    buf_push_str(read_state_cell(st.kir_buf), s)
-    buf_push_byte(read_state_cell(st.kir_buf), 10)
+    let buffer = read_state_cell(st.kir_buf)
+    if buffer == 0 {
+        if let Some(lines) = st.kir_check_lines { kir_append_lines(lines, s, true) }
+    } else {
+        buf_push_str(buffer, s)
+        buf_push_byte(buffer, 10)
+    }
 }
 
 fn inline_statements(st: CompilerState) -> bool {
@@ -753,6 +956,7 @@ fn inline_statements(st: CompilerState) -> bool {
 
 fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
     if inline_statements(st) {
+        if st.kir_inline_location_files != 0 { emit_kir_location(st, read_state_cell(st.kir_stmt_pos)) }
         buf_push_str(read_state_cell(st.kir_buf), " (" + form + args + ")")
     } else {
         emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
@@ -762,6 +966,9 @@ fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
 
 fn emit_control(st: CompilerState, directive: String, inline_form: String) {
     if inline_statements(st) {
+        if st.kir_inline_location_files != 0 && str_starts_with(inline_form, " (") {
+            emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
+        }
         buf_push_str(read_state_cell(st.kir_buf), inline_form)
     } else {
         emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
@@ -805,10 +1012,21 @@ fn emit_kir_location(st: CompilerState, pos: i64) {
 }
 
 fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
-    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || inline_statements(st) { return }
-    let file: String = svec_get(st.tok_files, pos)
+    let inline = inline_statements(st)
+    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || (inline && st.kir_inline_location_files == 0) { return }
+    let display = svec_get(st.tok_files, pos)
+    let file = st.kir_source_paths.get(display) ?? display
     let known: i64 = svec_len(st.source_files)
     let id: i64 = kir_source_file_id(st, file)
+    if inline {
+        if id == known {
+            buf_push_str(st.kir_inline_location_files, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
+            buf_push_byte(st.kir_inline_location_files, 10)
+        }
+        buf_push_str(read_state_cell(st.kir_buf), " (@loc " + i64_text(id) + " " +
+            i64_text(token_line(st, pos)) + " " + i64_text(ivec_get(st.tok_cols, pos)) + ")")
+        return
+    }
     if id == known {
         emit_line(st, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
     }
@@ -871,14 +1089,8 @@ fn token_package(st: CompilerState, pos: i64) -> i64 {
 }
 
 fn snapshot_file_record(st: CompilerState, file: String) -> i64 {
-    let mut i: i64 = 0
-    while i < svec_len(st.snapshot_files) {
-        if str_eq(svec_get(st.snapshot_files, i), file) {
-            return ivec_get(st.snapshot_file_records, i)
-        }
-        i += 1
-    }
-    return 0
+    let record = sym_index_find(st.snapshot_record_by_path, file)
+    return if record == -1 { 0 } else { record }
 }
 
 fn token_offset(st: CompilerState, pos: i64) -> i64 {
@@ -901,7 +1113,14 @@ fn modal_package(st: CompilerState, pos: i64) -> bool {
 }
 
 fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
-    return left == right || str_eq(svec_get(st.module_packages, left), svec_get(st.module_packages, right))
+    if left == right { return true }
+    let name = svec_get(st.module_packages, left)
+    if !str_eq(name, svec_get(st.module_packages, right)) { return false }
+    if str_starts_with(name, "std.") || str_starts_with(name, "core.") {
+        // A matching package declaration cannot confer distribution privileges.
+        return ivec_get(st.internal_source_modules, left) == ivec_get(st.internal_source_modules, right)
+    }
+    return true
 }
 
 // Declaration flags share one representation across the parser and metadata.
@@ -921,6 +1140,10 @@ fn add_decl_flag(flags: i64, flag: i64) -> i64 {
 const DECL_EFFECTS_OF: i64 = 8192
 
 const DECL_CACHE_INVARIANT: i64 = 16384
+const DECL_ANY_BIT_PATTERN: i64 = 32768
+const DECL_SYNC_LOCK_GUARD: i64 = 262144
+const DECL_IO: i64 = 524288
+const DECL_INTERNAL: i64 = 1048576
 
 // Legacy metadata stores only unconditional effects. Source declarations
 // retain the dependent contract and its original guarantees.
@@ -950,7 +1173,30 @@ fn effect_superset(source: i64, destination: i64) -> bool {
         (!has_decl_flag(destination, 4) || has_decl_flag(source, 4))
 }
 
+fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String) {
+    let mut i: i64 = read_state_cell(st.var_count) - 1
+    while i >= 0 {
+        let ty: i64 = ivec_get(st.var_types, i)
+        if ty >= 19 {
+            let slot: i64 = ty - 19
+            if slot < ivec_len(st.aggregates) {
+                let entry: i64 = ivec_get(st.aggregates, slot)
+                if entry != 0 && has_decl_flag(ivec_get(entry, 7), DECL_SYNC_LOCK_GUARD) {
+                    let binding: i64 = ivec_get(st.var_positions, i)
+                    flow_check_sync_guard(st, binding, pos, callee_name)
+                }
+            }
+        }
+        i -= 1
+    }
+}
+
 fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
+    note_body_effect(st, pos, name, 7 & ~callee)
+    validate_call_effects(st, pos, name, callee)
+}
+
+fn validate_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
     if read_state_cell(st.guard_depth) > 0 && !has_decl_flag(callee, 1) {
         report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
     }
@@ -959,18 +1205,47 @@ fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
         report_error_at(st, pos, "E0834", "template hole violates the enclosing function effects")
         return
     }
+    // KOV-1316: `Unknown != No` — unmodeled FFI or unbounded dynamic dispatch lacks negative effect bits
+    // and is strictly rejected; `@no_alloc` also forbids Arena Bump (budgeted arenas belong to MemManager).
+    if !has_decl_flag(callee, 1) {
+        check_live_sync_lock_guards(st, pos, name)
+    }
     if has_decl_flag(caller, 1) && !has_decl_flag(callee, 1) {
-        report_error_at(st, pos, "E0220", "`@no_suspend` function cannot call `" + name + "` without `@no_suspend`")
+        let id = read_state_cell(st.current_fn_id)
+        if st.thread_local_pins.get(id).is_some() {
+            report_error_at(st, pos, "E0924", "thread-local address cannot cross a call to `" + name + "` that may suspend")
+        } else if id >= 0 && function_annotation(st, id, "no_sanitize") != 0 {
+            report_error_at(st, pos, "E0922", "`@no_sanitize` function cannot call `" + name + "` without `@no_suspend`")
+        } else if tls_is_destructor(st, id) {
+            report_error_at(st, pos, "E0929", "thread-local destructor cannot call `" + name + "` that may suspend")
+        } else {
+            report_error_at(st, pos, "E0220", "`@no_suspend` function cannot call `" + name + "` without `@no_suspend` (Unknown != No)")
+        }
     }
     if has_decl_flag(caller, 2) && !has_decl_flag(callee, 2) {
-        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" + name + "` without `@no_alloc`")
+        // parse_defer_stmt checks its detached body with the enclosing effects.
+        let edge = if read_state_cell(st.return_ty) == -2 { " during deferred cleanup" } else { "" }
+        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" + name + "`" + edge +
+            " without `@no_alloc` (Unknown != No; Arena Bump forbidden)")
     }
     if has_decl_flag(caller, 4) && !has_decl_flag(callee, 4) {
         report_error_at(st, pos, "E0209", "`@pure` function cannot call `" + name + "` without `@pure`")
     }
 }
 
+fn is_bind_local_kir(st: CompilerState, expr: String) -> bool {
+    let mut i: i64 = 0
+    while i < st.bind_locals.len() {
+        if str_eq(st.bind_locals.index_get(i), expr) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
+    note_body_effect(st, pos, operation, 2)
     let flags = read_state_cell(st.current_fn_flags)
     let no_alloc = has_decl_flag(flags, 64)
     let runtime_no_suspend = has_decl_flag(flags, 128) && pos >= 0 &&
@@ -983,8 +1258,47 @@ fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
     }
 }
 
+fn internal_module_name(name: String) -> bool {
+    return name == "std.internal" || str_starts_with(name, "std.internal.") ||
+        name == "std.contracts" || str_starts_with(name, "std.contracts.") ||
+        name == "core" || str_starts_with(name, "core.")
+}
+
+fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner: String) -> bool {
+    if ivec_get(st.internal_source_modules, token_package(st, declaration)) == 0 { return false }
+    let name = token_text(st, declaration)
+    for binding in st.package_imports {
+        if binding.module != module || binding.compat_module < 0 || binding.owner != owner { continue }
+        if binding.item != "" && binding.item != name && !str_starts_with(binding.item, name + ".") { continue }
+        // The runtime atomic leaf now owns its implementation and exports.
+        if binding.path == "rt.atomic" && binding.compat_module == token_package(st, declaration) {
+            return true
+        }
+        for exported in st.package_imports {
+            if exported.module == binding.compat_module && exported.owner == owner && exported.item == name {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn check_internal_access(st: CompilerState, pos: i64, declaration: i64, flags: i64) -> bool {
+    if declaration < 0 || ivec_get(st.internal_source_modules, token_package(st, pos)) != 0 {
+        return true
+    }
+    let owner = package_name(st, declaration)
+    if !has_decl_flag(flags, DECL_INTERNAL) && (!internal_module_name(owner) ||
+        (has_decl_flag(flags, 16) && runtime_compat_access(st, token_package(st, pos), declaration, owner))) {
+        return true
+    }
+    report_error_at(st, pos, "E0925", "cannot access internal symbol `" +
+        owner + "." + token_text(st, declaration) + "`")
+    return false
+}
+
 fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
-    if decl_pos < 0 || has_decl_flag(flags, 16) {
+    if !check_internal_access(st, use_pos, decl_pos, flags) || decl_pos < 0 || has_decl_flag(flags, 16) {
         return
     }
     let owner: i64 = token_package(st, decl_pos)
@@ -1035,15 +1349,18 @@ fn report_error(st: CompilerState, code: String, file: String, line: i64, col: i
     save_error(st, code, file, line, col, 1, msg)
 }
 
+const DIAGNOSTICS_CYCLES_ONLY: i64 = 2
+
 fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64, length: i64, msg: String) {
-    if read_state_cell(st.suppress_diagnostics) != 0 { return }
+    let suppression = read_state_cell(st.suppress_diagnostics)
+    if suppression != 0 && (suppression != DIAGNOSTICS_CYCLES_ONLY || code != "E0810") { return }
     save_diagnostic(st, "error", code, file, line, col, length, msg)
     write_state_cell(st.err_count, error_count(st) + 1)
 }
 
 fn save_diagnostic(st: CompilerState, severity: String, code: String, file: String,
                    line: i64, col: i64, length: i64, msg: String) {
-    if let Some(diagnosed) = context.get(HFC_CHECK_DIAGNOSTIC) { diagnosed.set(0, true) }
+    if let Some(diagnosed) = st.check_diagnostics { diagnosed.set(0, true) }
     if read_state_cell(st.json_diagnostics) == 0 {
         unsafe { keel_eprintln(file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + severity + "[" + code + "]: " + msg) }
     } else {
@@ -1058,6 +1375,10 @@ fn save_diagnostic(st: CompilerState, severity: String, code: String, file: Stri
 }
 
 fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
+    report_error_at_with_trace(st, pos, code, msg, "")
+}
+
+fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: String, trace: String) {
     let diagnostic_kind: i64 = read_state_cell(st.diagnostic_context)
     let origin: i64 = read_state_cell(st.diagnostic_origin)
     let mut diagnostic: String = code
@@ -1066,14 +1387,20 @@ fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
         (str_eq(code, "E0209") || str_eq(code, "E0219") || str_eq(code, "E0220") || str_eq(code, "E0886")) {
         diagnostic = "E0914"
     }
-    if diagnostic_kind == 1 { diagnostic = "E0820" }
-    if diagnostic_kind == 2 { diagnostic = "E0821" }
-    if diagnostic_kind == 3 && !str_eq(code, "E0810") { diagnostic = "E0803" }
-    if diagnostic_kind == 4 { diagnostic = "E0844" }
-    if diagnostic_kind != 0 && origin >= 0 { location = origin }
+    if code != "E0920" && code != "E0810" {
+        if diagnostic_kind == 1 { diagnostic = "E0820" }
+        if diagnostic_kind == 2 { diagnostic = "E0821" }
+        if diagnostic_kind == 3 { diagnostic = "E0803" }
+        if diagnostic_kind == 4 { diagnostic = "E0844" }
+        if diagnostic_kind != 0 && origin >= 0 { location = origin }
+    }
     let mut length: i64 = str_len(token_text(st, location))
     if ivec_get(st.tok_kinds, location) == 3 { length += 2 }
+    let span = ivec_len(st.diagnostic_spans)
     save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location), ivec_get(st.tok_cols, location), length, msg)
+    if trace != "" && ivec_len(st.diagnostic_spans) > span {
+        let _stored = st.diagnostic_traces.insert(span, trace)
+    }
 }
 
 fn skip_braced_body(st: CompilerState) -> bool {
@@ -1106,7 +1433,6 @@ fn expect_kind(st: CompilerState, kind: i64, what: String) -> bool {
 }
 
 fn set_last_ty(st: CompilerState, ty: i64) {
-    if read_state_cell(st.evacuated_from) != 0 { write_state_cell(st.evacuated_from, 0) }
     if read_state_cell(st.projection_place) != 0 { write_state_cell(st.projection_place, 0) }
     if read_state_cell(st.projection_view) != HIR_REF_NONE { write_state_cell(st.projection_view, HIR_REF_NONE) }
     write_state_cell(st.last_expr_ty, ty)
@@ -1131,7 +1457,8 @@ fn package_name(st: CompilerState, pos: i64) -> String {
 // A capture is observed only once it is attached to a finalized form.
 fn record_snapshot_body_chunk(st: CompilerState, text: String) {
     let buffer = read_state_cell(st.snapshot_body_buffer)
-    if buffer != 0 && buffer == read_state_cell(st.kir_buf) {
+    let active = read_state_cell(st.kir_buf)
+    if (buffer > 0 && buffer == active) || (buffer == -1 && active == 0) {
         let inside = snapshot_append_forms(st.snapshot_body_forms, text, read_state_cell(st.snapshot_body_inside) != 0)
         write_state_cell(st.snapshot_body_inside, if inside { 1 } else { 0 })
     }

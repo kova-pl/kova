@@ -1,0 +1,178 @@
+package rt.fs.walk
+
+import rt.fs.beneath.{
+    DIRECTORY, Root, check_parent, close_fd, entry_kind, info, keel_pal_fs_mkdir, keel_pal_fs_sync,
+    keel_pal_fs_unlink, open_child,
+}
+import rt.fs.root.{acquire_handle, release_handle, root_of}
+import rt.fs.views.{
+    BUSY, CLOSED, DENIED, FS_READ, FS_WRITE, INVALID, MISSING, OK, OTHER, PathView,
+    c_path, free, keel_cap_require, load, malloc, memchr, memcpy, store, validate,
+}
+
+pub struct Walk {
+    pub root: Root,
+    pub parent: i64,
+    pub relative: usize,
+    pub leaf: usize,
+    chain: usize,
+    depth: usize,
+}
+
+fn cleanup(relative: usize, chain: usize, depth: usize) {
+    let mut n = depth
+    while n > 0 {
+        n -= 1
+        close_fd(load[i64](chain + 8 * n))
+    }
+    unsafe { free(chain); free(relative) }
+}
+
+pub fn walk_close(walk: Walk) { cleanup(walk.relative, walk.chain, walk.depth) }
+
+@cfg(target_os: "macos")
+fn unsafe_trailing(_byte: u8) -> bool { return false }
+@cfg(target_os: "linux")
+fn unsafe_trailing(_byte: u8) -> bool { return false }
+@cfg(target_os: "windows")
+fn unsafe_trailing(byte: u8) -> bool { return byte == 46 || byte == 32 }
+
+fn normalize(path: PathView, relative: usize) -> Result[usize, i32] {
+    let mut written: usize = 0
+    let mut count: usize = 0
+    let mut start: usize = 0
+    while start < path.size {
+        let mut end = start
+        while end < path.size {
+            let byte = load[u8](path.address + end)
+            if byte == 47 { break }
+            if byte == 92 || byte == 58 { return Err(INVALID) }
+            end += 1
+        }
+        let size = end - start
+        if size != 0 && !(size == 1 && load[u8](path.address + start) == 46) {
+            if unsafe_trailing(load[u8](path.address + end - 1)) { return Err(INVALID) }
+            if written != 0 {
+                store[u8](relative + written, 47)
+                written += 1
+            }
+            unsafe { let _ = memcpy(relative + written, path.address + start, size) }
+            written += size
+            count += 1
+        }
+        start = end + 1
+    }
+    store[u8](relative + written, 0)
+    return Ok(count)
+}
+
+fn descend(root: Root, parent: i64, relative: usize, name: usize, create: bool, durable: bool) -> i64 {
+    let mut child = open_child(root, parent, relative, name, name, DIRECTORY)
+    if child == -builtin.to[i64](MISSING) && create {
+        let before = check_parent(root, parent, relative, name)
+        if before != OK { return -builtin.to[i64](before) }
+        // POSIX mkdirat operates on the retained descriptor even if its
+        // directory moves. Recheck confinement before reopening the child.
+        let status = unsafe { keel_pal_fs_mkdir(parent, name) }
+        if status != OK && status != BUSY { return -builtin.to[i64](status) }
+        let after = check_parent(root, parent, relative, name)
+        if after != OK { return -builtin.to[i64](after) }
+        child = open_child(root, parent, relative, name, name, DIRECTORY)
+    }
+    if child < 0 { return child }
+    let details = info(child, 0)
+    if details.kind != 2 || details.device != root.device {
+        close_fd(child)
+        return if details.kind < 0 { builtin.to[i64](details.kind) } else { -builtin.to[i64](DENIED) }
+    }
+    if durable {
+        let status = unsafe { keel_pal_fs_sync(parent, 2) }
+        if status != OK {
+            close_fd(child)
+            return -builtin.to[i64](status)
+        }
+    }
+    return child
+}
+
+pub fn walk(fs: usize, path: PathView, create: bool, durable: bool) -> Result[Walk, i32] {
+    let address = root_of(fs)
+    if address == 0 { return Err(CLOSED) }
+    if path.size == 0xffffffffffffffff { return Err(INVALID) }
+    let status = validate(path)
+    if status != OK { return Err(status) }
+    let relative = unsafe { malloc(path.size + 1) }
+    if relative == 0 { return Err(OTHER) }
+    let components = normalize(path, relative) catch error {
+        unsafe { free(relative) }
+        return Err(error)
+    }
+    if components == 0 && !create {
+        unsafe { free(relative) }
+        return Err(INVALID)
+    }
+    let parents = if create { components } else { components - 1 }
+    let chain: usize = if parents == 0 { 0 } else { unsafe { malloc(parents * 8) } }
+    if parents != 0 && chain == 0 {
+        unsafe { free(relative) }
+        return Err(OTHER)
+    }
+    let root = load[Root](address)
+    let mut parent = root.handle
+    let mut name = relative
+    let mut depth: usize = 0
+    while depth < parents {
+        let mut slash = name
+        while load[u8](slash) != 0 && load[u8](slash) != 47 { slash += 1 }
+        let separator = load[u8](slash)
+        store[u8](slash, 0)
+        let child = descend(root, parent, relative, name, create, durable)
+        store[u8](slash, separator)
+        if child < 0 {
+            cleanup(relative, chain, depth)
+            return Err(builtin.lossy_to[i32](-child))
+        }
+        store[i64](chain + depth * 8, child)
+        depth += 1
+        parent = child
+        name = slash + 1
+    }
+    return Ok(Walk { root: root, parent: parent, relative: relative, leaf: name, chain: chain, depth: depth })
+}
+
+pub fn confined(walk: Walk) -> i32 {
+    return check_parent(walk.root, walk.parent, walk.relative, walk.leaf)
+}
+
+pub fn kind(walk: Walk) -> i32 {
+    return entry_kind(walk.root, walk.parent, walk.relative, walk.leaf)
+}
+
+pub fn kind_id(id: i64, path: usize) -> i32 {
+    if !unsafe { keel_cap_require(FS_READ) } { return 0 }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let location = walk(fs, c_path(path), false, false) catch { return 0 }
+    defer walk_close(location)
+    let entry = kind(location)
+    return if entry > 0 { entry } else { 0 }
+}
+
+pub fn mkdir_all(fs: usize, path: PathView) -> i32 {
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let location = walk(fs, path, true, false) catch error { return error }
+    walk_close(location)
+    return OK
+}
+
+pub fn remove_entry(fs: usize, path: PathView, directories: bool) -> i32 {
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let location = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(location)
+    let entry = kind(location)
+    if entry < 0 { return -entry }
+    if entry != 1 && !(entry == 2 && directories) { return INVALID }
+    let status = confined(location)
+    if status != OK { return status }
+    return unsafe { keel_pal_fs_unlink(-1, location.parent, location.leaf, entry == 2) }
+}

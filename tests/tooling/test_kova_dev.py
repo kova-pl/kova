@@ -408,6 +408,14 @@ class StatusTests(Fixture):
         )
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
 
+    def test_native_key_tracks_shared_relocator(self):
+        lock = kova_dev.load_lock(self.root)
+        path = "runtime/native/hotpatch_reloc_core.h"
+        self.write(path, "/* shared relocator */\n")
+        baseline = kova_dev.native_bridge_key(self.root, lock)
+        self.write(path, "/* updated relocator */\n")
+        self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
+
 
 class EnsureStage0Tests(Fixture):
     def test_build_population_and_warm_hit(self):

@@ -1,0 +1,192 @@
+//! Intrusive radix timer wheel. All operations hold the scheduler's gate.
+package rt.sched.timer
+
+@repr(.c)
+struct TimerNode {
+    queue: usize,
+    prev: usize,
+    next: usize,
+    deadline: u64,
+}
+
+@repr(.c)
+struct TimerBucket {
+    head: usize,
+    tail: usize,
+    minimum: u64,
+}
+
+// See keel_deadline_queue_t. Bucket zero holds timers at or behind the
+// anchor. The other buckets partition the future by the highest changed bit.
+const ANCHOR_CELL: i64 = 0
+const OCCUPIED_CELL: i64 = 1
+const BUCKETS_OFFSET: i64 = 16
+const TOP_BUCKET: i64 = 64
+const EMPTY: i64 = -1
+
+fn highest_bit(bits: u64) -> i64 {
+    let mut value = bits
+    let mut bit: i64 = 0
+    if value >> 32 != 0 { value >>= 32; bit += 32 }
+    if value >> 16 != 0 { value >>= 16; bit += 16 }
+    if value >> 8 != 0 { value >>= 8; bit += 8 }
+    if value >> 4 != 0 { value >>= 4; bit += 4 }
+    if value >> 2 != 0 { value >>= 2; bit += 2 }
+    return bit + (value >> 1) as i64
+}
+
+fn bucket_index(anchor: u64, deadline: u64) -> i64 {
+    return if deadline <= anchor { 0 } else { highest_bit(anchor ^ deadline) + 1 }
+}
+
+fn bucket_at(queue: usize, index: i64) -> *mut TimerBucket {
+    return unsafe { ptr.from_addr[*mut TimerBucket](queue + (BUCKETS_OFFSET + index * sizeof[TimerBucket]()) as usize) }
+}
+
+fn node_at(node: usize) -> *mut TimerNode {
+    return unsafe { ptr.from_addr[*mut TimerNode](node) }
+}
+
+fn mark_bucket(queue: usize, index: i64, occupied: bool) {
+    if index == TOP_BUCKET { return }
+    let mask: u64 = 1 << (index as u64)
+    unsafe {
+        let cells = builtin.lossy_to[i64](queue)
+        let bits = ptr_load[u64](cells, OCCUPIED_CELL)
+        ptr_store[u64](cells, OCCUPIED_CELL, if occupied { bits | mask } else { bits & ~mask })
+    }
+}
+
+fn first_bucket(queue: usize) -> i64 {
+    let bits = unsafe { ptr_load[u64](builtin.lossy_to[i64](queue), OCCUPIED_CELL) }
+    if bits != 0 { return highest_bit(bits & (0 as u64).wrapping_sub(bits)) }
+    return if unsafe { (*bucket_at(queue, TOP_BUCKET)).head } != 0 { TOP_BUCKET } else { EMPTY }
+}
+
+fn append(queue: usize, index: i64, node: usize, deadline: u64) {
+    let bucket = bucket_at(queue, index)
+    unsafe {
+        let old = *bucket
+        if old.tail != 0 {
+            let tail = node_at(old.tail)
+            let tail_data = *tail
+            *tail = TimerNode { queue: queue, prev: tail_data.prev, next: node, deadline: tail_data.deadline }
+        } else {
+            mark_bucket(queue, index, true)
+        }
+        let entry = node_at(node)
+        *entry = TimerNode { queue: queue, prev: old.tail, next: 0, deadline: deadline }
+        // A zero minimum in an occupied bucket means cancellation invalidated it.
+        let minimum = if old.head == 0 || (old.minimum != 0 && deadline < old.minimum) {
+            deadline
+        } else { old.minimum }
+        *bucket = TimerBucket { head: if old.head == 0 { node } else { old.head }, tail: node, minimum: minimum }
+    }
+}
+
+fn unlink(queue: usize, index: i64, node: *mut TimerNode) {
+    let bucket = bucket_at(queue, index)
+    unsafe {
+        let removed = *node
+        let old = *bucket
+        if removed.prev != 0 {
+            let prev = node_at(removed.prev)
+            let data = *prev
+            *prev = TimerNode { queue: queue, prev: data.prev, next: removed.next, deadline: data.deadline }
+        }
+        if removed.next != 0 {
+            let next = node_at(removed.next)
+            let data = *next
+            *next = TimerNode { queue: queue, prev: removed.prev, next: data.next, deadline: data.deadline }
+        }
+        let head = if old.head == builtin.addr(node) { removed.next } else { old.head }
+        let tail = if old.tail == builtin.addr(node) { removed.prev } else { old.tail }
+        let minimum = if head == 0 || (removed.deadline == old.minimum && (*node_at(head)).deadline != old.minimum) {
+            0 as u64
+        } else { old.minimum }
+        if head == 0 { mark_bucket(queue, index, false) }
+        *bucket = TimerBucket { head: head, tail: tail, minimum: minimum }
+        *node = TimerNode { queue: 0, prev: 0, next: 0, deadline: removed.deadline }
+    }
+}
+
+fn minimum_in(bucket: *mut TimerBucket) -> u64 {
+    unsafe {
+        let old = *bucket
+        if old.minimum != 0 || old.head == 0 { return old.minimum }
+        let mut minimum = (*node_at(old.head)).deadline
+        let mut node = (*node_at(old.head)).next
+        while node != 0 {
+            let current = *node_at(node)
+            if current.deadline < minimum { minimum = current.deadline }
+            node = current.next
+        }
+        *bucket = TimerBucket { head: old.head, tail: old.tail, minimum: minimum }
+        return minimum
+    }
+}
+
+@export("kova_timer_insert")
+@no_alloc
+@no_suspend
+fn timer_insert(queue_ptr: *mut void, node: *mut TimerNode, deadline: u64) {
+    let queue = builtin.addr(queue_ptr)
+    let anchor = unsafe { ptr_load[u64](builtin.lossy_to[i64](queue), ANCHOR_CELL) }
+    append(queue, bucket_index(anchor, deadline), builtin.addr(node), deadline)
+}
+
+@export("kova_timer_remove")
+@no_alloc
+@no_suspend
+fn timer_remove(queue_ptr: *mut void, node: *mut TimerNode) -> bool {
+    let queue = builtin.addr(queue_ptr)
+    let target = unsafe { *node }
+    if target.queue != queue { return false }
+    let anchor = unsafe { ptr_load[u64](builtin.lossy_to[i64](queue), ANCHOR_CELL) }
+    unlink(queue, bucket_index(anchor, target.deadline), node)
+    return true
+}
+
+@export("kova_timer_next")
+@no_alloc
+@no_suspend
+fn timer_next(queue_ptr: *mut void) -> u64 {
+    let queue = builtin.addr(queue_ptr)
+    let index = first_bucket(queue)
+    return if index == EMPTY { 0 } else { minimum_in(bucket_at(queue, index)) }
+}
+
+@export("kova_timer_pop")
+@no_alloc
+@no_suspend
+fn timer_pop(queue_ptr: *mut void, now: u64) -> usize {
+    let queue = builtin.addr(queue_ptr)
+    let index = first_bucket(queue)
+    if index == EMPTY { return 0 }
+    let bucket = bucket_at(queue, index)
+    let earliest = minimum_in(bucket)
+    if earliest > now { return 0 }
+    if index != 0 {
+        // Advancing to the next exact deadline only changes its bucket.
+        // Every member drops to a lower index, at most 64 times per timer.
+        let mut current = unsafe { (*bucket).head }
+        unsafe {
+            *bucket = TimerBucket { head: 0, tail: 0, minimum: 0 }
+            ptr_store[u64](builtin.lossy_to[i64](queue), ANCHOR_CELL, earliest)
+        }
+        mark_bucket(queue, index, false)
+        while current != 0 {
+            let data = unsafe { *node_at(current) }
+            append(queue, bucket_index(earliest, data.deadline), current, data.deadline)
+            current = data.next
+        }
+    }
+    // Normally the head matches. A timer armed with an already elapsed
+    // deadline can also join bucket zero. Preserve ordering in that case.
+    let mut node = unsafe { (*bucket_at(queue, 0)).head }
+    while unsafe { (*node_at(node)).deadline } != earliest {
+        node = unsafe { (*node_at(node)).next }
+    }
+    unlink(queue, 0, node_at(node))
+    return node
+}

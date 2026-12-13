@@ -1,0 +1,275 @@
+"""Cross-package associated type slots and native dyn calls across suspension."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
+
+
+class DynAbiTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.env = {
+            **os.environ,
+            "KEEL_SOURCE_ROOT": str(ROOT),
+            "KEEL_STD_DIR": str(ROOT / "std"),
+            "KOVA_STD_DIR": str(ROOT / "std"),
+            "KOVA_CACHE_DIR": str(self.root / "cache"),
+            "KEEL_NOOP_FASTPATH": "0",
+            "KEEL_FRONTEND_CACHE": "0",
+        }
+        for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_INSTALLED_ROOT"):
+            self.env.pop(name, None)
+        self.assertTrue(KOVA.is_file(), f"Set KOVA_BIN to Stage-1: {KOVA}")
+
+    def write(self, name, contents):
+        path = self.root / name
+        path.write_text(contents, encoding="utf-8")
+        return path
+
+    def command(self, *args):
+        result = subprocess.run(
+            args, cwd=self.root, env=self.env, text=True, capture_output=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 0, "\n".join((result.stdout + result.stderr).splitlines()[-80:]))
+        return result.stdout
+
+    def executable(self):
+        return self.root / ("app.exe" if os.name == "nt" else "app")
+
+    def test_associated_type_order_survives_metadata_only_import(self):
+        provider = self.write("provider.kova", """\
+package provider
+
+pub trait Pair {
+    type Zeta;
+    type Alpha;
+    fn zeta(self) -> Self.Zeta
+    fn alpha(self) -> Self.Alpha
+}
+struct Source { zeta_value: i64, alpha_value: bool }
+impl Pair for Source {
+    type Zeta = i64;
+    type Alpha = bool;
+    fn zeta(self) -> Self.Zeta { return self.zeta_value }
+    fn alpha(self) -> Self.Alpha { return self.alpha_value }
+}
+@export("provider_result")
+fn provider_probe() -> i64 {
+    let value: dyn Pair[Zeta = i64, Alpha = bool] = Source { zeta_value: 73, alpha_value: true }
+    assert(value.alpha())
+    return value.zeta()
+}
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        [pair] = document["summary"]["traits"]
+        self.assertEqual(
+            {row["name"]: row["index"] for row in pair["associated_types"]},
+            {"Zeta": 0, "Alpha": 1},
+        )
+        provider_kir = self.root / "provider.kir"
+        obj = self.root / "provider.o"
+        self.command(KOVA, "build", provider, "--emit-obj", "--emit-kir", provider_kir, "-o", obj)
+        provider.unlink()
+
+        consumer = self.write("consumer.kova", """\
+package consumer
+import provider.{Pair}
+
+extern "C" fn provider_result() -> i64
+
+struct Local { value: i64 }
+impl Pair for Local {
+    type Zeta = i64;
+    type Alpha = bool;
+    fn zeta(self) -> Self.Zeta { return self.value }
+    fn alpha(self) -> Self.Alpha { return self.value == 73 }
+}
+fn read(value: dyn Pair[Alpha = bool, Zeta = i64]) -> i64 {
+    let zeta: i64 = value.zeta()
+    let alpha: bool = value.alpha()
+    assert(alpha)
+    return zeta
+}
+fn main() -> i64 {
+    let value: dyn Pair[Alpha = bool, Zeta = i64] = Local { value: 73 }
+    assert_eq(read(value), 73)
+    assert_eq(unsafe { provider_result() }, 73)
+    return 0
+}
+""")
+        # Exercise explicit ordinals with rows out of order and the legacy
+        # reader with a v1 document whose rows are already in source order.
+        pair["associated_types"].sort(key=lambda row: row["name"])
+        legacy = dict(document, version=1, summary={
+            **document["summary"],
+            "traits": [{**pair, "associated_types": [{"name": "Zeta"}, {"name": "Alpha"}]}],
+        })
+        consumer_kir = self.root / "consumer.kir"
+        executable = self.executable()
+        for metadata in (document, legacy):
+            with self.subTest(version=metadata["version"]):
+                self.write("provider.bmeta", json.dumps(metadata))
+                self.command(KOVA, "build", consumer, f"--link-lib={obj}",
+                             "--emit-kir", consumer_kir, "-o", executable)
+                pattern = r"(?m)^TRAIT (\$dyn\.Pair\$\S+)"
+                provider_contracts = re.findall(pattern, provider_kir.read_text(encoding="utf-8"))
+                self.assertEqual(len(provider_contracts), 1)
+                self.assertEqual(re.findall(pattern, consumer_kir.read_text(encoding="utf-8")), provider_contracts)
+                self.command(executable)
+
+    def test_metadata_only_import_rejects_invalid_associated_type_indices(self):
+        provider = self.write("provider.kova", """\
+package provider
+
+pub trait Pair {
+    type Zeta;
+    type Alpha;
+}
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        [pair] = document["summary"]["traits"]
+        zeta, alpha = pair["associated_types"]
+        provider.unlink()
+        consumer = self.write("consumer.kova", "package consumer\nimport provider.{Pair}\n")
+
+        for case, rows in (
+            ("duplicate", [zeta, {**alpha, "index": zeta["index"]}]),
+            ("partial", [{"name": zeta["name"]}, alpha]),
+            ("negative", [zeta, {**alpha, "index": -1}]),
+            ("out of range", [zeta, {**alpha, "index": 2}]),
+            ("null", [zeta, {**alpha, "index": None}]),
+            ("string", [zeta, {**alpha, "index": str(alpha["index"])}]),
+        ):
+            with self.subTest(case=case):
+                pair["associated_types"] = rows
+                self.write("provider.bmeta", json.dumps(document))
+                result = subprocess.run(
+                    [KOVA, "check", consumer], cwd=self.root, env=self.env,
+                    text=True, capture_output=True, timeout=240,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid associated-type indices for `Pair`", result.stderr)
+
+    def assert_vtable_thunk_abi(self, ir):
+        vtable = "$vtable.Calculator.Direct"
+        entries = []
+        ssa_value = r"%[\w.]+"
+        methods = (("calculate", "dispatch", ("i64", "i64")),
+                   ("read_base", "dispatch_no_suspend", ()))
+        for slot, (method, caller, argument_types) in enumerate(methods):
+            with self.subTest(method=method):
+                impl_name = f"keel_fn_$impl.Calculator.Direct.{method}"
+                impl = f'@"{impl_name}"'
+                thunk = f'@"keel_vthunk_{vtable}_{impl_name}"'
+                entries.append(f"ptr {thunk}")
+
+                impl_params = ", ".join(f"{ty} {ssa_value}" for ty in ("%struct.Direct", *argument_types))
+                definition = re.search(
+                    rf"(?m)^define i64 {re.escape(impl)}\({impl_params}\) #(\d+)(?: !dbg !\d+)? \{{$", ir,
+                )
+                self.assertIsNotNone(definition, f"Missing native definition for {impl}")
+                attributes = definition[1]
+                group = re.search(rf"(?m)^attributes #{attributes} = (.+)$", ir)
+                self.assertIsNotNone(group, f"Missing attribute group #{attributes}")
+                self.assertEqual(group[1], '{ nounwind "keel.no_suspend" }')
+
+                # Adapt the erased slot receiver and forward all other arguments unchanged.
+                args = [f"{ty} %arg{i}" for i, ty in enumerate(argument_types, 1)]
+                thunk_params = ", ".join(["ptr %self", *args])
+                forwarded = ", ".join(["%struct.Direct %receiver", *args])
+                adapter = re.search(rf"(?ms)^define [^\n]*{re.escape(thunk)}\(.*?^\}}", ir)
+                self.assertIsNotNone(adapter, f"Missing vtable thunk {thunk}")
+                self.assertEqual(adapter[0], (
+                    f"define internal i64 {thunk}({thunk_params}) #{attributes} {{\n"
+                    "entry:\n"
+                    "  %receiver = load %struct.Direct, ptr %self, align 1\n"
+                    f"  %result = call i64 {impl}({forwarded})\n"
+                    "  ret i64 %result\n"
+                    "}"
+                ))
+
+                dispatch = re.search(rf"(?ms)^define i64 @keel_fn_{caller}\(.*?^\}}", ir)
+                self.assertIsNotNone(dispatch, f"Missing native definition for {caller}")
+                slot_args = ", ".join(f"{ty} {ssa_value}" for ty in ("ptr", *argument_types))
+                self.assertRegex(dispatch[0], (
+                    rf"(?m)^  (?P<slot_ptr>{ssa_value}) = getelementptr inbounds ptr, ptr {ssa_value},"
+                    rf" i64 {slot}(?:, [^\n]*)?\n"
+                    rf"  (?P<callee>{ssa_value}) = load ptr, ptr (?P=slot_ptr), [^\n]*\n"
+                    rf"(?:  [^\n]*\n)*?  {ssa_value} = call i64 (?P=callee)\({slot_args}\)(?:, [^\n]*)?$"
+                ))
+
+        table = re.search(rf'(?m)^@"{re.escape(vtable)}" = .*constant \[2 x ptr\] (.+)$', ir)
+        self.assertIsNotNone(table, f"Missing vtable {vtable}")
+        self.assertEqual(table[1], f"[{', '.join(entries)}]")
+
+    def test_no_suspend_impl_dispatches_from_native_and_suspending_callers(self):
+        source = self.write("dispatch.kova", """\
+package dispatch
+import std.task.{TaskMgr}
+
+extern "C" fn keel_coro_yield()
+
+pub trait Calculator {
+    fn calculate(self, multiplier: i64, offset: i64) -> i64
+    @no_suspend
+    fn read_base(self) -> i64
+}
+struct Direct { base: i64 }
+impl Calculator for Direct {
+    @no_suspend
+    fn calculate(self, multiplier: i64, offset: i64) -> i64 {
+        return self.base * multiplier + offset
+    }
+    @no_suspend
+    fn read_base(self) -> i64 { return self.base }
+}
+
+fn dispatch(value: dyn Calculator, multiplier: i64, offset: i64) -> i64 {
+    return value.calculate(multiplier, offset)
+}
+
+@no_suspend
+fn dispatch_no_suspend(value: dyn Calculator) -> i64 {
+    return value.read_base()
+}
+
+fn across_yield(value: dyn Calculator) -> i64 {
+    let before = dispatch(value, 5, 3)
+    unsafe { keel_coro_yield() }
+    return before + dispatch(value, 3, 2)
+}
+
+fn main() -> i64 {
+    let value: dyn Calculator = Direct { base: 13 }
+    assert_eq(dispatch(value, 7, 4), 95)
+    assert_eq(dispatch_no_suspend(value), 13)
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    manager.spawn(move || {
+        assert_eq(across_yield(value), 109)
+    }) catch { assert(false) }
+    assert(manager.join(0))
+    return 0
+}
+""")
+        executable = self.executable()
+        for mode, optimization in (("stackful", "--opt=0"), ("stackless", "--release")):
+            with self.subTest(mode=mode):
+                ir = self.command(KOVA, "check", source, "--emit-llvm", "--opt=0", f"--coro-mode={mode}")
+                self.assert_vtable_thunk_abi(ir)
+                self.command(KOVA, "build", source, f"--coro-mode={mode}", optimization, "-o", executable)
+                self.command(executable)
+
+
+if __name__ == "__main__":
+    unittest.main()

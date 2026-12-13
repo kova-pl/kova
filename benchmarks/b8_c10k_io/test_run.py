@@ -227,5 +227,49 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(self.cli_verify(), (0, ""))
 
 
+class MissingToolchainTest(unittest.TestCase):
+    def test_build_skips_missing_baselines_and_uses_python_client(self):
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(run.shutil, "which", return_value=None), \
+             patch.object(run, "command") as command, \
+             contextlib.redirect_stderr(io.StringIO()):
+            binaries, loadgen = run.build(Path(temp), {"PATH": ""}, Path("/kova"))
+        self.assertEqual(loadgen, [sys.executable, run.SUITE / "loadgen.py"])
+        self.assertEqual(set(profile for profile, _ in binaries), {"keel-o3", "clang-o3"})
+        self.assertEqual(command.call_count, 4)
+
+    def test_python_loadgen_checks_http_and_checksum(self):
+        import asyncio
+        from . import loadgen
+
+        async def scenario():
+            async def serve(reader, writer):
+                try:
+                    while True:
+                        request = await reader.readuntil(b"\r\n\r\n")
+                        path = request.split(b" ")[1]
+                        if path == b"/heartbeat":
+                            body = b'{"ok":true}'
+                        else:
+                            seed = int(path.split(b"?")[1])
+                            await asyncio.sleep(0.005)
+                            body = f'{{"checksum":{(seed * 6789 + 17) % 1000003}}}'.encode()
+                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                     str(len(body)).encode() + b"\r\n\r\n" + body)
+                        await writer.drain()
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    pass
+                finally:
+                    writer.close()
+            server = await asyncio.start_server(serve, "127.0.0.1", 0)
+            async with server:
+                result = await loadgen.run(server.sockets[0].getsockname()[1], 10, 48)
+            self.assertEqual(result["response_checksum"], run.http_checksum(2))
+            self.assertEqual(result["requests"], 96)
+            self.assertGreaterEqual(result["heartbeats"], 8)
+            self.assertGreaterEqual(result["p50_us"], 5000)
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

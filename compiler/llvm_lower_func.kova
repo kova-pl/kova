@@ -9,26 +9,55 @@ import std.collections.{Vec, HashMap}
 import std.text.{contains}
 import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
 import opt.compiler_pgo_layout.{compiler_layout_rank}
+import opt.mvs_llvm_attrs.{mvs_borrowed_mut_self_llvm_ty, mvs_ref_param_llvm_attrs}
 
 fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
     return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
 }
 
+fn lil_dps_sret_attr(m: LilLowerer, ty: String, names: bool) -> Result[String, String] {
+    let llvm_ty = try lil_type(m, ty)
+    let align = i64_text(lil_alignment(m, ty))
+    let suffix = if names { " %__dps.out" } else { "" }
+    return Ok("ptr noalias nocapture writeonly sret(" + llvm_ty + ") align " + align + suffix)
+}
+
+fn lil_dps_sret_candidate(m: LilLowerer, f: LilFunction, uses: i64) -> Result[bool, String] {
+    if uses <= 0 || f.foreign || f.imported || f.package_abi || f.export_name != "" || f.host_entry != "" ||
+       f.compact_result || contains(f.attrs, "keel.may_suspend") { return Ok(false) }
+    if !str_starts_with(f.ty, "struct:") && !str_starts_with(f.ty, "array:") &&
+       !str_starts_with(f.ty, "enum:") && !str_starts_with(f.ty, "opt:") &&
+       !str_starts_with(f.ty, "res:") { return Ok(false) }
+    let layout = try lil_layout(m, f.ty, 0)
+    return Ok(layout.size > 16)
+}
+
 fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, String] {
     let arguments = Vec[String].new()
     defer arguments.destroy()
+    if f.dps_sret {
+        arguments.push(try lil_dps_sret_attr(m, f.ty, names))
+    }
+    let hidden_arguments = arguments.len()
     let mut at = lil_arg(m, f.header, 2)
     while at >= 0 && at < lil_next(m, f.header) {
         if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
         let param = try lil_parameter(m, at, f.imported)
-        let ty = if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
-        else {
+        let index = arguments.len() - hidden_arguments
+        let is_mut_self_ptr = index == 0 && f.borrowed
+        let ty = if is_mut_self_ptr {
+            mvs_borrowed_mut_self_llvm_ty(lil_alignment(m, param.ty))
+        } else if lil_legacy_trap_parameter(f, index) {
+            "ptr"
+        } else {
             let byval = try lil_wasm_byval(m, param.ty)
             if byval != "" { byval } else { try lil_type(m, param.ty) }
         }
-        let nonnull = if str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
-        let name = if names { " %" + lil_quote(param.name + "." + i64_text(arguments.len())) } else { "" }
-        arguments.push(ty + nonnull + name)
+        let ref_attrs = if str_starts_with(param.name, "$scoped_mut.") { " noalias nocapture nonnull" }
+            else if is_mut_self_ptr { "" }
+            else { mvs_ref_param_llvm_attrs(param.ty, f.attrs) }
+        let name = if names { " %" + lil_quote(param.name + "." + i64_text(index)) } else { "" }
+        arguments.push(ty + ref_attrs + name)
         at = param.next
     }
     return Ok(lil_join(arguments, ", "))
@@ -41,7 +70,7 @@ fn lil_compact_signature(m: LilLowerer, ty: String) -> Result[String, String] {
 }
 
 fn lil_compact_result_candidate(m: LilLowerer, f: LilFunction, uses: i64) -> Result[bool, String] {
-    if uses <= 0 || f.foreign || f.imported || f.export_name != "" || f.host_entry != "" ||
+    if uses <= 0 || f.foreign || f.imported || f.package_abi || f.export_name != "" || f.host_entry != "" ||
        !str_starts_with(f.ty, "res:") || contains(f.attrs, "keel.may_suspend") { return Ok(false) }
     let parts = try lil_result_parts(f.ty)
     defer parts.destroy()
@@ -95,8 +124,11 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
     if subject == "fn" {
         let mut info = m.symbols.get(name) ?? { return Err("attribute references unknown function " + name) }
         if attr == "export" { info.export_name = try lil_word(m, at, 3) }
+        else if attr == "package_abi" { info.package_abi = true }
         else if attr == "wasm_math_intrinsic" { info.wasm_math = true }
         else if attr == "borrow_mut_self" { info.borrowed = true }
+        else if attr == "thread_local" { info.tls_destructor = try lil_word(m, at, 3) }
+        else if attr == "no_sanitize" { info.attrs = info.attrs + " disable_sanitizer_instrumentation noinline" }
         else if attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" || attr == "cold" || attr == "hot" {
             info.attrs = info.attrs + " " + attr
             if attr == "cold" || attr == "hot" { info.temperature = attr }
@@ -224,8 +256,9 @@ fn lil_register(m: LilLowerer) -> Result[void, String] {
 
 fn lil_register_compact_results(m: LilLowerer) -> Result[void, String] {
     let target = m.options.target
+    // Coroutine clones return handles and write results using the original ABI.
     if !m.options.optimized || m.shard.is_some() || m.shared || target.kind != 1 ||
-       contains(target.triple, "windows") { return Ok(void) }
+       m.coro_abi_required || contains(target.triple, "windows") { return Ok(void) }
     let calls = HashMap[String, i64].new()
     let blocked = HashMap[String, bool].new()
     defer calls.destroy()
@@ -247,6 +280,9 @@ fn lil_register_compact_results(m: LilLowerer) -> Result[void, String] {
         if try lil_compact_result_candidate(m, symbol, pair.value) {
             symbol.compact_result = true
             m.symbols.insert(pair.key, symbol)
+        } else if try lil_dps_sret_candidate(m, symbol, pair.value) {
+            symbol.dps_sret = true
+            m.symbols.insert(pair.key, symbol)
         }
     }
     return Ok(void)
@@ -265,18 +301,47 @@ fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
         }
         i = lil_next(m, i)
     }
-    let linkage = if m.shard.is_some() { "hidden" } else { "internal unnamed_addr" }
+    let linkage = if m.shard.is_none() { "internal unnamed_addr" }
+        else if str_starts_with(name, "$vtable.import.") { "weak_odr hidden" } else { "hidden" }
     lil_line(m.globals, lil_symbol(name) + " = " + linkage + " constant [" + i64_text(symbols.len()) + " x ptr] [" +
               lil_join(symbols, ", ") + "]")
     return Ok(void)
 }
 
+fn lil_tls_global(f: LilFunction) -> String { return lil_symbol(f.symbol + ".cell") }
+
+fn lil_emit_thread_local(m: LilLowerer, f: LilFunction) -> Result[void, String] {
+    let ty = lil_inner(f.ty)
+    let triple = m.options.target.triple
+    let storage = if m.options.target.kind != 1 { "" }
+        else if contains(triple, "-linux-") {
+            if m.shared || m.options.tls_pic { "thread_local(localdynamic) " }
+            else { "thread_local(initialexec) " }
+        } else { "thread_local " }
+    lil_line(m.globals, lil_tls_global(f) + " = internal " + storage + "global " +
+        (try lil_type(m, ty)) + " zeroinitializer, align " + i64_text(lil_alignment(m, ty)))
+    return Ok(void)
+}
+
+fn lil_profile_function(m: LilLowerer, f: LilFunction, line: i64) -> bool {
+    if !m.options.bench_profile || line == 0 || contains(f.attrs, "keel.may_suspend") { return false }
+    // LLVM requires the return to immediately follow a musttail call.
+    for at in lil_next(m, f.header)..f.stop {
+        let key = lil_head(m, at)
+        if key == "MUST_TAIL_CALL" || key == "must_tail_call" { return false }
+    }
+    return true
+}
+
 fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
     let name = try lil_word(m, f.header, 0)
+    if f.tls_destructor != "" { return lil_emit_thread_local(m, f) }
+    if f.foreign && str_starts_with(name, "$scoped_mut.address.") { return Ok(void) }
     if f.foreign { return lil_foreign_declare(m, f, name) }
     let outside_shard = if let Some(shard) = m.shard { shard.definitions.get(name).is_none() } else { false }
     if f.imported || outside_shard {
-        return lil_declare(m, f.symbol, try lil_type(m, f.ty), try lil_signature(m, f, false), f.attrs)
+        let decl_ret = if f.dps_sret { "void" } else { try lil_type(m, f.ty) }
+        return lil_declare(m, f.symbol, decl_ret, try lil_signature(m, f, false), f.attrs)
     }
     let state = Vec[i64].new()
     let locals = Vec[LilBinding].new()
@@ -303,13 +368,22 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     state.push(line)
     state.push(column)
     state.push(file)
-    let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
+    let mut b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
                       cleanups: cleanups, state: state, ty: f.ty, scope: scope, function_start: lil_next(m, f.header), function_end: f.stop,
-                      compact_result: f.compact_result, array_slots: if reusable { Some(arrays) } else { None },
+                      compact_result: f.compact_result,
+                      dps_out_ptr: if f.dps_sret { "%__dps.out" } else { "" },
+                      array_slots: if reusable { Some(arrays) } else { None },
                       text_scratch: if reusable { Some(scratch) } else { None } }
+    // A suspending activation can resume on a different native thread.
+    if lil_profile_function(m, f, line) {
+        try lil_declare(m, "keel_bench_profile_enter", "i64", "", "")
+        try lil_declare(m, "keel_bench_profile_leave", "void", "ptr, i64", "")
+        b.profile_start = lil_value(b, "u64", "call i64 @keel_bench_profile_enter()").ir
+        b.profile_function = lil_symbol(f.symbol)
+    }
     let attach = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
     let signature = try lil_signature(m, f, true)
-    let ret = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
+    let ret = if f.dps_sret { "void" } else if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
     let mut p = lil_arg(m, f.header, 2)
     let mut n = 0
     while p >= 0 && p < lil_next(m, f.header) {
@@ -339,12 +413,13 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     }
     let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
         else if m.options.size_level == 4 { " optsize" } else { "" }
-    let visibility = if m.options.export_only { "internal " }
+    let visibility = if m.options.export_only || m.options.freestanding_archive != "" { "internal " }
         else if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
         name == "stage1_format_available" { "" }
         else if m.options.coff_executable && name != "main" && f.export_name == "" { "internal " }
         else if m.shared || m.shard.is_some() { "hidden " } else { "" }
-    lil_line(m.functions, "define " + visibility + ret + " " + lil_symbol(f.symbol) + "(" + signature + ") nounwind" +
+    lil_line(m.functions, "define " + visibility + ret + " " + lil_symbol(f.symbol) + "(" + signature + ")" +
+             lil_native_unwind_attrs(m) +
              f.attrs + size_attrs + attach + " {")
     lil_line(m.functions, "entry:")
     for slot in arrays {
@@ -497,9 +572,9 @@ fn lil_type_metadata(m: LilLowerer, module: LkpModule) -> Result[void, String] {
 }
 
 fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[String, String] {
-    if f.foreign || f.imported { return Err("vtable requires a local implementation") }
+    if f.foreign { return Err("vtable requires a Keel implementation") }
     let first = try lil_required(m, f.header, 2)
-    let receiver = try lil_parameter(m, if lil_text(m, first) == "[" { first + 1 } else { first }, false)
+    let receiver = try lil_parameter(m, if lil_text(m, first) == "[" { first + 1 } else { first }, f.imported)
     let receiver_llvm = try lil_type(m, receiver.ty)
     let thunk = lil_vtable_method_symbol(table, f)
     let params = Vec[String].new()
@@ -514,7 +589,7 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
     let mut at = receiver.next
     while at < lil_next(m, f.header) {
         if lil_text(m, at) == "]" { break }
-        let p = try lil_parameter(m, at, false)
+        let p = try lil_parameter(m, at, f.imported)
         let byval = try lil_wasm_byval(m, p.ty)
         let arg = (if byval != "" { byval } else { try lil_type(m, p.ty) }) + " %arg" + i64_text(args.len())
         params.push(arg)
@@ -522,7 +597,12 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
         at = p.next
     }
     let ret = try lil_type(m, f.ty)
-    lil_line(m.functions, "define internal " + ret + " " + thunk + "(" + lil_join(params, ", ") + ") nounwind {")
+    // Vtables hold native entries for both suspension contracts. The stackless
+    // pass creates separate ramps with hidden parameters and a handle result.
+    // Preserve the concrete guarantee on this adapter so a resolved call can
+    // remain a native call from a coroutine without acquiring a child frame.
+    let effects = if contains(f.attrs, "\"keel.no_suspend\"") { " \"keel.no_suspend\"" } else { "" }
+    lil_line(m.functions, "define internal " + ret + " " + thunk + "(" + lil_join(params, ", ") + ") nounwind" + effects + " {")
     lil_line(m.functions, "entry:")
     if load { lil_line(m.functions, "  %receiver = load " + receiver_llvm + ", ptr %self, align 1") }
     let prefix = if f.ty == "void" { "  " } else { "  %result = " }

@@ -7,6 +7,85 @@ import driver_stdio
 import runtime_abi
 import opt.hotpatch_uds_protocol.{HotpatchImageResult, KLHP_MAX_IMAGE, hotpatch_publish_image}
 import std.bytes.{Bytes}
+import std.text.{parse_i64, trim}
+
+extern "C" fn keel_llvm_bridge_jitlink_hotpatch(
+    object_path: String,
+    uds_socket_path: String,
+    entry_symbol: String,
+    slot_index: u32,
+    addr_hint: u64,
+    out_entry_addr: *mut u64,
+    out_epoch: *mut u64,
+    error: *mut u8,
+) -> i32
+
+fn hotpatch_read_u64_le(buf: Bytes, offset: i64) -> u64 {
+    let mut val: u64 = 0
+    let mut i: i64 = 0
+    while i < 8 {
+        let b = buf.at(offset + i) ?? 0
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return val
+}
+
+fn host_hotpatch_symbol(fallback: String) -> String {
+    let symbol = trim(unsafe { keel_env_get("KEEL_HOTPATCH_SYMBOL") })
+    return if symbol == "" { fallback } else { symbol }
+}
+
+fn host_hotpatch_slot() -> u32 {
+    let slot = parse_i64(trim(unsafe { keel_env_get("KEEL_HOTPATCH_SLOT") })) ?? { 0 }
+    return if slot >= 0 && slot < 64 { builtin.lossy_to[u32](slot) } else { 0 }
+}
+
+fn host_hotpatch_publish_with_object(output: String, object_path: String, socket: String, direct_body: String) {
+    if !str_eq(object_path, "") && unsafe { keel_file_exists(object_path) } != 0 {
+        let entry_sym = if direct_body == "" { host_hotpatch_symbol("keel_main") } else { direct_body }
+        let slot_idx = host_hotpatch_slot()
+        let out_words = Bytes.owned_with_capacity(16) catch {
+            host_hotpatch_publish(output, socket)
+            return
+        }
+        defer out_words.destroy()
+        out_words.set_len(16)
+        let mut zi: i64 = 0
+        while zi < 16 {
+            out_words.set(zi, 0) catch {}
+            zi += 1
+        }
+        let err_buf = Bytes.owned_with_capacity(512) catch {
+            host_hotpatch_publish(output, socket)
+            return
+        }
+        defer err_buf.destroy()
+        err_buf.set_len(512)
+        err_buf.set(0, 0) catch {}
+        let words_addr = unsafe { builtin.addr(out_words.as_mut_ptr()) }
+        let status = unsafe {
+            keel_llvm_bridge_jitlink_hotpatch(
+                hps_absolute(object_path),
+                socket,
+                entry_sym,
+                slot_idx,
+                0,
+                ptr.from_addr[*mut u64](words_addr),
+                ptr.from_addr[*mut u64](words_addr + 8),
+                err_buf.as_mut_ptr(),
+            )
+        }
+        let resolved_entry = hotpatch_read_u64_le(out_words, 0)
+        let active_epoch = hotpatch_read_u64_le(out_words, 8)
+        if status == 0 && resolved_entry != 0 {
+            let _ = stage1_stderr("[hotpatch] UDS JITLink committed slab (epoch " +
+                i64_text(builtin.lossy_to[i64](active_epoch)) + ")\n")
+            return
+        }
+    }
+    host_hotpatch_publish(output, socket)
+}
 
 fn host_hotpatch_publish(output: String, socket: String) {
     let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 500000000

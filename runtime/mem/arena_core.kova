@@ -1,0 +1,780 @@
+// A lease protects arena metadata. A bound chunk can be located through the
+// chunk gate, but its metadata is read only after admission to the lease.
+package rt.mem.arena_core
+
+import rt.atomic.{atomic_cmpxchg_i32_raw, atomic_cmpxchg_u32_raw, atomic_fetch_and_u32,
+    atomic_load_i32, atomic_store_i32, atomic_store_u32}
+import rt.mem.allocation.{calloc, free, memset}
+import rt.mem.arena_layout.{at, store, align_to, zero_chain, contains, is_arena, ManagedRef,
+    Arena, ArenaCache, Birth, Chain, ChunkPool, ChunkRecord, Header, Lease, Manager, Stats,
+    ARENA, ARENA_LARGE, BOUND, BYTE_ALIGN, CHUNK_BYTES, LARGE_THRESHOLD, PINNED,
+    POISON, PRIVATE, PRIVATE_BUSY, RETIRED_CACHED, RETIRED_SHARED, SHARED, SHARED_BUSY,
+    SLOT_ALIGN, TRACK_CHUNK}
+import rt.mem.arena_pool.{acquire_arena_chunk, append, arena_id, cache_count, cache_manager,
+    next_id, delete_chunk, delete_first_chunk, find_chunk, keel_alloc_track_domain_release,
+    keel_mem_current_cache, keel_mem_lock_chunks, keel_mem_unlock_chunks, keel_perf_count,
+    pool_global, quarantine_enabled, release_lease, remove, return_arena_chunk, return_borrowed_chunk, sanitize_enabled,
+    set_cache_count, take_cached_chunk, take_cached_manager, thread_cache}
+import rt.mem.arena_observation.{observe_growth, set_obs_mode, warn_high_watermark}
+
+const ARENA_CACHE_CHUNKS_OFFSET: usize = 8
+const CHUNK_POOL_CHECKED_OUT_OFFSET: usize = 1072
+const CHUNK_RECORD_ARENA_OFFSET: usize = 88
+const CHUNK_RECORD_BINDING_OFFSET: usize = 80
+const CHUNK_RECORD_BUMP_LIMIT_OFFSET: usize = 12
+const CHUNK_RECORD_LEGACY_BORROWS_OFFSET: usize = 104
+const CHUNK_RECORD_LOGICAL_END_OFFSET: usize = 8
+const DMA_PIN_COUNT_OFFSET: usize = 32
+const HEADER_ACTIVE_BORROWS_OFFSET: usize = 32
+const HEADER_ARENA_FIRST_OFFSET_OFFSET: usize = 38
+const HEADER_DESTROYED_OFFSET: usize = 36
+const HEADER_LIVE_OBJECTS_OFFSET: usize = 24
+const HEADER_USED_BYTES_OFFSET: usize = 16
+const LEASE_OVERSIZED_OFFSET: usize = 24
+const LEASE_REFS_OFFSET: usize = 80
+const LEASE_STATE_OFFSET: usize = 72
+const LEASE_STATS_OFFSET: usize = 48
+const MANAGER_CURRENT_OFFSET: usize = 120
+const MANAGER_ISLAND_FLAGS_OFFSET: usize = 136
+const MANAGER_LEASE_OFFSET: usize = 32
+const MANAGER_MODAL_OFFSET: usize = 140
+const MANAGER_OWNER_ID_OFFSET: usize = 128
+const STATS_ACTIVE_BORROWS_OFFSET: usize = 16
+const STATS_LIVE_OBJECTS_OFFSET: usize = 8
+
+extern "C" fn keel_trap(message: String)
+extern "C" fn keel_mem_owner_slot() -> *mut u64
+
+fn owner_id() -> u64 {
+    unsafe {
+        let slot = keel_mem_owner_slot()
+        if *slot == 0 { *slot = next_id() }
+        return *slot
+    }
+}
+extern "C" fn keel_mem_dma_slot() -> usize
+extern "C" fn keel_mem_current() -> usize
+extern "C" fn keel_mem_scoped_alloc(arena: usize, bytes: usize, alignment: usize) -> usize
+extern "C" fn keel_alloc_track_domain_record(base: usize, category: u32, bytes: usize)
+
+const START: usize = 64
+const HOT_CHUNKS: u32 = 4
+const ISLAND_FROZEN: u32 = 1
+
+fn empty_ref() -> ManagedRef { return ManagedRef { payload: 0, generation: 0 } }
+fn empty_stats() -> Stats { return Stats { used_bytes: 0, live_objects: 0, active_borrows: 0 } }
+
+fn live(state: i32) -> bool { return state == PRIVATE_BUSY || state == SHARED_BUSY }
+fn lease_addr(manager: usize) -> usize { return manager + sizeof[Arena]() as usize }
+
+@export("keel_mem_admit_arena")
+fn admit(address: usize) -> i32 {
+    let lease = at[Lease](address)
+    let slot = builtin.addr(lease) + LEASE_STATE_OFFSET
+    while true {
+        let state = atomic_load_i32(slot, .Acquire)
+        if live(state) { continue }
+        if state != PRIVATE && state != SHARED { return state }
+        if atomic_cmpxchg_i32_raw(slot, state, state + 1, 0) { return state + 1 }
+    }
+    return RETIRED_SHARED
+}
+
+@export("keel_mem_publish_arena")
+fn publish(address: usize, state: i32) {
+    let lease = at[Lease](address)
+    atomic_store_i32(builtin.addr(lease) + LEASE_STATE_OFFSET, state, .Release)
+}
+
+@export("keel_mem_leave_arena")
+fn leave(address: usize, state: i32) {
+    if live(state) { publish(address, state - 1) }
+}
+
+fn share(address: usize) -> i32 {
+    let lease = at[Lease](address)
+    unsafe { store[usize](builtin.addr(lease) + LEASE_REFS_OFFSET, *at[usize](builtin.addr(lease) + LEASE_REFS_OFFSET) + ((*lease).available.count + (*lease).oversized.count)) }
+    publish(address, SHARED_BUSY)
+    return SHARED_BUSY
+}
+
+fn admit_manager(mgr: *mut Manager) -> i32 {
+    let address = lease_addr(builtin.addr(mgr))
+    let state = admit(address)
+    if state == PRIVATE_BUSY && unsafe { (*mgr).owner_id != owner_id() } {
+        return share(address)
+    }
+    return state
+}
+
+fn chain_for(entry: *mut ChunkRecord) -> usize {
+    unsafe {
+        let lease = (*entry).arena
+        return if (*entry).kind == ARENA { lease } else { lease + sizeof[Chain]() as usize }
+    }
+}
+
+fn set_logical_end(entry: *mut ChunkRecord, end: u32) {
+    unsafe {
+        store[u32](builtin.addr(entry) + CHUNK_RECORD_LOGICAL_END_OFFSET, end)
+        store[u32](builtin.addr(entry) + CHUNK_RECORD_BUMP_LIMIT_OFFSET, if end < CHUNK_BYTES as u32 { end } else { CHUNK_BYTES as u32 })
+    }
+}
+
+fn bind_chunk(mgr: *mut Manager, address: usize, shared: bool) {
+    let entry = at[ChunkRecord](address)
+    let owner = lease_addr(builtin.addr(mgr))
+    unsafe {
+        let base = (*entry).base
+        let hdr = at[Header](base)
+        *hdr = Header {
+            mgr_id: (*mgr).arena.mgr_id, generation: (*mgr).arena.generation,
+            used_bytes: START as i64, live_objects: 0, active_borrows: 0, destroyed: false,
+            arena_first_offset: START as u16,
+            island_flags: if (*mgr).modal { builtin.addr(mgr) + MANAGER_ISLAND_FLAGS_OFFSET } else { 0 },
+        }
+        store[Birth](base + sizeof[Header]() as usize,
+            Birth { origin_mgr_id: 0, pc_stack_id: 0, start_offset: 0, reserved: 0 })
+        set_logical_end(entry, CHUNK_BYTES as u32)
+        if shared { store[usize](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_REFS_OFFSET, *at[usize](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_REFS_OFFSET) + (1)) }
+        store[usize](builtin.addr(entry) + CHUNK_RECORD_ARENA_OFFSET, owner)
+        append(chain_for(entry), address)
+        if (*entry).kind == ARENA { store[usize](builtin.addr(mgr) + MANAGER_CURRENT_OFFSET, address) }
+        atomic_store_u32(builtin.addr(entry) + CHUNK_RECORD_BINDING_OFFSET, BOUND, .Release)
+    }
+}
+
+@export("keel_mem_create_chunk_mgr")
+fn create_impl(budget: i64, modal: bool) -> usize {
+    let cache = thread_cache()
+    let mut manager = take_cached_manager(cache)
+    if manager == 0 {
+        manager = unsafe { calloc(1, sizeof[Manager]() as usize) }
+        if manager == 0 { return 0 }
+    }
+    publish(lease_addr(manager), PRIVATE_BUSY)
+    let mut entry = take_cached_chunk(cache)
+    if entry == 0 {
+        unsafe { keel_mem_lock_chunks() }
+        entry = acquire_arena_chunk(ARENA, CHUNK_BYTES)
+        unsafe { keel_mem_unlock_chunks() }
+        if entry == 0 { unsafe { free(manager) }; return 0 }
+    }
+    let mgr = at[Manager](manager)
+    let id = arena_id(cache)
+    unsafe {
+        store[u64](builtin.addr(mgr) + MANAGER_OWNER_ID_OFFSET, owner_id())
+        store[bool](builtin.addr(mgr) + MANAGER_MODAL_OFFSET, modal)
+        store[u32](builtin.addr(mgr) + MANAGER_ISLAND_FLAGS_OFFSET, 0)
+        store[Arena](builtin.addr(mgr), Arena { chunk: (*at[ChunkRecord](entry)).base, mgr_id: id, generation: id,
+            budget_bytes: if budget > 0 { budget } else { CHUNK_BYTES as i64 } })
+        store[Chain](builtin.addr(mgr) + MANAGER_LEASE_OFFSET, zero_chain())
+        store[Chain](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_OVERSIZED_OFFSET, zero_chain())
+        store[Stats](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET, Stats { used_bytes: START as i64, live_objects: 0, active_borrows: 0 })
+        store[usize](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_REFS_OFFSET, 1)
+    }
+    bind_chunk(mgr, entry, modal)
+    publish(lease_addr(manager), if modal { SHARED } else { PRIVATE })
+    return manager
+}
+
+@export("keel_chunk_mgr_create")
+fn create(budget: i64) -> usize { return create_impl(budget, false) }
+
+@export("keel_mem_island_arena_create")
+fn create_island(budget: i64) -> usize { return create_impl(budget, true) }
+
+fn poison_chunk(entry: *mut ChunkRecord) {
+    unsafe {
+        let base = (*entry).base
+        let hdr = at[Header](base)
+        let _ = memset(base + START, POISON, (*hdr).used_bytes as usize - START)
+        store[bool](builtin.addr(hdr) + HEADER_DESTROYED_OFFSET, true)
+        store[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET, 0)
+    }
+}
+
+fn poison_chain(chain: Chain) {
+    let mut address = chain.first
+    unsafe {
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            poison_chunk(entry)
+            address = (*entry).arena_next
+        }
+    }
+}
+
+fn clear_handle(mgr: *mut Manager) {
+    unsafe {
+        let hdr = at[Header]((*mgr).arena.chunk)
+        store[bool](builtin.addr(hdr) + HEADER_DESTROYED_OFFSET, true)
+        store[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET, 0)
+        store[usize](builtin.addr(mgr), 0)
+        store[usize](builtin.addr(mgr) + MANAGER_CURRENT_OFFSET, 0)
+    }
+}
+
+fn retire_cached(mgr: *mut Manager, cache: usize, count: u32) {
+    let manager = builtin.addr(mgr)
+    let lease = at[Lease](lease_addr(manager))
+    let mut pinned = false
+    unsafe {
+        warn_high_watermark((*lease).stats.used_bytes, (*mgr).arena.budget_bytes)
+        let mut address = (*lease).available.first
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            let old = atomic_fetch_and_u32(builtin.addr(entry) + CHUNK_RECORD_BINDING_OFFSET, ~BOUND)
+            pinned = pinned || (old & PINNED) != 0
+            address = (*entry).arena_next
+        }
+        if sanitize_enabled() { poison_chain((*lease).available) }
+        clear_handle(mgr)
+        store[usize](builtin.addr(lease) + LEASE_REFS_OFFSET, 1)
+        publish(lease_addr(manager), RETIRED_CACHED)
+        if pinned {
+            // Publish retirement before waiting for the lookup holding the gate.
+            keel_mem_lock_chunks()
+            keel_mem_unlock_chunks()
+        }
+        let c = at[ArenaCache](cache)
+        let mut cached = count
+        address = (*lease).available.first
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            store[usize](builtin.addr(entry) + CHUNK_RECORD_ARENA_OFFSET, 0)
+            keel_alloc_track_domain_release((*entry).base, TRACK_CHUNK)
+            store[usize](builtin.addr(c) + ARENA_CACHE_CHUNKS_OFFSET + (cached) as usize * sizeof[usize]() as usize, address)
+            cached += 1
+            address = (*entry).arena_next
+        }
+        set_cache_count(cache, cached)
+    }
+}
+
+fn retire_shared(mgr: *mut Manager) {
+    let address = lease_addr(builtin.addr(mgr))
+    let lease = at[Lease](address)
+    let poison = sanitize_enabled()
+    unsafe {
+        warn_high_watermark((*lease).stats.used_bytes, (*mgr).arena.budget_bytes)
+        if poison {
+            poison_chain((*lease).available)
+            poison_chain((*lease).oversized)
+        }
+        clear_handle(mgr)
+        publish(address, RETIRED_SHARED)
+        let pool = pool_global()
+        store[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET, *at[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET) - ((*lease).available.count + (*lease).oversized.count))
+        while (*lease).available.first != 0 {
+            let entry = (*lease).available.first
+            remove(address, entry)
+            keel_alloc_track_domain_release((*at[ChunkRecord](entry)).base, TRACK_CHUNK)
+            return_arena_chunk(entry, poison, (*mgr).modal && poison)
+        }
+        let large = address + sizeof[Chain]() as usize
+        while (*lease).oversized.first != 0 { delete_first_chunk(large) }
+    }
+}
+
+fn try_retire_cached(mgr: *mut Manager) -> bool {
+    let address = lease_addr(builtin.addr(mgr))
+    let state = admit_manager(mgr)
+    if !live(state) { return state == RETIRED_CACHED }
+    let cache = unsafe { keel_mem_current_cache() }
+    let lease = at[Lease](address)
+    if cache != 0 && unsafe { (*lease).oversized.count == 0 && (*lease).stats.active_borrows == 0 } && !(sanitize_enabled() && quarantine_enabled()) {
+        let count = cache_count(cache)
+        if count <= HOT_CHUNKS && unsafe { (*lease).available.count <= (HOT_CHUNKS - count) as usize } {
+            retire_cached(mgr, cache, count)
+            return true
+        }
+    }
+    leave(address, state)
+    return false
+}
+
+fn finish(manager: usize, dispose: bool) {
+    if manager == 0 { return }
+    let mgr = at[Manager](manager)
+    let address = lease_addr(manager)
+    if !unsafe { (*mgr).modal } && try_retire_cached(mgr) {
+        if dispose && !cache_manager(unsafe { keel_mem_current_cache() }, manager) {
+            unsafe { free(manager) }
+        }
+        return
+    }
+    unsafe { keel_mem_lock_chunks() }
+    let mut state = admit(address)
+    if state == PRIVATE_BUSY { state = share(address) }
+    if state == SHARED_BUSY { retire_shared(mgr) }
+    if dispose { release_lease(address) }
+    unsafe { keel_mem_unlock_chunks() }
+}
+
+@export("keel_chunk_mgr_destroy")
+fn destroy(manager: usize) { finish(manager, false) }
+
+@export("keel_chunk_mgr_dispose")
+fn dispose(manager: usize) { finish(manager, true) }
+
+@export("keel_chunk_mgr_stats")
+fn stats(manager: usize) -> Stats {
+    if manager == 0 { return empty_stats() }
+    let address = lease_addr(manager)
+    let state = admit_manager(at[Manager](manager))
+    let result = if live(state) { unsafe { (*at[Lease](address)).stats } } else { empty_stats() }
+    leave(address, state)
+    return result
+}
+
+fn bump(mgr: *mut Manager, hdr: *mut Header, start: i64, bytes: i64, charge: i64) -> ManagedRef {
+    unsafe {
+        store[i64](builtin.addr(hdr) + HEADER_USED_BYTES_OFFSET, start + bytes)
+        store[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET, *at[i64](builtin.addr(hdr) + HEADER_LIVE_OBJECTS_OFFSET) + (1))
+        store[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET, *at[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET) + (charge))
+        store[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET + STATS_LIVE_OBJECTS_OFFSET, *at[i64](builtin.addr(mgr) + MANAGER_LEASE_OFFSET + LEASE_STATS_OFFSET + STATS_LIVE_OBJECTS_OFFSET) + (1))
+        return ManagedRef { payload: builtin.addr(hdr) + start as usize, generation: (*hdr).generation }
+    }
+}
+
+struct Allocation {
+    value: ManagedRef,
+    needs_gate: bool,
+}
+
+fn allocated(value: ManagedRef) -> Allocation { return Allocation { value: value, needs_gate: false } }
+
+fn grow(mgr: *mut Manager, entry: *mut ChunkRecord, start: i64, bytes: i64,
+        oversized: bool, shared: bool, locked: bool, caller_pc: u64) -> Allocation {
+    unsafe {
+        let hdr = at[Header]((*entry).base)
+        let logical = oversized || start > (*entry).logical_end as i64 - bytes
+        let charge = bytes + (if logical { START as i64 } else { start - (*hdr).used_bytes })
+        if charge > (*mgr).arena.budget_bytes - (*mgr).lease.stats.used_bytes { return allocated(empty_ref()) }
+        if !oversized && logical {
+            let next = align_to(start as usize, SLOT_ALIGN)
+            if next as i64 <= CHUNK_BYTES as i64 - bytes {
+                set_logical_end(entry, (next + CHUNK_BYTES - START) as u32)
+                return allocated(bump(mgr, hdr, next as i64, bytes, charge))
+            }
+        }
+
+        let remaining = if logical { CHUNK_BYTES - START } else { ((*entry).logical_end as i64 - start) as usize }
+        let phase: usize = if logical { 0 } else { start as usize % SLOT_ALIGN }
+        let block = if oversized { align_to(bytes as usize + START, CHUNK_BYTES) } else { CHUNK_BYTES }
+        let mut next_chunk: usize = if oversized { 0 } else { take_cached_chunk(keel_mem_current_cache()) }
+        if next_chunk == 0 {
+            if !locked { return Allocation { value: empty_ref(), needs_gate: true } }
+            next_chunk = acquire_arena_chunk(if oversized { ARENA_LARGE } else { ARENA }, block)
+            if next_chunk == 0 { return allocated(empty_ref()) }
+        }
+        keel_perf_count(if oversized { 4 } else { 3 }, 1)
+        bind_chunk(mgr, next_chunk, shared)
+        let next = at[ChunkRecord](next_chunk)
+        let payload = if logical { bytes as usize } else { remaining }
+        let offset = observe_growth((*next).base, (*mgr).arena, block - START - phase - payload, caller_pc)
+        let physical_start = START + phase + offset
+        set_logical_end(next, (physical_start + remaining) as u32)
+        let next_hdr = at[Header]((*next).base)
+        store[u16](builtin.addr(next_hdr) + HEADER_ARENA_FIRST_OFFSET_OFFSET, physical_start as u16)
+        return allocated(bump(mgr, next_hdr, physical_start as i64, bytes, charge))
+    }
+}
+
+fn allocate(mgr: *mut Manager, size: usize, alignment: usize, shared: bool, locked: bool, caller_pc: u64) -> Allocation {
+    unsafe {
+        if ((*mgr).island_flags & ISLAND_FROZEN) != 0 { return allocated(empty_ref()) }
+        let entry = at[ChunkRecord]((*mgr).current)
+        let hdr = at[Header]((*entry).base)
+        let used = (*hdr).used_bytes
+        let start = align_to(used as usize, alignment) as i64
+        let bytes = align_to(if size == 0 { 1 } else { size }, alignment) as i64
+        let oversized = size > LARGE_THRESHOLD
+        if oversized || start > (*entry).bump_limit as i64 - bytes {
+            return grow(mgr, entry, start, bytes, oversized, shared, locked, caller_pc)
+        }
+        let charge = bytes + start - used
+        if charge > (*mgr).arena.budget_bytes - (*mgr).lease.stats.used_bytes { return allocated(empty_ref()) }
+        return allocated(bump(mgr, hdr, start, bytes, charge))
+    }
+}
+
+fn size_valid(size: usize) -> bool {
+    return size <= 9223372036854710271
+}
+
+@export("keel_mem_alloc_from")
+fn alloc_from(manager: usize, size: usize, alignment: usize, caller_pc: u64) -> ManagedRef {
+    if manager == 0 || !size_valid(size) { return empty_ref() }
+    let mgr = at[Manager](manager)
+    let address = lease_addr(manager)
+    let state = admit_manager(mgr)
+    if !live(state) { return empty_ref() }
+    let result = allocate(mgr, size, alignment, state == SHARED_BUSY, false, caller_pc)
+    leave(address, state)
+    if !result.needs_gate { return result.value }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let retry = admit_manager(mgr)
+    if !live(retry) { return empty_ref() }
+    let value = allocate(mgr, size, alignment, retry == SHARED_BUSY, true, caller_pc).value
+    leave(address, retry)
+    return value
+}
+
+fn padded_request(size: usize, alignment: usize) -> usize {
+    let bytes: usize = if size == 0 { 8 } else { size }
+    let padding = if alignment > BYTE_ALIGN { alignment - BYTE_ALIGN } else { 0 }
+    return bytes.wrapping_add(padding)
+}
+
+@export("keel_mem_alloc_aligned_from")
+fn alloc_aligned(manager: usize, size: usize, alignment: usize, caller_pc: u64) -> usize {
+    if (alignment & alignment.wrapping_sub(1)) != 0 {
+        unsafe { keel_trap("invalid scoped allocation alignment") }
+    }
+    let request = padded_request(size, alignment)
+    if request < size { return 0 }
+    let base = alloc_from(manager, request, BYTE_ALIGN, caller_pc).payload
+    if base == 0 || alignment <= BYTE_ALIGN { return base }
+    return align_to(base, alignment)
+}
+
+@export("keel_island_root_fits_budget")
+fn root_fits_budget(budget: i64, size: usize, alignment: usize) -> bool {
+    let request = padded_request(size, alignment)
+    if request < size || !size_valid(request) { return false }
+    let rounded = align_to(request, BYTE_ALIGN)
+    let grow = request > LARGE_THRESHOLD || rounded > CHUNK_BYTES - START
+    let charge = rounded + START + (if grow { START } else { 0 })
+    return charge as i64 <= budget
+}
+
+@export("keel_chunk_from_ptr")
+fn chunk_from_ptr(address: usize) -> usize { return address & ~(CHUNK_BYTES - 1) }
+
+@export("keel_chunk_flags")
+fn chunk_flags(chunk: usize) -> u32 {
+    if chunk == 0 { return 0 }
+    let slot = unsafe { (*at[Header](chunk)).island_flags }
+    return if slot == 0 { 0 } else { unsafe { *at[u32](slot) } }
+}
+
+@export("keel_mem_cell_alloc")
+fn cell_alloc(size: i64, alignment: i64) -> usize {
+    let cell = if size >= 0 && alignment > 0 {
+        unsafe { keel_mem_scoped_alloc(keel_mem_current(), size as usize, alignment as usize) }
+    } else { 0 }
+    if cell == 0 { unsafe { keel_trap("UnsafeCell allocation failed") } }
+    return cell
+}
+
+// The chunk gate pins the record. Pin the binding before reading its owner,
+// since cached retirement can detach it without taking the gate.
+fn admit_ref(entry: *mut ChunkRecord, address: usize, generation: u64,
+             check_generation: bool, ending: bool) -> i32 {
+    let binding = builtin.addr(entry) + CHUNK_RECORD_BINDING_OFFSET
+    if !atomic_cmpxchg_u32_raw(binding, BOUND, BOUND | PINNED, 0) { return -1 }
+    defer { let _ = atomic_fetch_and_u32(binding, ~PINNED) }
+    unsafe {
+        let lease = (*entry).arena
+        let state = admit(lease)
+        let base = (*entry).base
+        let valid_state = state == SHARED_BUSY || (if ending { state == RETIRED_SHARED } else { state == PRIVATE_BUSY })
+        if valid_state && (!check_generation || (*at[Header](base)).generation == generation) && contains(base, address) {
+            return if state == PRIVATE_BUSY { share(lease) } else { state }
+        }
+        leave(lease, state)
+        return -1
+    }
+}
+
+@export("keel_mem_admit_legacy_ref")
+fn admit_legacy_ref(address: usize, payload: usize, generation: u64, check: bool, ending: bool) -> i32 {
+    if address == 0 { return -1 }
+    let entry = at[ChunkRecord](address)
+    if !is_arena(entry) { return -1 }
+    return admit_ref(entry, payload, generation, check, ending)
+}
+
+@export("keel_mem_admit_arena_ref")
+fn admit_arena_ref(address: usize, payload: usize, generation: usize, ending: bool, out: usize) -> bool {
+    let expected: u64 = if generation == 0 { 0 } else { unsafe { *at[u64](generation) } }
+    let state = admit_ref(at[ChunkRecord](address), payload, expected, generation != 0, ending)
+    if state < 0 { return false }
+    store[i32](out, state)
+    return true
+}
+
+@export("keel_mem_is_arena_chunk")
+fn is_arena_chunk(address: usize) -> bool { return is_arena(at[ChunkRecord](address)) }
+
+@export("keel_mem_chunk_birth")
+fn chunk_birth(ref: ManagedRef, out: usize) -> bool {
+    if ref.payload == 0 || out == 0 { return false }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let address = find_chunk(chunk_from_ptr(ref.payload))
+    let state = admit_legacy_ref(address, ref.payload, ref.generation, true, false)
+    if state < 0 { return false }
+    unsafe {
+        let entry = at[ChunkRecord](address)
+        let birth = *at[Birth]((*entry).base + sizeof[Header]() as usize)
+        leave((*entry).arena, state)
+        if birth.origin_mgr_id == 0 { return false }
+        store[Birth](out, birth)
+        return true
+    }
+}
+
+@export("keel_mem_store_legacy_borrow_slots")
+fn store_borrow_slots(address: usize, slots: usize) {
+    unsafe { store[usize](address + CHUNK_RECORD_LEGACY_BORROWS_OFFSET, slots) }
+}
+
+@export("keel_mem_adjust_arena_borrows")
+fn adjust_borrows(address: usize, delta: i32, state: i32) {
+    let entry = at[ChunkRecord](address)
+    unsafe {
+        let base = (*entry).base
+        let hdr = at[Header](base)
+        let lease = at[Lease]((*entry).arena)
+        store[i32](builtin.addr(lease) + LEASE_STATS_OFFSET + STATS_ACTIVE_BORROWS_OFFSET, *at[i32](builtin.addr(lease) + LEASE_STATS_OFFSET + STATS_ACTIVE_BORROWS_OFFSET) + (delta))
+        if delta > 0 && (*hdr).active_borrows == 1 {
+            remove(chain_for(entry), address)
+        } else if delta < 0 && (*hdr).active_borrows == 0 {
+            free((*entry).legacy_borrows)
+            store[usize](builtin.addr(entry) + CHUNK_RECORD_LEGACY_BORROWS_OFFSET, 0)
+            if state == SHARED_BUSY {
+                append(chain_for(entry), address)
+            } else {
+                let poison = sanitize_enabled()
+                if poison { poison_chunk(entry) }
+                let pool = pool_global()
+                store[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET, *at[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET) - (1))
+                keel_alloc_track_domain_release(base, TRACK_CHUNK)
+                if (*entry).kind == ARENA { return_borrowed_chunk(address, poison) }
+                else { delete_chunk(address) }
+            }
+        }
+    }
+}
+
+@export("keel_mem_adjust_legacy_borrows")
+fn adjust_legacy_borrows(address: usize, delta: i32, state: i32) {
+    let hdr = unsafe { at[Header]((*at[ChunkRecord](address)).base) }
+    unsafe { store[i32](builtin.addr(hdr) + HEADER_ACTIVE_BORROWS_OFFSET, *at[i32](builtin.addr(hdr) + HEADER_ACTIVE_BORROWS_OFFSET) + (delta)) }
+    adjust_borrows(address, delta, state)
+}
+
+@repr(.c)
+struct DmaPin {
+    next: usize,
+    manager: usize,
+    address: usize,
+    chunk: usize,
+    count: u32,
+}
+
+fn find_dma_pin(manager: usize, payload: usize) -> *mut usize {
+    let mut link = at[usize](unsafe { keel_mem_dma_slot() })
+    unsafe {
+        while *link != 0 {
+            let pin = at[DmaPin](*link)
+            if (*pin).manager == manager && (*pin).address == payload { break }
+            link = at[usize](*link)
+        }
+    }
+    return link
+}
+
+fn find_dma_in_chain(chain: Chain, payload: usize) -> usize {
+    let mut address = chain.first
+    unsafe {
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            if contains((*entry).base, payload) { return address }
+            address = (*entry).arena_next
+        }
+    }
+    return 0
+}
+
+fn find_dma_chunk(lease_address: usize, payload: usize) -> usize {
+    let lease = at[Lease](lease_address)
+    unsafe {
+        let regular = find_dma_in_chain((*lease).available, payload)
+        if regular != 0 { return regular }
+        let large = find_dma_in_chain((*lease).oversized, payload)
+        if large != 0 { return large }
+
+        // First borrows remove chunks from the arena chains. The pool still
+        // indexes them, including oversized chunks with interior addresses.
+        let mut address = (*pool_global()).owned_chunks
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            let binding = builtin.addr(entry) + CHUNK_RECORD_BINDING_OFFSET
+            if atomic_cmpxchg_u32_raw(binding, BOUND, BOUND | PINNED, 0) {
+                let owned = (*entry).arena == lease_address
+                let _ = atomic_fetch_and_u32(binding, ~PINNED)
+                if owned && is_arena(entry) && contains((*entry).base, payload) { return address }
+            }
+            address = (*entry).pool_next
+        }
+    }
+    return 0
+}
+
+@export("kova_arena_dma_pin")
+fn dma_pin(manager: usize, payload: usize) -> bool {
+    if manager == 0 || payload == 0 { return false }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let address = lease_addr(manager)
+    let lease = at[Lease](address)
+    let mgr = at[Manager](manager)
+    let mut state = admit(address)
+    defer { leave(address, state) }
+    unsafe {
+        if !live(state) || (*mgr).modal || (*lease).stats.active_borrows == 2147483647 { return false }
+        let link = find_dma_pin(manager, payload)
+        let mut pin = at[DmaPin](*link)
+        let entry = if *link == 0 { find_dma_chunk(address, payload) } else { (*pin).chunk }
+        if entry == 0 { return false }
+        if *link == 0 {
+            let fresh = calloc(1, sizeof[DmaPin]() as usize)
+            if fresh == 0 { return false }
+            pin = at[DmaPin](fresh)
+            *pin = DmaPin { next: 0, manager: manager, address: payload, chunk: entry, count: 0 }
+            *link = fresh
+        }
+        if state == PRIVATE_BUSY { state = share(address) }
+        store[u32](builtin.addr(pin) + DMA_PIN_COUNT_OFFSET, *at[u32](builtin.addr(pin) + DMA_PIN_COUNT_OFFSET) + (1))
+        adjust_legacy_borrows(entry, 1, state)
+        return true
+    }
+}
+
+@export("kova_arena_dma_unpin")
+fn dma_unpin(manager: usize, payload: usize) -> bool {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    unsafe {
+        let link = find_dma_pin(manager, payload)
+        if *link == 0 { return false }
+        let pin = at[DmaPin](*link)
+        let entry = (*pin).chunk
+        let address = (*at[ChunkRecord](entry)).arena
+        let state = admit(address)
+        store[u32](builtin.addr(pin) + DMA_PIN_COUNT_OFFSET, *at[u32](builtin.addr(pin) + DMA_PIN_COUNT_OFFSET) - (1))
+        if (*pin).count == 0 {
+            *link = (*pin).next
+            free(builtin.addr(pin))
+        }
+        adjust_legacy_borrows(entry, -1, state)
+        // The final retired borrow may have freed its lease.
+        if state == SHARED_BUSY { leave(address, state) }
+        return true
+    }
+}
+
+@repr(.c)
+struct DmaCompletion { operation: u64 }
+
+@export("kova_arena_dma_final_completion")
+fn final_completion(operation: u64) -> DmaCompletion { return DmaCompletion { operation: operation } }
+
+@export("keel_mem_island_event")
+fn island_event(island: usize, event: u32) {
+    unsafe {
+        if event == 0 {
+            keel_perf_count(5, 1)
+            keel_alloc_track_domain_record(island, 2, 88)
+        } else if event == 1 || event == 2 { keel_perf_count(5 + event, 1) }
+        else if event == 3 { keel_alloc_track_domain_release(island, 2) }
+    }
+}
+
+@repr(.c)
+struct StageSite {
+    bytes: u64,
+    chunks: usize,
+    largest: usize,
+}
+
+extern "C" fn keel_mem_resident_bytes() -> u64
+extern "C" fn keel_mem_peak_resident_bytes() -> u64
+extern "C" fn keel_mem_print_stage(phase: String, rss: u64, peak: u64, used: i64, bytes: u64, objects: i64)
+extern "C" fn keel_mem_print_site(phase: String, id: u32, bytes: u64, chunks: usize, largest: usize)
+
+fn census(chain: Chain, sites: usize) -> u64 {
+    let mut total: u64 = 0
+    let mut address = chain.first
+    unsafe {
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            let base = (*entry).base
+            let hdr = at[Header](base)
+            let used = (*hdr).used_bytes as usize
+            let bytes = align_to(used, CHUNK_BYTES) as u64
+            total += bytes
+            if sites != 0 {
+                let birth = *at[Birth](base + sizeof[Header]() as usize)
+                let site = at[StageSite](sites + birth.pc_stack_id as usize * sizeof[StageSite]() as usize)
+                let mut value = *site
+                value.bytes += bytes
+                value.chunks += 1
+                if (*entry).kind == ARENA_LARGE {
+                    let payload = used - (*hdr).arena_first_offset as usize
+                    if payload > value.largest { value.largest = payload }
+                }
+                *site = value
+            }
+            address = (*entry).arena_next
+        }
+    }
+    return total
+}
+
+@export("keel_stage_mem_trace")
+fn stage_mem_trace(phase: String) {
+    unsafe {
+        set_obs_mode(1)
+        let rss = keel_mem_resident_bytes()
+        let peak = keel_mem_peak_resident_bytes()
+        let sites = calloc(2050, sizeof[StageSite]() as usize)
+        defer { free(sites) }
+        let mut used: i64 = 0
+        let mut objects: i64 = 0
+        let mut chunks: u64 = 0
+        let manager = keel_mem_current()
+        if manager != 0 && (manager & 1) == 0 {
+            let state = admit_manager(at[Manager](manager))
+            let address = lease_addr(manager)
+            let lease = at[Lease](address)
+            if live(state) {
+                used = (*lease).stats.used_bytes
+                objects = (*lease).stats.live_objects
+                chunks = census((*lease).available, sites) + census((*lease).oversized, sites)
+            }
+            leave(address, state)
+        }
+        keel_mem_print_stage(phase, rss, peak, used, chunks, objects)
+        if sites == 0 { return }
+        for _ in 0..5 {
+            let mut top: u32 = 0
+            let mut value = *at[StageSite](sites)
+            for i in 1..2050 {
+                let candidate = *at[StageSite](sites + i as usize * sizeof[StageSite]() as usize)
+                if candidate.bytes > value.bytes {
+                    top = i as u32
+                    value = candidate
+                }
+            }
+            if value.bytes == 0 { break }
+            keel_mem_print_site(phase, top, value.bytes, value.chunks, value.largest)
+            store[u64](sites + top as usize * sizeof[StageSite]() as usize, 0)
+        }
+    }
+}

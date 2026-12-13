@@ -1,0 +1,422 @@
+// Virtual-thread handles coordinate stackful and stackless schedulers.
+package rt.sync.vthread_manager
+
+import rt.atomic.{atomic_load_bool, atomic_store_bool, atomic_load_usize, atomic_store_usize,
+                  atomic_exchange_usize, atomic_exchange_u32, atomic_store_u32}
+
+const OVERLOADED: i64 = 1
+const SHUTTING_DOWN: i64 = 2
+const MAX_SIZE: usize = 18446744073709551615
+const MAX_DEADLINE: u64 = 9223372036854775807
+
+const M_CPU_GATE: usize = 0
+const M_CPU: usize = 8
+const M_SCHED: usize = 16
+const M_STACKLESS: usize = 24
+const M_WORKERS: usize = 32
+const M_MAX_TASKS: usize = 40
+const M_ISOLATED: usize = 48
+const M_SHUTDOWN: usize = 49
+const M_BYTES: usize = 56
+
+@repr(.c)
+struct TaskStats {
+    spawned: u64, completed: u64, active: usize, steals: u64,
+}
+
+@repr(.c)
+struct SlStats {
+    spawned: i64, completed: i64, active: i64, suspends: i64,
+    frame_bytes_live: i64, frame_bytes_peak: i64, stackful_fallbacks: i64,
+}
+
+@repr(.c)
+struct SpawnPermit {
+    reservation: usize, payload: usize, run: usize, drop: usize, canceled: bool,
+}
+
+@repr(.c)
+struct Dispatch {
+    entry: i64, arg: i64,
+}
+
+type VthreadEntry = extern "C" fn(usize)
+type PermitEntry = extern "C" fn(i64)
+type ScopeEntry = extern "C" fn(usize, usize, usize) -> i32
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn kova_vthread_alloc(bytes: usize) -> usize
+extern "C" fn kova_vthread_stackless_gate() -> usize
+extern "C" fn kova_vthread_stackful_stats(sched: usize, isolated: bool, out: usize)
+extern "C" fn kova_vthread_cpu_run(pool: usize, entry: usize, arg: i64) -> i32
+extern "C" fn kova_sl_read_stats(sched: usize, out: usize, global: bool)
+extern "C" fn keel_os_mutex_lock(gate: usize)
+extern "C" fn keel_os_mutex_unlock(gate: usize)
+extern "C" fn keel_os_mutex_destroy(gate: usize)
+extern "C" fn keel_ws_sched_create(workers: usize, max_tasks: usize) -> usize
+extern "C" fn keel_local_sched_create(max_tasks: usize) -> usize
+extern "C" fn keel_ws_sched_destroy(sched: usize)
+extern "C" fn keel_local_sched_destroy(sched: usize)
+extern "C" fn keel_ws_sched_wait_idle(sched: usize, deadline: u64) -> bool
+extern "C" fn keel_local_sched_wait_idle(sched: usize, deadline: u64) -> bool
+extern "C" fn keel_ws_sched_num_workers(sched: usize) -> usize
+extern "C" fn keel_ws_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn keel_local_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn keel_sl_sched_create(workers: usize, max_tasks: usize) -> usize
+extern "C" fn keel_sl_sched_create_local(max_tasks: usize) -> usize
+extern "C" fn keel_sl_sched_destroy(sched: usize)
+extern "C" fn keel_sl_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn keel_sl_sched_wait_idle(sched: usize, deadline: i64) -> i32
+extern "C" fn keel_sl_record_stackful_fallback()
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_task_is_canceled() -> bool
+extern "C" fn keel_task_is_cancelled() -> bool
+extern "C" fn keel_task_ambient_cancel() -> usize
+extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+extern "C" fn kova_sched_select_cancel_deadline(cancel: usize) -> i64
+extern "C" fn keel_offload_pool_create(workers: usize, capacity: usize) -> usize
+extern "C" fn keel_offload_pool_destroy(pool: usize)
+extern "C" fn keel_sched_prepare_spawn(ws: usize, local: usize, entry: VthreadEntry, arg: usize, reservation: usize) -> i32
+extern "C" fn keel_sched_commit_spawn(reservation: usize)
+extern "C" fn keel_sched_abort_spawn(reservation: usize)
+extern "C" fn keel_vscope_create_ws(sched: usize, cancel: usize, deadline: i64) -> usize
+extern "C" fn keel_vscope_create_local(sched: usize, cancel: usize, deadline: i64) -> usize
+extern "C" fn keel_vscope_spawn(scope: i64, entry: ScopeEntry, arg: usize) -> i32
+extern "C" fn keel_vscope_cancel(scope: i64)
+extern "C" fn keel_vscope_join(scope: i64) -> i32
+extern "C" fn keel_vscope_destroy(scope: i64)
+extern "C" fn keel_fn_keel_vthread_entry(entry: i64, arg: i64)
+
+fn manager_read[T](base: usize, offset: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](base + offset) }
+}
+
+fn manager_write[T](base: usize, offset: usize, value: T) {
+    unsafe {
+        let slot = ptr.from_addr[*mut T](base + offset)
+        *slot = value
+    }
+}
+
+fn manager_isolated(manager: usize) -> bool { return manager_read[bool](manager, M_ISOLATED) }
+fn manager_sched(manager: usize) -> usize { return manager_read[usize](manager, M_SCHED) }
+
+fn manager_closing(manager: usize) -> bool { return atomic_load_bool(manager + M_SHUTDOWN, .Acquire) }
+fn manager_stackless(manager: usize) -> usize { return atomic_load_usize(manager + M_STACKLESS, .Acquire) }
+
+fn manager_create(workers: i64, max_tasks: i64, isolated: bool) -> i64 {
+    if workers < 0 || max_tasks < 0 { return 0 }
+    let manager = unsafe { kova_vthread_alloc(M_BYTES) }
+    if manager == 0 { return 0 }
+    let count = builtin.lossy_to[usize](workers)
+    let limit = builtin.lossy_to[usize](max_tasks)
+    let sched = unsafe {
+        if isolated { keel_ws_sched_create(count, limit) } else { keel_local_sched_create(limit) }
+    }
+    if sched == 0 {
+        unsafe { keel_os_mutex_destroy(manager_read[usize](manager, M_CPU_GATE)); free(manager) }
+        return 0
+    }
+    manager_write[usize](manager, M_SCHED, sched)
+    manager_write[usize](manager, M_WORKERS, count)
+    manager_write[usize](manager, M_MAX_TASKS, limit)
+    manager_write[bool](manager, M_ISOLATED, isolated)
+    return builtin.lossy_to[i64](manager)
+}
+
+@export("keel_vthread_isolated_create")
+fn isolated_create(workers: i64, max_tasks: i64) -> i64 {
+    return manager_create(workers, max_tasks, true)
+}
+
+@export("keel_vthread_local_create")
+fn local_create(max_tasks: i64) -> i64 { return manager_create(0, max_tasks, false) }
+
+fn manager_lock_stackless() -> usize {
+    let gate = unsafe { kova_vthread_stackless_gate() }
+    while atomic_exchange_u32(gate, 1) != 0 {}
+    return gate
+}
+
+fn manager_enable_stackless_locked(manager: usize) -> usize {
+    let mut sl = manager_stackless(manager)
+    if sl == 0 {
+        let cap = manager_read[usize](manager, M_MAX_TASKS)
+        sl = unsafe {
+            if manager_isolated(manager) { keel_sl_sched_create(manager_read[usize](manager, M_WORKERS), cap) }
+            else { keel_sl_sched_create_local(cap) }
+        }
+        if sl != 0 { atomic_store_usize(manager + M_STACKLESS, sl, .Release) }
+    }
+    return sl
+}
+
+fn manager_wait_stackful(manager: usize, deadline: i64) -> bool {
+    let sched = manager_sched(manager)
+    let time = builtin.lossy_to[u64](deadline)
+    return unsafe {
+        if manager_isolated(manager) { keel_ws_sched_wait_idle(sched, time) }
+        else { keel_local_sched_wait_idle(sched, time) }
+    }
+}
+
+fn manager_stats_stackful(manager: usize) -> TaskStats {
+    let mut stats = TaskStats { spawned: 0, completed: 0, active: 0, steals: 0 }
+    unsafe { kova_vthread_stackful_stats(manager_sched(manager), manager_isolated(manager),
+        builtin.addr(builtin.stack_addr(stats))) }
+    return stats
+}
+
+fn manager_stats_stackless(sl: usize, global: bool) -> SlStats {
+    let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0, frame_bytes_live: 0,
+        frame_bytes_peak: 0, stackful_fallbacks: 0 }
+    unsafe { kova_sl_read_stats(sl, builtin.addr(builtin.stack_addr(stats)), global) }
+    return stats
+}
+
+fn manager_drained(manager: usize, sl: usize, deadline: i64) -> bool {
+    let stackful_idle = manager_wait_stackful(manager, deadline)
+    let stackless_idle = unsafe { keel_sl_sched_wait_idle(sl, deadline) } != 0
+    if !stackful_idle || !stackless_idle { return false }
+    // Tasks can submit to the other lane while it drains.
+    return manager_stats_stackful(manager).active == 0 && manager_stats_stackless(sl, false).active == 0
+}
+
+fn manager_now() -> i64 {
+    return builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() } & MAX_DEADLINE)
+}
+
+@export("keel_vthread_destroy")
+fn manager_destroy(handle: i64) {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 { return }
+    let gate = manager_lock_stackless()
+    atomic_store_bool(manager + M_SHUTDOWN, true, .Release)
+    let sl = atomic_exchange_usize(manager + M_STACKLESS, 0)
+    atomic_store_u32(gate, 0, .Release)
+    unsafe {
+        if sl != 0 {
+            while !manager_drained(manager, sl, manager_now().wrapping_add(1000000)) {}
+            keel_sl_sched_destroy(sl)
+        } else {
+            manager_wait_stackful(manager, 0)
+        }
+        if manager_isolated(manager) { keel_ws_sched_destroy(manager_sched(manager)) }
+        else { keel_local_sched_destroy(manager_sched(manager)) }
+        keel_offload_pool_destroy(manager_read[usize](manager, M_CPU))
+        keel_os_mutex_destroy(manager_read[usize](manager, M_CPU_GATE))
+        free(manager)
+    }
+}
+
+@export("keel_vthread_join")
+fn manager_join(handle: i64, deadline: i64) -> i64 {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 || deadline < 0 { return 0 }
+    while true {
+        let sl = manager_stackless(manager)
+        let next = manager_now().wrapping_add(1000000)
+        let slice = if deadline > 0 && deadline < next { deadline } else { next }
+        let drained = if sl != 0 { manager_drained(manager, sl, slice) }
+            else { manager_wait_stackful(manager, slice) && manager_stackless(manager) == 0 }
+        if drained { return 1 }
+        if (deadline > 0 && manager_now() >= deadline) || slice == deadline { return 0 }
+    }
+    return 0
+}
+
+@export("keel_vthread_offload_cpu")
+fn manager_offload(handle: i64, entry: usize, arg: i64) -> i64 {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 || entry == 0 ||
+        unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(keel_task_ambient_cancel()) } ||
+        manager_closing(manager) {
+        return SHUTTING_DOWN
+    }
+    unsafe {
+        let gate = manager_read[usize](manager, M_CPU_GATE)
+        keel_os_mutex_lock(gate)
+        let mut pool = manager_read[usize](manager, M_CPU)
+        if pool == 0 {
+            let workers: usize = if manager_isolated(manager) { keel_ws_sched_num_workers(manager_sched(manager)) } else { 2 }
+            let limit = manager_read[usize](manager, M_MAX_TASKS)
+            pool = keel_offload_pool_create(workers, if limit == 0 { 64 } else { limit })
+            manager_write[usize](manager, M_CPU, pool)
+        }
+        keel_os_mutex_unlock(gate)
+        if pool == 0 { return OVERLOADED }
+        let status = kova_vthread_cpu_run(pool, entry, arg)
+        if status == 0 { return 0 }
+        if status == 9 { return OVERLOADED } // KEEL_IO_WOULD_BLOCK
+        if status == 2 { return SHUTTING_DOWN } // KEEL_IO_CLOSED
+        return -1
+    }
+}
+
+@export("keel_vthread_spawn_native")
+fn manager_spawn_native(handle: i64, entry: usize, arg: usize) -> i64 {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 || entry == 0 || manager_closing(manager) { return SHUTTING_DOWN }
+    unsafe {
+        if manager_stackless(manager) != 0 { keel_sl_record_stackful_fallback() }
+        let sched = manager_sched(manager)
+        return (if manager_isolated(manager) { keel_ws_sched_spawn(sched, entry, arg) }
+            else { keel_local_sched_spawn(sched, entry, arg) }) as i64
+    }
+}
+
+@export("keel_vthread_spawn_stackless")
+fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 || entry == 0 { return SHUTTING_DOWN }
+    // Keep the scheduler attached through admission. Destroy drains it after
+    // closing this gate to further submissions and detaching the scheduler.
+    let gate = manager_lock_stackless()
+    let status = if manager_closing(manager) { SHUTTING_DOWN } else {
+        let sl = manager_enable_stackless_locked(manager)
+        if sl == 0 { OVERLOADED } else { unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64 }
+    }
+    atomic_store_u32(gate, 0, .Release)
+    return status
+}
+
+fn run_permit(address: usize) {
+    let permit = manager_read[SpawnPermit](address, 0)
+    let entry = if permit.canceled || unsafe { keel_task_is_cancelled() } {
+        manager_read[PermitEntry](address, 24)
+    } else {
+        manager_read[PermitEntry](address, 16)
+    }
+    unsafe { entry(builtin.lossy_to[i64](address)) }
+}
+
+@export("keel_vthread_spawn_prepare")
+fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 || unsafe { keel_task_is_cancelled() } || manager_closing(manager) { return -SHUTTING_DOWN }
+    if size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return -OVERLOADED }
+    let header = sizeof[SpawnPermit]() as usize
+    let align = builtin.lossy_to[usize](alignment)
+    let bytes = builtin.lossy_to[usize](size)
+    if align > MAX_SIZE - header || bytes > MAX_SIZE - header - align { return -OVERLOADED }
+    let permit = unsafe { malloc(header + bytes + align) }
+    if permit == 0 { return -OVERLOADED }
+    let mask = align - 1
+    manager_write[usize](permit, 8, ((permit + header) + mask) & ~mask)
+    let callback: VthreadEntry = |opaque: usize| { run_permit(opaque) }
+    unsafe {
+        let sched = manager_sched(manager)
+        let isolated = manager_isolated(manager)
+        let status = keel_sched_prepare_spawn(if isolated { sched } else { 0 },
+            if isolated { 0 } else { sched }, callback, permit, permit)
+        if status != 0 {
+            free(permit)
+            return -(status as i64)
+        }
+    }
+    return builtin.lossy_to[i64](permit)
+}
+
+@export("keel_vthread_spawn_permit_storage")
+fn spawn_permit_storage(handle: i64) -> i64 {
+    return builtin.lossy_to[i64](manager_read[usize](builtin.lossy_to[usize](handle), 8))
+}
+
+@export("keel_vthread_spawn_permit_commit")
+fn spawn_permit_commit(handle: i64, run: usize, drop: usize) {
+    let permit = builtin.lossy_to[usize](handle)
+    manager_write[usize](permit, 16, run)
+    manager_write[usize](permit, 24, drop)
+    manager_write[bool](permit, 32, unsafe { keel_task_is_cancelled() })
+    unsafe { keel_sched_commit_spawn(manager_read[usize](permit, 0)) }
+}
+
+@export("keel_vthread_spawn_permit_abort")
+fn spawn_permit_abort(handle: i64) {
+    let permit = builtin.lossy_to[usize](handle)
+    unsafe { keel_sched_abort_spawn(manager_read[usize](permit, 0)); free(permit) }
+}
+
+fn manager_stats(handle: i64) -> TaskStats {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 { return TaskStats { spawned: 0, completed: 0, active: 0, steals: 0 } }
+    let mut stats = manager_stats_stackful(manager)
+    let sl = manager_stackless(manager)
+    if sl != 0 {
+        let stackless = manager_stats_stackless(sl, false)
+        stats.spawned = stats.spawned.wrapping_add(builtin.lossy_to[u64](stackless.spawned))
+        stats.completed = stats.completed.wrapping_add(builtin.lossy_to[u64](stackless.completed))
+        stats.active = stats.active.wrapping_add(builtin.lossy_to[usize](stackless.active))
+    }
+    return stats
+}
+
+@export("keel_vthread_spawned")
+fn manager_spawned(handle: i64) -> i64 { return builtin.lossy_to[i64](manager_stats(handle).spawned) }
+
+@export("keel_vthread_completed")
+fn manager_completed(handle: i64) -> i64 { return builtin.lossy_to[i64](manager_stats(handle).completed) }
+
+@export("keel_vthread_active")
+fn manager_active(handle: i64) -> i64 { return builtin.lossy_to[i64](manager_stats(handle).active) }
+
+@export("keel_sl_stats_spawned")
+fn stackless_spawned() -> i64 { return manager_stats_stackless(0, true).spawned }
+
+@export("keel_sl_stats_suspends")
+fn stackless_suspends() -> i64 { return manager_stats_stackless(0, true).suspends }
+
+@export("keel_sl_stats_frame_bytes_peak")
+fn stackless_peak() -> i64 { return manager_stats_stackless(0, true).frame_bytes_peak }
+
+@export("keel_vthread_call_entry")
+fn call_entry(entry: i64, arg: i64) { unsafe { keel_fn_keel_vthread_entry(entry, arg) } }
+
+fn run_scoped(cancel: usize, call_address: usize) -> i32 {
+    let call = manager_read[Dispatch](call_address, 0)
+    unsafe {
+        free(call_address)
+        let deadline = kova_sched_select_cancel_deadline(cancel)
+        if keel_cancel_is_canceled(cancel) ||
+            (deadline > 0 && keel_monotonic_now_ns() >= builtin.lossy_to[u64](deadline)) {
+            return -1
+        }
+        keel_fn_keel_vthread_entry(call.entry, call.arg)
+    }
+    return 0
+}
+
+@export("keel_vthread_scope_create")
+fn scope_create(handle: i64, deadline: i64) -> i64 {
+    let manager = builtin.lossy_to[usize](handle)
+    if manager == 0 || deadline < 0 { return 0 }
+    let sched = manager_sched(manager)
+    return builtin.lossy_to[i64](unsafe {
+        if manager_isolated(manager) { keel_vscope_create_ws(sched, 0, deadline) }
+        else { keel_vscope_create_local(sched, 0, deadline) }
+    })
+}
+
+@export("keel_vthread_scope_spawn_dispatch")
+fn scope_spawn(scope: i64, entry: i64, arg: i64) -> i64 {
+    if scope == 0 { return SHUTTING_DOWN }
+    let address = unsafe { malloc(sizeof[Dispatch]() as usize) }
+    if address == 0 { return OVERLOADED }
+    manager_write[Dispatch](address, 0, Dispatch { entry: entry, arg: arg })
+    let callback: ScopeEntry = |cancel: usize, call_address: usize, _result: usize| { return run_scoped(cancel, call_address) }
+    let status = unsafe { keel_vscope_spawn(scope, callback, address) }
+    if status != 0 { unsafe { free(address) } }
+    return status as i64
+}
+
+@export("keel_vthread_scope_cancel")
+fn scope_cancel(scope: i64) { if scope != 0 { unsafe { keel_vscope_cancel(scope) } } }
+
+@export("keel_vthread_scope_join")
+fn scope_join(scope: i64) -> i64 {
+    return if scope == 0 { -1 } else { unsafe { keel_vscope_join(scope) } as i64 }
+}
+
+@export("keel_vthread_scope_destroy")
+fn scope_destroy(scope: i64) { unsafe { keel_vscope_destroy(scope) } }

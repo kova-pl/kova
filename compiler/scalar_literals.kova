@@ -3,6 +3,8 @@ package kova_stage1
 import runtime_abi
 import state
 import lexer
+import hir_frontend
+import snapshot_forms
 
 extern "C" fn keel_rt_host_strtof(text: String) -> f32
 
@@ -69,6 +71,11 @@ fn literal_divrem(value: u128, radix: u64) -> (u128, u128) {
 }
 
 fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool, code: String) -> String {
+    let (text, _) = checked_integer_literal(st, pos, ty, negative, code)
+    return text
+}
+
+fn checked_integer_literal(st: CompilerState, pos: i64, ty: i64, negative: bool, code: String) -> (String, u64) {
     let text: String = token_text(st, pos)
     let len: i64 = str_len(text)
     let base: u128 = builtin.lossy_to[u128](integer_base(str_at(text, 1)))
@@ -77,7 +84,7 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
     let start: i64 = i
     if i == len {
         report_error_at(st, pos, "E0001", "expected digits after the integer base prefix")
-        return "0"
+        return ("0", 0)
     }
     // Literal validation uses the selected target, including wasm32 usize/isize.
     let width: i64 = integer_bit_width_for_target(ty, configured_pointer_width(st))
@@ -92,7 +99,7 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
         let digit: i64 = digit_value(str_at(text, i))
         if digit < 0 || builtin.lossy_to[u128](digit) >= base {
             report_error_at(st, pos, "E0001", "invalid digit in integer literal")
-            return "0"
+            return ("0", 0)
         }
         let part: u128 = builtin.lossy_to[u128](digit)
         if value > quotient || (value == quotient && part > remainder) {
@@ -103,7 +110,7 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
     }
     if too_large {
         report_error_at(st, pos, code, "integer literal is out of range for " + type_name(st, ty))
-        return "0"
+        return ("0", 0)
     }
     let mut digits: String = ""
     if base == 10 {
@@ -113,8 +120,9 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
     } else {
         digits = unsigned_literal_text(value)
     }
-    if negative && value != 0 { return "-" + digits }
-    return digits
+    let bits = builtin.truncate[u64](value)
+    if negative && value != 0 { return ("-" + digits, if bits == 0 { 0 } else { ~bits + 1 }) }
+    return (digits, bits)
 }
 
 fn unsigned_literal_text(value: u128) -> String {
@@ -212,8 +220,11 @@ fn render_numeric(st: CompilerState, id: i64, ty: i64) -> String {
     if op == 0 {
         let mut value: String = token_text(st, pos)
         if is_integer_type(ty) {
-            value = integer_literal_text(st, pos, ty, left != 0)
+            let (digits, bits) = checked_integer_literal(st, pos, ty, left != 0, "E0202")
+            value = digits
             if ty == 17 || ty == 18 { return wide_integer_literal(ty, value) }
+            return hir_frontend_record(st, "(scalar " + ty_to_kir(st, ty) + " " + value + ")", ty,
+                HirFrontendValue.Integer(bits))
         } else if ty == 15 && !f32_literal_in_range(value) {
             report_error_at(st, pos, "E0202", "float literal is out of range for f32")
         }
@@ -221,13 +232,14 @@ fn render_numeric(st: CompilerState, id: i64, ty: i64) -> String {
     }
     let lhs: String = render_numeric(st, left, ty)
     if op == -1 {
-        return "(un - " + lhs + ")"
+        return hir_frontend_unary(st, "(un - " + lhs + ")", ty, "-", lhs)
     }
     if op == 126 {
-        return "(un ~ " + lhs + ")"
+        return hir_frontend_unary(st, "(un ~ " + lhs + ")", ty, "~", lhs)
     }
     let rhs: String = render_numeric(st, ivec_get(node, 4), ty)
-    return "(bin " + token_text(st, pos) + " " + lhs + " " + rhs + ")"
+    let operator = token_text(st, pos)
+    return hir_frontend_binary(st, "(bin " + operator + " " + lhs + " " + rhs + ")", ty, operator, lhs, rhs)
 }
 
 fn resolve_numeric(st: CompilerState, value: String, expected: i64) -> String {
@@ -241,4 +253,34 @@ fn resolve_numeric(st: CompilerState, value: String, expected: i64) -> String {
     }
     set_last_ty(st, ty)
     return render_numeric(st, node, ty)
+}
+
+// Read a resolved scalar or unary negation. Use a wider accumulator so both
+// u64::MAX and the magnitude of i64::MIN can be represented during evaluation.
+fn scalar_integer_constant(st: CompilerState, value: String, ty: i64) -> Option[i128] {
+    let width = integer_bit_width_for_target(ty, configured_pointer_width(st))
+    if !is_integer_type(ty) || width <= 0 || width > 64 ||
+        !(str_starts_with(value, "(scalar ") || str_starts_with(value, "(un - ")) { return None }
+    let form = snapshot_form(value)
+    if !form.valid { return None }
+    let mut start = 0
+    while body_token(form, start + 1) == "un" && body_token(form, start + 2) == "-" { start += 3 }
+    if body_token(form, start + 1) != "scalar" || body_token(form, start + 2) != ty_to_kir(st, ty) {
+        return None
+    }
+    let raw = body_token(form, start + 3)
+    let negative = str_at(raw, 0) == 45
+    let Some(magnitude) = lkp_magnitude(raw, if negative { 1 } else { 0 }, 10) else { return None }
+    let mut number = builtin.to[i128](magnitude)
+    if negative { number = -number }
+    let unsigned = is_unsigned_type(ty)
+    let one: i128 = 1
+    let limit = one << builtin.to[i128](if unsigned { width } else { width - 1 })
+    let lower: i128 = if unsigned { 0 } else { -limit }
+    while start > 0 {
+        number = -number
+        if number < lower || number >= limit { return None }
+        start -= 3
+    }
+    return Some(number)
 }

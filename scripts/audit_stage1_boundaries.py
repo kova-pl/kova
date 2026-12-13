@@ -486,12 +486,20 @@ def resolves_to_stage1(source, name, root):
 
 def layering_violations(root):
     violations = []
-    for layer, base in (("std", root / "std"), ("rt", root / "runtime"), ("rt", root / "rt")):
+    source_layers = (
+        ("core", root / "core"),
+        ("std", root / "std"),
+        ("rt", root / "runtime"),
+        ("rt", root / "rt"),
+    )
+    for layer, base in source_layers:
         for path in keel_files(base):
             for name, line in import_records(path):
                 reason = None
                 if layer == "std" and in_namespace(name, "rt"):
                     reason = "imports rt namespace"
+                elif layer == "core" and not in_namespace(name, "core"):
+                    reason = "shared core imports outside core namespace"
                 elif in_namespace(name, "stage1"):
                     reason = "imports stage1 namespace"
                 elif resolves_to_stage1(path, name, root):

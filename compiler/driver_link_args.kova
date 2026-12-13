@@ -1,0 +1,51 @@
+//! Linker arguments for hosts that consume Kova-generated objects.
+package kova_stage1
+
+import driver_cli
+import llvm_lower_link
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, replace_all}
+
+fn driver_link_arg_quote(arg: String) -> String {
+    let mut safe = byte_len(arg) > 0
+    for i in 0..byte_len(arg) {
+        let c = byte_at(arg, i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+            c == 95 || c == 46 || c == 47 || c == 58 || c == 64 || c == 37 || c == 43 || c == 61 || c == 44 || c == 45) {
+            safe = false
+        }
+    }
+    return if safe { arg } else { "'" + replace_all(arg, "'", "'\\''") + "'" }
+}
+
+pub fn driver_link_args_usage() -> String {
+    return "Usage: kova print-link-args [--target=<triple>] [--emit-obj-runtime] [--json]\n" +
+        "Append these arguments after your objects with cc/c++ on Unix, link.exe on Windows, or wasm-ld for Wasm.\n" +
+        "--emit-obj-runtime explicitly requests the native runtime for build --emit-obj (the native default).\n" +
+        "Use --json to pass the args array directly to a linker or handle paths that contain spaces.\n"
+}
+
+pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
+    let args = Vec[String].new()
+    defer args.destroy()
+    let target = try lil_external_link_args(args, driver_option(plan, "--target") ?? "",
+        driver_has_option(plan, "--emit-obj-runtime"))
+    if driver_has_option(plan, "--json") {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_str("target", target)
+        json.begin_field_array("args")
+        for arg in args { json.elem_str(arg) }
+        json.end_array()
+        json.end_object()
+        return Ok(json.finish() + "\n")
+    }
+    let mut output = ""
+    for arg in args {
+        if output != "" { output = output + " " }
+        output = output + driver_link_arg_quote(arg)
+    }
+    return Ok(output + "\n")
+}

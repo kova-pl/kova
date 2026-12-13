@@ -1,0 +1,68 @@
+package rt.http.send
+
+import rt.http.pool.{http_read}
+import rt.http.scan.{SOCKET_INTERRUPTED, SOCKET_PENDING, tls_status}
+import rt.http.shutdown.{HTTP_IO_FAILED, WAIT_OK, WRITE_READY, deadline_after, wait_socket,
+                        readiness_error, keel_cancel_current, keel_cancel_is_canceled}
+import rt.http.wire.{Wire, wire_lookup}
+
+extern "C" fn keel_tls_write(tls: i64, data: usize, size: i64, deadline: u64) -> i64
+extern "C" fn kova_pal_http_sendv(fd: i64, head: usize, head_len: i32, body: usize, body_len: i32) -> i64
+
+const MAX_SPAN: i64 = 2147483647
+
+fn send_tls_span(state: Wire, bytes: usize, length: i64) -> i64 {
+    let deadline = deadline_after(state.idle_ns)
+    let mut sent: i64 = 0
+    while sent < length {
+        let count = tls_status(unsafe { keel_tls_write(state.tls, bytes + builtin.lossy_to[usize](sent), length - sent, deadline) })
+        if count <= 0 { return if count == 0 { HTTP_IO_FAILED as i64 } else { count } }
+        sent += count
+    }
+    return sent
+}
+
+pub fn wire_send_parts(handle: i64, head: usize, head_size: i64, body: usize, body_size: i64) -> i64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 || head_size < 0 || body_size < 0 || (head_size != 0 && head == 0) ||
+       (body_size != 0 && body == 0) || head_size > 9223372036854775807 - body_size {
+        return HTTP_IO_FAILED as i64
+    }
+    let state = http_read[Wire](wire)
+    if state.fd < 0 { return HTTP_IO_FAILED as i64 }
+    if state.tls != 0 {
+        let first = send_tls_span(state, head, head_size)
+        if first < 0 { return first }
+        let second = send_tls_span(state, body, body_size)
+        return if second < 0 { second } else { first + second }
+    }
+
+    let cancel = unsafe { keel_cancel_current() }
+    let total = head_size + body_size
+    let mut deadline = deadline_after(state.idle_ns)
+    let mut sent: i64 = 0
+    while sent < total {
+        if unsafe { keel_cancel_is_canceled(cancel) } { return HTTP_IO_FAILED as i64 }
+        let first = if sent < head_size { sent } else { head_size }
+        let second = sent - first
+        // Each Windows vector span has a 32-bit length. Bound the sum so the
+        // POSIX and Winsock leaves can share progress and retry handling.
+        let head_left = head_size - first
+        let head_part = if head_left < MAX_SPAN { head_left } else { MAX_SPAN }
+        let body_left = body_size - second
+        let body_part = if body_left < MAX_SPAN - head_part { body_left } else { MAX_SPAN - head_part }
+        let count = unsafe { kova_pal_http_sendv(state.fd,
+            head + builtin.lossy_to[usize](first), builtin.lossy_to[i32](head_part),
+            body + builtin.lossy_to[usize](second), builtin.lossy_to[i32](body_part)) }
+        if count > 0 {
+            sent += count
+            deadline = deadline_after(state.idle_ns)
+            continue
+        }
+        if count == SOCKET_INTERRUPTED { continue }
+        if count != SOCKET_PENDING { return HTTP_IO_FAILED as i64 }
+        let ready = wait_socket(state.fd, WRITE_READY, cancel, deadline)
+        if ready != WAIT_OK { return readiness_error(ready) as i64 }
+    }
+    return sent
+}

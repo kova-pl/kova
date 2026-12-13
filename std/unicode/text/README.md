@@ -1,7 +1,7 @@
 # Kova Unicode Text
 
 `std.unicode.text` implements Unicode 16.0.0 extended grapheme cluster
-segmentation and bounded canonical NFC normalization. Its property, combining
+segmentation and bounded canonical NFC and NFD normalization. Its property, combining
 class, decomposition, and composition data is generated from the pinned
 `tools/unicode16` pipeline rather than maintained by hand.
 
@@ -62,6 +62,9 @@ assert_eq(normalized, expected)
 canonical composition. Hangul is decomposed and composed algorithmically.
 Composition exclusions from Unicode 16 are respected because compositions are
 read from the generated table.
+
+`nfd(text, limits)` performs the same bounded canonical decomposition and
+ordering without composition. It uses the same UTF-8 validation and limits.
 
 `NfcLimits` makes the resource boundary explicit:
 

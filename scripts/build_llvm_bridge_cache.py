@@ -2,9 +2,10 @@
 """Build or restore a self-contained LLVM bridge ar archive on macOS and Linux.
 
 Pass the compiler command as a JSON array. It runs from a read-only snapshot
-root containing compiler/backend/llvm/bridge, with {output} replaced by a private
-artifact path. Use paths relative to that root for bridge inputs and absolute
-paths for files outside the snapshot. The command template is hashed along
+root containing the bridge directory and its runtime relocator header, with
+{output} replaced by a private artifact path. Use paths relative to that root
+for bridge inputs (including -Iruntime/native) and absolute paths for files
+outside the snapshot. The command template is hashed along
 with the supplied target, toolchain identities and effective build options.
 Include relevant environment settings and external dependencies in those objects.
 
@@ -25,7 +26,9 @@ import subprocess
 import sys
 import tempfile
 
-from check_cpp_loc_guard import BRIDGE_DIR, ROOT, bridge_cache_key, raise_walk_error
+from check_cpp_loc_guard import (
+    BRIDGE_DIR, HOTPATCH_RELOC_HEADER, ROOT, bridge_cache_key, raise_walk_error,
+)
 
 
 ENTRY_SCHEMA = "keel-llvm-bridge-artifact-v1"
@@ -89,6 +92,13 @@ def snapshot_bridge_inputs(root, snapshot, configuration):
         shutil.copy(source, destination)
 
     shutil.copytree(bridge, snapshot / BRIDGE_DIR, symlinks=True, copy_function=copy_regular_file)
+    relocator = root / HOTPATCH_RELOC_HEADER
+    if relocator.exists() or relocator.is_symlink():
+        if relocator.resolve() != relocator:
+            raise ValueError(f"symbolic link among bridge inputs: {relocator}")
+        destination = snapshot / HOTPATCH_RELOC_HEADER
+        destination.parent.mkdir(parents=True)
+        copy_regular_file(relocator, destination)
     # The fingerprint helper rejects any symlinks copied into the snapshot.
     key = bridge_cache_key(snapshot, **configuration)
     for directory, _, files in os.walk(snapshot, topdown=False, onerror=raise_walk_error):

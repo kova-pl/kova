@@ -17,13 +17,14 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import unittest
 
+from compiler_sidecar import stage_distribution_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE1 = ROOT / "compiler"
-STD = ROOT / "std"
 # The acceptance preset writes build/macos-arm64-release/kova beside the
 # runtime archives.  Honor KOVA and other preset directories when present.
 DEFAULT_COMPILER = next(
@@ -62,7 +63,7 @@ import std.collections.{Vec}
 import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_buf_free}
 import std.text.{byte_len, byte_slice}
 
-extern "c" fn keel_argv(idx: i64) -> String
+extern "C" fn keel_argv(idx: i64) -> String
 
 fn escaped_quote() -> String {
     let buffer = unsafe { keel_buf_new() }
@@ -190,18 +191,31 @@ class AgentStreamTests(unittest.TestCase):
             KEEL_CACHE_DIR=str(cls.work / "cache"),
             KEEL_GLOBAL_CACHE_DIR=str(cls.work / "global-cache"),
             KEEL_FRONTEND_CACHE="0",
-            KEEL_STD_DIR=str(STD),
             TMPDIR=str(cls.work),
             TMP=str(cls.work),
             TEMP=str(cls.work),
         )
+        # This white-box probe imports compiler internals. Stage it inside a
+        # canonical distribution, as the shared Stage-1 harness does.
+        for tree in ("std", "core", "runtime", "x"):
+            shutil.copytree(ROOT / tree, cls.work / tree)
+        sources = cls.work / "compiler"
+        sources.mkdir()
+        cls.env.update(KEEL_SOURCE_ROOT=str(cls.work), KEEL_INSTALLED_ROOT=str(cls.work),
+                       KEEL_STD_DIR=str(cls.work / "std"), KOVA_STD_DIR=str(cls.work / "std"))
         for name in ("obs_agent_stream.kova", "runtime_abi.kova"):
-            (cls.work / name).write_bytes((STAGE1 / name).read_bytes())
-        cls.source = cls.work / "main.kova"
+            (sources / name).write_bytes((STAGE1 / name).read_bytes())
+        cls.source = sources / "main.kova"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
+        compiler = stage_distribution_compiler(cls.compiler, cls.work)
+        for directory in (cls.compiler.parent, cls.compiler.parent.parent):
+            response = directory / "keel_backend_libs.rsp"
+            if response.is_file():
+                cls.env.setdefault("KEEL_BACKEND_RSP", str(response))
+                break
         result = subprocess.run(
-            [cls.compiler, "build", cls.source, "-o", cls.binary],
+            [compiler, "build", cls.source, "-o", cls.binary],
             cwd=cls.work, env=cls.env, capture_output=True, timeout=300,
         )
         if result.returncode:

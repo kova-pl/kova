@@ -1,5 +1,6 @@
 package kova_stage1
 
+import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
 import llvm_kir_parse.{lkp_hash_shard}
 
@@ -16,6 +17,7 @@ import scalar_literals
 import value_equality
 import move_flow
 import hir_frontend
+import hir_contracts
 import hir_kir
 import evacuation
 import patterns
@@ -62,6 +64,20 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
     let exprs: i64 = ivec_get(list, 0)
     let preludes: i64 = ivec_get(list, 1)
     let types: i64 = ivec_get(list, 2)
+    let mut operand = 0
+    while operand < svec_len(exprs) {
+        let value = svec_get(exprs, operand)
+        let ty = ivec_get(types, operand)
+        if ivec_get(ivec_get(list, 3), operand) == 0 && parameter_scalar_copy(st, ty, value) {
+            // Evaluate the copy in its argument's prelude, preserving order.
+            // Mutable argument places must keep their original identity.
+            let previous = begin_capture(st)
+            svec_set(exprs, operand, temporary_value(st, ty, value))
+            let copy = end_capture(st, previous)
+            svec_set(preludes, operand, svec_get(preludes, operand) + copy)
+        }
+        operand += 1
+    }
     let mut last: i64 = svec_len(preludes) - 1
     while last >= 0 && str_eq(svec_get(preludes, operand_index(last, first)), "") {
         last -= 1
@@ -71,7 +87,12 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
         let index: i64 = operand_index(i, first)
         emit_statements(st, svec_get(preludes, index))
         if i < last && ivec_get(types, index) >= 0 && ivec_get(ivec_get(list, 3), index) == 0 {
-            svec_set(exprs, index, temporary_value(st, ivec_get(types, index), svec_get(exprs, index)))
+            let ty = ivec_get(types, index)
+            let value = svec_get(exprs, index)
+            let origin = placement_origin(st, ty, value)
+            let temporary = temporary_value(st, ty, value)
+            remember_placement_origin(st, temporary, origin)
+            svec_set(exprs, index, temporary)
         }
         i += 1
     }
@@ -97,9 +118,9 @@ fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, 
             i += 1
         }
         let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
-        let value: String = temporary_value(st, ty, "(ARRAY_SUB " + svec_get(values, 0) + " " +
-            svec_get(values, 1) + " " + svec_get(values, 2) + ")")
-        remember_placement(st, value, read_state_cell(st.scope_depth))
+        let range = "(ARRAY_SUB " + svec_get(values, 0) + " " + svec_get(values, 1) + " " + svec_get(values, 2) + ")"
+        let value = temporary_value(st, ty, hir_frontend_operand_form(st, range, ty, "ARRAY_SUB", values))
+        remember_placement_origin(st, value, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
         set_last_ty(st, ty)
         return value
     }
@@ -111,7 +132,7 @@ fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, 
     }
     if kind == 18 {
         set_last_ty(st, base_ty)
-        return "(SLICE_RANGE" + args + ")"
+        return hir_frontend_operand_form(st, "(SLICE_RANGE" + args + ")", base_ty, "SLICE_RANGE", ivec_get(operands, 0))
     }
     report_error_at(st, pos, "E0202", "slicing requires an array, slice, or String")
     set_last_ty(st, -1)
@@ -144,6 +165,18 @@ fn parse_cast(st: CompilerState, value: String) -> String {
     let integral: bool = is_integer_type(source) || source == 16 || source == 2
     if source != target && !(is_numeric_type(target) && (integral || is_float_type(source))) && !(target == 16 && integral) {
         report_error_at(st, pos, "E0202", "unsupported cast from " + type_name(st, source) + " to " + type_name(st, target))
+        set_last_ty(st, -1)
+        return value
+    }
+    let caller_pkg: String = package_name(st, pos)
+    let bootstrap_exempt: bool = str_starts_with(caller_pkg, "rt.")
+    if source != target && !bootstrap_exempt && (!is_numeric_type(source) || !is_numeric_type(target) || !lossless_numeric_conversion(st, source, target)) {
+        report_error_at(st, pos, "E0973",
+            "[HIR_NUMERIC_CAST_AMBIGUOUS] legacy lossy or sign-changing `as` cast from `" +
+            type_name(st, source) + "` to `" + type_name(st, target) +
+            "` is removed in v0.5; repair: use `builtin.to[" + type_name(st, target) +
+            "](x)`, `x.try_to[" + type_name(st, target) + "]()`, `builtin.truncate[" +
+            type_name(st, target) + "](x)`, or `builtin.bitcast[" + type_name(st, target) + "](x)`")
         set_last_ty(st, -1)
         return value
     }
@@ -241,24 +274,26 @@ fn lazy_call_binding(st: CompilerState, module: i64, root: String) -> String {
     return ""
 }
 
-fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: String, effects: i64, receiver: i64) {
+fn check_lazy_call_effects(st: CompilerState, pos: i64, id: i64, name: String, effects: i64, receiver: i64) {
+    let declaration = ivec_get(st.fn_positions, id)
     if !is_lazy_import_call(st, pos, declaration, name, receiver) {
-        check_call_effects(st, pos, name, effects)
+        check_resolved_call_effects(st, pos, id, name, effects, false)
         return
     }
     mark_suspend_root(st)
+    note_body_effect(st, pos, "load " + name, BODY_EFFECT_IO | BODY_EFFECT_SUSPEND)
     let caller = read_state_cell(st.current_fn_flags)
     if has_decl_flag(caller, 128) || err_boundary_active(st) {
         report_error_at(st, pos, "E0920", "cannot call lazy-imported module inside @no_suspend function")
         return
     }
-    check_call_effects(st, pos, name, effects - effects % 2)
+    check_resolved_call_effects(st, pos, id, name, effects - effects % 2, true)
 }
 
 // Only the scalar survives lowering. Package and source coordinates are
 // independent of the absolute checkout path.
 fn cold_error_site(st: CompilerState, pos: i64) -> String {
-    let file = path_basename(svec_get(st.tok_files, pos))
+    let file = host_path_basename(svec_get(st.tok_files, pos))
     let key = package_name(st, pos) + ":" + file + ":" + i64_text(token_line(st, pos)) +
         ":" + i64_text(ivec_get(st.tok_cols, pos))
     let hash = sym_index_hash(key) & 4294967295
@@ -267,8 +302,9 @@ fn cold_error_site(st: CompilerState, pos: i64) -> String {
 
 fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
     if !declaration_in_package(st, owner, "std.err", "AnyError") { return -1 }
+    if str_eq(name, "new") { return lookup_fn(st, method_name(st, owner, "__msg_at")) }
     if str_eq(name, "coded") || str_eq(name, "msg") || str_eq(name, "context") ||
-        str_eq(name, "context_coded") || str_eq(name, "from_report") || str_eq(name, "aggregate") {
+        str_eq(name, "context_coded") || str_eq(name, "aggregate") {
         return lookup_fn(st, method_name(st, owner, "__" + name + "_at"))
     }
     return -1
@@ -284,13 +320,59 @@ fn has_mutable_arguments(operands: i64) -> bool {
     return false
 }
 
+const PERF_COPY_ARG: i64 = 1
+const PERF_COPY_RETURN: i64 = 2
+const PERF_COPY_LOAD: i64 = 3
+const PERF_COPY_STORE: i64 = 4
+
+fn perf_lint_annotated(st: CompilerState, id: i64) -> bool {
+    return function_annotation(st, id, "hot") != 0 || function_annotation(st, id, "no_alloc") != 0
+}
+
+fn perf_lint_in_loop(st: CompilerState) -> bool {
+    let scope = current_suspend_scope(st)
+    return read_state_cell(st.loop_depth) > 0 ||
+        (scope != -1 && scope == read_state_cell(st.perf_lint_condition))
+}
+
+fn perf_lint_active(st: CompilerState) -> bool {
+    return read_state_cell(st.perf_lint_sites) != 0 &&
+        (perf_lint_in_loop(st) || perf_lint_annotated(st, current_suspend_scope(st)))
+}
+
+fn perf_lint_record(st: CompilerState, pos: i64, ty: i64, kind: i64, argument: i64) {
+    if !is_struct_type(st, ty) || pos < 0 { return }
+    let sites = read_state_cell(st.perf_lint_sites)
+    let _pos = ivec_push(sites, pos)
+    let _ty = ivec_push(sites, ty)
+    let _kind = ivec_push(sites, kind)
+    let _argument = ivec_push(sites, argument)
+}
+
+fn perf_lint_call(st: CompilerState, pos: i64, params: i64, moves: i64, ret: i64, operands: i64, first: i64) {
+    if !perf_lint_active(st) { return }
+    let borrows = ivec_get(operands, 3)
+    for index in first..ivec_len(params) {
+        if ivec_get(moves, index) == 0 && ivec_get(borrows, index) == 0 {
+            perf_lint_record(st, pos, ivec_get(params, index), PERF_COPY_ARG, index - first + 1)
+        }
+    }
+    perf_lint_record(st, pos, ret, PERF_COPY_RETURN, 0)
+}
+
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
+    if read_state_cell(st.contract_context) != 0 { hir_contract_check_call(st, pos, id) }
     check_arena_collection(st, pos, get_last_ty(st))
+    if id >= 0 && read_state_cell(st.perf_lint_sites) != 0 {
+        let first = if source_has_extension(target, ".$place") { 1 } else { 0 }
+        perf_lint_call(st, pos, fn_param_types(st, id), ivec_get(st.fn_moves, id), fn_ret(st, id), operands, first)
+    }
     let call = "(call " + target + args + ")"
     let record = read_state_cell(st.analysis_site_index) != 0 && id >= 0
     if !has_mutable_arguments(operands) || id < 0 {
+        serial_observe_call(st, pos, id, operands, call)
         if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, call) }
-        return call
+        return hir_frontend_call(st, call, get_last_ty(st), target, ivec_get(operands, 0))
     }
     let flags = ivec_get(st.fn_flags, id)
     let values = ivec_get(operands, 0)
@@ -375,7 +457,7 @@ fn cold_error_display(st: CompilerState, pos: i64, trait_ty: i64, source: i64, n
         receiver_moves(ivec_get(st.fn_moves, id), name) || container_mut_receiver(st, id) {
         return ""
     }
-    check_call_effects(st, pos, name, declared_effect_mask(flags))
+    check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
     check_err_boundary_callee(st, pos, name, id)
     return "(call " + svec_get(st.fn_names, id) + " " + binding + ")"
 }
@@ -405,15 +487,9 @@ fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, 
     if !declaration_in_package(st, target, "std.err", "AnyError") { return "" }
     let kind = aggregate_kind(st, source)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
-    if declaration_in_package(st, source, "std.err", "ErrReport") {
-        let id = cold_error_site_method(st, target, "from_report")
-        if id < 0 { return "" }
-        check_call_effects(st, pos, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)))
-        return "(call " + svec_get(st.fn_names, id) + " " + binding + cold_error_site(st, pos) + ")"
-    }
     let id = cold_error_site_method(st, target, "coded")
     if id < 0 { return "" }
-    check_call_effects(st, pos, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)))
+    check_resolved_call_effects(st, pos, id, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)), false)
     let fallback = "(str " + kir_quote(aggregate_base_name(st, source)) + ")"
     let trait_ty = trait_in_package(st, "ErrorDisplay", token_package(st, ivec_get(aggregate_entry(st, target), 0)))
     let code = cold_error_display(st, pos, trait_ty, source, "error_code", binding)
@@ -432,7 +508,7 @@ fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, b
     let flags: i64 = ivec_get(st.fn_flags, id)
     if id >= 0 && !has_receiver(st, id) && has_decl_flag(flags, 16) && fn_ret(st, id) == target &&
         ivec_len(params) == 1 && ivec_get(params, 0) == source {
-        check_call_effects(st, pos, "from", declared_effect_mask(flags))
+        check_resolved_call_effects(st, pos, id, "from", declared_effect_mask(flags), false)
         return "(call " + from + " " + binding + ")"
     }
     let cold = cold_error_conversion(st, pos, target, source, binding)
@@ -522,24 +598,34 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
             // Return from the failure arm directly, keeping the success value
             // in its original layout and materializing the packet before cleanup.
             let cold = new_temporary(st)
+            let call = error_site_call(st, pos, false)
             result = "(catch " + operand + " " + error_name + " " + ty_to_kir(st, err) +
                 " (block (let " + cold + " " +
-                ty_to_kir(st, target) + " " + conversion + ")" + errdefer_statements(st, 0, "(bool 1)") +
+                ty_to_kir(st, target) + " " + conversion + ")" +
+                (if call == "" { "" } else { " (expr" + call + ")" }) + errdefer_statements(st, 0, "(bool 1)") +
                 " (ret (wrap err " + ty_to_kir(st, ret) + " (var " + cold + ")))))"
         } else {
             let input = if can_widen_error(st, target, err) { operand } else {
                 convert_try_result(st, pos, ty, target, operand)
             }
             let input_ty = get_last_ty(st)
-            result = "(try " + cleanup_exit_value(st, 0, input_ty,
-                preserve_returning_cold_error(st, input_ty, input)) + ")"
+            let prepared = cleanup_exit_value(st, 0, input_ty, preserve_returning_cold_error(st, input_ty, input))
+            let site = error_site_call(st, pos, false)
+            result = "(try " + prepared + site + ")"
+            let hook = if site == "" { "" } else { str_slice(site, 1, str_len(site)) }
+            result = hir_frontend_recover(st, result, type_component(st, ty, 0), "try", prepared, "", -1, hook)
         }
         set_last_ty(st, type_component(st, ty, 0))
+        let bytes = owned_bytes_evidence(st, ty, operand)
+        if bytes >= 0 {
+            result = bytes_value_with_evidence(st, get_last_ty(st), result, bytes, placement_origin(st, ty, operand))
+        }
         flow_value_use(st, operand_pos, operand, ty, 9)
         let success: i64 = flow_split(st, "")
         flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
         flow_exit_bindings(st, 0, pos)
         flow_select(st, success)
+        lint_flow_try_success(st, pos)
     }
     return result
 }
@@ -570,6 +656,7 @@ fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
     emit_stmt(st, "RET", "ret", " (wrap none " + ty_to_kir(st, ret) + ")")
     emit_control(st, "ENDIF", "))")
     flow_select(st, success)
+    lint_flow_try_success(st, pos)
     set_last_ty(st, payload)
     let name: String = new_temporary(st)
     let fallback: String = pattern_unreachable_value(st, payload)
@@ -680,11 +767,17 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
             return defer_numeric(st, fallback, kind, pos, left_ty, right_ty)
         }
     }
-    let mut right: String = resolve_numeric(st, rhs, left_ty)
-    let right_type: i64 = get_last_ty(st)
+    let outer_expected: i64 = read_state_cell(st.expected_expr_ty)
+    let shift_ctx_lhs: bool = (kind == 256 || kind == 257) && deferred_numeric(left_ty) && is_integer_type(outer_expected)
+    let mut right: String = resolve_numeric(st, rhs, if shift_ctx_lhs { outer_expected } else { left_ty })
+    let mut right_type: i64 = get_last_ty(st)
     set_last_ty(st, left_ty)
-    let mut left: String = resolve_numeric(st, lhs, right_type)
+    let mut left: String = resolve_numeric(st, lhs, if shift_ctx_lhs { outer_expected } else { right_type })
     let mut left_type: i64 = get_last_ty(st)
+    if shift_ctx_lhs && is_integer_type(left_type) && is_integer_type(right_type) && left_type != right_type {
+        right = "(cast " + ty_to_kir(st, left_type) + " " + right + ")"
+        right_type = left_type
+    }
     if (kind == 11 || kind == 12) && left_type == 5 && aggregate_kind(st, right_type) == 4 &&
         str_eq(left, "(wrap none opt:i64)") {
         left = "(wrap none " + ty_to_kir(st, right_type) + ")"
@@ -723,7 +816,7 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     if kind == 17 {
         return track_scoped_allocation(st, expression)
     }
-    return expression
+    return hir_frontend_binary(st, expression, result, token_text(st, pos), left, right)
 }
 
 // Only delimiters and keywords decide whether this catch is in an outer
@@ -809,30 +902,6 @@ const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
 // decide policy and isolate callbacks use the Wave 2 recovery ABI.
 const WITH_ERR_NO_SUSPEND_FLAG: i64 = 4096
 
-// `may_suspend` means "can switch the active Keel coroutine while the trap
-// frame is live". Blocking waits that park the native carrier in place
-// (`keel_sync_mutex_lock`, `keel_sync_sem_acquire`,
-// `keel_sync_completion_wait`) are not coroutine yields on that carrier and
-// are deliberately not listed here; the runtime still fatal-traps if a
-// coroutine suspends inside an active trap isolation boundary.
-fn is_suspend_primitive(name: String) -> bool {
-    return str_eq(name, "keel_coro_yield") || str_eq(name, "keel_io_reactor_sleep_ns") ||
-        str_eq(name, "keel_io_reactor_wait_fd") || str_eq(name, "keel_sync_chan_recv") ||
-        str_eq(name, "keel_sync_chan_send") || str_eq(name, "keel_sync_chan_reserve") ||
-        str_eq(name, "keel_vthread_chan_recv") ||
-        str_eq(name, "keel_vthread_chan_send") || str_eq(name, "keel_ffi_offload_blocking") ||
-        str_eq(name, "keel_vthread_offload_cpu") ||
-        str_eq(name, "keel_vthread_select") || str_eq(name, "keel_select_wait") ||
-        str_starts_with(name, "keel_abi_select_wait") ||
-        (str_starts_with(name, "keel_mpmc_chan_") && suspend_ends_with(name, "_wait")) ||
-        (str_starts_with(name, "keel_reactor_") && suspend_contains(name, "_wait"))
-}
-
-fn suspend_ends_with(s: String, suffix: String) -> bool {
-    if str_len(suffix) > str_len(s) { return false }
-    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
-}
-
 fn current_suspend_scope(st: CompilerState) -> i64 {
     return read_state_cell(st.suspend_scope)
 }
@@ -861,6 +930,7 @@ fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
         return
     }
     mark_suspend_root(st)
+    note_body_effect(st, pos, name, BODY_EFFECT_SUSPEND)
     if err_boundary_active(st) {
         report_error_at(st, pos, "E0220",
             "`with (err: ...)` body cannot call suspendable operation `" + name +
@@ -942,22 +1012,31 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
     let reason = if is_result { HIR_EXIT_ERROR } else { HIR_EXIT_NORMAL }
     flow_activation_exit(st, state, activation, pos, reason)
     flow_select(st, success)
+    lint_flow_try_success(st, pos)
     set_last_ty(st, ok)
+    let call = if is_result { error_site_call(st, pos, false) } else { "" }
     return "(match_expr " + ty_to_kir(st, ok) + " " + input +
         " (arm " + tag + ":" + ok_name + ":" + ty_to_kir(st, ok) + " " + ok_value + ")" +
         " (arm " + failure + " (block" + (if is_result { errdefer_statements(st, activation.defers, "(bool 1)") } else { "" }) +
+        (if call == "" { "" } else { " (expr" + call + ")" }) +
         " (set" + activation_result_assignment(activation, returned) + ") (break))))"
 }
 
-fn activation_buffer_crosses(st: CompilerState, facts: i64) -> bool {
-    return (facts & HIR_MODAL_BUFFER) == 0 ||
-        (read_state_cell(st.evacuated_from) != 0 && read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame))
+fn activation_buffer_crosses(st: CompilerState, ty: i64, value: String) -> bool {
+    let origin = island_value_origin(st, ty, value)
+    if origin == 0 { return true }
+    let mut frame = ivec_get(read_state_cell(st.island_frame), 0)
+    while frame != 0 {
+        if origin == frame { return true }
+        frame = ivec_get(frame, 0)
+    }
+    return false
 }
 
-fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
+fn check_activation_result(st: CompilerState, pos: i64, ty: i64, value: String) {
     if ty < 0 { return }
     let facts = frontend_hir_type_facts(st, ty)
-    if !hir_modal_type_can_cross(facts) || !activation_buffer_crosses(st, facts) {
+    if !hir_modal_type_can_cross(facts) || ((facts & HIR_MODAL_BUFFER) != 0 && !activation_buffer_crosses(st, ty, value)) {
         report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
     }
 }

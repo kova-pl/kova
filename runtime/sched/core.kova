@@ -1,0 +1,159 @@
+//! Unified queue admission and wait settlement for stackful and stackless descriptors.
+
+package rt.sched.core
+
+import rt.sync.wait_core.{WaitIdentity, WAIT_STATE_COMPLETED, WAIT_STATE_PARKED, wait_slot_park, wait_slot_settle, cleanup_reserve_admit, cleanup_reserve_release, ADMISSION_NORMAL, CLEANUP_RELEASE, ADMIT_OK, ADMIT_OVERLOADED}
+import rt.atomic.{atomic_store_u64, kova_atomic_fetch_add_u64_relaxed}
+
+pub const TASK_MODE_STACKFUL: u8 = 1
+pub const TASK_MODE_STACKLESS: u8 = 2
+
+pub const SCHED_RUNNABLE: i32 = 1
+pub const SCHED_PARKED: i32 = 2
+pub const SCHED_DONE: i32 = 3
+
+@repr(.c)
+pub struct UnifiedTaskDesc {
+    pub task_id_gen: u64,
+    pub entry_or_frame_ptr: u64,
+    pub mode: u8,
+    pub is_cleanup: u8,
+    pub pad0: u16,
+    pub site_id: u32,
+    pub state: i32,
+    pub pad1: i32,
+}
+
+@repr(.c)
+pub struct UnifiedSchedCore {
+    pub queue_head: i64,
+    pub queue_tail: i64,
+    pub queue_cap: i64,
+    pub queue_buf_addr: i64,
+    pub cleanup_ledger_addr: i64,
+    pub dispatched_total: u64,
+    pub parked_total: u64,
+    pub cleanup_after_tail: i64,
+    pub cleanup_desc: UnifiedTaskDesc,
+}
+
+// Initialize before publication. The queue owner serializes submit and poll.
+// Cross-thread producers hand off submissions to that owner. Wait callers
+// can settle independently and only mutate the atomic park counter here.
+const QUEUE_HEAD: i64 = 0
+const QUEUE_TAIL: i64 = 1
+const QUEUE_CAP: i64 = 2
+const QUEUE_BUFFER: i64 = 3
+const CLEANUP_LEDGER: i64 = 4
+const DISPATCHED_TOTAL: i64 = 5
+const PARKED_TOTAL_OFFSET: i64 = 48
+const CLEANUP_AFTER_TAIL: i64 = 7
+const CLEANUP_DESC_OFFSET: i64 = 64
+
+@no_alloc
+@no_suspend
+fn parked_counter(core_addr: i64) -> usize {
+    return builtin.lossy_to[usize](core_addr + PARKED_TOTAL_OFFSET)
+}
+
+@no_alloc
+@no_suspend
+pub fn unified_sched_init(core_addr: i64, queue_buf_addr: i64, queue_cap: i64, cleanup_ledger_addr: i64) -> void {
+    if core_addr == 0 { return }
+    unsafe {
+        ptr_store[i64](core_addr, QUEUE_HEAD, 0)
+        ptr_store[i64](core_addr, QUEUE_TAIL, 0)
+        ptr_store[i64](core_addr, QUEUE_CAP, queue_cap)
+        ptr_store[i64](core_addr, QUEUE_BUFFER, queue_buf_addr)
+        ptr_store[i64](core_addr, CLEANUP_LEDGER, cleanup_ledger_addr)
+        ptr_store[u64](core_addr, DISPATCHED_TOTAL, 0)
+        ptr_store[i64](core_addr, CLEANUP_AFTER_TAIL, 0)
+        ptr_store[UnifiedTaskDesc](core_addr + CLEANUP_DESC_OFFSET, 0, UnifiedTaskDesc {
+            task_id_gen: 0, entry_or_frame_ptr: 0, mode: 0, is_cleanup: 0,
+            pad0: 0, site_id: 0, state: 0, pad1: 0,
+        })
+    }
+    atomic_store_u64(parked_counter(core_addr), 0, .Relaxed)
+}
+
+@no_alloc
+@no_suspend
+pub fn unified_sched_submit(core_addr: i64, desc: UnifiedTaskDesc) -> i32 {
+    if core_addr == 0 { return ADMIT_OVERLOADED }
+    let tail = unsafe { ptr_load[i64](core_addr, QUEUE_TAIL) }
+    let ledger = unsafe { ptr_load[i64](core_addr, CLEANUP_LEDGER) }
+    let cleanup_addr = core_addr + CLEANUP_DESC_OFFSET
+    if desc.is_cleanup != 0 {
+        // A rejected descriptor stays with its caller for inline cleanup.
+        if unsafe { ptr_load[UnifiedTaskDesc](cleanup_addr, 0).is_cleanup } != 0 { return ADMIT_OVERLOADED }
+        if ledger != 0 && cleanup_reserve_admit(ledger, CLEANUP_RELEASE) == ADMIT_OVERLOADED {
+            return ADMIT_OVERLOADED
+        }
+        unsafe {
+            ptr_store[UnifiedTaskDesc](cleanup_addr, 0, desc)
+            ptr_store[i64](core_addr, CLEANUP_AFTER_TAIL, tail)
+        }
+    } else {
+        let head = unsafe { ptr_load[i64](core_addr, QUEUE_HEAD) }
+        let capacity = unsafe { ptr_load[i64](core_addr, QUEUE_CAP) }
+        if tail - head >= capacity { return ADMIT_OVERLOADED }
+        if ledger != 0 && cleanup_reserve_admit(ledger, ADMISSION_NORMAL) == ADMIT_OVERLOADED {
+            return ADMIT_OVERLOADED
+        }
+        unsafe {
+            ptr_store[UnifiedTaskDesc](ptr_load[i64](core_addr, QUEUE_BUFFER), tail % capacity, desc)
+            ptr_store[i64](core_addr, QUEUE_TAIL, tail + 1)
+        }
+    }
+    return ADMIT_OK
+}
+
+@no_alloc
+@no_suspend
+pub fn unified_sched_poll_next(core_addr: i64, out_desc_addr: i64) -> i32 {
+    if core_addr == 0 || out_desc_addr == 0 { return 0 }
+    let head = unsafe { ptr_load[i64](core_addr, QUEUE_HEAD) }
+    let ledger = unsafe { ptr_load[i64](core_addr, CLEANUP_LEDGER) }
+    let cleanup_addr = core_addr + CLEANUP_DESC_OFFSET
+    let mut cleanup = unsafe { ptr_load[UnifiedTaskDesc](cleanup_addr, 0) }
+    // The tail at admission puts cleanup behind older normal entries and
+    // ahead of normal entries admitted into the ring after this cleanup.
+    if cleanup.is_cleanup != 0 && head == unsafe { ptr_load[i64](core_addr, CLEANUP_AFTER_TAIL) } {
+        unsafe {
+            ptr_store[UnifiedTaskDesc](out_desc_addr, 0, cleanup)
+            cleanup.is_cleanup = 0
+            ptr_store[UnifiedTaskDesc](cleanup_addr, 0, cleanup)
+        }
+        if ledger != 0 { cleanup_reserve_release(ledger, CLEANUP_RELEASE) }
+    } else {
+        if head >= unsafe { ptr_load[i64](core_addr, QUEUE_TAIL) } { return 0 }
+        unsafe {
+            let index = head % ptr_load[i64](core_addr, QUEUE_CAP)
+            let desc = ptr_load[UnifiedTaskDesc](ptr_load[i64](core_addr, QUEUE_BUFFER), index)
+            ptr_store[UnifiedTaskDesc](out_desc_addr, 0, desc)
+            ptr_store[i64](core_addr, QUEUE_HEAD, head + 1)
+        }
+        if ledger != 0 { cleanup_reserve_release(ledger, ADMISSION_NORMAL) }
+    }
+    unsafe {
+        let total = ptr_load[u64](core_addr, DISPATCHED_TOTAL)
+        ptr_store[u64](core_addr, DISPATCHED_TOTAL, total.wrapping_add(1))
+    }
+    return 1
+}
+
+@no_alloc
+@no_suspend
+pub fn unified_sched_park_wait(core_addr: i64, wait_slot_addr: i64, id: WaitIdentity, _hold_reason: u32) -> i32 {
+    let st = wait_slot_park(wait_slot_addr, id)
+    if st == WAIT_STATE_PARKED && core_addr != 0 {
+        let _previous = kova_atomic_fetch_add_u64_relaxed(parked_counter(core_addr), 1)
+    }
+    return st
+}
+
+@no_alloc
+@no_suspend
+pub fn unified_sched_wake_wait(wait_slot_addr: i64, id: WaitIdentity) -> i32 {
+    return wait_slot_settle(wait_slot_addr, id, WAIT_STATE_COMPLETED)
+}

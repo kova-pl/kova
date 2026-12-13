@@ -11,8 +11,7 @@ import arg_governor.g03_pressure_sampler.{g03_compute_effective_cpu_capacity_mil
 import arg_governor.g13_status_explain.{g13_format_local_resources_json}
 import arg_governor.g15_acceptance_gate.{g15_local_test_job_limit}
 import std.collections.{Vec}
-import std.math.{min_i64, max_i64}
-import std.process.{Cmd, env_get}
+import std.process.{env_get}
 import std.text.{contains, parse_i64, split_vec, split_once, starts_with, trim}
 
 struct ResourceHostSample {
@@ -28,56 +27,45 @@ fn resources_unknown_host() -> ResourceHostSample {
     }
 }
 
-fn resources_output(cmd: Cmd) -> String {
-    let output = cmd.timeout_ms(2000).max_output_bytes(16384).output() catch { return "" }
-    defer output.destroy()
-    if !output.success() { return "" }
-    let value = output.stdout_str() catch { return "" }
-    return value + ""
-}
-
-fn resources_read_linux(path: String) -> String {
-    let cmd = Cmd.new("cat") catch { return "" }
-    return resources_output(cmd.arg(path))
+fn resources_read_text(path: String) -> String {
+    return unsafe { keel_read_file(path) }
 }
 
 fn resources_number(text: String) -> i64 {
     return parse_i64(trim(text)) ?? { ARG_METRIC_UNSUPPORTED }
 }
 
-fn resources_counter(text: String, label: String, suffix: String) -> i64 {
-    let lines = split_vec(text, "\n")
-    defer lines.destroy()
-    for line in lines {
-        if let Some(parts) = split_once(line, ":") {
-            let (key, value) = parts
-            if key == label {
-                let (number, _) = split_once(trim(value), suffix) ?? { (value, "") }
-                return resources_number(number)
-            }
-        }
-    }
-    return ARG_METRIC_UNSUPPORTED
+// The bootstrap compiler builds this module before it can use std.math's LLVM bitcasts.
+fn resources_min(a: i64, b: i64) -> i64 {
+    return if a < b { a } else { b }
+}
+
+fn resources_max(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
 }
 
 fn resources_tighten(value: i64, limit: i64) -> i64 {
-    return if value < 0 { limit } else { min_i64(value, limit) }
+    return if value < 0 { limit } else { resources_min(value, limit) }
+}
+
+fn resources_native_base() -> ResourceHostSample {
+    let cpus = unsafe { keel_rt_host_cpu_count() }
+    let total = unsafe { keel_rt_host_total_memory_bytes() }
+    let avail = unsafe { keel_rt_host_avail_memory_bytes() }
+    return ResourceHostSample {
+        cpu_milli: if cpus > 0 { cpus * 1000 } else { ARG_METRIC_UNSUPPORTED },
+        total_bytes: if total > 0 { total } else { ARG_METRIC_UNSUPPORTED },
+        available_bytes: if avail >= 0 {
+            if total > 0 { resources_min(total, avail) } else { avail }
+        } else { ARG_METRIC_UNSUPPORTED },
+    }
 }
 
 fn resources_linux() -> ResourceHostSample {
-    let cmd = Cmd.new("nproc") catch { return resources_unknown_host() }
-    let cpus = resources_number(resources_output(cmd))
-    let meminfo = resources_read_linux("/proc/meminfo")
-    let total = resources_counter(meminfo, "MemTotal", " kB")
-    let available = resources_counter(meminfo, "MemAvailable", " kB")
-    let mut sample = ResourceHostSample {
-        cpu_milli: if cpus > 0 { cpus * 1000 } else { ARG_METRIC_UNSUPPORTED },
-        total_bytes: if total > 0 { total * 1024 } else { ARG_METRIC_UNSUPPORTED },
-        available_bytes: if available >= 0 { available * 1024 } else { ARG_METRIC_UNSUPPORTED },
-    }
+    let mut sample = resources_native_base()
     let root = "/sys/fs/cgroup"
     let mut directory = root
-    let groups = split_vec(resources_read_linux("/proc/self/cgroup"), "\n")
+    let groups = split_vec(resources_read_text("/proc/self/cgroup"), "\n")
     defer groups.destroy()
     for line in groups {
         if let Some(parts) = split_once(line, "::") {
@@ -90,58 +78,23 @@ fn resources_linux() -> ResourceHostSample {
     }
     let mut quota = ARG_METRIC_UNSUPPORTED
     while true {
-        if let Some(parts) = split_once(trim(resources_read_linux(directory + "/cpu.max")), " ") {
+        if let Some(parts) = split_once(trim(resources_read_text(directory + "/cpu.max")), " ") {
             let (limit, period) = parts
             let cap = resources_number(limit)
             let window = resources_number(period)
-            if cap > 0 && window > 0 { quota = resources_tighten(quota, max_i64(1, cap * 1000 / window)) }
+            if cap > 0 && window > 0 { quota = resources_tighten(quota, resources_max(1, cap * 1000 / window)) }
         }
-        let limit = resources_number(resources_read_linux(directory + "/memory.max"))
+        let limit = resources_number(resources_read_text(directory + "/memory.max"))
         if limit >= 0 {
             sample.total_bytes = resources_tighten(sample.total_bytes, limit)
-            let used = resources_number(resources_read_linux(directory + "/memory.current"))
-            if used >= 0 { sample.available_bytes = resources_tighten(sample.available_bytes, max_i64(0, limit - used)) }
+            let used = resources_number(resources_read_text(directory + "/memory.current"))
+            if used >= 0 { sample.available_bytes = resources_tighten(sample.available_bytes, resources_max(0, limit - used)) }
         }
         if directory == root { break }
-        directory = path_dirname(directory)
+        directory = host_path_dirname(directory)
     }
     if sample.cpu_milli > 0 { sample.cpu_milli = g03_compute_effective_cpu_capacity_milli(sample.cpu_milli, quota, 0) }
     return sample
-}
-
-fn resources_macos() -> ResourceHostSample {
-    let sysctl = Cmd.new("/usr/sbin/sysctl") catch { return resources_unknown_host() }
-    let counters = resources_output(sysctl.arg("hw.logicalcpu").arg("hw.memsize").arg("hw.pagesize"))
-    let cpus = resources_counter(counters, "hw.logicalcpu", "\n")
-    let total = resources_counter(counters, "hw.memsize", "\n")
-    let page = resources_counter(counters, "hw.pagesize", "\n")
-    let vm_stat = Cmd.new("/usr/bin/vm_stat") catch { return resources_unknown_host() }
-    let stats = resources_output(vm_stat)
-    let free_pages = resources_counter(stats, "Pages free", ".")
-    let inactive_pages = resources_counter(stats, "Pages inactive", ".")
-    return ResourceHostSample {
-        cpu_milli: if cpus > 0 { cpus * 1000 } else { ARG_METRIC_UNSUPPORTED },
-        total_bytes: total,
-        available_bytes: if page > 0 && free_pages >= 0 && inactive_pages >= 0 {
-            min_i64(total, (free_pages + inactive_pages) * page)
-        } else { ARG_METRIC_UNSUPPORTED },
-    }
-}
-
-fn resources_windows() -> ResourceHostSample {
-    let cmd = Cmd.new("powershell.exe") catch { return resources_unknown_host() }
-    let counters = resources_output(cmd.arg("-NoProfile").arg("-NonInteractive").arg("-Command").arg(
-        "$os = Get-CimInstance Win32_OperatingSystem; " +
-        "'cpu: ' + [Environment]::ProcessorCount; 'total: ' + $os.TotalVisibleMemorySize; 'free: ' + $os.FreePhysicalMemory"
-    ))
-    let cpus = resources_counter(counters, "cpu", "\n")
-    let total = resources_counter(counters, "total", "\n")
-    let available = resources_counter(counters, "free", "\n")
-    return ResourceHostSample {
-        cpu_milli: if cpus > 0 { cpus * 1000 } else { ARG_METRIC_UNSUPPORTED },
-        total_bytes: if total > 0 { total * 1024 } else { ARG_METRIC_UNSUPPORTED },
-        available_bytes: if available >= 0 { available * 1024 } else { ARG_METRIC_UNSUPPORTED },
-    }
 }
 
 pub fn host_resources_cli(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
@@ -159,12 +112,11 @@ pub fn host_resources_cli(args: Vec[String], out: fn(String) -> bool, err: fn(St
 
     let os = host_os()
     let sample = if os == "linux" { resources_linux() }
-        else if os == "macos" { resources_macos() }
-        else if os == "windows" { resources_windows() }
+        else if os == "macos" || os == "windows" { resources_native_base() }
         else { resources_unknown_host() }
     let max_jobs = resources_number(env_get("KOVA_MAX_JOBS") ?? { "" })
     let policy = g01_synthesize_effective_policy(
-        if sample.cpu_milli > 0 { sample.cpu_milli } else { 1000 }, max_i64(0, sample.total_bytes), false, false,
+        if sample.cpu_milli > 0 { sample.cpu_milli } else { 1000 }, resources_max(0, sample.total_bytes), false, false,
         UserGlobalPolicyInput {
             schema_version: ARG_PROTOCOL_SCHEMA_V1, root_mode: GOV_MODE_ADAPTIVE, profile: PROF_BALANCED,
             has_custom_target_util: false, custom_target_util_milli: 0, user_max_cpu_milli: 0,
@@ -178,7 +130,7 @@ pub fn host_resources_cli(args: Vec[String], out: fn(String) -> bool, err: fn(St
             outer_jobserver_cpu_milli: 0,
         }, 1,
     )
-    let test_memory = min_i64(policy.effective_mem_ceiling_bytes, max_i64(0, sample.available_bytes - policy.host_reserve_bytes))
+    let test_memory = resources_min(policy.effective_mem_ceiling_bytes, resources_max(0, sample.available_bytes - policy.host_reserve_bytes))
     let jobs = g15_local_test_job_limit(sample.cpu_milli, sample.available_bytes, policy.effective_session_cpu_milli, test_memory)
     let report = if option == "--json" {
         g13_format_local_resources_json(os, sample.cpu_milli, sample.total_bytes, sample.available_bytes, policy, test_memory, jobs)

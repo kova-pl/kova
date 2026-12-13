@@ -1,0 +1,122 @@
+// Native threads share the same admission ledger as the other carriers.
+package rt.sched.os_scheduler
+
+const SPAWNED: i32 = 0
+const OVERLOADED: i32 = 1
+const CLOSED: i32 = 2
+const NORMAL: u8 = 0
+
+@repr(.c)
+struct OsTask { sched: usize, execution: usize, lane: u8 }
+
+type Entry = extern "C" fn(usize)
+
+extern "C" fn calloc(count: usize, bytes: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn abort()
+extern "C" fn kova_os_sched_bytes() -> usize
+extern "C" fn kova_os_sched_call(entry: usize, arg: usize)
+extern "C" fn kova_os_sched_current() -> usize
+extern "C" fn kova_os_sched_set_current(sched: usize)
+extern "C" fn kova_os_sched_start(entry: Entry, arg: usize) -> bool
+extern "C" fn kova_sched_admission_init(sched: usize, limit: usize) -> bool
+extern "C" fn kova_sched_admission_destroy(sched: usize)
+extern "C" fn keel_os_mutex_lock(sched: usize)
+extern "C" fn keel_os_mutex_unlock(sched: usize)
+extern "C" fn kova_sched_admission_acquire(sched: usize, lane: u8) -> i32
+extern "C" fn kova_sched_admission_release(sched: usize, lane: u8)
+extern "C" fn kova_sched_admission_accept(sched: usize)
+extern "C" fn kova_sched_admission_complete_locked(sched: usize, lane: u8)
+extern "C" fn kova_sched_admission_wait(sched: usize, deadline: u64) -> bool
+extern "C" fn kova_sched_admission_close(sched: usize)
+extern "C" fn keel_exec_create_thread(entry: usize, arg: usize) -> usize
+extern "C" fn keel_exec_run_thread(execution: usize)
+extern "C" fn keel_exec_dispose(execution: usize)
+
+fn run_task(address: usize) {
+    unsafe {
+        let task = *ptr.from_addr[*const OsTask](address)
+        free(address)
+        kova_os_sched_set_current(task.sched)
+        keel_exec_run_thread(task.execution)
+        keel_exec_dispose(task.execution)
+        kova_os_sched_set_current(0)
+        keel_os_mutex_lock(task.sched)
+        kova_sched_admission_complete_locked(task.sched, task.lane)
+        keel_os_mutex_unlock(task.sched)
+    }
+}
+
+@export("keel_os_sched_create")
+fn create(limit: usize) -> usize {
+    unsafe {
+        let sched = calloc(1, kova_os_sched_bytes())
+        if sched == 0 { return 0 }
+        if kova_sched_admission_init(sched, limit) { return sched }
+        free(sched)
+        return 0
+    }
+}
+
+fn start_task(sched: usize, entry: usize, arg: usize, lane: u8) -> bool {
+    unsafe {
+        let address = calloc(1, sizeof[OsTask]() as usize)
+        if address == 0 { return false }
+        let execution = keel_exec_create_thread(entry, arg)
+        if execution != 0 {
+            let task = ptr.from_addr[*mut OsTask](address)
+            *task = OsTask { sched: sched, execution: execution, lane: lane }
+            let callback: Entry = |argument: usize| { run_task(argument) }
+            if kova_os_sched_start(callback, address) { return true }
+            keel_exec_dispose(execution)
+        }
+        free(address)
+        return false
+    }
+}
+
+fn submit(sched: usize, entry: usize, arg: usize, lane: u8) -> i32 {
+    if sched == 0 { return CLOSED }
+    unsafe {
+        keel_os_mutex_lock(sched)
+        let mut status = kova_sched_admission_acquire(sched, lane)
+        if status == SPAWNED {
+            if start_task(sched, entry, arg, lane) {
+                kova_sched_admission_accept(sched)
+            } else {
+                kova_sched_admission_release(sched, lane)
+                status = OVERLOADED
+            }
+        }
+        keel_os_mutex_unlock(sched)
+        return status
+    }
+}
+
+@export("keel_os_sched_spawn")
+fn spawn(sched: usize, entry: usize, arg: usize) -> i32 {
+    return submit(sched, entry, arg, NORMAL)
+}
+
+@export("keel_os_sched_run_cleanup")
+fn run_cleanup(sched: usize, lane: u8, entry: usize, arg: usize) {
+    if lane == NORMAL || submit(sched, entry, arg, lane) != SPAWNED { unsafe { kova_os_sched_call(entry, arg) } }
+}
+
+@export("keel_os_sched_wait_idle")
+fn wait_idle(sched: usize, deadline: u64) -> bool {
+    return sched != 0 && unsafe {
+        kova_os_sched_current() != sched && kova_sched_admission_wait(sched, deadline)
+    }
+}
+
+@export("keel_os_sched_destroy")
+fn destroy(sched: usize) {
+    if sched == 0 { return }
+    unsafe {
+        kova_sched_admission_close(sched)
+        if !wait_idle(sched, 0) { abort() }
+        kova_sched_admission_destroy(sched)
+        free(sched)
+    }
+}

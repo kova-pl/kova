@@ -1,0 +1,225 @@
+//! Bounded non-blocking per-producer event ring with explicit drop & gap-window accounting (KOV-295).
+//!
+//! Hot path is strictly `@no_alloc @no_suspend`: never allocates heap memory, never locks the
+//! collector, never performs synchronous I/O, and survives ring saturation or collector disconnect
+//! while recording exact dropped counts and `[first_gap_start_seq, last_gap_end_seq]` windows.
+
+package core.obs.event_ring
+
+import core.obs.events.{
+    PrivacyClass, RtSemanticEvent, admit_event_privacy, rt_semantic_event_stride_bytes,
+}
+
+@repr(.c)
+pub struct ProducerRingHeader {
+    pub producer_id: u32,
+    pub capacity_slots: u32,
+    pub slot_stride_bytes: u32,
+    pub collector_online: u32,
+    pub write_seq: u64,
+    pub committed_seq: u64,
+    pub producer_slots_written: u64,
+    pub consumer_slots_read: u64,
+    pub readable_seq_floor: u64,
+    pub dropped_ring_full: u64,
+    pub dropped_privacy_denied: u64,
+    pub collector_offline_events: u64,
+    pub gap_intervals_count: u64,
+    pub first_gap_start_seq: u64,
+    pub last_gap_end_seq: u64,
+    pub in_gap_run: u32,
+    pub reserved_pad: u32,
+    pub backing_bytes: u64,
+    pub global_cap_bytes: u64,
+}
+
+@repr(.c)
+pub struct RingPublishResult {
+    pub ring: ProducerRingHeader,
+    pub admitted: bool,
+    pub slot_index: u32,
+    pub assigned_seq: u64,
+}
+
+@repr(.c)
+pub struct RingReadableWindow {
+    pub oldest_seq: u64,
+    pub newest_committed_seq: u64,
+    pub readable_count: u64,
+    pub dropped_total: u64,
+    pub has_gap: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_power_of_two_u32(v: u32) -> bool {
+    if v == builtin.lossy_to[u32](0) {
+        return false
+    }
+    return (v & (v - builtin.lossy_to[u32](1))) == builtin.lossy_to[u32](0)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_producer_ring_header(
+    producer_id: u32,
+    capacity_slots: u32,
+    page_size: usize,
+    global_cap_bytes: u64,
+) -> ProducerRingHeader {
+    let eff_slots = if is_power_of_two_u32(capacity_slots) {
+        capacity_slots
+    } else {
+        builtin.lossy_to[u32](256)
+    }
+    let stride = rt_semantic_event_stride_bytes()
+    let raw_bytes = builtin.lossy_to[usize](eff_slots) * stride
+    let aligned_bytes = if page_size == 0 || raw_bytes == 0 {
+        page_size
+    } else {
+        let remainder = raw_bytes % page_size
+        if remainder == 0 { raw_bytes } else { raw_bytes + (page_size - remainder) }
+    }
+    return ProducerRingHeader {
+        producer_id: producer_id,
+        capacity_slots: eff_slots,
+        slot_stride_bytes: builtin.lossy_to[u32](stride),
+        collector_online: builtin.lossy_to[u32](1),
+        write_seq: builtin.lossy_to[u64](0),
+        committed_seq: builtin.lossy_to[u64](0),
+        producer_slots_written: builtin.lossy_to[u64](0),
+        consumer_slots_read: builtin.lossy_to[u64](0),
+        readable_seq_floor: builtin.lossy_to[u64](0),
+        dropped_ring_full: builtin.lossy_to[u64](0),
+        dropped_privacy_denied: builtin.lossy_to[u64](0),
+        collector_offline_events: builtin.lossy_to[u64](0),
+        gap_intervals_count: builtin.lossy_to[u64](0),
+        first_gap_start_seq: builtin.lossy_to[u64](0),
+        last_gap_end_seq: builtin.lossy_to[u64](0),
+        in_gap_run: builtin.lossy_to[u32](0),
+        reserved_pad: builtin.lossy_to[u32](0),
+        backing_bytes: builtin.to[u64](aligned_bytes),
+        global_cap_bytes: global_cap_bytes,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn set_collector_online_state(ring: ProducerRingHeader, online: bool) -> ProducerRingHeader {
+    let mut next = ring
+    next.collector_online = if online { builtin.lossy_to[u32](1) } else { builtin.lossy_to[u32](0) }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn try_publish_ring_slot(
+    ring: ProducerRingHeader,
+    privacy: PrivacyClass,
+    sensitive_opt_in: bool,
+) -> RingPublishResult {
+    let mut next = ring
+    if !admit_event_privacy(privacy, sensitive_opt_in) {
+        next.dropped_privacy_denied = next.dropped_privacy_denied + builtin.lossy_to[u64](1)
+        return RingPublishResult {
+            ring: next,
+            admitted: false,
+            slot_index: builtin.lossy_to[u32](0),
+            assigned_seq: next.write_seq,
+        }
+    }
+
+    if next.backing_bytes > next.global_cap_bytes {
+        next.dropped_ring_full = next.dropped_ring_full + builtin.lossy_to[u64](1)
+        return RingPublishResult {
+            ring: next,
+            admitted: false,
+            slot_index: builtin.lossy_to[u32](0),
+            assigned_seq: next.write_seq,
+        }
+    }
+
+    if next.collector_online == builtin.lossy_to[u32](0) {
+        next.collector_offline_events = next.collector_offline_events + builtin.lossy_to[u64](1)
+    }
+
+    let cap = builtin.to[u64](next.capacity_slots)
+    let occupied = next.producer_slots_written - next.consumer_slots_read
+    let seq = next.write_seq + builtin.lossy_to[u64](1)
+    next.write_seq = seq
+
+    if occupied >= cap {
+        // Non-blocking drop-newest policy on full ring with explicit gap interval tracking.
+        next.dropped_ring_full = next.dropped_ring_full + builtin.lossy_to[u64](1)
+        if next.in_gap_run == builtin.lossy_to[u32](0) {
+            next.in_gap_run = builtin.lossy_to[u32](1)
+            next.gap_intervals_count = next.gap_intervals_count + builtin.lossy_to[u64](1)
+            if next.first_gap_start_seq == builtin.lossy_to[u64](0) {
+                next.first_gap_start_seq = seq
+            }
+        }
+        next.last_gap_end_seq = seq
+        return RingPublishResult {
+            ring: next,
+            admitted: false,
+            slot_index: builtin.lossy_to[u32](0),
+            assigned_seq: seq,
+        }
+    }
+
+    next.in_gap_run = builtin.lossy_to[u32](0)
+    next.committed_seq = seq
+    let mask = builtin.to[u64](next.capacity_slots - 1)
+    let slot_idx = builtin.lossy_to[u32](next.producer_slots_written & mask)
+    next.producer_slots_written += 1
+    if occupied == 0 {
+        next.readable_seq_floor = seq
+    }
+    return RingPublishResult {
+        ring: next,
+        admitted: true,
+        slot_index: slot_idx,
+        assigned_seq: seq,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn advance_consumer_cursor(ring: ProducerRingHeader, slots_read: u64) -> ProducerRingHeader {
+    let mut next = ring
+    if slots_read > next.consumer_slots_read && slots_read <= next.producer_slots_written {
+        // The physical cursor counts admitted slots. Dropped sequence numbers never
+        // occupy backing storage. Readers use the stored event sequence across gaps.
+        next.readable_seq_floor += slots_read - next.consumer_slots_read
+        next.consumer_slots_read = slots_read
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_ring_readable_window(ring: ProducerRingHeader) -> RingReadableWindow {
+    let count = ring.producer_slots_written - ring.consumer_slots_read
+    return RingReadableWindow {
+        oldest_seq: if count > builtin.lossy_to[u64](0) { ring.readable_seq_floor } else { builtin.lossy_to[u64](0) },
+        newest_committed_seq: ring.committed_seq,
+        readable_count: count,
+        dropped_total: ring.dropped_ring_full,
+        has_gap: ring.dropped_ring_full > builtin.lossy_to[u64](0) || ring.gap_intervals_count > builtin.lossy_to[u64](0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn stamp_event_seq(ev: RtSemanticEvent, seq: u64) -> RtSemanticEvent {
+    let mut out = ev
+    out.seq = seq
+    return out
+}

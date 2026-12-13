@@ -1,0 +1,117 @@
+//! Workspace member path matching and build policy.
+
+package std.sys.workspace.governance
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_slice, ends_with, split_vec, starts_with}
+
+// A single '*' matches bytes within a path component. Only a complete '**'
+// component can consume directory boundaries.
+pub fn workspace_segment_matches(pattern: String, candidate: String) -> bool {
+    let mut p = 0
+    let mut c = 0
+    let mut star = -1
+    let mut retry = 0
+    while c < candidate.len() {
+        let byte = byte_at(pattern, p)
+        if byte == 42 {
+            star = p
+            retry = c
+            p += 1
+        } else if byte == byte_at(candidate, c) {
+            p += 1
+            c += 1
+        } else if star >= 0 {
+            p = star + 1
+            retry += 1
+            c = retry
+        } else {
+            return false
+        }
+    }
+    while byte_at(pattern, p) == 42 { p += 1 }
+    return p == pattern.len()
+}
+
+// The caller owns the returned vector. Repeated separators and dot components
+// denote the same location.
+pub fn workspace_path_segments(path: String) -> Vec[String] {
+    let split = split_vec(path, "/")
+    defer split.destroy()
+    let segments = Vec[String].new()
+    for i in 0..split.len() {
+        let part = split.index_get(i)
+        if part != "" && part != "." { segments.push(part) }
+    }
+    return segments
+}
+
+pub fn workspace_relative_path(root: String, path: String) -> Option[String] {
+    if path == root { return Some(".") }
+    let prefix = if ends_with(root, "/") { root } else { root + "/" }
+    if !starts_with(path, prefix) { return None }
+    return Some(byte_slice(path, prefix.len(), path.len()))
+}
+
+fn workspace_match(pattern: Vec[String], path: Vec[String], descendants: bool) -> bool {
+    let reachable = Vec[bool].with_capacity(path.len() + 1)
+    defer reachable.destroy()
+    reachable.push(true)
+    for _i in 0..path.len() { reachable.push(false) }
+    for i in 0..pattern.len() {
+        let part = pattern.index_get(i)
+        if part == "**" {
+            // Keep zero-component matches and propagate them through the path.
+            for j in 0..path.len() {
+                if reachable.index_get(j) { reachable.set(j + 1, true) }
+            }
+        } else {
+            // Walk backwards so each update reads the preceding pattern row.
+            let mut j = path.len()
+            while j > 0 {
+                reachable.set(j, reachable.index_get(j - 1) && workspace_segment_matches(part, path.index_get(j - 1)))
+                j -= 1
+            }
+            reachable.set(0, false)
+        }
+    }
+    if !descendants { return reachable.index_get(path.len()) }
+    // A matching directory excludes all its descendants.
+    for i in 1..reachable.len() {
+        if reachable.index_get(i) { return true }
+    }
+    return false
+}
+
+pub fn match_workspace_glob(pattern: String, candidate: String) -> bool {
+    if pattern == "" || candidate == "" { return false }
+    let parts = workspace_path_segments(pattern)
+    defer parts.destroy()
+    let path = workspace_path_segments(candidate)
+    defer path.destroy()
+    return workspace_match(parts, path, false)
+}
+
+pub fn workspace_path_excluded(patterns: Vec[String], candidate: String) -> bool {
+    if patterns.is_empty() { return false }
+    let path = workspace_path_segments(candidate)
+    defer path.destroy()
+    for i in 0..patterns.len() {
+        let parts = workspace_path_segments(patterns.index_get(i))
+        defer parts.destroy()
+        if workspace_match(parts, path, true) { return true }
+    }
+    return false
+}
+
+pub fn workspace_selects_package(pattern: String, name: String, relative_path: String) -> bool {
+    return pattern == name || match_workspace_glob(pattern, name) || match_workspace_glob(pattern, relative_path)
+}
+
+pub fn workspace_host_build_allowed(allowed: Vec[String], package: String) -> bool {
+    if allowed.is_empty() { return true }
+    for i in 0..allowed.len() {
+        if allowed.index_get(i) == package { return true }
+    }
+    return false
+}

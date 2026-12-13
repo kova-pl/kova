@@ -1,31 +1,45 @@
 #!/usr/bin/env python3
-"""Report physical C runtime lines and optionally enforce a CI budget."""
+"""Report physical C/ASM runtime lines and enforce the runtime LOC budget."""
 
 import argparse
 from pathlib import Path
 
 
+# Combined C runtime after Waves 4A through 4E.
+DEFAULT_MAX_LINES = 30_876
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--max-lines", type=int, metavar="N", help="fail if the combined total exceeds N"
+        "--max-lines", type=int, metavar="N", default=DEFAULT_MAX_LINES,
+        help=f"fail if the combined total exceeds N (default: {DEFAULT_MAX_LINES})",
     )
     args = parser.parse_args()
-    if args.max_lines is not None and args.max_lines < 0:
+    if args.max_lines < 0:
         parser.error("--max-lines must be non-negative")
 
     root = Path(__file__).resolve().parent.parent
+    # Explicit production roots keep runtime tests out of the ledger. Physical
+    # lines include comments and blanks; a file appears in exactly one group.
     groups = (
-        ("C sources", "runtime/native", {".c"}),
-        ("Private headers and includes", "runtime/native", {".h", ".inc"}),
-        ("Public headers", "runtime/abi/include/keel/runtime", {".h"}),
+        ("Implementation", (("runtime/native", {".c", ".inc", ".S"}),
+                            ("runtime/obs", {".inc"}),
+                            ("runtime/mem", {".c", ".inc", ".S"}),
+                            ("runtime/arch", {".c", ".inc", ".S"}),
+                            ("bootstrap", {".c", ".inc", ".S"}))),
+        ("Private headers", (("runtime/native", {".h"}),
+                             ("runtime/obs", {".h"}))),
+        ("Public ABI headers", (("runtime/abi/include/keel/runtime", {".h"}),)),
     )
     total = 0
-    for label, directory, suffixes in groups:
-        paths = sorted(path for path in (root / directory).rglob("*")
-                       if path.is_file() and path.suffix in suffixes)
+    for label, roots in groups:
+        paths = sorted(path for directory, suffixes in roots
+                       for path in (root / directory).rglob("*")
+                       if path.is_file() and path.suffix in suffixes
+                       and "tests" not in path.relative_to(root).parts)
         if not paths:
-            parser.error(f"no {label.lower()} found in {directory}")
+            parser.error(f"no {label.lower()} found")
         subtotal = 0
         for path in paths:
             with path.open("rb") as source:
@@ -36,11 +50,10 @@ def main():
         total += subtotal
 
     print(f"{total:6}  Combined runtime LOC")
-    if args.max_lines is not None:
-        print(f"{args.max_lines:6}  Combined runtime LOC budget")
-        if total > args.max_lines:
-            print(f"Runtime LOC budget exceeded by {total - args.max_lines} lines")
-            return 1
+    print(f"{args.max_lines:6}  Combined runtime LOC budget")
+    if total > args.max_lines:
+        print(f"Runtime LOC budget exceeded by {total - args.max_lines} lines")
+        return 1
     return 0
 
 

@@ -15,44 +15,43 @@
 
 package tests.conformance.rt_mem_arena_frozen_slot
 
-import rt.mem.arena.{
+import tests.models.rt_mem.arena.{
     ArenaAllocStatus, arena_status_code, compute_cold_reclaim_span, init_arena_chunk,
     init_arena_state, record_cold_reclaim_applied, reset_arena_cursor_keep_backing,
     seal_arena_for_freeze, try_arena_alloc,
 }
-import rt.mem.frozen_slot.{
+import tests.models.rt_mem.frozen_slot.{
     RetentionReason, SlotOpStatus, can_free_slot_control_record, explain_version_entry_retention,
     init_frozen_version_slot, retention_reason_code, slot_acquire_lease, slot_admit_candidate,
     slot_bind_lease_to_cleanup_drain, slot_close_handle, slot_publish_candidate,
     slot_release_external_retain, slot_release_lease, slot_status_code,
     try_free_slot_control_record,
 }
-import rt.mem.island.{
+import tests.models.rt_mem.island.{
     IslandCluster4, IslandMode, complete_temp_ro_borrow_and_cleanup,
     compute_deduped_retained_bytes_4, drain_island_release_worklist_4, enter_temp_ro_borrow,
     freeze_island_immutable, init_arena_island, island_mode_code,
     mark_island_partial_move_or_corrupt, release_frozen_island_external,
     retain_frozen_island_external, try_restore_parent_write_access,
 }
-import rt.mem.{
+import tests.models.rt_mem.{
     mem_arena_alloc_and_account, mem_island_reclaimable, mem_island_write_restorable,
     mem_slot_resident_bytes,
 }
 import rt.obs.ledger.{init_owner_ledger}
 
 @pure
-@no_alloc
 @no_suspend
 fn verify_arena_quota_atomicity_and_cold_reclaim() -> bool {
-    let page_sz: usize = 4096 as usize
-    let chunk = init_arena_chunk(0x100000 as usize, 16384 as usize, 1 as u64, true)
-    let st0 = init_arena_state(10 as u64, 1 as u64, 9000 as u64, page_sz, chunk)
+    let page_sz: usize = builtin.lossy_to[usize](4096)
+    let chunk = init_arena_chunk(builtin.lossy_to[usize](0x100000), builtin.lossy_to[usize](16384), builtin.lossy_to[u64](1), true)
+    let st0 = init_arena_state(builtin.lossy_to[u64](10), builtin.lossy_to[u64](1), builtin.lossy_to[u64](9000), page_sz, chunk)
 
     // Bad non-power-of-two alignment rejected without mutating cursor or requested_bytes.
-    let bad_align = try_arena_alloc(st0, 64 as usize, 24 as usize)
+    let bad_align = try_arena_alloc(st0, builtin.lossy_to[usize](64), builtin.lossy_to[usize](24))
     if bad_align.status_code != arena_status_code(ArenaAllocStatus.ZeroSizeOrBadAlign) ||
-    bad_align.next_state.active_chunk.cursor_offset != (0 as usize) ||
-    bad_align.next_state.requested_bytes != (0 as u64) {
+    bad_align.next_state.active_chunk.cursor_offset != (builtin.lossy_to[usize](0)) ||
+    bad_align.next_state.requested_bytes != (builtin.lossy_to[u64](0)) {
         return false
     }
     let unaligned = init_arena_chunk(0x100008, 16384, 1, true)
@@ -62,18 +61,18 @@ fn verify_arena_quota_atomicity_and_cold_reclaim() -> bool {
     }
 
     // Allocate 5000B (16B aligned) -> touches 2 pages (high_water = 5000).
-    let a1 = try_arena_alloc(st0, 5000 as usize, 16 as usize)
+    let a1 = try_arena_alloc(st0, builtin.lossy_to[usize](5000), builtin.lossy_to[usize](16))
     if a1.status_code != arena_status_code(ArenaAllocStatus.Ok) ||
-    a1.alloc_addr != (0x100000 as usize) ||
-    a1.next_state.active_chunk.cursor_offset != (5000 as usize) {
+    a1.alloc_addr != (builtin.lossy_to[usize](0x100000)) ||
+    a1.next_state.active_chunk.cursor_offset != (builtin.lossy_to[usize](5000)) {
         return false
     }
 
     // Quota overflow (5008 + 4096 = 9104 > logical_quota 9000): cursor stays at 5000 (failure atomicity).
-    let over_quota = try_arena_alloc(a1.next_state, 4096 as usize, 16 as usize)
+    let over_quota = try_arena_alloc(a1.next_state, builtin.lossy_to[usize](4096), builtin.lossy_to[usize](16))
     if over_quota.status_code != arena_status_code(ArenaAllocStatus.QuotaExceeded) ||
-    over_quota.next_state.active_chunk.cursor_offset != (5000 as usize) ||
-    over_quota.next_state.requested_bytes != (5000 as u64) {
+    over_quota.next_state.active_chunk.cursor_offset != (builtin.lossy_to[usize](5000)) ||
+    over_quota.next_state.requested_bytes != (builtin.lossy_to[u64](5000)) {
         return false
     }
 
@@ -81,28 +80,28 @@ fn verify_arena_quota_atomicity_and_cold_reclaim() -> bool {
     let reset_st = reset_arena_cursor_keep_backing(over_quota.next_state)
     let span = compute_cold_reclaim_span(reset_st.active_chunk, page_sz)
     if !span.eligible ||
-    span.reclaim_addr != (0x100000 as usize) ||
-    span.reclaim_len_bytes != (8192 as usize) {
+    span.reclaim_addr != (builtin.lossy_to[usize](0x100000)) ||
+    span.reclaim_len_bytes != (builtin.lossy_to[usize](8192)) {
         return false
     }
 
     let reclaimed_st = record_cold_reclaim_applied(reset_st, span.reclaim_len_bytes)
-    if reclaimed_st.reclaimed_cold_bytes != (8192 as u64) ||
-    reclaimed_st.active_chunk.high_water_offset != (0 as usize) {
+    if reclaimed_st.reclaimed_cold_bytes != (builtin.lossy_to[u64](8192)) ||
+    reclaimed_st.active_chunk.high_water_offset != (builtin.lossy_to[usize](0)) {
         return false
     }
 
     // Sealed arena rejects further bump allocations.
     let sealed = seal_arena_for_freeze(reclaimed_st)
-    let after_seal = try_arena_alloc(sealed, 32 as usize, 8 as usize)
+    let after_seal = try_arena_alloc(sealed, builtin.lossy_to[usize](32), builtin.lossy_to[usize](8))
     if after_seal.status_code != arena_status_code(ArenaAllocStatus.ArenaSealed) {
         return false
     }
 
     // Bridge to `rt.obs.ledger` advances integral and records requested bytes.
-    let ledger0 = init_owner_ledger(10 as u64, 1 as u64, 10 as u64, 100 as u64)
-    let ledger1 = mem_arena_alloc_and_account(st0, ledger0, 256 as usize, 16 as usize, 200 as u64)
-    return ledger1.requested_bytes == (256 as u64) && ledger1.last_accounted_ns == (200 as u64)
+    let ledger0 = init_owner_ledger(builtin.lossy_to[u64](10), builtin.lossy_to[u64](1), builtin.lossy_to[u64](10), builtin.lossy_to[u64](100))
+    let ledger1 = mem_arena_alloc_and_account(st0, ledger0, builtin.lossy_to[usize](256), builtin.lossy_to[usize](16), builtin.lossy_to[u64](200))
+    return ledger1.requested_bytes == (builtin.lossy_to[u64](256)) && ledger1.last_accounted_ns == (builtin.lossy_to[u64](200))
 }
 
 @pure
@@ -110,16 +109,16 @@ fn verify_arena_quota_atomicity_and_cold_reclaim() -> bool {
 @no_suspend
 fn verify_island_quiescence_and_deduped_dag_release() -> bool {
     // 1. TempRo + child cleanup debt blocks write-access restore until cleanup drains.
-    let parent0 = init_arena_island(100 as u64, 1 as u64, 4096 as u64)
-    let borrowed = enter_temp_ro_borrow(parent0, 2 as u32)
+    let parent0 = init_arena_island(builtin.lossy_to[u64](100), builtin.lossy_to[u64](1), builtin.lossy_to[u64](4096))
+    let borrowed = enter_temp_ro_borrow(parent0, builtin.lossy_to[u32](2))
     if mem_island_write_restorable(borrowed) {
         return false
     }
-    let half_drained = complete_temp_ro_borrow_and_cleanup(borrowed, 1 as u32)
+    let half_drained = complete_temp_ro_borrow_and_cleanup(borrowed, builtin.lossy_to[u32](1))
     if mem_island_write_restorable(half_drained) {
         return false
     }
-    let fully_drained = complete_temp_ro_borrow_and_cleanup(half_drained, 1 as u32)
+    let fully_drained = complete_temp_ro_borrow_and_cleanup(half_drained, builtin.lossy_to[u32](1))
     if !mem_island_write_restorable(fully_drained) {
         return false
     }
@@ -136,34 +135,34 @@ fn verify_island_quiescence_and_deduped_dag_release() -> bool {
 
     // 2. Diamond DAG: n0 (1000B) -> {n1 (2000B), n2 (3000B)} -> shared leaf n3 (4000B).
     // Deduplicated total MUST be 1000 + 2000 + 3000 + 4000 = 10000B (never 14000B!).
-    let empty = init_arena_island(0 as u64, 0 as u64, 0 as u64)
+    let empty = init_arena_island(builtin.lossy_to[u64](0), builtin.lossy_to[u64](0), builtin.lossy_to[u64](0))
     let mut leaf = freeze_island_immutable(
-        init_arena_island(4 as u64, 1 as u64, 4000 as u64),
+        init_arena_island(builtin.lossy_to[u64](4), builtin.lossy_to[u64](1), builtin.lossy_to[u64](4000)),
         empty,
         false,
         empty,
         false,
     )
     // Shared leaf imported by both n1 and n2 -> internal_ref_count = 2, plus 1 external retain initially.
-    leaf.internal_ref_count = 2 as u32
+    leaf.internal_ref_count = builtin.lossy_to[u32](2)
     leaf = retain_frozen_island_external(leaf)
 
     let left = freeze_island_immutable(
-        init_arena_island(2 as u64, 1 as u64, 2000 as u64),
+        init_arena_island(builtin.lossy_to[u64](2), builtin.lossy_to[u64](1), builtin.lossy_to[u64](2000)),
         leaf,
         true,
         empty,
         false,
     )
     let right = freeze_island_immutable(
-        init_arena_island(3 as u64, 1 as u64, 3000 as u64),
+        init_arena_island(builtin.lossy_to[u64](3), builtin.lossy_to[u64](1), builtin.lossy_to[u64](3000)),
         leaf,
         true,
         empty,
         false,
     )
     let root = freeze_island_immutable(
-        init_arena_island(1 as u64, 1 as u64, 1000 as u64),
+        init_arena_island(builtin.lossy_to[u64](1), builtin.lossy_to[u64](1), builtin.lossy_to[u64](1000)),
         left,
         true,
         right,
@@ -171,14 +170,14 @@ fn verify_island_quiescence_and_deduped_dag_release() -> bool {
     )
 
     let cluster = IslandCluster4 { n0: root, n1: left, n2: right, n3: leaf }
-    if compute_deduped_retained_bytes_4(cluster, 0 as usize) != (10000 as u64) {
+    if compute_deduped_retained_bytes_4(cluster, builtin.lossy_to[usize](0)) != (builtin.lossy_to[u64](10000)) {
         return false
     }
 
     // Release root via iterative worklist: n0, n1, n2 reclaim (6000B), while n3 stays alive
     // because of its active external retain!
-    let rel1 = drain_island_release_worklist_4(cluster, 0 as usize)
-    if rel1.reclaimed_count != (3 as u32) || rel1.reclaimed_bytes != (6000 as u64) {
+    let rel1 = drain_island_release_worklist_4(cluster, builtin.lossy_to[usize](0))
+    if rel1.reclaimed_count != (builtin.lossy_to[u32](3)) || rel1.reclaimed_bytes != (builtin.lossy_to[u64](6000)) {
         return false
     }
     if mem_island_reclaimable(rel1.cluster.n3) {
@@ -188,74 +187,74 @@ fn verify_island_quiescence_and_deduped_dag_release() -> bool {
     // Drop final external retain on n3 -> iterative sweep reclaims the remaining 4000B leaf.
     let mut cluster2 = rel1.cluster
     cluster2.n3 = release_frozen_island_external(cluster2.n3)
-    let rel2 = drain_island_release_worklist_4(cluster2, 3 as usize)
-    return rel2.reclaimed_count == (1 as u32) && rel2.reclaimed_bytes == (4000 as u64)
+    let rel2 = drain_island_release_worklist_4(cluster2, builtin.lossy_to[usize](3))
+    return rel2.reclaimed_count == (builtin.lossy_to[u32](1)) && rel2.reclaimed_bytes == (builtin.lossy_to[u64](4000))
 }
 
 @pure
 @no_alloc
 @no_suspend
 fn verify_frozen_slot_primary_and_negative_traces() -> bool {
-    let slot0 = init_frozen_version_slot(77 as u64, 1 as u64, 10000 as u64)
+    let slot0 = init_frozen_version_slot(builtin.lossy_to[u64](77), builtin.lossy_to[u64](1), builtin.lossy_to[u64](10000))
 
     // Empty slot rejects acquire cleanly.
-    let empty_acq = slot_acquire_lease(slot0, 77 as u64, 1 as u64)
+    let empty_acq = slot_acquire_lease(slot0, builtin.lossy_to[u64](77), builtin.lossy_to[u64](1))
     if empty_acq.status_code != slot_status_code(SlotOpStatus.EmptySlot) {
         return false
     }
 
     // Publish v1 (4000B).
-    let adm1 = slot_admit_candidate(slot0, 4000 as u64, false)
+    let adm1 = slot_admit_candidate(slot0, builtin.lossy_to[u64](4000), false)
     if adm1.status_code != slot_status_code(SlotOpStatus.Ok) {
         return false
     }
     // Negative: concurrent second writer rejected while adm1 is in flight.
-    let adm_busy = slot_admit_candidate(adm1.slot, 1000 as u64, false)
+    let adm_busy = slot_admit_candidate(adm1.slot, builtin.lossy_to[u64](1000), false)
     if adm_busy.status_code != slot_status_code(SlotOpStatus.WriterBusy) {
         return false
     }
     let pub1 = slot_publish_candidate(
         adm1.slot,
         adm1.ticket,
-        1 as u64,
-        501 as u64,
-        1 as u64,
-        0 as u32,
+        builtin.lossy_to[u64](1),
+        builtin.lossy_to[u64](501),
+        builtin.lossy_to[u64](1),
+        builtin.lossy_to[u32](0),
     )
     if pub1.status_code != slot_status_code(SlotOpStatus.Ok) {
         return false
     }
 
     // Task A acquires v1 and suspends.
-    let acq_a = slot_acquire_lease(pub1.slot, 77 as u64, 1 as u64)
+    let acq_a = slot_acquire_lease(pub1.slot, builtin.lossy_to[u64](77), builtin.lossy_to[u64](1))
     if acq_a.status_code != slot_status_code(SlotOpStatus.Ok) ||
-    acq_a.lease.version_id != (1 as u64) {
+    acq_a.lease.version_id != (builtin.lossy_to[u64](1)) {
         return false
     }
 
     // Negative: oversized candidate (7000B + 4000B > 10000B budget) rejected by backpressure
     // without disturbing Task A's lease on v1.
-    let adm_over = slot_admit_candidate(acq_a.slot, 7000 as u64, false)
+    let adm_over = slot_admit_candidate(acq_a.slot, builtin.lossy_to[u64](7000), false)
     if adm_over.status_code != slot_status_code(SlotOpStatus.BudgetBackpressure) {
         return false
     }
 
     // Admit & publish v2 (5000B, independent of v1 -> resident = 4000 + 5000 = 9000 <= 10000).
-    let adm2 = slot_admit_candidate(acq_a.slot, 5000 as u64, false)
+    let adm2 = slot_admit_candidate(acq_a.slot, builtin.lossy_to[u64](5000), false)
     if adm2.status_code != slot_status_code(SlotOpStatus.Ok) {
         return false
     }
     let pub2 = slot_publish_candidate(
         adm2.slot,
         adm2.ticket,
-        2 as u64,
-        502 as u64,
-        1 as u64,
-        0 as u32,
+        builtin.lossy_to[u64](2),
+        builtin.lossy_to[u64](502),
+        builtin.lossy_to[u64](1),
+        builtin.lossy_to[u32](0),
     )
     if pub2.status_code != slot_status_code(SlotOpStatus.Ok) ||
-    pub2.reclaimed_version_id != (0 as u64) ||
-    mem_slot_resident_bytes(pub2.slot) != (9000 as u64) {
+    pub2.reclaimed_version_id != (builtin.lossy_to[u64](0)) ||
+    mem_slot_resident_bytes(pub2.slot) != (builtin.lossy_to[u64](9000)) {
         return false
     }
     if retention_reason_code(explain_version_entry_retention(pub2.slot.retired)) !=
@@ -264,9 +263,9 @@ fn verify_frozen_slot_primary_and_negative_traces() -> bool {
     }
 
     // Task B acquires current -> gets v2 while Task A still holds v1!
-    let acq_b = slot_acquire_lease(pub2.slot, 77 as u64, 1 as u64)
+    let acq_b = slot_acquire_lease(pub2.slot, builtin.lossy_to[u64](77), builtin.lossy_to[u64](1))
     if acq_b.status_code != slot_status_code(SlotOpStatus.Ok) ||
-    acq_b.lease.version_id != (2 as u64) {
+    acq_b.lease.version_id != (builtin.lossy_to[u64](2)) {
         return false
     }
 
@@ -281,14 +280,14 @@ fn verify_frozen_slot_primary_and_negative_traces() -> bool {
     // Task A finishes cleanup and releases lease -> v1 (4000B) reclaims deterministically!
     let rel_a = slot_release_lease(cancel_a.slot, cancel_a.lease)
     if rel_a.status_code != slot_status_code(SlotOpStatus.Ok) ||
-    rel_a.reclaimed_version_id != (1 as u64) ||
-    rel_a.reclaimed_bytes != (4000 as u64) ||
-    mem_slot_resident_bytes(rel_a.slot) != (5000 as u64) {
+    rel_a.reclaimed_version_id != (builtin.lossy_to[u64](1)) ||
+    rel_a.reclaimed_bytes != (builtin.lossy_to[u64](4000)) ||
+    mem_slot_resident_bytes(rel_a.slot) != (builtin.lossy_to[u64](5000)) {
         return false
     }
     // Negative: double release of Task A's lease is caught.
     let mut released_lease_a = cancel_a.lease
-    released_lease_a.released = 1 as u8
+    released_lease_a.released = builtin.lossy_to[u8](1)
     let dbl_rel = slot_release_lease(rel_a.slot, released_lease_a)
     if dbl_rel.status_code != slot_status_code(SlotOpStatus.DoubleRelease) {
         return false
@@ -298,15 +297,15 @@ fn verify_frozen_slot_primary_and_negative_traces() -> bool {
     // and release Task B's reader lease on v2 -> v2 stays retained with `ImportedByNewerVersion`!
     let rel_b = slot_release_lease(rel_a.slot, acq_b.lease)
     let mut slot_with_ext = rel_b.slot
-    slot_with_ext.current.external_retains = 1 as u32
-    let adm3 = slot_admit_candidate(slot_with_ext, 3000 as u64, true)
+    slot_with_ext.current.external_retains = builtin.lossy_to[u32](1)
+    let adm3 = slot_admit_candidate(slot_with_ext, builtin.lossy_to[u64](3000), true)
     let pub3 = slot_publish_candidate(
         adm3.slot,
         adm3.ticket,
-        3 as u64,
-        503 as u64,
-        1 as u64,
-        0 as u32,
+        builtin.lossy_to[u64](3),
+        builtin.lossy_to[u64](503),
+        builtin.lossy_to[u64](1),
+        builtin.lossy_to[u32](0),
     )
     if pub3.status_code != slot_status_code(SlotOpStatus.Ok) ||
     retention_reason_code(explain_version_entry_retention(pub3.slot.retired)) !=
@@ -315,8 +314,8 @@ fn verify_frozen_slot_primary_and_negative_traces() -> bool {
     }
 
     // An imported retired version occupies the only retirement slot.
-    let acq_c = slot_acquire_lease(pub3.slot, 77 as u64, 1 as u64)
-    let adm4 = slot_admit_candidate(acq_c.slot, 1000 as u64, false)
+    let acq_c = slot_acquire_lease(pub3.slot, builtin.lossy_to[u64](77), builtin.lossy_to[u64](1))
+    let adm4 = slot_admit_candidate(acq_c.slot, builtin.lossy_to[u64](1000), false)
     if adm4.status_code != slot_status_code(SlotOpStatus.BudgetBackpressure) {
         return false
     }
@@ -334,10 +333,10 @@ fn verify_frozen_slot_primary_and_negative_traces() -> bool {
     let pub4_after_close = slot_publish_candidate(
         closed_mid_admit.slot,
         pending.ticket,
-        4 as u64,
-        504 as u64,
-        1 as u64,
-        0 as u32,
+        builtin.lossy_to[u64](4),
+        builtin.lossy_to[u64](504),
+        builtin.lossy_to[u64](1),
+        builtin.lossy_to[u32](0),
     )
     if pub4_after_close.status_code != slot_status_code(SlotOpStatus.SlotClosed) ||
         can_free_slot_control_record(pub4_after_close.slot) {
@@ -355,15 +354,15 @@ fn verify_frozen_slot_primary_and_negative_traces() -> bool {
 
     // Release final external retain on v2 -> v2 sweeps, and now `SlotControlRecord` can be freed,
     // bumping `control_epoch` so stale handles fail with `EpochMismatch`.
-    let rel_ext = slot_release_external_retain(rel_c.slot, 2 as u64)
-    if rel_ext.reclaimed_version_id != (2 as u64) || !can_free_slot_control_record(rel_ext.slot) {
+    let rel_ext = slot_release_external_retain(rel_c.slot, builtin.lossy_to[u64](2))
+    if rel_ext.reclaimed_version_id != (builtin.lossy_to[u64](2)) || !can_free_slot_control_record(rel_ext.slot) {
         return false
     }
     let freed_ctrl = try_free_slot_control_record(rel_ext.slot)
     if freed_ctrl.status_code != slot_status_code(SlotOpStatus.Ok) {
         return false
     }
-    let stale_acq = slot_acquire_lease(freed_ctrl.slot, 77 as u64, 1 as u64)
+    let stale_acq = slot_acquire_lease(freed_ctrl.slot, builtin.lossy_to[u64](77), builtin.lossy_to[u64](1))
     return stale_acq.status_code == slot_status_code(SlotOpStatus.EpochMismatch)
 }
 

@@ -35,6 +35,8 @@ fn hir_modal_type_facts(table: HirTypeTable, id: HirTypeId, visiting: i64) -> i6
     let mut facts = 0
     if ty.kind == HIR_TY_SLICE {
         facts = HIR_MODAL_SLICE | hir_modal_type_facts(table, ty.element, visiting)
+    } else if ty.kind == HIR_TY_ARRAY {
+        facts = hir_modal_type_facts(table, ty.element, visiting)
     } else if ty.kind == HIR_TY_ANY_ERROR {
         facts = HIR_MODAL_ERROR
     } else if ty.kind == HIR_TY_STRING || ty.kind == HIR_TY_BYTES {
@@ -149,9 +151,6 @@ fn hir_modal_check_fields(table: HirTypeTable, owner: HirType, fields: Vec[HirFi
         let trace = owner.name + "." + field.name
         if (facts & HIR_MODAL_RO_REF) != 0 {
             hir_diagnose(out, "E0901", field.span_pos, "read-only universal reference cannot be stored in a field", trace)
-        }
-        if !owner.is_view && (facts & HIR_MODAL_SLICE) != 0 {
-            hir_diagnose(out, "E0906", field.span_pos, "raw slice cannot be stored in an ordinary aggregate", trace)
         }
         if owner.is_arena_allocated && (facts & HIR_MODAL_ERROR) != 0 {
             hir_diagnose(out, "E0907", field.span_pos, "AnyError cannot be stored in an arena allocation", trace)
@@ -416,8 +415,7 @@ fn hir_modal_buffer_crosses(a: HirModalAnalysis, scope: i64, id: HirExprId, dest
     if expr.kind == HIR_EXPR_MOVE || expr.kind == HIR_EXPR_CAST {
         return hir_modal_buffer_crosses(a, scope, expr.operand, destination)
     }
-    return (value.island.slot >= 0 || expr.kind == HIR_EXPR_EVACUATE) &&
-        hir_modal_outlives(a.hir, value.island, destination)
+    return hir_modal_outlives(a.hir, value.island, destination)
 }
 
 fn hir_modal_return(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {
@@ -737,9 +735,7 @@ fn hir_modal_verify_stmt(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {
                 (owner.island.slot >= 0 && owner.island.slot != stmt.island_id.slot) {
                 hir_diagnose(a.diagnostics, "E0908", stmt.span_pos, "activation handle does not match the declared island", "activation input")
             }
-            if stmt.kind == HIR_STMT_WITH_MUT {
-                hir_modal_pin(a, scope, stmt.value, stmt.span_pos)
-            }
+            hir_modal_pin(a, scope, stmt.value, stmt.span_pos)
             if stmt.binding.slot >= 0 {
                 let binder = a.func.bindings.index_get(stmt.binding.slot)
                 let binder_ty = hir_get_type(a.hir.types, binder.type_id)

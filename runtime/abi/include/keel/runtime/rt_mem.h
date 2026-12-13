@@ -20,6 +20,19 @@ extern "C" {
 #define KEEL_CHUNK_MASK (~(KEEL_CHUNK_SIZE - 1ULL))
 enum { KEEL_CHUNK_FROZEN = 1, KEEL_MEM_POISON_BYTE = 0xdd };
 
+/* Allocate a nonzero process-wide identity for a resource or claim. */
+uint64_t keel_resource_next_incarnation(void);
+
+/* One-shot ownership claim for a foreign buffer. A zero result indicates
+ * allocation failure. Taking the claim transfers the release obligation. */
+uint64_t kova_external_buffer_claim(void);
+bool kova_external_buffer_take_claim(uint64_t claim);
+
+/* Live foreign registrations keyed by runtime owner and generation. */
+bool keel_foreign_borrow_acquire(uint64_t owner_id, uint64_t owner_gen, uint32_t limit);
+void keel_foreign_borrow_release(uint64_t owner_id, uint64_t owner_gen);
+uint32_t keel_foreign_borrow_count(uint64_t owner_id, uint64_t owner_gen);
+
 typedef struct keel_chunk_mgr keel_chunk_mgr_t;
 typedef struct keel_chunk_hdr {
     uint64_t mgr_id;
@@ -81,6 +94,23 @@ void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr);
 keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr);
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size);
 
+#if !defined(__wasm__)
+/* Host compiler diagnostics. Call only for an explicitly enabled trace. */
+void keel_stage_mem_trace(const char* phase);
+#endif
+
+/* Pin the chunk containing ptr for an external I/O operation. The caller
+ * keeps mgr live during admission and owns the submitted buffer range.
+ * Every successful pin must be matched by an unpin after final completion.
+ * Unpin can use the original handle after destroy or dispose. */
+bool kova_arena_dma_pin(keel_chunk_mgr_t* mgr, const void* ptr);
+bool kova_arena_dma_unpin(keel_chunk_mgr_t* mgr, const void* ptr);
+
+typedef struct { uint64_t operation; } kova_arena_dma_completion_t;
+/* OS adapter boundary. The adapter must have observed external access end
+ * for this operation, including failed submissions with no kernel owner. */
+kova_arena_dma_completion_t kova_arena_dma_final_completion(uint64_t operation);
+
 /* Drop idle cached 64 KiB chunks owned by this thread and the global pool.
  * Live arenas and checked-out chunks are untouched. */
 void keel_chunk_pool_reclaim_idle(void);
@@ -111,7 +141,13 @@ typedef enum {
 } keel_island_mode_t;
 
 typedef struct keel_island {
-    keel_island_mode_t mode;
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+    uint32_t mode;
+#elif defined(__cplusplus)
+    std::atomic<uint32_t> mode;
+#else
+    _Atomic uint32_t mode;
+#endif
     uint64_t mgr_id;
     keel_chunk_mgr_t* chunk_mgr;
     uint64_t pinned_fiber;
@@ -134,6 +170,8 @@ typedef struct keel_island {
  * fiber across threads. Publication of a frozen handle uses normal external
  * synchronization. Retain and release may run concurrently on owned handles. */
 keel_island_t* keel_island_create(int64_t budget_bytes);
+/* Tests the first aligned allocation against a fresh island's budget. */
+bool keel_island_root_fits_budget(int64_t budget_bytes, size_t size, size_t alignment);
 void keel_island_pin_mut(keel_island_t* island, uint64_t fiber_id);
 void keel_island_unpin_mut(keel_island_t* island, uint64_t fiber_id);
 void keel_island_set_root(keel_island_t* island, void* root);
@@ -141,7 +179,10 @@ void* keel_island_get_root(const keel_island_t* island);
 bool keel_island_is_pinned(const keel_island_t* island);
 bool keel_island_is_frozen(const keel_island_t* island);
 uint64_t keel_island_mgr_id(const keel_island_t* island);
+keel_chunk_mgr_t* keel_island_get_manager(const keel_island_t* island);
 keel_island_t* keel_island_freeze(keel_island_t* island);
+/* Claims the sole frozen reference. On failure the caller still owns it. */
+bool keel_island_try_thaw(keel_island_t* island);
 /* Both return the root of the input island. Adopt consumes child on success. */
 const void* keel_island_import_frozen(keel_island_t* dst_mut, keel_island_t* src_frozen);
 void* keel_island_adopt(keel_island_t* parent_mut, keel_island_t* child_mut);

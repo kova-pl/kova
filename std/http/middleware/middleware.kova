@@ -1,9 +1,6 @@
-//! Typed HTTP route policy and explicit admission checks.
+//! HTTP route metadata annotations.
 
 package std.http.middleware
-
-import std.resilience.{TokenBucket}
-import std.sync.{CoMutex}
 
 @annotation(targets: [.fn])
 pub struct post {
@@ -18,50 +15,4 @@ pub struct auth {
 @annotation(targets: [.fn])
 pub struct rate_limit {
     pub rps: i64,
-}
-
-pub enum RouteRejection {
-    NotFound,
-    MethodNotAllowed,
-    Forbidden,
-    TooManyRequests,
-}
-
-pub struct PostRoute {
-    path: String,
-    role: String,
-    gate: CoMutex,
-    bucket: TokenBucket,
-}
-
-impl PostRoute {
-    pub fn create(route: post, access: auth, limit: rate_limit, burst: i64) -> PostRoute {
-        assert_msg(limit.rps > 0 && burst > 0, "route rate and burst must be positive")
-        return PostRoute {
-            path: route.path,
-            role: access.role,
-            gate: CoMutex.create(),
-            bucket: TokenBucket.create(burst, limit.rps),
-        }
-    }
-
-    // The caller supplies the authenticated role and a monotonic clock.
-    // Admission leaves the lock before the route wrapper calls the handler.
-    pub fn admit(self, method: String, path: String, role: String, now_ns: i64) -> Result[void, RouteRejection] {
-        if path != self.path { return Err(RouteRejection.NotFound) }
-        if method != "POST" { return Err(RouteRejection.MethodNotAllowed) }
-        if role != self.role { return Err(RouteRejection.Forbidden) }
-
-        self.gate.lock()
-        defer self.gate.unlock()
-        if !self.bucket.allow(now_ns) { return Err(RouteRejection.TooManyRequests) }
-        return Ok(void)
-    }
-
-    pub fn destroy(self) -> void {
-        let bucket = self.bucket
-        let gate = self.gate
-        bucket.destroy()
-        gate.destroy()
-    }
 }

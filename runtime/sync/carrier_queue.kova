@@ -1,0 +1,73 @@
+// Intrusive queue for carrier wait nodes. The resource gate serializes links.
+package rt.sync.carrier_queue
+
+import rt.atomic.{atomic_store_u8}
+import rt.sync.storage.{WaitQueue}
+
+@repr(.c)
+pub struct WaitNodeLinks { pub prev: usize, pub next: usize, pub queue: usize }
+
+@repr(.c)
+pub struct WaitRegistration { pub op: usize, pub arm: usize, pub owner: usize }
+
+@repr(.c)
+pub struct WaitNode { pub links: WaitNodeLinks, pub registration: WaitRegistration, pub done: u8 }
+
+pub fn node_done(node: usize) -> usize {
+    return node + (sizeof[WaitNodeLinks]() + sizeof[WaitRegistration]()) as usize
+}
+
+@export("keel_carrier_wait_queue_init")
+fn queue_init(queue: *mut WaitQueue) {
+    unsafe { *queue = WaitQueue { head: 0, tail: 0, count: 0 } }
+}
+
+extern "C" fn abort()
+
+@export("keel_carrier_wait_queue_push")
+pub fn queue_push(queue: usize, node: usize) {
+    unsafe {
+        let links = ptr.from_addr[*mut WaitNodeLinks](node)
+        if (*links).queue != 0 { abort() }
+        let anchor = ptr.from_addr[*mut WaitQueue](queue)
+        let mut state = *anchor
+        atomic_store_u8(node_done(node), 0, .Relaxed)
+        *links = WaitNodeLinks { prev: state.tail, next: 0, queue: queue }
+        if state.tail != 0 {
+            let next = ptr.from_addr[*mut usize](state.tail + (sizeof[usize]() as usize))
+            *next = node
+        } else {
+            state.head = node
+        }
+        state.tail = node
+        state.count = state.count.wrapping_add(1)
+        *anchor = state
+    }
+}
+
+@export("keel_carrier_wait_queue_remove")
+pub fn queue_remove(queue: usize, node: usize) -> bool {
+    unsafe {
+        let links = ptr.from_addr[*mut WaitNodeLinks](node)
+        let adjacent = *links
+        if adjacent.queue != queue { return false }
+        let anchor = ptr.from_addr[*mut WaitQueue](queue)
+        let mut state = *anchor
+        if adjacent.prev != 0 {
+            let next = ptr.from_addr[*mut usize](adjacent.prev + (sizeof[usize]() as usize))
+            *next = adjacent.next
+        } else {
+            state.head = adjacent.next
+        }
+        if adjacent.next != 0 {
+            let prev = ptr.from_addr[*mut usize](adjacent.next)
+            *prev = adjacent.prev
+        } else {
+            state.tail = adjacent.prev
+        }
+        *links = WaitNodeLinks { prev: 0, next: 0, queue: 0 }
+        state.count = state.count.wrapping_sub(1)
+        *anchor = state
+        return true
+    }
+}

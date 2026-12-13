@@ -350,8 +350,8 @@ fn migrated_pointer(p: *mut u8) -> *const u32 { return unsafe { p as *const u32 
             'assert_eq(migrated_pointer(mutable_pointer).addr(), ~zero)',
         ])
         harness = ('package tests.bc04.state\n'
-                   'extern "c" fn keel_str_byte_at_known(s: String, length: i64, index: i64) -> i64\n'
-                   'extern "c" fn keel_str_byte_len(s: String) -> i64\n'
+                   'extern "C" fn keel_str_byte_at_known(s: String, length: i64, index: i64) -> i64\n'
+                   'extern "C" fn keel_str_byte_len(s: String) -> i64\n'
                    + migrated + '\n'.join(functions) + '\n@test("state hash bit patterns")\n'
                    'fn state_hash_bit_patterns() -> void {\n'
                    + '\n'.join(checks) + '\n}\n')

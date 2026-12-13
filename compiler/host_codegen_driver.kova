@@ -5,6 +5,7 @@ import host_platform
 import host_platform_services
 import llvm_ir_lower.{LilBackendOptions, host_link_kir}
 import host_project_build
+import host_bench_profile
 import driver_main
 import driver_stdio
 import build_cas
@@ -15,7 +16,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
 import std.mem.{malloc, free}
 import std.process.{Cmd, CmdOutput, env_get}
-import std.text.{find_byte_offset, starts_with, ends_with}
+import std.text.{contains, find_byte_offset, starts_with, ends_with, split_vec}
 
 const HCD_FILE_LIMIT: i64 = 536870912
 const HCD_WASM_TARGET: String = "wasm32-unknown-unknown"
@@ -70,13 +71,13 @@ pub struct HcdWasmTraceRequest {
 
 pub struct HcdObservedRequest {
     pub root: String, pub input: String, pub kir: String, pub output: String,
-    pub keep_object: String, pub opt_level: i64, pub libraries: String, pub self_link: bool,
+    pub keep_object: String, pub opt_level: i64, pub libraries: String, pub libc_mode: String, pub self_link: bool,
     pub verify_lock: bool, pub release_symbols: bool, pub snapshot: String,
 }
 
 pub struct HcdProbeRequest {
     pub root: String, pub cwd: String, pub input: String, pub kir: String, pub probe: String,
-    pub libraries: String, pub args_start: i64, pub testing: bool, pub sim: bool,
+    pub libraries: String, pub libc_mode: String, pub args_start: i64, pub testing: bool, pub sim: bool,
     pub seed: String, pub shrink: bool, pub track_alloc: String, pub quarantine: bool,
     pub snapshot: String, pub compiler: String, pub coro_mode: String,
 }
@@ -90,8 +91,7 @@ pub struct HcdProbeRequest {
 // hws_wasm_size directly. debug_decode accepts hdd_decode_crash_packet_json.
 // wasm_build forwards root unchanged and uses hcd_project_overlays to build
 // HwsBuildRequest. wasm_pack_base forwards the parsed options to hws_pack_base.
-// Install hac_observed_build and hac_run_probe for the native hooks. A2's
-// hac_with_backend installs the LLVM frame-evidence and probe operations.
+// Native hooks carry the LLVM frame-evidence and probe operations.
 pub struct HcdHooks {
     pub prepare_split: Option[fn(HcdSplitRequest) -> Result[HcdPreparedSplit, String]],
     pub frontend_overlay: Option[fn(i64, String, String)],
@@ -103,20 +103,6 @@ pub struct HcdHooks {
     pub wasm_size: Option[fn(String, String, bool, i64, Option[fn(Bytes) -> Option[i64]]) -> Result[String, String]],
     pub observed_build: Option[fn(HcdObservedRequest) -> Result[i64, String]],
     pub run_probe: Option[fn(HcdProbeRequest) -> i64],
-}
-
-const HCD_HOOKS: Key[HcdHooks] = Key[HcdHooks] {}
-
-pub fn hcd_default_hooks() -> HcdHooks {
-    return HcdHooks {
-        prepare_split: None, frontend_overlay: None, wasm_build: None, wasm_pack_base: None,
-        wasm_analyze_trace: None, debug_decode: None, gzip_size: None, wasm_size: None,
-        observed_build: None, run_probe: None,
-    }
-}
-
-pub fn hcd_with_hooks[T](hooks: HcdHooks, body: fn() -> T) -> T {
-    with (HCD_HOOKS: hooks) { return body() }
 }
 
 struct HcdProject {
@@ -153,7 +139,7 @@ pub fn hcd_project_close(handle: i64) {
 
 pub fn hcd_project_root(handle: i64, input: String) -> String {
     let root = if handle == 0 { "" } else { hcd_project(handle).root }
-    return hps_canonical(if root == "" { path_dirname(hps_absolute(input)) } else { root })
+    return hps_canonical(if root == "" { host_path_dirname(hps_absolute(input)) } else { root })
 }
 
 pub fn hcd_project_has_x(handle: i64) -> bool {
@@ -196,7 +182,7 @@ pub fn hcd_scratch_dir(prefix: String) -> String {
 }
 
 fn hcd_parent(path: String) -> Result[BuildCacheFs, String] {
-    return BuildCacheFs.open(hps_canonical(path_dirname(hps_absolute(path))))
+    return BuildCacheFs.open(hps_canonical(host_path_dirname(hps_absolute(path))))
 }
 
 fn hcd_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
@@ -204,7 +190,7 @@ fn hcd_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
     if source == "" { return Err("cannot read `" + path + "`") }
     let fs = try hcd_parent(source)
     defer fs.destroy()
-    let bytes = fs.read_bytes(path_basename(source), limit) catch { return Err("cannot read `" + path + "`") }
+    let bytes = fs.read_bytes(host_path_basename(source), limit) catch { return Err("cannot read `" + path + "`") }
     return Ok(bytes)
 }
 
@@ -216,10 +202,10 @@ fn hcd_read_text(path: String, limit: i64) -> Result[String, String] {
 }
 
 pub fn hcd_write_atomic(path: String, bytes: Bytes) -> bool {
-    if path == "" || !hps_create_directory(path_dirname(hps_absolute(path))) { return false }
+    if path == "" || !hps_create_directory(host_path_dirname(hps_absolute(path))) { return false }
     let fs = hcd_parent(path) catch { return false }
     defer fs.destroy()
-    let name = path_basename(hps_path(path))
+    let name = host_path_basename(hps_path(path))
     if fs.is_file(name) {
         if let Ok(existing) = fs.read_bytes(name, bytes.len()) {
             defer existing.destroy()
@@ -233,7 +219,7 @@ pub fn hcd_write_atomic(path: String, bytes: Bytes) -> bool {
 fn hcd_depfile_path(out: i64, path: String, windows: bool) -> bool {
     let drive = windows && has_drive_root(path)
     let mut backslashes = 0
-    for i in 0..path.len {
+    for i in 0..path.len() {
         let byte = build_str_at(path, i)
         if byte == 10 || byte == 13 { return false }
         if byte == 32 || byte == 9 || byte == 35 || (byte == 58 && !(drive && i == 1)) {
@@ -299,9 +285,9 @@ pub struct HcdWasmBaseInputs {
 }
 
 fn hcd_wasm_archive(name: String, compiler_dir: String, runtime_dir: String) -> String {
-    for dir in [compiler_dir, path_join(path_dirname(compiler_dir), "lib"), runtime_dir] {
+    for dir in [compiler_dir, host_path_join(host_path_dirname(compiler_dir), "lib"), runtime_dir] {
         if dir == "" { continue }
-        let path = path_join(dir, name)
+        let path = host_path_join(dir, name)
         if hps_regular(path) { return path }
     }
     return ""
@@ -319,7 +305,7 @@ pub fn hcd_wasm_base_inputs(target: String, runtime_dir: String) -> Result[HcdWa
     let arch = if starts_with(target, "wasm32-") { "wasm32" }
         else if starts_with(target, "wasm64-") { "wasm64" } else { "" }
     if arch == "" { return Err("missing WASM runtime archive for " + target) }
-    let compiler_dir = path_dirname(hps_path(hcd_compiler_path()))
+    let compiler_dir = host_path_dirname(hps_path(hcd_compiler_path()))
     let suffix = "_" + arch
     let micro = hcd_wasm_archive("libkeel_rt_micro" + suffix + "_pic.a", compiler_dir, runtime_dir)
     let modular = micro != ""
@@ -332,7 +318,7 @@ pub fn hcd_wasm_base_inputs(target: String, runtime_dir: String) -> Result[HcdWa
     let mut complete = false
     defer { if !complete { archives.destroy() } }
     if modular {
-        for pack in ["gc", "collections", "bytes", "err", "json", "debug"] {
+        for pack in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
             let path = hcd_wasm_archive("libkeel_rt_" + pack + suffix + "_pic.a", compiler_dir, runtime_dir)
             if path == "" { continue }
             material = material + pack + (try hcd_file_digest(path))
@@ -356,12 +342,11 @@ fn hcd_usage(text: String, help: bool) -> i64 {
     return 2
 }
 
-pub fn hcd_prepare_wasm_split(handle: i64, input: String, frontend_project: i64,
+pub fn hcd_prepare_wasm_split(hooks: HcdHooks, handle: i64, input: String, frontend_project: i64,
     plan: String, target: String, apply: i64, dry_run: i64) -> i64 {
     if handle == 0 || hcd_project(handle).inputs != 1 {
         return hcd_error("WASM split plan requires exactly one application entry")
     }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let prepare = hooks.prepare_split ?? { return hcd_error("WASM split preparation is unavailable") }
     let publish = hooks.frontend_overlay
     if dry_run == 0 && publish.is_none() { return hcd_error("WASM frontend overlay adapter is unavailable") }
@@ -400,14 +385,13 @@ pub fn hcd_prepare_wasm_split(handle: i64, input: String, frontend_project: i64,
     return 0
 }
 
-fn hcd_wasm_build(request: HcdWasmRequest) -> i64 {
+fn hcd_wasm_build(hooks: HcdHooks, request: HcdWasmRequest) -> i64 {
     if request.kir == "" { return hcd_error("missing Stage-1 KIR for WASM") }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let build = hooks.wasm_build ?? { return hcd_error("WASM chunk linker is unavailable") }
     return build(request) catch error { hcd_error(error) }
 }
 
-pub fn hcd_wasm_chunks(handle: i64, input: String, target: String, opt: i64, output: String,
+pub fn hcd_wasm_chunks(hooks: HcdHooks, handle: i64, input: String, target: String, opt: i64, output: String,
     emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String, snapshot: String) -> i64 {
     if target != HCD_WASM_TARGET {
         return hcd_usage("--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command", false)
@@ -415,25 +399,25 @@ pub fn hcd_wasm_chunks(handle: i64, input: String, target: String, opt: i64, out
     if base_url != "" && manifest == "" { return hcd_usage("--wasm-base-url requires a manifest", false) }
     if handle == 0 { return hcd_error("missing WASM codegen project") }
     let split = if let Some(session) = hcd_project(handle).split { session.handle } else { 0 }
-    return hcd_wasm_build(HcdWasmRequest {
+    return hcd_wasm_build(hooks, HcdWasmRequest {
         project: handle, root: hcd_project(handle).root, input: input, target: target, opt_level: opt, output: output,
         emit: emit != 0, manifest: manifest, base_url: base_url, wasm_debug: wasm_debug != 0,
         keep_object: "", trace: false, libraries: "", kir: kir, snapshot: snapshot, split: split,
     })
 }
 
-pub fn hcd_wasm_trace(handle: i64, input: String, target: String, opt: i64, output: String,
+pub fn hcd_wasm_trace(hooks: HcdHooks, handle: i64, input: String, target: String, opt: i64, output: String,
     keep_object: String, wasm_debug: i64, libraries: String, kir: String, snapshot: String) -> i64 {
     if handle == 0 { return hcd_error("missing WASM codegen project") }
-    return hcd_wasm_build(HcdWasmRequest {
+    return hcd_wasm_build(hooks, HcdWasmRequest {
         project: handle, root: hcd_project(handle).root, input: input, target: target, opt_level: opt, output: output,
         emit: true, manifest: "", base_url: "", wasm_debug: wasm_debug != 0,
         keep_object: keep_object, trace: true, libraries: libraries, kir: kir, snapshot: snapshot, split: 0,
     })
 }
 
-pub fn hcd_observed_build(handle: i64, input: String, kir: String, output: String, keep_object: String,
-    opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64,
+pub fn hcd_observed_build(hooks: HcdHooks, handle: i64, input: String, kir: String, output: String, keep_object: String,
+    opt: i64, libraries: String, libc_mode: String, self_link: i64, anchors: String, verify_lock: i64,
     release_symbols: i64, snapshot: String) -> i64 {
     if anchors == "service-boundaries" {
         return hcd_usage("--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted", false)
@@ -441,11 +425,10 @@ pub fn hcd_observed_build(handle: i64, input: String, kir: String, output: Strin
     if anchors != "" && anchors != "explicit" {
         return hcd_usage("invalid --obs-anchors (expected explicit)", false)
     }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let build = hooks.observed_build ?? { return hcd_error("observed linking requires a frame-evidence adapter") }
     return build(HcdObservedRequest {
         root: hcd_project_root(handle, input), input: input, kir: kir, output: output,
-        keep_object: keep_object, opt_level: opt, libraries: libraries, self_link: self_link != 0,
+        keep_object: keep_object, opt_level: opt, libraries: libraries, libc_mode: libc_mode, self_link: self_link != 0,
         verify_lock: verify_lock != 0, release_symbols: release_symbols != 0, snapshot: snapshot,
     }) catch error { hcd_error(error) }
 }
@@ -459,7 +442,7 @@ pub fn hcd_link_observed_native(request: HcdObservedRequest) -> i64 {
     }
     return host_link_kir(request.kir, request.output, LilBackendOptions {
         opt_level: request.opt_level, keep_object: request.keep_object, self_link: request.self_link,
-        libraries: libraries, release_symbols: request.release_symbols, require_materialization: true,
+        libraries: libraries, libc_mode: request.libc_mode, release_symbols: request.release_symbols, require_materialization: true,
     }, false, false)
 }
 
@@ -470,17 +453,16 @@ fn hcd_probe_unavailable(reason: String) -> i64 {
     return 1
 }
 
-pub fn hcd_run_probe(handle: i64, input: String, kir: String, probe: String, libraries: String,
-    args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64,
+pub fn hcd_run_probe(hooks: HcdHooks, handle: i64, input: String, kir: String, probe: String, libraries: String,
+    libc_mode: String, args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64,
     track_alloc: String, quarantine: i64, snapshot: String) -> i64 {
     if handle == 0 || hcd_project(handle).inputs != 1 {
         return hcd_probe_unavailable("specify a single probe fixture source file")
     }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let run = hooks.run_probe ?? { return hcd_probe_unavailable("ephemeral probe instrumentation is unavailable") }
     return run(HcdProbeRequest {
         root: hcd_project_root(handle, input), cwd: hcd_project(handle).cwd, input: input, kir: kir,
-        probe: probe, libraries: libraries, args_start: args_start, testing: testing != 0,
+        probe: probe, libraries: libraries, libc_mode: libc_mode, args_start: args_start, testing: testing != 0,
         sim: sim != 0, seed: seed, shrink: shrink != 0, track_alloc: track_alloc,
         quarantine: quarantine != 0, snapshot: snapshot, compiler: hcd_compiler_path(),
         coro_mode: hcd_selected_coro_mode(),
@@ -541,8 +523,8 @@ pub fn hcd_probe_execute(request: HcdProbeRequest, executable: String, hits: Str
     return Ok(HcdProbeProcess { exit_code: code, stdout: stdout, start_ns: start, end_ns: end })
 }
 
-const HCD_BENCH_USAGE: String = "Usage: kova bench <fixture> [-O0|-O2|-O3|-Os|-Oz] [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]"
-const HCD_PROFILE_USAGE: String = "usage: kova profile <fixture> [--metric <metric>] --json"
+const HCD_BENCH_USAGE: String = "Usage: kova bench <file|package> [options] (see kova bench --help)"
+const HCD_PROFILE_USAGE: String = "Usage: kova profile <file|package> [options] (see kova profile --help)"
 
 // Keep the names and integer domains aligned with rt_perf_counters.h.
 const HCD_COUNTERS: [18]String = [
@@ -554,9 +536,15 @@ const HCD_COUNTERS: [18]String = [
     "stackless_suspends",
 ]
 
+const HCD_NATIVE_COUNTERS: [8]String = [
+    "native_alloc_calls", "native_alloc_bytes", "native_malloc_calls", "native_calloc_calls",
+    "native_realloc_calls", "native_free_calls", "native_alloc_leak_bytes", "native_alloc_dropped",
+]
+
 struct HcdBenchOptions {
     input: String, opt: i64, iterations: u64, warmup: u64,
     baseline: String, pmu: bool, json: bool, metric: String,
+    libraries: Vec[String], system_libs: bool, filter: String, track_native: bool, profile: bool,
 }
 
 struct HcdBenchCounter {
@@ -567,6 +555,7 @@ struct HcdBenchResult {
     build_id: String, digest: String, optimization: String, target: String, coro_mode: String,
     latency: Vec[i64], missing: Vec[String], samples: u64, counters: Vec[HcdBenchCounter],
     instructions: Vec[u64], pmu_reason: String, baseline: String, start_ns: i64, end_ns: i64, status: i64,
+    profile_data: HcdProfileData,
 }
 
 fn hcd_bench_opt(level: i64) -> String {
@@ -574,6 +563,11 @@ fn hcd_bench_opt(level: i64) -> String {
 }
 
 fn hcd_counter_signed(name: String) -> bool { return ends_with(name, "_final") }
+
+fn hcd_sample_counter_name(index: i64) -> String {
+    return if index < HCD_COUNTERS.len() { HCD_COUNTERS[index] }
+        else { HCD_NATIVE_COUNTERS[index - HCD_COUNTERS.len()] }
+}
 
 fn hcd_counter_number(name: String, raw: String) -> Option[u64] {
     if !hcd_counter_signed(name) { return build_cli_uint(raw) }
@@ -594,11 +588,11 @@ fn hcd_counter_exceeds(counter: HcdBenchCounter, limit: u64) -> bool {
 }
 
 fn hcd_counter_index(name: String) -> i64 {
-    for i in 0..HCD_COUNTERS.len { if HCD_COUNTERS[i] == name { return i } }
+    for i in 0..HCD_COUNTERS.len() { if HCD_COUNTERS[i] == name { return i } }
     return -1
 }
 
-fn hcd_sample(result: HcdBenchResult, counters_path: String, pmu: bool) -> HcdBenchResult {
+fn hcd_sample(result: HcdBenchResult, counters_path: String, opts: HcdBenchOptions) -> HcdBenchResult {
     let text = hcd_read_text(counters_path, 65536) catch { return result }
     let logical = build_json_raw(text, "logical_counters")
     let fields = Vec[HpsJsonField].new()
@@ -606,13 +600,15 @@ fn hcd_sample(result: HcdBenchResult, counters_path: String, pmu: bool) -> HcdBe
     hps_json_fields(logical, fields) catch { return result }
     let counts = Vec[u64].new()
     defer counts.destroy()
-    for name in HCD_COUNTERS {
+    let total = HCD_COUNTERS.len() + (if opts.track_native { HCD_NATIVE_COUNTERS.len() } else { 0 })
+    for i in 0..total {
+        let name = hcd_sample_counter_name(i)
         let number = hcd_counter_number(name, hps_json_find(fields, name)) ?? { return result }
         counts.push(number)
     }
     let mut result = result
     for i in 0..counts.len() {
-        let name = HCD_COUNTERS[i]
+        let name = hcd_sample_counter_name(i)
         let number = counts.index_get(i)
         if result.samples == 0 {
             result.counters.push(HcdBenchCounter { name: name, number: number, varying: false })
@@ -629,7 +625,7 @@ fn hcd_sample(result: HcdBenchResult, counters_path: String, pmu: bool) -> HcdBe
     let hardware = build_json_raw(text, "pmu")
     if let Some(count) = build_cli_uint(build_json_raw(hardware, "instructions_retired")) {
         result.instructions.push(count)
-    } else if pmu {
+    } else if opts.pmu {
         let reason = build_json_text(hardware, "reason")
         result.pmu_reason = if reason == "" { "runtime did not report a hardware counter" } else { reason }
     }
@@ -648,27 +644,52 @@ fn hcd_bench_status(output: CmdOutput) -> i64 {
     return if output.signaled && output.exit_code == 0 { 128 + output.signal_num } else { output.exit_code }
 }
 
+fn hcd_native_audit_command(mut compile: Cmd) -> Result[Cmd, String] {
+    let os = host_os()
+    if os != "macos" && os != "linux" { return Err("native allocation tracking requires macOS or Linux") }
+    if os == "macos" {
+        compile = compile.arg("--link-lib=-u").arg("--link-lib=_keel_bench_native_start")
+    }
+    for name in ["malloc", "calloc", "realloc", "free"] {
+        if os == "macos" {
+            compile = compile.arg("--link-lib=-alias").arg("--link-lib=_keel_bench_" + name).arg("--link-lib=_" + name)
+        } else {
+            compile = compile.arg("--link-lib=--wrap=" + name)
+        }
+    }
+    return Ok(compile)
+}
+
 fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Result[void, String] {
     let fixture = hps_real(opts.input)
-    if fixture == "" || !hps_regular(fixture) { return Err("benchmark fixture must be a source file") }
+    if fixture == "" { return Err("benchmark fixture must be a source file or package") }
     let mut report = result.index_get(0)
-    report.digest = try hcd_file_digest(fixture)
+    report.digest = if hps_regular(fixture) { try hcd_file_digest(fixture) }
+        else { try hpb_dependency_digest(fixture, false) }
     let _stored = result.set(0, report)
 
     let scratch = hcd_scratch_dir("keel-bench-")
     if scratch == "" { return Err("cannot create benchmark temporary directory") }
-    let program = path_join(scratch, "program" + host_executable_suffix())
-    let counters = path_join(scratch, "counters.json")
+    let program = host_path_join(scratch, "program" + host_executable_suffix())
+    let counters = host_path_join(scratch, "counters.json")
     defer hpb_remove_scratch(scratch)
     let compiler = hcd_compiler_path()
     let saved = Vec[DriverSavedEnv].new()
     defer driver_env_restore(saved)
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", None)
     try hcd_bench_env(saved, "KEEL_BENCH_PMU", None)
+    try hcd_bench_env(saved, "KEEL_BENCH_FILTER", if opts.filter == "" { None } else { Some(opts.filter) })
     try hcd_bench_env(saved, "KEEL_BENCH_BUILD", Some("1"))
+    let measured_profile = opts.profile && hcd_profile_metric(opts.metric)
+    try hcd_bench_env(saved, "KEEL_BENCH_PROFILE_BUILD", if measured_profile { Some("1") } else { None })
     let mut compile = Cmd.new(compiler) catch { return Err("cannot resolve benchmark compiler") }
-    compile = compile.arg("build").arg(fixture).arg(report.optimization).arg("-o").arg(program)
+    compile = compile.arg("build").arg(fixture)
+    if measured_profile { compile = compile.arg("--release").arg("--release-symbols=line-tables") }
+    compile = compile.arg(report.optimization).arg("-o").arg(program)
+    if opts.system_libs { compile = compile.arg("--system-libs") }
+    for library in opts.libraries { compile = compile.arg("--link-lib=" + library) }
     if host_os() == "linux" { compile = compile.arg("--link-lib=--build-id") }
+    if opts.track_native { compile = try hcd_native_audit_command(compile) }
     let compiled = compile.output() catch { return Err("benchmark compilation failed") }
     defer compiled.destroy()
     if hcd_bench_status(compiled) != 0 {
@@ -688,6 +709,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     }
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", Some(counters))
     if opts.pmu { try hcd_bench_env(saved, "KEEL_BENCH_PMU", Some("1")) }
+    try hcd_bench_env(saved, "KEEL_BENCH_PROFILE", if measured_profile { Some(opts.metric) } else { None })
     report.start_ns = unsafe { keel_monotonic_now_ns() }
     let _started = result.set(0, report)
     index = 0
@@ -701,7 +723,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
         let status = hcd_bench_status(output)
         if status != 0 { return Err("benchmark iteration exited with status " + i64_text(status)) }
         report.latency.push(elapsed)
-        report = hcd_sample(report, counters, opts.pmu)
+        report = hcd_sample(report, counters, opts)
         let _updated = result.set(0, report)
         index += 1
     }
@@ -709,6 +731,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
         let digest = hcd_file_digest(program) catch { "" }
         if digest != "" { report.build_id = "blake3:" + digest }
     }
+    if measured_profile { report.profile_data = hcd_resolve_profile(counters, program, fixture) }
     let _finished = result.set(0, report)
     return Ok(void)
 }
@@ -739,9 +762,11 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
     let mut regressed = false
     for field in fields {
         let name = field.key
-        let index = hcd_counter_index(name)
-        if index < 0 { return Err("unknown baseline counter " + name) }
-        let counter = report.counters.index_get(index)
+        let mut selected: Option[HcdBenchCounter] = None
+        for counter in report.counters {
+            if counter.name == name { selected = Some(counter); break }
+        }
+        let Some(counter) = selected else { return Err("unknown baseline counter " + name) }
         let limit = hcd_counter_number(name, field.value) ?? { return Err("invalid baseline limit for " + name) }
         if counter.number == limit { continue }
         let exceeds = hcd_counter_exceeds(counter, limit)
@@ -767,6 +792,7 @@ fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
         coro_mode: coro_mode, latency: Vec[i64].new(), missing: Vec[String].new(), samples: 0,
         counters: Vec[HcdBenchCounter].new(), instructions: Vec[u64].new(), pmu_reason: "",
         baseline: "{\"status\":\"not_requested\"}", start_ns: unsafe { keel_monotonic_now_ns() }, end_ns: 0, status: 0,
+        profile_data: HcdProfileData {},
     })
     hcd_bench_execute(opts, result) catch error {
         let _reported = hcd_error(error)
@@ -781,6 +807,12 @@ fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
     if report.samples != opts.iterations {
         report.missing.push("logical_counters")
         report.status = 1
+    }
+    for counter in report.counters {
+        if counter.name == "native_alloc_dropped" && counter.number != 0 {
+            report.missing.push("native_alloc_tracking")
+            report.status = 1
+        }
     }
     for counter in report.counters {
         if counter.varying { report.missing.push("stable_logical_counters"); break }
@@ -819,18 +851,24 @@ fn hcd_bench_pmu_json(opts: HcdBenchOptions, report: HcdBenchResult) -> String {
         "\"instructions_retired\":[" + values + "]" + reason + "}"
 }
 
+fn hcd_bench_counters_json(report: HcdBenchResult) -> String {
+    let mut values = ""
+    for counter in report.counters {
+        if values != "" { values = values + "," }
+        values = values + bmeta_quote(counter.name) + ":" + hcd_counter_text(counter)
+    }
+    return if values == "" { "null" } else { "{" + values + "}" }
+}
+
 fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let status = if report.latency.is_empty() { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
     let build_id = if report.build_id == "" { "null" } else { bmeta_quote(report.build_id) }
     let varying = Vec[String].new()
     defer varying.destroy()
-    let mut values = ""
     for counter in report.counters {
         if counter.varying { varying.push(counter.name) }
-        if values != "" { values = values + "," }
-        values = values + bmeta_quote(counter.name) + ":" + hcd_counter_text(counter)
     }
-    let logical = if values == "" { "null" } else { "{" + values + "}" }
+    let logical = hcd_bench_counters_json(report)
     let count = report.latency.len()
     let latency = if count == 0 { "null" } else {
         "{\"scope\":\"process_wall_time\",\"samples\":" + i64_text(count) +
@@ -842,6 +880,10 @@ fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let samples = report.samples
     let iterations = opts.iterations
     let warmup = opts.warmup
+    let native = if opts.track_native {
+        ",\"native_alloc_scope\":\"executable_and_static_inputs\",\"native_alloc_bytes\":\"peak_live_requested_bytes\"" +
+        ",\"native_alloc_leak_bytes\":\"live_requested_bytes_at_exit\""
+    } else { "" }
     println("{\"schema_version\":1,\"build_id\":" + build_id + ",\"status\":" + bmeta_quote(status) +
         ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":" + i64_text(dropped) +
         ",\"missing\":" + hps_json_array(report.missing) + "},\"data\":{\"fixture\":" + bmeta_quote(opts.input) +
@@ -851,24 +893,41 @@ fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
         ",\"counter_coverage\":{\"string_cstr_ptr_boundary\":\"untracked\",\"bytes_handle_boundary\":\"untracked\"," +
         "\"evacuation\":\"runtime_german_string_and_bytes\",\"stackless_frame_bytes_peak\":\"largest_frame_allocation\"," +
         "\"heap_alloc_total\":\"runtime_audit_allocation_attempts\",\"aggregation\":\"maximum_per_process\"," +
-        "\"samples\":" + f"{samples}" + ",\"varying_counters\":" + hps_json_array(varying) +
+        "\"samples\":" + f"{samples}" + ",\"varying_counters\":" + hps_json_array(varying) + native +
         ",\"pmu\":" + hcd_bench_pmu_json(opts, report) + "},\"logical_counters\":" + logical +
         ",\"latency_ns\":" + latency + ",\"baseline_diff\":" + report.baseline + "}}")
 }
 
 fn hcd_print_profile(opts: HcdBenchOptions, report: HcdBenchResult) {
     let counter = report.counters.get(hcd_counter_index(opts.metric))
-    let value = if let Some(sample) = counter { hcd_counter_text(sample) } else { "null" }
+    let measured = hcd_profile_metric(opts.metric)
+    let profile = report.profile_data
+    let value = if measured {
+        let maximum = profile.maximum
+        if profile.available && profile.sites != "[]" { f"{maximum}" } else { "null" }
+    } else if let Some(sample) = counter { hcd_counter_text(sample) } else { "null" }
+    if measured {
+        if profile.reason != "" { report.missing.push(profile.reason) }
+        if profile.sites == "[]" { report.missing.push("site_attribution") }
+        if profile.dropped != 0 { report.missing.push("dropped_sites") }
+    } else {
+        report.missing.push(if counter.is_some() { "site_attribution" } else { "logical_counter" })
+    }
     if !opts.json {
-        println(opts.metric + " " + (if counter.is_some() { value } else { "unavailable" }))
+        println(opts.metric + " " + (if value == "null" { "unavailable" } else { value }))
+        hcd_print_profile_sites(profile.sites)
         return
     }
-    let status = if counter.is_some() { "partial" } else { "unavailable" }
-    let missing = if counter.is_some() { "site_attribution" } else { "logical_counter" }
+    let status = if value == "null" { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
+    let dropped = profile.dropped
     println("{\"schema_version\":1,\"build_id\":" + bmeta_quote(report.build_id) +
         ",\"status\":" + bmeta_quote(status) + ",\"metric\":" + bmeta_quote(opts.metric) +
-        ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":0,\"missing\":[" +
-        bmeta_quote(missing) + "]},\"hot_sites\":[],\"data\":{\"value\":" + value +
+        ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":" + f"{dropped}" + ",\"missing\":" +
+        hps_json_array(report.missing) + "},\"hot_sites\":" + profile.sites + ",\"data\":{\"value\":" + value +
+        ",\"scope\":\"entry_thread\",\"cost_unit\":" + bmeta_quote(hcd_profile_unit(opts.metric)) +
+        ",\"cost_kind\":" + bmeta_quote(if measured { "inclusive" } else { "process_total" }) +
+        ",\"value_kind\":" + bmeta_quote(if measured { "maximum_reported_site_cost" } else { "logical_counter" }) +
+        ",\"logical_counters\":" + hcd_bench_counters_json(report) +
         ",\"fixture_digest\":" + bmeta_quote(report.digest) + ",\"target\":" + bmeta_quote(report.target) +
         ",\"optimization\":" + bmeta_quote(report.optimization) + ",\"coro_mode\":" + bmeta_quote(report.coro_mode) + "}}")
 }
@@ -899,27 +958,57 @@ fn hcd_help(arg: String) -> bool { return arg == "--help" || arg == "-h" }
 fn hcd_positional(arg: String) -> bool { return arg != "" && !starts_with(arg, "-") }
 
 fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
+    let libraries = Vec[String].new()
+    defer libraries.destroy()
     let mut opts = HcdBenchOptions {
         input: "", opt: 3, iterations: if profile { 1 } else { 10 }, warmup: if profile { 0 } else { 1 },
-        baseline: "", pmu: false, json: false, metric: "evacuate_bytes",
+        baseline: "", pmu: false, json: false, metric: "cpu",
+        libraries: libraries, system_libs: false, filter: "", track_native: false, profile: profile,
     }
     let usage = if profile { HCD_PROFILE_USAGE } else { HCD_BENCH_USAGE }
     let mut i = 2
     while i < args.len() {
         let arg = args.index_get(i)
         i += 1
-        if hcd_help(arg) { return hcd_usage(usage, true) }
+        if hcd_help(arg) {
+            return hcd_usage(driver_scoped_usage(if profile { "profile" } else { "bench" }), true)
+        }
         if arg == "--json" { opts.json = true }
+        else if arg == "--system-libs" { opts.system_libs = true }
+        else if arg == "--alloc-audit" { opts.track_native = true }
+        else if arg == "--track-alloc" || starts_with(arg, "--track-alloc=") {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value != "native" && option.value != "none" {
+                return hcd_usage("--track-alloc expects native or none", false)
+            }
+            opts.track_native = option.value == "native"
+        }
+        else if arg == "--link-lib" || starts_with(arg, "--link-lib=") ||
+            arg == "--link-search" || starts_with(arg, "--link-search=") ||
+            arg == "--filter" || starts_with(arg, "--filter=") {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value == "" || contains(option.value, "\n") || contains(option.value, "\r") {
+                return hcd_usage("invalid value for " + option.name, false)
+            }
+            if option.name == "--link-lib" { libraries.push(option.value) }
+            else if option.name == "--link-search" {
+                libraries.push((if host_os() == "windows" { "/LIBPATH:" } else { "-L" }) + option.value)
+            } else { opts.filter = option.value }
+        }
         else if let Some(level) = build_opt_flag(arg) { opts.opt = level }
-        else if profile && arg == "--metric" && hcd_positional(args.get(i) ?? { "" }) {
-            opts.metric = args.index_get(i); i += 1
-        } else if profile && starts_with(arg, "--metric=") && arg.len > 9 {
-            opts.metric = str_slice(arg, 9, arg.len)
+        else if profile && (arg == "--metric" || starts_with(arg, "--metric=") ||
+            arg == "--metrics" || starts_with(arg, "--metrics=")) {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value == "" { return hcd_usage("missing profile metric", false) }
+            opts.metric = option.value
         } else if !profile && arg == "--pmu" { opts.pmu = true }
         else if !profile && (starts_with(arg, "--iterations=") || starts_with(arg, "--warmup=")) {
             let warmup = starts_with(arg, "--warmup=")
             let first = if warmup { 9 } else { 13 }
-            let count = build_cli_uint(str_slice(arg, first, arg.len)) ?? {
+            let count = build_cli_uint(str_slice(arg, first, arg.len())) ?? {
                 return hcd_usage("invalid bench option " + arg, false)
             }
             if warmup { opts.warmup = count }
@@ -927,15 +1016,39 @@ fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
             else { opts.iterations = count }
         } else if !profile && arg == "--baseline" && hcd_positional(args.get(i) ?? { "" }) {
             opts.baseline = args.index_get(i); i += 1
-        } else if !profile && starts_with(arg, "--baseline=") && arg.len > 11 {
-            opts.baseline = str_slice(arg, 11, arg.len)
+        } else if !profile && starts_with(arg, "--baseline=") && arg.len() > 11 {
+            opts.baseline = str_slice(arg, 11, arg.len())
         } else if opts.input == "" && hcd_positional(arg) { opts.input = arg }
         else if profile { return hcd_usage(usage, false) }
         else { return hcd_usage("invalid bench argument " + arg, false) }
     }
     if opts.input == "" { return hcd_usage(usage, false) }
-    if profile && hcd_counter_index(opts.metric) < 0 {
-        return hcd_usage("unknown profile metric: " + opts.metric, false)
+    if profile {
+        let metrics = split_vec(opts.metric, ",")
+        defer metrics.destroy()
+        for metric in metrics {
+            if !hcd_profile_metric(metric) && hcd_counter_index(metric) < 0 {
+                return hcd_usage("unknown profile metric: " + metric, false)
+            }
+            if hcd_profile_metric(metric) && opts.opt != 2 && opts.opt != 3 {
+                return hcd_usage("profile requires -O2 or -O3", false)
+            }
+        }
+        let multiple = metrics.len() > 1
+        if multiple && opts.json { println("[") }
+        let mut status = 0
+        let mut index = 0
+        for metric in metrics {
+            if multiple && opts.json && index > 0 { println(",") }
+            let mut selected = opts
+            selected.metric = metric
+            if metric == "allocs" { selected.track_native = true }
+            let result = hcd_run_bench(selected, true)
+            if result != 0 { status = result }
+            index += 1
+        }
+        if multiple && opts.json { println("]") }
+        return status
     }
     return hcd_run_bench(opts, profile)
 }
@@ -951,7 +1064,7 @@ struct HcdCliOption { name: String, value: String, consumed: i64, }
 fn hcd_cli_option(args: Vec[String], index: i64) -> HcdCliOption {
     let arg = args.index_get(index)
     if let Some(eq) = find_byte_offset(arg, "=", 0) {
-        return HcdCliOption { name: str_slice(arg, 0, eq), value: str_slice(arg, eq + 1, arg.len), consumed: 1 }
+        return HcdCliOption { name: str_slice(arg, 0, eq), value: str_slice(arg, eq + 1, arg.len()), consumed: 1 }
     }
     let value = args.get(index + 1) ?? { "" }
     return if hcd_positional(value) { HcdCliOption { name: arg, value: value, consumed: 2 } }
@@ -1017,10 +1130,10 @@ fn hcd_wasm_pack_cli(args: Vec[String], hooks: HcdHooks, usage: String) -> i64 {
         i += 1
         if hcd_help(arg) { return hcd_usage(usage, true) }
         if arg == "--out" && i < args.len() { output = args.index_get(i); i += 1 }
-        else if starts_with(arg, "--out=") { output = str_slice(arg, 6, arg.len) }
-        else if starts_with(arg, "--target=") { target = str_slice(arg, 9, arg.len) }
-        else if starts_with(arg, "--base-url=") { base_url = str_slice(arg, 11, arg.len) }
-        else if starts_with(arg, "--include=") { include = str_slice(arg, 10, arg.len) }
+        else if starts_with(arg, "--out=") { output = str_slice(arg, 6, arg.len()) }
+        else if starts_with(arg, "--target=") { target = str_slice(arg, 9, arg.len()) }
+        else if starts_with(arg, "--base-url=") { base_url = str_slice(arg, 11, arg.len()) }
+        else if starts_with(arg, "--include=") { include = str_slice(arg, 10, arg.len()) }
         else { return hcd_usage("unknown pack-base option: " + arg + "\n" + usage, false) }
     }
     if target != HCD_WASM_TARGET || output == "" || include == "" { return hcd_usage(usage, false) }
@@ -1039,9 +1152,8 @@ fn hcd_wasm_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
     return hcd_usage(usage, args.len() == 3 && hcd_help(sub))
 }
 
-pub fn hcd_codegen_tool_args(args: Vec[String]) -> i64 {
+pub fn hcd_codegen_tool_args(hooks: HcdHooks, args: Vec[String]) -> i64 {
     let command = args.get(1) ?? { return 2 }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     if command == "wasm" { return hcd_wasm_cli(args, hooks) }
     if command == "bench" { return hcd_bench_cli(args, false) }
     if command == "profile" { return hcd_bench_cli(args, true) }
@@ -1049,12 +1161,12 @@ pub fn hcd_codegen_tool_args(args: Vec[String]) -> i64 {
     return 2
 }
 
-pub fn hcd_codegen_tool(argc: i64) -> i64 {
+pub fn hcd_codegen_tool(hooks: HcdHooks, argc: i64) -> i64 {
     if argc < 2 || argc > unsafe { keel_argc() } { return 2 }
     let args = Vec[String].new()
     defer args.destroy()
     for i in 0..argc { args.push(unsafe { keel_argv(i) }) }
-    return hcd_codegen_tool_args(args)
+    return hcd_codegen_tool_args(hooks, args)
 }
 
 fn hcd_wasm_size_cli(args: Vec[String], hooks: HcdHooks) -> i64 {

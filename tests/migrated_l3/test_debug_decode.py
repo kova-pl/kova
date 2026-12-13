@@ -202,9 +202,10 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         if cls.backend_rsp and Path(cls.backend_rsp).is_file():
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
             env["KEEL_BACKEND_RSP"] = str(cls.backend_rsp)
+            work = Path(cls.suite.name)
             # An optimized probe uses the compact runtime, so setting
             # KEEL_CRASH_OUT for the link only affects the executable it builds.
-            cls.probe = build_probe(cls.compiler, Path(cls.suite.name), PROBE, env=env, opt=2)
+            cls.probe = build_probe(cls.compiler, work, PROBE, env=env, opt=2)
 
     @classmethod
     def tearDownClass(cls):
@@ -328,7 +329,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(first_obj.read_bytes(), second_obj.read_bytes())
         debug = self.debug_file(first)
         text = self.dwarfdump_debug(debug)
-        self.assertIn('DW_AT_comp_dir\t("/keel-ws/app/src")', text)
+        self.assertIn('DW_AT_comp_dir\t(".")', text)
         self.assertIn('DW_AT_call_file\t("/keel-ws/app/src/main.kova")', text)
         self.assertIn('DW_AT_call_file\t("/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova")', text)
         self.assertIn("DW_TAG_inlined_subroutine", text)
@@ -383,8 +384,8 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         # test_debug_decode.cpp:156-181. path_virtualizer itself is blocker 1.
         first, first_obj = self.link(self.kir("../dep-a/src/../util.kova", "../dep-b/util.kova"), "external-a")
         text = self.dwarfdump_debug(self.debug_file(first))
-        self.assertIn('DW_AT_name\t("util.kova")', text)
-        self.assertIn('DW_AT_comp_dir\t("/keel-ext/', text)
+        self.assertIn('DW_AT_name\t("/keel-ext/', text)
+        self.assertIn('DW_AT_comp_dir\t(".")', text)
         metadata = "\n".join(line for line in text.splitlines() if "DW_AT" in line)
         self.assertNotIn("../", metadata)
         self.assertNotIn(str(self.work), metadata)

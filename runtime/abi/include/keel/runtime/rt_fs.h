@@ -43,6 +43,11 @@ typedef struct {
 
 keel_io_err_t keel_osfs_init(keel_osfs_t* fs, const char* root_path);
 void keel_osfs_destroy(keel_osfs_t* fs);
+/* Creates the owned ID used by the Keel OsFs ABI. */
+int64_t keel_osfs_open_handle(const char* root_path, keel_io_err_t* status);
+/* Pins a live ID for a native operation. Release the returned pointer after use. */
+keel_osfs_t* keel_osfs_acquire_handle(int64_t id);
+void keel_osfs_release_handle(keel_osfs_t* fs);
 /* Atomic replacement flushes the new file before publishing its directory
  * entry. Crash persistence of the directory entry is filesystem-dependent. */
 keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);
@@ -50,8 +55,8 @@ keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);
  * writes create a missing file and can extend it. */
 keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
                                uint8_t* data, size_t len, size_t* out_n);
-/* Scalar ABI for callers that share LLVM bitcode between native targets. */
-keel_io_err_t keel_osfs_read_at_bytes(keel_osfs_t* fs, const char* path, size_t path_len,
+/* Scalar ABI taking an owned root ID for Keel callers across native targets. */
+keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char* path, size_t path_len,
                                     uint64_t offset, uint8_t* data, size_t len, size_t* out_n);
 keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
                                 const uint8_t* data, size_t len, size_t* out_n);

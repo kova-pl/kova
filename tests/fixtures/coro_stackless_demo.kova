@@ -4,11 +4,11 @@
 //! - multi-level helper calls that each sleep,
 //! - a recursive async function,
 //! - channel fan-in with blocking send/recv primitives,
-//! - and a CoMutex task that must stay on the hybrid stackful fallback.
+//! - and a mutex task that must stay on the hybrid stackful fallback.
 package coro_stackless_demo
 
 import std.io.{Reactor, IoErr}
-import std.sync.{Channel, CoMutex, SyncErr}
+import std.sync.{Channel, Mutex, SyncErr}
 import std.task.{TaskMgr, SpawnErr}
 import std.fmt.{fmt_i64}
 
@@ -97,11 +97,8 @@ fn collect(ch: i64, slot: i64, count: i64) -> i64 {
     return sum
 }
 
-fn guarded(mutex: CoMutex, expected: i64) -> i64 {
-    mutex.lock()
-    let ok = if expected == 7 { 1 } else { 0 }
-    mutex.unlock()
-    return ok
+fn guarded(mutex: Mutex[i64], expected: i64) -> i64 {
+    return mutex.with_lock(|value: i64| { return if value == expected { 1 } else { 0 } })
 }
 
 fn main() -> i64 {
@@ -115,7 +112,7 @@ fn main() -> i64 {
     defer { unsafe { keel_vthread_slot_destroy(fan_slot) } }
     let total = Channel.create(4)
     defer total.destroy()
-    let mutex = CoMutex.create()
+    let mutex = Mutex[i64].create(7)
     defer mutex.destroy()
     let mgr = TaskMgr.isolated(4, 0)
     defer mgr.destroy()
@@ -128,7 +125,7 @@ fn main() -> i64 {
         emit(total, sum)
     }) catch { assert_eq(0, 1) }
 
-    // `mutex.lock` is a blocking runtime call, so this root must stay on the
+    // The mutex gate uses a blocking runtime call, so this root must stay on the
     // stackful carrier even when stackless lowering is enabled.
     mgr.spawn(move || {
         let ok = guarded(mutex, 7)

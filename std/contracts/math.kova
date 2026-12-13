@@ -1,29 +1,153 @@
-//! Formal contract specifications for `std.math` scalar & unsafe bit-cast helpers (KOV-889).
+//! Native zero-overhead formal verification annotations and `std.math` contracts.
+//!
+//! Functions, structs, loops, and packages declare machine-checkable contracts
+//! directly in Kova source using `@requires`, `@ensures`, `@loop_invariant`,
+//! `@decreases`, `@model_invariant`, `@proves`, `@assumes`, `@observes`,
+//! `@complexity`, and `@trusted`. Ordinary `kova build` treats these as
+//! zero-cost compile-time metadata; `kova verify` automatically compiles the
+//! compiler-exported `kir_body` and contracts into SMT-LIB2 obligations.
 
 package std.contracts.math
 
-// Specification for `std.math.abs_i64`: saturates at i64.MAX when value == i64.MIN; never negative.
-pub fn spec_abs_i64_post(value: i64, result: i64) -> bool {
+@annotation(targets: [.fn], repeatable: true)
+pub struct requires {
+    pub expr: String,
+}
+
+@annotation(targets: [.fn], repeatable: true)
+pub struct ensures {
+    pub expr: String,
+}
+
+@annotation(targets: [.stmt, .fn], repeatable: true)
+pub struct loop_invariant {
+    pub expr: String,
+}
+
+@annotation(targets: [.stmt, .fn])
+pub struct decreases {
+    pub measure: String,
+}
+
+@annotation(targets: [.struct, .fn], repeatable: true)
+pub struct model_invariant {
+    pub expr: String,
+}
+
+@annotation(targets: [.fn, .struct, .package], repeatable: true)
+pub struct proves {
+    pub fact: String,
+}
+
+@annotation(targets: [.fn, .struct, .package], repeatable: true)
+pub struct assumes {
+    pub fact: String,
+}
+
+@annotation(targets: [.fn, .struct, .package], repeatable: true)
+pub struct observes {
+    pub obligation: String,
+}
+
+@annotation(targets: [.fn])
+pub struct complexity {
+    pub steps: String,
+    pub max_allocs: i64 = 0,
+}
+
+@annotation(targets: [.fn])
+pub struct trusted {
+    pub reason: String = "",
+}
+
+// Signed abs and saturating_abs return i64.MAX at i64.MIN.
+@ensures(expr: "result ==> (out >= 0 && ((value == -9223372036854775807 - 1 && out == 9223372036854775807) || (value > -9223372036854775807 - 1 && value < 0 && out == -value) || (value >= 0 && out == value)))")
+@proves(fact: "std.contracts.math.spec_abs_i64_post: exact_total_abs_specification")
+@complexity(steps: "O(1)", max_allocs: 0)
+@pure
+@no_alloc
+pub fn spec_abs_i64_post(value: i64, out: i64) -> bool {
     let i64_max: i64 = 9223372036854775807
     let i64_min: i64 = -9223372036854775807 - 1
     if value == i64_min {
-        return result == i64_max
+        return out == i64_max
     }
     if value < 0 {
-        return result == -value && result >= 0
+        return out == -value && out >= 0
     }
-    return result == value && result >= 0
+    return out == value && out >= 0
 }
 
-pub fn spec_min_i64_post(a: i64, b: i64, result: i64) -> bool {
-    return result <= a && result <= b && (result == a || result == b)
+@ensures(expr: "result == (out <= a && out <= b && (out == a || out == b))")
+@proves(fact: "std.contracts.math.spec_min_i64_post: glb_order_relation")
+@complexity(steps: "O(1)", max_allocs: 0)
+@pure
+@no_alloc
+pub fn spec_min_i64_post(a: i64, b: i64, out: i64) -> bool {
+    return out <= a && out <= b && (out == a || out == b)
 }
 
-pub fn spec_max_i64_post(a: i64, b: i64, result: i64) -> bool {
-    return result >= a && result >= b && (result == a || result == b)
+@ensures(expr: "result == (out >= a && out >= b && (out == a || out == b))")
+@proves(fact: "std.contracts.math.spec_max_i64_post: lub_order_relation")
+@complexity(steps: "O(1)", max_allocs: 0)
+@pure
+@no_alloc
+pub fn spec_max_i64_post(a: i64, b: i64, out: i64) -> bool {
+    return out >= a && out >= b && (out == a || out == b)
 }
 
-// Explicit @safety_precondition for `std.math.float_bits` unsafe 8-byte memcpy
-pub fn safety_pre_float_bits_memcpy(dst_size: i64, src_size: i64, copy_bytes: i64, non_overlapping: bool) -> bool {
-    return copy_bytes == 8 && dst_size == 8 && src_size == 8 && non_overlapping
+// IEEE 754-2019 minimum propagates NaNs and distinguishes signed zero.
+@pure
+@no_alloc
+@ensures(expr: "(a != a || b != b) ==> (result == (out != out))")
+@ensures(expr: "(a == a && b == b && (a != 0.0 || b != 0.0)) ==> (result == (out <= a && out <= b && (out == a || out == b)))")
+pub fn spec_min_f64_post(a: f64, b: f64, out: f64) -> bool {
+    if a != a || b != b { return out != out }
+    if a == 0.0 && b == 0.0 {
+        let negative = (1.0 / a < 0.0) || (1.0 / b < 0.0)
+        return out == 0.0 && (1.0 / out < 0.0) == negative
+    }
+    return out <= a && out <= b && (out == a || out == b)
+}
+
+// IEEE 754-2019 maximum propagates NaNs and distinguishes signed zero.
+@pure
+@no_alloc
+@ensures(expr: "(a != a || b != b) ==> (result == (out != out))")
+@ensures(expr: "(a == a && b == b && (a != 0.0 || b != 0.0)) ==> (result == (out >= a && out >= b && (out == a || out == b)))")
+pub fn spec_max_f64_post(a: f64, b: f64, out: f64) -> bool {
+    if a != a || b != b { return out != out }
+    if a == 0.0 && b == 0.0 {
+        let negative = (1.0 / a < 0.0) && (1.0 / b < 0.0)
+        return out == 0.0 && (1.0 / out < 0.0) == negative
+    }
+    return out >= a && out >= b && (out == a || out == b)
+}
+
+// IEEE 754-2019 minimum propagates NaNs and distinguishes signed zero.
+@pure
+@no_alloc
+@ensures(expr: "(a != a || b != b) ==> (result == (out != out))")
+@ensures(expr: "(a == a && b == b && (a != 0.0 || b != 0.0)) ==> (result == (out <= a && out <= b && (out == a || out == b)))")
+pub fn spec_min_f32_post(a: f32, b: f32, out: f32) -> bool {
+    if a != a || b != b { return out != out }
+    if a == 0.0 && b == 0.0 {
+        let negative = (1.0 / a < 0.0) || (1.0 / b < 0.0)
+        return out == 0.0 && (1.0 / out < 0.0) == negative
+    }
+    return out <= a && out <= b && (out == a || out == b)
+}
+
+// IEEE 754-2019 maximum propagates NaNs and distinguishes signed zero.
+@pure
+@no_alloc
+@ensures(expr: "(a != a || b != b) ==> (result == (out != out))")
+@ensures(expr: "(a == a && b == b && (a != 0.0 || b != 0.0)) ==> (result == (out >= a && out >= b && (out == a || out == b)))")
+pub fn spec_max_f32_post(a: f32, b: f32, out: f32) -> bool {
+    if a != a || b != b { return out != out }
+    if a == 0.0 && b == 0.0 {
+        let negative = (1.0 / a < 0.0) && (1.0 / b < 0.0)
+        return out == 0.0 && (1.0 / out < 0.0) == negative
+    }
+    return out >= a && out >= b && (out == a || out == b)
 }

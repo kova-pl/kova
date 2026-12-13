@@ -27,10 +27,18 @@ fn site_assets() -> Result[EmbedFs, std.fs.capability.FsError] {
 Builder form with automatic cleanup when adding an entry fails.
 
 ```kova
-using let mut builder = EmbedFs.builder()
-try builder.add_file("config/default.toml", "mode = \"safe\"")
-try builder.add_dir("public/empty")
-let fs = try builder.build()
+fn site_assets() -> Result[EmbedFs, std.fs.capability.FsError] {
+    let mut builder = EmbedFs.builder()
+    builder.add_file("config/default.toml", "mode = \"safe\"") catch error {
+        builder.destroy()
+        return Err(error)
+    }
+    builder.add_dir("public/empty") catch error {
+        builder.destroy()
+        return Err(error)
+    }
+    return builder.build()
+}
 ```
 
 Paths are backend-relative POSIX paths. Construction rejects empty paths,

@@ -1,0 +1,108 @@
+//! Hierarchical budget ledger. Storage is shared with rt_core.h.
+
+package rt.core.budget
+
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64}
+
+@repr(.c)
+struct BudgetLedger {
+    parent: *mut BudgetLedger,
+    used: i64,
+    direct_used: i64,
+    limit: i64,
+}
+
+const MAX_LIMIT: i64 = 9223372036854775807
+
+fn kova_used_address(ledger: *const BudgetLedger) -> usize {
+    let alignment = alignof[i64]() as usize
+    let parent_bytes = sizeof[usize]() as usize
+    return builtin.addr(ledger) + ((parent_bytes + alignment - 1) & ~(alignment - 1))
+}
+
+fn kova_direct_address(ledger: *const BudgetLedger) -> usize {
+    return kova_used_address(ledger) + sizeof[i64]() as usize
+}
+
+@export("keel_budget_ledger_init")
+fn kova_budget_init(ledger: *mut BudgetLedger, parent: *mut BudgetLedger, limit: i64) {
+    unsafe {
+        *ledger = BudgetLedger {
+            parent: parent, used: 0, direct_used: 0, limit: if limit > 0 { limit } else { 0 },
+        }
+    }
+}
+
+fn kova_budget_reserve(ledger: *mut BudgetLedger, bytes: i64) -> bool {
+    let address = kova_used_address(ledger)
+    let limit = unsafe { (*ledger).limit }
+    let mut used = atomic_load_u64(address, .Relaxed)
+    while builtin.bitcast[i64](used) <= limit - bytes {
+        // A failed compare-exchange only needs the latest value for a retry.
+        if atomic_cmpxchg_u64_raw(address, used, used + builtin.lossy_to[u64](bytes), 0) {
+            return true
+        }
+        used = atomic_load_u64(address, .Relaxed)
+    }
+    return false
+}
+
+fn kova_budget_unreserve(first: *mut BudgetLedger, end: usize, bytes: i64) {
+    let mut ledger = first
+    let delta = (0 as u64).wrapping_sub(builtin.lossy_to[u64](bytes))
+    while builtin.addr(ledger) != end {
+        let _old = atomic_fetch_add_u64(kova_used_address(ledger), delta)
+        ledger = unsafe { (*ledger).parent }
+    }
+}
+
+@export("keel_budget_ledger_try_charge")
+fn kova_budget_charge(ledger: *mut BudgetLedger, bytes: i64) -> bool {
+    if builtin.addr(ledger) == 0 || bytes < 0 { return false }
+    let mut entry = ledger
+    while builtin.addr(entry) != 0 {
+        if !kova_budget_reserve(entry, bytes) {
+            kova_budget_unreserve(ledger, builtin.addr(entry), bytes)
+            return false
+        }
+        entry = unsafe { (*entry).parent }
+    }
+    // Publish direct usage only after the full parent chain has been reserved.
+    let _old = atomic_fetch_add_u64(kova_direct_address(ledger), builtin.lossy_to[u64](bytes))
+    return true
+}
+
+@export("keel_budget_ledger_release")
+fn kova_budget_release(ledger: *mut BudgetLedger, bytes: i64) -> bool {
+    if builtin.addr(ledger) == 0 || bytes < 0 { return false }
+    let address = kova_direct_address(ledger)
+    let amount = builtin.lossy_to[u64](bytes)
+    let mut direct = atomic_load_u64(address, .Relaxed)
+    while amount <= direct {
+        if atomic_cmpxchg_u64_raw(address, direct, direct - amount, 0) {
+            kova_budget_unreserve(ledger, 0, bytes)
+            return true
+        }
+        direct = atomic_load_u64(address, .Relaxed)
+    }
+    return false
+}
+
+@export("keel_budget_ledger_used")
+fn kova_budget_used(ledger: *const BudgetLedger) -> i64 {
+    if builtin.addr(ledger) == 0 { return 0 }
+    return builtin.bitcast[i64](atomic_load_u64(kova_used_address(ledger), .Relaxed))
+}
+
+@export("keel_budget_ledger_remaining")
+fn kova_budget_remaining(ledger: *const BudgetLedger) -> i64 {
+    if builtin.addr(ledger) == 0 { return 0 }
+    let mut entry = ledger
+    let mut remaining = MAX_LIMIT
+    while builtin.addr(entry) != 0 {
+        let available = unsafe { (*entry).limit } - kova_budget_used(entry)
+        if available < remaining { remaining = available }
+        entry = unsafe { (*entry).parent }
+    }
+    return remaining
+}

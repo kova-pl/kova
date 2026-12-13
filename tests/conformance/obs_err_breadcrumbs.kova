@@ -1,0 +1,85 @@
+package conformance.obs_err_breadcrumbs
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_err_breadcrumb_at(age: u32) -> u32
+
+fn origin(ok: bool) -> Result[i64, i64] {
+    if ok { return Ok(42) }
+    return Err(17)
+}
+
+fn middle(ok: bool) -> Result[i64, i64] {
+    let value = origin(ok)?
+    return Ok(value)
+}
+
+fn outer(ok: bool) -> Result[i64, i64] {
+    let value = middle(ok)?
+    return Ok(value)
+}
+
+fn tail_origin() -> Result[i64, i64] {
+    Err(23)
+}
+
+fn propagate_tail() -> Result[i64, i64] {
+    let value = tail_origin()?
+    Ok(value)
+}
+
+fn propagate_closure_tail(block_body: bool) -> Result[i64, i64] {
+    let block = || -> Result[i64, i64] { Err(29) }
+    let expression = || -> Result[i64, i64] Err(31)
+    if block_body { return Ok(block()?) }
+    Ok(expression()?)
+}
+
+fn assert_two_new_sites(previous: u32) {
+    let propagation = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let origin = unsafe { keel_obs_err_breadcrumb_at(1) }
+    assert_msg(propagation != 0 && origin != 0 && propagation != origin, "tail and caller record distinct sites")
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(2) }, previous)
+}
+
+@test("err_propagation_records_only_errors")
+fn test_propagation_records_only_errors() {
+    let success = outer(true) catch { assert_msg(false, "unexpected error"); return }
+    assert_eq(success, 42)
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(0) }, 0)
+
+    let failure = outer(false)
+    let Err(error) = failure else { assert_msg(false, "expected error"); return }
+    assert_eq(error, 17)
+    let outer_site = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let middle_site = unsafe { keel_obs_err_breadcrumb_at(1) }
+    let origin_site = unsafe { keel_obs_err_breadcrumb_at(2) }
+    assert_msg(outer_site != 0 && middle_site != 0 && origin_site != 0, "each frame records a site")
+    assert_msg(outer_site != middle_site && middle_site != origin_site && outer_site != origin_site, "sites identify distinct frames")
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(3) }, 0)
+
+    let recovered = outer(true) catch { assert_msg(false, "unexpected error"); return }
+    assert_eq(recovered, 42)
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(0) }, outer_site)
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(1) }, middle_site)
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(2) }, origin_site)
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(3) }, 0)
+}
+
+@test("err_tail_origins_record_in_functions_and_closures")
+fn test_tail_origins() {
+    let before_function = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let Err(function_error) = propagate_tail() else { assert_msg(false, "expected function error"); return }
+    assert_eq(function_error, 23)
+    assert_two_new_sites(before_function)
+
+    let before_block = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let Err(block_error) = propagate_closure_tail(true) else { assert_msg(false, "expected block closure error"); return }
+    assert_eq(block_error, 29)
+    assert_two_new_sites(before_block)
+
+    let before_expression = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let Err(expression_error) = propagate_closure_tail(false) else { assert_msg(false, "expected expression closure error"); return }
+    assert_eq(expression_error, 31)
+    assert_two_new_sites(before_expression)
+}

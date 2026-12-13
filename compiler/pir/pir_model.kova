@@ -1,0 +1,472 @@
+package stage1.pir.pir_model
+
+import std.bytes.{Bytes, BytesErr}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.hash.xxh3.{Xxh3Hash128, Xxh3State}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+
+pub const PIR_NONE: u32 = 0xffffffff
+pub const PIR_SYMBOL: u32 = 1
+pub const PIR_TYPE: u32 = 2
+pub const PIR_LITERAL: u32 = 3
+pub const PIR_VALUE: u32 = 4
+
+pub enum PirError {
+    InvalidRecord,
+    TooLarge,
+    OutOfMemory,
+    BadMagic,
+    UnsupportedVersion,
+    InvalidLayout,
+    ChecksumMismatch,
+    BodyHashMismatch,
+    EffectContract,
+    SuspendBorrow,
+    UnverifiedModule,
+}
+
+// One-based line and byte column. file_id indexes PirModule.files.
+@repr(.c)
+pub struct PirSpan8 {
+    pub line: u32,
+    pub column: u16,
+    pub file_id: u16,
+}
+
+// Symbol, type and literal operands name a byte range (lo, hi) in content.
+// Symbol/type content is the producer's canonical identity including any
+// relevant ABI/layout. Literal content is the canonical value bit pattern
+// of type_id. A Value uses lo as a function-local SSA id and hi = 0.
+// type_id indexes a Type operand. A Type itself has type_id = PIR_NONE.
+@repr(.c)
+pub struct PirOperand {
+    pub kind: u32,
+    pub type_id: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+// Opcode fields are specified in pir_grammar. span_id and scope_id are
+// pod-local or PIR_NONE. result_id is a pod-local SSA id or PIR_NONE.
+@repr(.c)
+pub struct PirInst {
+    pub opcode: u16,
+    pub flags: u16,
+    pub result_id: u32,
+    pub type_id: u32,
+    pub op0: u32,
+    pub op1: u32,
+    pub op2: u32,
+    pub span_id: u32,
+    pub scope_id: u32,
+}
+
+@repr(.c)
+pub struct PirEdge {
+    pub from_block: u32,
+    pub to_block: u32,
+}
+
+// References are pod-local. Parents precede their children. PIR_NONE
+// denotes the absence of either a parent or a source span.
+@repr(.c)
+pub struct PirScope {
+    pub parent_id: u32,
+    pub span_id: u32,
+}
+
+// File path bytes in PirModule.content.
+@repr(.c)
+pub struct PirFile {
+    pub start: u32,
+    pub len: u32,
+}
+
+@repr(.c)
+pub struct PirDigest {
+    pub word0: u64,
+    pub word1: u64,
+    pub word2: u64,
+    pub word3: u64,
+}
+
+@repr(.c)
+pub struct PirPod {
+    pub symbol_id: u32,
+    pub signature_id: u32,
+    pub insts_start: u32,
+    pub insts_len: u32,
+    pub spans_start: u32,
+    pub spans_len: u32,
+    pub edges_start: u32,
+    pub edges_len: u32,
+    pub scopes_start: u32,
+    pub scopes_len: u32,
+    // The declaration span supplies DW_AT_decl_line independently of the
+    // instruction spans used for .debug_line.
+    pub decl_span_id: u32,
+    pub scope_id: u32,
+    pub effect_mask: u64,
+    pub body_blake3: PirDigest,
+}
+
+// A declaration read identifies its consuming pod and the stable declaration
+// identity in content. The digest covers the declaration's semantic value.
+@repr(.c)
+pub struct PirDeclRead {
+    pub pod: u32,
+    pub start: u32,
+    pub len: u32,
+    pub reserved: u32 = 0,
+    pub digest: PirDigest,
+}
+
+// Typed access to the contiguous pools owned by PirModule.
+pub struct PirPools {
+    pub pods: Vec[PirPod],
+    pub insts: Vec[PirInst],
+    pub operands: Vec[PirOperand],
+    pub spans: Vec[PirSpan8],
+    pub edges: Vec[PirEdge],
+    pub scopes: Vec[PirScope],
+    pub extra_u32_pool: Vec[u32],
+    pub files: Vec[PirFile],
+    pub content: Bytes,
+    pub decl_reads: Vec[PirDeclRead],
+}
+
+pub struct PirRows[T] {
+    rows: Vec[T],
+}
+
+impl[T] PirRows[T] {
+    pub fn len(self) -> i64 { return self.rows.len() }
+    pub fn get(self, i: i64) -> Option[T] { return self.rows.get(i) }
+    pub fn index_get(self, i: i64) -> T { return self.rows.index_get(i) }
+    pub fn iter_len(self) -> i64 { return self.rows.len() }
+    pub fn iter_get(self, i: i64) -> T { return self.rows.index_get(i) }
+}
+
+pub struct PirContent {
+    bytes: Bytes,
+}
+
+impl PirContent {
+    pub fn len(self) -> i64 { return self.bytes.len() }
+    pub fn at(self, i: i64) -> Option[u8] { return self.bytes.at(i) }
+    pub fn slice(self, start: i64, end: i64) -> Result[Bytes, BytesErr] { return self.bytes.slice(start, end) }
+    pub fn byte_string(self) -> ByteString { return ByteString.from_bytes(self.bytes) }
+    pub fn append_to(self, out: Bytes) -> Result[void, BytesErr] { return out.append_bytes(self.bytes) }
+}
+
+// A read-only view borrows storage until the module is destroyed.
+pub struct PirReadPools {
+    pub pods: PirRows[PirPod],
+    pub insts: PirRows[PirInst],
+    pub operands: PirRows[PirOperand],
+    pub spans: PirRows[PirSpan8],
+    pub edges: PirRows[PirEdge],
+    pub scopes: PirRows[PirScope],
+    pub extra_u32_pool: PirRows[u32],
+    pub files: PirRows[PirFile],
+    pub content: PirContent,
+    pub decl_reads: PirRows[PirDeclRead],
+}
+
+// A fixed-width owner handle. Copies alias the pools; destroy once, after
+// all pool accesses. Only the pool records are part of the wire format.
+@repr(.c)
+pub struct PirModule {
+    storage: i64,
+}
+
+struct PirStorage {
+    pools: PirPools,
+    ir_arena: Option[ArenaMgr],
+    publication: Option[Xxh3Hash128] = None,
+    fn_hir_high_watermark: i64 = 0,
+}
+
+impl PirModule {
+    pub fn create() -> Result[PirModule, PirError] {
+        return pir_create_pools(None)
+    }
+
+    pub fn create_in_arena() -> Result[PirModule, PirError] {
+        let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(PirError.OutOfMemory) }
+        let created = with (mem: arena) { pir_create_pools(Some(arena)) }
+        let module = created catch error { arena.destroy(); return Err(error) }
+        return Ok(module)
+    }
+
+    pub fn pools(self) -> PirPools {
+        self.mark_lowered()
+        return unsafe { ptr_load[PirStorage](self.storage, 0).pools }
+    }
+
+    pub fn read_pools(self) -> PirReadPools {
+        let state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        return state.pools.read()
+    }
+
+    pub fn fn_hir_high_watermark(self) -> i64 {
+        return unsafe { ptr_load[PirStorage](self.storage, 0).fn_hir_high_watermark }
+    }
+
+    pub fn record_fn_hir_watermark(self, bytes: i64) {
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        if bytes > state.fn_hir_high_watermark {
+            state.fn_hir_high_watermark = bytes
+            unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        }
+    }
+
+    pub fn is_publishable(self) -> bool {
+        let state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        let Some(verified) = state.publication else { return false }
+        if let Ok(current) = pir_pool_digest(state.pools) {
+            if verified.low == current.low && verified.high == current.high { return true }
+        }
+        self.mark_lowered()
+        return false
+    }
+
+    pub fn mark_lowered(self) {
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        if state.publication.is_some() {
+            state.publication = None
+            unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        }
+    }
+
+    fn mark_publishable(self) -> Result[void, PirError] {
+        self.mark_lowered()
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        state.publication = Some(try pir_pool_digest(state.pools))
+        unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) {
+        let state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        let pools = state.pools
+        let owned_arena = state.ir_arena
+        pools.destroy()
+        if let Some(arena) = owned_arena { arena.destroy() }
+        __free_state(self.storage)
+    }
+}
+
+// All pool rows have fixed-width, padding-free layouts. Frame the native
+// bytes with the pool lengths and reuse one bounded buffer for typed rows.
+fn pir_digest_rows[T](mut hash: Xxh3State, scratch: Bytes, rows: Vec[T]) -> Xxh3State {
+    let stride = sizeof[T]()
+    let batch = scratch.capacity() / stride
+    let address = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
+    let mut start = 0
+    while start < rows.len() {
+        let count = if rows.len() - start < batch { rows.len() - start } else { batch }
+        for i in 0..count {
+            let row = rows.index_get(start + i)
+            unsafe { ptr_store[T](address, i, row) }
+        }
+        scratch.set_len(count * stride)
+        hash.update(ByteString.from_bytes(scratch))
+        start += count
+    }
+    return hash
+}
+
+fn pir_pool_digest(pools: PirPools) -> Result[Xxh3Hash128, PirError] {
+    let scratch = Bytes.with_capacity(4096) catch { return Err(PirError.OutOfMemory) }
+    defer scratch.destroy()
+    let counts: [10]i64 = [
+        pools.pods.len(), pools.insts.len(), pools.operands.len(), pools.spans.len(),
+        pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(), pools.files.len(), pools.content.len(), pools.decl_reads.len(),
+    ]
+    let address = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
+    unsafe { ptr_store[[10]i64](address, 0, counts) }
+    scratch.set_len(sizeof[[10]i64]())
+    let mut hash = Xxh3State.new()
+    hash.update(ByteString.from_bytes(scratch))
+    hash = pir_digest_rows(hash, scratch, pools.pods)
+    hash = pir_digest_rows(hash, scratch, pools.insts)
+    hash = pir_digest_rows(hash, scratch, pools.operands)
+    hash = pir_digest_rows(hash, scratch, pools.spans)
+    hash = pir_digest_rows(hash, scratch, pools.edges)
+    hash = pir_digest_rows(hash, scratch, pools.scopes)
+    hash = pir_digest_rows(hash, scratch, pools.extra_u32_pool)
+    hash = pir_digest_rows(hash, scratch, pools.files)
+    hash = pir_digest_rows(hash, scratch, pools.decl_reads)
+    hash.update(ByteString.from_bytes(pools.content))
+    return Ok(hash.digest128())
+}
+
+fn pir_growing_rows[T](arena: Option[ArenaMgr]) -> Option[Vec[T]] {
+    // Growth can release the old backing allocation while the module is live.
+    if arena.is_some() { return Vec[T].try_owned_with_capacity(0) }
+    let rows = Vec[T].try_with_capacity(0) catch { return None }
+    return Some(rows)
+}
+
+fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
+    let bytes = if arena.is_some() { Bytes.owned_with_capacity(0) } else { Bytes.create() }
+    let content = bytes catch { return Err(PirError.OutOfMemory) }
+    let storage = __alloc_state(sizeof[PirStorage]())
+    if storage == 0 {
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let pods = Vec[PirPod].try_with_capacity(0) catch {
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let Some(insts) = pir_growing_rows[PirInst](arena) else {
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let Some(operands) = pir_growing_rows[PirOperand](arena) else {
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let spans = Vec[PirSpan8].try_with_capacity(0) catch {
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let edges = Vec[PirEdge].try_with_capacity(0) catch {
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let scopes = Vec[PirScope].try_with_capacity(0) catch {
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let Some(extra_u32_pool) = pir_growing_rows[u32](arena) else {
+        scopes.destroy()
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let files = Vec[PirFile].try_with_capacity(0) catch {
+        extra_u32_pool.destroy()
+        scopes.destroy()
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let decl_reads = Vec[PirDeclRead].try_with_capacity(0) catch {
+        files.destroy()
+        extra_u32_pool.destroy()
+        scopes.destroy()
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let pools = PirPools {
+        pods: pods,
+        insts: insts,
+        operands: operands,
+        spans: spans,
+        edges: edges,
+        scopes: scopes,
+        extra_u32_pool: extra_u32_pool,
+        files: files,
+        content: content,
+        decl_reads: decl_reads,
+    }
+    unsafe { ptr_store[PirStorage](storage, 0, PirStorage { pools: pools, ir_arena: arena }) }
+    return Ok(PirModule { storage: storage })
+}
+
+impl PirPools {
+    pub fn read(self) -> PirReadPools {
+        return PirReadPools {
+            pods: PirRows[PirPod] { rows: self.pods },
+            insts: PirRows[PirInst] { rows: self.insts },
+            operands: PirRows[PirOperand] { rows: self.operands },
+            spans: PirRows[PirSpan8] { rows: self.spans },
+            edges: PirRows[PirEdge] { rows: self.edges },
+            scopes: PirRows[PirScope] { rows: self.scopes },
+            extra_u32_pool: PirRows[u32] { rows: self.extra_u32_pool },
+            files: PirRows[PirFile] { rows: self.files },
+            content: PirContent { bytes: self.content },
+            decl_reads: PirRows[PirDeclRead] { rows: self.decl_reads },
+        }
+    }
+
+    fn destroy(self) {
+        let pods = self.pods
+        let insts = self.insts
+        let operands = self.operands
+        let spans = self.spans
+        let edges = self.edges
+        let scopes = self.scopes
+        let extra_u32_pool = self.extra_u32_pool
+        let files = self.files
+        let content = self.content
+        pods.destroy()
+        insts.destroy()
+        operands.destroy()
+        spans.destroy()
+        edges.destroy()
+        scopes.destroy()
+        extra_u32_pool.destroy()
+        files.destroy()
+        content.destroy()
+        let decl_reads = self.decl_reads
+        decl_reads.destroy()
+    }
+}
+
+pub fn pir_empty_digest() -> PirDigest {
+    return PirDigest { word0: 0, word1: 0, word2: 0, word3: 0 }
+}
+
+pub fn pir_digest_eq(a: PirDigest, b: PirDigest) -> bool {
+    return a.word0 == b.word0 && a.word1 == b.word1 && a.word2 == b.word2 && a.word3 == b.word3
+}
+
+pub fn pir_index(id: u32, count: i64) -> bool {
+    return id != PIR_NONE && builtin.to[i64](id) < count
+}
+
+pub fn pir_range(start: u32, len: u32, count: i64) -> bool {
+    return builtin.to[i64](start) + builtin.to[i64](len) <= count
+}

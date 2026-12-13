@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Exercise TODO execution and E1905 against disposable CLI fixtures."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+TRAP = 'assert_msg(false, "deliberate trap from TODO child")'
+TESTS = f'''package isolation_test
+
+@test
+fn bare_test() {{ assert(true) }}
+
+@test(
+    "known trap",
+    todo: "the contract is pending",
+)
+fn known_trap() {{ {TRAP} }}
+
+@test(todo: "the Result contract is pending")
+fn known_error() -> Result[void, i64] {{ return Err(7) }}
+
+@test("green sibling")
+fn green_sibling() {{ assert(true) }}
+'''
+
+BASE = '''package ratchet_fixture
+
+// @governance-ack: previous independent review
+@test("deleted case")
+fn deleted_case() {}
+
+@test("green case")
+fn green_case() {}
+
+@test("pending case", todo: "pending implementation")
+fn pending_case() { assert(false) }
+
+@cfg(target_os: "linux", pointer_width: 64)
+@test
+fn target_case() {}
+
+@cfg(target_os: "macos", pointer_width: 64)
+@test
+fn target_case() {}
+
+test "legacy case" { assert(true) }
+
+@requires(x >= 0)
+@ensures(result >= 0 && result <= 10)
+fn bounded(x: i64) -> i64 { return x }
+
+@invariant(self.value >= 0)
+struct Bounded { value: i64 }
+'''
+
+
+def run(command, directory, environment, expected=None):
+    result = subprocess.run(
+        [str(part) for part in command], cwd=directory, env=environment,
+        text=True, capture_output=True, timeout=120, check=False,
+    )
+    if expected is not None:
+        assert result.returncode == expected, (command, result.returncode, result.stdout, result.stderr)
+    return result
+
+
+def check_todo(compiler, directory, environment):
+    tests_dir = directory / "tests"
+    tests_dir.mkdir()
+    (directory / "mod.kova").write_text('Mod {name: "todo_fixture", version: "0.1.0"}\n')
+    source = tests_dir / "isolation_test.kova"
+    source.write_text(TESTS)
+    (tests_dir / "other_test.kova").write_text(
+        'package other_test\n\n@test("green other file")\nfn other() { assert(true) }\n'
+    )
+
+    for arguments in [("test", source), ("test", "--batch")]:
+        result = run((compiler, *arguments), directory, environment, expected=0)
+        assert "[PASS] bare_test" in result.stdout, result.stdout
+        assert "[PASS] green sibling" in result.stdout, result.stdout
+        assert "[TODO/XFAIL] known trap: the contract is pending" in result.stdout, result.stdout
+        assert "[TODO/XFAIL] known_error" in result.stdout, result.stdout
+        assert result.stdout.count("[TODO/XFAIL]") == 2, result.stdout
+        assert "deliberate trap from TODO child" not in result.stderr, result.stderr
+        if "--batch" in arguments:
+            assert "[PASS] green other file" in result.stdout, result.stdout
+
+    source.write_text(TESTS.replace(TRAP, "assert(true)"))
+    result = run((compiler, "test", source), directory, environment, expected=1)
+    assert "E0810" in result.stderr and "Remove `todo:`" in result.stderr, result.stderr
+    assert "[PASS] green sibling" in result.stdout, result.stdout
+    assert "[TODO/XFAIL] known trap" not in result.stdout, result.stdout
+    assert "[TODO/XFAIL] known_error" in result.stdout, result.stdout
+
+    result = run((compiler, "test", source, "--format=agent"), directory, environment, expected=1)
+    diagnostic, summary = map(json.loads, result.stdout.splitlines())
+    assert summary["total_errors"] == 1 and summary["ok"] is False, summary
+    assert diagnostic["code"] == "E0810" and "isolation_test.kova:" in diagnostic["loc"], diagnostic
+
+    for declaration, diagnostic in (
+        ('@test("empty", todo: "  ")', "non-empty quoted"),
+        ('@test(todo: 3)', "non-empty quoted"),
+        ('@test(todo: "one", todo: "two")', "duplicate `todo:`"),
+        ('@fuzz(todo: "production")', "only supported on `@test`"),
+        ('@deprecated(todo: "production")', "only supported on `@test`"),
+        ('@todo("production")', "`@todo` is not supported"),
+    ):
+        source.write_text(f"{declaration}\nfn case() {{}}\n")
+        result = run((compiler, "check", source), directory, environment, expected=1)
+        assert diagnostic in result.stdout + result.stderr, (declaration, result.stdout, result.stderr)
+
+
+def check_ratchet(compiler, directory, environment):
+    def git(*arguments):
+        return run(("git", *arguments), directory, environment, expected=0).stdout.strip()
+
+    def check(*base_args, expected=None):
+        result = run((compiler, "check", "--ci-governance", "--json", *base_args), directory,
+                     environment, expected=0 if expected is None else 1)
+        report = json.loads(result.stdout)
+        assert report["ok"] == (expected is None), report
+        if expected is not None:
+            assert any(f["code"] == "E1905" and expected in f["message"] for f in report["findings"]), report
+        else:
+            assert report["findings"] == [], report
+
+    git("init", "-q")
+    git("config", "user.name", "Ratchet Test")
+    git("config", "user.email", "ratchet@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    source = directory / "tracked contract.kova"
+    legacy = directory / "legacy.kova"
+    contract_only = directory / "contract_only.kova"
+    source.write_text(BASE)
+    legacy.write_text("fn original_escape() { unsafe {} }\n")
+    contract_only.write_text("@ensures(result >= 0)\nfn nonnegative() -> i64 { return 0 }\n")
+    git("add", ".")
+    git("commit", "-qm", "verification baseline")
+    base = git("rev-parse", "HEAD")
+    explicit = ("--base-ref", base)
+    check(*explicit)
+
+    removed = BASE.replace('@test("deleted case")\nfn deleted_case() {}\n', "")
+    degraded = BASE.replace('@test("green case")', '@test("green case", todo: "known failure")')
+    extra_unsafe = "\n@unsafe\nfn example_escape() {}\n"
+    linux_cfg = '@cfg(target_os: "linux", pointer_width: 64)'
+    for change, evidence in (
+        (removed, "deleted_case"),
+        (BASE.replace("fn deleted_case", "fn renamed_case"), "deleted_case"),
+        (degraded, "downgraded green"),
+        (BASE.replace('@test("green case")', '@cfg(target_os: "linux")\n@test("green case")'),
+         "narrowed @cfg target coverage for @test fn ratchet_fixture::green_case"),
+        (BASE.replace(linux_cfg, '@cfg(target_os: "linux", pointer_width: 64, target_arch: "aarch64")'),
+         "narrowed @cfg target coverage for @test fn ratchet_fixture::target_case"),
+        (BASE.replace(linux_cfg + "\n@test\nfn target_case() {}\n", ""),
+         "narrowed @cfg target coverage for @test fn ratchet_fixture::target_case"),
+        (BASE.replace('test "legacy case" { assert(true) }\n', ""),
+         'removed or renamed test ratchet_fixture::"legacy case"'),
+        (BASE.replace('test "legacy case" { assert(true) }', 'test "renamed legacy" { assert(true) }'),
+         'removed or renamed test ratchet_fixture::"legacy case"'),
+        (BASE.replace('test "legacy case"', '@cfg(target_os: "linux")\ntest "legacy case"'),
+         'narrowed @cfg target coverage for test ratchet_fixture::"legacy case"'),
+        (BASE.replace("@ensures(result >= 0 && result <= 10)\n", ""), "@ensures"),
+        (BASE.replace(" && result <= 10", ""), "@ensures"),
+        (BASE.replace("fn bounded(x: i64) -> i64 { return x }", "fn renamed_bounded(x: i64) -> i64 { return x }"),
+         "@ensures on fn ratchet_fixture::bounded"),
+        (BASE.replace("@requires(x >= 0)", "@requires(x >= -1)"), "@requires"),
+        (BASE.replace("@invariant(self.value >= 0)\n", ""), "@invariant"),
+        (BASE + extra_unsafe, "net increase in unsafe"),
+        (BASE + "\n@allow(unused_binding)\nfn silenced() {}\n", "net increase in @allow"),
+        (removed + "\n/*\n// @governance-ack: fake review\n*/\n", "deleted_case"),
+    ):
+        source.write_text(change)
+        check(*explicit, expected=evidence)
+
+    source.unlink()
+    check(*explicit, expected="deleted_case")
+    source.write_text(BASE)
+
+    git("rm", "--", contract_only.name)
+    check(*explicit, expected="@ensures on fn nonnegative")
+    patch = run(("git", "-c", "core.quotePath=true", "diff", "--no-ext-diff", "--binary", base, "--"),
+                directory, environment, expected=0).stdout
+    deletion_ack = {
+        "ack_id": "approved-deletion",
+        "author": "A. Reviewer",
+        "reason": "Reviewed the tracked deletion",
+        "scope": contract_only.name,
+        "expires_epoch": int(time.time()) + 3600,
+        "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
+    }
+    acks = directory / "acks.json"
+    acks.write_text(json.dumps([deletion_ack]))
+    environment["KEEL_CI_GOVERNANCE_ACKS"] = str(acks)
+    check(*explicit)
+    contract_only.write_text("fn nonnegative() -> i64 { return -1 }\n" + extra_unsafe)
+    check(*explicit, expected="@ensures on fn nonnegative")
+    check(*explicit, expected="net increase in unsafe")
+    acks.write_text(json.dumps([deletion_ack, {
+        **deletion_ack, "ack_id": "escape-review", "scope": "verification:escape-hatches",
+    }]))
+    check(*explicit, expected="net increase in unsafe")
+
+    # Git omits ignored replacements from both the diff and the untracked list.
+    (directory / ".git" / "info" / "exclude").write_text(f"/{contract_only.name}\n")
+    check(*explicit, expected="@ensures on fn nonnegative")
+    check(*explicit, expected="net increase in unsafe")
+    del environment["KEEL_CI_GOVERNANCE_ACKS"]
+    git("checkout", base, "--", contract_only.name)
+
+    source.write_text(BASE + extra_unsafe)
+    legacy.write_text("fn original_escape() {}\n")
+    check(*explicit)
+    legacy.write_text("fn original_escape() { unsafe {} }\n")
+
+    source.write_text(removed + "\n// @governance-ack: A. Reviewer approved the removal\n")
+    check(*explicit)
+    graduated = BASE.replace(', todo: "pending implementation"', "").replace("assert(false)", "assert(true)")
+    source.write_text(graduated + '\n@test(todo: "new contract")\nfn new_tracked_case() { assert(false) }\n')
+    new_test = directory / "new_test.kova"
+    new_test.write_text('@test("new contract", todo: "not implemented yet")\nfn new_case() { assert(false) }\n')
+    check(*explicit)
+    new_test.write_text(new_test.read_text() + "\nfn another_escape() { unsafe {} }\n")
+    check(*explicit, expected="net increase in unsafe")
+    new_test.unlink()
+    source.write_text(BASE.replace("result <= 10", "result <= 10 && result != 5"))
+    check(*explicit)
+    source.write_text(BASE.replace(linux_cfg, '@cfg(pointer_width = 64)\n@cfg(target_os: "linux")'))
+    check(*explicit)
+    source.write_text(BASE.replace(linux_cfg, '@cfg(target_os: "linux")'))
+    check(*explicit)
+
+    source.write_text(degraded)
+    git("commit", "-qam", "downgrade contract test")
+    check(expected="downgraded green")  # HEAD~1 fallback
+    git("commit", "--allow-empty", "-qm", "advance the branch tip")
+    check()
+    git("update-ref", "refs/heads/origin/main", base)
+    check(expected="downgraded green")
+    git("update-ref", "-d", "refs/heads/origin/main")
+    git("update-ref", "refs/remotes/origin/main", base)
+    check(expected="downgraded green")  # merge-base with origin/main wins
+
+
+def main():
+    compiler = Path(sys.argv[1]).resolve(strict=True)
+    environment = os.environ.copy()
+    for key in ("KEEL_CI_GOVERNANCE_BASE", "KEEL_CI_GOVERNANCE_ACKS", "KEEL_CI_GOVERNANCE_EVIDENCE",
+                "GITHUB_BASE_SHA", "GITHUB_BASE_REF", "KEEL_PERSISTENT_TEST_HOST", "KOVA_PERSISTENT_TEST_HOST"):
+        environment.pop(key, None)
+    environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    with tempfile.TemporaryDirectory(prefix="kova-ratchet-") as temporary:
+        work = Path(temporary)
+        isolation = work / "isolation"
+        governance = work / "governance"
+        isolation.mkdir()
+        governance.mkdir()
+        check_todo(compiler, isolation, environment)
+        check_ratchet(compiler, governance, environment)
+
+
+if __name__ == "__main__":
+    main()

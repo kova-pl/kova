@@ -7,7 +7,7 @@ import state
 fn evidence_key(st: CompilerState, pos: i64, role: String) -> String {
     let source = package_name(st, pos) + "/" + svec_get(st.tok_files, pos) + ":" +
         i64_text(token_line(st, pos)) + ":" + i64_text(ivec_get(st.tok_cols, pos))
-    return i64_text(4611686018427387904 + hash_context_key(source + "/" + role))
+    return i64_text(4611686018427387904 + hash_stack_storage_site(source + "/" + role))
 }
 
 // KIR with/ctx materializes its value in an entry-block alloca, then links
@@ -19,8 +19,11 @@ fn stack_slot(st: CompilerState, pos: i64, role: String, value: String) -> Strin
 }
 
 fn stack_slot_address(st: CompilerState, pos: i64, role: String, address_type: String, value: String) -> String {
+    return stack_slot_context(st, evidence_key(st, pos, role), address_type, value)
+}
+
+fn stack_slot_context(st: CompilerState, key: String, address_type: String, value: String) -> String {
     write_state_cell(st.stack_address_used, 1)
-    let key = evidence_key(st, pos, role)
     if configured_pointer_width(st) == 32 {
         let raw = "(call keel_wasm_stack_address (int " + key + "))"
         let address = if str_eq(address_type, "i64") { raw } else { "(cast " + address_type + " " + raw + ")" }
@@ -35,13 +38,18 @@ fn stack_words(st: CompilerState, pos: i64, role: String, count: i64) -> String 
     if !contains_number(st.stack_word_layouts, count) {
         let _layout = ivec_push(st.stack_word_layouts, count)
     }
-    let mut storage = "(struct $stack.words." + i64_text(count)
+    let name = "$stack.words." + i64_text(count)
+    let mut storage = "(struct " + name
     let mut i = 0
     while i < count {
         storage = storage + " word" + i64_text(i) + "=(int 0)"
         i += 1
     }
-    return stack_slot(st, pos, role, storage + ")")
+    let key = evidence_key(st, pos, role)
+    let slot = stack_slot_context(st, key, "i64", storage + ")")
+    if st.hir_frontend_capture.is_none() || count > HIR_FRONTEND_CAPTURE_LIMIT { return slot }
+    let bits = builtin.bitcast[u64](const_decimal_bits(key))
+    return hir_frontend_record(st, slot, 0, HirFrontendValue.StackWords(name, count, bits, configured_pointer_width(st) == 32))
 }
 
 fn emit_stack_storage_runtime(st: CompilerState) {
@@ -67,7 +75,7 @@ fn emit_stack_storage_runtime(st: CompilerState) {
         emit_line(st, "EXT keel_wasm_stack_address i64 i64")
         return
     }
-    // 64-bit runtime ABI from rt_core.h. keel_ctx_push registers an evidence
+    // 64-bit runtime ABI from rt_core.h. keel_evidence_ctx_push registers an evidence
     // cleanup whose ctx is its frame and whose payload is keel_ctx_evidence_t.
     emit_line(st, "FN $stack.entry i64 $expected:i64")
     emit_line(st, "LET $node i64 (call keel_cleanup_top)")

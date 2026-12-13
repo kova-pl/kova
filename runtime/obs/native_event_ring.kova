@@ -113,9 +113,14 @@ fn leave_plan(worker: i64) -> void {
 }
 
 pub fn tick_native_worker(stub: i64, id: u32) -> void {
-    if atomic_load_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), .Relaxed) == 0 || id >= worker_count(stub) {
-        return
-    }
+    if atomic_load_u32(builtin.lossy_to[usize](stub.wrapping_add(ACTIVE_SITE)), .Relaxed) == 0 { return }
+    tick_active_worker(stub, id)
+}
+
+@cold
+@inline(never)
+fn tick_active_worker(stub: i64, id: u32) -> void {
+    if id >= worker_count(stub) { return }
     let worker = worker_address(stub, id)
     if enter_plan(stub, worker) != 0 && native_now(stub) >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
         publish_site(stub, 0)
@@ -165,9 +170,8 @@ fn emit_to_ring(stub: i64, worker: i64, id: u32, mut event: NativeEvent) -> u32 
     return RECORDED
 }
 
-pub fn emit_native_event(stub: i64, id: u32, event: NativeEvent) -> u32 {
-    let site = atomic_load_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), .Relaxed)
-    if site == 0 || site != event.site_id || id >= worker_count(stub) { return INACTIVE }
+pub fn emit_active_event(stub: i64, id: u32, event: NativeEvent, site: u32) -> u32 {
+    if site != event.site_id || id >= worker_count(stub) { return INACTIVE }
     // Pair with lease publication before checking the reset worker budget.
     atomic_fence_acq_rel()
     let worker = worker_address(stub, id)
@@ -175,6 +179,18 @@ pub fn emit_native_event(stub: i64, id: u32, event: NativeEvent) -> u32 {
     let result = if enter_plan(stub, worker) == event.site_id { emit_to_ring(stub, worker, id, event) } else { INACTIVE }
     leave_plan(worker)
     return result
+}
+
+pub fn emit_tagged_active_event(stub: i64, worker: i64, tag: i64, site_id: u32) -> u32 {
+    let id = builtin.truncate[u32](worker) % worker_count(stub)
+    tick_active_worker(stub, id)
+    let site = active_site(stub)
+    if site == 0 || site != site_id { return INACTIVE }
+    let event = NativeEvent {
+        mono_ns: 0, entity_id: builtin.lossy_to[u64](tag), request_tag: builtin.lossy_to[u64](tag),
+        generation: 1, site_id: site_id, worker_id: 0, event_kind: 0, flags: 0, fields: [tag, worker, 1],
+    }
+    return emit_active_event(stub, id, event, site)
 }
 
 pub struct NativeReadWindow {

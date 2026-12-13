@@ -38,6 +38,24 @@ int64_t keel_tcp_listen_addr(const char* host, int64_t port);
 int64_t keel_tcp_connect_addr(const char* host, int64_t port);
 int64_t keel_udp_bind_addr(const char* host, int64_t port);
 int64_t keel_net_local_port(int64_t fd);
+
+typedef struct {
+    uint32_t trigger_kind;
+    int32_t os_errno;
+    uint64_t conn_idle_ms;
+    uint64_t reuse_count;
+    uint32_t tcp_state;
+    uint32_t rtt_us;
+    uint32_t rttvar_us;
+    uint32_t snd_cwnd;
+    uint32_t total_retrans;
+    uint32_t lost_packets;
+    uint32_t local_port;
+    uint32_t classification;
+} keel_tcp_slowpath_info_abi_t;
+
+keel_tcp_slowpath_info_abi_t keel_net_read_tcp_slowpath_info(
+    int64_t fd, uint32_t trigger_kind, int32_t os_errno, uint64_t conn_idle_ms, uint64_t reuse_count);
 int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
                               const char* data, int64_t length);
 

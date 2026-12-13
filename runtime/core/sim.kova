@@ -1,0 +1,519 @@
+//! Deterministic network and durable storage simulator for rt_sim.h.
+
+package rt.core.sim
+
+import rt.core.replay.{
+    KOVA_REPLAY_DEFAULT_SEED, KOVA_REPLAY_HASH_OFFSET, kova_replay_hash_bytes,
+    kova_replay_hash_word, kova_replay_rng_state, kova_replay_rng_value, kova_time_add_delay,
+}
+
+extern "C" fn memset(destination: usize, value: i32, count: usize) -> usize
+extern "C" fn memcpy(destination: usize, source: usize, count: usize) -> usize
+extern "C" fn memmove(destination: usize, source: usize, count: usize) -> usize
+extern "C" fn strncpy(destination: usize, source: usize, count: usize) -> usize
+extern "C" fn strcmp(left: usize, right: usize) -> i32
+
+const KOVA_MAX_NODES: i64 = 16
+const KOVA_MAX_EVENTS: i64 = 256
+const KOVA_PAGE_SIZE: i64 = 4096
+const KOVA_MAX_PAGES: i64 = 16
+const KOVA_MAX_FILES: i64 = 16
+const KOVA_NAME_BYTES: i64 = 32
+const KOVA_DROP_SCALE: u32 = 1000000
+
+const KOVA_TRACE_INIT: u64 = 1
+const KOVA_TRACE_SPAWN: u64 = 2
+const KOVA_TRACE_PARTITION: u64 = 3
+const KOVA_TRACE_DROP_RATE: u64 = 4
+const KOVA_TRACE_SEND: u64 = 5
+const KOVA_TRACE_DELIVER: u64 = 6
+const KOVA_TRACE_DROP: u64 = 7
+const KOVA_TRACE_CRASH: u64 = 8
+const KOVA_TRACE_REBOOT: u64 = 9
+const KOVA_TRACE_STORAGE_CREATE: u64 = 10
+const KOVA_TRACE_STORAGE_WRITE: u64 = 11
+const KOVA_TRACE_STORAGE_FILE_SYNC: u64 = 12
+const KOVA_TRACE_STORAGE_DIR_SYNC: u64 = 13
+const KOVA_TRACE_STORAGE_CRASH: u64 = 14
+
+@repr(.c)
+struct KovaNodeProxy { node_id: u32, domain_id: u64 }
+
+@repr(.c)
+struct KovaSimNode {
+    node_id: u32,
+    domain_id: u64,
+    clock_drift_ns: i64,
+    crashed: bool,
+    storage: usize,
+    incarnation: u64,
+}
+
+@repr(.c)
+struct KovaSimEvent {
+    deliver_at_ns: i64,
+    src_node: u32,
+    dst_node: u32,
+    payload: i64,
+    callback: usize,
+    callback_ctx: usize,
+    active: bool,
+    src_incarnation: u64,
+    dst_incarnation: u64,
+    endpoints_online: bool,
+}
+
+type KovaDeliver = extern "C" fn(u32, u32, i64, usize)
+
+@repr(.c)
+struct KovaSimUniverse {
+    seed: u64,
+    rng_state: u64,
+    now_ns: i64,
+    max_drift_ns: i64,
+    nodes: [16]KovaSimNode,
+    node_count: usize,
+    partitioned: [256]bool,
+    events: [256]KovaSimEvent,
+    event_count: usize,
+    delivered_count: u64,
+    dropped_count: u64,
+    drop_ppm: [256]u32,
+    trace_hash: u64,
+    running: bool,
+}
+
+// Offsets in the native ABI. The C regression exercises the caller-owned
+// structs, including the fixed arrays and the returned NodeProxy aggregate.
+const KOVA_NODES: i64 = 32
+const KOVA_NODE_COUNT: i64 = 800
+const KOVA_PARTITIONS: i64 = 808
+const KOVA_EVENTS: i64 = 1064
+const KOVA_EVENT_COUNT: i64 = 19496
+const KOVA_DELIVERED: i64 = 19504
+const KOVA_DROPPED: i64 = 19512
+const KOVA_DROP_RATES: i64 = 19520
+const KOVA_TRACE_HASH: i64 = 20544
+const KOVA_RUNNING: i64 = 20552
+
+const KOVA_FILE_DURABLE: i64 = KOVA_NAME_BYTES
+const KOVA_FILE_PENDING: i64 = KOVA_FILE_DURABLE + 1
+const KOVA_DURABLE_PAGES: i64 = KOVA_FILE_PENDING + 1
+const KOVA_DIRTY_PAGES: i64 = KOVA_DURABLE_PAGES + KOVA_MAX_PAGES * KOVA_PAGE_SIZE
+const KOVA_PAGE_DIRTY: i64 = KOVA_DIRTY_PAGES + KOVA_MAX_PAGES * KOVA_PAGE_SIZE
+const KOVA_FILE_BYTES: i64 = KOVA_PAGE_DIRTY + KOVA_MAX_PAGES
+const KOVA_FILE_COUNT: i64 = KOVA_MAX_FILES * KOVA_FILE_BYTES
+const KOVA_STORAGE_HASH: i64 = KOVA_FILE_COUNT + 8
+const KOVA_STORAGE_BYTES: i64 = KOVA_STORAGE_HASH + 8
+
+fn kova_address(value: usize) -> i64 { return builtin.lossy_to[i64](value) }
+fn kova_usize(value: i64) -> usize { return builtin.lossy_to[usize](value) }
+fn kova_u64(value: i64) -> u64 { return builtin.lossy_to[u64](value) }
+fn kova_load[T](address: i64) -> T { return unsafe { ptr_load[T](address, 0) } }
+fn kova_store[T](address: i64, value: T) { unsafe { ptr_store[T](address, 0, value) } }
+
+fn kova_hash_at(address: i64, word: u64) {
+    kova_store[u64](address, kova_replay_hash_word(kova_load[u64](address), word))
+}
+
+fn kova_copy_page(destination: i64, source: i64) {
+    let _copied = unsafe { memcpy(kova_usize(destination), kova_usize(source), kova_usize(KOVA_PAGE_SIZE)) }
+}
+
+fn kova_sim_file(storage: i64, file_id: i32) -> i64 {
+    if storage == 0 || file_id < 0 || builtin.lossy_to[usize](file_id) >= kova_load[usize](storage + KOVA_FILE_COUNT) {
+        return 0
+    }
+    let file = storage + builtin.to[i64](file_id) * KOVA_FILE_BYTES
+    return if kova_load[bool](file + KOVA_FILE_PENDING) || kova_load[bool](file + KOVA_FILE_DURABLE) { file } else { 0 }
+}
+
+@export("keel_sim_storage_init")
+fn kova_sim_storage_init(storage: i64) {
+    let _zeroed = unsafe { memset(kova_usize(storage), 0, kova_usize(KOVA_STORAGE_BYTES)) }
+    kova_store[u64](storage + KOVA_STORAGE_HASH, KOVA_REPLAY_HASH_OFFSET)
+}
+
+@export("keel_sim_storage_create")
+fn kova_sim_storage_create(storage: i64, name: usize) -> i32 {
+    if storage == 0 || name == 0 { return -1 }
+    let count = kova_load[usize](storage + KOVA_FILE_COUNT)
+    if count >= kova_usize(KOVA_MAX_FILES) { return -1 }
+    let file = storage + kova_address(count) * KOVA_FILE_BYTES
+    kova_store[usize](storage + KOVA_FILE_COUNT, count + 1)
+    unsafe {
+        let _zeroed = memset(kova_usize(file), 0, kova_usize(KOVA_FILE_BYTES))
+        let _copied = strncpy(kova_usize(file), name, kova_usize(KOVA_NAME_BYTES - 1))
+    }
+    kova_store[bool](file + KOVA_FILE_PENDING, true)
+    let hash = storage + KOVA_STORAGE_HASH
+    kova_hash_at(hash, KOVA_TRACE_STORAGE_CREATE)
+    kova_hash_at(hash, builtin.to[u64](count))
+    kova_store[u64](hash, kova_replay_hash_bytes(kova_load[u64](hash), file, KOVA_NAME_BYTES))
+    return builtin.lossy_to[i32](count)
+}
+
+@export("keel_sim_storage_write_page")
+fn kova_sim_storage_write(storage: i64, file_id: i32, page_index: usize, data: i64) -> bool {
+    if page_index >= kova_usize(KOVA_MAX_PAGES) || data == 0 { return false }
+    let file = kova_sim_file(storage, file_id)
+    if file == 0 { return false }
+    let page = kova_address(page_index)
+    kova_copy_page(file + KOVA_DIRTY_PAGES + page * KOVA_PAGE_SIZE, data)
+    kova_store[bool](file + KOVA_PAGE_DIRTY + page, true)
+    let hash = storage + KOVA_STORAGE_HASH
+    kova_hash_at(hash, KOVA_TRACE_STORAGE_WRITE)
+    kova_hash_at(hash, builtin.lossy_to[u64](file_id))
+    kova_hash_at(hash, builtin.to[u64](page_index))
+    kova_store[u64](hash, kova_replay_hash_bytes(kova_load[u64](hash), data, KOVA_PAGE_SIZE))
+    return true
+}
+
+@export("keel_sim_storage_read_page")
+fn kova_sim_storage_read(storage: i64, file_id: i32, page_index: usize, output: i64) -> bool {
+    if page_index >= kova_usize(KOVA_MAX_PAGES) || output == 0 { return false }
+    let file = kova_sim_file(storage, file_id)
+    if file == 0 { return false }
+    let page = kova_address(page_index)
+    let area = if kova_load[bool](file + KOVA_PAGE_DIRTY + page) { KOVA_DIRTY_PAGES } else { KOVA_DURABLE_PAGES }
+    kova_copy_page(output, file + area + page * KOVA_PAGE_SIZE)
+    return true
+}
+
+fn kova_sim_reconcile_pages(file: i64, source: i64, destination: i64) {
+    for page in 0..KOVA_MAX_PAGES {
+        let flag = file + KOVA_PAGE_DIRTY + page
+        if kova_load[bool](flag) {
+            let offset = file + page * KOVA_PAGE_SIZE
+            kova_copy_page(offset + destination, offset + source)
+            kova_store[bool](flag, false)
+        }
+    }
+}
+
+@export("keel_sim_storage_fsync_file")
+fn kova_sim_storage_fsync_file(storage: i64, file_id: i32) {
+    let file = kova_sim_file(storage, file_id)
+    if file == 0 { return }
+    kova_hash_at(storage + KOVA_STORAGE_HASH, KOVA_TRACE_STORAGE_FILE_SYNC)
+    kova_hash_at(storage + KOVA_STORAGE_HASH, builtin.lossy_to[u64](file_id))
+    kova_sim_reconcile_pages(file, KOVA_DIRTY_PAGES, KOVA_DURABLE_PAGES)
+}
+
+@export("keel_sim_storage_fsync_dir")
+fn kova_sim_storage_fsync_dir(storage: i64) {
+    if storage == 0 { return }
+    kova_hash_at(storage + KOVA_STORAGE_HASH, KOVA_TRACE_STORAGE_DIR_SYNC)
+    for index in 0..kova_address(kova_load[usize](storage + KOVA_FILE_COUNT)) {
+        let file = storage + index * KOVA_FILE_BYTES
+        if kova_load[bool](file + KOVA_FILE_PENDING) { kova_store[bool](file + KOVA_FILE_DURABLE, true) }
+    }
+}
+
+@export("keel_sim_storage_crash_and_reboot")
+fn kova_sim_storage_crash(storage: i64) {
+    if storage == 0 { return }
+    kova_hash_at(storage + KOVA_STORAGE_HASH, KOVA_TRACE_STORAGE_CRASH)
+    for index in 0..kova_address(kova_load[usize](storage + KOVA_FILE_COUNT)) {
+        let file = storage + index * KOVA_FILE_BYTES
+        kova_store[bool](file + KOVA_FILE_PENDING, kova_load[bool](file + KOVA_FILE_DURABLE))
+        kova_sim_reconcile_pages(file, KOVA_DURABLE_PAGES, KOVA_DIRTY_PAGES)
+    }
+}
+
+@export("keel_sim_storage_file_exists")
+fn kova_sim_storage_exists(storage: i64, name: usize) -> bool {
+    if storage == 0 || name == 0 { return false }
+    for index in 0..kova_address(kova_load[usize](storage + KOVA_FILE_COUNT)) {
+        let file = kova_sim_file(storage, builtin.lossy_to[i32](index))
+        if file != 0 && unsafe { strcmp(kova_usize(file), name) } == 0 { return true }
+    }
+    return false
+}
+
+fn kova_sim_trace(universe: i64, kind: u64, first: u64, second: u64, third: u64) {
+    let address = universe + KOVA_TRACE_HASH
+    let hash = kova_replay_hash_word(kova_load[u64](address), kind)
+    let timed = kova_replay_hash_word(hash, kova_load[u64](universe + 16))
+    let with_first = kova_replay_hash_word(timed, first)
+    let with_second = kova_replay_hash_word(with_first, second)
+    kova_store[u64](address, kova_replay_hash_word(with_second, third))
+}
+
+@export("keel_sim_universe_init")
+fn kova_sim_init(universe: i64, seed: u64, max_drift_ns: i64) {
+    let _zeroed = unsafe { memset(kova_usize(universe), 0, sizeof[KovaSimUniverse]() as usize) }
+    kova_store[u64](universe, seed)
+    kova_store[u64](universe + 8, if seed == 0 { KOVA_REPLAY_DEFAULT_SEED } else { seed })
+    kova_store[i64](universe + 24, max_drift_ns)
+    kova_store[u64](universe + KOVA_TRACE_HASH, KOVA_REPLAY_HASH_OFFSET)
+    kova_sim_trace(universe, KOVA_TRACE_INIT, seed, kova_u64(max_drift_ns), 0)
+}
+
+@export("keel_sim_rng_next")
+fn kova_sim_rng_next(universe: i64) -> u64 {
+    let address = universe + 8
+    let state = kova_replay_rng_state(kova_load[u64](address))
+    kova_store[u64](address, state)
+    return kova_replay_rng_value(state)
+}
+
+fn kova_sim_node_address(universe: i64, node: u32) -> i64 {
+    return universe + KOVA_NODES + builtin.to[i64](node) * sizeof[KovaSimNode]()
+}
+
+fn kova_sim_has_node(universe: i64, node: u32) -> bool {
+    return universe != 0 && builtin.to[usize](node) < kova_load[usize](universe + KOVA_NODE_COUNT)
+}
+
+fn kova_sim_storage_hash(storage: usize) -> u64 {
+    return if storage == 0 { 0 } else { kova_load[u64](kova_address(storage) + KOVA_STORAGE_HASH) }
+}
+
+@export("keel_sim_spawn_node")
+fn kova_sim_spawn(universe: i64, storage: usize) -> KovaNodeProxy {
+    if universe == 0 { return KovaNodeProxy { node_id: 0, domain_id: 0 } }
+    let count = kova_load[usize](universe + KOVA_NODE_COUNT)
+    if count >= kova_usize(KOVA_MAX_NODES) { return KovaNodeProxy { node_id: 0, domain_id: 0 } }
+    let node_id = builtin.lossy_to[u32](count)
+    let domain_id = 1000 + builtin.to[u64](count)
+    let maximum = kova_load[i64](universe + 24)
+    let drift = if maximum > 0 { builtin.lossy_to[i64](kova_sim_rng_next(universe) % kova_u64(maximum)) } else { 0 }
+    kova_store[KovaSimNode](kova_sim_node_address(universe, node_id), KovaSimNode {
+        node_id: node_id, domain_id: domain_id, clock_drift_ns: drift, crashed: false,
+        storage: storage, incarnation: 1,
+    })
+    kova_store[usize](universe + KOVA_NODE_COUNT, count + 1)
+    kova_sim_trace(universe, KOVA_TRACE_SPAWN, builtin.to[u64](node_id), domain_id, kova_u64(drift))
+    return KovaNodeProxy { node_id: node_id, domain_id: domain_id }
+}
+
+@export("keel_sim_node_clock_ns")
+fn kova_sim_clock(universe: i64, node_id: u32) -> i64 {
+    if !kova_sim_has_node(universe, node_id) { return 0 }
+    let node = kova_load[KovaSimNode](kova_sim_node_address(universe, node_id))
+    return kova_time_add_delay(kova_load[i64](universe + 16), node.clock_drift_ns)
+}
+
+fn kova_sim_link_index(src: u32, dst: u32) -> i64 {
+    return builtin.to[i64](src) * KOVA_MAX_NODES + builtin.to[i64](dst)
+}
+
+@export("keel_sim_net_partition")
+fn kova_sim_partition(universe: i64, src: u32, dst: u32, blocked: bool) {
+    if universe == 0 || builtin.to[i64](src) >= KOVA_MAX_NODES || builtin.to[i64](dst) >= KOVA_MAX_NODES { return }
+    kova_store[bool](universe + KOVA_PARTITIONS + kova_sim_link_index(src, dst), blocked)
+    kova_sim_trace(universe, KOVA_TRACE_PARTITION, builtin.to[u64](src), builtin.to[u64](dst), if blocked { 1 } else { 0 })
+}
+
+@export("keel_sim_net_set_drop_rate")
+fn kova_sim_set_drop_rate(universe: i64, src: u32, dst: u32, drop_ppm: u32) -> bool {
+    if universe == 0 || builtin.to[i64](src) >= KOVA_MAX_NODES || builtin.to[i64](dst) >= KOVA_MAX_NODES || drop_ppm > KOVA_DROP_SCALE { return false }
+    kova_store[u32](universe + KOVA_DROP_RATES + kova_sim_link_index(src, dst) * 4, drop_ppm)
+    kova_sim_trace(universe, KOVA_TRACE_DROP_RATE, builtin.to[u64](src), builtin.to[u64](dst), builtin.to[u64](drop_ppm))
+    return true
+}
+
+@export("keel_sim_net_send")
+fn kova_sim_send(universe: i64, src: u32, dst: u32, delay: i64, jitter: i64,
+                 payload: i64, callback: usize, callback_ctx: usize) -> bool {
+    if !kova_sim_has_node(universe, src) || !kova_sim_has_node(universe, dst) { return false }
+    let count = kova_load[usize](universe + KOVA_EVENT_COUNT)
+    if count >= kova_usize(KOVA_MAX_EVENTS) { return false }
+    let extra = if jitter > 0 { builtin.lossy_to[i64](kova_sim_rng_next(universe) % kova_u64(jitter)) } else { 0 }
+    let delivery = kova_time_add_delay(kova_time_add_delay(kova_load[i64](universe + 16), delay), extra)
+    let events = universe + KOVA_EVENTS
+    let mut position = kova_address(count)
+    unsafe {
+        while position > 0 {
+            let previous = ptr_load[KovaSimEvent](events, position - 1)
+            if previous.deliver_at_ns <= delivery { break }
+            ptr_store[KovaSimEvent](events, position, previous)
+            position -= 1
+        }
+        let from = kova_load[KovaSimNode](kova_sim_node_address(universe, src))
+        let to = kova_load[KovaSimNode](kova_sim_node_address(universe, dst))
+        ptr_store[KovaSimEvent](events, position, KovaSimEvent {
+            deliver_at_ns: delivery, src_node: src, dst_node: dst, payload: payload,
+            callback: callback, callback_ctx: callback_ctx, active: true, src_incarnation: from.incarnation,
+            dst_incarnation: to.incarnation, endpoints_online: !from.crashed && !to.crashed,
+        })
+    }
+    kova_store[usize](universe + KOVA_EVENT_COUNT, count + 1)
+    kova_sim_trace(universe, KOVA_TRACE_SEND, builtin.to[u64](src), builtin.to[u64](dst), kova_u64(payload))
+    kova_hash_at(universe + KOVA_TRACE_HASH, kova_u64(delivery))
+    return true
+}
+
+@export("keel_sim_crash_node")
+fn kova_sim_crash_node(universe: i64, node_id: u32) {
+    if !kova_sim_has_node(universe, node_id) { return }
+    let address = kova_sim_node_address(universe, node_id)
+    let mut node = kova_load[KovaSimNode](address)
+    if node.crashed { return }
+    node.crashed = true
+    node.incarnation = node.incarnation.wrapping_add(1)
+    kova_store[KovaSimNode](address, node)
+    kova_sim_storage_crash(kova_address(node.storage))
+    kova_sim_trace(universe, KOVA_TRACE_CRASH, builtin.to[u64](node_id), node.incarnation, kova_sim_storage_hash(node.storage))
+}
+
+@export("keel_sim_reboot_node")
+fn kova_sim_reboot_node(universe: i64, node_id: u32) -> bool {
+    if !kova_sim_has_node(universe, node_id) { return false }
+    let address = kova_sim_node_address(universe, node_id)
+    let mut node = kova_load[KovaSimNode](address)
+    if !node.crashed { return false }
+    node.crashed = false
+    kova_store[KovaSimNode](address, node)
+    kova_sim_trace(universe, KOVA_TRACE_REBOOT, builtin.to[u64](node_id), node.incarnation, kova_sim_storage_hash(node.storage))
+    return true
+}
+
+fn kova_sim_drop_reason(universe: i64, event: KovaSimEvent) -> u64 {
+    let from = kova_load[KovaSimNode](kova_sim_node_address(universe, event.src_node))
+    let to = kova_load[KovaSimNode](kova_sim_node_address(universe, event.dst_node))
+    if !event.endpoints_online || from.crashed || to.crashed ||
+       from.incarnation != event.src_incarnation || to.incarnation != event.dst_incarnation { return 1 }
+    let link = kova_sim_link_index(event.src_node, event.dst_node)
+    if kova_load[bool](universe + KOVA_PARTITIONS + link) { return 2 }
+    let rate = kova_load[u32](universe + KOVA_DROP_RATES + link * 4)
+    if rate != 0 && kova_sim_rng_next(universe) % builtin.to[u64](KOVA_DROP_SCALE) < builtin.to[u64](rate) { return 3 }
+    return 0
+}
+
+@export("keel_sim_run_until_idle")
+fn kova_sim_run(universe: i64) -> usize {
+    if universe == 0 || kova_load[bool](universe + KOVA_RUNNING) { return 0 }
+    kova_store[bool](universe + KOVA_RUNNING, true)
+    let events = universe + KOVA_EVENTS
+    let count_address = universe + KOVA_EVENT_COUNT
+    let mut processed: usize = 0
+    let mut count = kova_load[usize](count_address)
+    while count != 0 {
+        let event = kova_load[KovaSimEvent](events)
+        let callback = kova_load[KovaDeliver](events + 24)
+        kova_store[usize](count_address, count - 1)
+        let _moved = unsafe {
+            memmove(kova_usize(events), kova_usize(events + sizeof[KovaSimEvent]()),
+                (count - 1) * (sizeof[KovaSimEvent]() as usize))
+        }
+        kova_store[i64](universe + 16, event.deliver_at_ns)
+        let reason = kova_sim_drop_reason(universe, event)
+        let kind = if reason != 0 { KOVA_TRACE_DROP } else { KOVA_TRACE_DELIVER }
+        kova_sim_trace(universe, kind, builtin.to[u64](event.src_node), builtin.to[u64](event.dst_node), kova_u64(event.payload))
+        if reason != 0 {
+            kova_hash_at(universe + KOVA_TRACE_HASH, reason)
+            let address = universe + KOVA_DROPPED
+            kova_store[u64](address, kova_load[u64](address).wrapping_add(1))
+        } else {
+            let address = universe + KOVA_DELIVERED
+            kova_store[u64](address, kova_load[u64](address).wrapping_add(1))
+            processed += 1
+            if event.callback != 0 { unsafe { callback(event.dst_node, event.src_node, event.payload, event.callback_ctx) } }
+        }
+        count = kova_load[usize](count_address)
+    }
+    kova_store[bool](universe + KOVA_RUNNING, false)
+    return processed
+}
+
+@export("keel_sim_trace_hash")
+fn kova_sim_trace_hash(universe: i64) -> u64 {
+    if universe == 0 { return 0 }
+    let mut hash = kova_load[u64](universe + KOVA_TRACE_HASH)
+    for index in 0..kova_address(kova_load[usize](universe + KOVA_NODE_COUNT)) {
+        let node = kova_load[KovaSimNode](kova_sim_node_address(universe, builtin.lossy_to[u32](index)))
+        hash = kova_replay_hash_word(hash, kova_u64(index))
+        hash = kova_replay_hash_word(hash, kova_sim_storage_hash(node.storage))
+    }
+    return hash
+}
+
+extern "C" fn malloc(bytes: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn keel_test_seed_from_environment(seed: u64) -> u64
+
+@export("keel_std_sim_create")
+fn kova_std_sim_create(seed: u64, max_drift_ns: i64) -> i64 {
+    if max_drift_ns < 0 { return 0 }
+    let universe = kova_address(unsafe { malloc(sizeof[KovaSimUniverse]() as usize) })
+    if universe != 0 {
+        kova_sim_init(universe, unsafe { keel_test_seed_from_environment(seed) }, max_drift_ns)
+    }
+    return universe
+}
+
+@export("keel_std_sim_destroy")
+fn kova_std_sim_destroy(universe: i64) {
+    unsafe { free(kova_usize(universe)) }
+}
+
+@export("keel_std_sim_spawn_node")
+fn kova_std_sim_spawn(universe: i64) -> i64 {
+    if universe == 0 || kova_load[usize](universe + KOVA_NODE_COUNT) == kova_usize(KOVA_MAX_NODES) { return -1 }
+    return builtin.to[i64](kova_sim_spawn(universe, 0).node_id)
+}
+
+fn kova_std_sim_has_node(universe: i64, node: i64) -> bool {
+    return node >= 0 && node < KOVA_MAX_NODES && kova_sim_has_node(universe, builtin.lossy_to[u32](node))
+}
+
+@export("keel_std_sim_node_clock")
+fn kova_std_sim_clock(universe: i64, node: i64) -> i64 {
+    if !kova_std_sim_has_node(universe, node) { return -1 }
+    return kova_sim_clock(universe, builtin.lossy_to[u32](node))
+}
+
+@export("keel_std_sim_rng_next")
+fn kova_std_sim_rng(universe: i64) -> u64 {
+    return kova_sim_rng_next(universe)
+}
+
+@export("keel_std_sim_net_send")
+fn kova_std_sim_send(universe: i64, src: i64, dst: i64, latency: i64, jitter: i64, payload: i64) -> i32 {
+    if !kova_std_sim_has_node(universe, src) || !kova_std_sim_has_node(universe, dst) ||
+        latency < 0 || jitter < 0 { return 0 }
+    return if kova_sim_send(universe, builtin.lossy_to[u32](src), builtin.lossy_to[u32](dst),
+        latency, jitter, payload, 0, 0) { 1 } else { 0 }
+}
+
+@export("keel_std_sim_net_partition")
+fn kova_std_sim_partition(universe: i64, src: i64, dst: i64, blocked: i32) -> i32 {
+    if !kova_std_sim_has_node(universe, src) || !kova_std_sim_has_node(universe, dst) { return 0 }
+    kova_sim_partition(universe, builtin.lossy_to[u32](src), builtin.lossy_to[u32](dst), blocked != 0)
+    return 1
+}
+
+@export("keel_std_sim_net_set_drop_rate")
+fn kova_std_sim_drop_rate(universe: i64, src: i64, dst: i64, rate: i64) -> i32 {
+    if !kova_std_sim_has_node(universe, src) || !kova_std_sim_has_node(universe, dst) ||
+        rate < 0 || rate > builtin.to[i64](KOVA_DROP_SCALE) { return 0 }
+    return if kova_sim_set_drop_rate(universe, builtin.lossy_to[u32](src), builtin.lossy_to[u32](dst),
+        builtin.lossy_to[u32](rate)) { 1 } else { 0 }
+}
+
+@export("keel_std_sim_crash_node")
+fn kova_std_sim_crash(universe: i64, node: i64) -> i32 {
+    if !kova_std_sim_has_node(universe, node) { return 0 }
+    let node_id = builtin.lossy_to[u32](node)
+    if kova_load[KovaSimNode](kova_sim_node_address(universe, node_id)).crashed { return 0 }
+    kova_sim_crash_node(universe, node_id)
+    return 1
+}
+
+@export("keel_std_sim_reboot_node")
+fn kova_std_sim_reboot(universe: i64, node: i64) -> i32 {
+    return if kova_std_sim_has_node(universe, node) &&
+        kova_sim_reboot_node(universe, builtin.lossy_to[u32](node)) { 1 } else { 0 }
+}
+
+@export("keel_std_sim_run_until_idle")
+fn kova_std_sim_run(universe: i64) -> i64 {
+    return kova_address(kova_sim_run(universe))
+}
+
+@export("keel_std_sim_trace_hash")
+fn kova_std_sim_hash(universe: i64) -> u64 {
+    return kova_sim_trace_hash(universe)
+}

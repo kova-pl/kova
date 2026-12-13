@@ -115,6 +115,9 @@ try:
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             (prepared / manifest_name).write_text(
+                f"seed_tag=bootstrap-{commit}\n"
+                "seed_url_template=https://github.com/kova-pl/kova/releases/download/{tag}/{filename}\n"
+                "release_status=publish verified seed assets before removing tracked seeds\n"
                 f"seed_file={seed_name}\n"
                 "seed_format=kir-v1\n"
                 f"bitcode_file={bitcode_name}\n"
@@ -234,8 +237,8 @@ seed_publication "$ROOT_DIR/bootstrap"
 echo "[1/5] Verifying the Stage-1 -> Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BUILD_DIR"
 
-if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.o" ]]; then
-    echo "error: expected $BUILD_DIR/stage2.kir and $BUILD_DIR/stage2.o from verify_bootstrap.sh" >&2
+if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.a" ]]; then
+    echo "error: expected $BUILD_DIR/stage2.kir and $BUILD_DIR/stage2.a from verify_bootstrap.sh" >&2
     exit 1
 fi
 
@@ -285,6 +288,22 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
 PYTHON
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
+STAGED_MANIFEST="$WORK_DIR/SEED_MANIFEST.txt"
+python3 - "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" "$STAGED_BC" "$STAGED_MANIFEST" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+
+manifest, bitcode, output = map(Path, sys.argv[1:])
+data = bitcode.read_bytes()
+replacements = {"bitcode_bytes": str(len(data)),
+                "bitcode_sha256": hashlib.sha256(data).hexdigest()}
+lines = []
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    key, sep, _ = line.partition("=")
+    lines.append(f"{key}={replacements[key]}" if sep and key in replacements else line)
+output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PYTHON
 BLIND_BUILD="$WORK_DIR/cmake-seed-build"
 CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
 CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
@@ -312,7 +331,8 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
     "${EXTRA_CMAKE_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-    -DKEEL_BOOTSTRAP_SEED="$STAGED_BC"
+    -DKEEL_BOOTSTRAP_SEED="$STAGED_BC" \
+    -DKOVA_BOOTSTRAP_SEED_MANIFEST="$STAGED_MANIFEST"
 
 echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"

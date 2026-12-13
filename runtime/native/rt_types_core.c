@@ -61,23 +61,17 @@ KEEL_WASM_ABI bool keel_utf8_validate(const uint8_t* s, size_t len) {
     if (!s && len) return false;
     size_t i = 0;
     while (i < len) {
-        uint8_t c = s[i];
-        if (c <= 0x7F) {
-            i += 1;
-        } else if ((c & 0xE0) == 0xC0) {
-            if (i + 1 >= len || (s[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            if (i + 2 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
-            if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] >= 0xA0)) return false;
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            if (i + 3 >= len || c > 0xF4 || (s[i + 1] & 0xC0) != 0x80 ||
-                (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return false;
-            if ((c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] >= 0x90)) return false;
-            i += 4;
-        } else {
-            return false;
+        uint8_t lead = s[i++];
+        if (lead < 0x80) continue;
+        if (lead < 0xC2 || lead > 0xF4) return false;
+        size_t width = lead < 0xE0 ? 1 : (lead < 0xF0 ? 2 : 3);
+        if (len - i < width) return false;
+        uint8_t first = s[i];
+        if ((lead == 0xE0 && first < 0xA0) || (lead == 0xED && first >= 0xA0) ||
+            (lead == 0xF0 && first < 0x90) || (lead == 0xF4 && first >= 0x90)) return false;
+        size_t end = i + width;
+        while (i < end) {
+            if ((s[i++] & 0xC0) != 0x80) return false;
         }
     }
     return true;
@@ -263,10 +257,22 @@ KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) {
     if (len) memcpy(dst, src, len);
 }
 
-KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
+KEEL_WASM_ABI bool keel_str_value_try_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
     bool ok;
     *out = copy_text(data, len, keel_mem_scoped_arena(), &ok, require_backing);
-    if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));
+    return ok;
+}
+
+KEEL_WASM_ABI keel_str_snapshot_t keel_str_copy_snapshot(const uint8_t* data, size_t len, int64_t oom_status) {
+    keel_str_snapshot_t result;
+    result.status = keel_str_value_try_copy(&result.text, data, len, false) ? 0 : oom_status;
+    return result;
+}
+
+KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
+    if (!keel_str_value_try_copy(out, data, len, require_backing)) {
+        keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));
+    }
 }
 
 KEEL_WASM_ABI void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b) {
@@ -292,6 +298,14 @@ KEEL_WASM_ABI void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, c
 
 KEEL_WASM_ABI void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s) {
     *out = keel_str_evacuate(*s, keel_mem_scoped_arena());
+}
+
+KEEL_WASM_ABI int64_t keel_str_value_byte_len(const keel_str_t* s) {
+    return (int64_t)text_length(s);
+}
+
+KEEL_WASM_ABI int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index) {
+    return keel_str_byte_at_known((const char*)keel_str_data(s), keel_str_value_byte_len(s), index);
 }
 
 KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end) {
@@ -370,14 +384,16 @@ KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_len(const char* s) {
 }
 
 KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_at(const char* s, int64_t idx) {
-    if (!s || idx < 0) return -1;
-    size_t n = strlen(s);
-    if ((size_t)idx >= n) return -1;
+    if (!s || idx < 0 || (uint64_t)idx >= SIZE_MAX) return -1;
+    /* The legacy C string ABI must stop at NUL. Inspect only the prefix
+     * needed to establish that idx is in bounds. */
+    if (memchr(s, '\0', (size_t)idx + 1)) return -1;
     return (int64_t)(uint8_t)s[idx];
 }
 
 KEEL_WASM_ABI int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx) {
-    if (!s || len < 0 || idx < 0 || idx >= len) return -1;
+    /* The caller borrows len initialized bytes. NUL is an ordinary byte. */
+    if (!s || idx < 0 || idx >= len || (uint64_t)len > SIZE_MAX) return -1;
     return (int64_t)(uint8_t)s[idx];
 }
 
@@ -524,139 +540,9 @@ KEEL_WASM_ABI int64_t keel_buf_take_text_value(int64_t h) {
     return (int64_t)(uintptr_t)slot;
 }
 
-static char json_escape(uint8_t byte) {
-    switch (byte) {
-        case '"': case '\\': return (char)byte;
-        case '\b': return 'b';
-        case '\f': return 'f';
-        case '\n': return 'n';
-        case '\r': return 'r';
-        case '\t': return 't';
-        default: return 0;
-    }
-}
-
-static size_t json_plain_prefix(const uint8_t* text, size_t len, bool ascii_only) {
-    size_t pos = 0;
-#if !defined(KEEL_WASM_MINIMAL)
-    const uint64_t ones = UINT64_C(0x0101010101010101);
-    const uint64_t high = UINT64_C(0x8080808080808080);
-    while (len - pos >= sizeof(uint64_t)) {
-        uint64_t word;
-        memcpy(&word, text + pos, sizeof(word));
-        const uint64_t quotes = word ^ ('"' * ones);
-        const uint64_t escapes = word ^ ('\\' * ones);
-        /* Stop if any byte is below 0x20, a quote, or a backslash. */
-        const uint64_t stop = ((word - 0x20 * ones) & ~word)
-                            | ((quotes - ones) & ~quotes)
-                            | ((escapes - ones) & ~escapes);
-        if ((stop | (ascii_only ? word : 0)) & high) break;
-        pos += sizeof(word);
-    }
+#if !defined(KEEL_WASM_LAYERED)
+#include "rt_json_strings.inc"
 #endif
-    while (pos < len) {
-        const uint8_t byte = text[pos];
-        if (byte < 0x20 || byte == '"' || byte == '\\' || (ascii_only && byte >= 0x80)) break;
-        ++pos;
-    }
-    return pos;
-}
-
-KEEL_WASM_ABI int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos) {
-    if (pos < 0 || size < 0 || (uint64_t)size > SIZE_MAX || (!address && size)) return -2;
-    if (pos >= size) return -1;
-    const uint8_t* text = (const uint8_t*)(intptr_t)address;
-    const size_t count = (size_t)(size - pos);
-    const uint8_t* start = text + (size_t)pos;
-#if defined(KEEL_WASM_MINIMAL)
-    size_t len = json_plain_prefix(start, count, false);
-    if (!keel_utf8_validate(start, len)) return -2;
-#else
-    size_t len = json_plain_prefix(start, count, true);
-    if (len < count && start[len] >= 0x80) {
-        size_t remaining = json_plain_prefix(start + len, count - len, false);
-        if (!keel_utf8_validate(start + len, remaining)) return -2;
-        len += remaining;
-    }
-#endif
-    if (len == count) return -1;
-    if (start[len] < 0x20) return -2;
-    return pos + (int64_t)len;
-}
-
-KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
-    static const char hex[] = "0123456789ABCDEF";
-    const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
-    const uint8_t* text = keel_str_data(value);
-    size_t len = text_length(value);
-#if defined(KEEL_WASM_MINIMAL)
-    /* In the browser runtime, share the existing byte writer to keep the
-     * startup module small. The String value is still read in place. */
-    keel_buf_push_byte(h, '"');
-    for (size_t i = 0; i < len; ++i) {
-        const uint8_t byte = text[i];
-        const char escaped = json_escape(byte);
-        if (escaped || byte < 0x20) {
-            keel_buf_push_byte(h, '\\');
-            if (!escaped) {
-                keel_buf_push_str(h, "u00");
-                keel_buf_push_byte(h, hex[byte >> 4]);
-                keel_buf_push_byte(h, hex[byte & 15]);
-                continue;
-            }
-        }
-        keel_buf_push_byte(h, escaped ? escaped : byte);
-    }
-    keel_buf_push_byte(h, '"');
-    if (key) keel_buf_push_byte(h, ':');
-#else
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    size_t plain = json_plain_prefix(text, len, false);
-
-    uint64_t needed = (uint64_t)len + 2 + key;
-    for (size_t i = plain; i < len;) {
-        needed += json_escape(text[i++]) ? 1 : 5;
-        i += json_plain_prefix(text + i, len - i, false);
-    }
-    if (needed > SIZE_MAX) {
-        keel_trap(KEEL_RT_TRAP_TEXT("out of memory escaping JSON string"));
-        return;
-    }
-    if (needed >= b->cap - b->len) {
-        uintptr_t offset = (uintptr_t)text - (uintptr_t)b->data;
-        if (!keel_buf_ensure(b, (size_t)needed)) return;
-        if (offset < b->len) text = (const uint8_t*)b->data + offset;
-    }
-
-    char* out = b->data + b->len;
-    *out++ = '"';
-    if (plain) {
-        memcpy(out, text, plain);
-        out += plain;
-    }
-    for (size_t i = plain; i < len;) {
-        const uint8_t byte = text[i++];
-        const char escaped = json_escape(byte);
-        if (escaped) {
-            *out++ = '\\';
-            *out++ = escaped;
-        } else {
-            memcpy(out, "\\u00", 4);
-            out += 4;
-            *out++ = hex[byte >> 4];
-            *out++ = hex[byte & 15];
-        }
-        const size_t run = json_plain_prefix(text + i, len - i, false);
-        memcpy(out, text + i, run);
-        out += run;
-        i += run;
-    }
-    *out++ = '"';
-    if (key) *out++ = ':';
-    *out = '\0';
-    b->len += (size_t)needed;
-#endif
-}
 
 KEEL_WASM_ABI const char* keel_buf_as_str(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;

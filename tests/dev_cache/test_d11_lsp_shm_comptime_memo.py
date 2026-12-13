@@ -69,9 +69,8 @@ class TestD11LspShmAndComptimeMemo(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov925_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(
+            (pkg_dir / "shm_zero_copy_comptime.kova").symlink_to(
                 REPO_ROOT / "compiler/dev_cache/shm_zero_copy_comptime.kova",
-                pkg_dir / "shm_zero_copy_comptime.kova",
             )
             test_dst = pkg_dir / "test_d11_lsp_shm_comptime_memo.kova"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d11_lsp_shm_comptime_memo.kova", test_dst)

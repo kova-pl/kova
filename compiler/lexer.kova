@@ -5,6 +5,7 @@ import state
 import hir
 import kinds
 import fmt_rules
+import std.collections.{Vec}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
@@ -429,12 +430,6 @@ fn consume_ref_qualifier(st: CompilerState) -> i64 {
     return HIR_REF_ANY
 }
 
-// Reserve the statement prefix contextually so existing identifiers named
-// using still parse outside `using let`.
-fn using_let_start(st: CompilerState) -> bool {
-    return at_kw(st, "using") && str_eq(token_text(st, cur_pos(st) + 1), "let")
-}
-
 fn retired_generator_syntax(word: String) -> String {
     if str_eq(word, "gen") { return "`gen fn` was removed in the v1.0 kernel; use an ordinary `fn` returning an iterator" }
     if str_eq(word, "yield") { return "`yield` was removed in the v1.0 kernel; implement an iterator's `next` method" }
@@ -473,12 +468,10 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
             i += 1
         }
         let word = str_slice(src, start, i)
-        // The dependency loader consumes an ordinary import token. Keep its
-        // modifier alongside the token stream for declaration and effect checks.
         if str_eq(word, "lazy") {
             let import_at = lazy_import_keyword(src, i)
             if import_at >= 0 {
-                let _pos = ivec_push(st.lazy_import_positions, ivec_len(st.tok_kinds))
+                report_error(st, "E0920", file, line, col, syntax_migration_message("lazy"))
                 return import_at
             }
         }
@@ -526,6 +519,15 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
 }
 
 fn lex_source(st: CompilerState, src: String, file: String) {
+    lex_source_with_comments(st, src, file, None)
+}
+
+fn lex_source_with_comments(st: CompilerState, src: String, file: String, comments: Option[Vec[String]]) {
+    lex_module_source(st, src, file, comments, false)
+}
+
+fn lex_module_source(st: CompilerState, src: String, file: String,
+                     comments: Option[Vec[String]], bundled: bool) {
     let first = ivec_len(st.tok_kinds)
     let before = error_count(st)
     let n = str_len(src)
@@ -553,13 +555,16 @@ fn lex_source(st: CompilerState, src: String, file: String) {
             col = 1
         } else {
             i = lex_token(st, src, n, i, file, line, col)
+            if c == BYTE_SLASH && scan_at(src, n, start + 1) == BYTE_SLASH {
+                if let Some(sink) = comments { sink.push(str_slice(src, start + 2, i)) }
+            }
             let location = lex_position_after(src, n, start, i, line, col)
             line = location.line
             col = location.col
         }
     }
     push_tok(st, TOK_EOF, "", file, line, col, n)
-    check_migration_syntax(st, first, src)
+    check_migration_syntax(st, first, src, bundled)
     if error_count(st) > before && read_state_cell(st.json_diagnostics) != 0 &&
         snapshot_file_record(st, file) == 0 {
         // JSON diagnostics need line offsets even when loading stops before

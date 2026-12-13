@@ -124,12 +124,32 @@ def check_annotation_identity(root):
         assert excluded["functions"] == excluded["structs"] == []
 
 
+def disable_worker_ecoqos(process):
+    import ctypes
+    from ctypes import wintypes
+
+    # Opt out of Session 0 execution-speed throttling without raising priority.
+    # Older Windows versions may lack the API or reject the information class.
+    try:
+        set_info = ctypes.WinDLL("kernel32").SetProcessInformation
+        set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        set_info.restype = wintypes.BOOL
+        # PROCESS_POWER_THROTTLING_STATE v1, control execution speed, disable throttling.
+        state = (wintypes.DWORD * 3)(1, 1, 0)
+        process_power_throttling = 4
+        set_info(int(process._handle), process_power_throttling, ctypes.byref(state), ctypes.sizeof(state))
+    except (AttributeError, OSError):
+        pass
+
+
 @contextmanager
 def analysis_worker():
     with TemporaryFile() as stderr, subprocess.Popen(
         [COMPILER, "check", "--analysis-worker"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
     ) as process:
+        if os.name == "nt":
+            disable_worker_ecoqos(process)
         responses = Queue()
 
         def read_responses():
@@ -186,25 +206,30 @@ fn main() -> i64 { return 0 }
     shared = source / "shared.kova"
     shared_original = """package shared
 pub comptime fn seed() -> i64 { return 5 }
+@annotation(targets: [.fn])
+struct tracked {}
 pub struct Payload { pub number: i64 }
-@inline(.always)
+@tracked
 @no_suspend
 pub fn calculate(item: Payload) -> i64 { return item.number + 1 }
 """
-    check_declaration_annotation_layout(shared_original, "inline", "no_suspend")
+    check_declaration_annotation_layout(shared_original, "annotation", "tracked", "no_suspend")
     shared.write_text(shared_original, newline="\n")
     leaf_edit = leaf_original.replace("return 1", "return 2")
     shared_edit = """package shared
 pub comptime fn seed() -> i64 { return 9 }
+@annotation(targets: [.fn])
+struct tracked {}
 pub struct Payload { pub number: i64, pub flag: bool }
-extern "c" fn keel_coro_yield()
-@inline(.always)
+extern "C" fn keel_coro_yield()
+@tracked
+@io
 pub fn calculate(item: Payload) -> i64 {
     unsafe { keel_coro_yield() }
     return item.number + 7
 }
 """
-    check_declaration_annotation_layout(shared_edit, "inline")
+    check_declaration_annotation_layout(shared_edit, "annotation", "tracked", "io")
     output = root / "worker.json"
     clean = root / "clean.json"
     request = {"entry": str(entry), "project_root": str(root), "output": str(output)}
@@ -293,7 +318,7 @@ pub fn calculate(item: Payload) -> i64 {
         leaf.write_text(leaf_original, newline="\n")
         compare("restored on disk")
 
-        manifest.write_text("invalid manifest\n")
+        manifest.write_text("Mod { invalid manifest\n")
         _, failed = check("invalid manifest")
         assert failed["ok"] is False, failed
         manifest.write_text('Mod {name: "app", version: "0.1.1"}\n')
@@ -428,8 +453,8 @@ def check_warm_edit_latency(project):
         p50 = statistics.median(samples)
         return p50, sorted(samples)[math.ceil(0.95 * len(samples)) - 1], len(samples)
 
-    # Shared Windows GitHub Actions runners show more scheduling and disk jitter.
-    budget_ms = 250 if os.name == "nt" and os.environ.get("GITHUB_ACTIONS") else 130
+    # NTFS overhead and scheduling jitter affect both local and CI Windows hosts.
+    budget_ms = 250 if os.name == "nt" else 130
     # Parallel ctest can inject a transient scheduler/disk spike into one batch.
     for attempt in range(2):
         p50, p95, count = measure()
@@ -440,7 +465,22 @@ def check_warm_edit_latency(project):
     assert p95 <= budget_ms, f"warm edit P95 {p95:.2f} ms exceeds {budget_ms} ms"
 
 
-with TemporaryDirectory(prefix="keel-analysis-worker-") as temporary:
+class WorkerDirectory(TemporaryDirectory):
+    def cleanup(self):
+        deadline = time.monotonic() + 5
+        delay = 0.05
+        while True:
+            try:
+                return super().cleanup()
+            except PermissionError:
+                remaining = deadline - time.monotonic()
+                if os.name != "nt" or remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.2)
+
+
+with WorkerDirectory(prefix="keel-analysis-worker-") as temporary:
     root = Path(temporary).resolve()
     check_annotation_identity(root)
     check_overlay_parity(root / "parity")
