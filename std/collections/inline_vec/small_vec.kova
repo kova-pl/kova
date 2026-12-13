@@ -58,11 +58,24 @@ impl[T, const N: usize] SmallVec[T, N] {
     fn reserve_observed(mut self, capacity: usize, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
         let target = try checked_usize_to_i64(capacity)
         if target <= self.capacity() { return Ok(void) }
-        try self.heap.reserve_total_observed(if target < 8 { 8 } else { target }, observer)
+        let capacity = if target < 8 { 8 } else { target }
+        if self.spilled() { return self.heap.reserve_total_observed(capacity, observer) }
+        if !observer.permits_elements[T](capacity) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return Err(CollectionErrorKind.BudgetExceeded)
+        }
+        let started = observer.begin()
+        self.heap.reserve_total_observed(capacity, CollectionObserver.disabled()) catch kind {
+            observer.reject(if kind == CollectionErrorKind.AllocationFailed {
+                CollectionResourceOp.AllocationRejected
+            } else { CollectionResourceOp.CapacityRejected })
+            return Err(kind)
+        }
         if !self.inline.is_empty() {
             while let Some(move value) = self.inline.pop() { self.heap.push(move value) }
             self.heap.reverse()
         }
+        observer.complete(CollectionResourceOp.Spill, started)
         return Ok(void)
     }
 
@@ -176,6 +189,18 @@ impl[T, const N: usize] SmallVec[T, N] {
     pub fn clear(mut self) -> void {
         self.inline.clear()
         self.heap.clear()
+    }
+
+    pub fn shrink_to_fit_observed(mut self, observer: CollectionObserver) -> void {
+        if !self.spilled() || self.len() == self.capacity() { return }
+        let started = observer.begin()
+        if !self.shrink_to_inline() {
+            let mut compact = Vec[T].with_capacity(self.len())
+            while let Some(move item) = self.heap.pop() { compact.push(move item) }
+            compact.reverse()
+            self.heap = move compact
+        }
+        observer.complete(CollectionResourceOp.Compact, started)
     }
 
     pub fn shrink_to_inline(mut self) -> bool {
