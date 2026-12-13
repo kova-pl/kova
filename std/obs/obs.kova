@@ -3,7 +3,7 @@
 @experimental(reason: "Observation and tracing interfaces may change")
 package std.obs
 
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.internal.sync.{CoMutex}
 import std.sync.{LockSlot}
@@ -383,10 +383,10 @@ impl Counter {
 
     pub fn add(mut self, delta: i64) -> Result[Counter, ObsErr] {
         if let Some(series) = self.series {
-            try series.add(delta, true)
+            series.add(delta, true)?
             return Ok(self)
         }
-        self.total = try checked_metric_add(self.total, delta)
+        self.total = checked_metric_add(self.total, delta)?
         return Ok(self)
     }
 
@@ -436,10 +436,10 @@ impl Gauge {
 
     pub fn add(mut self, delta: i64) -> Result[Gauge, ObsErr] {
         if let Some(series) = self.series {
-            try series.add(delta, false)
+            series.add(delta, false)?
             return Ok(self)
         }
-        self.current = try checked_signed_add(self.current, delta)
+        self.current = checked_signed_add(self.current, delta)?
         return Ok(self)
     }
 
@@ -513,11 +513,11 @@ impl Histogram {
 
     pub fn observe(mut self, value: i64) -> Result[Histogram, ObsErr] {
         if let Some(series) = self.series {
-            try series.observe(value)
+            series.observe(value)?
             return Ok(self)
         }
-        self.total_sum = try checked_metric_add(self.total_sum, value)
-        self.total_count = try checked_metric_add(self.total_count, 1)
+        self.total_sum = checked_metric_add(self.total_sum, value)?
+        self.total_count = checked_metric_add(self.total_count, 1)?
         self.first = self.first.observe(value)
         self.second = self.second.observe(value)
         self.third = self.third.observe(value)
@@ -571,10 +571,10 @@ impl MetricLabel {
 // Registry metadata owns its byte strings and arrays independently of the
 // memory scope of the task that registered them.
 struct MetricDescriptorState {
-    name: String,
-    help: String,
+    name: Bytes,
+    help: Bytes,
     kind: MetricKind,
-    keys: Vec[String],
+    keys: Vec[LockSlot[Bytes]],
     bounds: Vec[i64],
 }
 
@@ -584,7 +584,7 @@ struct MetricDescriptor {
 }
 
 struct MetricSeriesState {
-    labels: Vec[String],
+    labels: Vec[LockSlot[Bytes]],
     values: Vec[i64],
 }
 
@@ -658,6 +658,26 @@ fn metric_vector[T](capacity: i64) -> Vec[T] {
     return values
 }
 
+fn metric_text(text: String) -> Bytes {
+    let Ok(move owned) = Bytes.from_str(text) else {
+        assert_msg(false, "cannot allocate metric metadata")
+        return Bytes.new()
+    }
+    return owned
+}
+
+fn metric_string(text: Result[String, BytesErr]) -> String {
+    return text catch {
+        assert_msg(false, "cannot read metric metadata")
+        ""
+    }
+}
+
+// Each slot borrows its Bytes under the enclosing descriptor or series gate.
+fn metric_label_text(slot: LockSlot[Bytes]) -> String {
+    return slot.read(|bytes: Bytes| metric_string(bytes.to_str()))
+}
+
 fn valid_metric_text(text: String) -> bool {
     if !is_valid_utf8(text) { return false }
     let mut i = 0
@@ -722,16 +742,16 @@ fn copy_metric_bounds(mut bounds: Vec[i64]) -> Vec[i64] {
 
 fn metric_descriptor(name: String, help: String, kind: MetricKind,
     mut labels: Vec[MetricLabel], mut bounds: Vec[i64]) -> MetricDescriptor {
-    let mut keys = metric_vector[String](labels.len())
+    let mut keys = metric_vector[LockSlot[Bytes]](labels.len())
     let mut i = 0
     while i < labels.len() {
-        keys.push(labels.index_get(i).key)
+        keys.push(LockSlot[Bytes].new(metric_text(labels.index_get(i).key)))
         i += 1
     }
     return MetricDescriptor {
         gate: CoMutex.create(),
         state: LockSlot[MetricDescriptorState].new(MetricDescriptorState {
-            name: name, help: help, kind: kind,
+            name: metric_text(name), help: metric_text(help), kind: kind,
             keys: move keys, bounds: copy_metric_bounds(mut bounds),
         }),
     }
@@ -741,13 +761,13 @@ impl MetricDescriptor {
     fn name_text(self) -> String {
         self.gate.lock()
         defer self.gate.unlock()
-        return self.state.read(|state: MetricDescriptorState| state.name)
+        return self.state.read(|state: MetricDescriptorState| metric_string(state.name.to_str()))
     }
 
     fn help_text(self) -> String {
         self.gate.lock()
         defer self.gate.unlock()
-        return self.state.read(|state: MetricDescriptorState| state.help)
+        return self.state.read(|state: MetricDescriptorState| metric_string(state.help.to_str()))
     }
 
     fn kind_value(self) -> MetricKind {
@@ -765,7 +785,7 @@ impl MetricDescriptor {
     fn key_text(self, index: i64) -> String {
         self.gate.lock()
         defer self.gate.unlock()
-        return self.state.read(|state: MetricDescriptorState| state.keys.index_get(index))
+        return self.state.read(|state: MetricDescriptorState| metric_label_text(state.keys.index_get(index)))
     }
 
     fn bounds_len(self) -> i64 {
@@ -798,7 +818,7 @@ impl MetricDescriptor {
         self.gate.lock()
         defer self.gate.unlock()
         let stored_kind = self.state.read(|state: MetricDescriptorState| state.kind)
-        let stored_help = self.state.read(|state: MetricDescriptorState| state.help)
+        let stored_help = self.state.read(|state: MetricDescriptorState| metric_string(state.help.to_str()))
         let key_count = self.state.read(|state: MetricDescriptorState| state.keys.len())
         let bound_count = self.state.read(|state: MetricDescriptorState| state.bounds.len())
         if stored_kind != kind || stored_help != help || key_count != labels.len() || bound_count != bounds.len() {
@@ -806,7 +826,7 @@ impl MetricDescriptor {
         }
         let mut i = 0
         while i < labels.len() {
-            let key = self.state.read(|state: MetricDescriptorState| state.keys.index_get(i))
+            let key = self.state.read(|state: MetricDescriptorState| metric_label_text(state.keys.index_get(i)))
             if key != labels.index_get(i).key { return false }
             i += 1
         }
@@ -822,6 +842,13 @@ impl MetricDescriptor {
     fn destroy(self) -> void {
         let state = self.state
         let gate = self.gate
+        state.read(|stored: MetricDescriptorState| {
+            let mut i = 0
+            while i < stored.keys.len() {
+                stored.keys.index_get(i).destroy()
+                i += 1
+            }
+        })
         state.destroy()
         gate.destroy()
     }
@@ -829,10 +856,10 @@ impl MetricDescriptor {
 
 impl MetricSeries {
     fn create(descriptor: MetricDescriptor, mut labels: Vec[MetricLabel]) -> MetricSeries {
-        let mut owned = metric_vector[String](labels.len())
+        let mut owned = metric_vector[LockSlot[Bytes]](labels.len())
         let mut i = 0
         while i < labels.len() {
-            owned.push(labels.index_get(i).value)
+            owned.push(LockSlot[Bytes].new(metric_text(labels.index_get(i).value)))
             i += 1
         }
         let slots = if descriptor.kind_value() == MetricKind.Histogram { descriptor.bounds_len() + 3 } else { 1 }
@@ -857,7 +884,7 @@ impl MetricSeries {
         if count != labels.len() { return false }
         let mut i = 0
         while i < count {
-            let stored = self.state.read(|state: MetricSeriesState| state.labels.index_get(i))
+            let stored = self.state.read(|state: MetricSeriesState| metric_label_text(state.labels.index_get(i)))
             if stored != labels.index_get(i).value { return false }
             i += 1
         }
@@ -929,8 +956,8 @@ impl MetricSeries {
         let mut labels = metric_vector[MetricLabel](label_count)
         let mut i = 0
         while i < label_count {
-            labels.push(MetricLabel.create(
-                self.descriptor.key_text(i), self.state.read(|state: MetricSeriesState| state.labels.index_get(i))))
+            let value = self.state.read(|state: MetricSeriesState| metric_label_text(state.labels.index_get(i)))
+            labels.push(MetricLabel.create(self.descriptor.key_text(i), value))
             i += 1
         }
         let value_count = self.state.read(|state: MetricSeriesState| state.values.len())
@@ -973,6 +1000,13 @@ impl MetricSeries {
     fn destroy(self) -> void {
         let state = self.state
         let gate = self.gate
+        state.read(|stored: MetricSeriesState| {
+            let mut i = 0
+            while i < stored.labels.len() {
+                stored.labels.index_get(i).destroy()
+                i += 1
+            }
+        })
         state.destroy()
         gate.destroy()
     }
@@ -982,7 +1016,7 @@ impl MetricSeries {
 /// share a series. Destroy the registry once after all callers finish.
 pub struct MetricsRegistry {
     gate: CoMutex,
-    families: Vec[MetricFamily],
+    families: LockSlot[Vec[MetricFamily]],
     max_series_per_family: i64,
 }
 
@@ -1000,14 +1034,14 @@ impl MetricsRegistry {
     }
 
     fn allocate(max_series_per_family: i64) -> MetricsRegistry {
-        let mut families = metric_vector[MetricFamily](0)
+        let families = metric_vector[MetricFamily](0)
         return MetricsRegistry {
-            gate: CoMutex.create(), families: move families,
+            gate: CoMutex.create(), families: LockSlot[Vec[MetricFamily]].new(move families),
             max_series_per_family: max_series_per_family,
         }
     }
 
-    fn register(mut self, name: String, help: String, kind: MetricKind,
+    fn register(self, name: String, help: String, kind: MetricKind,
         mut labels: Vec[MetricLabel], mut bounds: Vec[i64]) -> Result[MetricSeries, ObsErr] {
         let base = if kind == MetricKind.Counter && ends_with(name, "_total") {
             byte_slice(name, 0, byte_len(name) - 6)
@@ -1038,21 +1072,22 @@ impl MetricsRegistry {
         return self.publish(sample, help, kind, mut canonical, mut bounds)
     }
 
-    fn publish(mut self, name: String, help: String, kind: MetricKind, mut labels: Vec[MetricLabel],
+    fn publish(self, name: String, help: String, kind: MetricKind, mut labels: Vec[MetricLabel],
         mut bounds: Vec[i64]) -> Result[MetricSeries, ObsErr] {
         self.gate.lock()
         defer self.gate.unlock()
+        let count = self.families.read(|list: Vec[MetricFamily]| list.len())
         let mut i = 0
-        while i < self.families.len() {
-            let family = self.families.index_get(i)
+        while i < count {
+            let family = self.families.read(|list: Vec[MetricFamily]| list.index_get(i))
             let descriptor = family.descriptor
-            if descriptor.name_text() == name {
+            let previous = descriptor.name_text()
+            if previous == name {
                 if !descriptor.matches_definition(help, kind, mut labels, mut bounds) {
                     return Err(ObsErr.ConflictingMetric)
                 }
                 return family.find_or_create(descriptor, self.max_series_per_family, mut labels)
             }
-            let previous = descriptor.name_text()
             if (kind == MetricKind.Histogram && histogram_sample_name(name, previous)) ||
                 (descriptor.kind_value() == MetricKind.Histogram && histogram_sample_name(previous, name)) {
                 return Err(ObsErr.ConflictingMetric)
@@ -1064,30 +1099,31 @@ impl MetricsRegistry {
         let mut entries = metric_vector[MetricSeries](1)
         entries.push(series)
         let result = entries.index_get(0)
-        self.families.push(MetricFamily {
+        let family = MetricFamily {
             descriptor: descriptor, series_gate: CoMutex.create(),
             series: LockSlot[Vec[MetricSeries]].new(move entries),
-        })
+        }
+        self.families.write(|mut list: Vec[MetricFamily]| list.push(family))
         return Ok(result)
     }
 
-    pub fn counter(mut self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Counter, ObsErr] {
+    pub fn counter(self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Counter, ObsErr] {
         let mut bounds = Vec[i64].new()
         defer bounds.destroy()
-        let series = try self.register(name, help, MetricKind.Counter, mut labels, mut bounds)
+        let series = self.register(name, help, MetricKind.Counter, mut labels, mut bounds)?
         return Ok(Counter { name: "", total: 0, series: Some(series) })
     }
 
-    pub fn gauge(mut self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Gauge, ObsErr] {
+    pub fn gauge(self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Gauge, ObsErr] {
         let mut bounds = Vec[i64].new()
         defer bounds.destroy()
-        let series = try self.register(name, help, MetricKind.Gauge, mut labels, mut bounds)
+        let series = self.register(name, help, MetricKind.Gauge, mut labels, mut bounds)?
         return Ok(Gauge { name: "", current: 0, series: Some(series) })
     }
 
-    pub fn histogram(mut self, name: String, help: String, mut labels: Vec[MetricLabel],
+    pub fn histogram(self, name: String, help: String, mut labels: Vec[MetricLabel],
         mut bounds: Vec[i64]) -> Result[Histogram, ObsErr] {
-        let series = try self.register(name, help, MetricKind.Histogram, mut labels, mut bounds)
+        let series = self.register(name, help, MetricKind.Histogram, mut labels, mut bounds)?
         let empty = HistBucket.create(0)
         return Ok(Histogram {
             name: "", first: empty, second: empty, third: empty, fourth: empty,
@@ -1098,10 +1134,11 @@ impl MetricsRegistry {
     pub fn snapshot(self) -> OtlpMetrics {
         self.gate.lock()
         defer self.gate.unlock()
-        let mut metrics = metric_vector[OtlpMetric](self.families.len())
+        let count = self.families.read(|list: Vec[MetricFamily]| list.len())
+        let mut metrics = metric_vector[OtlpMetric](count)
         let mut i = 0
-        while i < self.families.len() {
-            let family = self.families.index_get(i)
+        while i < count {
+            let family = self.families.read(|list: Vec[MetricFamily]| list.index_get(i))
             let points = family.snapshot_points()
             metrics.push(OtlpMetric {
                 name: family.descriptor.name_text(), description: family.descriptor.help_text(),
@@ -1125,10 +1162,11 @@ impl MetricsRegistry {
 
     pub fn destroy(move self) -> void {
         let gate = self.gate
-        let mut families = move self.families
+        let families = self.families
+        let count = families.read(|list: Vec[MetricFamily]| list.len())
         let mut i = 0
-        while i < families.len() {
-            let family = families.index_get(i)
+        while i < count {
+            let family = families.read(|list: Vec[MetricFamily]| list.index_get(i))
             family.destroy_series()
             family.descriptor.destroy()
             i += 1
@@ -1188,19 +1226,23 @@ pub struct OtlpMetrics {
 
 pub trait OtlpMetricsExporter {
     // Borrowed for this call. The exporter supplies its resource, scope and transport.
-    fn export(self, mut payload: OtlpMetrics) -> Result[void, ObsErr]
+    fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr]
 }
 
 impl OtlpMetrics {
     pub fn render_prometheus(move self) -> String {
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
-        let mut metrics = move self.metrics
-        while let Some(move metric) = metrics.remove(0) {
+        let OtlpMetrics { metrics: move owned, .. } = move self
+        let mut metrics = move owned
+        // Reverse once so popping owners preserves registration order without shifting.
+        metrics.reverse()
+        while let Some(move metric) = metrics.pop() {
             let name = metric.name
             unsafe { keel_buf_push_str(buffer, prometheus_header(metric.name, metric.description, metric.kind)) }
             let mut points = move metric.points
-            while let Some(move point) = points.remove(0) {
+            points.reverse()
+            while let Some(move point) = points.pop() {
                 unsafe { keel_buf_push_str(buffer, prometheus_point(name, move point)) }
             }
             points.destroy()
