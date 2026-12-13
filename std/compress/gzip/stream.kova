@@ -5,6 +5,8 @@ package std.compress.gzip
 import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
+import header.{GzipError, GzipHeader, GzipLimits}
+
 struct StoredBlocks {
     next_offset: i64,
     size: i64,
@@ -14,7 +16,7 @@ struct StoredBlocks {
 fn append_stored_blocks(
     input: ByteString,
     start: i64,
-    output: Bytes,
+    mut output: Bytes,
     expanded: i64,
     limits: GzipLimits,
 ) -> Result[StoredBlocks, GzipError] {
@@ -53,7 +55,7 @@ fn append_stored_blocks(
         let mut copied = 0
         while copied < count {
             let byte = input_byte(input, offset)
-            try push_byte(output, byte)
+            try push_byte(mut output, byte)
             crc = crc32_update(crc, byte)
             member_size += 1
             offset += 1
@@ -70,19 +72,19 @@ fn append_stored_blocks(
     })
 }
 
-fn write_stored_payload(data: ByteString, output: Bytes) -> Result[void, GzipError] {
+fn write_stored_payload(data: ByteString, mut output: Bytes) -> Result[void, GzipError] {
     let size = data.len()
     let mut offset = 0
     while true {
         let remaining = size - offset
         let count = if remaining < 65535 { remaining } else { 65535 }
         let final_block = count == remaining
-        try push_byte(output, if final_block { 1 } else { 0 })
-        try push_u16_le(output, builtin.truncate[u16](count))
-        try push_u16_le(output, builtin.truncate[u16](65535 - count))
+        try push_byte(mut output, if final_block { 1 } else { 0 })
+        try push_u16_le(mut output, builtin.truncate[u16](count))
+        try push_u16_le(mut output, builtin.truncate[u16](65535 - count))
         let mut copied = 0
         while copied < count {
-            try push_byte(output, input_byte(data, offset))
+            try push_byte(mut output, input_byte(data, offset))
             offset += 1
             copied += 1
         }
@@ -91,8 +93,8 @@ fn write_stored_payload(data: ByteString, output: Bytes) -> Result[void, GzipErr
         }
     }
 
-    try push_u32_le(output, crc32_bytes(data))
-    try push_u32_le(output, builtin.truncate[u32](data.len()))
+    try push_u32_le(mut output, crc32_bytes(data))
+    try push_u32_le(mut output, builtin.truncate[u32](data.len()))
     return Ok(void)
 }
 
@@ -100,28 +102,28 @@ fn write_stored_payload(data: ByteString, output: Bytes) -> Result[void, GzipErr
 // imposing a UTF-8 or NUL-free payload requirement.
 pub fn encode_stored(
     data: ByteString,
-    header: GzipHeader,
+    move header: GzipHeader,
     limits: GzipLimits,
 ) -> Result[Bytes, GzipError] {
     if !limits_valid(limits) {
         return Err(GzipError.InvalidLimit)
     }
-    let output = Bytes.with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
-    let header_bytes = write_header(header, limits) catch error {
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
+    let header_bytes = write_header(move header, limits) catch error {
         output.destroy()
         return Err(error)
     }
     defer header_bytes.destroy()
-    output.append_bytes(header_bytes) catch {
+    output.append(header_bytes.as_slice()) catch {
         output.destroy()
         return Err(GzipError.AllocationFailed)
     }
 
-    write_stored_payload(data, output) catch error {
+    write_stored_payload(data, mut output) catch error {
         output.destroy()
         return Err(error)
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
 // Decode every concatenated member and verify each trailer independently.
@@ -132,7 +134,7 @@ pub fn decode(input: ByteString, limits: GzipLimits) -> Result[Bytes, GzipError]
     if input.len() == 0 {
         return Err(GzipError.TruncatedHeader)
     }
-    let output = Bytes.with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
     let mut offset = 0
     let mut expanded = 0
     while offset < input.len() {
@@ -143,7 +145,7 @@ pub fn decode(input: ByteString, limits: GzipLimits) -> Result[Bytes, GzipError]
         let member = append_stored_blocks(
             input,
             head.next_offset,
-            output,
+            mut output,
             expanded,
             limits,
         ) catch error {
@@ -167,5 +169,5 @@ pub fn decode(input: ByteString, limits: GzipLimits) -> Result[Bytes, GzipError]
         expanded += member.size
         offset = member.next_offset + 8
     }
-    return Ok(output)
+    return Ok(move output)
 }
