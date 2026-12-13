@@ -315,7 +315,7 @@ fn query_expand(row: String, record: JsonCursor, limit: i64) -> Option[(String, 
     return Some((builder.finish(), output))
 }
 
-fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Option[(String, String)] {
+fn query_record(index: QueryIndex, span: String, options: QueryOptions, expand: bool) -> Option[(String, String)] {
     let length = str_len(span)
     let colon = query_delimiter(byte_address(span), 0, length, 58)
     if colon == length { return None }
@@ -346,7 +346,7 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Optio
     if contract.len() != 3 { return None }
     let mut result = (row, rendered)
     if record.peek_byte() == 44 {
-        if options.full || options.limit > 0 {
+        if expand {
             result = query_expand(row, record, options.limit) ?? { return None }
         } else {
             for part in [0, 1] {
@@ -525,9 +525,9 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     builder.field_str("query", input.text)
     builder.field_str("layer", layer)
     builder.begin_field_array("results")
-    let budget = if recipe || options.code || options.full || options.layer == "all" || input.selector == "d:" {
+    let budget = if layer == "l0" { 512 } else if recipe || options.code || options.full || options.layer == "all" || input.selector == "d:" {
         8192
-    } else if layer == "l0" { 512 } else { 1536 }
+    } else { 1536 }
     // Reserve envelope bytes, counting worst-case JSON escapes in the query.
     let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
     if offsets != "" {
@@ -547,7 +547,16 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
                 let is_recipe = starts_with(span, "@")
                 let source = if is_recipe { recipes } else { index }
                 let location = if is_recipe { str_slice(span, 1, str_len(span)) } else { span }
-                let (row, rendered) = query_record(source, location, options) ?? { return None }
+                let expand = options.full || options.limit > 0
+                let mut result = query_record(source, location, options, expand) ?? { return None }
+                if expand && seen.is_empty() {
+                    let (raw, text) = result
+                    let size = if options.json { str_len(raw) } else { str_len(text) }
+                    if used + size + 1 > budget {
+                        result = query_record(source, location, options, false) ?? { return None }
+                    }
+                }
+                let (row, rendered) = result
                 if options.code {
                     if !is_recipe || str_len(rendered) > 8192 { return None }
                     return Some(rendered)
@@ -555,7 +564,10 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
                 if options.layer == "all" && (pass == 0) != contains(row, "\"stability\":\"stable\"") { continue }
                 seen.push(span)
                 used += if options.json { str_len(row) + 1 } else { str_len(rendered) + 1 }
-                if used > budget { break }
+                if used > budget {
+                    if seen.len() == 1 { return None }
+                    break
+                }
                 if options.json {
                     builder.elem_raw(row)
                 } else {

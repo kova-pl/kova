@@ -337,6 +337,15 @@ class KovaQueryTests(unittest.TestCase):
                 self.assertTrue(method["signature"].endswith("hash(self) -> i64"))
         self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {"Reader"})
 
+    def test_expansion_respects_layer_budgets(self):
+        summary = self.run_query("new", "--layer=l0", "--full", "--json").stdout
+        self.assertLessEqual(len(summary), 512)
+        self.assertTrue(json.loads(summary)["results"])
+        for flags in [(), ("--schema=3",)]:
+            answer = self.run_query("Vec", "--limit=56", "--json", *flags).stdout
+            self.assertLessEqual(len(answer), 1536)
+            self.assertEqual(json.loads(answer)["results"], self.query_json("Vec", *flags)["results"])
+
     def test_compact_expanded_and_exact_members(self):
         vec, = self.query_json("Vec")["results"]
         self.assertEqual(vec["scope"], "std")
