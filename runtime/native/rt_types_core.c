@@ -533,9 +533,8 @@ KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     b->data[0] = '\0';
 }
 
-/* A formatting sink owns its header and short scratch area. Long payloads
- * are allocated directly in the String arena so they survive the header.
- * Legacy buffers are reusable scratch buffers and never take this path. */
+/* Formatting scratch belongs to the sink until conversion. Only the final
+ * string needs to survive destruction of the sink. */
 typedef struct {
     keel_c_strbuf_t buf;
     keel_str_t result;
@@ -556,16 +555,16 @@ KEEL_WASM_ABI int64_t keel_buf_text_reserve(int64_t h, int64_t total) {
     if ((size_t)total >= b->cap) {
         size_t cap = (size_t)total + 1;
         if (b->cap <= UINT32_MAX / 2 && cap < b->cap * 2) cap = b->cap * 2;
-        keel_chunk_mgr_t* arena = b->arena;
-        char* data = (char*)allocate_text(cap - 1, &arena);
+        bool small = b->data == sink->small;
+        char* data = small ? keel_rt_audit_malloc(cap)
+                           : keel_rt_audit_realloc(b->data, b->cap, cap);
         if (!data) {
             if (!h) keel_buf_free((int64_t)(uintptr_t)b);
             return 0;
         }
-        memcpy(data, b->data, b->len + 1);
+        if (small) memcpy(data, sink->small, b->len + 1);
         b->data = data;
         b->cap = cap;
-        b->arena = arena;
     }
     return (int64_t)(uintptr_t)b;
 }
@@ -575,13 +574,8 @@ KEEL_WASM_ABI int64_t keel_buf_take_text_value(int64_t h) {
     if (!b) return 0;
     if (b->transferable) {
         keel_text_sink_t* sink = (keel_text_sink_t*)b;
-        const uint8_t* data = (const uint8_t*)b->data;
-        sink->result = b->len <= KEEL_STR_INLINE_CAP ? inline_text(data, b->len)
-            : text_view(data, (uint32_t)b->len, b->arena, KEEL_STR_TAG_ISLAND);
-        b->data = sink->small;
-        b->len = 0;
-        b->cap = sizeof(sink->small);
-        b->data[0] = 0;
+        keel_str_value_copy(&sink->result, (const uint8_t*)b->data, b->len, false);
+        keel_buf_reset(h);
         return (int64_t)(uintptr_t)&sink->result;
     }
     keel_str_t text;
@@ -619,6 +613,7 @@ KEEL_WASM_ABI void keel_buf_free_with_prefix(int64_t h, int64_t bytes) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return;
     if (b->transferable) {
+        if (b->data != ((keel_text_sink_t*)b)->small) keel_rt_audit_free(b->data, b->cap);
         keel_rt_audit_free(b, sizeof(keel_text_sink_t));
         keel_rt_audit_change_handles(-1);
         return;
