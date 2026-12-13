@@ -231,8 +231,8 @@ impl LogSink for StreamSink {
     }
 }
 
-/// One consumer drains owned frames through its writer. Producers try the
-/// gate once and never execute the writer. Destroy after all callers stop.
+/// One consumer drains owned frames through its writer. Admission uses
+/// try_lock and producers never execute the writer. Destroy after all callers stop.
 pub struct QueuedStreamSink {
     writer: LogWriteFn,
     gate: CoMutex,
@@ -245,9 +245,18 @@ struct QueueState {
     slots: Vec[Option[Bytes]],
     head: i64,
     count: i64,
+    reserved: i64,
 }
 
 impl QueueState {
+    fn reserve(mut self, capacity: i64) -> bool {
+        if self.count + self.reserved >= capacity { return false }
+        self.reserved += 1
+        return true
+    }
+
+    fn unreserve(mut self) { self.reserved -= 1 }
+
     fn take(mut self, capacity: i64) -> Option[Bytes] {
         if self.count == 0 { return None }
         let frame = match self.slots.replace(self.head, None) {
@@ -259,14 +268,7 @@ impl QueueState {
         return frame
     }
 
-    fn enqueue(mut self, frame: []u8, capacity: i64, limit: i64) -> Result[void, LogSinkErr] {
-        if self.count == capacity { return Err(LogSinkErr.QueueFull) }
-        if frame.len() > limit { return Err(LogSinkErr.FrameTooLarge) }
-        let mut owned = Bytes.try_with_capacity(frame.len()) catch { return Err(LogSinkErr.OutOfMemory) }
-        owned.append(frame) catch {
-            owned.destroy()
-            return Err(LogSinkErr.OutOfMemory)
-        }
+    fn enqueue(mut self, move owned: Bytes, capacity: i64) -> Result[void, LogSinkErr] {
         let tail = (self.head + self.count) % capacity
         let previous = self.slots.replace(tail, Some(move owned)) catch rejected {
             match rejected.value {
@@ -314,7 +316,7 @@ impl QueuedStreamSink {
             capacity: capacity, max_frame_bytes: max_frame_bytes,
         }
         let state = queue.state()
-        unsafe { *state = QueueState { slots: move slots, head: 0, count: 0 } }
+        unsafe { *state = QueueState { slots: move slots, head: 0, count: 0, reserved: 0 } }
         return queue
     }
 
@@ -344,12 +346,6 @@ impl QueuedStreamSink {
         self.gate.destroy()
     }
 
-    // Call with the gate held.
-    fn enqueue(self, frame: []u8) -> Result[void, LogSinkErr] {
-        let state = self.state()
-        return unsafe { (*state).enqueue(frame, self.capacity, self.max_frame_bytes) }
-    }
-
     pub fn write_record(self, layout: dyn LogLayout, mut record: LogRecord) -> Result[void, LogErr] {
         let slot = self.try_reserve() catch error { return Err(LogErr.Sink(error)) }
         defer slot.release()
@@ -360,28 +356,74 @@ impl QueuedStreamSink {
     pub fn try_reserve(self) -> Result[ReservedStreamSlot, LogSinkErr] {
         if !self.gate.try_lock() { return Err(LogSinkErr.QueueFull) }
         let state = self.state()
-        if unsafe { (*state).count == self.capacity } {
-            self.gate.unlock()
-            return Err(LogSinkErr.QueueFull)
+        let admitted = unsafe { (*state).reserve(self.capacity) }
+        self.gate.unlock()
+        if !admitted { return Err(LogSinkErr.QueueFull) }
+
+        // Copies of the temporary layout sink share one unpublished frame.
+        let address = __alloc_state(sizeof[PendingFrame]())
+        if address == 0 {
+            self.cancel_reservation()
+            return Err(LogSinkErr.OutOfMemory)
         }
-        return Ok(ReservedStreamSlot { queue: self })
+        let slot = ReservedStreamSlot { queue: self, address: address }
+        let pending = slot.pending()
+        unsafe { *pending = PendingFrame { frame: None, finished: false } }
+        return Ok(slot)
+    }
+
+    fn cancel_reservation(self) {
+        self.gate.lock()
+        let state = self.state()
+        unsafe { (*state).unreserve() }
+        self.gate.unlock()
     }
 }
 
-// The producer holds the gate until the layout returns. Never reacquire it
-// from write, and never keep the temporary sink beyond that call.
+struct PendingFrame {
+    frame: Option[Bytes],
+    finished: bool,
+}
+
+// Borrowed by the layout only. Publish after it returns successfully.
 @internal
-pub struct ReservedStreamSlot { queue: QueuedStreamSink }
+pub struct ReservedStreamSlot { queue: QueuedStreamSink, address: i64 }
 
 impl ReservedStreamSlot {
-    pub fn release(move self) { self.queue.gate.unlock() }
+    fn pending(self) -> *mut PendingFrame {
+        return unsafe { ptr.from_addr[*mut PendingFrame](builtin.lossy_to[usize](self.address)) }
+    }
+
+    pub fn release(move self) {
+        let pending = self.pending()
+        let PendingFrame { frame: move frame, finished: finished } = unsafe { *pending }
+        if !finished { self.queue.cancel_reservation() }
+        if let Some(move bytes) = frame { bytes.destroy() }
+        __free_state(self.address)
+    }
+
+    fn commit(self) -> Result[void, LogSinkErr] {
+        let pending = self.pending()
+        let frame = unsafe { (*pending).frame }
+        let Some(move owned) = frame else { return Ok(void) }
+        self.queue.gate.lock()
+        defer self.queue.gate.unlock()
+        let state = self.queue.state()
+        unsafe {
+            (*state).unreserve()
+            *pending = PendingFrame { frame: None, finished: true }
+        }
+        return unsafe { (*state).enqueue(move owned, self.queue.capacity) }
+    }
 
     pub fn write_record(self, layout: dyn LogLayout, mut record: LogRecord) -> Result[void, LogErr] {
         let previous = record.max_frame_bytes
         record.max_frame_bytes = self.queue.max_frame_bytes
         let result = layout.write_record(mut record, self)
         record.max_frame_bytes = previous
-        return result
+        result catch error { return Err(error) }
+        self.commit() catch error { return Err(LogErr.Sink(error)) }
+        return Ok(void)
     }
 }
 
@@ -389,7 +431,18 @@ impl LogSink for ReservedStreamSlot {
     fn delivery(self) -> LogDelivery { return LogDelivery.Direct }
 
     fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
-        return self.queue.enqueue(frame.as_slice())
+        let pending = self.pending()
+        if unsafe { (*pending).finished || (*pending).frame.is_some() } {
+            return Err(LogSinkErr.QueueFull)
+        }
+        if frame.len() > self.queue.max_frame_bytes { return Err(LogSinkErr.FrameTooLarge) }
+        let mut owned = Bytes.try_with_capacity(frame.len()) catch { return Err(LogSinkErr.OutOfMemory) }
+        owned.append(frame.as_slice()) catch {
+            owned.destroy()
+            return Err(LogSinkErr.OutOfMemory)
+        }
+        unsafe { *pending = PendingFrame { frame: Some(move owned), finished: false } }
+        return Ok(void)
     }
 }
 
@@ -399,7 +452,8 @@ impl LogSink for QueuedStreamSink {
     pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
         let slot = try self.try_reserve()
         defer slot.release()
-        return self.enqueue(frame.as_slice())
+        try slot.write(frame as Bytes)
+        return slot.commit()
     }
 }
 
