@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length);
+
 typedef enum {
     KEEL_IO_OK = 0,
     KEEL_IO_EOF = 1,
@@ -23,6 +25,7 @@ typedef enum {
     KEEL_IO_INVALID_PATH = 8,
     KEEL_IO_WOULD_BLOCK = 9,
     KEEL_IO_OTHER = 10,
+    KEEL_IO_INVALID_DATA = 15, /* 11-14 are filesystem stream statuses. */
 } keel_io_err_t;
 
 typedef struct keel_iobuf keel_iobuf_t;

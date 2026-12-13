@@ -139,7 +139,7 @@ class TestKov700SourceMapDtsExplain(unittest.TestCase):
         # Verify Node `--enable-source-maps` stack trace AND real Chromium stack frame VLQ lookup on minified JS!
         with tempfile.TemporaryDirectory(prefix="kova-c6-smap-", ignore_cleanup_errors=True) as tmp:
             tdir = pathlib.Path(tmp)
-            shutil.copyfile(ROOT / "std/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
+            shutil.copyfile(ROOT / "runtime/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
             (tdir / "checkout.min.mjs").write_text(wt_a["esm"], encoding="utf-8")
 
             node_proc = subprocess.run(

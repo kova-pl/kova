@@ -320,8 +320,8 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
             r"builtin\.(?:truncate|lossy_to)\[(?:u8|u16|u32|u64)\]\(\s*\d+\s*\)"
         )
         for rel in [
-            "std/csv/csv.kova",
-            "std/dotenv/dotenv.kova",
+            "x/csv/csv.kova",
+            "x/dotenv/dotenv.kova",
             "std/json/project.kova",
             "std/text/lexer.kova",
             "x/toml/toml.kova",

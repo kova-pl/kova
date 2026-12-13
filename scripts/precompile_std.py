@@ -69,7 +69,7 @@ def package_entries(root, requested):
     manifest = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     batteries = {
         name: row for name, row in manifest["packages"].items()
-        if name.startswith("std.") and row["tier"] != "core"
+        if name.startswith("std.") and row["tier"] not in ("TIER1_FREEZE", "INTERNAL_ONLY")
     }
     sources, modules = scan_std(root, batteries)
     modules = {name: source for name, source in modules.items() if signatures_in_module(source, sources, modules)}

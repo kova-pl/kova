@@ -782,7 +782,7 @@ def check_manifest_cli(compiler, work):
 
 
 def check_evidence_cli(compiler, work):
-    write(work / "test-evidence.kova", """import std.os.{env_get}
+    write(work / "test-evidence.kova", """import std.process.{env_get}
 
 extern "C" fn keel_write_file(path: String, content: String) -> i64
 

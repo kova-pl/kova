@@ -92,7 +92,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         byte_ch = (ROOT / "std/sync/byte_channel.kova").read_text()
         permit_pool = (ROOT / "std/sync/permit_pool.kova").read_text()
         foreign_lease = (ROOT / "std/sys/foreign_lease.kova").read_text()
-        progress = (ROOT / "std/diag/progress.kova").read_text()
+        progress = (ROOT / "std/obs/progress.kova").read_text()
         narrow_cap = (ROOT / "std/obs/narrow_cap.kova").read_text()
 
         self.assertIn("pub struct ByteBoundedChannel[T]", byte_ch)

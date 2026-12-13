@@ -38,7 +38,7 @@ STATEFUL_COMPUTE_WASM = bytes([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0
 
 class TestKov716BudgetedPrefetch(unittest.TestCase):
     def test_demand_promotion_survives_route_abort_and_releases_prefetch_slot(self) -> None:
-        scheduler = REPO_ROOT / "std/wasm/loader/kova-prefetch-scheduler.mjs"
+        scheduler = REPO_ROOT / "runtime/wasm/loader/kova-prefetch-scheduler.mjs"
         result = subprocess.run(
             ["node", "--input-type=module", "-e", r"""
 import assert from "node:assert/strict";
@@ -242,7 +242,7 @@ import path from "node:path";
 import {{
   createDependencyAwarePrefetchRuntime,
   resetSharedCompiledCacheForTests
-}} from "./std/wasm/loader/kova-prefetch-scheduler.mjs";
+}} from "./runtime/wasm/loader/kova-prefetch-scheduler.mjs";
 
 const artDir = {json.dumps(str(art))};
 const manifestV1 = JSON.parse(fs.readFileSync(path.join(artDir, "manifest.v1.json"), "utf8"));
@@ -533,12 +533,12 @@ console.log(JSON.stringify({{
                 # Bundle ESM files as base64 map -> materialized as real Blob ESM URLs inside Chromium
                 esm_files_b64 = {}
                 for rel_mod in [
-                    "std/web/esm_runtime.mjs",
-                    "std/wasm/loader/keel-wasm-host.mjs",
-                    "std/wasm/loader/keel-loader.mjs",
-                    "std/wasm/loader/kova-wasm-abi-bridge.mjs",
-                    "std/wasm/loader/kova-hybrid-loader.mjs",
-                    "std/wasm/loader/kova-prefetch-scheduler.mjs",
+                    "runtime/web/esm_runtime.mjs",
+                    "runtime/wasm/loader/keel-wasm-host.mjs",
+                    "runtime/wasm/loader/keel-loader.mjs",
+                    "runtime/wasm/loader/kova-wasm-abi-bridge.mjs",
+                    "runtime/wasm/loader/kova-hybrid-loader.mjs",
+                    "runtime/wasm/loader/kova-prefetch-scheduler.mjs",
                 ]:
                     raw_src = (art / rel_mod).read_text(encoding="utf-8")
                     esm_files_b64[rel_mod] = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
@@ -578,7 +578,7 @@ console.log(JSON.stringify({{
                         return url;
                       }}
 
-                      const {{ createDependencyAwarePrefetchRuntime }} = await import(toBlobEsm("std/wasm/loader/kova-prefetch-scheduler.mjs"));
+                      const {{ createDependencyAwarePrefetchRuntime }} = await import(toBlobEsm("runtime/wasm/loader/kova-prefetch-scheduler.mjs"));
                       const rt = createDependencyAwarePrefetchRuntime(manifest, {{
                         instanceId: "chromium",
                         budget: {{ maxConcurrentLoads: 4, maxPrefetchConcurrency: 2, maxPrefetchGzipBytes: 4096 }},

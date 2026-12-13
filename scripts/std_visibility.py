@@ -6,7 +6,7 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())["packages"]
 INTERNAL_ONLY = sorted(name for name, row in PACKAGES.items()
-                       if row.get("visibility") == "internal")
+                       if row["tier"] == "INTERNAL_ONLY")
 PRIVATE_STD = re.compile(r"\b(?:" + "|".join(map(re.escape, INTERNAL_ONLY)) + r")\b")
 
 

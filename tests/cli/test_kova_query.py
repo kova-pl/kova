@@ -44,8 +44,11 @@ class QueryIndexTests(unittest.TestCase):
         install_loops = re.findall(r"for directory in ([^;]+); do", (scripts / "install.sh").read_text())
         self.assertEqual(len(install_loops), 2, install_loops)
         for directories in install_loops:
+            self.assertIn("runtime", directories.split())
             self.assertIn("index", directories.split())
-        self.assertIn("'core', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
+        self.assertIn("'.mjs'", (scripts / "package_release.ps1").read_text())
+        self.assertIn("-name '*.mjs'", (scripts / "package_release.sh").read_text())
+        self.assertIn("'runtime', 'core', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
 
     def test_surface_filter_handles_attributes_ffi_and_private_owners(self):
         source = """
@@ -78,7 +81,7 @@ impl Visible {
             root = Path(temp)
             (root / "contracts").mkdir()
             (root / "contracts/std_core_manifest.json").write_text(
-                json.dumps({"packages": {"std.sample": {"tier": "core"}}}), encoding="utf-8"
+                json.dumps({"packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
             )
             (root / "std/sample").mkdir(parents=True)
             (root / "std/sample/sample.kova").write_text(source, encoding="utf-8")
@@ -228,7 +231,7 @@ class KovaQueryTests(unittest.TestCase):
             "thread": "std.task.TaskMgr", "mutex": "std.sync.Mutex", "select": "std.sync.Channel",
             "Arc": "std.mem.SharedBuffer", "anyhow": "std.err.AnyError",
             "HashMap": "std.collections.HashMap", "Vec": "std.collections.Vec",
-            "Regex": "std.text.Regex", "Json": "std.json.JsonBuilder", "Http": "std.http.HttpClient",
+            "Regex": "std.regex.Regex", "Json": "std.json.JsonBuilder", "Http": "std.http.HttpClient",
             "TcpListener": "std.net.TcpListener", "File": "std.fs.File", "Channel": "std.sync.Channel",
         }
         for query, symbol in aliases.items():
@@ -244,11 +247,11 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn("select {", self.query_json("select")["results"][0]["card"]["example"])
 
     def test_stability_across_facades_and_expansion(self):
-        for symbol in ("std.http.HttpClient", "std.mem.ArenaIsland", "std.io.Reactor"):
+        for symbol in ("std.http.HttpClient", "std.mem.ArenaIsland", "std.io.Reactor", "std.obs.ProgressIncident"):
             with self.subTest(symbol=symbol):
                 row, = self.query_json(symbol, "--full")["results"]
                 self.assertEqual(row["stability"], "experimental")
-        for symbol in ("std.io.Reader", "std.collections.Vec"):
+        for symbol in ("std.io.Reader", "std.collections.Vec", "std.bytes.bitpack.BitpackReader", "std.regex.Regex"):
             row, = self.query_json(symbol, "--full")["results"]
             self.assertEqual(row["stability"], "stable")
 
@@ -283,7 +286,7 @@ class KovaQueryTests(unittest.TestCase):
         for name in ("std.collections.Vec.push", "std.collections.vec.Vec.push"):
             row, = self.query_json(name)["results"]
             self.assertEqual(row["symbol"], "std.collections.Vec.push")
-            self.assertEqual(row["signature"], "push(self, value: T) -> void")
+            self.assertEqual(row["signature"], "push(mut self, move value: T) -> void")
         l0 = self.query_json("offload")
         l1 = self.query_json("offload", "--layer=all")
         self.assertEqual(l0, self.query_json("offload", "--layer=l0"))
@@ -311,7 +314,7 @@ class KovaQueryTests(unittest.TestCase):
                 method, = self.query_json(owner + ".hash")["results"]
                 self.assertEqual((method["owner"], method["kind"], method["trait"]), (owner, "method", "HashKey"))
                 self.assertEqual(method["signature"], "hash(self) -> i64")
-        self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {None, "Reader"})
+        self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {"Reader"})
 
     def test_compact_expanded_and_exact_members(self):
         vec, = self.query_json("Vec")["results"]
@@ -365,7 +368,7 @@ class KovaQueryTests(unittest.TestCase):
 
     def test_merged_and_summary_layers(self):
         for key, expected in (("json", "std.json.JsonCursor"), ("http", "std.http.HttpResponse"),
-                              ("regex", "std.regex.RxRegex")):
+                              ("regex", "std.regex.Regex")):
             with self.subTest(key=key):
                 answer = self.query_json(key, "--layer=all")
                 symbols = [row["symbol"] for row in answer["results"]]
@@ -389,7 +392,8 @@ class KovaQueryTests(unittest.TestCase):
             single = self.query_json(answer["query"])
             self.assertEqual(single, {**{k: batch[k] for k in batch if k != "queries"}, **answer})
         self.assertEqual(self.query_json("--batch", "Vec")["queries"], batch["queries"][:1])
-        for key in ("x.toml", "x.yaml", "x.config"):
+        packages = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())["packages"]
+        for key in sorted(name for name in packages if name.startswith("x.")):
             results = self.query_json("--module", key)["results"]
             self.assertTrue(results)
             self.assertTrue(all(row["scope"] == "x" and row["stability"] == "x" and row["file"].startswith("x/") for row in results))
@@ -528,7 +532,7 @@ import runtime_abi
 fn reject_write(_text: String) -> bool {{ return false }}
 
 fn main() -> i64 {{
-    let argv = Vec[String].new()
+    let mut argv = Vec[String].new()
     defer argv.destroy()
     argv.push("kova")
     argv.push("query")

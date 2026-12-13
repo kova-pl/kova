@@ -35,7 +35,7 @@ ALIASES = {
     "anyhow": "std.err.AnyError",
     "hashmap": "std.collections.HashMap",
     "vec": "std.collections.Vec",
-    "regex": "std.text.Regex",
+    "regex": "std.regex.Regex",
     "json": "std.json.JsonBuilder",
     "http": "std.http.HttpClient",
     "tcplistener": "std.net.TcpListener",
@@ -59,7 +59,7 @@ EXAMPLES = {
     "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
     "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
     "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
-    "std.text.Regex": 'let re = Regex.compile("a+") catch { return }',
+    "std.regex.Regex": 'let re = Regex.compile("a+") catch { return }; defer re.destroy()',
     "std.json.JsonBuilder": 'let mut json = JsonBuilder.new(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
@@ -283,7 +283,7 @@ def scan_std(root, experimental_modules=None):
         declared = PACKAGE_LINE.search(masked)
         if not declared or not public_text(declared[1]):
             continue
-        if EXPERIMENTAL_PACKAGE.search(masked):
+        if policy["packages"][package]["tier"] == "STD_EXPERIMENTAL" or EXPERIMENTAL_PACKAGE.search(masked):
             experimental_packages.add(declared[1])
         exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)
@@ -349,12 +349,12 @@ BUILTINS = set("String bool i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64".s
 PRIORITY = [
     "std.collections.Vec", "std.collections.HashMap", "std.collections.HashSet", "std.collections.Deque",
     "std.json.JsonBuilder", "std.json.JsonCursor", "std.http.HttpClient", "std.http.HttpResponse",
-    "std.regex.RxRegex",
+    "std.regex.Regex",
 ]
 HINTS = {
     "string": "std.text", "option": "std.collections.Vec.get", "result": "std.err.AnyError",
     "box": "std.collections.cmap.swap_box.SwapBox", "rwlock": "std.sync.rwlock.RwLock", "duration": "std.time.Duration",
-    "path": "std.path.components.PathBuf", "command": "std.os.Command", "vec.lenght": "Vec.len",
+    "path": "std.path.components.PathBuf", "command": "std.process.Cmd", "vec.lenght": "Vec.len",
 }
 
 
@@ -432,7 +432,7 @@ def build_rows(root):
     implementations = defaultdict(list)
     suggestions = defaultdict(set)
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
-    core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
+    core = {name for name, package in policy["packages"].items() if package["tier"] == "TIER1_FREEZE"}
     experimental_modules = set()
     modules = public_modules(root, experimental_modules)
     declarations = {}

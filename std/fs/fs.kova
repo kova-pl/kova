@@ -15,8 +15,6 @@ extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_temp_dir(fs: i64) -> String
 @cfg(target_family: "native")
-extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
-@cfg(target_family: "native")
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes_handle: i64) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
@@ -73,6 +71,7 @@ fn fs_error(status: i64) -> FsErr {
         12 => FsErr.AlreadyExists,
         13 => FsErr.NotAFile,
         14 => FsErr.NotADirectory,
+        15 => FsErr.InvalidData,
         _ => FsErr.Other,
     }
 }
@@ -104,6 +103,7 @@ impl OsFs {
     }
 
     pub fn open(root: String) -> Result[OsFs, FsErr] {
+        if has_nul(root) { return Err(FsErr.InvalidPath) }
         let handle = unsafe { keel_fs_os_open(root) }
         if handle == 0 {
             return Err(fs_error(unsafe { keel_fs_os_last_err() }))
@@ -112,6 +112,7 @@ impl OsFs {
     }
 
     pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         return fs_result(unsafe { keel_fs_os_mkdir_all(self.handle.raw(), path) })
     }
 
@@ -130,7 +131,16 @@ impl OsFs {
     }
 
     pub fn write_atomic(self, path: String, content: String) -> Result[void, FsErr] {
-        return fs_result(unsafe { keel_fs_os_write_atomic(self.handle.raw(), path, content) })
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        return self.write_slice(path, content.as_bytes())
+    }
+
+    fn write_slice(self, path: String, data: []u8) -> Result[void, FsErr] {
+        // The native writer requires a non-null handle even for empty files.
+        let mut bytes = Bytes.try_with_capacity(if data.len() == 0 { 1 } else { data.len() }) catch { return Err(FsErr.LimitExceeded) }
+        defer bytes.destroy()
+        bytes.append_bytes(data) catch { return Err(FsErr.LimitExceeded) }
+        return self.write_bytes_atomic(path, mut bytes)
     }
 
     pub fn write_all(self, path: String, content: String) -> Result[void, FsErr] {
@@ -139,10 +149,12 @@ impl OsFs {
 
     // Preserves every byte, including embedded NUL bytes.
     pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, data.runtime_handle()) })
     }
 
     pub fn read_to_string(self, path: String, max_bytes: i64) -> Result[String, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         let content = unsafe { keel_fs_os_read_string(self.handle.raw(), path, max_bytes) }
         let status = unsafe { keel_fs_os_last_err() }
         if status != 0 {
@@ -153,6 +165,7 @@ impl OsFs {
 
     // The caller owns the returned buffer. A file over max_bytes is an error.
     pub fn read_bytes(self, rel_path: String, max_bytes: i64) -> Result[Bytes, FsErr] {
+        if has_nul(rel_path) { return Err(FsErr.InvalidPath) }
         if max_bytes < 0 { return Err(FsErr.LimitExceeded) }
         let path_len = builtin.lossy_to[usize](rel_path.len())
         let count_buffer = Bytes.try_with_capacity(sizeof(max_bytes)) catch { return Err(FsErr.Other) }
@@ -196,6 +209,7 @@ impl OsFs {
     }
 
     pub fn remove(self, path: String) -> Result[void, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         return fs_result(unsafe { keel_fs_os_remove(self.handle.raw(), path) })
     }
 
@@ -215,13 +229,14 @@ impl OsFs {
     }
 
     pub fn copy(self, src_path: String, dst_path: String, max_bytes: i64) -> Result[void, FsErr] {
+        if has_nul(dst_path) { return Err(FsErr.InvalidPath) }
         let mut data = try self.read_bytes(src_path, max_bytes)
         defer data.destroy()
         return self.write_bytes_atomic(dst_path, mut data)
     }
 
     fn valid_relative(self, path: String) -> bool {
-        if path == "" {
+        if has_nul(path) || path == "" {
             return false
         }
         if unsafe { keel_str_byte_at(path, 0) } == 47 {
@@ -268,6 +283,7 @@ impl File {
     // Opens a relative path. A read-only "." opens the capability root.
     // Rooted streams reject symlinks in every path component.
     pub fn open(fs: OsFs, path: String, options: OpenOptions) -> Result[File, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         if !options.is_valid() || options.follow_symlinks {
             return Err(FsErr.InvalidOptions)
         }
@@ -685,4 +701,44 @@ impl ScopedTempFile {
         fs.remove(self.directory) catch {}
         fs.destroy()
     }
+}
+
+// Check the entire string while its byte length is still available.
+fn has_nul(path: String) -> bool {
+    let bytes = path.as_bytes()
+    let mut i = 0
+    while i < bytes.len() {
+        if bytes[i] == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Open the containing directory so both absolute and relative names work.
+fn file_target(path: String) -> Result[(OsFs, String), FsErr] {
+    if has_nul(path) || path == "" { return Err(FsErr.InvalidPath) }
+    let bytes = path.as_bytes()
+    let mut split = bytes.len()
+    while split > 0 && bytes[split - 1] != 47 && bytes[split - 1] != 92 { split -= 1 }
+    if split == bytes.len() { return Err(FsErr.InvalidPath) }
+    let root = if split == 0 { "." } else { byte_slice_raw(path, 0, split) }
+    let fs = try OsFs.open(root)
+    return Ok((fs, byte_slice_raw(path, split, path.len())))
+}
+
+/// Read a text file. Use OsFs.read_to_string when a smaller bound is required.
+pub fn read_to_string(path: String) -> Result[String, FsErr] {
+    let (fs, name) = try file_target(path)
+    defer fs.destroy()
+    return fs.read_to_string(name, 9223372036854775807)
+}
+
+pub fn write_bytes(path: String, data: []u8) -> Result[void, FsErr] {
+    let (fs, name) = try file_target(path)
+    defer fs.destroy()
+    return fs.write_slice(name, data)
+}
+
+pub fn write_string(path: String, text: String) -> Result[void, FsErr] {
+    return write_bytes(path, text.as_bytes())
 }

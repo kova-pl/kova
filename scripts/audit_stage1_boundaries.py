@@ -486,7 +486,10 @@ def resolves_to_stage1(source, name, root):
 
 def layering_violations(root):
     violations = []
+    manifest = root / "contracts/std_core_manifest.json"
+    packages = json.loads(manifest.read_text())["packages"] if manifest.exists() else {}
     source_layers = (
+        ("x", root / "x"),
         ("core", root / "core"),
         ("std", root / "std"),
         ("rt", root / "runtime"),
@@ -496,7 +499,12 @@ def layering_violations(root):
         for path in keel_files(base):
             for name, line in import_records(path):
                 reason = None
-                if layer == "std" and in_namespace(name, "rt"):
+                package = ".".join(name.split(".")[:2])
+                if packages and package.startswith(("std.", "x.")) and package not in packages:
+                    reason = "unclassified package"
+                elif layer == "std" and in_namespace(name, "x"):
+                    reason = "standard library imports extension"
+                elif layer == "std" and in_namespace(name, "rt"):
                     reason = "imports rt namespace"
                 elif layer == "core" and not in_namespace(name, "core"):
                     reason = "shared core imports outside core namespace"

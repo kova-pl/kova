@@ -1,5 +1,6 @@
 """Run with KOVA_BIN set to the Stage-1 compiler."""
 
+import json
 import os
 from pathlib import Path
 
@@ -23,14 +24,25 @@ def sdk(kova, monkeypatch):
 
 
 @pytest.mark.parametrize("module", [
-    "std.internal.task.{is_canceled}", "std.contracts.math", "std.sys", "std.sys.workspace", "core.obs",
-    "core.atomic", "core.obs.task_context",
+    "std.internal", "std.contracts", "std.internal.task.{is_canceled}", "std.contracts.math",
+    "std.sys", "std.sys.workspace", "core.obs", "core.atomic", "core.obs.task_context",
 ])
 def test_reserved_import(kova, module):
     source = kova.source("consumer.kova", f"package std.task\nimport {module}\nfn main() -> i64 {{ return 0 }}\n")
     [diagnostic] = kova.diagnostics(source)
     assert diagnostic["code"] == "E0925"
     assert "cannot import internal module" in diagnostic["message"]
+
+
+def test_bundled_experimental_and_stable_imports(kova):
+    source = kova.source("consumer.kova", """import std.alloc.{AllocErr}
+import std.bytes.bitpack.{BitpackReader}
+fn main() -> i64 { return 0 }
+""")
+    result = kova.run("check", "--format=json", source)
+    [warning] = json.loads(result.stdout)["diagnostics"]
+    assert warning["code"] == "W0113"
+    assert "std.alloc" in warning["message"]
 
 
 def test_std_dir_override_does_not_trust_entry(kova, monkeypatch):

@@ -305,7 +305,7 @@ class TestKov719RouteBudgetTreeshake(unittest.TestCase):
 
         # 5. Real Headless Chromium 156 execution: run post-shake production bundle (`0 B` initial diag overhead)
         #    and attach `diag_runtime_sidecar.mjs` on demand!
-        sidecar_src = (REPO_ROOT / "std" / "web" / "diag_runtime_sidecar.mjs").read_text(encoding="utf-8")
+        sidecar_src = (REPO_ROOT / "runtime" / "web" / "diag_runtime_sidecar.mjs").read_text(encoding="utf-8")
         sidecar_b64 = base64.b64encode(sidecar_src.encode("utf-8")).decode("ascii")
         shaken_b64 = base64.b64encode(emitted_js.encode("utf-8")).decode("ascii")
 

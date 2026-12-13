@@ -37,7 +37,7 @@
 
 ### 3.2 标准库导入矩阵
 
-- **`SupportedIdentical`**：`std.collections`、`std.text`、`std.unicode`、`std.url`、`std.validate`、`std.uuid`、`std.hash`
+- **`SupportedIdentical`**：`std.collections`、`std.text`、`std.unicode`、`std.url`、`x.validate`、`std.uuid`、`std.hash`
 - **`AdapterRequired`**：`std.time.monotonic`、`std.rand.seeded`、`std.web.host`（SSG 构建期必须注入确定性种子/固定时钟或显式退出 SSG）
 - **`RejectedCompileTime`（`KWEB0004` / `KWEB0007`）**：`std.os`、`std.fs`、`std.process`、`std.net.tcp`、`std.net.udp`、无界同步阻塞 I/O
 

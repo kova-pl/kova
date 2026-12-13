@@ -427,6 +427,20 @@ jobs:
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset linux-x64-release
 
+      - &std-units
+        name: Run blocking std_units
+        if: inputs.warm_only != true
+        shell: bash
+        env:
+          KEEL_CGU_JOBS: '3'
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then ulimit -s 65520; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/run_std_units.py "$BUILD_DIR/kova.exe"
+          else
+            python3 scripts/run_std_units.py "$BUILD_DIR/kova"
+          fi
+
       - &test-stage1-exe-abi
         name: Test LLVM bridge ABI
         shell: bash
@@ -733,6 +747,7 @@ jobs:
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset macos-arm64-release
 
+      - *std-units
       - *test-stage1-exe-abi
       - *stage-stage1-exe
       - *save-stage1-exe
@@ -920,6 +935,7 @@ jobs:
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
 
+      - *std-units
       - *test-stage1-exe-abi
       - *stage-stage1-exe
       - *save-stage1-exe
@@ -1264,3 +1280,21 @@ jobs:
             build=${{ needs.windows-x64-build.result }}
             tests=${{ needs.windows-x64-tests.result }}
         run: *check-platform-results
+
+  std_units:
+    needs: [ci-escalation, linux-x64-build, macos-arm64-build, windows-x64-build]
+    if: always() && inputs.warm_only != true && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the native std_units gates selected for this change
+        shell: bash
+        run: |
+          test '${{ needs.ci-escalation.result }}' = success
+          if [[ '${{ needs.ci-escalation.outputs.run_linux }}' == true ]]; then
+            test '${{ needs.linux-x64-build.result }}' = success
+          fi
+          if [[ '${{ needs.ci-escalation.outputs.lane }}' == full ]]; then
+            test '${{ needs.macos-arm64-build.result }}' = success
+            test '${{ needs.windows-x64-build.result }}' = success
+          fi

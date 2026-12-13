@@ -6,7 +6,7 @@ import {join} from "node:path"
 import test from "node:test"
 import {fileURLToPath} from "node:url"
 
-import {createTraceRecorder} from "../../std/wasm/loader/keel-trace-recorder.mjs"
+import {createTraceRecorder} from "../../runtime/wasm/loader/keel-trace-recorder.mjs"
 
 const root = fileURLToPath(new URL("../../", import.meta.url))
 const noCaller = 0xffffffff

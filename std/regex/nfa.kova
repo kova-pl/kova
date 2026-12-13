@@ -25,20 +25,20 @@ struct RxCompiler {
     pattern: String,
     base: i64,
     length: i64,
-    cursor: Vec[i64],
+    cursor: i64,
     code: Vec[i64],
 }
 
 impl RxCompiler {
     fn pos(self) -> i64 {
-        return self.cursor.get(0) ?? 0
+        return self.cursor
     }
 
-    fn set_pos(self, value: i64) -> void {
-        let _ = self.cursor.set(0, value)
+    fn set_pos(mut self, value: i64) -> void {
+        self.cursor = value
     }
 
-    fn advance(self, count: i64) -> void {
+    fn advance(mut self, count: i64) -> void {
         self.set_pos(self.pos() + count)
     }
 
@@ -51,10 +51,10 @@ impl RxCompiler {
     }
 
     fn byte(self, index: i64) -> i64 {
-        return text_byte(self.base, self.length, index)
+        return regex_text_byte(self.base, self.length, index)
     }
 
-    fn emit(self, op: i64, a: i64, b: i64) -> i64 {
+    fn emit(mut self, op: i64, a: i64, b: i64) -> i64 {
         let index = self.count()
         self.code.push(op)
         self.code.push(a)
@@ -62,37 +62,37 @@ impl RxCompiler {
         return index
     }
 
-    fn single(self, op: i64, operand: i64, repeatable: bool) -> RxFragment {
+    fn single(mut self, op: i64, operand: i64, repeatable: bool) -> RxFragment {
         let entry = self.emit(op, operand, 0)
         let edge = entry * 3 + 2
         return RxFragment { entry: entry, first: edge, repeatable: repeatable }
     }
 
-    fn patch(self, fragment: RxFragment, target: i64) -> void {
+    fn patch(mut self, fragment: RxFragment, target: i64) -> void {
         let mut edge = fragment.first
         while edge != 0 {
-            let next_edge = self.code.get(edge) ?? 0
-            let _ = self.code.set(edge, target)
+            let next_edge = self.code[edge]
+            self.code[edge] = target + 0
             edge = next_edge
         }
     }
 
-    fn append_pending(self, first: i64, second: i64) -> void {
+    fn append_pending(mut self, first: i64, second: i64) -> void {
         if first == 0 || second == 0 {
             return
         }
         let mut edge = first
         while true {
-            let next_edge = self.code.get(edge) ?? 0
+            let next_edge = self.code[edge]
             if next_edge == 0 {
                 break
             }
             edge = next_edge
         }
-        let _ = self.code.set(edge, second)
+        self.code[edge] = second
     }
 
-    fn read_code(self) -> Result[i64, RegexErr] {
+    fn read_code(mut self) -> Result[i64, RegexErr] {
         if self.peek() != 92 {
             let scalar = rx_decode_scalar(self.base, self.length, self.pos())
             self.advance(scalar.width)
@@ -133,7 +133,7 @@ impl RxCompiler {
         }
     }
 
-    fn read_class(self) -> Result[RxFragment, RegexErr] {
+    fn read_class(mut self) -> Result[RxFragment, RegexErr] {
         self.advance(1)
         let negated = self.peek() == 94
         if negated {
@@ -159,7 +159,7 @@ impl RxCompiler {
         return Ok(self.single(if negated { op_not_class() } else { op_class() }, first, true))
     }
 
-    fn atom(self, depth: i64) -> Result[RxFragment, RegexErr] {
+    fn atom(mut self, depth: i64) -> Result[RxFragment, RegexErr] {
         let token = self.peek()
         if token == 40 {
             if depth >= max_group_depth() {
@@ -197,7 +197,7 @@ impl RxCompiler {
         return Ok(self.single(op_literal(), code, true))
     }
 
-    fn read_number(self) -> Result[i64, RegexErr] {
+    fn read_number(mut self) -> Result[i64, RegexErr] {
         let start = self.pos()
         let mut value = 0
         while rx_is_digit(self.peek()) {
@@ -213,7 +213,7 @@ impl RxCompiler {
         return Ok(value)
     }
 
-    fn read_bounds(self) -> Result[RxBounds, RegexErr] {
+    fn read_bounds(mut self) -> Result[RxBounds, RegexErr] {
         self.advance(1)
         let minimum = try self.read_number()
         if self.peek() == 125 {
@@ -236,11 +236,11 @@ impl RxCompiler {
         return Ok(RxBounds { minimum: minimum, maximum: maximum, unbounded: false })
     }
 
-    fn empty_fragment(self) -> RxFragment {
+    fn empty_fragment(mut self) -> RxFragment {
         return self.single(op_jump(), 0, true)
     }
 
-    fn copy_atom(self, source_start: i64, resume: i64, depth: i64) -> Result[RxFragment, RegexErr] {
+    fn copy_atom(mut self, source_start: i64, resume: i64, depth: i64) -> Result[RxFragment, RegexErr] {
         self.set_pos(source_start)
         let copy = try self.atom(depth)
         self.set_pos(resume)
@@ -250,7 +250,7 @@ impl RxCompiler {
         return Ok(copy)
     }
 
-    fn build_repeat(self, atom: RxFragment, source_start: i64, resume: i64, depth: i64,
+    fn build_repeat(mut self, atom: RxFragment, source_start: i64, resume: i64, depth: i64,
         minimum: i64, maximum: i64, unbounded: bool) -> Result[RxFragment, RegexErr] {
         let copies = if unbounded { minimum + 1 } else { maximum }
         if copies > max_repeat_count() {
@@ -295,7 +295,7 @@ impl RxCompiler {
             let copy = try self.copy_atom(source_start, resume, depth)
             let fork = self.emit(op_split(), copy.entry, 0)
             let exit = fork * 3 + 2
-            let _ = self.code.set(exit, copy.first)
+            self.code[exit] = copy.first
             if has_result {
                 self.patch(result, fork)
                 result = RxFragment {
@@ -312,7 +312,7 @@ impl RxCompiler {
         return Ok(result)
     }
 
-    fn repeated(self, depth: i64) -> Result[RxFragment, RegexErr] {
+    fn repeated(mut self, depth: i64) -> Result[RxFragment, RegexErr] {
         let source_start = self.pos()
         let atom = try self.atom(depth)
         let token = self.peek()
@@ -345,7 +345,7 @@ impl RxCompiler {
         return self.build_repeat(atom, source_start, self.pos(), depth, minimum, maximum, unbounded)
     }
 
-    fn sequence(self, depth: i64) -> Result[RxFragment, RegexErr] {
+    fn sequence(mut self, depth: i64) -> Result[RxFragment, RegexErr] {
         if self.peek() < 0 || self.peek() == 41 || self.peek() == 124 {
             return Ok(self.empty_fragment())
         }
@@ -360,7 +360,7 @@ impl RxCompiler {
         return Ok(sequence)
     }
 
-    fn alternation(self, depth: i64) -> Result[RxFragment, RegexErr] {
+    fn alternation(mut self, depth: i64) -> Result[RxFragment, RegexErr] {
         let mut left = try self.sequence(depth)
         while self.peek() == 124 {
             self.advance(1)
@@ -391,14 +391,14 @@ impl RxStateSet {
     fn create(size: i64) -> RxStateSet {
         let states = Vec[i64].with_capacity(size + 4)
         let origins = Vec[i64].with_capacity(size + 4)
-        let seen = Vec[i64].with_capacity(size)
+        let mut seen = Vec[i64].with_capacity(size)
         let mut index = 0
         while index < size {
             seen.push(0)
             index += 1
         }
         return RxStateSet {
-            states: states, origins: origins, seen: seen,
+            states: move states, origins: move origins, seen: move seen,
             stack: Vec[i64].with_capacity(size * 2 + 8), size: size,
         }
     }
@@ -407,20 +407,20 @@ impl RxStateSet {
         return self.states.len()
     }
 
-    fn clear(self) -> void {
+    fn clear(mut self) -> void {
         self.states.clear()
         self.origins.clear()
     }
 
     fn state(self, index: i64) -> i64 {
-        return self.states.get(index) ?? 0
+        return self.states[index]
     }
 
     fn origin(self, index: i64) -> i64 {
-        return self.origins.get(index) ?? 0
+        return self.origins[index]
     }
 
-    fn add(mut self, program: Vec[i64], entry: i64, origin: i64, pos: i64, end: i64) -> void {
+    fn add(mut self, program: []i64, entry: i64, origin: i64, pos: i64, end: i64) -> void {
         self.stack.clear()
         self.stack.push(entry)
         let epoch = pos + 1
@@ -429,13 +429,13 @@ impl RxStateSet {
             if state < 0 || state >= self.size {
                 continue
             }
-            if (self.seen.get(state) ?? epoch) == epoch {
+            if (self.seen[state]) == epoch {
                 continue
             }
-            let _ = self.seen.set(state, epoch)
-            let Some(op) = program.get(state * 3) else { continue }
-            let a = program.get(state * 3 + 1) ?? 0
-            let target = program.get(state * 3 + 2) ?? 0
+            self.seen[state] = epoch + 0
+            let op = program[state * 3]
+            let a = program[state * 3 + 1]
+            let target = program[state * 3 + 2]
             if op == op_split() {
                 self.stack.push(target)
                 self.stack.push(a)
@@ -443,16 +443,13 @@ impl RxStateSet {
                 self.stack.push(target)
             } else if op != op_begin() && op != op_end() {
                 self.states.push(state)
-                self.origins.push(origin)
+                self.origins.push(origin + 0)
             }
         }
     }
 
-    fn destroy(self) -> void {
-        let states = self.states
-        let origins = self.origins
-        let seen = self.seen
-        let stack = self.stack
+    fn destroy(move self) -> void {
+        let RxStateSet { states: move states, origins: move origins, seen: move seen, stack: move stack, size: _ } = move self
         states.destroy()
         origins.destroy()
         seen.destroy()

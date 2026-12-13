@@ -42,8 +42,8 @@ class TestKov698JsWasmAbiBridge(unittest.TestCase):
         self.assertEqual(e3.exception.code, "KC4_0004")
 
     def test_bigint_nested_option_memory_grow_reentry_handles_and_revision_fence(self) -> None:
-        bridge_url = json.dumps((ROOT / "std/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
-        esm_url = json.dumps((ROOT / "std/web/esm_runtime.mjs").as_uri())
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        esm_url = json.dumps((ROOT / "runtime/web/esm_runtime.mjs").as_uri())
         js = f"""
 import {{
   RevisionFencedBridge,

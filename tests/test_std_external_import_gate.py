@@ -15,7 +15,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from std_visibility import PRIVATE_STD
+from std_visibility import PACKAGES, PRIVATE_STD, check_compiler_policy
 
 IMPORT_TIMEOUT_SECONDS = 180
 PACKAGE = re.compile(
@@ -100,6 +100,15 @@ def discover_packages(source_root):
     for reference, implementation in references.items():
         if implementation not in implementations:
             raise ValueError(f"std/{reference} has no discovered implementation at std/{implementation}")
+    if source_root == ROOT:
+        check_compiler_policy()
+        for name, row in PACKAGES.items():
+            if row["tier"] == "INTERNAL_ONLY":
+                packages.setdefault(name, {"reserved"})
+        discovered = {".".join(name.split(".")[:2]) for name in packages}
+        expected = {name for name in PACKAGES if name.startswith("std.")}
+        if discovered != expected:
+            raise ValueError(f"std import inventory differs from manifest: {sorted(discovered ^ expected)}")
     return packages
 
 

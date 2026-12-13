@@ -1,37 +1,57 @@
 import std.time
+import std.encoding.{ByteString}
+import std.time.civil.{OffsetDateTime, Timestamp, CivilTimeErr, UtcOffset}
 import std.os
+import std.process.{Cmd}
 import std.collections.{Vec}
 import std.bytes.{Bytes, ByteBuffer}
 import std.encoding.{hex_decode}
 import std.crypto
 
+fn formatted_time(value: OffsetDateTime) -> String {
+    let text = value.format_rfc3339() catch { return "" }
+    return ByteString.from_slice(text.bytes[0..text.len]).as_text() ?? ""
+}
+
+fn unix_seconds(value: OffsetDateTime) -> i64 {
+    let stamp = value.to_unix_timestamp() catch { assert(false); return 0 }
+    return stamp.epoch_s()
+}
+
+fn at_offset(seconds: i64, minutes: i32) -> Result[OffsetDateTime, CivilTimeErr] {
+    let stamp = try Timestamp.new(seconds, 0)
+    return OffsetDateTime.from_timestamp(stamp, try UtcOffset.new(minutes * 60))
+}
+
 fn check_datetime() -> i64 {
-    let pre_epoch = DateTime.parse_rfc3339("1970-01-01T00:29:59.123456789+00:30") catch { return 1 }
-    if pre_epoch.to_unix_secs() != -1 { return 2 }
-    if pre_epoch.format_rfc3339() != "1970-01-01T00:29:59.123456789+00:30" { return 3 }
-    if pre_epoch.to_utc().format_rfc3339() != "1969-12-31T23:59:59.123456789Z" { return 4 }
-    let roundtrip = DateTime.from_unix_secs(-1, -1439) catch { return 5 }
-    if roundtrip.format_rfc3339() != "1969-12-31T00:00:59-23:59" || roundtrip.to_unix_secs() != -1 { return 6 }
-    let leap = DateTime.parse_rfc3339("2000-02-29T23:59:59.100Z") catch { return 7 }
-    if leap.format_rfc3339() != "2000-02-29T23:59:59.1Z" { return 8 }
-    let before = DateTime.parse_rfc3339("2100-02-28T23:59:59Z") catch { return 9 }
-    let after = DateTime.from_unix_secs(before.to_unix_secs() + 1, 0) catch { return 10 }
-    if after.format_rfc3339() != "2100-03-01T00:00:00Z" { return 11 }
-    match DateTime.parse_rfc3339("2100-02-29T00:00:00Z") {
+    let pre_epoch = OffsetDateTime.parse_rfc3339("1970-01-01T00:29:59.123456789+00:30") catch { return 1 }
+    if unix_seconds(pre_epoch) != -1 { return 2 }
+    if formatted_time(pre_epoch) != "1970-01-01T00:29:59.123456789+00:30" { return 3 }
+    let stamp = pre_epoch.to_unix_timestamp() catch { return 4 }
+    let utc = OffsetDateTime.from_timestamp(stamp, UtcOffset.utc()) catch { return 4 }
+    if formatted_time(utc) != "1969-12-31T23:59:59.123456789Z" { return 4 }
+    let roundtrip = at_offset(-1, -1439) catch { return 5 }
+    if formatted_time(roundtrip) != "1969-12-31T00:00:59-23:59" || unix_seconds(roundtrip) != -1 { return 6 }
+    let leap = OffsetDateTime.parse_rfc3339("2000-02-29T23:59:59.100Z") catch { return 7 }
+    if formatted_time(leap) != "2000-02-29T23:59:59.1Z" { return 8 }
+    let before = OffsetDateTime.parse_rfc3339("2100-02-28T23:59:59Z") catch { return 9 }
+    let after = at_offset(unix_seconds(before) + 1, 0) catch { return 10 }
+    if formatted_time(after) != "2100-03-01T00:00:00Z" { return 11 }
+    match OffsetDateTime.parse_rfc3339("2100-02-29T00:00:00Z") {
         Ok(_) => { return 12 },
         Err(_) => {},
     }
-    match DateTime.parse_rfc3339("2000-01-01T00:00:00.1234567890Z") {
+    match OffsetDateTime.parse_rfc3339("2000-01-01T00:00:00.1234567890Z") {
         Ok(_) => { return 13 },
         Err(_) => {},
     }
-    match DateTime.parse_rfc3339("2000-01-01T00:00:00+24:00") {
+    match OffsetDateTime.parse_rfc3339("2000-01-01T00:00:00+24:00") {
         Ok(_) => { return 14 },
         Err(_) => {},
     }
-    let minimum = DateTime.from_unix_secs(-9223372036854775808, -1439) catch { return 15 }
-    let maximum = DateTime.from_unix_secs(9223372036854775807, 1439) catch { return 16 }
-    if minimum.to_unix_secs() != -9223372036854775808 || maximum.to_unix_secs() != 9223372036854775807 { return 17 }
+    let minimum = Timestamp.new(-9223372036854775808, 0) catch { return 15 }
+    let maximum = Timestamp.new(9223372036854775807, 0) catch { return 16 }
+    if minimum.epoch_s() != -9223372036854775808 || maximum.epoch_s() != 9223372036854775807 { return 17 }
     return 0
 }
 
@@ -45,26 +65,26 @@ fn check_signals() -> i64 {
 }
 
 fn check_process() -> i64 {
-    let args = Vec[String].create()
+    let mut args = Vec[String].new()
     defer args.destroy()
     args.push("%s")
     args.push("two words ; echo injected")
-    let captured = run_process("printf", args, 1024, 3000000000) catch {
+    let captured = (Cmd.new("printf") catch { return 1 }).args(args).max_output_bytes(1024).timeout_ms(3000).output() catch {
         // Windows has no system printf. Exercise its executable and pipe path.
-        let command = Command.create("where.exe") catch { return 1 }
-        let help = command.arg("/?").run_capture(4096, 3000000000) catch { return 2 }
+        let command = Cmd.new("where.exe") catch { return 1 }
+        let help = command.arg("/?").max_output_bytes(4096).timeout_ms(3000).output() catch { return 2 }
         defer help.destroy()
-        if help.timed_out || help.stdout.len() == 0 { return 3 }
+        if help.timed_out || help.stdout_len() == 0 { return 3 }
         return 0
     }
     defer captured.destroy()
-    let output = captured.stdout.to_str() catch { return 4 }
-    if output != "two words ; echo injected" || captured.stderr.len() != 0 { return 5 }
+    let output = captured.stdout_str() catch { return 4 }
+    if output != "two words ; echo injected" || captured.stderr_len() != 0 { return 5 }
     if captured.exit_code != 0 || captured.signaled || captured.timed_out { return 6 }
-    let command = Command.create("printf") catch { return 7 }
-    let capped = command.arg("%s").arg("longer").run_capture(3, 3000000000) catch { return 8 }
+    let command = Cmd.new("printf") catch { return 7 }
+    let capped = command.arg("%s").arg("longer").max_output_bytes(3).timeout_ms(3000).output() catch { return 8 }
     defer capped.destroy()
-    if (capped.stdout.to_str() catch { return 9 }) != "lon" { return 10 }
+    if (capped.stdout_str() catch { return 9 }) != "lon" { return 10 }
     return 0
 }
 

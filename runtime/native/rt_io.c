@@ -19,6 +19,8 @@
 #include "kova_pal_io.h"
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #endif
 #if defined(__linux__)
@@ -138,9 +140,7 @@ bool kova_pal_file_open(void* backend, void* request, intptr_t fd, bool write_op
     return false;
 }
 
-void kova_pal_file_close(void* request) {
-    close(((pal_file*)request)->fd);
-}
+void kova_pal_file_close(void* request) { close(((pal_file*)request)->fd); }
 
 int32_t kova_pal_file_transfer(void* request, uintptr_t data, uint32_t size,
                                uint64_t offset, bool write_op, size_t* count) {
@@ -389,9 +389,7 @@ bool kova_pal_file_open(void* handle, void* request, intptr_t fd, bool write_op)
     return true;
 }
 
-void kova_pal_file_close(void* handle) {
-    CloseHandle(((pal_file*)handle)->file);
-}
+void kova_pal_file_close(void* handle) { CloseHandle(((pal_file*)handle)->file); }
 
 int32_t kova_pal_file_submit(void* handle, void* request, uintptr_t data, uint32_t size,
                              uint64_t offset, uint64_t id, bool write_op) {
@@ -579,9 +577,7 @@ keel_io_err_t kova_vthread_cpu_run(keel_offload_pool_t* pool, keel_cpu_entry_fn_
     return keel_offload_pool_run(pool, run_cpu_call, &call, NULL, NULL);
 }
 
-int64_t keel_io_reactor_create(void) {
-    return (int64_t)(intptr_t)keel_reactor_create();
-}
+int64_t keel_io_reactor_create(void) { return (int64_t)(intptr_t)keel_reactor_create(); }
 
 int64_t keel_io_reactor_sleep_ns(int64_t reactor, int64_t ns) {
     if (ns < 0) return KEEL_IO_OTHER;
@@ -589,15 +585,68 @@ int64_t keel_io_reactor_sleep_ns(int64_t reactor, int64_t ns) {
     return keel_reactor_sleep_ns((keel_reactor_t*)(intptr_t)reactor, (uint64_t)ns, keel_cancel_current());
 }
 
-void keel_io_reactor_destroy(int64_t reactor) {
-    keel_reactor_destroy((keel_reactor_t*)(intptr_t)reactor);
-}
+void keel_io_reactor_destroy(int64_t reactor) { keel_reactor_destroy((keel_reactor_t*)(intptr_t)reactor); }
 
 int64_t keel_io_offload_create(int64_t workers, int64_t capacity) {
     if (workers < 0 || capacity < 0 || (uint64_t)workers > SIZE_MAX || (uint64_t)capacity > SIZE_MAX) return 0;
     return (int64_t)(intptr_t)keel_offload_pool_create((size_t)workers, (size_t)capacity);
 }
 
-void keel_io_offload_destroy(int64_t pool) {
-    keel_offload_pool_destroy((keel_offload_pool_t*)(intptr_t)pool);
+void keel_io_offload_destroy(int64_t pool) { keel_offload_pool_destroy((keel_offload_pool_t*)(intptr_t)pool); }
+
+#if !defined(_WIN32)
+static ssize_t stdio_write(int fd, const void* data, size_t size) {
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    int error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    if (error) { errno = error; return -1; }
+
+    ssize_t count = -1;
+    if (sigpending(&pending) == 0) {
+        bool already_pending = sigismember(&pending, SIGPIPE) == 1;
+        count = write(fd, data, size);
+        // Consume only a new SIGPIPE. Ignored signals may never become pending.
+        if (count < 0 && errno == EPIPE && !already_pending) {
+#if defined(__APPLE__)
+            int signo;
+            if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1)
+                while (sigwait(&blocked, &signo) == EINTR) {}
+#else
+            const struct timespec now = {0};
+            while (sigtimedwait(&blocked, NULL, &now) < 0 && errno == EINTR) {}
+#endif
+            errno = EPIPE;
+        }
+    }
+    int saved = errno;
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = saved;
+    return count;
+}
+#endif
+
+int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length) {
+    if (stream < 0 || stream > 2 || length < 0) return -1;
+    if (!length) return 0;
+    size_t size = length > INT_MAX ? INT_MAX : (size_t)length;
+#if defined(_WIN32)
+    HANDLE handle = GetStdHandle(stream == 0 ? STD_INPUT_HANDLE :
+                                 stream == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+    DWORD count = 0;
+    if (stream == 0) {
+        if (!ReadFile(handle, (void*)address, (DWORD)size, &count, NULL))
+            return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+    } else if (!WriteFile(handle, (const void*)address, (DWORD)size, &count, NULL)) {
+        return -1;
+    }
+    return count;
+#else
+    ssize_t count;
+    do {
+        count = stream == 0 ? read(stream, (void*)address, size)
+                            : stdio_write(stream, (const void*)address, size);
+    } while (count < 0 && errno == EINTR);
+    return count;
+#endif
 }

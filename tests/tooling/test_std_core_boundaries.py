@@ -75,14 +75,16 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertGreaterEqual(report["inventory"]["top_level_packages"], 55)
-        self.assertGreaterEqual(report["inventory"]["keel_files"]["std"], 236)
-        self.assertEqual(report["inventory"]["keel_files"]["x"], 3)
+        self.assertEqual(report["inventory"]["top_level_packages"], 51)
+        for scope in ("std", "x"):
+            self.assertEqual(report["inventory"]["keel_files"][scope],
+                             len(list((ROOT / scope).rglob("*.kova"))))
         self.assertEqual(report["summary"], {"violations": 0, "warnings": 0})
         self.assertEqual(
             report["checks"]["package_cycles"]["actual"],
             [
                 ["std.sync", "std.task"],
+                ["x.config", "x.dotenv", "x.toml", "x.yaml"],
             ],
         )
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
@@ -121,7 +123,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -253,7 +255,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -278,7 +280,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -304,7 +306,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -361,7 +363,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -395,7 +397,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         def classify(manifest):
             for package in ("std.foo", "std.bar"):
                 manifest["packages"][package] = {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],

@@ -18,16 +18,9 @@ typedef struct {
     bool arena_backed;
 } bytes_t;
 
-static bytes_t* bytes(int64_t handle) {
-    return (bytes_t*)(intptr_t)handle;
-}
-static size_t byte_limit(void) {
-    return SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX;
-}
-
-static void* scoped_arena(void) {
-    return keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
-}
+static bytes_t* bytes(int64_t handle) { return (bytes_t*)(intptr_t)handle; }
+static size_t byte_limit(void) { return SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX; }
+static void* scoped_arena(void) { return keel_mem_has_scoped_arena() ? keel_mem_current() : NULL; }
 static int64_t bytes_create(int64_t capacity, void* arena) {
     if (capacity < 0 || (uint64_t)capacity > byte_limit()) return 0;
     size_t offset = (sizeof(bytes_t) + 15) & ~(size_t)15;
@@ -50,13 +43,8 @@ static int64_t bytes_create(int64_t capacity, void* arena) {
     return (int64_t)(uintptr_t)buffer;
 }
 
-KEEL_WASM_ABI int64_t keel_bytes_create(int64_t capacity) {
-    return bytes_create(capacity, scoped_arena());
-}
-
-KEEL_WASM_ABI int64_t keel_bytes_create_owned(int64_t capacity) {
-    return bytes_create(capacity, NULL);
-}
+KEEL_WASM_ABI int64_t keel_bytes_create(int64_t capacity) { return bytes_create(capacity, scoped_arena()); }
+KEEL_WASM_ABI int64_t keel_bytes_create_owned(int64_t capacity) { return bytes_create(capacity, NULL); }
 
 KEEL_WASM_ABI void keel_bytes_destroy(int64_t handle) {
     bytes_t* buffer = bytes(handle);
@@ -67,9 +55,7 @@ KEEL_WASM_ABI void keel_bytes_destroy(int64_t handle) {
 }
 
 KEEL_WASM_ABI int64_t keel_bytes_len(int64_t handle) { return (int64_t)bytes(handle)->len; }
-
 KEEL_WASM_ABI int64_t keel_bytes_capacity(int64_t handle) { return (int64_t)bytes(handle)->cap; }
-
 KEEL_WASM_ABI char* keel_bytes_data(int64_t handle) { return bytes(handle)->ptr; }
 
 KEEL_WASM_ABI void keel_bytes_commit(int64_t handle, int64_t length) {
@@ -85,10 +71,7 @@ KEEL_WASM_ABI void keel_bytes_commit(int64_t handle, int64_t length) {
 }
 
 KEEL_WASM_ABI void keel_bytes_clear(int64_t handle) { bytes(handle)->len = 0; }
-
-KEEL_WASM_ABI int32_t keel_bytes_is_arena_backed(int64_t handle) {
-    return handle && bytes(handle)->arena_backed;
-}
+KEEL_WASM_ABI int32_t keel_bytes_is_arena_backed(int64_t handle) { return handle && bytes(handle)->arena_backed; }
 
 static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     const size_t limit = byte_limit();

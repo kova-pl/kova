@@ -49,6 +49,10 @@ def is_lightweight(path):
 def select_lane(event_name, paths, matched, diff_available):
     if event_name != "pull_request" or TOOLCHAIN_LOCKFILES.intersection(matched):
         return "full"
+    if any(path.startswith(("std/", "x/", "tests/std_units/"))
+           or path in {"contracts/std_core_manifest.json", "scripts/run_std_units.py"}
+           for path in paths):
+        return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
     return "fast_linux"

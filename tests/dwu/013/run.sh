@@ -29,20 +29,20 @@ fi
 
 cd "$root"
 "$compiler" fmt --check \
-    std/schema/json2020/types.kova \
-    std/schema/json2020/value.kova \
-    std/schema/json2020/number.kova \
-    std/schema/json2020/uri.kova \
-    std/schema/json2020/dialect.kova \
-    std/schema/json2020/pattern.kova \
-    std/schema/json2020/registry.kova \
-    std/schema/json2020/validate.kova \
-    std/schema/json2020/json2020.kova \
+    x/schema/json2020/types.kova \
+    x/schema/json2020/value.kova \
+    x/schema/json2020/number.kova \
+    x/schema/json2020/uri.kova \
+    x/schema/json2020/dialect.kova \
+    x/schema/json2020/pattern.kova \
+    x/schema/json2020/registry.kova \
+    x/schema/json2020/validate.kova \
+    x/schema/json2020/json2020.kova \
     tests/dwu/013/registry_test.kova \
     tests/dwu/013/validation_test.kova \
     tests/dwu/013/acceptance_test.kova
 
-"$compiler" check std/schema/json2020/json2020.kova
+"$compiler" check x/schema/json2020/json2020.kova
 
 "$compiler" build tests/dwu/013/registry_test.kova -o "$work/registry_test"
 "$work/registry_test"

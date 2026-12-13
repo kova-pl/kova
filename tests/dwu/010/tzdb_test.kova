@@ -6,11 +6,12 @@ package dwu.w1_010
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.crypto.{sha256_hex_bytes_buf}
+import std.crypto.sha256.{sha256_hex_bytes}
+import std.encoding.{ByteString}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs}
+import std.time.civil.{CivilDateTime, CivilDate, CivilTime, CivilTimeErr}
 import std.time.tzdb.{
-    CivilDateTime,
     LocalResolution,
     Tzdb,
     TzdbErr,
@@ -59,56 +60,38 @@ fn expect_str(actual: String, expected: String, label: String) -> void {
     }
 }
 
-fn add_fixture(fs: OsFs, data: Vec[Bytes], inputs: Vec[TzifInput], zone: String,
+fn add_fixture(fs: OsFs, mut inputs: Vec[TzifInput], zone: String,
     path: String, expected_hash: String,
 ) -> void {
     let bytes = fs.read_bytes(path, 1048576) catch {
         fail("could not read " + path)
         return
     }
-    expect_str(sha256_hex_bytes_buf(bytes), expected_hash, "fixture hash " + path)
-    data.push(bytes)
-    inputs.push(TzifInput { zone: zone, data: bytes })
+    defer bytes.destroy()
+    let data = ByteString.from_slice(bytes.as_slice())
+    expect_str(sha256_hex_bytes(data), expected_hash, "fixture hash " + path)
+    inputs.push(TzifInput { zone: zone, data: data })
 }
 
-fn collect_inputs(data: Vec[Bytes], names: Vec[String], reverse: bool) -> Vec[TzifInput] {
-    let inputs = Vec[TzifInput].with_capacity(names.len())
-    let mut index = 0
-    while index < names.len() {
-        let source_index = if reverse { names.len() - 1 - index } else { index }
-        let Some(zone) = names.get(source_index) else {
-            fail("missing fixture name")
-            return inputs
-        }
-        let Some(bytes) = data.get(source_index) else {
-            fail("missing fixture bytes")
-            return inputs
-        }
-        inputs.push(TzifInput { zone: zone, data: bytes })
-        index += 1
-    }
-    return inputs
-}
-
-fn add_link(links: Vec[ZoneLink], alias: String, target: String) -> void {
+fn add_link(mut links: Vec[ZoneLink], alias: String, target: String) -> void {
     links.push(ZoneLink { alias: alias, target: target })
 }
 
 fn make_links(reverse: bool) -> Vec[ZoneLink] {
-    let links = Vec[ZoneLink].with_capacity(3)
+    let mut links = Vec[ZoneLink].with_capacity(3)
     if reverse {
-        add_link(links, "Etc/UTC", "UTC")
-        add_link(links, "Eastern", "US/Eastern")
-        add_link(links, "US/Eastern", "America/New_York")
+        add_link(mut links, "Etc/UTC", "UTC")
+        add_link(mut links, "Eastern", "US/Eastern")
+        add_link(mut links, "US/Eastern", "America/New_York")
     } else {
-        add_link(links, "US/Eastern", "America/New_York")
-        add_link(links, "Eastern", "US/Eastern")
-        add_link(links, "Etc/UTC", "UTC")
+        add_link(mut links, "US/Eastern", "America/New_York")
+        add_link(mut links, "Eastern", "US/Eastern")
+        add_link(mut links, "Etc/UTC", "UTC")
     }
     return links
 }
 
-fn check_same_model(left: Tzdb, right: Tzdb) -> void {
+fn check_same_model(mut left: Tzdb, mut right: Tzdb) -> void {
     expect_str(left.version, right.version, "same version")
     expect_str(left.tzdb_version, right.tzdb_version, "same tzdb version")
     expect_str(left.digest, right.digest, "same model digest")
@@ -170,7 +153,7 @@ fn check_same_model(left: Tzdb, right: Tzdb) -> void {
     }
 }
 
-fn check_transition_tables(db: Tzdb) -> void {
+fn check_transition_tables(mut db: Tzdb) -> void {
     expect_i64(db.transition_count("UTC") catch { -1 }, 0, "UTC transitions")
     expect_i64(db.transition_count("Etc/GMT+5") catch { -1 }, 0, "fixed transitions")
     expect_i64(db.transition_count("America/New_York") catch { -1 }, 236,
@@ -250,7 +233,7 @@ fn check_transition_tables(db: Tzdb) -> void {
     expect_str(lmt.abbreviation, "LMT", "New York LMT abbreviation")
 }
 
-fn check_read_only_zone_tables(db: Tzdb) -> void {
+fn check_read_only_zone_tables(mut db: Tzdb) -> void {
     let Some(zone) = db.zone_by_name("America/New_York") else {
         fail("missing zone for read-only check")
         return
@@ -280,12 +263,12 @@ fn check_read_only_zone_tables(db: Tzdb) -> void {
     }
     expect_i64(current_transition.at_unix_secs, -2717650800, "transition table after accessor copy",
     )
-    expect_offset(db, "America/New_York", -2717650801, -17762, false, "LMT",
+    expect_offset(mut db, "America/New_York", -2717650801, -17762, false, "LMT",
         "offset after zone accessor copies",
     )
 }
 
-fn expect_offset(db: Tzdb, zone: String, unix_secs: i64, expected: i64,
+fn expect_offset(mut db: Tzdb, zone: String, unix_secs: i64, expected: i64,
     expected_dst: bool, expected_abbr: String, label: String,
 ) -> void {
     match db.offset_at(zone, unix_secs) {
@@ -298,7 +281,22 @@ fn expect_offset(db: Tzdb, zone: String, unix_secs: i64, expected: i64,
     }
 }
 
-fn expect_unique(db: Tzdb, zone: String, civil: CivilDateTime, unix_secs: i64,
+fn local_time(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> CivilDateTime {
+    let date = CivilDate.new(
+        year,
+        month,
+        day,
+    ) catch { fail("invalid test date"); return local_time(1970, 1, 1, 0, 0, 0) }
+    let time = CivilTime.new(
+        hour,
+        minute,
+        second,
+        0,
+    ) catch { fail("invalid test time"); return local_time(1970, 1, 1, 0, 0, 0) }
+    return CivilDateTime { date: date, time: time }
+}
+
+fn expect_unique(mut db: Tzdb, zone: String, civil: CivilDateTime, unix_secs: i64,
     offset: i64, label: String,
 ) -> void {
     let resolved = db.resolve_local(zone, civil) catch {
@@ -315,7 +313,7 @@ fn expect_unique(db: Tzdb, zone: String, civil: CivilDateTime, unix_secs: i64,
     }
 }
 
-fn expect_gap(db: Tzdb, zone: String, civil: CivilDateTime, transition: i64,
+fn expect_gap(mut db: Tzdb, zone: String, civil: CivilDateTime, transition: i64,
     local_start: i64, local_end: i64, before: i64, after: i64, label: String,
 ) -> void {
     let resolved = db.resolve_local(zone, civil) catch {
@@ -335,7 +333,7 @@ fn expect_gap(db: Tzdb, zone: String, civil: CivilDateTime, transition: i64,
     }
 }
 
-fn expect_fold(db: Tzdb, zone: String, civil: CivilDateTime, earlier: i64,
+fn expect_fold(mut db: Tzdb, zone: String, civil: CivilDateTime, earlier: i64,
     later: i64, earlier_offset: i64, later_offset: i64, label: String,
 ) -> void {
     let resolved = db.resolve_local(zone, civil) catch {
@@ -358,120 +356,161 @@ fn expect_fold(db: Tzdb, zone: String, civil: CivilDateTime, earlier: i64,
     }
 }
 
-fn check_offsets(db: Tzdb) -> void {
-    expect_offset(db, "UTC", -1, 0, false, "UTC", "UTC negative")
-    expect_offset(db, "UTC", -9223372036854775807, 0, false, "UTC", "UTC low bound")
-    expect_offset(db, "Etc/GMT+5", 0, -18000, false, "-05", "fixed west")
-    expect_offset(db, "America/New_York", -9223372036854775807, -17762, false, "LMT",
+fn check_offsets(mut db: Tzdb) -> void {
+    expect_offset(mut db, "UTC", -1, 0, false, "UTC", "UTC negative")
+    expect_offset(mut db, "UTC", -9223372036854775807, 0, false, "UTC", "UTC low bound")
+    expect_offset(mut db, "Etc/GMT+5", 0, -18000, false, "-05", "fixed west")
+    expect_offset(mut db, "America/New_York", -9223372036854775807, -17762, false, "LMT",
         "New York pre-transition",
     )
-    expect_offset(db, "America/New_York", -2717650801, -17762, false, "LMT",
+    expect_offset(mut db, "America/New_York", -2717650801, -17762, false, "LMT",
         "New York before first transition",
     )
-    expect_offset(db, "America/New_York", -2717650800, -18000, false, "EST",
+    expect_offset(mut db, "America/New_York", -2717650800, -18000, false, "EST",
         "New York first transition",
     )
-    expect_offset(db, "America/New_York", -1, -18000, false, "EST",
+    expect_offset(mut db, "America/New_York", -1, -18000, false, "EST",
         "New York pre-epoch",
     )
-    expect_offset(db, "America/New_York", 1710053999, -18000, false, "EST",
+    expect_offset(mut db, "America/New_York", 1710053999, -18000, false, "EST",
         "New York before spring gap",
     )
-    expect_offset(db, "America/New_York", 1710054000, -14400, true, "EDT",
+    expect_offset(mut db, "America/New_York", 1710054000, -14400, true, "EDT",
         "New York spring transition",
     )
-    expect_offset(db, "America/New_York", 1730613599, -14400, true, "EDT",
+    expect_offset(mut db, "America/New_York", 1730613599, -14400, true, "EDT",
         "New York before fall fold",
     )
-    expect_offset(db, "America/New_York", 1730613600, -18000, false, "EST",
+    expect_offset(mut db, "America/New_York", 1730613600, -18000, false, "EST",
         "New York fall transition",
     )
-    expect_offset(db, "America/New_York", 2208988800, -18000, false, "EST",
+    expect_offset(mut db, "America/New_York", 2208988800, -18000, false, "EST",
         "New York POSIX winter",
     )
-    expect_offset(db, "America/New_York", 2224713600, -14400, true, "EDT",
+    expect_offset(mut db, "America/New_York", 2224713600, -14400, true, "EDT",
         "New York POSIX summer",
     )
-    expect_offset(db, "Europe/Berlin", 1711846799, 3600, false, "CET",
+    expect_offset(mut db, "Europe/Berlin", 1711846799, 3600, false, "CET",
         "Berlin before spring gap",
     )
-    expect_offset(db, "Europe/Berlin", 1711846800, 7200, true, "CEST",
+    expect_offset(mut db, "Europe/Berlin", 1711846800, 7200, true, "CEST",
         "Berlin spring transition",
     )
-    expect_offset(db, "Australia/Lord_Howe", 2216818799, 39600, true, "+11",
+    expect_offset(mut db, "Australia/Lord_Howe", 2216818799, 39600, true, "+11",
         "Lord Howe before fall fold",
     )
-    expect_offset(db, "Australia/Lord_Howe", 2216818800, 37800, false, "+1030",
+    expect_offset(mut db, "Australia/Lord_Howe", 2216818800, 37800, false, "+1030",
         "Lord Howe fall transition",
     )
-    expect_offset(db, "US/Eastern", 1710054000, -14400, true, "EDT",
+    expect_offset(mut db, "US/Eastern", 1710054000, -14400, true, "EDT",
         "direct link lookup",
     )
-    expect_offset(db, "Eastern", 1710054000, -14400, true, "EDT",
+    expect_offset(mut db, "Eastern", 1710054000, -14400, true, "EDT",
         "chained link lookup",
     )
 }
 
-fn check_local_resolution(db: Tzdb) -> void {
-    expect_unique(db, "UTC", CivilDateTime {
-        year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59,
-    }, -1, 0, "UTC pre-epoch",
+fn check_local_resolution(mut db: Tzdb) -> void {
+    expect_unique(mut db, "UTC", local_time(1969, 12, 31, 23, 59, 59), -1, 0, "UTC pre-epoch",
     )
-    expect_unique(db, "UTC", CivilDateTime {
-        year: 2000, month: 2, day: 29, hour: 23, minute: 59, second: 59,
-    }, 951868799, 0, "UTC leap day",
+    expect_unique(mut db, "UTC", local_time(2000, 2, 29, 23, 59, 59), 951868799, 0, "UTC leap day",
     )
-    expect_unique(db, "Etc/GMT+5", CivilDateTime {
-        year: 2024, month: 1, day: 1, hour: 0, minute: 0, second: 0,
-    }, 1704085200, -18000, "fixed local resolution",
+    expect_unique(mut db,
+        "Etc/GMT+5",
+        local_time(2024, 1, 1, 0, 0, 0),
+        1704085200,
+        -18000,
+        "fixed local resolution",
     )
-    expect_unique(db, "America/New_York", CivilDateTime {
-        year: 2024, month: 2, day: 29, hour: 23, minute: 30, second: 0,
-    }, 1709267400, -18000, "New York leap day",
+    expect_unique(mut db,
+        "America/New_York",
+        local_time(2024, 2, 29, 23, 30, 0),
+        1709267400,
+        -18000,
+        "New York leap day",
     )
-    expect_gap(db, "America/New_York", CivilDateTime {
-        year: 2024, month: 3, day: 10, hour: 2, minute: 30, second: 0,
-    }, 1710054000, 1710036000, 1710039600, -18000, -14400, "New York spring gap",
+    expect_gap(mut db,
+        "America/New_York",
+        local_time(2024, 3, 10, 2, 30, 0),
+        1710054000,
+        1710036000,
+        1710039600,
+        -18000,
+        -14400,
+        "New York spring gap",
     )
-    expect_fold(db, "America/New_York", CivilDateTime {
-        year: 2024, month: 11, day: 3, hour: 1, minute: 30, second: 0,
-    }, 1730611800, 1730615400, -14400, -18000, "New York fall fold",
+    expect_fold(mut db,
+        "America/New_York",
+        local_time(2024, 11, 3, 1, 30, 0),
+        1730611800,
+        1730615400,
+        -14400,
+        -18000,
+        "New York fall fold",
     )
-    expect_gap(db, "Europe/Berlin", CivilDateTime {
-        year: 2024, month: 3, day: 31, hour: 2, minute: 30, second: 0,
-    }, 1711846800, 1711850400, 1711854000, 3600, 7200, "Berlin spring gap",
+    expect_gap(mut db,
+        "Europe/Berlin",
+        local_time(2024, 3, 31, 2, 30, 0),
+        1711846800,
+        1711850400,
+        1711854000,
+        3600,
+        7200,
+        "Berlin spring gap",
     )
-    expect_gap(db, "America/New_York", CivilDateTime {
-        year: 2040, month: 3, day: 11, hour: 2, minute: 30, second: 0,
-    }, 2215062000, 2215044000, 2215047600, -18000, -14400, "New York POSIX gap",
+    expect_gap(mut db,
+        "America/New_York",
+        local_time(2040, 3, 11, 2, 30, 0),
+        2215062000,
+        2215044000,
+        2215047600,
+        -18000,
+        -14400,
+        "New York POSIX gap",
     )
-    expect_fold(db, "America/New_York", CivilDateTime {
-        year: 2040, month: 11, day: 4, hour: 1, minute: 30, second: 0,
-    }, 2235619800, 2235623400, -14400, -18000, "New York POSIX fold",
+    expect_fold(mut db,
+        "America/New_York",
+        local_time(2040, 11, 4, 1, 30, 0),
+        2235619800,
+        2235623400,
+        -14400,
+        -18000,
+        "New York POSIX fold",
     )
-    expect_gap(db, "Australia/Lord_Howe", CivilDateTime {
-        year: 2040, month: 10, day: 7, hour: 2, minute: 15, second: 0,
-    }, 2233150200, 2233188000, 2233189800, 37800, 39600, "Lord Howe POSIX gap",
+    expect_gap(mut db,
+        "Australia/Lord_Howe",
+        local_time(2040, 10, 7, 2, 15, 0),
+        2233150200,
+        2233188000,
+        2233189800,
+        37800,
+        39600,
+        "Lord Howe POSIX gap",
     )
-    expect_fold(db, "Australia/Lord_Howe", CivilDateTime {
-        year: 2040, month: 4, day: 1, hour: 1, minute: 45, second: 0,
-    }, 2216817900, 2216819700, 39600, 37800, "Lord Howe POSIX fold",
+    expect_fold(mut db,
+        "Australia/Lord_Howe",
+        local_time(2040, 4, 1, 1, 45, 0),
+        2216817900,
+        2216819700,
+        39600,
+        37800,
+        "Lord Howe POSIX fold",
     )
-    expect_unique(db, "America/New_York", CivilDateTime {
-        year: 9999, month: 12, day: 31, hour: 23, minute: 0, second: 0,
-    }, 253402315200, -18000, "New York upper civil boundary",
+    expect_unique(mut db,
+        "America/New_York",
+        local_time(9999, 12, 31, 23, 0, 0),
+        253402315200,
+        -18000,
+        "New York upper civil boundary",
     )
 
-    match db.resolve_local("UTC", CivilDateTime {
-        year: 2024, month: 2, day: 30, hour: 0, minute: 0, second: 0,
-    },
-    ) {
-        Err(error) => { expect_bool(error == TzdbErr.InvalidCivilTime, true, "invalid date") },
+    match CivilDate.new(2024, 2, 30) {
+        Err(error) => { expect_bool(error == CivilTimeErr.InvalidDate, true, "invalid date") },
         Ok(_) => { fail("invalid civil date accepted") },
     }
 }
 
-fn check_links(db: Tzdb) -> void {
+fn check_links(mut db: Tzdb) -> void {
     expect_i64(db.link_count(), 3, "link count")
     expect_str(db.canonical_zone("Eastern") ?? "", "America/New_York",
         "canonical chained link",
@@ -489,14 +528,10 @@ fn check_links(db: Tzdb) -> void {
     }
 }
 
-fn check_link_limit(data: Vec[Bytes]) -> void {
-    let Some(utc) = data.get(0) else {
-        fail("missing UTC bytes for link limit")
-        return
-    }
-    let one = Vec[TzifInput].create()
+fn check_link_limit(utc: ByteString) -> void {
+    let mut one = Vec[TzifInput].new()
     one.push(TzifInput { zone: "UTC", data: utc })
-    let links = Vec[ZoneLink].with_capacity(4096)
+    let mut links = Vec[ZoneLink].with_capacity(4096)
     let mut index = 4095
     while index >= 0 {
         let alias = "L" + fmt_i64(index)
@@ -508,7 +543,7 @@ fn check_link_limit(data: Vec[Bytes]) -> void {
         links.push(ZoneLink { alias: alias, target: target })
         index -= 1
     }
-    let db = compile_tzdb("link-limit-v1", one, links) catch {
+    let mut db = compile_tzdb("link-limit-v1", mut one, mut links) catch {
         fail("maximum-length link chain rejected")
         return
     }
@@ -522,7 +557,7 @@ fn check_link_limit(data: Vec[Bytes]) -> void {
     db.destroy()
     links.destroy()
 
-    let cycle = Vec[ZoneLink].with_capacity(4096)
+    let mut cycle = Vec[ZoneLink].with_capacity(4096)
     index = 4095
     while index >= 0 {
         let alias = "L" + fmt_i64(index)
@@ -534,13 +569,13 @@ fn check_link_limit(data: Vec[Bytes]) -> void {
         cycle.push(ZoneLink { alias: alias, target: target })
         index -= 1
     }
-    match compile_tzdb("link-cycle-v1", one, cycle) {
+    match compile_tzdb("link-cycle-v1", mut one, mut cycle) {
         Err(error) => {
             expect_bool(error == TzdbErr.InvalidLink, true,
                 "maximum-length link cycle",
             )
         },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("maximum-length link cycle accepted")
         },
@@ -549,72 +584,86 @@ fn check_link_limit(data: Vec[Bytes]) -> void {
     one.destroy()
 }
 
-fn push_test_byte(output: Bytes, value: i64) -> Result[void, TzdbErr] {
+fn push_test_byte(mut output: Bytes, value: i64) -> Result[void, TzdbErr] {
     output.push_byte(builtin.truncate[u8](value)) catch { return Err(TzdbErr.OutOfMemory) }
     return Ok(void)
 }
 
-fn push_test_u32(output: Bytes, value: i64) -> Result[void, TzdbErr] {
-    try push_test_byte(output, (value >> 24) & 255)
-    try push_test_byte(output, (value >> 16) & 255)
-    try push_test_byte(output, (value >> 8) & 255)
-    try push_test_byte(output, value & 255)
+fn push_test_u32(mut output: Bytes, value: i64) -> Result[void, TzdbErr] {
+    try push_test_byte(mut output, (value >> 24) & 255)
+    try push_test_byte(mut output, (value >> 16) & 255)
+    try push_test_byte(mut output, (value >> 8) & 255)
+    try push_test_byte(mut output, value & 255)
     return Ok(void)
 }
 
 fn make_leap_tzif() -> Result[Bytes, TzdbErr] {
-    let output = Bytes.with_capacity(62) catch { return Err(TzdbErr.OutOfMemory) }
-    errdefer output.destroy()
-    try push_test_byte(output, 84)
-    try push_test_byte(output, 90)
-    try push_test_byte(output, 105)
-    try push_test_byte(output, 102)
-    try push_test_byte(output, 0)
+    let mut output = Bytes.try_with_capacity(62) catch { return Err(TzdbErr.OutOfMemory) }
+    fill_make_leap_tzif(mut output) catch error {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(move output)
+}
+
+fn fill_make_leap_tzif(mut output: Bytes) -> Result[void, TzdbErr] {
+    try push_test_byte(mut output, 84)
+    try push_test_byte(mut output, 90)
+    try push_test_byte(mut output, 105)
+    try push_test_byte(mut output, 102)
+    try push_test_byte(mut output, 0)
     let mut index = 0
     while index < 15 {
-        try push_test_byte(output, 0)
+        try push_test_byte(mut output, 0)
         index += 1
     }
-    try push_test_u32(output, 0)
-    try push_test_u32(output, 0)
-    try push_test_u32(output, 1)
-    try push_test_u32(output, 0)
-    try push_test_u32(output, 1)
-    try push_test_u32(output, 4)
-    try push_test_u32(output, 0)
-    try push_test_byte(output, 0)
-    try push_test_byte(output, 0)
-    try push_test_byte(output, 85)
-    try push_test_byte(output, 84)
-    try push_test_byte(output, 67)
-    try push_test_byte(output, 0)
-    try push_test_u32(output, 78796800)
-    try push_test_u32(output, 1)
-    return Ok(output)
+    try push_test_u32(mut output, 0)
+    try push_test_u32(mut output, 0)
+    try push_test_u32(mut output, 1)
+    try push_test_u32(mut output, 0)
+    try push_test_u32(mut output, 1)
+    try push_test_u32(mut output, 4)
+    try push_test_u32(mut output, 0)
+    try push_test_byte(mut output, 0)
+    try push_test_byte(mut output, 0)
+    try push_test_byte(mut output, 85)
+    try push_test_byte(mut output, 84)
+    try push_test_byte(mut output, 67)
+    try push_test_byte(mut output, 0)
+    try push_test_u32(mut output, 78796800)
+    try push_test_u32(mut output, 1)
+    return Ok(void)
 }
 
 fn make_unsupported_tzif() -> Result[Bytes, TzdbErr] {
-    let output = Bytes.with_capacity(44) catch { return Err(TzdbErr.OutOfMemory) }
-    errdefer output.destroy()
-    try push_test_byte(output, 84)
-    try push_test_byte(output, 90)
-    try push_test_byte(output, 105)
-    try push_test_byte(output, 102)
-    try push_test_byte(output, 88)
-    let mut index = 0
-    while index < 39 {
-        try push_test_byte(output, 0)
-        index += 1
+    let mut output = Bytes.try_with_capacity(44) catch { return Err(TzdbErr.OutOfMemory) }
+    fill_make_unsupported_tzif(mut output) catch error {
+        output.destroy()
+        return Err(error)
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
-fn push_test_i64(output: Bytes, value: i64) -> Result[void, TzdbErr] {
+fn fill_make_unsupported_tzif(mut output: Bytes) -> Result[void, TzdbErr] {
+    try push_test_byte(mut output, 84)
+    try push_test_byte(mut output, 90)
+    try push_test_byte(mut output, 105)
+    try push_test_byte(mut output, 102)
+    try push_test_byte(mut output, 88)
+    let mut index = 0
+    while index < 39 {
+        try push_test_byte(mut output, 0)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn push_test_i64(mut output: Bytes, value: i64) -> Result[void, TzdbErr] {
     let bits: u64 = builtin.bitcast[u64](value)
     let mut shift = 56
     while shift >= 0 {
         try push_test_byte(
-            output,
+            mut output,
             builtin.bitcast[i64]((bits >> builtin.bitcast[u64](shift)) & 255),
         )
         shift -= 8
@@ -622,157 +671,177 @@ fn push_test_i64(output: Bytes, value: i64) -> Result[void, TzdbErr] {
     return Ok(void)
 }
 
-fn push_test_tzif_header(output: Bytes, version: i64, ut_count: i64,
+fn push_test_tzif_header(mut output: Bytes, version: i64, ut_count: i64,
     std_count: i64, leap_count: i64, transition_count: i64, type_count: i64,
     char_count: i64,
 ) -> Result[void, TzdbErr] {
-    try push_test_byte(output, 84)
-    try push_test_byte(output, 90)
-    try push_test_byte(output, 105)
-    try push_test_byte(output, 102)
-    try push_test_byte(output, version)
+    try push_test_byte(mut output, 84)
+    try push_test_byte(mut output, 90)
+    try push_test_byte(mut output, 105)
+    try push_test_byte(mut output, 102)
+    try push_test_byte(mut output, version)
     let mut index = 0
     while index < 15 {
-        try push_test_byte(output, 0)
+        try push_test_byte(mut output, 0)
         index += 1
     }
-    try push_test_u32(output, ut_count)
-    try push_test_u32(output, std_count)
-    try push_test_u32(output, leap_count)
-    try push_test_u32(output, transition_count)
-    try push_test_u32(output, type_count)
-    try push_test_u32(output, char_count)
+    try push_test_u32(mut output, ut_count)
+    try push_test_u32(mut output, std_count)
+    try push_test_u32(mut output, leap_count)
+    try push_test_u32(mut output, transition_count)
+    try push_test_u32(mut output, type_count)
+    try push_test_u32(mut output, char_count)
     return Ok(void)
 }
 
-fn push_test_abbreviations(output: Bytes) -> Result[void, TzdbErr] {
-    try push_test_byte(output, 83)
-    try push_test_byte(output, 84)
-    try push_test_byte(output, 68)
-    try push_test_byte(output, 0)
-    try push_test_byte(output, 68)
-    try push_test_byte(output, 83)
-    try push_test_byte(output, 84)
-    try push_test_byte(output, 0)
+fn push_test_abbreviations(mut output: Bytes) -> Result[void, TzdbErr] {
+    try push_test_byte(mut output, 83)
+    try push_test_byte(mut output, 84)
+    try push_test_byte(mut output, 68)
+    try push_test_byte(mut output, 0)
+    try push_test_byte(mut output, 68)
+    try push_test_byte(mut output, 83)
+    try push_test_byte(mut output, 84)
+    try push_test_byte(mut output, 0)
     return Ok(void)
 }
 
-fn push_test_tzif_block(output: Bytes, wide: bool, transition_times: Vec[i64],
-    transition_types: Vec[i64], offsets: Vec[i64], dst_flags: Vec[bool],
-    leap_times: Vec[i64], leap_corrections: Vec[i64],
+fn push_test_tzif_block(mut output: Bytes, wide: bool, transition_times: []i64,
+    transition_types: []i64, offsets: []i64, dst_flags: []bool,
+    leap_times: []i64, leap_corrections: []i64,
 ) -> Result[void, TzdbErr] {
     let mut index = 0
     while index < transition_times.len() {
-        let Some(instant) = transition_times.get(index) else {
-            return Err(TzdbErr.MalformedTzif)
-        }
+        let instant = transition_times[index]
         if wide {
-            try push_test_i64(output, instant)
+            try push_test_i64(mut output, instant)
         } else {
-            try push_test_u32(output, instant)
+            try push_test_u32(mut output, instant)
         }
         index += 1
     }
     index = 0
     while index < transition_types.len() {
-        let Some(type_index) = transition_types.get(index) else {
-            return Err(TzdbErr.MalformedTzif)
-        }
-        try push_test_byte(output, type_index)
+        let type_index = transition_types[index]
+        try push_test_byte(mut output, type_index)
         index += 1
     }
     index = 0
     while index < offsets.len() {
-        let Some(offset) = offsets.get(index) else { return Err(TzdbErr.MalformedTzif) }
-        let Some(is_dst) = dst_flags.get(index) else { return Err(TzdbErr.MalformedTzif) }
-        try push_test_u32(output, offset)
-        try push_test_byte(output, if is_dst { 1 } else { 0 })
-        try push_test_byte(output, if is_dst { 4 } else { 0 })
+        let offset = offsets[index]
+        let is_dst = dst_flags[index]
+        try push_test_u32(mut output, offset)
+        try push_test_byte(mut output, if is_dst { 1 } else { 0 })
+        try push_test_byte(mut output, if is_dst { 4 } else { 0 })
         index += 1
     }
-    try push_test_abbreviations(output)
+    try push_test_abbreviations(mut output)
     index = 0
     while index < leap_times.len() {
-        let Some(occurrence) = leap_times.get(index) else {
-            return Err(TzdbErr.MalformedTzif)
-        }
-        let Some(correction) = leap_corrections.get(index) else {
-            return Err(TzdbErr.MalformedTzif)
-        }
+        let occurrence = leap_times[index]
+        let correction = leap_corrections[index]
         if wide {
-            try push_test_i64(output, occurrence)
+            try push_test_i64(mut output, occurrence)
         } else {
-            try push_test_u32(output, occurrence)
+            try push_test_u32(mut output, occurrence)
         }
-        try push_test_u32(output, correction)
+        try push_test_u32(mut output, correction)
         index += 1
     }
     return Ok(void)
 }
 
-fn make_tzif(version: i64, transition_times: Vec[i64],
-    transition_types: Vec[i64], offsets: Vec[i64], dst_flags: Vec[bool],
-    leap_times: Vec[i64], leap_corrections: Vec[i64], footer: String,
+fn make_tzif(version: i64, transition_times: []i64,
+    transition_types: []i64, offsets: []i64, dst_flags: []bool,
+    leap_times: []i64, leap_corrections: []i64, footer: String,
 ) -> Result[Bytes, TzdbErr] {
-    let output = Bytes.with_capacity(1024) catch { return Err(TzdbErr.OutOfMemory) }
-    errdefer output.destroy()
+    let mut output = Bytes.try_with_capacity(1024) catch { return Err(TzdbErr.OutOfMemory) }
+    fill_make_tzif(
+        mut output,
+        version,
+        transition_times,
+        transition_types,
+        offsets,
+        dst_flags,
+        leap_times,
+        leap_corrections,
+        footer,
+    ) catch error {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(move output)
+}
+
+fn fill_make_tzif(mut output: Bytes, version: i64, transition_times: []i64,
+    transition_types: []i64, offsets: []i64, dst_flags: []bool,
+    leap_times: []i64, leap_corrections: []i64, footer: String,
+) -> Result[void, TzdbErr] {
     if version == 0 {
         try push_test_tzif_header(
-            output, 0, 0, 0, leap_times.len(), transition_times.len(),
+            mut output, 0, 0, 0, leap_times.len(), transition_times.len(),
             offsets.len(), 8,
         )
         try push_test_tzif_block(
-            output, false, transition_times, transition_types, offsets,
+            mut output, false, transition_times, transition_types, offsets,
             dst_flags, leap_times, leap_corrections,
         )
-        return Ok(output)
+        return Ok(void)
     }
 
-    try push_test_tzif_header(output, version, 0, 0, 0, 0, 1, 8)
-    try push_test_u32(output, 0)
-    try push_test_byte(output, 0)
-    try push_test_byte(output, 0)
-    try push_test_abbreviations(output)
+    try push_test_tzif_header(mut output, version, 0, 0, 0, 0, 1, 8)
+    try push_test_u32(mut output, 0)
+    try push_test_byte(mut output, 0)
+    try push_test_byte(mut output, 0)
+    try push_test_abbreviations(mut output)
     try push_test_tzif_header(
-        output, version, 0, 0, leap_times.len(), transition_times.len(),
+        mut output, version, 0, 0, leap_times.len(), transition_times.len(),
         offsets.len(), 8,
     )
     try push_test_tzif_block(
-        output, true, transition_times, transition_types, offsets, dst_flags,
+        mut output, true, transition_times, transition_types, offsets, dst_flags,
         leap_times, leap_corrections,
     )
-    try push_test_byte(output, 10)
+    try push_test_byte(mut output, 10)
     output.append_str(footer) catch { return Err(TzdbErr.OutOfMemory) }
-    try push_test_byte(output, 10)
-    return Ok(output)
+    try push_test_byte(mut output, 10)
+    return Ok(void)
 }
 
 fn check_unsigned_posix_dst_offset() -> void {
-    let transition_times = Vec[i64].create()
-    let transition_types = Vec[i64].create()
-    let offsets = Vec[i64].create()
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut transition_times = Vec[i64].new()
+    let mut transition_types = Vec[i64].new()
+    let mut offsets = Vec[i64].new()
     offsets.push(-18000)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
-    let leap_times = Vec[i64].create()
-    let leap_corrections = Vec[i64].create()
-    let data = make_tzif(
-        50, transition_times, transition_types, offsets, dst_flags,
-        leap_times, leap_corrections, "EST5EDT4,M3.2.0,M11.1.0",
+    let mut leap_times = Vec[i64].new()
+    let mut leap_corrections = Vec[i64].new()
+    let data = make_tzif(50,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "EST5EDT4,M3.2.0,M11.1.0",
     ) catch {
         fail("could not build unsigned DST offset TZif")
         return
     }
-    let inputs = Vec[TzifInput].create()
-    inputs.push(TzifInput { zone: "Test/UnsignedDst", data: data })
-    let db = compile_tzdb("unsigned-dst-v1", inputs, Vec[ZoneLink].create()) catch {
+    let mut inputs = Vec[TzifInput].new()
+    inputs.push(TzifInput {
+        zone: "Test/UnsignedDst",
+        data: ByteString.from_slice(data.as_slice()),
+    })
+    let mut db = compile_tzdb("unsigned-dst-v1", mut inputs, mut no_links) catch {
         fail("unsigned POSIX DST offset rejected")
         return
     }
-    expect_offset(db, "Test/UnsignedDst", 1704067200, -18000, false, "EST",
+    expect_offset(mut db, "Test/UnsignedDst", 1704067200, -18000, false, "EST",
         "unsigned DST winter",
     )
-    expect_offset(db, "Test/UnsignedDst", 1719792000, -14400, true, "EDT",
+    expect_offset(mut db, "Test/UnsignedDst", 1719792000, -14400, true, "EDT",
         "unsigned DST summer",
     )
     db.destroy()
@@ -787,46 +856,60 @@ fn check_unsigned_posix_dst_offset() -> void {
 }
 
 fn check_permanent_posix_dst() -> void {
-    let transition_times = Vec[i64].create()
-    let transition_types = Vec[i64].create()
-    let offsets = Vec[i64].create()
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut transition_times = Vec[i64].new()
+    let mut transition_types = Vec[i64].new()
+    let mut offsets = Vec[i64].new()
     offsets.push(0)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
-    let leap_times = Vec[i64].create()
-    let leap_corrections = Vec[i64].create()
-    let data = make_tzif(
-        50, transition_times, transition_types, offsets, dst_flags,
-        leap_times, leap_corrections, "XXX3EDT+4,0/0,J365/23",
+    let mut leap_times = Vec[i64].new()
+    let mut leap_corrections = Vec[i64].new()
+    let data = make_tzif(50,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "XXX3EDT+4,0/0,J365/23",
     ) catch {
         fail("could not build permanent DST TZif")
         return
     }
-    let inputs = Vec[TzifInput].create()
-    inputs.push(TzifInput { zone: "Test/PermanentDst", data: data })
-    let db = compile_tzdb("permanent-dst-v1", inputs, Vec[ZoneLink].create()) catch {
+    let mut inputs = Vec[TzifInput].new()
+    inputs.push(TzifInput {
+        zone: "Test/PermanentDst",
+        data: ByteString.from_slice(data.as_slice()),
+    })
+    let mut db = compile_tzdb("permanent-dst-v1", mut inputs, mut no_links) catch {
         fail("permanent DST TZif rejected")
         return
     }
-    expect_offset(db, "Test/PermanentDst", 1704077999, -14400, true, "EDT",
+    expect_offset(mut db, "Test/PermanentDst", 1704077999, -14400, true, "EDT",
         "permanent DST before boundary",
     )
-    expect_offset(db, "Test/PermanentDst", 1704078000, -14400, true, "EDT",
+    expect_offset(mut db, "Test/PermanentDst", 1704078000, -14400, true, "EDT",
         "permanent DST at boundary",
     )
-    expect_offset(db, "Test/PermanentDst", 1704078001, -14400, true, "EDT",
+    expect_offset(mut db, "Test/PermanentDst", 1704078001, -14400, true, "EDT",
         "permanent DST after boundary",
     )
-    expect_offset(db, "Test/PermanentDst", 1717243200, -14400, true, "EDT",
+    expect_offset(mut db, "Test/PermanentDst", 1717243200, -14400, true, "EDT",
         "permanent DST at midyear",
     )
-    expect_unique(db, "Test/PermanentDst", CivilDateTime {
-        year: 2023, month: 12, day: 31, hour: 23, minute: 0, second: 0,
-    }, 1704078000, -14400, "permanent DST local boundary",
+    expect_unique(mut db,
+        "Test/PermanentDst",
+        local_time(2023, 12, 31, 23, 0, 0),
+        1704078000,
+        -14400,
+        "permanent DST local boundary",
     )
-    expect_unique(db, "Test/PermanentDst", CivilDateTime {
-        year: 2024, month: 6, day: 1, hour: 12, minute: 0, second: 0,
-    }, 1717257600, -14400, "permanent DST local midyear",
+    expect_unique(mut db,
+        "Test/PermanentDst",
+        local_time(2024, 6, 1, 12, 0, 0),
+        1717257600,
+        -14400,
+        "permanent DST local midyear",
     )
     db.destroy()
     inputs.destroy()
@@ -840,30 +923,41 @@ fn check_permanent_posix_dst() -> void {
 }
 
 fn check_low_posix_boundary() -> void {
-    let transition_times = Vec[i64].create()
-    let transition_types = Vec[i64].create()
-    let offsets = Vec[i64].create()
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut transition_times = Vec[i64].new()
+    let mut transition_types = Vec[i64].new()
+    let mut offsets = Vec[i64].new()
     offsets.push(0)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
-    let leap_times = Vec[i64].create()
-    let leap_corrections = Vec[i64].create()
-    let data = make_tzif(
-        50, transition_times, transition_types, offsets, dst_flags,
-        leap_times, leap_corrections, "XXX-14YYY-15,M3.5.0,M10.5.0",
+    let mut leap_times = Vec[i64].new()
+    let mut leap_corrections = Vec[i64].new()
+    let data = make_tzif(50,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "XXX-14YYY-15,M3.5.0,M10.5.0",
     ) catch {
         fail("could not build low-boundary POSIX TZif")
         return
     }
-    let inputs = Vec[TzifInput].create()
-    inputs.push(TzifInput { zone: "Test/LowBoundary", data: data })
-    let db = compile_tzdb("low-boundary-v1", inputs, Vec[ZoneLink].create()) catch {
+    let mut inputs = Vec[TzifInput].new()
+    inputs.push(TzifInput {
+        zone: "Test/LowBoundary",
+        data: ByteString.from_slice(data.as_slice()),
+    })
+    let mut db = compile_tzdb("low-boundary-v1", mut inputs, mut no_links) catch {
         fail("low-boundary POSIX TZif rejected")
         return
     }
-    expect_unique(db, "Test/LowBoundary", CivilDateTime {
-        year: -9999, month: 1, day: 1, hour: 0, minute: 0, second: 0,
-    }, -377705167200, 50400, "POSIX lower civil boundary",
+    expect_unique(mut db,
+        "Test/LowBoundary",
+        local_time(-9999, 1, 1, 0, 0, 0),
+        -377705167200,
+        50400,
+        "POSIX lower civil boundary",
     )
     db.destroy()
     inputs.destroy()
@@ -877,40 +971,50 @@ fn check_low_posix_boundary() -> void {
 }
 
 fn check_extreme_gap_transition() -> void {
-    let transition_times = Vec[i64].create()
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut transition_times = Vec[i64].new()
     transition_times.push(-9223372036854775808)
     transition_times.push(1699164000)
     transition_times.push(1710054000)
-    let transition_types = Vec[i64].create()
+    let mut transition_types = Vec[i64].new()
     transition_types.push(1)
     transition_types.push(2)
     transition_types.push(1)
-    let offsets = Vec[i64].create()
+    let mut offsets = Vec[i64].new()
     offsets.push(-18000)
     offsets.push(-14400)
     offsets.push(-18000)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
     dst_flags.push(false)
     dst_flags.push(false)
-    let leap_times = Vec[i64].create()
-    let leap_corrections = Vec[i64].create()
-    let data = make_tzif(
-        50, transition_times, transition_types, offsets, dst_flags,
-        leap_times, leap_corrections, "",
+    let mut leap_times = Vec[i64].new()
+    let mut leap_corrections = Vec[i64].new()
+    let data = make_tzif(50,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "",
     ) catch {
         fail("could not build extreme transition TZif")
         return
     }
-    let inputs = Vec[TzifInput].create()
-    inputs.push(TzifInput { zone: "Test/ExtremeGap", data: data })
-    let db = compile_tzdb("extreme-gap-v1", inputs, Vec[ZoneLink].create()) catch {
+    let mut inputs = Vec[TzifInput].new()
+    inputs.push(TzifInput { zone: "Test/ExtremeGap", data: ByteString.from_slice(data.as_slice()) })
+    let mut db = compile_tzdb("extreme-gap-v1", mut inputs, mut no_links) catch {
         fail("extreme transition TZif rejected")
         return
     }
-    expect_gap(db, "Test/ExtremeGap", CivilDateTime {
-        year: 2024, month: 3, day: 10, hour: 2, minute: 30, second: 0,
-    }, 1710054000, 1710036000, 1710039600, -18000, -14400,
+    expect_gap(mut db,
+        "Test/ExtremeGap",
+        local_time(2024, 3, 10, 2, 30, 0),
+        1710054000,
+        1710036000,
+        1710039600,
+        -18000,
+        -14400,
         "gap after extreme transition",
     )
     db.destroy()
@@ -925,30 +1029,38 @@ fn check_extreme_gap_transition() -> void {
 }
 
 fn check_leap_transition_scale() -> void {
-    let transition_times = Vec[i64].create()
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut transition_times = Vec[i64].new()
     transition_times.push(78796801)
-    let transition_types = Vec[i64].create()
+    let mut transition_types = Vec[i64].new()
     transition_types.push(1)
-    let offsets = Vec[i64].create()
+    let mut offsets = Vec[i64].new()
     offsets.push(0)
     offsets.push(3600)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
     dst_flags.push(true)
-    let leap_times = Vec[i64].create()
+    let mut leap_times = Vec[i64].new()
     leap_times.push(78796800)
-    let leap_corrections = Vec[i64].create()
+    let mut leap_corrections = Vec[i64].new()
     leap_corrections.push(1)
-    let data = make_tzif(
-        0, transition_times, transition_types, offsets, dst_flags,
-        leap_times, leap_corrections, "",
+    let data = make_tzif(0,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "",
     ) catch {
         fail("could not build leap transition TZif")
         return
     }
-    let inputs = Vec[TzifInput].create()
-    inputs.push(TzifInput { zone: "Test/LeapTransition", data: data })
-    let db = compile_tzdb("leap-transition-v1", inputs, Vec[ZoneLink].create()) catch {
+    let mut inputs = Vec[TzifInput].new()
+    inputs.push(TzifInput {
+        zone: "Test/LeapTransition",
+        data: ByteString.from_slice(data.as_slice()),
+    })
+    let mut db = compile_tzdb("leap-transition-v1", mut inputs, mut no_links) catch {
         fail("leap transition TZif rejected")
         return
     }
@@ -957,15 +1069,18 @@ fn check_leap_transition_scale() -> void {
         return
     }
     expect_i64(transition.at_unix_secs, 78796800, "leap transition POSIX instant")
-    expect_offset(db, "Test/LeapTransition", 78796799, 0, false, "STD",
+    expect_offset(mut db, "Test/LeapTransition", 78796799, 0, false, "STD",
         "leap transition before",
     )
-    expect_offset(db, "Test/LeapTransition", 78796800, 3600, true, "DST",
+    expect_offset(mut db, "Test/LeapTransition", 78796800, 3600, true, "DST",
         "leap transition at POSIX instant",
     )
-    expect_unique(db, "Test/LeapTransition", CivilDateTime {
-        year: 1972, month: 7, day: 1, hour: 1, minute: 0, second: 0,
-    }, 78796800, 3600, "leap-aware local resolution",
+    expect_unique(mut db,
+        "Test/LeapTransition",
+        local_time(1972, 7, 1, 1, 0, 0),
+        78796800,
+        3600,
+        "leap-aware local resolution",
     )
     db.destroy()
     inputs.destroy()
@@ -979,32 +1094,40 @@ fn check_leap_transition_scale() -> void {
 }
 
 fn check_v4_leap_tables() -> void {
-    let transition_times = Vec[i64].create()
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut transition_times = Vec[i64].new()
     transition_times.push(78796900)
-    let transition_types = Vec[i64].create()
+    let mut transition_types = Vec[i64].new()
     transition_types.push(1)
-    let offsets = Vec[i64].create()
+    let mut offsets = Vec[i64].new()
     offsets.push(0)
     offsets.push(3600)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
     dst_flags.push(true)
-    let leap_times = Vec[i64].create()
+    let mut leap_times = Vec[i64].new()
     leap_times.push(78796800)
     leap_times.push(94694400)
-    let leap_corrections = Vec[i64].create()
+    let mut leap_corrections = Vec[i64].new()
     leap_corrections.push(27)
     leap_corrections.push(28)
-    let data = make_tzif(
-        52, transition_times, transition_types, offsets, dst_flags,
-        leap_times, leap_corrections, "",
+    let data = make_tzif(52,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "",
     ) catch {
         fail("could not build truncated leap TZif")
         return
     }
-    let inputs = Vec[TzifInput].create()
-    inputs.push(TzifInput { zone: "Test/LeapTruncated", data: data })
-    let db = compile_tzdb("leap-truncated-v1", inputs, Vec[ZoneLink].create()) catch {
+    let mut inputs = Vec[TzifInput].new()
+    inputs.push(TzifInput {
+        zone: "Test/LeapTruncated",
+        data: ByteString.from_slice(data.as_slice()),
+    })
+    let mut db = compile_tzdb("leap-truncated-v1", mut inputs, mut no_links) catch {
         fail("v4 truncated leap TZif rejected")
         return
     }
@@ -1013,10 +1136,10 @@ fn check_v4_leap_tables() -> void {
         return
     }
     expect_i64(transition.at_unix_secs, 78796873, "truncated leap transition instant")
-    expect_offset(db, "Test/LeapTruncated", 78796872, 0, false, "STD",
+    expect_offset(mut db, "Test/LeapTruncated", 78796872, 0, false, "STD",
         "truncated leap before",
     )
-    expect_offset(db, "Test/LeapTruncated", 78796873, 3600, true, "DST",
+    expect_offset(mut db, "Test/LeapTruncated", 78796873, 3600, true, "DST",
         "truncated leap after",
     )
     db.destroy()
@@ -1029,36 +1152,41 @@ fn check_v4_leap_tables() -> void {
     leap_corrections.destroy()
     data.destroy()
 
-    let exp_transition_times = Vec[i64].create()
+    let mut exp_transition_times = Vec[i64].new()
     exp_transition_times.push(99000000)
     exp_transition_times.push(100000001)
-    let exp_transition_types = Vec[i64].create()
+    let mut exp_transition_types = Vec[i64].new()
     exp_transition_types.push(1)
     exp_transition_types.push(0)
-    let exp_offsets = Vec[i64].create()
+    let mut exp_offsets = Vec[i64].new()
     exp_offsets.push(0)
     exp_offsets.push(3600)
-    let exp_dst_flags = Vec[bool].create()
+    let mut exp_dst_flags = Vec[bool].new()
     exp_dst_flags.push(false)
     exp_dst_flags.push(true)
-    let exp_leap_times = Vec[i64].create()
+    let mut exp_leap_times = Vec[i64].new()
     exp_leap_times.push(78796800)
     exp_leap_times.push(94694400)
     exp_leap_times.push(100000000)
-    let exp_leap_corrections = Vec[i64].create()
+    let mut exp_leap_corrections = Vec[i64].new()
     exp_leap_corrections.push(1)
     exp_leap_corrections.push(2)
     exp_leap_corrections.push(2)
-    let exp_data = make_tzif(
-        52, exp_transition_times, exp_transition_types, exp_offsets,
-        exp_dst_flags, exp_leap_times, exp_leap_corrections, "",
+    let exp_data = make_tzif(52,
+        exp_transition_times.as_slice(),
+        exp_transition_types.as_slice(),
+        exp_offsets.as_slice(),
+        exp_dst_flags.as_slice(), exp_leap_times.as_slice(), exp_leap_corrections.as_slice(), "",
     ) catch {
         fail("could not build expiring leap TZif")
         return
     }
-    let exp_inputs = Vec[TzifInput].create()
-    exp_inputs.push(TzifInput { zone: "Test/LeapExpiring", data: exp_data })
-    let exp_db = compile_tzdb("leap-expiring-v1", exp_inputs, Vec[ZoneLink].create()) catch {
+    let mut exp_inputs = Vec[TzifInput].new()
+    exp_inputs.push(TzifInput {
+        zone: "Test/LeapExpiring",
+        data: ByteString.from_slice(exp_data.as_slice()),
+    })
+    let mut exp_db = compile_tzdb("leap-expiring-v1", mut exp_inputs, mut no_links) catch {
         fail("v4 expiring leap TZif rejected")
         return
     }
@@ -1072,10 +1200,10 @@ fn check_v4_leap_tables() -> void {
         return
     }
     expect_i64(after.at_unix_secs, 99999999, "post-expiration transition instant")
-    expect_offset(exp_db, "Test/LeapExpiring", 99999998, 3600, true, "DST",
+    expect_offset(mut exp_db, "Test/LeapExpiring", 99999998, 3600, true, "DST",
         "post-expiration before transition",
     )
-    expect_offset(exp_db, "Test/LeapExpiring", 99999999, 0, false, "STD",
+    expect_offset(mut exp_db, "Test/LeapExpiring", 99999999, 0, false, "STD",
         "post-expiration transition",
     )
     exp_db.destroy()
@@ -1088,29 +1216,34 @@ fn check_v4_leap_tables() -> void {
     exp_leap_corrections.destroy()
     exp_data.destroy()
 
-    let zero_transition_times = Vec[i64].create()
-    let zero_transition_types = Vec[i64].create()
-    let zero_offsets = Vec[i64].create()
+    let mut zero_transition_times = Vec[i64].new()
+    let mut zero_transition_types = Vec[i64].new()
+    let mut zero_offsets = Vec[i64].new()
     zero_offsets.push(0)
-    let zero_dst_flags = Vec[bool].create()
+    let mut zero_dst_flags = Vec[bool].new()
     zero_dst_flags.push(false)
-    let zero_times = Vec[i64].create()
+    let mut zero_times = Vec[i64].new()
     zero_times.push(78796800)
     zero_times.push(94694400)
-    let zero_corrections = Vec[i64].create()
+    let mut zero_corrections = Vec[i64].new()
     zero_corrections.push(0)
     zero_corrections.push(1)
-    let zero_data = make_tzif(
-        52, zero_transition_times, zero_transition_types, zero_offsets,
-        zero_dst_flags,
-        zero_times, zero_corrections, "",
+    let zero_data = make_tzif(52,
+        zero_transition_times.as_slice(),
+        zero_transition_types.as_slice(),
+        zero_offsets.as_slice(),
+        zero_dst_flags.as_slice(),
+        zero_times.as_slice(), zero_corrections.as_slice(), "",
     ) catch {
         fail("could not build zero-correction leap TZif")
         return
     }
-    let zero_inputs = Vec[TzifInput].create()
-    zero_inputs.push(TzifInput { zone: "Test/LeapZero", data: zero_data })
-    let zero_db = compile_tzdb("leap-zero-v1", zero_inputs, Vec[ZoneLink].create()) catch {
+    let mut zero_inputs = Vec[TzifInput].new()
+    zero_inputs.push(TzifInput {
+        zone: "Test/LeapZero",
+        data: ByteString.from_slice(zero_data.as_slice()),
+    })
+    let mut zero_db = compile_tzdb("leap-zero-v1", mut zero_inputs, mut no_links) catch {
         fail("v4 zero-correction leap TZif rejected")
         return
     }
@@ -1126,12 +1259,14 @@ fn check_v4_leap_tables() -> void {
     zero_data.destroy()
 }
 
-fn expect_tzif_compile_error(data: Bytes, expected: TzdbErr, label: String) -> void {
-    let inputs = Vec[TzifInput].create()
+fn expect_tzif_compile_error(data: ByteString, expected: TzdbErr, label: String) -> void {
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
+    let mut inputs = Vec[TzifInput].new()
     inputs.push(TzifInput { zone: "Test/InvalidLeap", data: data })
-    match compile_tzdb("invalid-leap-v1", inputs, Vec[ZoneLink].create()) {
+    match compile_tzdb("invalid-leap-v1", mut inputs, mut no_links) {
         Err(error) => { expect_bool(error == expected, true, label) },
-        Ok(db) => {
+        Ok(move db) => {
             db.destroy()
             fail(label + " accepted")
         },
@@ -1140,78 +1275,90 @@ fn expect_tzif_compile_error(data: Bytes, expected: TzdbErr, label: String) -> v
 }
 
 fn check_leap_validation() -> void {
-    let transitions = Vec[i64].create()
-    let transition_types = Vec[i64].create()
-    let offsets = Vec[i64].create()
+    let mut transitions = Vec[i64].new()
+    let mut transition_types = Vec[i64].new()
+    let mut offsets = Vec[i64].new()
     offsets.push(0)
-    let dst_flags = Vec[bool].create()
+    let mut dst_flags = Vec[bool].new()
     dst_flags.push(false)
 
-    let truncated_times = Vec[i64].create()
+    let mut truncated_times = Vec[i64].new()
     truncated_times.push(78796800)
-    let truncated_corrections = Vec[i64].create()
+    let mut truncated_corrections = Vec[i64].new()
     truncated_corrections.push(27)
-    let truncated = make_tzif(
-        50, transitions, transition_types, offsets, dst_flags,
-        truncated_times, truncated_corrections, "",
+    let truncated = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        truncated_times.as_slice(), truncated_corrections.as_slice(), "",
     ) catch {
         fail("could not build v2 truncated leap TZif")
         return
     }
-    expect_tzif_compile_error(truncated, TzdbErr.MalformedTzif,
+    expect_tzif_compile_error(ByteString.from_slice(truncated.as_slice()), TzdbErr.MalformedTzif,
         "v2 truncated leap table",
     )
 
-    let expired_times = Vec[i64].create()
+    let mut expired_times = Vec[i64].new()
     expired_times.push(78796800)
     expired_times.push(94694400)
-    let expired_corrections = Vec[i64].create()
+    let mut expired_corrections = Vec[i64].new()
     expired_corrections.push(1)
     expired_corrections.push(1)
-    let expired = make_tzif(
-        50, transitions, transition_types, offsets, dst_flags,
-        expired_times, expired_corrections, "",
+    let expired = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        expired_times.as_slice(), expired_corrections.as_slice(), "",
     ) catch {
         fail("could not build v2 expiring leap TZif")
         return
     }
-    expect_tzif_compile_error(expired, TzdbErr.MalformedTzif,
+    expect_tzif_compile_error(ByteString.from_slice(expired.as_slice()), TzdbErr.MalformedTzif,
         "v2 expiring leap table",
     )
 
-    let bad_jump_times = Vec[i64].create()
+    let mut bad_jump_times = Vec[i64].new()
     bad_jump_times.push(78796800)
     bad_jump_times.push(94694400)
-    let bad_jump_corrections = Vec[i64].create()
+    let mut bad_jump_corrections = Vec[i64].new()
     bad_jump_corrections.push(27)
     bad_jump_corrections.push(29)
-    let bad_jump = make_tzif(
-        52, transitions, transition_types, offsets, dst_flags,
-        bad_jump_times, bad_jump_corrections, "",
+    let bad_jump = make_tzif(52,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        bad_jump_times.as_slice(), bad_jump_corrections.as_slice(), "",
     ) catch {
         fail("could not build bad leap jump TZif")
         return
     }
-    expect_tzif_compile_error(bad_jump, TzdbErr.MalformedTzif,
+    expect_tzif_compile_error(ByteString.from_slice(bad_jump.as_slice()), TzdbErr.MalformedTzif,
         "leap correction jump",
     )
 
-    let early_expiry_times = Vec[i64].create()
+    let mut early_expiry_times = Vec[i64].new()
     early_expiry_times.push(78796800)
     early_expiry_times.push(94694400)
     early_expiry_times.push(100000000)
-    let early_expiry_corrections = Vec[i64].create()
+    let mut early_expiry_corrections = Vec[i64].new()
     early_expiry_corrections.push(1)
     early_expiry_corrections.push(1)
     early_expiry_corrections.push(2)
-    let early_expiry = make_tzif(
-        52, transitions, transition_types, offsets, dst_flags,
-        early_expiry_times, early_expiry_corrections, "",
+    let early_expiry = make_tzif(52,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        early_expiry_times.as_slice(), early_expiry_corrections.as_slice(), "",
     ) catch {
         fail("could not build misplaced leap expiry TZif")
         return
     }
-    expect_tzif_compile_error(early_expiry, TzdbErr.MalformedTzif,
+    expect_tzif_compile_error(ByteString.from_slice(early_expiry.as_slice()), TzdbErr.MalformedTzif,
         "leap expiry not last",
     )
 
@@ -1233,72 +1380,68 @@ fn check_leap_validation() -> void {
     early_expiry.destroy()
 }
 
-fn check_errors(db: Tzdb, data: Vec[Bytes]) -> void {
+fn check_errors(mut db: Tzdb, utc: ByteString) -> void {
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.destroy()
     match db.offset_at("No/Such", 0) {
         Err(error) => { expect_bool(error == TzdbErr.UnknownZone, true, "unknown offset") },
         Ok(_) => { fail("unknown zone offset accepted") },
     }
-    match db.resolve_local("No/Such", CivilDateTime {
-        year: 2024, month: 1, day: 1, hour: 0, minute: 0, second: 0,
-    },
+    match db.resolve_local("No/Such", local_time(2024, 1, 1, 0, 0, 0),
     ) {
         Err(error) => { expect_bool(error == TzdbErr.UnknownZone, true, "unknown local") },
         Ok(_) => { fail("unknown zone local accepted") },
     }
 
-    let Some(utc) = data.get(0) else {
-        fail("missing UTC bytes")
-        return
-    }
-    let duplicate = Vec[TzifInput].create()
+    let mut duplicate = Vec[TzifInput].new()
     duplicate.push(TzifInput { zone: "UTC", data: utc })
     duplicate.push(TzifInput { zone: "UTC", data: utc })
-    match compile_tzdb(VERSION, duplicate, Vec[ZoneLink].create()) {
+    match compile_tzdb(VERSION, mut duplicate, mut no_links) {
         Err(error) => { expect_bool(error == TzdbErr.DuplicateZone, true, "duplicate zone") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("duplicate zone accepted")
         },
     }
     duplicate.destroy()
 
-    let invalid_name = Vec[TzifInput].create()
+    let mut invalid_name = Vec[TzifInput].new()
     invalid_name.push(TzifInput { zone: "../UTC", data: utc })
-    match compile_tzdb(VERSION, invalid_name, Vec[ZoneLink].create()) {
+    match compile_tzdb(VERSION, mut invalid_name, mut no_links) {
         Err(error) => { expect_bool(error == TzdbErr.InvalidZoneName, true, "invalid name") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("invalid zone name accepted")
         },
     }
     invalid_name.destroy()
 
-    let one = Vec[TzifInput].create()
+    let mut one = Vec[TzifInput].new()
     one.push(TzifInput { zone: "UTC", data: utc })
-    match compile_tzdb("", one, Vec[ZoneLink].create()) {
+    match compile_tzdb("", mut one, mut no_links) {
         Err(error) => { expect_bool(error == TzdbErr.InvalidVersion, true, "empty version") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("empty version accepted")
         },
     }
-    let cycle = Vec[ZoneLink].create()
+    let mut cycle = Vec[ZoneLink].new()
     cycle.push(ZoneLink { alias: "A/One", target: "B/Two" })
     cycle.push(ZoneLink { alias: "B/Two", target: "A/One" })
-    match compile_tzdb(VERSION, one, cycle) {
+    match compile_tzdb(VERSION, mut one, mut cycle) {
         Err(error) => { expect_bool(error == TzdbErr.InvalidLink, true, "link cycle") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("link cycle accepted")
         },
     }
     cycle.destroy()
 
-    let dangling = Vec[ZoneLink].create()
+    let mut dangling = Vec[ZoneLink].new()
     dangling.push(ZoneLink { alias: "A/Link", target: "Missing/Zone" })
-    match compile_tzdb(VERSION, one, dangling) {
+    match compile_tzdb(VERSION, mut one, mut dangling) {
         Err(error) => { expect_bool(error == TzdbErr.InvalidLink, true, "dangling link") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("dangling link accepted")
         },
@@ -1306,9 +1449,11 @@ fn check_errors(db: Tzdb, data: Vec[Bytes]) -> void {
     dangling.destroy()
     one.destroy()
 
-    match compile_tzdb(VERSION, Vec[TzifInput].create(), Vec[ZoneLink].create()) {
+    let mut empty = Vec[TzifInput].new()
+    defer empty.destroy()
+    match compile_tzdb(VERSION, mut empty, mut no_links) {
         Err(error) => { expect_bool(error == TzdbErr.EmptyDatabase, true, "empty compile") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("empty compile accepted")
         },
@@ -1318,11 +1463,14 @@ fn check_errors(db: Tzdb, data: Vec[Bytes]) -> void {
         fail("could not create malformed bytes")
         return
     }
-    let malformed = Vec[TzifInput].create()
-    malformed.push(TzifInput { zone: "Bad/Data", data: malformed_data })
-    match compile_tzdb(VERSION, malformed, Vec[ZoneLink].create()) {
+    let mut malformed = Vec[TzifInput].new()
+    malformed.push(TzifInput {
+        zone: "Bad/Data",
+        data: ByteString.from_slice(malformed_data.as_slice()),
+    })
+    match compile_tzdb(VERSION, mut malformed, mut no_links) {
         Err(error) => { expect_bool(error == TzdbErr.MalformedTzif, true, "malformed TZif") },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("malformed TZif accepted")
         },
@@ -1334,17 +1482,17 @@ fn check_errors(db: Tzdb, data: Vec[Bytes]) -> void {
         fail("could not build leap TZif")
         return
     }
-    let leap = Vec[TzifInput].create()
-    leap.push(TzifInput { zone: "Test/Leap", data: leap_data })
-    let leap_db = compile_tzdb("leap-v1", leap, Vec[ZoneLink].create()) catch {
+    let mut leap = Vec[TzifInput].new()
+    leap.push(TzifInput { zone: "Test/Leap", data: ByteString.from_slice(leap_data.as_slice()) })
+    let mut leap_db = compile_tzdb("leap-v1", mut leap, mut no_links) catch {
         fail("leap-record TZif rejected")
         return
     }
     expect_i64(leap_db.transition_count("Test/Leap") catch { -1 }, 0,
         "leap fixture transitions",
     )
-    expect_offset(leap_db, "Test/Leap", 0, 0, false, "UTC", "leap fixture epoch")
-    expect_offset(leap_db, "Test/Leap", 78796801, 0, false, "UTC",
+    expect_offset(mut leap_db, "Test/Leap", 0, 0, false, "UTC", "leap fixture epoch")
+    expect_offset(mut leap_db, "Test/Leap", 78796801, 0, false, "UTC",
         "leap fixture after leap",
     )
     leap_db.destroy()
@@ -1355,15 +1503,18 @@ fn check_errors(db: Tzdb, data: Vec[Bytes]) -> void {
         fail("could not build unsupported TZif")
         return
     }
-    let unsupported = Vec[TzifInput].create()
-    unsupported.push(TzifInput { zone: "Bad/Version", data: unsupported_data })
-    match compile_tzdb(VERSION, unsupported, Vec[ZoneLink].create()) {
+    let mut unsupported = Vec[TzifInput].new()
+    unsupported.push(TzifInput {
+        zone: "Bad/Version",
+        data: ByteString.from_slice(unsupported_data.as_slice()),
+    })
+    match compile_tzdb(VERSION, mut unsupported, mut no_links) {
         Err(error) => {
             expect_bool(error == TzdbErr.UnsupportedTzifVersion, true,
                 "unsupported TZif version",
             )
         },
-        Ok(value) => {
+        Ok(move value) => {
             value.destroy()
             fail("unsupported TZif version accepted")
         },
@@ -1377,39 +1528,34 @@ fn main() -> i64 {
         fail("could not open repository root")
         return 1
     }
-    let data = Vec[Bytes].with_capacity(5)
-    let inputs = Vec[TzifInput].with_capacity(5)
-    add_fixture(fs, data, inputs, "UTC", "tests/dwu/010/fixtures/UTC.tzif", HASH_UTC)
-    add_fixture(fs, data, inputs, "Etc/GMT+5",
+    let mut forward = Vec[TzifInput].with_capacity(5)
+    add_fixture(fs, mut forward, "UTC", "tests/dwu/010/fixtures/UTC.tzif", HASH_UTC)
+    add_fixture(fs, mut forward, "Etc/GMT+5",
         "tests/dwu/010/fixtures/Etc_GMT_plus5.tzif", HASH_GMT_PLUS5,
     )
-    add_fixture(fs, data, inputs, "America/New_York",
+    add_fixture(fs, mut forward, "America/New_York",
         "tests/dwu/010/fixtures/America_New_York.tzif", HASH_NEW_YORK,
     )
-    add_fixture(fs, data, inputs, "Europe/Berlin",
+    add_fixture(fs, mut forward, "Europe/Berlin",
         "tests/dwu/010/fixtures/Europe_Berlin.tzif", HASH_BERLIN,
     )
-    add_fixture(fs, data, inputs, "Australia/Lord_Howe",
+    add_fixture(fs, mut forward, "Australia/Lord_Howe",
         "tests/dwu/010/fixtures/Australia_Lord_Howe.tzif", HASH_LORD_HOWE,
     )
-    inputs.destroy()
-
-    let names = Vec[String].create()
-    names.push("UTC")
-    names.push("Etc/GMT+5")
-    names.push("America/New_York")
-    names.push("Europe/Berlin")
-    names.push("Australia/Lord_Howe")
-
-    let forward = collect_inputs(data, names, false)
-    let reverse = collect_inputs(data, names, true)
-    let forward_links = make_links(false)
-    let reverse_links = make_links(true)
-    let db = compile_tzdb(VERSION, forward, forward_links) catch {
+    let utc = forward[0].data
+    let mut reverse = Vec[TzifInput].with_capacity(forward.len())
+    let mut i = forward.len()
+    while i > 0 {
+        i -= 1
+        reverse.push(forward[i])
+    }
+    let mut forward_links = make_links(false)
+    let mut reverse_links = make_links(true)
+    let mut db = compile_tzdb(VERSION, mut forward, mut forward_links) catch {
         fail("forward compilation failed")
         return 2
     }
-    let reverse_db = compile_tzdb(VERSION, reverse, reverse_links) catch {
+    let mut reverse_db = compile_tzdb(VERSION, mut reverse, mut reverse_links) catch {
         fail("reverse compilation failed")
         return 3
     }
@@ -1424,13 +1570,13 @@ fn main() -> i64 {
     expect_str(db.source_digest, SOURCE_DIGEST, "pinned source digest")
     expect_str(db.digest, MODEL_DIGEST, "pinned model digest")
     expect_i64(db.digest.len(), 64, "SHA-256 digest width")
-    check_same_model(db, reverse_db)
-    check_transition_tables(db)
-    check_read_only_zone_tables(db)
-    check_offsets(db)
-    check_local_resolution(db)
-    check_links(db)
-    check_link_limit(data)
+    check_same_model(mut db, mut reverse_db)
+    check_transition_tables(mut db)
+    check_read_only_zone_tables(mut db)
+    check_offsets(mut db)
+    check_local_resolution(mut db)
+    check_links(mut db)
+    check_link_limit(utc)
     check_unsigned_posix_dst_offset()
     check_permanent_posix_dst()
     check_low_posix_boundary()
@@ -1438,18 +1584,10 @@ fn main() -> i64 {
     check_leap_transition_scale()
     check_v4_leap_tables()
     check_leap_validation()
-    check_errors(db, data)
+    check_errors(mut db, utc)
 
     db.destroy()
     reverse_db.destroy()
-    names.destroy()
-    let mut index = 0
-    while index < data.len() {
-        let Some(bytes) = data.get(index) else { break }
-        bytes.destroy()
-        index += 1
-    }
-    data.destroy()
     fs.destroy()
     println("dwu-010 tzdb transitions PASS")
     return 0

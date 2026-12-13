@@ -1,0 +1,350 @@
+//! Exact decimal values for JSON Schema numeric assertions.
+
+package x.schema.json2020
+
+import std.collections.{Vec}
+import std.internal.rt
+import std.text.scan.{byte_at, byte_len}
+
+const POWER_BASE: i64 = 1000000000000000000
+
+// Store the final 18 digits inline. A prefix is needed only for exponents
+// larger than the native range. The JSON input cap bounds all power shifts.
+struct DecimalPower {
+    negative: bool,
+    prefix: String,
+    tail: i64,
+}
+
+struct ExactNumber {
+    negative: bool,
+    digits: String,
+    // The value is digits * 10^(order - digits.len), with the given sign.
+    order: DecimalPower,
+}
+
+fn zero_number() -> ExactNumber {
+    return ExactNumber {
+        negative: false,
+        digits: "",
+        order: DecimalPower { negative: false, prefix: "", tail: 0 },
+    }
+}
+
+fn decimal_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn decimal_slice(text: String, start: i64, end: i64) -> String {
+    return unsafe { keel_str_slice_cstr(text, start, end) }
+}
+
+// Adjust a nonzero unsigned decimal prefix by one at an inline tail boundary.
+fn step_power_prefix(prefix: String, increase: bool) -> String {
+    let size = byte_len(prefix)
+    let boundary = if increase { 57 } else { 48 }
+    let fill = if increase { 48 } else { 57 }
+    let mut index = size - 1
+    while index >= 0 && byte_at(prefix, index) == boundary {
+        index -= 1
+    }
+    let output = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(output) } }
+    if index < 0 {
+        unsafe { keel_buf_push_byte(output, 49) }
+    } else {
+        let digit = byte_at(prefix, index) + (if increase { 1 } else { -1 })
+        unsafe { keel_buf_push_str(output, decimal_slice(prefix, 0, index)) }
+        if index > 0 || digit != 48 {
+            unsafe { keel_buf_push_byte(output, digit) }
+        }
+    }
+    index += 1
+    while index < size {
+        unsafe { keel_buf_push_byte(output, fill) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(output) } + ""
+}
+
+fn shift_power(power: DecimalPower, offset: i64) -> DecimalPower {
+    let mut negative = power.negative
+    let mut prefix = power.prefix
+    let mut tail = power.tail + (if negative { -offset } else { offset })
+    if tail >= POWER_BASE {
+        tail -= POWER_BASE
+        prefix = step_power_prefix(prefix, true)
+    } else if tail < 0 {
+        if prefix == "" {
+            tail = -tail
+            negative = !negative
+        } else {
+            tail += POWER_BASE
+            prefix = step_power_prefix(prefix, false)
+        }
+    }
+    return DecimalPower {
+        negative: negative && (prefix != "" || tail != 0),
+        prefix: prefix,
+        tail: tail,
+    }
+}
+
+fn parse_power(token: String, mut start: i64, end: i64) -> DecimalPower {
+    let negative = byte_at(token, start) == 45
+    if negative || byte_at(token, start) == 43 {
+        start += 1
+    }
+    while start < end && byte_at(token, start) == 48 {
+        start += 1
+    }
+    let tail_start = if end - start > 18 { end - 18 } else { start }
+    let mut tail = 0
+    let mut pos = tail_start
+    while pos < end {
+        tail = tail * 10 + byte_at(token, pos) - 48
+        pos += 1
+    }
+    return DecimalPower {
+        negative: negative && start < end,
+        prefix: decimal_slice(token, start, tail_start),
+        tail: tail,
+    }
+}
+
+// The cursor has already checked the token's JSON number grammar.
+fn parse_number(token: String) -> ExactNumber {
+    let size = byte_len(token)
+    let negative = byte_at(token, 0) == 45
+    let mut pos = if negative { 1 } else { 0 }
+    let mut decimal = -1
+    let mut digits = 0
+    let mut first = -1
+    let mut last = -1
+    let mut first_digit = 0
+    while pos < size {
+        let ch = byte_at(token, pos)
+        if ch == 69 || ch == 101 {
+            break
+        }
+        if ch == 46 {
+            decimal = digits
+        } else {
+            if ch != 48 {
+                if first < 0 {
+                    first = pos
+                    first_digit = digits
+                }
+                last = pos
+            }
+            digits += 1
+        }
+        pos += 1
+    }
+    if first < 0 {
+        return zero_number()
+    }
+    let integer_digits = if decimal < 0 { digits } else { decimal }
+    let power = parse_power(token, if pos < size { pos + 1 } else { size }, size)
+    let dot = (if negative { 1 } else { 0 }) + integer_digits
+    let coefficient = if dot > first && dot < last {
+        decimal_slice(token, first, dot) + decimal_slice(token, dot + 1, last + 1)
+    } else {
+        decimal_slice(token, first, last + 1)
+    }
+    return ExactNumber {
+        negative: negative,
+        digits: coefficient,
+        order: shift_power(power, integer_digits - first_digit),
+    }
+}
+
+fn compare_integer(a: i64, b: i64) -> i64 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn compare_digits(a: String, b: String) -> i64 {
+    let a_size = byte_len(a)
+    let b_size = byte_len(b)
+    let mut index = 0
+    while index < a_size && index < b_size {
+        let ordering = compare_integer(byte_at(a, index), byte_at(b, index))
+        if ordering != 0 {
+            return ordering
+        }
+        index += 1
+    }
+    return compare_integer(a_size, b_size)
+}
+
+fn compare_power(a: DecimalPower, b: DecimalPower) -> i64 {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 }
+    }
+    let mut ordering = compare_integer(byte_len(a.prefix), byte_len(b.prefix))
+    if ordering == 0 {
+        ordering = compare_digits(a.prefix, b.prefix)
+    }
+    if ordering == 0 {
+        ordering = compare_integer(a.tail, b.tail)
+    }
+    return if a.negative { -ordering } else { ordering }
+}
+
+fn compare_numbers(a: ExactNumber, b: ExactNumber) -> i64 {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 }
+    }
+    if a.digits == "" || b.digits == "" {
+        return compare_integer(byte_len(a.digits), byte_len(b.digits))
+    }
+    let ordering = compare_power(a.order, b.order)
+    let magnitude = if ordering != 0 { ordering } else { compare_digits(a.digits, b.digits) }
+    return if a.negative { -magnitude } else { magnitude }
+}
+
+fn is_integral_number(value: ExactNumber) -> bool {
+    return !value.order.negative &&
+    (value.order.prefix != "" || value.order.tail >= byte_len(value.digits))
+}
+
+fn number_cardinality(value: ExactNumber) -> Option[i64] {
+    if value.negative || !is_integral_number(value) || value.order.prefix != "" ||
+    value.order.tail > 19 {
+        return None
+    }
+    let mut count = 0
+    let mut index = 0
+    while index < value.order.tail {
+        let digit = if index < byte_len(value.digits) { byte_at(
+            value.digits,
+            index,
+        ) - 48 } else { 0 }
+        if count > (9223372036854775807 - digit) / 10 {
+            return None
+        }
+        count = count * 10 + digit
+        index += 1
+    }
+    return Some(count)
+}
+
+// Both powers can have arbitrary magnitude. Once their difference is known
+// to be below the cap, the inline tails suffice, including across a carry.
+fn capped_power_gap(a: DecimalPower, b: DecimalPower, cap: i64) -> i64 {
+    if compare_power(a, shift_power(b, cap)) >= 0 {
+        return cap
+    }
+    let a_tail = if a.negative { -a.tail } else { a.tail }
+    let b_tail = if b.negative { -b.tail } else { b.tail }
+    let gap = a_tail - b_tail
+    return if gap < 0 { gap + POWER_BASE } else { gap }
+}
+
+fn small_remainder_is_zero(value: String, divisor: String, zeros: i64) -> bool {
+    let mut modulus: u64 = 0
+    let mut index = 0
+    while index < byte_len(divisor) {
+        modulus = modulus * 10 + builtin.bitcast[u64](byte_at(divisor, index) - 48)
+        index += 1
+    }
+    let length = byte_len(value)
+    let mut remainder: u64 = 0
+    index = 0
+    while index < length + zeros {
+        let digit = if index < length { byte_at(value, index) - 48 } else { 0 }
+        remainder = (remainder * 10 + builtin.bitcast[u64](digit)) % modulus
+        index += 1
+    }
+    return remainder == 0
+}
+
+fn remainder_window_at_least(work: []mut i64, start: i64, divisor: String) -> bool {
+    let mut index = 0
+    while index < byte_len(divisor) {
+        let digit = work[start + index]
+        let denominator = byte_at(divisor, index) - 48
+        if digit != denominator {
+            return digit > denominator
+        }
+        index += 1
+    }
+    return true
+}
+
+fn subtract_remainder_window(work: []mut i64, start: i64, divisor: String) -> i64 {
+    let mut index = byte_len(divisor) - 1
+    let mut borrow = 0
+    while index >= 0 {
+        let digit = (work[start + index]) - (byte_at(divisor, index) - 48) - borrow
+        borrow = if digit < 0 { 1 } else { 0 }
+        work[start + index] = digit + 10 * borrow
+        index -= 1
+    }
+    return borrow
+}
+
+fn long_remainder_is_zero(ctx: ValidationBudget, value: String, divisor: String,
+    zeros: i64,
+) -> Result[bool, SchemaError] {
+    let size = byte_len(value)
+    let width = byte_len(divisor)
+    let total = size + zeros
+    if total < width {
+        return Ok(false)
+    }
+    try charge_validation_steps(ctx, total)
+    let mut work = Vec[i64].with_capacity(total)
+    defer work.destroy()
+    let mut index = 0
+    while index < total {
+        work.push(if index < size { byte_at(value, index) - 48 } else { 0 })
+        index += 1
+    }
+    // At each position the remainder is less than ten times the divisor.
+    // Only the remainder window is retained after subtracting each digit.
+    let mut start = 0
+    let digits = work.as_mut_slice()
+    let mut high = 0
+    while start <= total - width {
+        try charge_validation_steps(ctx, width)
+        while high != 0 || remainder_window_at_least(digits, start, divisor) {
+            high -= subtract_remainder_window(digits, start, divisor)
+        }
+        high = digits[start]
+        start += 1
+    }
+    index = start - 1
+    while index < total {
+        if digits[index] != 0 {
+            return Ok(false)
+        }
+        index += 1
+    }
+    return Ok(true)
+}
+
+fn decimal_is_multiple(ctx: ValidationBudget, value: ExactNumber, divisor: ExactNumber,
+) -> Result[bool, SchemaError] {
+    if value.digits == "" {
+        return Ok(true)
+    }
+    let value_power = shift_power(value.order, -byte_len(value.digits))
+    let width = byte_len(divisor.digits)
+    let divisor_power = shift_power(divisor.order, -width)
+    // Neither normalized coefficient ends in zero, so a negative shift
+    // would require the numerator coefficient to be divisible by ten.
+    if compare_power(value_power, divisor_power) < 0 {
+        return Ok(false)
+    }
+    if value.digits == divisor.digits || divisor.digits == "1" {
+        return Ok(true)
+    }
+    // A larger shift cannot affect divisibility once 10^shift supplies all
+    // factors of 2 and 5 in the divisor. Each occurs at most 4*width times.
+    let zeros = capped_power_gap(value_power, divisor_power, 4 * width)
+    if width <= 18 {
+        return Ok(small_remainder_is_zero(value.digits, divisor.digits, zeros))
+    }
+    return long_remainder_is_zero(ctx, value.digits, divisor.digits, zeros)
+}
