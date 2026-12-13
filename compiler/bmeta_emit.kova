@@ -1608,8 +1608,12 @@ struct BmetaDropHelper {
     template: i64,
 }
 
-// Resolve the receiver before rewriting a dotted call. A different type may
-// have a public method or a callable field with exactly the same spelling.
+fn bmeta_drop_prefix(st: CompilerState, pos: i64) -> String {
+    return "__bmeta_drop_" + bmeta_fingerprint(package_name(st, pos)) + "_"
+}
+
+// Narrow helper collection when the receiver has a type token. Only the
+// consumer knows the concrete receiver for every call in a generic body.
 fn bmeta_drop_receiver(st: CompilerState, helper: BmetaDropHelper, pos: i64) -> i64 {
     if ivec_get(st.tok_kinds, pos) != TOK_IDENT { return -1 }
     let name = token_text(st, pos)
@@ -1701,7 +1705,7 @@ fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[Bm
     let first = ivec_get(signature, 7)
     let end = bmeta_fn_body_end(st, signature)
     let owner = token_package(st, first)
-    let prefix = "__bmeta_drop_" + bmeta_fingerprint(package_name(st, first)) + "_"
+    let prefix = bmeta_drop_prefix(st, first)
     let positions = ivec_new()
     let mut start = first
     if helper.decl >= 0 {
@@ -1715,30 +1719,27 @@ fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[Bm
         let next = ivec_get(st.tok_kinds, pos + 1)
         if next != TOK_LPAREN && next != TOK_LBRACKET { continue }
         let previous = ivec_get(st.tok_kinds, pos - 1)
-        let mut found = false
         if previous == TOK_DOT || previous == PARAMETER_VALUE_DOT {
-            if generic_definition_call_open(st, pos + 1) < 0 { continue }
+            if seen == 0 || generic_definition_call_open(st, pos + 1) < 0 { continue }
             let base = bmeta_drop_receiver(st, helper, pos - 2)
             let receiver = if base < 0 { -1 } else { package_type_position(st, package_declaration_name(st, base)) }
             if receiver >= 0 {
-                found = bmeta_drop_method(st, pos, receiver, pending, seen)
+                let _method = bmeta_drop_method(st, pos, receiver, pending, seen)
             } else {
-                // Locals, match bindings and call results may have no type
-                // token. Keep all matching private methods under the same
-                // prefix so specialization can dispatch on the actual type.
+                // Collect candidates for locals and call results without
+                // changing the spelling of any dotted call.
                 let entries = aggregate_table(st)
                 for i in 0..(ivec_len(entries) + ivec_len(st.aggregate_templates)) {
                     let entry = if i < ivec_len(entries) { ivec_get(entries, i) }
                         else { ivec_get(ivec_get(st.aggregate_templates, i - ivec_len(entries)), 5) }
                     let target = ivec_get(entry, 0)
                     if target < 0 || ivec_get(entry, 5) != 0 || !same_package(st, owner, token_package(st, target)) { continue }
-                    if bmeta_drop_method(st, pos, target, pending, seen) { found = true }
+                    let _method = bmeta_drop_method(st, pos, target, pending, seen)
                 }
             }
-        } else {
-            found = bmeta_drop_callee(st, owner, package_declaration_name(st, pos), -1, pending, seen)
+        } else if bmeta_drop_callee(st, owner, package_declaration_name(st, pos), -1, pending, seen) {
+            let _call = ivec_push(positions, pos)
         }
-        if found { let _call = ivec_push(positions, pos) }
     }
     let source = source_tokens_prefixed(st, start, end, prefix, positions)
     if helper.decl >= 0 && helper.receiver >= 0 {
