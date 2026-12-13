@@ -220,3 +220,19 @@ struct Item {{ n: i64 }}
 impl Item {{ fn destroy(move self) {{ println("drop") }} }}
 pub fn pass(move value: Item, flag: bool) -> Item {{ {body} }}
 """, error)
+
+
+@pytest.mark.parametrize("result,error", [
+    ("move value", None),
+    ("Item { n: 0 }", "E0220"),
+])
+def test_suspending_destructor_transfer(kova, result, error):
+    check(kova, f"""@unique
+struct Item {{ n: i64 }}
+impl Item {{ fn destroy(move self) {{ let n = select {{ tick_ns(0) => 0 }} }} }}
+@no_suspend
+fn make() -> Item {{
+    let value = Item {{ n: 1 }}
+    return {result}
+}}
+""", error)

@@ -243,7 +243,7 @@ const FLOW_OP_DROP_REPLACE: i64 = 17
 fn flow_register_drop(st: CompilerState, pos: i64, plan: i64, slot: i64, methods: i64) {
     let graph = read_state_cell(st.move_flow)
     if graph == 0 {
-        for i in 0..ivec_len(methods) { check_drop_effect(st, pos, ivec_get(methods, i)) }
+        for i in 0..ivec_len(methods) { check_drop_effect(st, pos, ivec_get(methods, i), current_suspend_scope(st), err_boundary_active(st)) }
         return
     }
     let drop = ivec_new()
@@ -251,6 +251,9 @@ fn flow_register_drop(st: CompilerState, pos: i64, plan: i64, slot: i64, methods
     let _plan = ivec_push(drop, plan)
     let _slot = ivec_push(drop, slot)
     let _methods = ivec_push(drop, methods)
+    // The parser restores the enclosing scope before solving the move graph.
+    let _scope = ivec_push(drop, current_suspend_scope(st))
+    let _boundary = ivec_push(drop, if err_boundary_active(st) { 1 } else { 0 })
     let _drop = ivec_push(ivec_get(graph, 17), drop)
     flow_step(st, flow_node(graph, FLOW_OP_DROP_ARM, drop, pos))
 }
@@ -803,9 +806,18 @@ fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i
         initial = 1
     }
     let _exit: i64 = solve_move_region(st, analysis, 0, count, -1, initial)
-    if drop != 0 && ivec_len(analysis.reported) > 0 {
-        let methods = ivec_get(drop, 3)
-        for i in 0..ivec_len(methods) { check_drop_effect(st, binding, ivec_get(methods, i)) }
+    if drop == 0 { return }
+    if ivec_len(analysis.reported) == 0 {
+        // Only ordinary local flags guard inline drops. Unwind callbacks
+        // own their cleanup separately and must remain intact.
+        if read_state_cell(st.unwind_defers) == 0 {
+            st.disarmed_drop_flags.push(svec_get(ivec_get(drop, 1), ivec_get(drop, 2) + 1))
+        }
+        return
+    }
+    let methods = ivec_get(drop, 3)
+    for i in 0..ivec_len(methods) {
+        check_drop_effect(st, binding, ivec_get(methods, i), ivec_get(drop, 4), ivec_get(drop, 5) != 0)
     }
 }
 

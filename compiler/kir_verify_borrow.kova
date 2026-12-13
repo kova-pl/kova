@@ -73,6 +73,7 @@ struct PirCheckSource {
 struct PirCheckContext {
     views: Vec[String],
     sources: Vec[PirCheckSource],
+    disarmed_drop_flags: Vec[String],
     contracts: Vec[PirEffectContract],
     frontend_bodies: Option[Vec[HirFrontendBody]],
 }
@@ -89,7 +90,7 @@ fn stage1_pir_check_context(st: CompilerState) -> PirCheckContext {
         sources.push(PirCheckSource { display: mapping.key, kir_path: mapping.value })
     }
     return PirCheckContext {
-        views: views, sources: sources, contracts: stage1_pir_contracts(st), frontend_bodies: st.hir_frontend_bodies,
+        disarmed_drop_flags: st.disarmed_drop_flags, views: views, sources: sources, contracts: stage1_pir_contracts(st), frontend_bodies: st.hir_frontend_bodies,
     }
 }
 
@@ -98,7 +99,7 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, fallback: 
     return stage1_build_pir_source(st, source, fallback, facts, PirBuildMode.Publishable)
 }
 
-fn stage1_build_pir_source(st: CompilerState, source: LkpBodySource, fallback: String,
+fn stage1_build_pir_source(st: CompilerState, mut source: LkpBodySource, fallback: String,
                             facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
     try verify_thread_local_addresses(st, source, fallback)
     let inputs = facts ?? stage1_pir_check_context(st)
@@ -118,6 +119,12 @@ fn stage1_build_pir_source(st: CompilerState, source: LkpBodySource, fallback: S
     defer views.destroy()
     for name in inputs.views { let _view = views.insert(name) }
     let reads: Option[Vec[KpirDeclarationRead]] = if let Some(capture) = st.kpir_read_capture { Some(capture.rows) } else { None }
+    let disarmed = HashSet[String].create()
+    defer disarmed.destroy()
+    if !inputs.disarmed_drop_flags.is_empty() {
+        for name in inputs.disarmed_drop_flags { let _flag = disarmed.insert(name) }
+        source.disarmed_drop_flags = Some(disarmed)
+    }
     let (pir, verification) = try lkp_pir_build_source_with_mode(source, fallback, views, inputs.contracts, reads, mode)
     if st.trace_memory {
         if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
