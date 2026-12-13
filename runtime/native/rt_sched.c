@@ -331,6 +331,13 @@ static ready_task_t* current_ready_task(void) {
     return task && keel_task_current_exec() == task->rec ? task : NULL;
 }
 
+bool kova_sched_has_frozen_siblings(void) {
+    ready_task_t* task = current_ready_task();
+    if (!task || !keel_exec_on_shared_stack(task->rec)) return false;
+    return keel_exec_home_is_worker(task->rec) ? current_worker->home_stack.frozen_count != 0
+                                              : task->sched->local_home_stack.frozen_count != 0;
+}
+
 /* Charge before taking locks or publishing borrowed state. The counter
  * travels with the task and is replenished on each actual dispatch. */
 void kova_sched_consume_op(void) {
@@ -1192,18 +1199,15 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
             }
         }
     }
+    bool released = was_on_shared;
     if (finished) {
-        if (was_on_shared) home_stack->busy = NULL;
+        if (released) home_stack->busy = NULL;
         keel_exec_recycle(rec, worker ? &worker->fibers : &sched->local_fibers);
         ready_task_retire(task, true);
-        if (was_on_shared) {
-            while ((task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
-        }
-        return;
+    } else {
+        released = freezable && kova_home_stack_return(home_stack, rec, &sched->stacks, was_on_shared);
     }
-    if (freezable && kova_home_stack_return(home_stack, rec, &sched->stacks, was_on_shared)) {
-        while ((task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
-    }
+    while (released && (task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
 }
 
 static ready_task_t* worker_take_run_next(ws_worker_t* worker) {

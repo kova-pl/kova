@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_sync.h"
+#include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_io.h"
 #include "../../runtime/native/rt_sched_sync_internal.h"
 #include <stdio.h>
@@ -177,6 +178,74 @@ static void wait_channel(void* arg) {
     CHECK(value == 42);
 }
 
+/* Leave exactly one charge until the next operation yields. */
+static void spend_budget(keel_mpmc_chan_t* empty) {
+    int64_t value;
+    for (unsigned i = 0; i < 127; ++i) CHECK(!keel_mpmc_chan_try_recv(empty, &value));
+}
+
+typedef struct {
+    backlog_t barrier;
+    keel_mpmc_chan_t* channel;
+    keel_cancel_state_t cancel;
+    bool cancel_first, parked, finished;
+} select_pair_t;
+
+static void budget_sender(void* arg) {
+    select_pair_t* pair = arg;
+    hold_worker(&pair->barrier);
+    spend_budget(pair->channel);
+    if (pair->cancel_first) {
+        int64_t value;
+        CHECK(!keel_mpmc_chan_try_recv(pair->channel, &value));
+        keel_cancel_trigger(&pair->cancel);
+    } else {
+        CHECK(keel_mpmc_chan_send_wait(pair->channel, 42, NULL, 0) == KEEL_WAIT_OK);
+    }
+    CHECK(pair->parked);
+}
+
+static void note_select_park(void* arg, keel_switch_stage_t stage) {
+    if (stage == KEEL_SWITCH_BEFORE_PARK) ((select_pair_t*)arg)->parked = true;
+}
+
+static void select_receiver(void* arg) {
+    select_pair_t* pair = arg;
+    int64_t value = -1;
+    size_t winner = KEEL_SELECT_NO_ARM;
+    keel_select_arm_t arms[] = {
+        {.kind = KEEL_SELECT_CANCEL, .as.cancel = &pair->cancel},
+        {.kind = KEEL_SELECT_RECV, .as.recv = {pair->channel, &value}},
+    };
+    keel_carrier_set_switch_observer(note_select_park, pair);
+    keel_wait_status_t status = keel_select_wait(arms, 2, NULL, 0, &winner);
+    keel_carrier_set_switch_observer(NULL, NULL);
+    if (pair->cancel_first) CHECK(status == KEEL_SYNC_WAIT_CANCELED && winner == 0 && value == -1);
+    else CHECK(status == KEEL_WAIT_OK && winner == 1 && value == 42);
+    pair->finished = true;
+}
+
+static void test_budget_select_drain(bool cancel_first) {
+    if (!KEEL_CORO_FREEZE_SUPPORTED) return;
+    keel_ws_sched_t* ws = keel_ws_sched_create(1, 2);
+    select_pair_t pair = {.channel = keel_mpmc_chan_create(1), .cancel_first = cancel_first};
+    CHECK(ws && pair.channel);
+    keel_cancel_init(&pair.cancel, NULL, 0);
+    keel_ws_sched_set_freeze(ws, true);
+    CHECK(keel_ws_sched_spawn(ws, budget_sender, &pair) == KEEL_SPAWN_OK);
+    while (!atomic_load(&pair.barrier.started)) keel_wait_spin_yield();
+    CHECK(keel_ws_sched_spawn(ws, select_receiver, &pair) == KEEL_SPAWN_OK);
+    keel_ws_sched_begin_drain(ws);
+    atomic_store(&pair.barrier.release, true);
+    CHECK(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + UINT64_C(5000000000)));
+    keel_stack_stats_t stacks = keel_ws_sched_stack_stats(ws);
+    CHECK(stacks.freeze_count && stacks.freeze_count == stacks.thaw_count && !stacks.frozen_live);
+    CHECK(pair.finished && keel_ws_sched_stats(ws).completed_total == 2);
+    CHECK(keel_ws_sched_why_not_quiescent(ws, NULL, 0).state == KEEL_SCHED_QUIESCENT);
+    keel_ws_sched_destroy(ws);
+    keel_mpmc_chan_destroy(pair.channel);
+}
+
 static void test_wait_pressure(void) {
     blocked_t b = {.loop = keel_io_loop_create_simulated(), .channel = keel_mpmc_chan_create(1)};
     keel_ws_sched_t* ws = keel_ws_sched_create(2, 2);
@@ -263,6 +332,8 @@ static void test_local_permit_drain(void) {
 }
 
 int main(void) {
+    test_budget_select_drain(false);
+    test_budget_select_drain(true);
     test_handoff_priority();
     test_budget(MIXED_STACKS, true);
     test_drain();
