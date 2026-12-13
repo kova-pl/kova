@@ -6,7 +6,7 @@
 
 package kova_stage1
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at}
 
@@ -43,7 +43,7 @@ const KLHP_STAGE_IMAGE: u64 = 5
 const KLHP_COMMIT_IMAGE: u64 = 6
 const KLHP_IMAGE_REPLY: i64 = 16
 
-fn hotpatch_read(input: ByteBuffer, offset: i64, width: i64) -> u64 {
+fn hotpatch_read(input: Bytes, offset: i64, width: i64) -> u64 {
     let mut value: u64 = 0
     let mut i = width
     while i > 0 {
@@ -54,7 +54,7 @@ fn hotpatch_read(input: ByteBuffer, offset: i64, width: i64) -> u64 {
     return value
 }
 
-fn hotpatch_write(output: ByteBuffer, offset: i64, width: i64, mut value: u64) {
+fn hotpatch_write(output: Bytes, offset: i64, width: i64, mut value: u64) {
     let mut i = 0
     while i < width {
         output.set(offset + i, builtin.truncate[u8](value)) catch {}
@@ -63,8 +63,8 @@ fn hotpatch_write(output: ByteBuffer, offset: i64, width: i64, mut value: u64) {
     }
 }
 
-fn hotpatch_reply(size: i64) -> Result[ByteBuffer, HotpatchError] {
-    let output = Bytes.owned_with_capacity(size) catch { return Err(HotpatchError.OutOfMemory) }
+fn hotpatch_reply(size: i64) -> Result[Bytes, HotpatchError] {
+    let mut output = Bytes.try_with_capacity(size) catch { return Err(HotpatchError.OutOfMemory) }
     output.set_len(size)
     return Ok(output)
 }
@@ -75,14 +75,14 @@ pub enum HotpatchImageResult {
     CommitUnconfirmed,
 }
 
-fn hotpatch_image_header(frame: ByteBuffer, op: u64, size: i64) {
+fn hotpatch_image_header(frame: Bytes, op: u64, size: i64) {
     hotpatch_write(frame, 0, 4, KLHP_MAGIC)
     hotpatch_write(frame, 4, 2, op)
     hotpatch_write(frame, 6, 2, 0)
     hotpatch_write(frame, 8, 4, builtin.lossy_to[u64](size))
 }
 
-fn hotpatch_image_ack(reply: ByteBuffer) -> u64 {
+fn hotpatch_image_ack(reply: Bytes) -> u64 {
     if hotpatch_read(reply, 0, 8) != 0 { return 0 }
     return hotpatch_read(reply, 8, 8)
 }
@@ -90,7 +90,7 @@ fn hotpatch_image_ack(reply: ByteBuffer) -> u64 {
 // The transport transfers the whole buffer or reports failure. Both phases
 // use one connection and deadline. Closing before commit discards the stage
 // on the listener. A missing commit reply leaves the peer's outcome unknown.
-pub fn hotpatch_publish_image(image: ByteBuffer, transfer: fn(ByteBuffer, bool) -> bool) -> HotpatchImageResult {
+pub fn hotpatch_publish_image(image: Bytes, transfer: fn(Bytes, bool) -> bool) -> HotpatchImageResult {
     if image.is_empty() || image.len() > KLHP_MAX_IMAGE { return HotpatchImageResult.Unavailable }
     let frame = hotpatch_reply(KLHP_HEADER + 8) catch { return HotpatchImageResult.Unavailable }
     defer frame.destroy()
@@ -117,7 +117,7 @@ pub fn hotpatch_publish_image(image: ByteBuffer, transfer: fn(ByteBuffer, bool) 
 pub struct HotpatchRuntime {
     slabs: Vec[HotpatchSlab],
     slots: Vec[HotpatchBinding],
-    exports: ByteBuffer,
+    exports: Bytes,
     epoch_value: u64,
     next_slab: u64,
     pending: u64,
@@ -132,7 +132,7 @@ impl HotpatchRuntime {
             slabs.destroy()
             return Err(HotpatchError.OutOfMemory)
         }
-        let exports = Bytes.owned_with_capacity(KLHP_MAX_EXPORTS * KLHP_EXPORT) catch {
+        let mut exports = Bytes.try_with_capacity(KLHP_MAX_EXPORTS * KLHP_EXPORT) catch {
             slots.destroy()
             slabs.destroy()
             return Err(HotpatchError.OutOfMemory)
@@ -229,7 +229,7 @@ impl HotpatchRuntime {
         self.reclaim(id)
     }
 
-    fn query(self) -> Result[ByteBuffer, HotpatchError] {
+    fn query(self) -> Result[Bytes, HotpatchError] {
         let size = self.exports.len()
         let output = hotpatch_reply(4 + size)?
         output.set_len(4)
@@ -241,7 +241,7 @@ impl HotpatchRuntime {
         return Ok(output)
     }
 
-    fn reserve(mut self, input: ByteBuffer, base: u64) -> Result[ByteBuffer, HotpatchError] {
+    fn reserve(mut self, input: Bytes, base: u64) -> Result[Bytes, HotpatchError] {
         let output = hotpatch_reply(16)?
         hotpatch_write(output, 0, 4, 1)
         let bytes = hotpatch_read(input, 12, 8)
@@ -273,7 +273,7 @@ impl HotpatchRuntime {
         return Ok(output)
     }
 
-    fn commit(mut self, input: ByteBuffer) -> Result[ByteBuffer, HotpatchError] {
+    fn commit(mut self, input: Bytes) -> Result[Bytes, HotpatchError] {
         if input.len() < KLHP_HEADER + KLHP_COMMIT_META { return Err(HotpatchError.InvalidCommit) }
         let slab_id = hotpatch_read(input, 12, 4)
         let slot = builtin.lossy_to[i64](hotpatch_read(input, 16, 4))
@@ -341,7 +341,7 @@ impl HotpatchRuntime {
 
     // Dispatch one complete request. The caller owns the raw reply. A malformed
     // request ends the session and rolls back its pending reservation.
-    pub fn dispatch(mut self, input: ByteBuffer, reservation_base: u64) -> Result[ByteBuffer, HotpatchError] {
+    pub fn dispatch(mut self, input: Bytes, reservation_base: u64) -> Result[Bytes, HotpatchError] {
         if input.len() >= KLHP_HEADER && hotpatch_read(input, 0, 4) == KLHP_MAGIC &&
             hotpatch_read(input, 6, 2) == 0 &&
             hotpatch_read(input, 8, 4) == builtin.lossy_to[u64](input.len() - KLHP_HEADER) {

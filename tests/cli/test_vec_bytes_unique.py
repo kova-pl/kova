@@ -73,6 +73,49 @@ class VecBytesTests(unittest.TestCase):
 }}
 """, "E0712")
 
+    def test_container_relocation_loans(self):
+        for owner, push, change in (("Deque[i64]", "push_back(1)", "reserve(32)"),
+                                    ("SmallVec[i64, 1]", "push(1)", "push(2)")):
+            for operation in (change, "destroy()"):
+                with self.subTest(owner=owner, operation=operation):
+                    self.assert_rejected(f"""import std.collections.inline_vec.small_vec.{{SmallVec}}
+fn main() {{
+    let mut v = {owner}.new()
+    v.{push}
+    let Some(view) = v.get(0) else {{ return }}
+    let retained = view
+    v.{operation}
+    assert(retained[0] == 1)
+}}
+""", "E0712")
+
+    def test_unique_iteration_rejected(self):
+        for owner in ("Deque", "RingBuf"):
+            with self.subTest(owner=owner):
+                self.assert_rejected(f"""import std.collections.ring_buf.{{RingBuf}}
+import std.fmt.{{Buf}}
+fn main() {{
+    let mut v = {owner}[Buf].with_capacity(1)
+    v.push_back(Buf.with_capacity(64))
+    let duplicate = v.iter_get(0)
+    duplicate.destroy()
+    v.destroy()
+}}
+""", "E0713")
+
+    def test_unique_tree_projections(self):
+        for projection in ("first()", "last()", "values()", "range(0, 2)"):
+            with self.subTest(projection=projection):
+                self.assert_rejected(f"""import std.collections.btree.{{BTreeMap}}
+import std.fmt.{{Buf}}
+fn main() {{
+    let mut tree = BTreeMap[i64, Buf].new()
+    let _ = tree.insert(1, Buf.with_capacity(64))
+    let duplicate = tree.{projection}
+    tree.destroy()
+}}
+""", "E0713")
+
     def test_nested_assignment_keeps_outer_loan(self):
         for operation in ("clear()", "push(2)", "destroy()"):
             with self.subTest(operation=operation):

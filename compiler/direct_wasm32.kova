@@ -3,25 +3,25 @@ package kova_stage1
 import direct_kir
 import llvm_kir_parse.{LkpFunc, LkpModule, lkp_free_module, lkp_parse_kir}
 import opt.wasm32_direct_emitter
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 
 fn direct_wasm_type(width: i64) -> WasmValueType {
     return if width == 64 { WasmValueType.I64 } else { WasmValueType.I32 }
 }
 
-fn direct_wasm_instruction(out: ByteBuffer, instr: WasmInstruction) -> Result[void, String] {
-    write_wasm_instruction(out, instr) catch { return Err("cannot encode Wasm instruction") }
+fn direct_wasm_instruction(mut out: Bytes, instr: WasmInstruction) -> Result[void, String] {
+    write_wasm_instruction(mut out, instr) catch { return Err("cannot encode Wasm instruction") }
     return Ok(void)
 }
 
 fn direct_wasm_function(module: LkpModule, f: LkpFunc, functions: HashMap[String, i64],
     indices: HashMap[i64, u32]) -> Result[WasmFunction, String] {
     if !direct_signature_supported(module, f) { return Err("unsupported KIR signature for " + f.signature.name) }
-    let instructions = ByteBuffer.create() catch { return Err("cannot allocate Wasm function") }
-    let params = Vec[WasmValueType].new()
-    let results = Vec[WasmValueType].new()
-    let locals = Vec[WasmLocalGroup].new()
+    let mut instructions = Bytes.new()
+    let mut params = Vec[WasmValueType].new()
+    let mut results = Vec[WasmValueType].new()
+    let mut locals = Vec[WasmLocalGroup].new()
     for param in f.signature.params { params.push(direct_wasm_type(direct_integer_width(module, param.type_id))) }
     results.push(direct_wasm_type(direct_integer_width(module, f.signature.result)))
     direct_lower_body(module, f, functions, |op: DirectOp| {
@@ -41,10 +41,10 @@ fn direct_wasm_function(module: LkpModule, f: LkpFunc, functions: HashMap[String
             .Xor(wide) => if wide { WasmInstruction.I64Xor } else { WasmInstruction.I32Xor },
             .Call(target) => {
                 let index = indices.get(target) ?? { return Err("unsupported external KIR call") }
-                WasmInstruction.Call(index)
+                WasmInstruction.Call(index[0])
             },
         }
-        return direct_wasm_instruction(instructions, instr)
+        return direct_wasm_instruction(mut instructions, instr)
     }) catch error {
         instructions.destroy()
         params.destroy()
@@ -53,30 +53,20 @@ fn direct_wasm_function(module: LkpModule, f: LkpFunc, functions: HashMap[String
         return Err(error)
     }
     let name = if f.signature.name == "main" { "keel_fn_main" } else { f.export_symbol }
-    return Ok(WasmFunction { export_name: name, signature: WasmFuncType { params: params, results: results },
-        locals: locals, instructions: instructions, table_slot: None })
+    return Ok(WasmFunction { export_name: name, signature: WasmFuncType { params: move params, results: move results },
+        locals: move locals, instructions: move instructions, table_slot: None })
 }
 
-pub fn direct_wasm32_object(kir: String) -> Result[ByteBuffer, String] {
+pub fn direct_wasm32_object(kir: String) -> Result[Bytes, String] {
     let module = lkp_parse_kir(kir) catch { return Err("cannot deserialize KIR for direct Wasm") }
     defer lkp_free_module(module)
     if module.version != 2 || !module.globals.is_empty() { return Err("unsupported KIR module globals or version") }
-    let names = HashMap[String, i64].new()
+    let mut names = HashMap[String, i64].new()
     defer names.destroy()
-    let indices = HashMap[i64, u32].new()
+    let mut indices = HashMap[i64, u32].new()
     defer indices.destroy()
-    let functions = Vec[WasmFunction].new()
-    defer {
-        for function in functions {
-            let WasmFunction { signature: signature, locals: locals, instructions: instructions, .. } = function
-            let WasmFuncType { params: params, results: results } = signature
-            params.destroy()
-            results.destroy()
-            locals.destroy()
-            instructions.destroy()
-        }
-        functions.destroy()
-    }
+    let mut functions = Vec[WasmFunction].new()
+    defer functions.destroy()
     let mut next: u32 = 0
     for i in 0..module.functions.len() {
         let f = module.functions.index_get(i)
@@ -93,9 +83,9 @@ pub fn direct_wasm32_object(kir: String) -> Result[ByteBuffer, String] {
         if f.body >= 0 { functions.push(try direct_wasm_function(module, f, names, indices)) }
     }
     if functions.is_empty() { return Err("no KIR function definitions") }
-    let types = Vec[WasmFuncType].new()
+    let mut types = Vec[WasmFuncType].new()
     defer types.destroy()
-    let contents = emit_wasm32_module(functions, types, WasmEnvironment { import_shared: false, memory_pages: 2, table_slots: 0 })
+    let contents = emit_wasm32_module(functions.as_slice(), types.as_slice(), WasmEnvironment { import_shared: false, memory_pages: 2, table_slots: 0 })
         catch { return Err("cannot encode direct Wasm module") }
     return Ok(contents)
 }

@@ -397,6 +397,7 @@ typedef struct {
     size_t len;
     size_t cap;
     void* arena;
+    bool transferable;
 } keel_c_strbuf_t;
 
 enum { KEEL_STRBUF_INITIAL_CAPACITY = 64 };
@@ -444,6 +445,10 @@ KEEL_WASM_ABI int64_t keel_buf_new_with_prefix(int64_t bytes) {
 
 static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
     if (extra < b->cap - b->len) return true;
+    if (b->transferable) {
+        if (extra > UINT32_MAX - b->len) return false;
+        return keel_buf_text_reserve((int64_t)(uintptr_t)b, (int64_t)(b->len + extra)) != 0;
+    }
     if (extra >= SIZE_MAX - b->len) keel_trap(KEEL_RT_TRAP_TEXT("out of memory growing string buffer"));
     size_t need = b->len + extra + 1;
     size_t cap = b->cap;
@@ -498,6 +503,11 @@ KEEL_WASM_ABI int64_t keel_buf_data_address(int64_t h) {
     return b ? (int64_t)(uintptr_t)b->data : 0;
 }
 
+KEEL_WASM_ABI int64_t keel_buf_capacity(int64_t h) {
+    const keel_c_strbuf_t* b = (const keel_c_strbuf_t*)(intptr_t)h;
+    return b && b->cap ? (int64_t)(b->cap - 1) : 0;
+}
+
 KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return;
@@ -505,9 +515,51 @@ KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     b->data[0] = '\0';
 }
 
+/* Formatting scratch belongs to the sink until conversion. Only the final
+ * string needs to survive destruction of the sink. */
+typedef struct {
+    keel_c_strbuf_t buf;
+    keel_str_t result;
+    char small[KEEL_STR_INLINE_CAP + 1];
+} keel_text_sink_t;
+
+KEEL_WASM_ABI int64_t keel_buf_text_reserve(int64_t h, int64_t total) {
+    if (total < 0 || (uint64_t)total > UINT32_MAX || (uint64_t)total >= SIZE_MAX) return 0;
+    keel_text_sink_t* sink = (keel_text_sink_t*)(uintptr_t)h;
+    if (!sink) {
+        sink = keel_rt_audit_calloc(sizeof(*sink));
+        if (!sink) return 0;
+        sink->buf = (keel_c_strbuf_t){.data = sink->small, .cap = sizeof(sink->small),
+                                     .transferable = true};
+        keel_rt_audit_change_handles(1);
+    }
+    keel_c_strbuf_t* b = &sink->buf;
+    if ((size_t)total >= b->cap) {
+        size_t cap = (size_t)total + 1;
+        if (b->cap <= UINT32_MAX / 2 && cap < b->cap * 2) cap = b->cap * 2;
+        bool small = b->data == sink->small;
+        char* data = small ? keel_rt_audit_malloc(cap)
+                           : keel_rt_audit_realloc(b->data, b->cap, cap);
+        if (!data) {
+            if (!h) keel_buf_free((int64_t)(uintptr_t)b);
+            return 0;
+        }
+        if (small) memcpy(data, sink->small, b->len + 1);
+        b->data = data;
+        b->cap = cap;
+    }
+    return (int64_t)(uintptr_t)b;
+}
+
 KEEL_WASM_ABI int64_t keel_buf_take_text_value(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return 0;
+    if (b->transferable) {
+        keel_text_sink_t* sink = (keel_text_sink_t*)b;
+        keel_str_value_copy(&sink->result, (const uint8_t*)b->data, b->len, false);
+        keel_buf_reset(h);
+        return (int64_t)(uintptr_t)&sink->result;
+    }
     keel_str_t text;
     keel_str_value_copy(&text, (const uint8_t*)b->data, b->len, false);
     /* Leave the empty buffer's terminator ahead of the aligned value. */
@@ -541,7 +593,14 @@ const char* keel_buf_take_str(int64_t h) {
 
 KEEL_WASM_ABI void keel_buf_free_with_prefix(int64_t h, int64_t bytes) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b || b->arena) return;
+    if (!b) return;
+    if (b->transferable) {
+        if (b->data != ((keel_text_sink_t*)b)->small) keel_rt_audit_free(b->data, b->cap);
+        keel_rt_audit_free(b, sizeof(keel_text_sink_t));
+        keel_rt_audit_change_handles(-1);
+        return;
+    }
+    if (b->arena) return;
     keel_rt_audit_free(b->data, b->cap);
     keel_rt_audit_free((char*)b - (size_t)bytes, sizeof(*b) + (size_t)bytes);
     keel_rt_audit_change_handles(-1);

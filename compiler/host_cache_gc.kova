@@ -1,7 +1,7 @@
 package kova_stage1
 
 import build_cas
-import std.collections.{BinaryHeap, HashMap, Vec}
+import std.collections.{PriorityQueue, HashMap, Vec}
 import std.text.{ends_with, starts_with}
 
 const CACHE_GC_LOCK: String = "gc.lock"
@@ -56,7 +56,7 @@ fn host_cache_gc_launch(roots: Vec[String], compiler: String) {
         if !host_cache_gc_due(root, interval, CACHE_GC_LAUNCH) { continue }
         fs.mkdir_all("cas/v2") catch { continue }
         fs.write_atomic(CACHE_GC_LAUNCH, "") catch { continue }
-        let args = Vec[String].new()
+        let mut args = Vec[String].new()
         defer args.destroy()
         args.push("__internal_cache_gc")
         args.push(root)
@@ -109,14 +109,14 @@ fn host_cache_gc_manifest(path: String) -> bool {
         host_cache_gc_frontend_key(path, "checks", ".ref") != ""
 }
 
-fn host_cache_gc_reference(path: String, files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+fn host_cache_gc_reference(path: String, files: HashMap[String, HostCacheEntry], mut refs: Vec[String]) -> bool {
     if files.get(path).is_none() { return false }
     refs.push(path)
     return true
 }
 
 fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
-    files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+    files: HashMap[String, HostCacheEntry], mut refs: Vec[String]) -> bool {
     if host_cache_gc_frontend_key(path, "checks", ".ref") != "" {
         let digest = build_read_cache_text_limit(fs, path, 64)
         return build_digest_valid(digest) &&
@@ -140,7 +140,7 @@ fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
 }
 
 fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntry,
-    files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+    files: HashMap[String, HostCacheEntry], mut refs: Vec[String]) -> bool {
     let path = entry.path
     if host_cache_shard(path, "ac") { return host_cache_action_references(fs, entry, files, refs) }
     if starts_with(path, "frontend-v1/") { return host_cache_gc_frontend_references(fs, path, files, refs) }
@@ -173,13 +173,18 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
 
 struct HostCacheGcAction { file: HostCacheEntry, refs: Vec[String], forced: bool }
 
-fn host_cache_gc_enqueue(mut queue: BinaryHeap, actions: Vec[HostCacheGcAction], slot: i64) {
-    let action = actions.index_get(slot)
-    queue.push_with_priority(if action.forced { slot - actions.len() } else { slot }, slot)
+fn host_cache_gc_enqueue(mut queue: PriorityQueue[i64], actions: Vec[HostCacheGcAction], slot: i64) {
+    let actions_view = actions.as_slice()
+    queue.push(if actions_view[slot].forced { slot - actions.len() } else { slot }, slot)
+}
+
+fn host_cache_gc_count(counts: HashMap[String, i64], path: String, fallback: i64) -> i64 {
+    if let Some(count) = counts.get(path) { return count[0] }
+    return fallback
 }
 
 fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
-    files: HashMap[String, HostCacheEntry], counts: HashMap[String, i64]) -> i64 {
+    files: HashMap[String, HostCacheEntry], mut counts: HashMap[String, i64]) -> i64 {
     let mut kept = 0
     let mut removed = 0
     for offset in 0..entries.len() {
@@ -192,19 +197,20 @@ fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
             // Validate excess markers that survive removal before pinning them.
             if kept < 4 || files.get(manifest).is_none() || !hac_generation_complete(fs, key) { continue }
         } else { kept += 1 }
-        let _ = counts.insert(manifest, (counts.get(manifest) ?? 0) + 1)
+        let _ = counts.insert(manifest, host_cache_gc_count(counts, manifest, 0) + 1)
     }
     return removed
 }
 
-fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, files: HashMap[String, HostCacheEntry]) -> i64 {
+fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, mut files: HashMap[String, HostCacheEntry]) -> i64 {
     if fs.remove(entry.path).is_err() { return 0 }
     if host_cache_shard(entry.path, "cas") {
         let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, host_path_basename(entry.path))
         if let Some(info) = files.get(header) {
             if fs.remove(header).is_ok() {
+                let size = info[0].size
                 let _ = files.remove(header)
-                return entry.size + info.size
+                return entry.size + size
             }
         }
     }
@@ -217,15 +223,14 @@ fn host_cache_gc_needs_free_space(fs: BuildCacheFs, floor: i64) -> bool {
     return free >= 0 && free < floor
 }
 
-fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEntry],
+fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: Vec[HostCacheEntry],
     options: HostCacheGcOptions, json: bool, opportunistic: bool) {
-    let files = HashMap[String, HostCacheEntry].new()
-    let counts = HashMap[String, i64].new()
-    let slots = HashMap[String, i64].new()
-    let actions = Vec[HostCacheGcAction].new()
-    let mut queue = BinaryHeap.min_heap()
+    let mut files = HashMap[String, HostCacheEntry].new()
+    let mut counts = HashMap[String, i64].new()
+    let mut slots = HashMap[String, i64].new()
+    let mut actions = Vec[HostCacheGcAction].new()
+    let mut queue = PriorityQueue[i64].new()
     defer {
-        for action in actions { action.refs.destroy() }
         actions.destroy()
         slots.destroy()
         counts.destroy()
@@ -253,15 +258,15 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
     let cutoff = if let Some(age) = options.age { now - age } else { 0 }
     for entry in entries {
         if !host_cache_gc_manifest(entry.path) { continue }
-        let refs = Vec[String].new()
+        let mut refs = Vec[String].new()
         let valid = host_cache_gc_references(fs, root, entry, files, refs)
         let _ = slots.insert(entry.path, actions.len())
+        for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
         actions.push(HostCacheGcAction { file: entry, refs: refs,
             forced: !valid || (cutoff != 0 && host_cache_gc_seconds(entry.stamp) < cutoff) })
-        for path in refs { let _ = counts.insert(path, (counts.get(path) ?? 0) + 1) }
     }
     for entry in entries {
-        if host_cache_gc_blob(entry.path) && (counts.get(entry.path) ?? 0) == 0 {
+        if host_cache_gc_blob(entry.path) && host_cache_gc_count(counts, entry.path, 0) == 0 {
             total -= host_cache_gc_remove_blob(fs, entry, files)
         }
         if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) && files.get(entry.path).is_some() &&
@@ -271,22 +276,24 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
     }
     if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
     for slot in 0..actions.len() {
-        if (counts.get(actions.index_get(slot).file.path) ?? 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
+        if host_cache_gc_count(counts, actions.as_slice()[slot].file.path, 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
     }
-    while let Some(slot) = queue.pop() {
-        let action = actions.index_get(slot)
-        if !action.forced && !needs_free_space && (!pressure || total <= options.low) { break }
-        if fs.remove(action.file.path).is_err() { continue }
-        total -= action.file.size
+    while let Some(item) = queue.pop() {
+        let slot = item.value
+        let actions_view = actions.as_slice()
+        if !actions_view[slot].forced && !needs_free_space && (!pressure || total <= options.low) { break }
+        if fs.remove(actions_view[slot].file.path).is_err() { continue }
+        total -= actions_view[slot].file.size
         // The last referencing manifest is now gone. Reclaim this action's
         // unreferenced payloads before measuring available filesystem blocks.
-        for path in action.refs {
-            let remaining = (counts.get(path) ?? 1) - 1
+        for path in actions_view[slot].refs {
+            let remaining = host_cache_gc_count(counts, path, 1) - 1
             let _ = counts.insert(path, remaining)
             if remaining != 0 { continue }
-            if let Some(next) = slots.get(path) { host_cache_gc_enqueue(queue, actions, next) }
+            if let Some(next) = slots.get(path) { host_cache_gc_enqueue(queue, actions, next[0]) }
             else if let Some(blob) = files.get(path) {
-                total -= host_cache_gc_remove_blob(fs, blob, files)
+                let entry = blob[0]
+                total -= host_cache_gc_remove_blob(fs, entry, files)
             }
         }
         if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
@@ -312,7 +319,7 @@ fn host_cache_gc_run(fs: BuildCacheFs, root: String, options: HostCacheGcOptions
     if pin == 0 { return Some(BUILD_CACHE_PIN) }
     defer { unsafe { keel_rt_host_unlock_file(pin) } }
 
-    let entries = Vec[HostCacheEntry].new()
+    let mut entries = Vec[HostCacheEntry].new()
     defer entries.destroy()
     let areas: [7]String = ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1", "frontend-v1"]
     for index in 0..areas.len() {

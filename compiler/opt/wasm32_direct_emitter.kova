@@ -4,7 +4,7 @@
 
 package stage1.opt.wasm32_direct_emitter
 
-import std.bytes.{ByteBuffer, BytesErr}
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{HashSet, Vec}
 
 const TABLE_NAME: String = "__indirect_function_table"
@@ -28,8 +28,13 @@ pub struct WasmFunction {
     pub locals: Vec[WasmLocalGroup],
     // Lowered instructions, including nested block ends. The emitter appends
     // the function's outer end. The engine validates the instruction stream.
-    pub instructions: ByteBuffer,
+    pub instructions: Bytes,
     pub table_slot: Option[u32],
+}
+
+impl WasmFuncType {
+    fn param_types(self) -> []WasmValueType { return self.params.as_slice() }
+    fn result_types(self) -> []WasmValueType { return self.results.as_slice() }
 }
 
 pub struct WasmEnvironment {
@@ -47,7 +52,7 @@ pub enum WasmEmitError {
     Buffer(BytesErr),
 }
 
-pub fn write_uleb128(out: ByteBuffer, value: u32) -> Result[void, BytesErr] {
+pub fn write_uleb128(mut out: Bytes, value: u32) -> Result[void, BytesErr] {
     let mut rest = value
     while rest >= 128 {
         try out.push_byte(builtin.truncate[u8](rest & 127) | 128)
@@ -56,7 +61,7 @@ pub fn write_uleb128(out: ByteBuffer, value: u32) -> Result[void, BytesErr] {
     return out.push_byte(builtin.truncate[u8](rest))
 }
 
-pub fn write_sleb128(out: ByteBuffer, value: i64) -> Result[void, BytesErr] {
+pub fn write_sleb128(mut out: Bytes, value: i64) -> Result[void, BytesErr] {
     let mut rest = value
     while true {
         let byte = builtin.truncate[u8](rest & 127)
@@ -78,38 +83,38 @@ pub enum WasmInstruction {
     I64Add, I64Sub, I64Mul, I64And, I64Or, I64Xor,
 }
 
-fn write_indexed(out: ByteBuffer, opcode: u8, index: u32) -> Result[void, BytesErr] {
+fn write_indexed(mut out: Bytes, opcode: u8, index: u32) -> Result[void, BytesErr] {
     try out.push_byte(opcode)
-    return write_uleb128(out, index)
+    return write_uleb128(mut out, index)
 }
 
-fn write_memory_op(out: ByteBuffer, opcode: u8, alignment: u32, offset: u32) -> Result[void, BytesErr] {
-    try write_indexed(out, opcode, alignment)
-    return write_uleb128(out, offset)
+fn write_memory_op(mut out: Bytes, opcode: u8, alignment: u32, offset: u32) -> Result[void, BytesErr] {
+    try write_indexed(mut out, opcode, alignment)
+    return write_uleb128(mut out, offset)
 }
 
-pub fn write_wasm_instruction(out: ByteBuffer, instruction: WasmInstruction) -> Result[void, BytesErr] {
+pub fn write_wasm_instruction(mut out: Bytes, instruction: WasmInstruction) -> Result[void, BytesErr] {
     match instruction {
-        .Branch(index) => { return write_indexed(out, 0x0c, index) },
-        .BranchIf(index) => { return write_indexed(out, 0x0d, index) },
-        .Call(index) => { return write_indexed(out, 0x10, index) },
+        .Branch(index) => { return write_indexed(mut out, 0x0c, index) },
+        .BranchIf(index) => { return write_indexed(mut out, 0x0d, index) },
+        .Call(index) => { return write_indexed(mut out, 0x10, index) },
         .CallIndirect(index) => {
-            try write_indexed(out, 0x11, index)
+            try write_indexed(mut out, 0x11, index)
             return out.push_byte(0) // table index
         },
-        .LocalGet(index) => { return write_indexed(out, 0x20, index) },
-        .LocalSet(index) => { return write_indexed(out, 0x21, index) },
-        .LocalTee(index) => { return write_indexed(out, 0x22, index) },
+        .LocalGet(index) => { return write_indexed(mut out, 0x20, index) },
+        .LocalSet(index) => { return write_indexed(mut out, 0x21, index) },
+        .LocalTee(index) => { return write_indexed(mut out, 0x22, index) },
         .I32Const(value) => {
             try out.push_byte(0x41)
-            return write_sleb128(out, builtin.to[i64](value))
+            return write_sleb128(mut out, builtin.to[i64](value))
         },
         .I64Const(value) => {
             try out.push_byte(0x42)
-            return write_sleb128(out, value)
+            return write_sleb128(mut out, value)
         },
-        .I32Load(alignment, offset) => { return write_memory_op(out, 0x28, alignment, offset) },
-        .I32Store(alignment, offset) => { return write_memory_op(out, 0x36, alignment, offset) },
+        .I32Load(alignment, offset) => { return write_memory_op(mut out, 0x28, alignment, offset) },
+        .I32Store(alignment, offset) => { return write_memory_op(mut out, 0x36, alignment, offset) },
         .Block => {
             try out.push_byte(0x02)
             return out.push_byte(0x40)
@@ -147,48 +152,56 @@ fn type_byte(value: WasmValueType) -> u8 {
     }
 }
 
-fn same_types(a: Vec[WasmValueType], b: Vec[WasmValueType]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if type_byte(a.index_get(i)) != type_byte(b.index_get(i)) { return false }
+fn same_types(known: []WasmFuncType, index: i64, params: []WasmValueType, results: []WasmValueType) -> bool {
+    if known[index].params.len() != params.len() || known[index].results.len() != results.len() { return false }
+    for j in 0..params.len() {
+        if type_byte(known[index].params.index_get(j)) != type_byte(params[j]) { return false }
+    }
+    for j in 0..results.len() {
+        if type_byte(known[index].results.index_get(j)) != type_byte(results[j]) { return false }
     }
     return true
 }
 
-fn wasm_intern_type(types: Vec[WasmFuncType], signature: WasmFuncType) -> i64 {
-    for i in 0..types.len() {
-        let known = types.index_get(i)
-        if same_types(known.params, signature.params) && same_types(known.results, signature.results) {
+fn wasm_intern_type(mut types: Vec[WasmFuncType], params: []WasmValueType, results: []WasmValueType) -> i64 {
+    let known = types.as_slice()
+    for i in 0..known.len() {
+        if same_types(known, i, params, results) {
             return i
         }
     }
     let index = types.len()
-    types.push(signature)
+    let mut inputs = Vec[WasmValueType].with_capacity(params.len())
+    let mut outputs = Vec[WasmValueType].with_capacity(results.len())
+    for item in params { inputs.push(item) }
+    for item in results { outputs.push(item) }
+    types.push(WasmFuncType { params: move inputs, results: move outputs })
     return index
 }
 
 struct ModuleCounts { exports: i64, elements: i64 }
 
-fn validate_module(functions: Vec[WasmFunction], env: WasmEnvironment) -> Result[ModuleCounts, WasmEmitError] {
+fn validate_module(functions: []WasmFunction, env: WasmEnvironment) -> Result[ModuleCounts, WasmEmitError] {
     if env.memory_pages > 65536 { return Err(WasmEmitError.InvalidLimits) }
-    let names = HashSet[String].create()
+    let mut names = HashSet[String].new()
     defer names.destroy()
-    let slots = HashSet[u32].create()
+    let mut slots = HashSet[u32].new()
     defer slots.destroy()
     if !env.import_shared {
         let _memory = names.insert("memory")
         let _table = names.insert(TABLE_NAME)
     }
-    for function in functions {
-        if function.export_name != "" && !names.insert(function.export_name) {
+    for i in 0..functions.len() {
+        if functions[i].export_name != "" && !names.insert(functions[i].export_name) {
             return Err(WasmEmitError.DuplicateExport)
         }
-        if let Some(slot) = function.table_slot {
+        if let Some(slot) = functions[i].table_slot {
             if slot >= env.table_slots { return Err(WasmEmitError.SlotOutOfBounds) }
             if !slots.insert(slot) { return Err(WasmEmitError.DuplicateSlot) }
         }
-        let mut locals = function.signature.params.len()
-        for group in function.locals {
+        let mut locals = functions[i].signature.params.len()
+        for j in 0..functions[i].locals.len() {
+            let group = functions[i].locals.index_get(j)
             locals += builtin.to[i64](group.count)
             if locals > MAX_U32 { return Err(WasmEmitError.InvalidLocals) }
         }
@@ -196,62 +209,56 @@ fn validate_module(functions: Vec[WasmFunction], env: WasmEnvironment) -> Result
     return Ok(ModuleCounts { exports: names.len(), elements: slots.len() })
 }
 
-fn write_size(out: ByteBuffer, size: i64) -> Result[void, BytesErr] {
+fn write_size(mut out: Bytes, size: i64) -> Result[void, BytesErr] {
     if size > MAX_U32 { return Err(BytesErr.InvalidCapacity) }
-    return write_uleb128(out, builtin.truncate[u32](size))
+    return write_uleb128(mut out, builtin.truncate[u32](size))
 }
 
-fn write_name(out: ByteBuffer, name: String) -> Result[void, BytesErr] {
-    try write_size(out, name.len())
+fn write_name(mut out: Bytes, name: String) -> Result[void, BytesErr] {
+    try write_size(mut out, name.len())
     return out.append_str(name)
 }
 
-fn write_types(out: ByteBuffer, types: Vec[WasmValueType]) -> Result[void, BytesErr] {
-    try write_size(out, types.len())
-    for ty in types { try out.push_byte(type_byte(ty)) }
-    return Ok(void)
-}
-
 // Reuse scratch storage for metadata sections.
-fn write_section(out: ByteBuffer, id: u8, payload: ByteBuffer) -> Result[void, BytesErr] {
+fn write_section(mut out: Bytes, id: u8, mut payload: Bytes) -> Result[void, BytesErr] {
     try out.push_byte(id)
-    try write_size(out, payload.len())
-    try out.append_bytes(payload)
+    try write_size(mut out, payload.len())
+    try out.append_bytes(payload.as_slice())
     payload.clear()
     return Ok(void)
 }
 
-fn write_limits(out: ByteBuffer, minimum: u32) -> Result[void, BytesErr] {
-    return write_indexed(out, 0, minimum)
+fn write_limits(mut out: Bytes, minimum: u32) -> Result[void, BytesErr] {
+    return write_indexed(mut out, 0, minimum)
 }
 
-fn write_environment(out: ByteBuffer, section: ByteBuffer, env: WasmEnvironment) -> Result[void, BytesErr] {
+fn write_environment(mut out: Bytes, mut section: Bytes, env: WasmEnvironment) -> Result[void, BytesErr] {
     if env.import_shared {
         try section.push_byte(2)
-        try write_name(section, "env")
-        try write_name(section, "memory")
+        try write_name(mut section, "env")
+        try write_name(mut section, "memory")
         try section.push_byte(2)
-        try write_limits(section, env.memory_pages)
-        try write_name(section, "env")
-        try write_name(section, TABLE_NAME)
+        try write_limits(mut section, env.memory_pages)
+        try write_name(mut section, "env")
+        try write_name(mut section, TABLE_NAME)
         try section.push_byte(1)
         try section.push_byte(0x70)
-        try write_limits(section, env.table_slots)
-        return write_section(out, 2, section)
+        try write_limits(mut section, env.table_slots)
+        return write_section(mut out, 2, mut section)
     }
     try section.push_byte(1)
     try section.push_byte(0x70)
-    try write_limits(section, env.table_slots)
-    try write_section(out, 4, section)
+    try write_limits(mut section, env.table_slots)
+    try write_section(mut out, 4, mut section)
     try section.push_byte(1)
-    try write_limits(section, env.memory_pages)
-    return write_section(out, 5, section)
+    try write_limits(mut section, env.memory_pages)
+    return write_section(mut out, 5, mut section)
 }
 
-fn write_export(out: ByteBuffer, name: String, kind: u8, index: i64) -> Result[void, BytesErr] {
-    try write_name(out, name)
+fn write_export(mut out: Bytes, name: String, kind: u8, index: i64) -> Result[void, BytesErr] {
+    try write_name(mut out, name)
     try out.push_byte(kind)
-    return write_size(out, index)
+    return write_size(mut out, index)
 }
 
 fn leb_size(value: i64) -> i64 {
@@ -264,119 +271,133 @@ fn leb_size(value: i64) -> i64 {
     return size
 }
 
-fn body_size(function: WasmFunction) -> i64 {
-    let mut size = leb_size(function.locals.len()) + function.instructions.len() + 1
-    for group in function.locals { size += leb_size(builtin.to[i64](group.count)) + 1 }
+fn body_size(functions: []WasmFunction, i: i64) -> i64 {
+    let mut size = leb_size(functions[i].locals.len()) + functions[i].instructions.len() + 1
+    for j in 0..functions[i].locals.len() {
+        size += leb_size(builtin.to[i64](functions[i].locals.index_get(j).count)) + 1
+    }
     return size
 }
 
 // Measure lengths from metadata and stream each instruction buffer directly
 // into the module. Function bodies need no section-sized staging allocation.
-fn write_code(out: ByteBuffer, functions: Vec[WasmFunction]) -> Result[void, BytesErr] {
+fn write_code(mut out: Bytes, functions: []WasmFunction) -> Result[void, BytesErr] {
     let mut section_size = leb_size(functions.len())
-    for function in functions {
-        let size = body_size(function)
+    for i in 0..functions.len() {
+        let size = body_size(functions, i)
         if size > MAX_U32 { return Err(BytesErr.InvalidCapacity) }
         section_size += leb_size(size) + size
         if section_size > MAX_U32 { return Err(BytesErr.InvalidCapacity) }
     }
     try out.push_byte(10)
-    try write_size(out, section_size)
-    try write_size(out, functions.len())
-    for function in functions {
-        try write_size(out, body_size(function))
-        try write_size(out, function.locals.len())
-        for group in function.locals {
-            try write_uleb128(out, group.count)
+    try write_size(mut out, section_size)
+    try write_size(mut out, functions.len())
+    for i in 0..functions.len() {
+        try write_size(mut out, body_size(functions, i))
+        try write_size(mut out, functions[i].locals.len())
+        for j in 0..functions[i].locals.len() {
+            let group = functions[i].locals.index_get(j)
+            try write_uleb128(mut out, group.count)
             try out.push_byte(type_byte(group.value_type))
         }
-        try out.append_bytes(function.instructions)
+        for j in 0..functions[i].instructions.len() {
+            try out.push_byte(functions[i].instructions.at(j) ?? { return Err(BytesErr.InvalidCapacity) })
+        }
         try out.push_byte(0x0b)
     }
     return Ok(void)
 }
 
-fn encode_module(out: ByteBuffer, functions: Vec[WasmFunction], extra_types: Vec[WasmFuncType],
+fn encode_module(mut out: Bytes, functions: []WasmFunction, extra_types: []WasmFuncType,
                  env: WasmEnvironment, counts: ModuleCounts) -> Result[void, BytesErr] {
-    let types = Vec[WasmFuncType].new()
+    let mut types = Vec[WasmFuncType].new()
     defer types.destroy()
-    let indices = Vec[i64].new()
+    let mut indices = Vec[i64].new()
     defer indices.destroy()
-    for ty in extra_types { let _index = wasm_intern_type(types, ty) }
-    for function in functions { indices.push(wasm_intern_type(types, function.signature)) }
+    for i in 0..extra_types.len() {
+        let params = extra_types[i].params.clone()
+        let results = extra_types[i].results.clone()
+        let _index = wasm_intern_type(mut types, params.as_slice(), results.as_slice())
+    }
+    for i in 0..functions.len() {
+        indices.push(wasm_intern_type(mut types, functions[i].signature.param_types(), functions[i].signature.result_types()))
+    }
 
     for byte in [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00] {
         try out.push_byte(builtin.truncate[u8](byte))
     }
-    let section = try ByteBuffer.create()
+    let mut section = Bytes.new()
     defer section.destroy()
     if !types.is_empty() {
-        try write_size(section, types.len())
-        for ty in types {
+        try write_size(mut section, types.len())
+        let signatures = types.as_slice()
+        for i in 0..signatures.len() {
             try section.push_byte(0x60)
-            try write_types(section, ty.params)
-            try write_types(section, ty.results)
+            try write_size(mut section, signatures[i].params.len())
+            for j in 0..signatures[i].params.len() { try section.push_byte(type_byte(signatures[i].params.index_get(j))) }
+            try write_size(mut section, signatures[i].results.len())
+            for j in 0..signatures[i].results.len() { try section.push_byte(type_byte(signatures[i].results.index_get(j))) }
         }
-        try write_section(out, 1, section)
+        try write_section(mut out, 1, mut section)
     }
-    if env.import_shared { try write_environment(out, section, env) }
-    if !functions.is_empty() {
-        try write_size(section, functions.len())
-        for index in indices { try write_size(section, index) }
-        try write_section(out, 3, section)
+    if env.import_shared { try write_environment(mut out, mut section, env) }
+    if functions.len() > 0 {
+        try write_size(mut section, functions.len())
+        for index in indices.as_slice() { try write_size(mut section, index) }
+        try write_section(mut out, 3, mut section)
     }
-    if !env.import_shared { try write_environment(out, section, env) }
+    if !env.import_shared { try write_environment(mut out, mut section, env) }
     if counts.exports > 0 {
-        try write_size(section, counts.exports)
+        try write_size(mut section, counts.exports)
         if !env.import_shared {
-            try write_export(section, "memory", 2, 0)
-            try write_export(section, TABLE_NAME, 1, 0)
+            try write_export(mut section, "memory", 2, 0)
+            try write_export(mut section, TABLE_NAME, 1, 0)
         }
         for i in 0..functions.len() {
-            let name = functions.index_get(i).export_name
-            if name != "" { try write_export(section, name, 0, i) }
+            let name = functions[i].export_name
+            if name != "" { try write_export(mut section, name, 0, i) }
         }
-        try write_section(out, 7, section)
+        try write_section(mut out, 7, mut section)
     }
     if counts.elements > 0 {
-        try write_size(section, counts.elements)
+        try write_size(mut section, counts.elements)
         for i in 0..functions.len() {
-            if let Some(slot) = functions.index_get(i).table_slot {
+            if let Some(slot) = functions[i].table_slot {
                 try section.push_byte(0) // active segment on table 0
                 try section.push_byte(0x41)
-                try write_sleb128(section, builtin.to[i64](builtin.bitcast[i32](slot)))
+                try write_sleb128(mut section, builtin.to[i64](builtin.bitcast[i32](slot)))
                 try section.push_byte(0x0b)
                 try section.push_byte(1)
-                try write_size(section, i)
+                try write_size(mut section, i)
             }
         }
-        try write_section(out, 9, section)
+        try write_section(mut out, 9, mut section)
     }
-    if !functions.is_empty() { try write_code(out, functions) }
+    if functions.len() > 0 { try write_code(mut out, functions) }
     return Ok(void)
 }
 
 // Inputs are borrowed for the call. The caller destroys the returned module.
-pub fn emit_wasm32_module(functions: Vec[WasmFunction], extra_types: Vec[WasmFuncType],
-                          env: WasmEnvironment) -> Result[ByteBuffer, WasmEmitError] {
+pub fn emit_wasm32_module(functions: []WasmFunction, extra_types: []WasmFuncType,
+                          env: WasmEnvironment) -> Result[Bytes, WasmEmitError] {
     let counts = try validate_module(functions, env)
-    let out = ByteBuffer.owned_with_capacity(256) catch error { return Err(WasmEmitError.Buffer(error)) }
-    encode_module(out, functions, extra_types, env, counts) catch error {
+    let mut out = Bytes.try_with_capacity(256) catch error { return Err(WasmEmitError.Buffer(error)) }
+    encode_module(mut out, functions, extra_types, env, counts) catch error {
         out.destroy()
         return Err(WasmEmitError.Buffer(error))
     }
     return Ok(out)
 }
 
-pub fn emit_wasm32_patch(function: WasmFunction, slot: u32, env: WasmEnvironment) -> Result[ByteBuffer, WasmEmitError] {
-    let functions = Vec[WasmFunction].new()
+pub fn emit_wasm32_patch(move function: WasmFunction, slot: u32, env: WasmEnvironment) -> Result[Bytes, WasmEmitError] {
+    let mut functions = Vec[WasmFunction].new()
     defer functions.destroy()
     let extra_types = Vec[WasmFuncType].new()
     defer extra_types.destroy()
-    let mut replacement = function
+    let mut replacement = move function
     replacement.table_slot = Some(slot)
-    functions.push(replacement)
-    return emit_wasm32_module(functions, extra_types, WasmEnvironment {
+    functions.push(move replacement)
+    return emit_wasm32_module(functions.as_slice(), extra_types.as_slice(), WasmEnvironment {
         import_shared: true, memory_pages: env.memory_pages, table_slots: env.table_slots,
     })
 }

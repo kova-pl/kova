@@ -3,11 +3,122 @@
 package x.cache.s3fifo
 
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
-import std.collections.{Deque, HashKey, HashMap, HashSeed, HashSet}
+import std.collections.{Deque, HashKey, HashMap, HashSeed, CollectionErrorKind}
 import std.sync.{LockSlot, SyncErr}
 import std.task.{__cache_callback_owner, is_canceled}
 import gate
 import flight
+
+// The shared cache handle never copies a container. GateOwner owns each
+// container once. The existing shard or policy gate serializes access,
+// except during initialization and final destruction.
+struct GateOwner[T] {
+    base: i64,
+    data: *mut T,
+}
+
+impl[T] GateOwner[T] {
+    fn new(move value: T) -> GateOwner[T] {
+        let align = alignof[T]()
+        let base = __alloc_state(sizeof[T]() + align)
+        assert_msg(base != 0, "cannot allocate cache owner")
+        let address = (base + align - 1) & -align
+        let data = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
+        unsafe { *data = move value }
+        return GateOwner[T] { base: base, data: data }
+    }
+
+    fn destroy(self) {
+        unsafe { builtin.drop_in_place[T](*self.data) }
+        __free_state(self.base)
+    }
+}
+
+struct ShardMap[K, V] {
+    owner: GateOwner[HashMap[K, V]],
+}
+
+impl[K: HashKey, V] ShardMap[K, V] {
+    fn create() -> ShardMap[K, V] {
+        return ShardMap[K, V] { owner: GateOwner[HashMap[K, V]].new(HashMap[K, V].new()) }
+    }
+
+    fn destroy(self) { self.owner.destroy() }
+    fn is_empty(self) -> bool { return self.len() == 0 }
+    fn len(self) -> i64 {
+        return unsafe { (*self.owner.data).len() }
+    }
+
+    fn get(self, key: K) -> Option[V] {
+        let Some(view) = unsafe { (*self.owner.data).get(key) } else { return None }
+        return Some(view[0])
+    }
+
+    fn contains(self, key: K) -> bool { return self.get(key).is_some() }
+    fn index_get(self, key: K) -> V {
+        return unsafe { (*self.owner.data).index_get(key) }
+    }
+
+    fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        return unsafe { (*self.owner.data).try_reserve(builtin.lossy_to[usize](additional)) }
+    }
+
+    fn insert(self, key: K, value: V) -> Option[V] {
+        return unsafe { (*self.owner.data).insert(key, value) }
+    }
+
+    fn insert_reserved(self, key: K, value: V) -> Result[Option[V], CollectionErrorKind] {
+        let old = unsafe { (*self.owner.data).insert_reserved(key, value) } catch rejected { return Err(rejected.kind) }
+        let Some(pair) = old else { return Ok(None) }
+        return Ok(Some(pair.old_value))
+    }
+
+    fn swap_remove(self, key: K) -> Option[V] {
+        return unsafe { (*self.owner.data).swap_remove(key) }
+    }
+}
+
+struct PolicyQueue[T] {
+    owner: GateOwner[Deque[T]],
+}
+
+impl[T] PolicyQueue[T] {
+    fn new() -> PolicyQueue[T] { return PolicyQueue[T].with_capacity(0) }
+    fn with_capacity(capacity: i64) -> PolicyQueue[T] {
+        return PolicyQueue[T] { owner: GateOwner[Deque[T]].new(Deque[T].with_capacity(capacity)) }
+    }
+
+    fn destroy(self) { self.owner.destroy() }
+    fn is_empty(self) -> bool { return self.len() == 0 }
+    fn len(self) -> i64 {
+        return unsafe { (*self.owner.data).len() }
+    }
+
+    fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        return unsafe { (*self.owner.data).try_reserve(builtin.lossy_to[usize](additional)) }
+    }
+
+    fn iter_get(self, index: i64) -> T {
+        return unsafe { (*self.owner.data).iter_get(index) }
+    }
+
+    fn front(self) -> Option[T] {
+        if self.is_empty() { return None }
+        return Some(self.iter_get(0))
+    }
+
+    fn set(self, index: i64, value: T) -> bool {
+        return unsafe { (*self.owner.data).replace(index, value).is_ok() }
+    }
+
+    fn push_back(self, value: T) {
+        unsafe { (*self.owner.data).push_back(value) }
+    }
+
+    fn pop_front(self) -> Option[T] {
+        return unsafe { (*self.owner.data).pop_front() }
+    }
+}
 
 const SHARD_COUNT: i64 = 16
 
@@ -30,17 +141,17 @@ struct ActiveFlight[V] {
 
 struct CacheShard[K, V] {
     gate: CacheGate,
-    entries: HashMap[K, Resident[V]],
-    flights: HashMap[K, ActiveFlight[V]],
+    entries: ShardMap[K, Resident[V]],
+    flights: ShardMap[K, ActiveFlight[V]],
 }
 
 impl[K: HashKey, V] CacheShard[K, V] {
     fn create() -> CacheShard[K, V] {
         let gate = CacheGate.create()
         errdefer gate.destroy()
-        let entries = HashMap[K, Resident[V]].create()
+        let entries = ShardMap[K, Resident[V]].create()
         errdefer entries.destroy()
-        let flights = HashMap[K, ActiveFlight[V]].create()
+        let flights = ShardMap[K, ActiveFlight[V]].create()
         return CacheShard[K, V] { gate: gate, entries: entries, flights: flights }
     }
 
@@ -115,12 +226,12 @@ struct ByteCounts {
 
 struct EvictionPolicy[K] {
     gate: CacheGate,
-    small: Deque[i64],
-    main: Deque[i64],
-    keys: Deque[Option[ResidentKey[K]]],
-    free: Deque[i64],
-    ghost: Deque[i64],
-    history: HashSet[i64],
+    small: PolicyQueue[i64],
+    main: PolicyQueue[i64],
+    keys: PolicyQueue[Option[ResidentKey[K]]],
+    free: PolicyQueue[i64],
+    ghost: PolicyQueue[i64],
+    history: ShardMap[i64, bool],
     counts: LockSlot[ByteCounts],
 }
 
@@ -154,7 +265,7 @@ impl[K] EvictionPolicy[K] {
             let Some(oldest) = ghost.pop_front() else { return }
             let _ = self.history.swap_remove(oldest)
         }
-        let _ = self.history.insert_reserved(hash) catch {
+        let _ = self.history.insert_reserved(hash, true) catch {
             assert_msg(false, "missing ghost history reservation")
             return
         }
@@ -197,14 +308,14 @@ impl[K] EvictionPolicy[K] {
     }
 }
 
-fn destroy_shards[K: HashKey, V](shards: Deque[CacheShard[K, V]]) {
+fn destroy_shards[K: HashKey, V](shards: PolicyQueue[CacheShard[K, V]]) {
     for index in 0..shards.len() { shards.iter_get(index).destroy() }
     shards.destroy()
 }
 
 // The backing owns the containers. Handle copies only share its address.
 struct CacheBacking[K, V] {
-    shards: Deque[CacheShard[K, V]],
+    shards: PolicyQueue[CacheShard[K, V]],
     policy: EvictionPolicy[K],
 }
 
@@ -233,26 +344,25 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         assert_msg(address != 0, "cannot allocate S3-FIFO backing")
         errdefer __free_state(address)
         let backing = unsafe { ptr.from_addr[*mut CacheBacking[K, V]](builtin.lossy_to[usize](address)) }
-        let history = HashSet[i64].create()
+        let history = ShardMap[i64, bool].create()
         errdefer history.destroy()
-        assert_msg(!history.is_arena_backed(), "create S3FifoCache outside a memory scope")
         // The preallocated queue owns exactly the completed shard prefix.
-        let shards = Deque[CacheShard[K, V]].with_capacity(SHARD_COUNT)
+        let shards = PolicyQueue[CacheShard[K, V]].with_capacity(SHARD_COUNT)
         errdefer destroy_shards[K, V](shards)
         while shards.len() < SHARD_COUNT {
             shards.push_back(CacheShard[K, V].create())
         }
         let gate = CacheGate.create()
         errdefer gate.destroy()
-        let small = Deque[i64].new()
+        let small = PolicyQueue[i64].new()
         errdefer small.destroy()
-        let main = Deque[i64].new()
+        let main = PolicyQueue[i64].new()
         errdefer main.destroy()
-        let keys = Deque[Option[ResidentKey[K]]].create()
+        let keys = PolicyQueue[Option[ResidentKey[K]]].new()
         errdefer keys.destroy()
-        let free = Deque[i64].new()
+        let free = PolicyQueue[i64].new()
         errdefer free.destroy()
-        let ghost = Deque[i64].new()
+        let ghost = PolicyQueue[i64].new()
         errdefer ghost.destroy()
         let counts = LockSlot[ByteCounts].new(ByteCounts { total: 0, small: 0 })
         let policy = EvictionPolicy[K] {

@@ -22,7 +22,7 @@ import std.encoding
 import std.fmt
 import std.text
 
-fn compress_write(mut writer: StringWriter, text: String) -> void {
+fn compress_write(mut writer: Buf, text: String) -> void {
     writer.write_str(text) catch { assert_eq(0, 1) }
 }
 
@@ -69,23 +69,23 @@ fn decoded_text(hex: String) -> Result[String, CompressErr] {
 
 // RFC 1952, one member, with RFC 1951 stored (BTYPE=00) blocks.
 pub fn gzip_wrap_stored(data: String) -> String {
-    let output = StringWriter.create()
-    defer output.close()
-    compress_write(output, "1f8b08000000000000ff")
+    let mut output = Buf.new()
+    defer output.destroy()
+    compress_write(mut output, "1f8b08000000000000ff")
     let size = byte_len(data)
     let mut offset = 0
     while true {
         let count = compress_min(size - offset, 65535)
         let end = offset + count
-        compress_write(output, if end == size { "01" } else { "00" })
-        compress_write(output, hex_encode_bytes(u16_encode_le(builtin.truncate[u16](count))))
-        compress_write(output, hex_encode_bytes(u16_encode_le(builtin.truncate[u16](65535 - count))))
-        compress_write(output, hex_encode(byte_slice(data, offset, end)))
+        compress_write(mut output, if end == size { "01" } else { "00" })
+        compress_write(mut output, hex_encode_bytes(u16_encode_le(builtin.truncate[u16](count))))
+        compress_write(mut output, hex_encode_bytes(u16_encode_le(builtin.truncate[u16](65535 - count))))
+        compress_write(mut output, hex_encode(byte_slice(data, offset, end)))
         if end == size { break }
         offset = end
     }
-    compress_write(output, hex_encode_bytes(u32_encode_le(builtin.truncate[u32](crc32_str(data)))))
-    compress_write(output, hex_encode_bytes(u32_encode_le(builtin.truncate[u32](size))))
+    compress_write(mut output, hex_encode_bytes(u32_encode_le(builtin.truncate[u32](crc32_str(data)))))
+    compress_write(mut output, hex_encode_bytes(u32_encode_le(builtin.truncate[u32](size))))
     return output.finish()
 }
 
@@ -168,48 +168,48 @@ fn lz_octet(value: i64) -> String {
     return if value < 16 { "0" + digit } else { digit }
 }
 
-fn lz_literal(writer: StringWriter, data: String, start: i64, end: i64) -> void {
+fn lz_literal(mut writer: Buf, data: String, start: i64, end: i64) -> void {
     if end > start {
-        compress_write(writer, lz_octet(end - start))
-        compress_write(writer, byte_slice(data, start, end))
+        compress_write(mut writer, lz_octet(end - start))
+        compress_write(mut writer, byte_slice(data, start, end))
     }
 }
 
-fn lz_encode_chunk(writer: StringWriter, data: String) -> void {
+fn lz_encode_chunk(mut writer: Buf, data: String) -> void {
     let input = ByteString.from_str(data)
     let mut pos = 0
     let mut pending = 0
     while pos < input.len() {
         let found = lz_match(input, pos)
         if found.length >= 4 {
-            lz_literal(writer, data, pending, pos)
-            compress_write(writer, lz_octet(128 + found.length - 4))
-            compress_write(writer, lz_octet(found.distance))
+            lz_literal(mut writer, data, pending, pos)
+            compress_write(mut writer, lz_octet(128 + found.length - 4))
+            compress_write(mut writer, lz_octet(found.distance))
             pos += found.length
             pending = pos
         } else {
             pos += 1
             if pos - pending == 127 {
-                lz_literal(writer, data, pending, pos)
+                lz_literal(mut writer, data, pending, pos)
                 pending = pos
             }
         }
     }
-    lz_literal(writer, data, pending, pos)
+    lz_literal(mut writer, data, pending, pos)
 }
 
 // LZ1 tokens are two hex digits followed by either 1..127 literal bytes
 // or a two-digit backward distance. Match lengths are 4..131. Overlapping
 // matches include runs (distance 1). Encoder search resets every 4 KiB.
 pub fn lz_compress(data: String) -> String {
-    let output = StringWriter.create()
-    defer output.close()
-    compress_write(output, "LZ1")
+    let mut output = Buf.new()
+    defer output.destroy()
+    compress_write(mut output, "LZ1")
     let size = byte_len(data)
     let mut offset = 0
     while offset < size {
         let end = offset + compress_min(4096, size - offset)
-        lz_encode_chunk(output, byte_slice(data, offset, end))
+        lz_encode_chunk(mut output, byte_slice(data, offset, end))
         offset = end
     }
     return output.finish()
@@ -229,8 +229,8 @@ pub fn lz_decompress_bounded(blob: String, max_bytes: i64) -> Result[String, Com
     if max_bytes < 0 { return Err(CompressErr.QuotaExceeded) }
     if !starts_with(blob, "LZ1") { return Err(CompressErr.Malformed) }
     let input = ByteString.from_str(blob)
-    let output = StringWriter.create()
-    defer output.close()
+    let mut output = Buf.new()
+    defer output.destroy()
     let mut offset = 3
     let mut expanded = 0
     let mut history = ""
@@ -251,7 +251,7 @@ pub fn lz_decompress_bounded(blob: String, max_bytes: i64) -> Result[String, Com
             if distance <= 0 || distance > byte_len(history) { return Err(CompressErr.Malformed) }
             chunk = lz_expand(history, distance, count)
         }
-        compress_write(output, chunk)
+        compress_write(mut output, chunk)
         let keep = compress_min(byte_len(history), 255 - count)
         history = byte_slice(history, byte_len(history) - keep, byte_len(history)) + chunk
         offset += wire_size

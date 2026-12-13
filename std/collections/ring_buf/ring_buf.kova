@@ -1,82 +1,9 @@
-//! Fixed-capacity circular buffers with explicit eviction ownership (`COL-08`).
-
+//! Fixed-capacity FIFO. Reservation checks bounds and never grows the ring.
 package std.collections.ring_buf
 
-import std.bytes.{Bytes}
-import std.contracts.math.{requires, ensures, proves, complexity}
-import std.collections.{
-    CapacityRejected, CollectionErrorKind, CollectionObserver, CollectionResourceOp, CollectionResourceStats, DequeSliceRanges,
-    ReplaceRejected, Vec, circular_slice_ranges,
-}
+import std.collections.{Deque, CapacityRejected, CollectionErrorKind, CollectionObserver,
+    CollectionResourceOp, CollectionResourceStats, DequeSliceRanges, ReplaceRejected, Vec, checked_usize_to_i64}
 
-extern "C" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
-@no_alloc
-@no_suspend
-extern "C" fn keel_typed_buf_data(buffer: i64) -> i64
-extern "C" fn keel_typed_buf_destroy(buffer: i64) -> void
-
-struct RingState {
-    storage: i64,
-    capacity: i64,
-    head: i64,
-    length: i64,
-}
-
-fn ring_element_size[T]() -> i64 {
-    let size = sizeof[T]()
-    return if size > 0 { size } else { 1 }
-}
-
-fn ring_element_align[T]() -> i64 {
-    let alignment = alignof[T]()
-    return if alignment > 0 { alignment } else { 1 }
-}
-
-fn ring_element_stride[T]() -> i64 {
-    let size = ring_element_size[T]()
-    let alignment = ring_element_align[T]()
-    return ((size + alignment - 1) / alignment) * alignment
-}
-
-fn ring_storage_create[T](capacity: i64) -> i64 {
-    let handle = unsafe {
-        keel_typed_buf_create(ring_element_stride[T](), ring_element_align[T](), capacity)
-    }
-    assert_msg(handle != 0, "RingBuf storage allocation failed")
-    return handle
-}
-
-@no_suspend
-@requires(expr: "handle > 0 && handle < 1048576 && buf_alive(handle) && index >= 0 && index < buf_cap(handle) && buf_init(handle, index)")
-@ensures(expr: "result == buf_at(handle, index)")
-@complexity(steps: "O(1)", max_allocs: 0)
-fn ring_storage_read[T](handle: i64, index: i64) -> T {
-    return unsafe { ptr_load[T](keel_typed_buf_data(handle), index) }
-}
-
-@no_alloc
-@no_suspend
-@requires(expr: "handle > 0 && handle < 1048576 && buf_alive(handle) && index >= 0 && index < buf_cap(handle)")
-@ensures(expr: "buf_at(handle, index) == value && buf_init(handle, index)")
-@complexity(steps: "O(1)", max_allocs: 0)
-fn ring_storage_write[T](handle: i64, index: i64, value: T) -> void {
-    unsafe { ptr_store[T](keel_typed_buf_data(handle), index, value) }
-}
-
-@no_alloc
-@no_suspend
-@requires(expr: "state.capacity >= 0 && state.head >= 0 && index >= 0 && state.head <= 2147483647 && index <= 2147483647")
-@ensures(expr: "(state.capacity == 0 ==> result == 0) && (state.capacity > 0 ==> (result >= 0 && result < state.capacity))")
-@proves(fact: "std.collections.ring_buf.ring_physical: circular_modulo_always_within_capacity")
-@complexity(steps: "O(1)", max_allocs: 0)
-fn ring_physical(state: RingState, index: i64) -> i64 {
-    if state.capacity == 0 {
-        return 0
-    }
-    return (state.head + index) % state.capacity
-}
-
-/// COL-08 pure step helper for `RingBuf.push` capacity rejection & wrap safety.
 @no_alloc
 @no_suspend
 @requires(expr: "capacity >= 0 && head >= 0 && (capacity == 0 || head < capacity) && length >= 0 && length <= capacity")
@@ -88,399 +15,159 @@ pub fn ring_can_push(capacity: i64, head: i64, length: i64) -> bool {
     return length < capacity
 }
 
-@no_suspend
-fn ring_read[T](state: RingState, index: i64) -> T {
-    return ring_storage_read[T](state.storage, ring_physical(state, index))
-}
-
-@no_alloc
-@no_suspend
-fn ring_write[T](state: RingState, index: i64, value: T) -> void {
-    ring_storage_write[T](state.storage, ring_physical(state, index), value)
-}
-
-// Bytes owns the shared, arena-aware bookkeeping. The raw pointer into it
-// prevents evacuation until the ring's live elements can be copied as well.
+@unique
 pub struct RingBuf[T] {
-    header: Bytes,
-    header_state: *mut RingState,
+    queue: Deque[T],
 }
 
 impl[T] RingBuf[T] {
+    @no_alloc
+    pub fn new() -> RingBuf[T] { return RingBuf[T] { queue: Deque[T].new() } }
+
     pub fn with_capacity(capacity: i64) -> RingBuf[T] {
-        assert_msg(capacity >= 0, "RingBuf capacity must be non-negative")
-        let storage = ring_storage_create[T](capacity)
-        let header = Bytes.with_capacity(sizeof[RingState]()) catch {
-            unsafe { keel_typed_buf_destroy(storage) }
-            assert_msg(false, "RingBuf state allocation failed")
-            return RingBuf[T].with_capacity(capacity)
-        }
-        // The fixed-size header stays aligned and its data pointer remains
-        // valid until destruction.
-        let header_state = unsafe { builtin.ptr_cast[*mut RingState](header.as_mut_ptr()) }
-        let buffer = RingBuf[T] { header: header, header_state: header_state }
-        buffer.store(RingState { storage: storage, capacity: capacity, head: 0, length: 0 })
-        return buffer
+        return RingBuf[T] { queue: Deque[T].with_capacity(capacity) }
     }
 
-    pub fn new(capacity: i64) -> RingBuf[T] {
-        return RingBuf[T].with_capacity(capacity)
+    pub fn try_with_capacity(capacity: i64) -> Result[RingBuf[T], CollectionErrorKind] {
+        let queue = try Deque[T].try_with_capacity(capacity)
+        return Ok(RingBuf[T] { queue: move queue })
     }
 
-    @doc(hidden)
-    pub fn create(capacity: i64) -> RingBuf[T] { return RingBuf[T].new(capacity) }
-
-    @no_alloc
-    @no_suspend
-    fn state(self) -> RingState {
-        return unsafe { *self.header_state }
+    pub fn reserve(mut self, additional: usize) -> void {
+        self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
     }
 
-    @no_alloc
-    @no_suspend
-    fn store(self, state: RingState) -> void {
-        unsafe { *self.header_state = state }
+    pub fn reserve_total(mut self, capacity: usize) -> void {
+        self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
     }
 
-    @no_suspend
-    pub fn len(self) -> i64 {
-        return self.state().length
+    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
+        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
+        return self.try_reserve_total(count + additional)
     }
 
-    @no_suspend
-    pub fn capacity(self) -> i64 {
-        return self.state().capacity
-    }
-
-    @no_suspend
-    pub fn is_empty(self) -> bool {
-        return self.len() == 0
-    }
-
-    @no_suspend
-    pub fn is_full(self) -> bool {
-        let state = self.state()
-        return state.length == state.capacity
-    }
-
-    @no_suspend
-    pub fn remaining(self) -> i64 {
-        let state = self.state()
-        return state.capacity - state.length
-    }
-
-    /// COL-00 / COL-01 / COL-08 canonical `RingBuf.push`:
-    /// Fixed capacity (never grows, never waits, never drops silently).
-    /// When full (including `capacity == 0`), returns unconsumed `value` via `CapacityRejected[T]`.
-    @no_alloc
-    @no_suspend
-    pub fn push(self, value: T) -> Result[void, CapacityRejected[T]] {
-        let mut state = self.state()
-        if !ring_can_push(state.capacity, state.head, state.length) {
-            return Err(CapacityRejected[T] {
-                kind: CollectionErrorKind.CapacityExceeded,
-                value: value,
-            })
-        }
-        ring_write[T](state, state.length, value)
-        state.length += 1
-        self.store(state)
+    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+        if (try checked_usize_to_i64(capacity)) > self.capacity() { return Err(CollectionErrorKind.CapacityExceeded) }
         return Ok(void)
     }
 
     @no_alloc
     @no_suspend
-    pub fn push_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
-        let outcome = self.push(value)
-        if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
-        return outcome
-    }
-
+    pub fn len(self) -> i64 { return self.queue.len() }
+    @no_alloc
     @no_suspend
-    pub fn push_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
-        return self.push(value)
-    }
-
+    pub fn capacity(self) -> i64 { return self.queue.capacity() }
+    pub fn is_empty(self) -> bool { return self.queue.is_empty() }
+    @no_alloc
     @no_suspend
-    pub fn push_back(self, value: T) -> void {
-        let mut state = self.state()
-        assert_msg(state.length < state.capacity, "RingBuf.push_back on a full buffer")
-        ring_write[T](state, state.length, value)
-        state.length += 1
-        self.store(state)
-    }
-
+    pub fn is_full(self) -> bool { return self.remaining() == 0 }
+    @no_alloc
     @no_suspend
-    pub fn push_front(self, value: T) -> void {
-        let mut state = self.state()
-        assert_msg(state.length < state.capacity, "RingBuf.push_front on a full buffer")
-        state.head = if state.head == 0 { state.capacity - 1 } else { state.head - 1 }
-        ring_write[T](state, 0, value)
-        state.length += 1
-        self.store(state)
-    }
+    pub fn remaining(self) -> i64 { return self.capacity() - self.len() }
 
+    @no_alloc
     @no_suspend
-    pub fn try_push_back(self, value: T) -> bool {
-        if self.is_full() {
-            return false
-        }
-        self.push_back(value)
-        return true
+    pub fn push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.queue.push_back_reserved(move value)
     }
 
+    @no_alloc
     @no_suspend
-    pub fn try_push_front(self, value: T) -> bool {
-        if self.is_full() {
-            return false
-        }
-        self.push_front(value)
-        return true
+    pub fn push_observed(mut self, move value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        if self.is_full() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return self.push(move value)
     }
 
-    // On a full buffer, the oldest element is removed from the front and new
-    // elements append at the back. The returned value transfers ownership of
-    // the evicted element to the caller; None means no eviction occurred.
-    @no_suspend
-    pub fn push_overwrite(self, value: T) -> Option[T] {
-        let mut state = self.state()
-        if state.capacity == 0 {
-            return Some(value)
-        }
-        if state.length < state.capacity {
-            ring_write[T](state, state.length, value)
-            state.length += 1
-            self.store(state)
-            return None
-        }
-        let evicted = ring_read[T](state, 0)
-        ring_write[T](state, 0, value)
-        state.head = (state.head + 1) % state.capacity
-        self.store(state)
-        return Some(evicted)
+    pub fn push_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(move value)
     }
 
-    @no_suspend
-    pub fn push_overwrite_back(self, value: T) -> Option[T] {
-        return self.push_overwrite(value)
+    pub fn push_overwrite(mut self, move value: T) -> Option[T] {
+        return self.push_overwrite_back(move value)
     }
 
-    // Front overwrite keeps the new element at the front and evicts the old
-    // front element. It is useful for newest-first bounded windows.
-    @no_suspend
-    pub fn push_overwrite_front(self, value: T) -> Option[T] {
-        let state = self.state()
-        if state.capacity == 0 {
-            return Some(value)
-        }
-        if state.length < state.capacity {
-            self.push_front(value)
-            return None
-        }
-        let evicted = ring_read[T](state, 0)
-        ring_write[T](state, 0, value)
-        return Some(evicted)
+    pub fn pop(mut self) -> Option[T] { return self.pop_front() }
+
+    pub fn try_push_back(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.queue.push_back_reserved(move value)
     }
 
-    @no_suspend
-    pub fn pop(self) -> Option[T] {
-        return self.pop_front()
+    pub fn push_back(mut self, move value: T) -> void {
+        assert_msg(!self.is_full(), "ring full")
+        self.queue.push_back(move value)
     }
 
-    @no_suspend
-    pub fn pop_front(self) -> Option[T] {
-        let mut state = self.state()
-        if state.length == 0 {
-            return None
-        }
-        let value = ring_read[T](state, 0)
-        if state.length == 1 {
-            state.head = 0
-        } else {
-            state.head = (state.head + 1) % state.capacity
-        }
-        state.length -= 1
-        self.store(state)
-        return Some(value)
+    pub fn push_overwrite_back(mut self, move value: T) -> Option[T] {
+        if self.capacity() == 0 { return Some(move value) }
+        let old: Option[T] = if self.is_full() { self.pop_front() } else { None }
+        self.push_back(move value)
+        return move old
     }
 
-    @no_suspend
-    pub fn pop_back(self) -> Option[T] {
-        let mut state = self.state()
-        if state.length == 0 {
-            return None
-        }
-        let value = ring_read[T](state, state.length - 1)
-        state.length -= 1
-        if state.length == 0 {
-            state.head = 0
-        }
-        self.store(state)
-        return Some(value)
+    pub fn pop_back(mut self) -> Option[T] { return self.queue.pop_back() }
+    pub fn back(self) -> Option[[]T] { return self.queue.back() }
+    pub fn peek_back(self) -> Option[[]T] { return self.back() }
+
+    pub fn try_push_front(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.queue.push_front_reserved(move value)
     }
 
-    @no_suspend
-    pub fn front(self) -> Option[T] {
-        return self.peek_front()
+    pub fn push_front(mut self, move value: T) -> void {
+        assert_msg(!self.is_full(), "ring full")
+        self.queue.push_front(move value)
     }
 
-    @no_suspend
-    pub fn back(self) -> Option[T] {
-        return self.peek_back()
+    pub fn push_overwrite_front(mut self, move value: T) -> Option[T] {
+        if self.capacity() == 0 { return Some(move value) }
+        let old: Option[T] = if self.is_full() { self.pop_front() } else { None }
+        self.push_front(move value)
+        return move old
     }
 
-    @no_suspend
-    pub fn peek_front(self) -> Option[T] {
-        let state = self.state()
-        if state.length == 0 {
-            return None
-        }
-        return Some(ring_read[T](state, 0))
+    pub fn pop_front(mut self) -> Option[T] { return self.queue.pop_front() }
+    pub fn front(self) -> Option[[]T] { return self.queue.front() }
+    pub fn peek_front(self) -> Option[[]T] { return self.front() }
+
+    pub fn get(self, index: i64) -> Option[[]T] { return self.queue.get(index) }
+    pub fn get_mut(mut self, index: i64) -> Option[[]mut T] { return self.queue.get_mut(index) }
+
+    pub fn remove(mut self, index: i64) -> Option[T] { return self.queue.remove(index) }
+    pub fn take(mut self, index: i64) -> Option[T] { return self.queue.take(index) }
+    pub fn swap_remove(mut self, index: i64) -> Option[T] { return self.queue.swap_remove(index) }
+
+    pub fn replace(mut self, index: i64, move value: T) -> Result[T, ReplaceRejected[T]] {
+        return self.queue.replace(index, move value)
     }
 
-    @no_suspend
-    pub fn peek_back(self) -> Option[T] {
-        let state = self.state()
-        if state.length == 0 {
-            return None
-        }
-        return Some(ring_read[T](state, state.length - 1))
+    pub fn clear(mut self) -> void { self.queue.clear() }
+    pub fn clear_with(mut self, release: fn(T) -> void) -> i64 {
+        let count = self.len()
+        self.queue.clear_with(release)
+        return count
     }
 
-    @no_suspend
-    pub fn get(self, index: i64) -> Option[T] {
-        let state = self.state()
-        if index < 0 || index >= state.length {
-            return None
-        }
-        return Some(ring_read[T](state, index))
+    pub fn drain(mut self) -> Vec[T] {
+        let mut values = Vec[T].with_capacity(self.len())
+        while let Some(move value) = self.pop() { values.push(move value) }
+        return values
     }
 
-    /// COL-00 / COL-08 `replace`: swaps element at `index`, returning previous owner
-    /// on `Ok` or returning unconsumed `value` on `Err(ReplaceRejected)`.
-    @no_suspend
-    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
-        let state = self.state()
-        if index < 0 || index >= state.length {
-            return Err(ReplaceRejected[T] {
-                kind: CollectionErrorKind.IndexOutOfRange,
-                value: value,
-            })
-        }
-        let previous = ring_read[T](state, index)
-        ring_write[T](state, index, value)
-        return Ok(previous)
-    }
-
-    // Transfer the previous value to the caller. An invalid index leaves the
-    // buffer and ownership of the supplied value with the caller.
-    @no_suspend
-    pub fn set(self, index: i64, value: T) -> Option[T] {
-        let state = self.state()
-        if index < 0 || index >= state.length {
-            return None
-        }
-        let previous = ring_read[T](state, index)
-        ring_write[T](state, index, value)
-        return Some(previous)
-    }
-
-    // Plain values need no per-element cleanup. Use drain() first when T owns
-    // an external resource that requires explicit destruction.
-    @no_suspend
-    pub fn clear(self) -> void {
-        let mut state = self.state()
-        state.head = 0
-        state.length = 0
-        self.store(state)
-    }
-
-    // Release every live element in front-to-back order and return how many
-    // callbacks ran. This is the explicit cleanup path for resource-like T.
-    pub fn clear_with(self, release: fn(T) -> void) -> i64 {
-        let mut released = 0
-        while !self.is_empty() {
-            match self.pop_front() {
-                Some(value) => {
-                    release(value)
-                    released += 1
-                },
-                None => { return released },
-            }
-        }
-        return released
-    }
-
-    // Remove all elements in front-to-back order. Ownership of every element
-    // moves into the returned vector.
-    pub fn drain(self) -> Vec[T] {
-        let output = Vec[T].with_capacity(self.len())
-        while !self.is_empty() {
-            match self.pop_front() {
-                Some(value) => { output.push(value) },
-                None => { return output },
-            }
-        }
-        return output
-    }
-
-    pub fn drain_with(self, release: fn(T) -> void) -> i64 {
-        let mut released = 0
-        while !self.is_empty() {
-            match self.pop_front() {
-                Some(value) => {
-                    release(value)
-                    released += 1
-                },
-                None => { return released },
-            }
-        }
-        return released
-    }
-
-    @no_suspend
-    pub fn iter_len(self) -> i64 {
-        return self.len()
-    }
-
-    @no_suspend
-    pub fn iter_get(self, index: i64) -> T {
-        let state = self.state()
-        if index < 0 || index >= state.length {
-            assert_msg(false, "RingBuf index out of bounds")
-        }
-        return ring_read[T](state, index)
-    }
-
-    /// Two physical contiguous ranges, in logical order.
-    @no_suspend
-    pub fn as_slices(self) -> DequeSliceRanges {
-        let state = self.state()
-        return circular_slice_ranges(state.head, state.length, state.capacity)
-    }
+    pub fn drain_with(mut self, release: fn(T) -> void) -> i64 { return self.clear_with(release) }
+    pub fn iter_len(self) -> i64 { return self.len() }
+    pub fn iter_get(self, index: i64) -> T { return self.queue.iter_get(index) }
+    pub fn as_slices(self) -> DequeSliceRanges { return self.queue.as_slices() }
 
     pub fn resource_stats(self) -> CollectionResourceStats {
-        let state = self.state()
         return CollectionResourceStats {
-            live_len: state.length,
-            reserved_capacity: state.capacity,
-            backing_units: state.capacity,
-            reclaimable_slots: state.capacity - state.length,
-            arena_backed: false,
+            live_len: self.len(), reserved_capacity: self.capacity(), backing_units: self.capacity(),
+            reclaimable_slots: self.remaining(), arena_backed: false,
         }
     }
 
-    /// @deprecated(hidden): Use destroy().
-    pub fn release(self) -> void {
-        self.destroy()
-    }
-
-    pub fn destroy(self) -> void {
-        let state = self.state()
-        unsafe { keel_typed_buf_destroy(state.storage) }
-        self.header.destroy()
+    pub fn destroy(move self) -> void {
+        let RingBuf { queue: move queue } = move self
     }
 }
 
-/// COL-01 / COL-08 canonical type alias `RingBuffer[T]`.
 pub type RingBuffer[T] = RingBuf[T]

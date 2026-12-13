@@ -2696,17 +2696,28 @@ fn check_buffer_call(st: CompilerState, pos: i64, owner: i64, receiver: String, 
         buffer_has_unique_elements(st, owner) {
         report_error_at(st, pos, "E0713", "Vec.set requires a copyable element; use replace to recover rejected owners")
     }
+    // Ordered projections copy slots, including when wrapped in Option or Vec.
+    // Removing an entry transfers the slot and is intentionally excluded.
+    let ordered_projection = name == "project" || name == "entries" || name == "range" ||
+        name == "range_inclusive" || name == "first_key" || name == "last_key" ||
+        name == "first_value" || name == "last_value" || name == "min" || name == "max" ||
+        name == "first_ge" || name == "first_gt" || name == "last_le" || name == "last_lt" ||
+        name == "lower_bound" || name == "upper_bound" || name == "next"
     let access = name == "get" || name == "index_get" || name == "iter_get" || name == "first" ||
-        name == "last" || name == "get_index"
-    if ((access && type_is_unique(st, ret_ty)) || name == "clone" || name == "extend" ||
+        name == "last" || name == "get_index" || name == "get_or_insert" || name == "values" || name == "keys"
+    if (((access || ordered_projection) && type_is_unique(st, ret_ty)) || name == "clone" || name == "extend" ||
         name == "filter" || name == "shrink_to_fit" || name == "shrink_to_fit_observed") &&
         buffer_has_unique_elements(st, owner) {
         report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
     }
-    if (name == "as_slice" || name == "as_mut_slice" ||
-        name == "get" || name == "get_mut" || name == "first" || name == "last") &&
-        (declaration_in_package(st, owner, "std.collections", "Vec") ||
-         declaration_in_package(st, owner, "std.bytes", "Bytes")) && type_contains_slice_or_ref(st, ret_ty) {
+    let view = name == "as_slice" || name == "as_mut_slice" || name == "as_slices" ||
+        name == "as_bytes" || name == "get" || name == "get_mut" || name == "get_observed" ||
+        name == "get_entry" || name == "first" || name == "last" || name == "front" || name == "back" ||
+        name == "peek" || name == "peek_entry" || name == "peek_front" || name == "peek_back" ||
+        name == "peek_newest" || name == "peek_oldest"
+    let format_view = (name == "as_str" || name == "as_bytes") && declaration_in_package(st, owner, "std.fmt", "Buf")
+    if format_view || (view && (container_storage_type(st, owner) ||
+        declaration_in_package(st, owner, "std.bytes", "Bytes")) && type_contains_slice_or_ref(st, ret_ty)) {
         let binding = operand_binding(st, receiver, true)
         if binding < 0 {
             report_error_at(st, pos, "E0712", "a borrowed slice requires a named owner")
@@ -4071,6 +4082,9 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
         let _body: String = parse_block(st, false)
         return
     }
+    if indexed && type_is_unique(st, item_ty) && buffer_has_unique_elements(st, owner) {
+        report_error_at(st, pos, "E0713", "cannot iterate owned elements by value; use remove to transfer ownership")
+    }
     flow_value_use(st, pos, value, ty, 8)
     let receiver: String = temporary_value(st, ty, value)
     let base: i64 = var_count(st)
@@ -4191,7 +4205,7 @@ fn parse_let(st: CompilerState) {
         hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
     }
-    if read_state_cell(st.string_loans) != 0 && type_contains_slice_or_ref(st, ty) {
+    if read_state_cell(st.string_loans) != 0 && (ty == TY_STRING || type_contains_slice_or_ref(st, ty)) {
         bind_slice_loans(st, previous_loans, name_pos, init_pos)
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
@@ -4364,7 +4378,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let sensitivity = begin_sensitive_expression(st)
     let previous_loans = read_state_cell(st.string_loans)
     let rhs: String = parse_expected(st, ty)
-    if id >= 0 && type_contains_slice_or_ref(st, ty) && read_state_cell(st.string_loans) != 0 {
+    if id >= 0 && (ty == TY_STRING || type_contains_slice_or_ref(st, ty)) && read_state_cell(st.string_loans) != 0 {
         bind_slice_loans(st, previous_loans, ivec_get(st.var_positions, id), rhs_pos)
     }
     if whole_binding { lint_string_update(st, pos, id, ty, op, rhs_pos, rhs) }

@@ -57,7 +57,7 @@ pub fn host_semantic_id_64(fingerprint: String, canonical: String) -> u64 {
 }
 
 pub fn host_float_bits(value: f64, width: i64) -> u64 {
-    let storage = Bytes.with_capacity(8) catch { assert_msg(false, "cannot allocate float bit storage"); return 0 }
+    let mut storage = Bytes.try_with_capacity(8) catch { assert_msg(false, "cannot allocate float bit storage"); return 0 }
     defer storage.destroy()
     let address = hfc_bytes_address(storage)
     return unsafe {
@@ -160,8 +160,8 @@ fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[Bytes, 
     let fs = try BuildCacheFs.open(hfc_dirname(path))
     defer fs.destroy()
     let name = hfc_basename(path)
-    let data = Bytes.with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
-    let count_storage = Bytes.with_capacity(sizeof[usize]()) catch {
+    let mut data = Bytes.try_with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
+    let mut count_storage = Bytes.try_with_capacity(sizeof[usize]()) catch {
         data.destroy()
         return Err("cannot allocate input read count")
     }
@@ -244,7 +244,7 @@ extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
 
 @cfg(target_os: "linux", target_arch: "x86_64")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let storage = Bytes.with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
+    let mut storage = Bytes.try_with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
     defer storage.destroy()
     let p = storage.as_mut_ptr()
     if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
@@ -255,7 +255,7 @@ fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String
 
 @cfg(target_os: "linux", target_arch: "aarch64")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let storage = Bytes.with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
+    let mut storage = Bytes.try_with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
     defer storage.destroy()
     let p = storage.as_mut_ptr()
     if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
@@ -285,7 +285,7 @@ extern "C" fn proc_pidfdinfo(process: i32, fd: i32, flavor: i32, buffer: *mut u8
 @cfg(target_os: "macos")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
     // sys/proc_info.h: PROC_PIDFDVNODEINFO returns struct vnode_fdinfo.
-    let storage = Bytes.with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
+    let mut storage = Bytes.try_with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
     defer storage.destroy()
     if unsafe { proc_pidfdinfo(getpid(), fd, 1, storage.as_mut_ptr(), 176) } != 176 {
         return Err("cannot stat open compiler")
@@ -320,7 +320,7 @@ fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
         return Err("cannot locate main Mach-O image")
     }
     // sys/proc_info.h: PROC_PIDREGIONPATHINFO returns proc_regionwithpathinfo.
-    let storage = Bytes.with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
+    let mut storage = Bytes.try_with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
     defer storage.destroy()
     if unsafe { proc_pidinfo(getpid(), 8, builtin.lossy_to[u64](header), storage.as_mut_ptr(), 1272) } != 1272 {
         return Err("cannot inspect running compiler image")
@@ -368,7 +368,7 @@ fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String]
     if stamp.size > HFC_INPUT_LIMIT { return Err("compiler exceeds read limit") }
     try hfc_verify_compiler_stamp(fd, stamp)
     let capacity = stamp.size + 1
-    let bytes = Bytes.with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
+    let mut bytes = Bytes.try_with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
     defer bytes.destroy()
     let mut size: i64 = 0
     while size < capacity {
@@ -379,7 +379,7 @@ fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String]
         size += builtin.to[i64](count)
     }
     if size != stamp.size { return Err("compiler changed size while fingerprinting") }
-    let digest = Bytes.with_capacity(32) catch { return Err("cannot allocate compiler digest") }
+    let mut digest = Bytes.try_with_capacity(32) catch { return Err("cannot allocate compiler digest") }
     defer digest.destroy()
     let hashed = unsafe { keel_host_sha256(builtin.ptr_cast[*const u8](bytes.as_mut_ptr()),
         builtin.lossy_to[u32](size), digest.as_mut_ptr()) }
@@ -395,7 +395,7 @@ fn hfc_directory(path: String, entries: Vec[HfcDirEntry]) -> Result[void, String
     let directory = unsafe { keel_rt_host_dir_open(path) }
     if directory == 0 { return Err("cannot open frontend source directory " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
-    let result = Bytes.with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
     defer result.destroy()
     let kind_slot = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {
@@ -438,7 +438,7 @@ fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
     let stamp = inputs.snapshot.observe(path) catch { return hfc_file_digest(path) }
     if stamp.ctime_ns == 0 { return inputs.snapshot.digest(path, hfc_file_digest) }
     let mut material = Buf.new()
-    defer material.close()
+    defer material.destroy()
     hca_std_stamp(material, path, stamp)
     let identity = host_frontend_digest(material.finish())
     let slot = host_frontend_digest(path)
@@ -583,7 +583,7 @@ fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: S
     let exports = Vec[StdKbm3Export].new()
     defer exports.destroy()
     let mut material = Buf.new()
-    defer material.close()
+    defer material.destroy()
     material.append("keel.frontend.std-content.v1\n")
     for file in files {
         let digest = try hfc_input_digest(inputs, file.path)
@@ -803,7 +803,7 @@ fn hno_track_path(capture: HnoCapture, path: String) -> Result[void, String] {
 
 fn hno_listing(path: String, entries: Vec[HfcDirEntry], output: String) -> String {
     let mut out = Buf.new()
-    defer out.close()
+    defer out.destroy()
     for entry in entries {
         let name = entry.name
         if name == ".git" || name == ".kova-cache" || name == "kova-out" ||

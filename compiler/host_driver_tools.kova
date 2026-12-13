@@ -184,7 +184,7 @@ fn host_cache_file_size(path: String) -> i64 { return unsafe { keel_rt_host_file
 
 struct HostCacheEntry { path: String, size: i64, stamp: i64, }
 
-fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCacheEntry]) {
+fn host_cache_collect(fs: i64, root: String, folder: String, mut files: Vec[HostCacheEntry]) {
     let names = hps_children(if folder == "." { hps_absolute(root) } else { host_path_join(root, folder) })
     defer names.destroy()
     for name in names {
@@ -252,7 +252,7 @@ fn host_cache_info(global: String, source: String, local: String,
         }
     }
     let pkg_count = packages.len()
-    let local_files = Vec[HostCacheEntry].new()
+    let mut local_files = Vec[HostCacheEntry].new()
     defer local_files.destroy()
     let local_fs = unsafe { keel_fs_os_open(local) }
     if local_fs != 0 {
@@ -301,14 +301,15 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
 }
 
 fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
-    files: HashMap[String, HostCacheEntry], references: Vec[String]) -> bool {
+    files: HashMap[String, HostCacheEntry], mut references: Vec[String]) -> bool {
     let record = build_read_cache_text(BuildCas { fs: cache }, entry.path)
     let lines = split_vec(record, "\n")
     defer lines.destroy()
-    let version = lines.get(0) ?? { return false }
+    if lines.len() < 2 { return false }
+    let version = lines.index_get(0)
     let legacy = version == "keel.action.v1"
     if !legacy && version != "keel.action.v2" && version != "keel.action.v3" { return false }
-    let public = split_vec(lines.get(1) ?? { return false }, "\t")
+    let public = split_vec(lines.index_get(1), "\t")
     defer public.destroy()
     let count = if legacy { 1 } else { 2 }
     if public.len() != count { return false }
@@ -318,7 +319,7 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
         let blob = build_cas_path(metadata)
         let file = files.get(blob) ?? { return false }
         references.push(blob)
-        if !legacy && public.index_get(1) != "-" && i64_text(file.size) != public.index_get(1) { return false }
+        if !legacy && public.index_get(1) != "-" && i64_text(file[0].size) != public.index_get(1) { return false }
     }
     let mut artifacts = 0
     for index in 2..lines.len() {
@@ -332,7 +333,7 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
         let blob = build_cas_path(digest)
         let file = files.get(blob) ?? { return false }
         references.push(blob)
-        if !legacy && i64_text(file.size) != fields.index_get(2) { return false }
+        if !legacy && i64_text(file[0].size) != fields.index_get(2) { return false }
         artifacts += 1
     }
     return artifacts > 0
@@ -367,7 +368,7 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], coun
             (builtin.bitcast[i64](identity.device), builtin.bitcast[i64](identity.inode))
         } else { (0, 0) }
         let blob = host_cache_shard(entry.path, "cas")
-        let pinned = blob && cas_quota_has_pin(counts.get(entry.path) ?? 0, CAS_PIN_NONE)
+        let pinned = blob && cas_quota_has_pin(host_cache_gc_count(counts, entry.path, 0), CAS_PIN_NONE)
         inventory.push(CasObjectRecord { object_id: inventory.len(), dev_id: device,
             inode_id: inode, category_bit: if blob { CAT_SHARED_PERSISTENT } else { CAT_INDEX_JOURNAL },
             logical_bytes: entry.size, physical_bytes: entry.size, pin_reason: if pinned { PIN_VISIBLE_AC_ROOT } else { PIN_NONE },
@@ -464,7 +465,7 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         println("cleaned global cache " + global)
         return Ok(0)
     }
-    let entries = Vec[HostCacheEntry].new()
+    let mut entries = Vec[HostCacheEntry].new()
     defer entries.destroy()
     if fs != 0 { host_cache_collect(fs, global, ".", entries) }
     if action == "verify" { return Ok(host_cache_verify(fs, entries)) }
