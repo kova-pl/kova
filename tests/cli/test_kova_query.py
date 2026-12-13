@@ -400,6 +400,70 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn(b"failure=Result[void, IoErr]", agent)
         self.assertIn(b"data_movement=borrow", agent)
 
+    def test_bilingual_recall(self):
+        # Two languages per task, including competing domains and hard filters.
+        cases = (
+            ("io.read_exact", "fill a slice", "精确读取字节", "no_alloc read buffer", "有界读满文件缓冲区"),
+            ("io.write_all", "send all bytes", "完整写入切片", "writeall to a file", "全部写入消息字节"),
+            ("io.memory_writer", "take bytes from memorywriter", "转移缓冲区所有权", "zero_copy writer", "零拷贝内存写入器"),
+            ("collections.ordered_dedup", "remove duplicates in order", "保序去重", "linkedhashset for bytes", "文件集合去重"),
+            ("collections.bounded_recover", "recover rejected value", "容量溢出取回元素", "bounded vector push", "有界集合拒绝恢复"),
+            ("bytes.try_with_capacity", "fallible bytes reserve", "字节预分配", "try_reserve buffer", "内存容量申请失败"),
+            ("json.cursor_roundtrip", "json encode and decode", "游标解析往返", "serialize json file", "配置序列化构建游标"),
+            ("task.scope_timeout", "taskgroup deadline", "任务作用域超时", "cancel task on timeout", "通道任务超时取消"),
+            ("sync.channel_select", "select receive channel", "多路复用通道", "bounded queue select", "有界通道接收字节"),
+            ("sync.mutex_with_lock", "protect shared state", "互斥加锁", "lock a shared buffer", "保护文件临界区"),
+            ("fs.write_atomic", "replace file safely", "临时文件落盘", "atomic save json", "原子写入配置文件"),
+            ("err.anyerror_context", "wrap error cause", "错误上下文", "anyhow chain parse error", "任务异常包装根因"),
+            ("std.bytes.bitpack", "extract packed fields", "二进制提取位域", "zero_copy decode bits", "无分配读取位流"),
+            ("x.config_toml", "load toml settings", "加载分层配置", "parse toml file", "读取配置文件"),
+            ("x.resilience", "retry with backoff", "失败重试策略", "bounded exponential delay", "有界任务重试退避"),
+        )
+        tags = {"zero_copy": "零拷贝", "no_alloc": "无分配", "bounded": "有界", "atomic": "原子"}
+        ranks = []
+        for expected, *prompts in cases:
+            for prompt in prompts:
+                results = self.query_json("--intent", prompt)["results"]
+                required = {tag for tag, zh in tags.items() if tag in prompt or zh in prompt}
+                for item in results:
+                    self.assertLessEqual(required, set(item.get("constraints", [])), prompt)
+                ids = [item["symbol"] for item in results[:2]]
+                ranks.append(1 / (1 + ids.index(expected)) if expected in ids else 0)
+        self.assertEqual(len(ranks), 60)
+        recall = sum(bool(rank) for rank in ranks) / len(ranks)
+        mrr = statistics.mean(ranks)
+        print(f"Recall@2={recall:.4f} MRR@2={mrr:.4f}")
+        self.assertGreaterEqual(recall, 0.95)
+        self.assertGreaterEqual(mrr, 0.90)
+
+    def test_external_recipes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            # std.err and std.io declare incompatible memmove FFI signatures.
+            groups = {}
+
+            for path in sorted((ROOT / "std/recipes").glob("*.kova")):
+                header, body = path.read_text().split("package main", 1)
+                name = header.splitlines()[0].split()[-1]
+                code = self.run_query("--recipe", name, "--format=code").stdout
+                self.assertLessEqual(len(code), 8192)
+                self.assertEqual(code.decode(), "package main" + body)
+                preamble, test = code.decode().split("@test", 1)
+                imports, tests = groups.setdefault(name.startswith("err."), (set(), []))
+                imports.update(line for line in preamble.splitlines() if line.startswith("import "))
+                tests.append((name, "@test" + test))
+            source = project / "recipes.kova"
+            for imports, tests in groups.values():
+                source.write_text("\n".join(["package main", *sorted(imports), *(code for _, code in tests)]))
+                summaries = self.run_logged([str(BIN), "test", source.name],
+                                            project, self.compiler_env(), 240, b"[PASS] ")
+                self.assertCountEqual(summaries, [f"[PASS] {name}" for name, _ in tests])
+            source.write_text("package main\nimport std.internal\nfn main() -> i64 { return 0 }\n")
+            result = subprocess.run([str(BIN), "check", "--format=json", source.name],
+                                    cwd=project, env=self.compiler_env(), capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual([d["code"] for d in json.loads(result.stdout)["diagnostics"]], ["E0925"])
+
     def test_recipe_and_intent_protocol(self):
         for selector in ("--how", "--problem", "--intent"):
             answer = self.query_json(selector, "指数退避", "--schema=3")
