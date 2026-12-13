@@ -31,12 +31,18 @@ impl MatchStrings {
         return self
     }
 
-    fn copy_vec(self) -> Vec[String] {
-        let mut values = Vec[String].with_capacity(self.len)
+    fn copy_vec(self, last: Option[String]) -> Vec[String] {
+        // These Vec-returning accessors return an empty snapshot on allocation failure.
+        let capacity = self.len + if last != None { 1 } else { 0 }
+        let mut values = Vec[String].try_with_capacity(capacity) catch { return Vec[String].new() }
         let mut index = 0
         while index < self.len {
             values.push(self.data[index])
             index += 1
+        }
+        match last {
+            Some(raw) => { values.push(raw) },
+            None => {},
         }
         return values
     }
@@ -83,12 +89,7 @@ impl MatchSlot {
     }
 
     pub fn raw_values(self) -> Vec[String] {
-        let mut values = self.earlier.copy_vec()
-        match self.last {
-            Some(raw) => { values.push(raw) },
-            None => {},
-        }
-        return values
+        return self.earlier.copy_vec(self.last)
     }
 
     fn record(mut self, raw: Option[String], count: i64, source: ValueSource) -> MatchSlot {
@@ -148,18 +149,18 @@ impl MatchTable {
         return self
     }
 
-    fn index_of(self, name: String, kind: MatchKind) -> i64 {
+    fn populated_index(self, name: String, kind: MatchKind) -> i64 {
         let mut index = 0
         while index < self.len {
             let slot = self.data[index]
-            if slot.name == name && slot.kind == kind { return index }
+            if slot.count > 0 && slot.name == name && slot.kind == kind { return index }
             index += 1
         }
         return -1
     }
 
     fn find(self, name: String, kind: MatchKind) -> Option[MatchSlot] {
-        let index = self.index_of(name, kind)
+        let index = self.populated_index(name, kind)
         if index < 0 { return None }
         return Some(self.data[index])
     }
@@ -262,12 +263,13 @@ impl Matches {
     }
 
     pub fn get_all_i64(self, name: String) -> Vec[i64] {
-        let raw = self.get_all_str(name)
-        defer raw.destroy()
-        let mut values = Vec[i64].with_capacity(raw.len())
+        let Some(slot) = self.slots.find(name, MatchKind.NamedOption) else { return Vec[i64].new() }
+        let capacity = slot.earlier.len + if slot.last != None { 1 } else { 0 }
+        let mut values = Vec[i64].try_with_capacity(capacity) catch { return Vec[i64].new() }
         let mut index = 0
-        while index < raw.len() {
-            match parse_i64(raw.as_slice()[index]) {
+        while index < capacity {
+            let raw = if index < slot.earlier.len { slot.earlier.data[index] } else { slot.last ?? "" }
+            match parse_i64(raw) {
                 Some(number) => { values.push(number) },
                 None => {},
             }
@@ -301,7 +303,7 @@ impl Matches {
     pub fn value_source(self, name: String) -> Option[ValueSource] {
         let source = slot_source(self.slots.find(name, MatchKind.NamedOption))
             ?? slot_source(self.slots.find(name, MatchKind.Positional))
-            ?? (try slot_source(self.slots.find(name, MatchKind.Subcommand)))
+            ?? slot_source(self.slots.find(name, MatchKind.Subcommand))?
         return Some(if source == ValueSource.CliArg { ValueSource.Cli } else { source })
     }
 
@@ -315,8 +317,8 @@ impl Matches {
         }
     }
 
-    pub fn positionals(self) -> Vec[String] { return self.positionals.copy_vec() }
-    pub fn trailing(self) -> Vec[String] { return self.trailing_values.copy_vec() }
+    pub fn positionals(self) -> Vec[String] { return self.positionals.copy_vec(None) }
+    pub fn trailing(self) -> Vec[String] { return self.trailing_values.copy_vec(None) }
 }
 
 pub enum ParseResult {
