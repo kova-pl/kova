@@ -1038,10 +1038,6 @@ endif()
 add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
 if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
-    # The portable seed still imports the COFF UDS fallback. Keep its input
-    # upstream of the compiler that produces the native observation object.
-    add_library(keel_seed_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(keel_seed_obs_uds PRIVATE runtime/abi/include)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1738,9 +1734,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endif()
     if(WIN32)
-        # COFF bootstrap extracts only the two UDS compatibility functions.
-        # The observation VM lives in a separate member used after Stage-1.
-        target_link_libraries(kova-seed-boot PRIVATE keel_seed_obs_uds)
+        # Only the portable seed needs the UDS fallback here. Keep it out of
+        # LINK_LIBRARIES, which also supplies the production backend response.
+        target_sources(kova-seed-boot PRIVATE runtime/native/rt_obs_uds_windows.c)
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
             target_link_options(kova-seed-boot PRIVATE /STACK:8388608)
@@ -1755,9 +1751,6 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set_property(TARGET kova-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
         set(_keel_backend_link_deps keel_llvm_bridge keel_rt ${_keel_static_tls_target}
             "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_LIST_FILE}")
-        if(TARGET keel_seed_obs_uds)
-            list(APPEND _keel_backend_link_deps keel_seed_obs_uds)
-        endif()
     else()
         set(_keel_backend_link_deps kova-seed-boot)
     endif()
