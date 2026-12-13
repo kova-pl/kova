@@ -390,3 +390,18 @@ fn main() { consume(Token { id: 1 }) }
         self.source("provider.kova", "package provider\n" + provider)
         self.ok(["check", self.source("client.kova", "package client\n" + client)])
         self.metadata_client(provider, client, "")
+
+    def test_qualified_generic_drop_effects(self):
+        prefix = "@qualified_imports\npackage client\n"
+        generic = """
+@no_alloc
+fn consume[T](move x: T) { drop(1); drop[i64](2); drop(move x) }
+"""
+        self.output(prefix + generic + "fn main() { consume[i64](3) }", "")
+        alloc = TICKET.replace('println(f"{self.id}")', 'let s = f"{self.id}"')
+        self.reject(prefix + alloc + generic +
+                    "fn main() { consume[Ticket](Ticket { id: 1 }) }", "E0219")
+        self.reject(prefix + alloc + """
+@no_alloc
+fn unused[T](move x: Ticket) { drop(move x) }
+""", "E0219")
