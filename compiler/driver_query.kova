@@ -7,7 +7,7 @@ import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--batch] [--json|--format=json] [--layer=l0|all] [--full] [--limit=N]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--batch] [--json|--format=json] [--layer=l0|all] [--full] [--limit=N]\n"
 
 struct QueryIndex {
     data: String,
@@ -44,8 +44,30 @@ fn query_number(text: String) -> Option[i64] {
     return parse_i64(text)
 }
 
+// Index data starts at the aligned allocation returned by driver_tool_read.
+fn query_checksum(base: i64, first: i64, size: i64) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325
+    let mut at = first / 8 * 8
+    while at + 8 <= size {
+        let word = unsafe { ptr_load[u64](base + at, 0) }
+        hash = (hash ^ word).wrapping_mul(1099511628211)
+        at += 8
+    }
+    while at < size {
+        hash = (hash ^ builtin.to[u64](query_byte(base, at))).wrapping_mul(1099511628211)
+        at += 1
+    }
+    let mut result = ""
+    for i in 0..16 {
+        let digit = builtin.to[i64](hash & 15)
+        result = str_slice("0123456789abcdef", digit, digit + 1) + result
+        hash = hash >> 4
+    }
+    return result
+}
+
 fn query_open(data: String, version: String) -> Option[QueryIndex] {
-    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"fingerprint\":\""
+    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"sdk_id\":\"query-v3-" + version + "\",\"fingerprint\":\""
     let length_marker = "\",\"directory_bytes\":"
     let payload_marker = ",\"payload_bytes\":"
     let directory_marker = ",\n\"directory\":{\n"
@@ -75,6 +97,7 @@ fn query_open(data: String, version: String) -> Option[QueryIndex] {
     let payload = directory_end + str_len(records_marker)
     if bytes <= 0 || bytes != size - payload - 4 || str_slice(data, size - 4, size) != "\n]}\n" ||
         str_slice(data, directory_end, payload) != records_marker { return None }
+    if query_checksum(base, first_key, size) != str_slice(data, start, start + 16) { return None }
     return Some(QueryIndex { data: data, size: size, version: version, fingerprint: str_slice(data, start, start + 16),
         first_key: first_key, directory_end: directory_end, payload: payload })
 }
@@ -135,7 +158,8 @@ fn query_load(version: String) -> Option[QueryIndex] {
         let prefix = host_path_dirname(directory)
         for root in [directory, prefix, host_path_join(prefix, "share/kova")] {
             let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
-            return query_open(data, version)
+            let valid = query_open(data, version) ?? { continue }
+            return Some(valid)
         }
         if executable == resolved { break }
     }
@@ -145,7 +169,8 @@ fn query_load(version: String) -> Option[QueryIndex] {
         if std_dir == "" { "" } else { host_path_dirname(std_dir) }] {
         if root == "" { continue }
         let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
-        return query_open(data, version)
+        let valid = query_open(data, version) ?? { continue }
+        return Some(valid)
     }
     return None
 }
@@ -405,9 +430,9 @@ fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOpti
         } else {
             let mut selector = ""
             let mut text = trim(arg)
-            if arg == "--module" || arg == "--type" {
+            if arg == "--module" || arg == "--type" || arg == "--impl" {
                 if at == argv.len() { return None }
-                selector = if arg == "--module" { "d:" } else { "t:" }
+                selector = if arg == "--module" { "d:" } else if arg == "--impl" { "i:" } else { "t:" }
                 text = trim(argv.index_get(at))
                 at += 1
             }

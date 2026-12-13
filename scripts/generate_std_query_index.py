@@ -3,7 +3,7 @@
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass, replace
-import hashlib
+import struct
 import json
 from pathlib import Path
 import re
@@ -92,6 +92,7 @@ class Export:
     file: str = ""
     line: int = 1
     experimental: bool = False
+    unique: bool = False
 
 
 def compact(text):
@@ -199,9 +200,12 @@ def scan_exports(source, masked, file=""):
     exports = set()
     owner = trait = ""
     fields = False
+    attributes = []
     while match := TOKEN.search(masked, index):
         index = match.end()
         if match["attribute"]:
+            if match[0] in {"@io", "@pure", "@unsafe", "@must_use", "@unique"}:
+                attributes.append(match[0])
             internal |= match[0] == "@internal"
             experimental |= match[0] == "@experimental"
             suffix = re.match(r"\s*\(", masked[index:])
@@ -242,8 +246,10 @@ def scan_exports(source, masked, file=""):
                     and not name.startswith("_") and public_text(signature) and (not owner or kind == "fn")):
                 if owner:
                     signature = signature.removeprefix("pub ").removeprefix("fn ")
+                if kind == "fn":
+                    signature = " ".join([*attributes, signature])
                 exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
-                                   source.count("\n", 0, match.start()) + 1, experimental))
+                                   source.count("\n", 0, match.start()) + 1, experimental, "@unique" in attributes))
                 if masked[end:end + 1] == "{":
                     if kind == "enum":
                         exports.update(enum_variants(source, masked, end, name, file))
@@ -251,6 +257,7 @@ def scan_exports(source, masked, file=""):
                         fields = kind == "struct"
                         owner, trait = name, "" if fields else name
                         index += 1
+        attributes.clear()
         internal = False
         hidden = False
         experimental = False
@@ -276,12 +283,12 @@ def scan_std(root, experimental_modules=None):
     for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
         relative = path.relative_to(root)
         package = ".".join(relative.parts[:2])
-        if package not in policy["packages"] or not public_text(package):
+        if policy["packages"].get(package, {}).get("tier", "INTERNAL_ONLY") == "INTERNAL_ONLY" or not public_text(package):
             continue
         source = path.read_text(encoding="utf-8")
         masked = mask_keel_source(source)
         declared = PACKAGE_LINE.search(masked)
-        if not declared or not public_text(declared[1]):
+        if not declared or policy.get("query_files", {}).get(relative.as_posix()) != declared[1] or not public_text(declared[1]):
             continue
         if policy["packages"][package]["tier"] == "STD_EXPERIMENTAL" or EXPERIMENTAL_PACKAGE.search(masked):
             experimental_packages.add(declared[1])
@@ -297,7 +304,7 @@ def scan_std(root, experimental_modules=None):
         exports.difference_update({
             e for e in exports
             if e.owner in excluded or e.trait in excluded or e.name in excluded
-            or excluded.intersection(re.findall(r"[A-Za-z_]\w*", e.signature))
+            or excluded.intersection(re.findall(r"[A-Za-z_]\w*", re.sub(r"\b\w+\s*:(?!:)", "", e.signature)))
         })
         if package in experimental_packages:
             sources[relative] = (package, {replace(e, experimental=True) for e in exports}, sources[relative][2])
@@ -349,7 +356,8 @@ BUILTINS = set("String bool i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64".s
 PRIORITY = [
     "std.collections.Vec", "std.collections.HashMap", "std.collections.HashSet", "std.collections.Deque",
     "std.json.JsonBuilder", "std.json.JsonCursor", "std.http.HttpClient", "std.http.HttpResponse",
-    "std.regex.Regex",
+    "std.regex.Regex", "std.io.Reader", "std.io.Writer", "std.io.read_exact", "std.io.write_all",
+    "std.err.AnyError", "std.task.TaskScope",
 ]
 HINTS = {
     "string": "std.text", "option": "std.collections.Vec.get", "result": "std.err.AnyError",
@@ -424,7 +432,7 @@ def render(row):
 def rank(row):
     symbol = row["symbol"]
     priority = PRIORITY.index(symbol) if symbol in PRIORITY else len(PRIORITY)
-    return priority, row["kind"] not in TYPE_KINDS, symbol.count("."), symbol
+    return row["stability"] != "stable", priority, row["kind"] not in TYPE_KINDS, symbol.count("."), symbol
 
 
 def build_rows(root):
@@ -466,7 +474,8 @@ def build_rows(root):
         row = result(module, export, imported=export.trait if primitive else export.owner)
         if export.trait and export.owner != export.trait:
             key = f"i:{module}.{export.trait}.{export.owner}".lower()
-            implementations[key].append(row)
+            for lookup in (key, f"i:{export.trait}.{export.owner}".lower(), f"i:{export.trait}".lower()):
+                implementations[lookup].append(row)
         symbol = f"{module}.{export.owner}"
         members[symbol].append(export)
         short = f"{export.owner}.{export.name}"
@@ -526,7 +535,10 @@ def build_rows(root):
     for alias, symbol in ALIASES.items():
         if symbol not in cards:
             raise ValueError(f"Rosetta alias {alias!r} cannot import {symbol}")
-        exact[alias] = {symbol: cards[symbol]}
+        if alias in {"json", "http", "regex"}:
+            exact[alias].update(domains[alias])
+        else:
+            exact[alias] = {symbol: cards[symbol]}
     parser = (root / "compiler/parser.kova").read_text(encoding="utf-8")
     for word, (symbol, example) in COMPILER_SURFACE.items():
         if f'at_kw(st, "{word}")' not in parser or ALIASES.get(word) != symbol:
@@ -546,6 +558,11 @@ def build_rows(root):
     # Only misses consult these bounded buckets of public spellings.
     for key, names in suggestions.items():
         rows["s:" + key] = ",".join(sorted(names))
+    for package in policy["packages"]:
+        if package.startswith("x.") and "d:" + package in rows:
+            rows["r:std." + package[2:]] = package
+    rows["r:std.extract"] = "std.bytes.bitpack"
+    rows["r:std.bytesize"] = "std.bytes.bytesize"
     for key, name in HINTS.items():
         if "e:" + name.lower() not in rows and "d:" + name.lower() not in rows:
             raise ValueError(f"Unknown suggestion {name}")
@@ -584,12 +601,18 @@ def index_bytes(rows, version):
             offsets.append(spans[record])
         directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
     directory_bytes = (",\n".join(directory) + "\n").encode("ascii")
-    digest = hashlib.sha256(directory_bytes)
-    digest.update(payload)
     header = (f'{{"schema_version":{SCHEMA_VERSION},"version":{encoded(version)},'
-              f'"fingerprint":"{digest.hexdigest()[:16]}","directory_bytes":{len(directory_bytes)},'
+              f'"sdk_id":"query-v3-{version}","fingerprint":"0000000000000000","directory_bytes":{len(directory_bytes)},'
               f'"payload_bytes":{len(payload)},\n"directory":{{\n').encode("ascii")
-    return header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
+    data = header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
+    # Word-wise FNV on aligned little-endian blocks, mirrored by query_open.
+    checksum = 0xcbf29ce484222325
+    end = len(data) & ~7
+    for word, in struct.iter_unpack("<Q", memoryview(data)[len(header) & ~7:end]):
+        checksum = ((checksum ^ word) * 1099511628211) & 0xffffffffffffffff
+    for byte in data[end:]:
+        checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return data.replace(b'0000000000000000', f"{checksum:016x}".encode(), 1)
 
 
 def doc_examples(examples):

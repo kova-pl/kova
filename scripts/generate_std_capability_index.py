@@ -14,11 +14,11 @@ LEVEL_ZERO_LIMIT = 550
 SUMMARY_FILE = "std_capability_index.json"
 FILE_LIST = "std_capability_files.txt"
 PUBLIC_STABILITIES = {"Stable", "Beta"}
-PACKAGE = r"std(?:\.[A-Za-z_]\w*)+"
+PACKAGE = r"(?:std|x)(?:\.[A-Za-z_]\w*)+"
 PACKAGE_LINE = re.compile(rf"(?m)^package\s+({PACKAGE})[ \t]*$")
 # Apply only to masked source so comments and string literals cannot opt in.
 EXPERIMENTAL_PACKAGE = re.compile(r"@experimental\s*\([^)]*\)\s*(?:@\w+(?:\([^)]*\))?\s*)*package\b")
-PRIVATE_NAMESPACE = re.compile(PRIVATE_STD.pattern + r"|\bx\.[A-Za-z_]\w*")
+PRIVATE_NAMESPACE = PRIVATE_STD
 DECLARATION = re.compile(
     r"\b(?:pub\s+(?:extern\s+)?(fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)"
     r"|impl\b)|[{}]"
@@ -84,10 +84,10 @@ def import_paths(path):
     yield key
 
 
-def scan_std(root, policies):
+def scan_std(root, policies, files):
     sources = {}
     modules = {}
-    for path in sorted((root / "std").rglob("*.kova")):
+    for path in sorted(p for tree in ("std", "x") for p in (root / tree).rglob("*.kova")):
         relative = path.relative_to(root)
         top_level = ".".join(relative.with_suffix("").parts[:2])
         if top_level not in policies:
@@ -95,7 +95,7 @@ def scan_std(root, policies):
         source = path.read_text(encoding="utf-8")
         masked = mask_keel_source(source)
         declared = PACKAGE_LINE.search(masked)
-        if not declared or PRIVATE_NAMESPACE.search(declared[1]):
+        if not declared or files.get(relative.as_posix()) != declared[1] or PRIVATE_NAMESPACE.search(declared[1]):
             continue
         if EXPERIMENTAL_PACKAGE.search(masked):
             policies[top_level] = "Beta"
@@ -139,13 +139,15 @@ def generate(root, destination):
         if stability in PUBLIC_STABILITIES:
             policies[package] = stability
 
-    sources, modules = scan_std(root, policies)
+    sources, modules = scan_std(root, policies, manifest.get("query_files", {}))
     groups = defaultdict(list)
     slices = {}
     for module, entry in sorted(modules.items()):
         signatures = signatures_in_module(entry, sources, modules)
         if signatures:
             slices[module] = "\n".join(sorted(signatures)) + "\n"
+            if module.startswith("x."):
+                continue
             groups[".".join(module.split(".")[:2])].append(module)
 
     # The summary shares the std. prefix. Use an actual import path for
@@ -166,7 +168,7 @@ def generate(root, destination):
     expected = {f"{module}.txt": text for module, text in slices.items()}
     for name, text in expected.items():
         (signature_dir / name).write_text(text, encoding="utf-8", newline="\n")
-    for path in signature_dir.glob("std.*.txt"):
+    for path in signature_dir.glob("*.txt"):
         if path.name not in expected:
             path.unlink()
     (destination / SUMMARY_FILE).write_text(summary, encoding="ascii", newline="\n")

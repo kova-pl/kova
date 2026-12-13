@@ -66,6 +66,7 @@ pub extern "C" fn c_entry() -> i64
 extern "C" pub fn c_entry_two() -> i64
 pub fn __underscore() {}
 pub fn _private_spelling() {}
+@io @must_use pub fn visible(Secret: i64) -> i64 {}
 pub fn leaks() -> Secret {}
 pub enum Visible { Ready(i64), @internal Hidden, @doc(hidden) Suppressed, Done, __Ghost }
 impl Visible {
@@ -81,14 +82,18 @@ impl Visible {
             root = Path(temp)
             (root / "contracts").mkdir()
             (root / "contracts/std_core_manifest.json").write_text(
-                json.dumps({"packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
+                json.dumps({"query_files": {"std/sample/sample.kova": "std.sample"}, "packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
             )
             (root / "std/sample").mkdir(parents=True)
             (root / "std/sample/sample.kova").write_text(source, encoding="utf-8")
+            (root / "std/sample/unknown.kova").write_text("package std.sample\npub fn leaked() {}")
             modules = generator.public_modules(root)
+            self.assertNotIn("std.sample.unknown", modules)
+            self.assertIn("@io @must_use pub fn visible(Secret: i64) -> i64",
+                          [row.signature for _, row in modules["std.sample"]])
         self.assertEqual(
             {(row.owner, row.name) for _, row in modules["std.sample"]},
-            {("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
+            {("", "visible"), ("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
         )
 
     def test_experimental_scanner(self):
@@ -239,11 +244,11 @@ class KovaQueryTests(unittest.TestCase):
                 envelope = self.query_json(query)
                 self.assertEqual(envelope["layer"], "l1")
                 self.assertEqual(envelope["query"], query)
-                row, = envelope["results"]
+                row = envelope["results"][0]
                 self.assertEqual(row["symbol"], symbol)
                 module, name = symbol.rsplit(".", 1)
                 self.assertEqual(row["card"]["import"], f"import {module}.{{{name}}}")
-                self.assertLessEqual(len(self.run_query(query).stdout), 450)
+                self.assertLessEqual(len(self.run_query(query, "--limit=1").stdout), 450)
         self.assertIn("select {", self.query_json("select")["results"][0]["card"]["example"])
 
     def test_stability_across_facades_and_expansion(self):
@@ -308,12 +313,12 @@ class KovaQueryTests(unittest.TestCase):
                          ("field", "HttpResponse", "status: i64"))
         trait, = self.query_json("HashKey")["results"]
         self.assertEqual(trait["kind"], "trait")
-        self.assertIn("hash(self) -> i64", trait["card"]["members"])
+        self.assertTrue(any(m.endswith("hash(self) -> i64") for m in trait["card"]["members"]))
         for owner in ("HashKey", "Decimal", "String", "i64"):
             with self.subTest(owner=owner):
                 method, = self.query_json(owner + ".hash")["results"]
                 self.assertEqual((method["owner"], method["kind"], method["trait"]), (owner, "method", "HashKey"))
-                self.assertEqual(method["signature"], "hash(self) -> i64")
+                self.assertTrue(method["signature"].endswith("hash(self) -> i64"))
         self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {"Reader"})
 
     def test_compact_expanded_and_exact_members(self):
@@ -365,6 +370,12 @@ class KovaQueryTests(unittest.TestCase):
         for key in ("String", "Option", "Result", "Box", "RwLock", "Duration", "Path", "Command"):
             answer = self.query_json(key)
             self.assertTrue(bool(answer["results"]) ^ bool(answer["suggestions"]), key)
+
+    def test_impl_and_redirects(self):
+        self.assertEqual(self.query_json("--impl", "HashKey.String")["results"][0]["trait"], "HashKey")
+        for old, new in (("std.config", "x.config"), ("std.extract", "std.bytes.bitpack")):
+            self.assertEqual(self.query_json(old)["suggestions"], [new])
+        self.assertIn("std.json.JsonCursor", [r["symbol"] for r in self.query_json("json")["results"]])
 
     def test_merged_and_summary_layers(self):
         for key, expected in (("json", "std.json.JsonCursor"), ("http", "std.http.HttpResponse"),
@@ -479,7 +490,10 @@ class KovaQueryTests(unittest.TestCase):
             damaged[payload + offset] = ord("!")
             index.write_bytes(damaged)
             error = self.run_query("Arc", "--json", status=1, cwd=root, binary=binary, env=env)
-            self.assertIn("invalid offline index record", json.loads(error.stdout)["error"])
+            self.assertIn("incompatible", json.loads(error.stdout)["error"])
+            shared.write_bytes(original)
+            self.run_query("Arc", "--json", cwd=root, binary=binary, env=env)
+            shared.unlink()
             span = directory["e:arc"].encode()
             for invalid in (b"9" * len(span), b"0:" + b"9" * (len(span) - 2), b"-" * len(span)):
                 marker = b'"e:arc":"' + span

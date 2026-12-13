@@ -2592,12 +2592,12 @@ set(_kova_std_policy "${CMAKE_CURRENT_SOURCE_DIR}/contracts/std_core_manifest.js
 set(_kova_std_index_dir "${CMAKE_CURRENT_BINARY_DIR}/index")
 set(_kova_std_index "${_kova_std_index_dir}/std_capability_index.json")
 set(_kova_std_index_files "${_kova_std_index_dir}/std_capability_files.txt")
-list(JOIN _keel_std_sources "\n" _kova_std_index_sources)
+list(JOIN _kova_query_inputs "\n" _kova_std_index_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     CONTENT "@_kova_std_index_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     COMMAND "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
-    DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_keel_std_sources}
+    DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
         scripts/std_visibility.py compiler/state_core.kova
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     VERBATIM
