@@ -482,6 +482,8 @@ def contract_violations(root: Path) -> list[Violation]:
     for files in packages.values():
         cleanup = set()
         reads = set()
+        returns = {}
+        functions = []
         for _, _, masked in files:
             impls = []
             for impl in re.finditer(r"\bimpl(?:\[[^\]]*\])?\s+(\w+)\b[^{}]*\{", masked):
@@ -490,30 +492,42 @@ def contract_violations(root: Path) -> list[Violation]:
                 impls.append((impl.end(), impl.end() + len(body), target[1] if target else impl[1]))
                 if re.search(r"\bpub\s+fn\s+(?:destroy|close|release|drop|free)\s*\((?:move |mut )?self\b", body):
                     cleanup.add(impl[1])
-            for fn in re.finditer(r"\bfn\s+\w+[^{};]*\{", masked):
-                body = declaration_body(masked, fn.end())
-                receivers = dict(re.findall(r"\b(\w+)\s*:\s*(\w+)", fn[0].partition("(")[2]))
-                for start, end, owner in impls:
-                    if start <= fn.start() < end:
-                        receivers["self"] = owner
-                        break
-                # Resolve directly typed locals and struct initializers in source order.
-                for access in re.finditer(
-                    r"\blet\s+(?:mut\s+)?(\w+)\s*(?::\s*(\w+)|=\s*(?=(\w+)))"
-                    r"|(?<![.\w])(\w+)\s*\.\s*(\w+)\b(?!\s*(?:=(?!=)|\())", body
-                ):
-                    local, explicit, initializer, receiver, field = access.groups()
-                    if local:
-                        if explicit:
-                            receivers[local] = explicit
-                        elif initializer in receivers:
-                            # A field projection need not have its receiver's type.
-                            suffix = body[access.end() + len(initializer):].lstrip()
-                            receivers[local] = None if suffix.startswith(".") else receivers[initializer]
+            for fn in re.finditer(r"\bfn\s+(\w+)[^{};]*\{", masked):
+                owner = next((name for start, end, name in impls if start <= fn.start() < end), None)
+                result = re.search(r"\)\s*->\s*(\w+)", fn[0])
+                if result:
+                    returns[owner, fn[1]] = owner if result[1] == "Self" else result[1]
+                functions.append((fn, owner))
+
+        # Factories can be declared later or in another file in this package.
+        for fn, owner in functions:
+            body = declaration_body(fn.string, fn.end())
+            receivers = dict(re.findall(r"\b(\w+)\s*:\s*(\w+)", fn[0].partition("(")[2]))
+            if owner:
+                receivers["self"] = owner
+            # Resolve directly typed locals and struct initializers in source order.
+            for access in re.finditer(
+                r"\blet\s+(?:mut\s+)?(\w+)\s*(?::\s*(\w+)|=\s*(?=(\w+)))"
+                r"|(?<![.\w])(\w+)\s*\.\s*(\w+)\b(?!\s*(?:=(?!=)|\())", body
+            ):
+                local, explicit, initializer, receiver, field = access.groups()
+                if local:
+                    if explicit:
+                        receivers[local] = explicit
+                    else:
+                        suffix = body[access.end() + len(initializer):].lstrip()
+                        method = re.match(r"\.\s*(\w+)\s*\(", suffix)
+                        if method:
+                            target = receivers.get(initializer, initializer)
+                            receivers[local] = returns.get((target, method[1])) if target else None
+                        elif suffix.startswith("("):
+                            receivers[local] = returns.get((None, initializer))
+                        elif suffix.startswith("."):
+                            receivers[local] = None  # Field projection
                         else:
-                            receivers[local] = initializer
-                    elif receiver in receivers:
-                        reads.add((receivers[receiver], field))
+                            receivers[local] = receivers.get(initializer, initializer)
+                elif receiver in receivers:
+                    reads.add((receivers[receiver], field))
 
         for path, source, masked in files:
             for decl in re.finditer(r"((?:@\w+(?:\([^)]*\))?\s+)*)(pub\s+)?struct\s+(\w+)[^{]*\{", masked):

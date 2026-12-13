@@ -118,6 +118,45 @@ class StdCoreBoundaryTests(unittest.TestCase):
                               ["LINT-STD-UNIQUE-DESTROY", "LINT-STD-DEAD-POLICY"] +
                               ["LINT-STD-NO-SILENT-EMPTY"] * 3)
 
+    def test_policy_reads_follow_package_factory_results(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/access.kova", """
+            package std.io
+            fn limit() -> i64 { let p = make_policy(); return p.limit }
+            fn retries() -> i64 { let p = Builder.build(2); return p.retries }
+        """)
+        self.write("std/io/factory.kova", """
+            package std.io
+            struct ReadPolicy { limit: i64, retries: i64 }
+            struct Builder {}
+            fn make_policy() -> ReadPolicy { return Builder.build(1) }
+            impl Builder {
+                fn build(n: i64) -> ReadPolicy { return ReadPolicy { limit: 1, retries: n } }
+            }
+        """)
+        result, report = self.audit_json()
+        self.assertEqual(result.returncode, 0, report["violations"])
+
+    def test_unrelated_factory_result_does_not_count_as_policy_read(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/policy.kova", """
+            package std.io
+            struct ReadPolicy { limit: i64 }
+            struct Other { limit: i64 }
+            impl ReadPolicy { fn build() -> ReadPolicy { return ReadPolicy { limit: 1 } } }
+            impl Other { fn build() -> Other { return Other { limit: 2 } } }
+            fn limit() -> i64 { let p = Other.build(); return p.limit }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-DEAD-POLICY")
+        self.assertIn("ReadPolicy.limit", violation["message"])
+
     def test_policy_reads_are_scoped_to_the_receiver(self):
         self.write_manifest()
         self.write("runtime/main.kova", "package rt")
