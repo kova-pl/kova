@@ -616,6 +616,7 @@ static FILE* open_test_file(const char* path, bool for_write) {
 static void remove_tree(const char* path) {
     wchar_t wide[test_path_capacity]; path_wide(path, wide, ARRAY_COUNT(wide)); DWORD attributes = GetFileAttributesW(wide); CHECK(attributes != INVALID_FILE_ATTRIBUTES);
     if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (attributes & FILE_ATTRIBUTE_READONLY) CHECK(SetFileAttributesW(wide, attributes & ~FILE_ATTRIBUTE_READONLY));
         CHECK(DeleteFileW(wide)); return;
     }
     if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
