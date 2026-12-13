@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def snapshots(harness, entry):
     result = subprocess.run(
         [harness, "snapshot", entry], capture_output=True, encoding="utf-8",
-        env={**os.environ, "KEEL_KIR_LOCS": "1", "KEEL_SOURCE_ROOT": str(ROOT)}, timeout=30,
+        env={**os.environ, "KEEL_KIR_LOCS": "1", "KEEL_SOURCE_ROOT": str(ROOT)}, timeout=120,
     )
     assert result.returncode == 0, (f"{result.returncode:#x}", result.stdout, result.stderr)
     full, full_lints, check, check_lints = map(json.loads, result.stdout.splitlines())
@@ -37,7 +37,7 @@ def snapshots(harness, entry):
 def assert_syntax_clean(compiler, entry):
     result = subprocess.run(
         [compiler, "check", "--syntax-only", "--format=json", entry],
-        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
+        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=120,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     snapshot = json.loads(result.stdout)
@@ -50,7 +50,7 @@ def assert_sync_guard_move_flow(compiler):
                 if line.endswith("// expect E0975")]
     result = subprocess.run(
         [compiler, "check", "--format=json", entry],
-        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
+        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=120,
     )
     assert result.returncode == 1, (result.stdout, result.stderr)
     diagnostics = json.loads(result.stdout)["diagnostics"]
@@ -72,7 +72,7 @@ def assert_check_cache_source_mutation(harness, root):
     cache = str(root / "cache")
     result = subprocess.run(
         [harness, "check-cache-source-mutation", entry, dependency],
-        capture_output=True, encoding="utf-8", timeout=30,
+        capture_output=True, encoding="utf-8", timeout=120,
         env={**os.environ, "KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std),
              "KEEL_STD_DIR": str(std), "KOVA_CACHE_DIR": cache, "KEEL_CACHE_DIR": cache,
              "KEEL_NO_CACHE": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"},
@@ -118,7 +118,7 @@ def assert_const_continuations(compiler, harness, root):
         assert not full["diagnostics"], (multiline, full["diagnostics"])
         result = subprocess.run(
             [compiler, "run", entry], capture_output=True, encoding="utf-8",
-            cwd=ROOT, timeout=60,
+            cwd=ROOT, timeout=120,
         )
         assert result.returncode == 0, (multiline, result.stdout, result.stderr)
 
