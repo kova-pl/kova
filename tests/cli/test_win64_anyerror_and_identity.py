@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 import subprocess
@@ -19,6 +21,22 @@ KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name =
 @contextmanager
 def temporary_directory():
     directory = tempfile.mkdtemp()
+
+    def remove_readonly(func, path, exc):
+        if not isinstance(exc, PermissionError):
+            raise exc
+        os.chmod(path, stat.S_IWRITE)
+        try:
+            func(path)
+        except PermissionError:
+            os.chmod(os.path.dirname(path), stat.S_IWRITE)
+            func(path)
+
+    if sys.version_info >= (3, 12):
+        error_handler = {"onexc": remove_readonly}
+    else:
+        error_handler = {"onerror": lambda func, path, exc_info:
+                         remove_readonly(func, path, exc_info[1])}
     try:
         yield directory
     finally:
@@ -26,7 +44,7 @@ def temporary_directory():
         delay = 0.05
         while True:
             try:
-                shutil.rmtree(directory)
+                shutil.rmtree(directory, **error_handler)
                 break
             except PermissionError:
                 remaining = deadline - time.monotonic()
