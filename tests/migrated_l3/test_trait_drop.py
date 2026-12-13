@@ -1,0 +1,294 @@
+"""End-to-end tests for canonical Drop and the legacy transition."""
+
+import json
+import subprocess
+
+from .test_pipeline import Case, SUFFIX
+
+
+TICKET = """
+@unique
+struct Ticket { id: i64 }
+impl Drop for Ticket {
+    fn drop(move self) -> void { println(f"{self.id}") }
+}
+"""
+
+
+class TraitDropTests(Case):
+    def output(self, source, expected):
+        run, _ = self.build_and_run(self.source("drops.kova", source))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, expected)
+
+    def reject(self, source, code, hint=None):
+        _, report = self.diagnostics(self.source("bad.kova", source))
+        messages = [d["message"] for d in report["diagnostics"] if d["code"] == code]
+        self.assertTrue(messages, report)
+        if hint:
+            self.assertTrue(any(hint in m for m in messages), report)
+
+    def test_zero_imports(self):
+        self.output(TICKET + """
+fn main() {
+    let a = Ticket { id: 1 }
+    let b = Ticket { id: 2 }
+    let c = Ticket { id: 3 }
+    a.drop()
+    drop(move b)
+}
+""", "1\n2\n3\n")
+
+    def test_zero_imports_in_qualified_std_package(self):
+        self.use_bundled_sources()
+        self.output("@qualified_imports\npackage std.drop_probe\n" + TICKET + """
+fn main() { let t = Ticket { id: 1 }; drop(move t) }
+""", "1\n")
+
+    def test_single_evaluation_and_copyable_noop(self):
+        self.output(TICKET + """
+fn make() -> Ticket { println("make"); return Ticket { id: 4 } }
+fn number() -> i64 { println("number"); return 5 }
+fn main() {
+    drop(make())
+    drop(number())
+    let t = Ticket { id: 6 }
+    drop[Ticket](move t)
+    drop[i64](7)
+}
+""", "make\n4\nnumber\n6\n")
+
+    def test_nominal_eligibility(self):
+        self.reject(TICKET.replace("@unique", ""), "E0724", "@unique")
+        self.reject("""
+struct Box[T] { value: T }
+impl[T] Drop for Box[T] { fn drop(move self) {} }
+""", "E0724", "@unique")
+        self.use_bundled_sources()
+        self.reject("""
+import std.collections.{Vec}
+struct Wrapper { items: Vec[i64] }
+impl Drop for Wrapper { fn drop(move self) {} }
+""", "E0724", "@unique")
+
+    def test_receiver_and_signature(self):
+        for head in ("@unique\nstruct Tkt { n: i64 }\nimpl Drop for Tkt",
+                     "@unique\nstruct Box[T] { n: T }\nimpl[T] Drop for Box[T]"):
+            for receiver in ("self", "mut self"):
+                with self.subTest(head=head, receiver=receiver):
+                    self.reject(head + " { fn drop(" + receiver + ") {} }", "E0724",
+                                "Kova's Drop::drop consumes by value; use fn drop(move self)")
+            for method, code in (("", "E0723"), ("fn drop(move self, n: i64) {}", "E0724"),
+                                 ("fn drop(move self) -> i64 { return 0 }", "E0724")):
+                with self.subTest(head=head, method=method):
+                    self.reject(head + " { " + method + " }", code)
+
+    def test_shadowing_and_inherent_conflicts(self):
+        self.output("""
+trait Drop { fn drop(self) }
+@unique
+struct Other { n: i64 }
+impl Drop for Other { fn drop(self) { assert(false) } }
+fn drop(n: i64) { println("local") }
+fn main() { let x = Other { n: 0 }; drop(1) }
+""", "local\n")
+        self.reject(TICKET + "impl Ticket { fn drop(move self) {} }", "E0724", "conflict")
+        self.reject("""
+@unique
+struct Box[T] { n: T }
+impl[T] Box[T] { fn drop(self) {} }
+impl[T] Drop for Box[T] { fn drop(move self) {} }
+""", "E0724", "conflict")
+
+    def test_explicit_import_and_local_binding(self):
+        self.source("helper.kova", """package helper
+@io
+pub fn drop(n: i64) { println("imported") }
+""")
+        self.output("""package client
+import helper.{drop}
+fn main() { drop(1); let drop = 7; assert(drop == 7) }
+""", "imported\n")
+
+    def test_legacy_and_canonical_precedence(self):
+        self.output(TICKET + """
+impl Ticket { fn destroy(move self) { println("wrong") } }
+@unique
+struct Old { n: i64 }
+impl Old {
+    fn destroy(move self) { println("legacy") }
+    fn drop(self) { println("wrong") }
+}
+fn main() { let a = Ticket { id: 1 }; let b = Old { n: 2 } }
+""", "legacy\n1\n")
+
+    def test_generic_and_enum_structural_cleanup(self):
+        self.output(TICKET + """
+@unique
+struct Box[T] { value: T }
+impl[T] Drop for Box[T] {
+    fn drop(move self) { println("box"); drop(move self.value) }
+}
+@unique
+enum Token { Empty, Data(i64) }
+impl Drop for Token { fn drop(move self) { println("enum") } }
+struct Pair { first: Box[Ticket], second: Token }
+fn main() {
+    let pair = Pair { first: Box[Ticket] { value: Ticket { id: 1 } }, second: Token.Data(2) }
+    let other = Box[i64] { value: 3 }
+    other.drop()
+}
+""", "box\nenum\nbox\n1\n")
+
+    def test_reuse_and_borrowed_receiver(self):
+        for expr in ("t.drop()", "drop(move t)", "drop[Ticket](move t)"):
+            with self.subTest(expr=expr):
+                self.reject(TICKET + "fn f(move t: Ticket) { " + expr + "; t.drop() }", "E0208")
+                self.reject(TICKET + "fn f(t: Ticket) { " + expr + " }", "E0713")
+
+    def test_strict_owner_requires_consumption(self):
+        strict = TICKET.replace("@unique", '@unique\n@must_use("finish")')
+        for body in ("", "t = Ticket { id: 2 }; t.drop()", "drop(move t)", "drop[Ticket](move t)"):
+            with self.subTest(body=body):
+                self.reject(strict + "fn f() { let mut t = Ticket { id: 1 }; " + body + " }", "E0709")
+
+    def test_early_return_defer_break_continue(self):
+        self.output(TICKET + """
+fn early(flag: bool) {
+    let a = Ticket { id: 1 }
+    defer a.drop()
+    let b = Ticket { id: 2 }
+    if flag { return }
+    println("late")
+}
+fn main() {
+    early(true)
+    let mut i = 2
+    while i < 5 {
+        i += 1
+        let t = Ticket { id: i }
+        if i == 3 { continue }
+        break
+    }
+}
+""", "2\n1\n3\n4\n")
+
+    def test_overwrite_and_try_failure(self):
+        self.output(TICKET + """
+fn next(fail: bool) -> Result[Ticket, i64] {
+    println("rhs")
+    if fail { return Err(0) }
+    return Ok(Ticket { id: 2 })
+}
+fn attempt(fail: bool) -> Result[i64, i64] {
+    let mut t = Ticket { id: 1 }
+    t = try next(fail)
+    println("done")
+    return Ok(0)
+}
+fn main() { assert(attempt(false).is_ok()); assert(attempt(true).is_err()) }
+""", "rhs\n1\ndone\n2\nrhs\n1\n")
+
+    def test_panic_and_unwind(self):
+        self.use_bundled_sources()
+        self.output("import std.err.{isolate}\n" + TICKET + """
+fn crash() -> i64 {
+    let mut t = Ticket { id: 1 }
+    t = Ticket { id: 2 }
+    let done = Ticket { id: 3 }
+    drop(move done)
+    assert_msg(false, "trap")
+    return 0
+}
+fn main() { let trapped = isolate[i64](|| { crash() }); assert(trapped.is_err()) }
+""", "1\n3\n2\n")
+
+    def test_destructor_effects(self):
+        for contract, action, code in (
+            ("@pure\n", 'println("drop")', "E0238"),
+            ("pub ", 'println("drop")', "E0238"),
+            ("@no_alloc\n", 'let s = f"{self.id}"', "E0219"),
+            ("@no_suspend\n", "let n = select { tick_ns(0) => 0 }", "E0220"),
+        ):
+            fixture = TICKET.replace("struct Ticket", "pub struct Ticket").replace('println(f"{self.id}")', action)
+            for call in ("", "t.drop()", "drop(move t)", "drop[Ticket](move t)"):
+                with self.subTest(contract=contract, call=call):
+                    self.reject(fixture + contract + "fn use_it(move t: Ticket) { " + call + " }", code)
+            transferred = fixture + contract + "fn pass(move t: Ticket) -> Ticket { return move t }"
+            self.ok(["check", self.source("transfer.kova", transferred)])
+
+    def test_container_payloads(self):
+        self.use_bundled_sources()
+        self.output("import std.collections.{Vec, HashMap}\n" + TICKET + """
+fn main() {
+    let mut outer = Vec[Vec[Ticket]].new()
+    let mut items = Vec[Ticket].new()
+    items.push(Ticket { id: 1 })
+    items.clear()
+    items.push(Ticket { id: 2 })
+    outer.push(move items)
+    let mut map = HashMap[i64, Ticket].new()
+    let _ = map.insert(1, Ticket { id: 3 })
+    let _ = map.insert(1, Ticket { id: 4 })
+    let _ = map.remove(1)
+    let _ = map.insert(2, Ticket { id: 5 })
+    map.clear()
+}
+""", "1\n3\n4\n5\n2\n")
+
+    def test_manager_lifetime(self):
+        self.use_bundled_sources()
+        self.output("""
+import std.mem.{ArenaMgr, QuotaArenaMgr, MemPolicy, PolicyMgr}
+struct Item { n: i64 }
+struct Allow { limit: i64 }
+impl MemPolicy for Allow {
+    pub fn admit(self, size: i64, align: i64) -> bool { return size <= self.limit }
+    pub fn record(self, size: i64, align: i64, success: bool) {}
+}
+fn main() {
+    let arena = ArenaMgr.new(4096)
+    defer arena.destroy()
+    let quota = QuotaArenaMgr.new(4096)
+    defer { unsafe { quota.destroy() } }
+    let mgr = PolicyMgr.new(quota, Allow { limit: 4096 })
+    for i in 0..2 {
+        with (mem: arena) { let a = new Item { n: i }; assert(a.n == i) }
+        with (mem: mgr) { let b = new Item { n: i }; assert(b.n == i) }
+    }
+    assert(mgr.used_bytes() > 0)
+}
+""", "")
+        self.reject("import std.mem.{PoolMgr}\nfn f() { let p = PoolMgr.new(16, 1); p.destroy() }", "E0223")
+
+    def test_source_and_metadata_dispatch(self):
+        provider = self.source("provider.kova", """package provider
+@unique
+pub struct Ticket { pub n: i64 }
+impl Drop for Ticket { fn drop(move self) { println(f"{self.n}") } }
+@unique
+pub struct Box[T] { pub n: T }
+impl[T] Drop for Box[T] { fn drop(move self) { println("box") } }
+""")
+        consumer = self.source("client.kova", """package client
+import provider.{Ticket, Box}
+fn main() {
+    let t = Ticket { n: 1 }
+    let u = Ticket { n: 2 }
+    let a = Box[i64] { n: 3 }
+    let b = Box[bool] { n: true }
+    t.drop()
+    a.drop()
+}
+""")
+        expected = "1\nbox\nbox\n2\n"
+        self.assertEqual(self.ok(["run", consumer]).stdout, expected)
+        metadata = self.bmeta(provider)
+        self.assertNotIn("std.prelude", metadata["summary"].get("dependencies", []))
+        obj = self.work / "provider.o"
+        self.ok(["build", provider, "--emit-obj", "-o", obj])
+        provider.unlink()
+        self.source("provider.bmeta", json.dumps(metadata))
+        exe = self.work / ("client" + SUFFIX)
+        self.ok(["build", consumer, f"--link-lib={obj}", "-o", exe])
+        self.assertEqual(subprocess.check_output([exe], text=True, timeout=120), expected)
