@@ -243,9 +243,12 @@ static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG d
     memcpy(&create, &proc, sizeof(create));
     if (!create) return -KEEL_IO_OTHER;
     wchar_t wide[256];
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, 256);
-    if (!n) return -KEEL_IO_INVALID_PATH;
-    UNICODE_STRING relative = {(USHORT)((n - 1) * sizeof(*wide)), (USHORT)(n * sizeof(*wide)), wide};
+    UNICODE_STRING relative = {0, 0, NULL};
+    if (name[0]) {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, 256);
+        if (!n) return -KEEL_IO_INVALID_PATH;
+        relative = (UNICODE_STRING){(USHORT)((n - 1) * sizeof(*wide)), (USHORT)(n * sizeof(*wide)), wide};
+    }
     // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE. Each traversed directory is held
     // without FILE_SHARE_DELETE until the Kova walk finishes.
     OBJECT_ATTRIBUTES object = {.Length = sizeof(object), .RootDirectory = HANDLE_OF(parent),
@@ -268,10 +271,7 @@ static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG d
 }
 
 int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) {
-    if (name[0] == '.' && name[1] == '\0') {
-        HANDLE file = ReOpenFile(HANDLE_OF(parent), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
-        return file == INVALID_HANDLE_VALUE ? -keel_pal_fs_errno() : (int64_t)(intptr_t)file;
-    }
+    if (name[0] == '.' && name[1] == '\0') return nt_child(parent, "", PAL_FS_DIR | PAL_FS_READ, 1);
     return nt_child(parent, name, mode, mode & PAL_FS_EXCLUSIVE ? 2 : mode & PAL_FS_CREATE ? 3 : 1);
 }
 
@@ -395,11 +395,11 @@ typedef struct {
 uintptr_t keel_pal_fs_scan(int64_t fd) {
     scan_t *scan = calloc(1, sizeof(*scan));
     if (!scan) return 0;
-    scan->file = ReOpenFile(HANDLE_OF(fd), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    int64_t h = nt_child(fd, "", PAL_FS_DIR | PAL_FS_READ, 1);
+    if (h < 0) { free(scan); return 0; }
+    scan->file = HANDLE_OF(h);
     scan->query = FileIdBothDirectoryRestartInfo;
-    if (scan->file != INVALID_HANDLE_VALUE) return (uintptr_t)scan;
-    free(scan);
-    return 0;
+    return (uintptr_t)scan;
 }
 
 const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind) {
