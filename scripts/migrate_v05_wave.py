@@ -84,6 +84,16 @@ def replace(source, edits):
     return source
 
 
+def declaration_keyword(tokens, opening, match):
+    # Skip the complete generic list, including nested type arguments.
+    k = opening - 1
+    if k >= 0 and tokens[k].text == ']':
+        k = match[k] - 1
+    if k > 0 and tokens[k].kind == 'ident':
+        return tokens[k-1].text
+    return None
+
+
 def in_type_context(tokens, idx, match):
     """Recognize syntactic type introducers and nested type argument lists."""
     j = idx - 1
@@ -113,8 +123,8 @@ def in_type_context(tokens, idx, match):
             if tokens[k].text in (']', ')', '}'):
                 k = match[k]
             elif tokens[k].text in ('(', '{', '['):
-                keyword = {'(': ('fn',), '{': ('struct', 'enum'), '[': ()}[tokens[k].text]
-                return any(t.text in keyword for t in tokens[max(0, k-5):k])
+                keyword = {'(': ('fn',), '{': ('struct', 'enum', 'trait', 'impl'), '[': ()}[tokens[k].text]
+                return declaration_keyword(tokens, k, match) in keyword
             k -= 1
         return False
     if prev == '=':
@@ -145,7 +155,7 @@ def in_type_context(tokens, idx, match):
             # Enum variant tuple payloads are type-only.
             for b in reversed(stack[:-1]):
                 if tokens[b].text == '{':
-                    return any(t.text == 'enum' for t in tokens[max(0, b-4):b])
+                    return declaration_keyword(tokens, b, match) == 'enum'
     return False
 
 
@@ -203,6 +213,19 @@ def expression_end(ts, match, start):
         t = ts[j].text
         if t in ('(', '['):
             j = match[j] + 1
+        elif t == '{' and (ts[j-1].kind == 'ident' or ts[j-1].text == ']'):
+            # Only a following postfix disambiguates a literal from a body.
+            after = match[j] + 1
+            if after >= len(ts) or ts[after].text not in ('.', '?.', '?', '[', '('):
+                return start, False
+            k = start - 2
+            while k >= 0 and ts[k].text not in ('(', '[', '{', ';', '}'):
+                if ts[k].text in ('if', 'while', 'match'):
+                    return start, False
+                if ts[k].text in (')', ']'):
+                    k = match[k]
+                k -= 1
+            j = after
         elif t in ('.', '?.', '::', 'as') and j + 1 < len(ts):
             wrap |= t == 'as'
             j += 2
@@ -241,8 +264,10 @@ def tries(source):
 def bytes_context(ts, match, start, after):
     """Use only evidence about the call itself, not another call on its line."""
     while start and ts[start-1].text == '(' and match[start-1] == after:
-        if start >= 2 and ts[start-2].kind == 'ident' and ts[start-2].text not in ('return', 'try'):
-            break  # Argument of another call.
+        if start >= 2:
+            callee = ts[start-2]
+            if callee.text in (']', ')') or (callee.kind == 'ident' and callee.text not in ('return', 'try')):
+                break  # Argument of another call.
         start -= 1
         after += 1
     prev = ts[start-1].text if start else ''
@@ -375,7 +400,7 @@ def pattern_shadow(ts, matching, target, name):
                 shadow = i
         elif word == 'for' or (word == 'let' and i and ts[i-1].text in ('if', 'while')):
             separator = 'in' if word == 'for' else '='
-            end = next_boundary(ts, matching, i+1, {separator, '{', ';'})
+            end = next_boundary(ts, matching, i+1, {separator, ';'})
             if end >= target or ts[end].text != separator or not any(t.text == name for t in ts[i+1:end]):
                 continue
             body = next_boundary(ts, matching, end+1, {'{', ';'})
@@ -410,9 +435,8 @@ def apply_diagnostics(source, path, records):
                 # silently make that unrelated outer binding mutable.
                 if name and i and ts[i-1].text == ')':
                     opening = matching[i-1]
-                    before = ts[max(0, opening-5):opening]
                     params = ts[opening+1:i-1]
-                    if (any(t.text == 'fn' for t in before) and
+                    if (declaration_keyword(ts, opening, matching) == 'fn' and
                             any(t.text == name and k+1 < len(params) and
                                 params[k+1].text == ':' for k, t in enumerate(params))):
                         parameter_scopes.add(i)
@@ -428,7 +452,7 @@ def apply_diagnostics(source, path, records):
                 if mutable and i + 2 < len(ts):
                     binding = ts[i+2]
                 first = i + 2 if mutable else i + 1
-                if ts[first].text == '(' or (first + 1 < len(ts) and ts[first+1].text == '('):
+                if ts[first].text == '(' or (first + 1 < len(ts) and ts[first+1].text in ('(', '{')):
                     opening = first if ts[first].text == '(' else first + 1
                     if (matching[opening] < target and any(t.text == name for t in ts[opening+1:matching[opening]])
                             and all(target < matching[b] for b in stack)):

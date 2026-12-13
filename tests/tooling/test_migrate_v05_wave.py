@@ -32,6 +32,12 @@ fn f(arg: [u8; 4]) -> [u8; 8] {
         for expected in ('type Grid = [2][4]u8', 'field: [8]Option[i64]', 'Vec[[4]u8]', 'Data([4]u8)', 'arg: [4]u8', '-> [8]u8', 'as [4]u8', '[0; 64]', 'other: [value; 4]', '[0u8; 16]'):
             self.assertIn(expected, result)
 
+    def test_generic_array_signatures(self):
+        for src in ('fn convert[T, U](data: *const [u8; 4]) {}',
+                    'struct Buffer[T, U] { data: [u8; 4] }',
+                    'enum Payload[T, U] { Data([u8; 4]) }'):
+            self.assertEqual(migrate(src)[0], src.replace('[u8; 4]', '[4]u8'))
+
     def test_array_declaration_segments(self):
         src = ('let item = Thing { a: if let Some(x) = y { x } else { 0 }, b: [0; 4], '
                'c: { let z = 2; z }, d: ([value; 4], 1) }')
@@ -68,6 +74,9 @@ let i = obj.try_with_capacity(2);
             ('if try fetch_package_digest(cached, true) != hash { fail() }',
              'if fetch_package_digest(cached, true)? != hash { fail() }'),
             ('try (a + b).read()[i].x == hash', '(a + b).read()[i].x? == hash'),
+            ('try Reader { fd: fd }.read()', 'Reader { fd: fd }.read()?'),
+            ('if (try Reader { fd: fd }.read()) {}', 'if (Reader { fd: fd }.read()?) {}'),
+            ('while try ready { tick() }', 'while try ready { tick() }'),
             ('try f()?', '(f()?)?'),
             ('try try f(try g())', '(f(g()?)?)?'),
         ):
@@ -120,6 +129,7 @@ let f = (Bytes.owned_with_capacity(8))?;
             self.assertEqual(reports[0]['classification'], 'fallible')
         for src, expected in [('let b: Bytes = ' + call, 'infallible'),
                               ('try other(); let b = ' + call, 'ambiguous'),
+                              ('consume[Bytes](' + call + ')?', 'ambiguous'),
                               ('return wrap(' + call + ')?', 'ambiguous')]:
             output, reports = migrate(src, enabled=['bytes'])
             self.assertEqual(output, src)
@@ -154,12 +164,15 @@ let f = (Bytes.owned_with_capacity(8))?;
         for body in ('for x in 0..n { x = 9 }', 'if let Some(x) = y { x = 9 }',
                      'match y { Some(x) => { x = 9 }, None => {} }',
                      'match y { Some(x) => x = 9, None => {} }',
+                     '{ let S { x } = y; x = 9 }', 'if let S { x } = y { x = 9 }',
+                     'while let S { inner: T { x } } = y { x = 9 }',
                      'if let x = y { x = 9 }', '{ let (x, y) = pair; x = 9 }'):
             with self.subTest(body=body):
                 src, (output, reports) = diagnose(body)
                 self.assertEqual(output, src)
                 self.assertEqual(reports[0]['status'], 'ambiguous')
         for body in ('for x in xs {} x = 9', 'if let Some(x) = y {} else { x = 9 }',
+                     'if let S { x } = y {} x = 9', '{ let S { x } = y } x = 9',
                      'match y { Some(x) => {}, None => { x = 9 } }'):
             src, (output, reports) = diagnose(body)
             self.assertEqual(output, src.replace('let x', 'let mut x'))
