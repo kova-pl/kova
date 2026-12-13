@@ -122,7 +122,7 @@ fn hac_source_mappings(project: i64, root: String, standard: String) -> Vec[HacP
 
 fn hac_frontend_source_path(project: i64, path: String) -> String {
     let mappings = hac_source_mappings(project, host_project_root(project), host_std_root())
-    defer mappings.destroy()
+    defer mappings.drop()
     let virtual = hac_mapped_path(mappings, host_root_path(path))
     return if virtual != "" { virtual } else { "@external/" + host_path_basename(path) }
 }
@@ -202,7 +202,7 @@ fn hac_parse_index(path: String, text: String) -> Vec[String] {
     while i < rows.len() {
         let hash = str_slice(rows, i, i + 64)
         if build_text_at(rows, i + 64) != 10 || !build_digest_valid(hash) {
-            digests.destroy()
+            digests.drop()
             return Vec[String].new()
         }
         digests.push(hash)
@@ -213,7 +213,7 @@ fn hac_parse_index(path: String, text: String) -> Vec[String] {
 
 fn hac_generation_payload_matches(fs: BuildCacheFs, path: String, digest: String, allow_empty: bool) -> bool {
     let bytes = fs.read_bytes(path, HAC_FILE_LIMIT) catch { return false }
-    defer bytes.destroy()
+    defer bytes.drop()
     return (allow_empty || !bytes.is_empty()) && blake3_hex_bytes_buf(bytes) == digest
 }
 
@@ -222,13 +222,13 @@ fn hac_generation_complete(fs: BuildCacheFs, key: String) -> bool {
     let layout = HacCacheLayout { root: "" }
     let manifest = hac_kir_manifest_path(layout, key)
     let keys = hac_parse_index(manifest, fs.read_to_string(manifest, HAC_INDEX_LIMIT) catch { return false })
-    defer keys.destroy()
+    defer keys.drop()
     if keys.len() < 2 { return false }
     for cgu in keys {
         let object = hac_cgu_object_path(layout, cgu)
         let index = object + ".digests"
         let digests = hac_parse_index(index, fs.read_to_string(index, HAC_INDEX_LIMIT) catch { return false })
-        defer digests.destroy()
+        defer digests.drop()
         if digests.len() < 1 || digests.len() > 2 ||
             !hac_generation_payload_matches(fs, object, digests.index_get(0), false) { return false }
         if digests.len() == 2 && !hac_generation_payload_matches(fs, object + ".dwo", digests.index_get(1), true) {
@@ -254,12 +254,12 @@ fn hac_render_index(path: String, digests: Vec[String]) -> Result[String, String
 }
 fn hac_publish_index(fs: BuildCacheFs, path: String, digests: Vec[String]) -> Result[void, String] {
     let bytes = Bytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
-    defer bytes.destroy()
+    defer bytes.drop()
     return fs.publish_cache_file(path, bytes)
 }
 pub fn hac_file_digest(path: String, allow_empty: bool) -> String {
     let bytes = hfc_read_bytes(path, HAC_FILE_LIMIT) catch { return "" }
-    defer bytes.destroy()
+    defer bytes.drop()
     if bytes.is_empty() && !allow_empty { return "" }
     return blake3_hex_bytes_buf(bytes)
 }
@@ -272,7 +272,7 @@ pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) ->
     if layout.root == "" || !build_digest_valid(key) { return None }
     let object = hac_cgu_object_path(layout, key)
     let digests = hac_read_index(object + ".digests")
-    defer digests.destroy()
+    defer digests.drop()
     if digests.len() != 1 + hac_bit(split_dwarf) || hac_file_digest(object, false) != digests.index_get(0) { return None }
     if split_dwarf && hac_file_digest(object + ".dwo", true) != digests.index_get(1) { return None }
     hac_touch_cache_hit(object + ".digests")
@@ -302,7 +302,7 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
     defer build_cas_close(cache)
     let fs = cache.fs
     let digests = Vec[String].new()
-    defer digests.destroy()
+    defer digests.drop()
     let digest = blake3_hex_bytes_buf(object)
     digests.push(digest)
     if let Some(bytes) = dwo {
@@ -320,12 +320,12 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
 pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split_dwarf: bool) -> Option[Vec[String]] {
     if layout.root == "" || !build_digest_valid(key) { return None }
     let keys = hac_read_index(hac_kir_manifest_path(layout, key))
-    defer keys.destroy()
+    defer keys.drop()
     if keys.is_empty() || keys.len() > max_count { return None }
     let objects = Vec[String].new()
     for cgu in keys {
         let Some(path) = hac_cgu_lookup(layout, cgu, split_dwarf) else {
-            objects.destroy()
+            objects.drop()
             return None
         }
         objects.push(path)
@@ -342,7 +342,7 @@ pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: Vec[String]) -> 
         if !build_digest_valid(cgu) { return Err("invalid KIR manifest CGU key") }
         let object = hac_cgu_object_path(layout, cgu)
         let digests = hac_read_index(object + ".digests")
-        defer digests.destroy()
+        defer digests.drop()
         let relative = hac_slot("cas", cgu, host_path_basename(object))
         if digests.is_empty() || !fs.is_file(relative) || (digests.len() == 2 && !fs.is_file(relative + ".dwo")) {
             return Err("cannot publish KIR manifest without CGU index")
@@ -363,7 +363,7 @@ pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
     let record = build_read_cache_text(cache, build_cache_path("ac", key))
     if !ends_with(record, "\n") { return None }
     let lines = hpb_lines(record)
-    defer lines.destroy()
+    defer lines.drop()
     if lines.len() != 3 { return None }
     let artifact = lines.index_get(2)
     if artifact.len() < 75 || build_text_at(artifact, 64) != 9 { return None }
@@ -380,7 +380,7 @@ pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
     let value = build_cas_get(cache, digest) catch { return None }
     if let Some(bytes) = value {
         if let Some(expected) = size {
-            if builtin.lossy_to[u64](bytes.len()) != expected { bytes.destroy(); return None }
+            if builtin.lossy_to[u64](bytes.len()) != expected { bytes.drop(); return None }
         }
         cache.fs.touch_cache_hit(build_cache_path("ac", key))
     }
@@ -427,7 +427,7 @@ pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: 
         let bytes = compile(chunk) catch error {
             return Err(if error == "" { "cannot compile WASM chunk " + chunk.name } else { error })
         }
-        hac_wasm_store(layout, chunk, bytes) catch error { bytes.destroy(); return Err(error) }
+        hac_wasm_store(layout, chunk, bytes) catch error { bytes.drop(); return Err(error) }
         return Ok(bytes)
     })
     if hit && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "canary" {
@@ -436,22 +436,22 @@ pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: 
         let rate = if requested <= 10000 { builtin.bitcast[i64](requested) } else { DEV_CANARY_DEFAULT_SAMPLE_BPS }
         let id = builtin.bitcast[i64](hac_hex_prefix(chunk.key, 16))
         if canary_should_sample_action(id, 0, rate) {
-            let checked = compile(chunk) catch error { bytes.destroy(); return Err(error) }
+            let checked = compile(chunk) catch error { bytes.drop(); return Err(error) }
             if checked.eq(bytes) {
-                checked.destroy()
+                checked.drop()
                 hfc_debug("canary verified WASM chunk " + chunk.name)
             } else {
-                bytes.destroy()
-                let held = claim() catch error { checked.destroy(); return Err(error) }
+                bytes.drop()
+                let held = claim() catch error { checked.drop(); return Err(error) }
                 let release = lock.release
                 defer release(held)
                 // A concurrent canary may already have repaired this slot.
                 let mut repair = true
                 if let Some(current) = lookup() {
                     repair = !current.eq(checked)
-                    current.destroy()
+                    current.drop()
                 }
-                if repair { hac_wasm_store(layout, chunk, checked) catch error { checked.destroy(); return Err(error) } }
+                if repair { hac_wasm_store(layout, chunk, checked) catch error { checked.drop(); return Err(error) } }
                 hfc_debug("canary replaced mismatched WASM chunk " + chunk.name)
                 return Ok(HacWasmCached { bytes: checked, hit: false })
             }
@@ -495,10 +495,10 @@ fn hac_optional(row: String, field: String) -> bool {
 }
 fn hac_strings(row: String, field: String) -> Result[Vec[String], String] {
     let items = try hps_required_items(row, field)
-    defer items.destroy()
+    defer items.drop()
     let strings = Vec[String].new()
     for raw in items {
-        let Some(value) = hps_json_string(raw) else { strings.destroy(); return Err("invalid or missing " + field) }
+        let Some(value) = hps_json_string(raw) else { strings.drop(); return Err("invalid or missing " + field) }
         strings.push(value)
     }
     return Ok(strings)
@@ -567,7 +567,7 @@ fn hac_wasm_url_valid(url: String) -> bool {
         i += 1
     }
     let parts = split_vec(url, "/")
-    defer parts.destroy()
+    defer parts.drop()
     for part in parts { if part == ".." { return false } }
     return true
 }
@@ -575,12 +575,12 @@ fn hac_wasm_base_package(name: String) -> bool {
     return wasm_is_base_package(name)
 }
 pub fn hac_wasm_static_destroy(manifest: HacWasmStaticManifest) {
-    for row in manifest.packages { row.preload.destroy() }
-    manifest.packages.destroy()
+    for row in manifest.packages { row.preload.drop() }
+    manifest.packages.drop()
 }
 fn hac_wasm_package_parse(name: String, value: String) -> Result[HacWasmStaticPackage, String] {
     let fields = Vec[HpsJsonField].new()
-    defer fields.destroy()
+    defer fields.drop()
     let error = "invalid base package `" + name + "`"
     hps_json_fields(value, fields) catch { return Err(error) }
     let logical = hac_text(value, "logical_id")
@@ -600,7 +600,7 @@ fn hac_wasm_package_parse(name: String, value: String) -> Result[HacWasmStaticPa
 pub fn hac_wasm_static_parse(text: String) -> Result[HacWasmStaticManifest, String] {
     let fields = Vec[HpsJsonField].new()
     let packages = Vec[HpsJsonField].new()
-    defer { fields.destroy(); packages.destroy() }
+    defer { fields.drop(); packages.drop() }
     let error = "invalid WASM static manifest header"
     hps_json_fields(text, fields) catch { return Err(error) }
     let target = hac_text(text, "target")
@@ -623,7 +623,7 @@ pub fn hac_wasm_static_parse(text: String) -> Result[HacWasmStaticManifest, Stri
 }
 pub fn hac_wasm_static_json(manifest: HacWasmStaticManifest) -> String {
     let sorted = Vec[HacWasmStaticPackage].new()
-    defer sorted.destroy()
+    defer sorted.drop()
     for row in manifest.packages { sorted.push(row) }
     sorted.sort_by(|a: HacWasmStaticPackage, b: HacWasmStaticPackage| { return build_less(a.name, b.name) })
     let mut writer = JsonBuilder.create()

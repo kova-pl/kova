@@ -29,10 +29,10 @@ fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] {
     defer { let _closed = unsafe { keel_rt_host_close(fd) } }
     if !host_uds_transfer(fd, request, 0, request.len(), true, deadline) { return None }
     let mut reply = Bytes.try_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
-    if !host_uds_transfer(fd, reply, 0, 32, false, deadline) { reply.destroy(); return None }
-    let size = builtin.lossy_to[i64](obs_read_le(reply, 8, 4)); if size > OBS_MAX_PAYLOAD { reply.destroy(); return None }; reply.set_len(32 + size)
-    if !host_uds_transfer(fd, reply, 32, 32 + size, false, deadline) { reply.destroy(); return None }
-    let Some(frame) = obs_decode_frame(reply) else { reply.destroy(); return None }; frame.payload.destroy()
+    if !host_uds_transfer(fd, reply, 0, 32, false, deadline) { reply.drop(); return None }
+    let size = builtin.lossy_to[i64](obs_read_le(reply, 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
+    if !host_uds_transfer(fd, reply, 32, 32 + size, false, deadline) { reply.drop(); return None }
+    let Some(frame) = obs_decode_frame(reply) else { reply.drop(); return None }; frame.payload.drop()
     return Some(reply)
 }
 
@@ -86,9 +86,9 @@ fn hoc_hex(text: String, size: i64, pad: bool) -> Result[Bytes, String] {
     for i in 0..str_len(text) {
         let ch = str_at(text, i)
         let digit = if ch >= 48 && ch <= 57 { ch - 48 } else if ch >= 65 && ch <= 70 { ch - 55 } else if ch >= 97 && ch <= 102 { ch - 87 } else { -1 }
-        if digit < 0 { bytes.destroy(); return Err("observability identities must be hexadecimal") }
+        if digit < 0 { bytes.drop(); return Err("observability identities must be hexadecimal") }
         let prior = if i % 2 == 0 { 0 } else { builtin.to[i64](bytes.at(i / 2) ?? 0) }
-        bytes.set(i / 2, builtin.lossy_to[u8](prior * 16 + digit)) catch { bytes.destroy(); return Err("out of memory") }
+        bytes.set(i / 2, builtin.lossy_to[u8](prior * 16 + digit)) catch { bytes.drop(); return Err("out of memory") }
     }
     return Ok(bytes)
 }
@@ -108,48 +108,48 @@ fn hoc_json_scalar(c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u64, 
     return Ok(if negative && value != 0 { (~value) + 1 } else { value })
 }
 fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
-    let text = unsafe { keel_read_file(path) }; let paths = Vec[String].new(); defer paths.destroy()
+    let text = unsafe { keel_read_file(path) }; let paths = Vec[String].new(); defer paths.drop()
     if obs_json_redact(text, false, paths).is_none() { return Err("invalid lease plan JSON") }
-    let c = obs_json_cursor(text); defer c.pos.destroy()
+    let c = obs_json_cursor(text); defer c.pos.drop()
     if !hoc_json_take(c, 123) { return Err("lease plan must be an object") }
     let mut bytes = Bytes.try_with_capacity(512) catch { return Err("out of memory") }
     let mut have_site = false; let mut have_plan = false
     while true {
-        obs_json_ws(c); let Some(name) = obs_json_string(c, true) else { bytes.destroy(); return Err("invalid lease plan field") }
-        if !hoc_json_take(c, 58) { bytes.destroy(); return Err("invalid lease plan field") }
+        obs_json_ws(c); let Some(name) = obs_json_string(c, true) else { bytes.drop(); return Err("invalid lease plan field") }
+        if !hoc_json_take(c, 58) { bytes.drop(); return Err("invalid lease plan field") }
         if name == "site_id" && !have_site {
-            let value = hoc_json_scalar(c, 4294967295, false) catch { bytes.destroy(); return Err("invalid site_id") }
+            let value = hoc_json_scalar(c, 4294967295, false) catch { bytes.drop(); return Err("invalid site_id") }
             let _set = site.set(0, builtin.lossy_to[u32](value)); have_site = true
         } else if name == "instructions" && !have_plan {
             have_plan = true
-            if !hoc_json_take(c, 91) { bytes.destroy(); return Err("invalid instructions") }
+            if !hoc_json_take(c, 91) { bytes.drop(); return Err("invalid instructions") }
             if !hoc_json_take(c, 93) {
                 while true {
-                    if bytes.len() >= 512 || !hoc_json_take(c, 123) { bytes.destroy(); return Err("invalid instruction count or object") }
+                    if bytes.len() >= 512 || !hoc_json_take(c, 123) { bytes.drop(); return Err("invalid instruction count or object") }
                     let start = bytes.len(); bytes.set_len(start + 16)
-                    let fields = Vec[String].new(); defer fields.destroy()
+                    let fields = Vec[String].new(); defer fields.drop()
                     if !hoc_json_take(c, 125) {
                         while true {
-                            obs_json_ws(c); let Some(key) = obs_json_string(c, true) else { bytes.destroy(); return Err("invalid instruction field") }
-                            for prior in fields { if prior == key { bytes.destroy(); return Err("duplicate instruction field") } }; fields.push(key)
-                            if !hoc_json_take(c, 58) { bytes.destroy(); return Err("invalid instruction field") }
+                            obs_json_ws(c); let Some(key) = obs_json_string(c, true) else { bytes.drop(); return Err("invalid instruction field") }
+                            for prior in fields { if prior == key { bytes.drop(); return Err("duplicate instruction field") } }; fields.push(key)
+                            if !hoc_json_take(c, 58) { bytes.drop(); return Err("invalid instruction field") }
                             let offset = if key == "op" { 0 } else if key == "dst" { 1 } else if key == "src0" { 2 } else if key == "src1" { 3 } else if key == "field_idx" { 4 } else if key == "imm" { 8 } else { -1 }
-                            if offset < 0 { bytes.destroy(); return Err("unknown instruction field") }
-                            let value = hoc_json_scalar(c, if offset < 4 { 255 } else if offset == 4 { 4294967295 } else { 9223372036854775807 }, offset == 8) catch { bytes.destroy(); return Err("invalid instruction scalar") }
+                            if offset < 0 { bytes.drop(); return Err("unknown instruction field") }
+                            let value = hoc_json_scalar(c, if offset < 4 { 255 } else if offset == 4 { 4294967295 } else { 9223372036854775807 }, offset == 8) catch { bytes.drop(); return Err("invalid instruction scalar") }
                             let _put = obs_write_le(bytes, start + offset, if offset < 4 { 1 } else if offset == 4 { 4 } else { 8 }, value)
                             if hoc_json_take(c, 125) { break }
-                            if !hoc_json_take(c, 44) { bytes.destroy(); return Err("invalid instruction") }
+                            if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid instruction") }
                         }
                     }
                     if hoc_json_take(c, 93) { break }
-                    if !hoc_json_take(c, 44) { bytes.destroy(); return Err("invalid instructions") }
+                    if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid instructions") }
                 }
             }
-        } else { bytes.destroy(); return Err("unknown or duplicate lease plan field") }
+        } else { bytes.drop(); return Err("unknown or duplicate lease plan field") }
         if hoc_json_take(c, 125) { break }
-        if !hoc_json_take(c, 44) { bytes.destroy(); return Err("invalid lease plan") }
+        if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid lease plan") }
     }
-    if !have_site || !have_plan || site.index_get(0) == 0 || bytes.len() == 0 { bytes.destroy(); return Err("lease plan requires site_id and instructions") }
+    if !have_site || !have_plan || site.index_get(0) == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
     return Ok(bytes)
 }
 fn hoc_print(response: ObsResponse) -> i64 {
@@ -160,13 +160,13 @@ fn hoc_print(response: ObsResponse) -> i64 {
 // Only public frozen rows are stored; credentials remain in the HMAC key.
 fn hoc_checkpoint_mac(client: ObsClient, target: String, body: String) -> String {
     // HMAC-BLAKE3 with the existing 64-byte identity as the block-sized key.
-    let inner = build_bytes(); defer inner.destroy(); let outer = build_bytes(); defer outer.destroy()
+    let inner = build_bytes(); defer inner.drop(); let outer = build_bytes(); defer outer.drop()
     for i in 0..64 {
         let byte = client.auth.at(i) ?? 0
         inner.push_byte(byte ^ 54) catch { return "" }; outer.push_byte(byte ^ 92) catch { return "" }
     }
     inner.append_str("obs-cli-v1\n" + obs_agent_quote(target) + "\n" + body) catch { return "" }
-    let digest = hoc_hex(build_blake3_bytes(inner), 32, false) catch { return "" }; defer digest.destroy()
+    let digest = hoc_hex(build_blake3_bytes(inner), 32, false) catch { return "" }; defer digest.drop()
     outer.append_bytes(digest) catch { return "" }; return build_blake3_bytes(outer)
 }
 fn hoc_path_separator(byte: i64) -> bool {
@@ -217,7 +217,7 @@ fn hoc_checkpoint_lines(body: String) -> Vec[String] {
     return lines
 }
 fn hoc_restore_lease(client: ObsClient, target: String, path: String, lease: u64) -> bool {
-    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(client, target, path)); defer lines.destroy()
+    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(client, target, path)); defer lines.drop()
     if lines.len() != 3 { return false }
     let id = hoc_number(lines.index_get(0), 18446744073709551615) catch { return false }
     let deadline = hoc_number(lines.index_get(1), 9223372036854775806) catch { return false }
@@ -236,7 +236,7 @@ fn hoc_save_slice(client: ObsClient, target: String, path: String, slice: ObsSli
     return hoc_checkpoint_write(client, target, path, body)
 }
 fn hoc_restore_slice(client: ObsClient, target: String, path: String, lease: u64, tag: u64, cursor: String) -> bool {
-    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(client, target, path)); defer lines.destroy()
+    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(client, target, path)); defer lines.drop()
     if lines.len() < 14 { return false }
     let id = hoc_number(lines.index_get(0), 18446744073709551615) catch { return false }
     let saved_tag = hoc_number(lines.index_get(1), 18446744073709551615) catch { return false }
@@ -265,7 +265,7 @@ fn hoc_causal_slice(client: ObsClient, target: String, prefix: String, lease: u6
     if cursor != "" {
         // A cursor is an opaque random identifier, never a pathname.
         if str_len(cursor) != 32 { return denied }
-        let bytes = hoc_hex(cursor, 16, false) catch { return denied }; bytes.destroy()
+        let bytes = hoc_hex(cursor, 16, false) catch { return denied }; bytes.drop()
         if !hoc_restore_slice(client, target, path, lease, tag, cursor) { return denied }
     }
     let response = obs_client_causal_slice(client, lease, tag, budget, cursor)
@@ -289,7 +289,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     if command == "--help" || command == "-h" { hoc_usage(); return Ok(0) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
     if command != "overview" && command != "open" && command != "close" && command != "drill-down" && command != "causal-slice" { return Err("unknown observability command") }
-    let keys = Vec[String].new(); defer keys.destroy(); let values = Vec[String].new(); defer values.destroy()
+    let keys = Vec[String].new(); defer keys.drop(); let values = Vec[String].new(); defer values.drop()
     while index < argc {
         let arg = argv.index_get(index); index += 1
         if arg == "--json" { continue }
@@ -344,14 +344,14 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     }
     let exchange: fn(Bytes) -> Option[Bytes] = move |wire: Bytes| -> Option[Bytes] {
         if !tls { return hoc_unix_exchange(unix_path, wire) }
-        let Some(request) = obs_decode_frame(wire) else { return None }; defer request.payload.destroy()
+        let Some(request) = obs_decode_frame(wire) else { return None }; defer request.payload.drop()
         let sent = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); let deadline = sent + 3000000000
         let fd = hoc_connect(host, port, deadline)
         if fd < 0 { obs_mtls_debug_status("TCP connect", fd); return None }
         let session = obs_mtls_connect_fd(fd, host, config, deadline) catch {
             obs_mtls_debug("could not establish TLS session"); return None
         }; defer obs_mtls_session_destroy(session)
-        let mut payload = Bytes.try_with_capacity(request.payload.len() + 256) catch { return None }; defer payload.destroy()
+        let mut payload = Bytes.try_with_capacity(request.payload.len() + 256) catch { return None }; defer payload.drop()
         if instance != "" {
             payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
             payload.append_str(instance) catch { return None }
@@ -362,7 +362,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         }
         let reply = obs_mtls_receive(session, deadline) catch {
             obs_mtls_debug("could not receive reply frame"); return None
-        }; defer reply.payload.destroy()
+        }; defer reply.payload.drop()
         if reply.opcode != request.opcode || reply.request_id != request.request_id {
             obs_mtls_debug("reply opcode or request ID did not match"); return None
         }
@@ -376,29 +376,29 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         return obs_encode_frame(ObsFrame { opcode: reply.opcode, flags: admission, request_id: reply.request_id, status: reply.status, payload: reply.payload })
     }
     if tls && instance == "" {
-        let mut empty = Bytes.try_with_capacity(8) catch { return Err("out of memory") }; defer empty.destroy(); empty.set_len(8)
+        let mut empty = Bytes.try_with_capacity(8) catch { return Err("out of memory") }; defer empty.drop(); empty.set_len(8)
         let _budget = obs_write_le(empty, 0, 8, builtin.lossy_to[u64](budget))
-        let Some(wire) = obs_encode_frame(ObsFrame { opcode: 2, flags: 2, request_id: 1, status: OBS_OK, payload: empty }) else { return Err("cannot encode catalog request") }; defer wire.destroy()
-        let Some(raw) = exchange(wire) else { return Err("cannot read observability catalog") }; defer raw.destroy()
-        let Some(reply) = obs_decode_frame(raw) else { return Err("invalid catalog reply") }; defer reply.payload.destroy()
+        let Some(wire) = obs_encode_frame(ObsFrame { opcode: 2, flags: 2, request_id: 1, status: OBS_OK, payload: empty }) else { return Err("cannot encode catalog request") }; defer wire.drop()
+        let Some(raw) = exchange(wire) else { return Err("cannot read observability catalog") }; defer raw.drop()
+        let Some(reply) = obs_decode_frame(raw) else { return Err("invalid catalog reply") }; defer reply.payload.drop()
         if reply.flags != 0 { return Err("invalid catalog flags") }
         if reply.payload.len() == 0 { return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 }) }
         let json = reply.payload.to_str() catch { return Err("invalid catalog JSON") }
-        let paths = Vec[String].new(); defer paths.destroy()
+        let paths = Vec[String].new(); defer paths.drop()
         if obs_json_redact(json, false, paths).is_none() { return Err("invalid catalog JSON") }
         if str_len(json) > budget { return Err("catalog exceeds token budget") }
         println(json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
     }
-    let token = try hoc_hex(get("--token", unsafe { keel_env_get("KEEL_OBS_TOKEN") }), 32, false); defer token.destroy()
+    let token = try hoc_hex(get("--token", unsafe { keel_env_get("KEEL_OBS_TOKEN") }), 32, false); defer token.drop()
     let build = get("--build-id", unsafe { keel_env_get("KEEL_OBS_BUILD_ID") })
     let auth = if build != "" { try hoc_hex(build, 32, true) } else {
-        let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }; defer empty.destroy()
-        let Some(wire) = obs_encode_frame(ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: empty }) else { return Err("cannot encode manifest request") }; defer wire.destroy()
-        let Some(raw) = exchange(wire) else { return Err("cannot read observability instance build ID") }; defer raw.destroy()
-        let Some(reply) = obs_decode_frame(raw) else { return Err("invalid manifest reply") }; defer reply.payload.destroy()
+        let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }; defer empty.drop()
+        let Some(wire) = obs_encode_frame(ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: empty }) else { return Err("cannot encode manifest request") }; defer wire.drop()
+        let Some(raw) = exchange(wire) else { return Err("cannot read observability instance build ID") }; defer raw.drop()
+        let Some(reply) = obs_decode_frame(raw) else { return Err("invalid manifest reply") }; defer reply.payload.drop()
         if reply.opcode != 1 || reply.request_id != 1 || reply.flags != 0 || reply.status != OBS_OK || reply.payload.len() != 256 { return Err("invalid manifest reply") }
         reply.payload.slice(0, 32) catch { return Err("out of memory") }
-    }; defer auth.destroy()
+    }; defer auth.drop()
     auth.append_bytes(token) catch { return Err("out of memory") }
     let audit_path = get("--audit", audit_default)
     let audit: fn(String) -> bool = move |record: String| -> bool {
@@ -408,13 +408,13 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth, 64)), 0, 32)
     if command == "overview" { return Ok(hoc_print(obs_client_overview(client, budget))) }
     if command == "open" {
-        let site = Vec[u32].new(); defer site.destroy(); site.push(0)
-        let instructions = try hoc_plan(get("--plan", ""), site); defer instructions.destroy()
+        let site = Vec[u32].new(); defer site.drop(); site.push(0)
+        let instructions = try hoc_plan(get("--plan", ""), site); defer instructions.drop()
         let text = get("--ttl", "15s"); let ms = ends_with(text, "ms"); let suffix = if ms { 2 } else { 1 }
         if !ms && !ends_with(text, "s") { return Err("TTL requires a duration in s or ms") }
         let ttl = (try hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })) * (if ms { 1 } else { 1000 })
         let key_text = get("--idempotency-key", ""); if key_text == "" { return Err("missing --idempotency-key") }
-        let key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.destroy()
+        let key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.drop()
         let response = obs_client_open_lease(client, site.index_get(0), instructions, builtin.lossy_to[u32](ttl), key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
         if response.status == OBS_OK {
             let lease = client.leases.index_get(0); let path = checkpoint + f".lease-{lease.id}"
