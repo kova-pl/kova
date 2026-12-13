@@ -350,14 +350,46 @@ impl QueuedStreamSink {
         return unsafe { (*state).enqueue(frame, self.capacity, self.max_frame_bytes) }
     }
 
-    fn try_reserve(self) -> Result[void, LogSinkErr] {
+    pub fn write_record(self, layout: dyn LogLayout, mut record: LogRecord) -> Result[void, LogErr] {
+        let slot = self.try_reserve() catch error { return Err(LogErr.Sink(error)) }
+        defer slot.release()
+        return slot.write_record(layout, mut record)
+    }
+
+    @internal
+    pub fn try_reserve(self) -> Result[ReservedStreamSlot, LogSinkErr] {
         if !self.gate.try_lock() { return Err(LogSinkErr.QueueFull) }
         let state = self.state()
         if unsafe { (*state).count == self.capacity } {
             self.gate.unlock()
             return Err(LogSinkErr.QueueFull)
         }
-        return Ok(void)
+        return Ok(ReservedStreamSlot { queue: self })
+    }
+}
+
+// The producer holds the gate until the layout returns. Never reacquire it
+// from write, and never keep the temporary sink beyond that call.
+@internal
+pub struct ReservedStreamSlot { queue: QueuedStreamSink }
+
+impl ReservedStreamSlot {
+    pub fn release(move self) { self.queue.gate.unlock() }
+
+    pub fn write_record(self, layout: dyn LogLayout, mut record: LogRecord) -> Result[void, LogErr] {
+        let previous = record.max_frame_bytes
+        record.max_frame_bytes = self.queue.max_frame_bytes
+        let result = layout.write_record(mut record, self)
+        record.max_frame_bytes = previous
+        return result
+    }
+}
+
+impl LogSink for ReservedStreamSlot {
+    fn delivery(self) -> LogDelivery { return LogDelivery.Direct }
+
+    fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        return self.queue.enqueue(frame.as_slice())
     }
 }
 
@@ -365,8 +397,8 @@ impl LogSink for QueuedStreamSink {
     fn delivery(self) -> LogDelivery { return LogDelivery.Queued(self) }
 
     pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
-        try self.try_reserve()
-        defer self.gate.unlock()
+        let slot = try self.try_reserve()
+        defer slot.release()
         return self.enqueue(frame.as_slice())
     }
 }

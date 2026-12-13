@@ -4,7 +4,7 @@
 package std.obs.logging.logger
 
 import std.obs.logging.fields.{LogFields, scoped_log_fields}
-import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr}
+import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr, ReservedStreamSlot}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
 import std.obs.trace.{trace_id, span_id}
@@ -99,6 +99,16 @@ impl Logger {
     // never aliases the caller's map or its separately allocated count.
     fn write_enabled(mut self, level: LogLevel, target: String, callsite: Callsite,
         message: String, mut fields: LogFields) -> Result[void, LogErr] {
+        if let LogDelivery.Queued(queue) = self.sink.delivery() {
+            let slot = queue.try_reserve() catch error { return Err(LogErr.Sink(error)) }
+            defer slot.release()
+            return self.encode(level, target, callsite, message, mut fields, Some(slot))
+        }
+        return self.encode(level, target, callsite, message, mut fields, None)
+    }
+
+    fn encode(self, level: LogLevel, target: String, callsite: Callsite,
+        message: String, mut fields: LogFields, reserved: Option[ReservedStreamSlot]) -> Result[void, LogErr] {
         let mut explicit = LogFields.empty()
         let mut index = 0
         while let Some(entry) = fields.entry_at(index) {
@@ -112,6 +122,7 @@ impl Logger {
         let mut record = LogRecord.new(level, target, callsite.id, message, move explicit)
             .with_overlay(move overlay)
         defer record.destroy()
+        if let Some(slot) = reserved { return slot.write_record(self.layout, mut record) }
         return self.layout.write_record(mut record, self.sink)
     }
 
