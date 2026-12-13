@@ -209,7 +209,7 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
     defer decoded.destroy()
     let changed = kpir_declaration_digest("new declaration") catch { return 11 }
     let current = HashMap[String, PirDigest].create()
-    defer current.destroy()
+    defer current.drop()
     let _constant = current.insert("const example.VALUE", changed)
     let _layout = current.insert("layout example.Pair", digest)
     let invalidated = HashSet[u32].create()

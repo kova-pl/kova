@@ -117,8 +117,8 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
     assert_eq(d_{n}.index_get(1), {b1})
     assert_eq(d_{n}.index_get(30), {b30})
     assert_eq(d_{n}.index_get(31), {b31})
-    d_{n}.destroy()
-    v_{n}.destroy()"""
+    d_{n}.drop()
+    v_{n}.drop()"""
             )
 
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_sha_bounds_") as tmp:
