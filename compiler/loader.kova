@@ -19,6 +19,7 @@ import std_import_hints
 import opt.outline_tape_dag.{OutlineDeclKind, outline_source}
 import std.text.scan.{byte_slice, contains}
 import std.collections.{Vec}
+import std.mem.{ArenaMgr}
 
 struct ProgramLoader {
     paths: i64,
@@ -977,6 +978,22 @@ fn inherit_package_stability(st: CompilerState, project: i64, file: String, owne
     }
 }
 
+// Header probes lex the whole candidate. Keep only the decision in the
+// loader's arena, since load_module will read matching siblings itself.
+fn package_sibling_matches(path: String, owner: String, require_qualified: bool) -> bool {
+    let scratch = ArenaMgr.create(9223372036854775807)
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        let source = host_read_source(path)
+        if require_qualified && !contains(source, "qualified_imports") { false }
+        else {
+            let probe = st_new(false)
+            write_state_cell(probe.suppress_diagnostics, 1)
+            source_package_header(probe, source, path, require_qualified) == owner
+        }
+    }
+}
+
 fn load_package_siblings(st: CompilerState, loader: ProgramLoader, root: String) -> bool {
     let paths = loader.paths
     let loaded = loader.loaded
@@ -1013,11 +1030,7 @@ fn load_package_siblings(st: CompilerState, loader: ProgramLoader, root: String)
             for name in names {
                 let candidate = package_sibling_path(st, project, directory, name, index, paths)
                 if candidate == "" { continue }
-                let source = host_read_source(candidate)
-                if !contains(source, "qualified_imports") { continue }
-                let probe = st_new(false)
-                write_state_cell(probe.suppress_diagnostics, 1)
-                if source_package_header(probe, source, candidate, true) == owner {
+                if package_sibling_matches(candidate, owner, true) {
                     if !load_package_sibling(st, loader, root, file, candidate, owner) { return false }
                     if qualified_package(st, module) { break }
                 }
@@ -1028,10 +1041,7 @@ fn load_package_siblings(st: CompilerState, loader: ProgramLoader, root: String)
         for name in names {
             let sibling = package_sibling_path(st, project, directory, name, index, paths)
             if sibling == "" { continue }
-            let probe = st_new(false)
-            write_state_cell(probe.suppress_diagnostics, 1)
-            let source = host_read_source(sibling)
-            if source_package_header(probe, source, sibling, false) != owner { continue }
+            if !package_sibling_matches(sibling, owner, false) { continue }
             if !load_package_sibling(st, loader, root, file, sibling, owner) { return false }
         }
     }

@@ -151,6 +151,49 @@ fn parity_progressive(root: String) {
     assert_msg(!parity_has(safe, "W1201") && !parity_has(safe, "W1202"), "literals, comments, managed allocations and budgets excluded")
     for warning in safe.warnings { assert_msg(warning.symbol != "leaf" && warning.symbol != "main", "annotations and main exclude AI candidates") }
     driver_lint_run_destroy(safe)
+
+    // The source-only pass can see out-of-range tokens before type checking.
+    parity_write(path, "fn budgets() {\n" +
+        "    ArenaMgr.new(9223372036854775808)\n" +
+        "    ArenaMgr.new(0xffff_ffff_ffff_ffff_ffff)\n" +
+        "    ArenaMgr.new(9223372036854775808invalid)\n" +
+        "}\n")
+    let budgets = driver_lint_run(inputs, DriverLintOptions { preset: "agent", no_baseline: true }, parity_empty)
+    defer driver_lint_run_destroy(budgets)
+    let mut unbounded = 0
+    for warning in budgets.warnings {
+        if warning.diagnostic.code != "W1210" { continue }
+        assert_eq(warning.diagnostic.line, 2 + unbounded)
+        unbounded += 1
+    }
+    assert_eq(unbounded, 2)
+
+    parity_write(path, "fn conditional(cond: bool) {\n" +
+        "    let loop = cond\n" +
+        "    if loop { let item = new Item {} }\n" +
+        "    with (mem: arena) { if loop { let managed = new Item {} } }\n" +
+        "}\n")
+    let conditional = driver_lint_run(inputs, DriverLintOptions { preset: "agent", no_baseline: true }, parity_empty)
+    defer driver_lint_run_destroy(conditional)
+    assert_msg(!parity_has(conditional, "W1201"), "conditional allocation outside a loop")
+    assert_msg(!parity_has(conditional, "W1211"), "conditional allocation in an enclosing arena")
+
+    parity_write(path, "fn mixed() {\n" +
+        "    while true { new Before {} }\n" +
+        "    with (mem: outer) { with (mem: inner) {} for i in 0..2 { new Managed {} } }\n" +
+        "    for i in 0..2 { with (mem: scratch) { new Scoped {} } new After {} }\n" +
+        "    while true { with (mem: scratch) { new Scoped {} } }\n" +
+        "}\n")
+    let mixed = driver_lint_run(inputs, DriverLintOptions { strict_ai: true, no_baseline: true }, parity_empty)
+    defer driver_lint_run_destroy(mixed)
+    let mut count = 0
+    for warning in mixed.warnings {
+        if warning.diagnostic.code != "W1201" { continue }
+        assert_eq(warning.diagnostic.line, if count == 0 { 2 } else { 4 })
+        assert_msg(contains(warning.diagnostic.message, ".clear()"), "source warning recommends buffer reuse")
+        count += 1
+    }
+    assert_eq(count, 2)
 }
 
 fn parity_semantic(root: String) {

@@ -714,12 +714,15 @@ fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic]
     while index < svec_len(st.snapshot_files) {
         let file = svec_get(st.snapshot_files, index)
         if let Some(shared) = cache {
-            let key = driver_lint_key_part(file)
+            // Snapshot paths are relative to the entry directory. Independent
+            // packages can both contain a file named e.g. "main.kova".
+            let absolute = driver_graph_path(host_path_dirname(st.lint_entry), file)
+            let key = driver_lint_key_part(absolute)
             if shared.files.get(key).is_none() {
                 let arena = shared.arena
                 with (mem: arena) {
                     let checks = stage1_progressive_file(file, lint_source(st, file))
-                    let _prior = shared.files.insert(driver_lint_key_part(file), checks)
+                    let _prior = shared.files.insert(driver_lint_key_part(absolute), checks)
                 }
             }
             stage1_replay_progressive_lints(st, file, output, shared.files.index_get(key))
@@ -744,6 +747,24 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
     } else { "" }
     let snapshot = semantic_snapshot_with_paths(st, false, false, true)
     return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"progressive_lints\":" + lint_snapshot_json(progressive) + perf + "}"
+}
+
+// Only the native frontend can promise that a single analysis covers all
+// loaded siblings. Path-only embedders still receive one call per input.
+fn stage1_lint_package(st: CompilerState, path: String, shared: DriverLintSourceCache) -> i64 {
+    let directory = host_path_dirname(path)
+    let owner = svec_get(st.module_packages, 0)
+    let targets = sym_index_new()
+    for i in 0..svec_len(st.snapshot_files) {
+        let record = ivec_get(st.snapshot_file_records, i)
+        if svec_get(ivec_get(record, 0), 1) != owner { continue }
+        let file = svec_get(st.snapshot_files, i)
+        let member = driver_graph_path(directory, file)
+        if host_path_dirname(member) != directory || !driver_source_file(member) { continue }
+        shared.members.push(member)
+        if shared.targets.contains(member) { sym_index_insert(targets, file, i) }
+    }
+    return targets
 }
 
 fn stage1_lint_context(st: CompilerState, path: String, output: DriverLintAnalysisOutput) -> String {
@@ -794,6 +815,13 @@ fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64,
     write_state_cell(st.emit_kir_locs, flag(include_kir_paths || want_lints && st.lint_package_unit))
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, project) {
+        if let Some(output) = lint_output {
+            if let Some(shared) = output.source_cache {
+                if svec_len(st.module_packages) > 0 {
+                    st.lint_target_files = stage1_lint_package(st, entry_path, shared)
+                }
+            }
+        }
         if error_count(st) == 0 {
             let _kir: String = compile_program_to_kir(st, starts, 0, false, None)
         }
