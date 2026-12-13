@@ -505,7 +505,7 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(
                         discovery["run"],
                         'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
-                        "--force-parallel --parallel 3 --timeout 300",
+                        '--force-parallel --parallel 3 --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --timeout 300',
                     )
 
     def test_ci_saves_shared_bridge_only_after_its_abi_test(self):

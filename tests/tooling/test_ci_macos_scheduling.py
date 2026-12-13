@@ -294,11 +294,14 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
     def test_macos_extras_run_once_even_after_ctest_failure(self):
         steps = self.jobs["macos-arm64-tests"]["steps"]
         ctest, = [step for step in steps if step.get("id") == "ctest"]
-        for command, shard in (("scripts/discover_kova_tests.py", 3), ("editors/vscode/test_lsp_stdio.mjs", 1)):
+        for command, condition in (
+            ("scripts/discover_kova_tests.py", ""),
+            ("editors/vscode/test_lsp_stdio.mjs", " && matrix.shard == 1"),
+        ):
             step, = [step for step in steps if command in step.get("run", "")]
             self.assertGreater(steps.index(step), steps.index(ctest))
-            self.assertEqual(step["if"], "${{ !cancelled() && steps.ctest.outcome != 'skipped' && "
-                             + f"matrix.shard == {shard}" + " }}")
+            self.assertEqual(step["if"], "${{ !cancelled() && steps.ctest.outcome != 'skipped'"
+                             + condition + " }}")
             self.assertNotIn("continue-on-error", step)
 
     def test_windows_tests_keep_three_shards_and_cgu_isolation(self):
