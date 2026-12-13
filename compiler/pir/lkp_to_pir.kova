@@ -129,28 +129,34 @@ fn lkpp_ordinal(pools: PirPools, index: i64) -> Result[u32, PirError] {
     return lkpp_number(pools, builtin.truncate[u32](LKP_PIR_INDEX), builtin.bitcast[u64](index), 8)
 }
 
-fn lkpp_identity_budget(out: Bytes, extra: i64) -> Result[void, PirError] {
-    if extra > PIR_MAX_HASH_BYTES - out.len() { return Err(PirError.TooLarge) }
+// Streaming appends the ABI prefix after the independently budgeted bodies.
+struct LkpIdentityWriter {
+    data: Bytes,
+    start: i64,
+}
+
+pub fn lkpp_identity_budget(start: i64, end: i64, extra: i64) -> Result[void, PirError] {
+    if extra > PIR_MAX_HASH_BYTES - (end - start) { return Err(PirError.TooLarge) }
     return Ok(void)
 }
 
-fn lkpp_identity_word(out: Bytes, value: u64) -> Result[void, PirError] {
-    try lkpp_identity_budget(out, 8)
-    return pir_append_word(out, value, 8)
+fn lkpp_identity_word(out: LkpIdentityWriter, value: u64) -> Result[void, PirError] {
+    try lkpp_identity_budget(out.start, out.data.len(), 8)
+    return pir_append_word(out.data, value, 8)
 }
 
-fn lkpp_identity_int(out: Bytes, value: i64) -> Result[void, PirError] {
+fn lkpp_identity_int(out: LkpIdentityWriter, value: i64) -> Result[void, PirError] {
     return lkpp_identity_word(out, builtin.bitcast[u64](value))
 }
 
-fn lkpp_identity_text(out: Bytes, text: String) -> Result[void, PirError] {
+fn lkpp_identity_text(out: LkpIdentityWriter, text: String) -> Result[void, PirError] {
     let len = byte_len(text)
     try lkpp_identity_int(out, len)
-    try lkpp_identity_budget(out, len)
-    return lkpp_append_text(out, text)
+    try lkpp_identity_budget(out.start, out.data.len(), len)
+    return lkpp_append_text(out.data, text)
 }
 
-fn lkpp_identity_fields(out: Bytes, fields: Vec[LkpField]) -> Result[void, PirError] {
+fn lkpp_identity_fields(out: LkpIdentityWriter, fields: Vec[LkpField]) -> Result[void, PirError] {
     try lkpp_identity_int(out, fields.len())
     for field in fields {
         try lkpp_identity_text(out, field.name)
@@ -160,7 +166,7 @@ fn lkpp_identity_fields(out: Bytes, fields: Vec[LkpField]) -> Result[void, PirEr
     return Ok(void)
 }
 
-fn lkpp_identity_signature(out: Bytes, sig: LkpSignature) -> Result[void, PirError] {
+fn lkpp_identity_signature(out: LkpIdentityWriter, sig: LkpSignature) -> Result[void, PirError] {
     try lkpp_identity_text(out, sig.name)
     try lkpp_identity_int(out, sig.result)
     try lkpp_identity_int(out, if sig.runtime { 1 } else { 0 })
@@ -169,8 +175,9 @@ fn lkpp_identity_signature(out: Bytes, sig: LkpSignature) -> Result[void, PirErr
 
 // Encode the indexed ABI environment once for projection verification.
 fn lkpp_abi_graph(module: LkpModule) -> Result[PirDigest, PirError] {
-    let mut out = Bytes.new()
-    defer out.destroy()
+    let mut data = Bytes.new()
+    defer data.destroy()
+    let out = LkpIdentityWriter { data: data, start: 0 }
     try lkpp_identity_text(out, "lkp.abi-graph.v1")
     try lkpp_identity_int(out, module.types.len())
     for ty in module.types {
@@ -209,22 +216,21 @@ fn lkpp_abi_graph(module: LkpModule) -> Result[PirDigest, PirError] {
     }
     try lkpp_identity_int(out, module.functions.len())
     for f in module.functions { try lkpp_identity_signature(out, f.signature) }
-    return pir_blake3(out)
+    return pir_blake3(data)
 }
 
-fn lkpp_identity_digest(out: Bytes, digest: PirDigest) -> Result[void, PirError] {
-    try lkpp_identity_budget(out, 32)
-    return pir_append_digest(out, digest)
+fn lkpp_identity_digest(out: LkpIdentityWriter, digest: PirDigest) -> Result[void, PirError] {
+    try lkpp_identity_budget(out.start, out.data.len(), 32)
+    return pir_append_digest(out.data, digest)
 }
 
-fn lkpp_signature(module: LkpModule, pools: PirPools, f: LkpFunc) -> Result[u32, PirError] {
-    let out = pools.content
-    let start = out.len()
+fn lkpp_signature(module: LkpModule, pools: PirPools, out: LkpIdentityWriter, f: LkpFunc) -> Result[u32, PirError] {
+    let start = out.data.len()
     try lkpp_signature_bytes(module, out, f)
     return lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
 }
 
-fn lkpp_signature_bytes(module: LkpModule, out: Bytes, f: LkpFunc) -> Result[void, PirError] {
+fn lkpp_signature_bytes(module: LkpModule, out: LkpIdentityWriter, f: LkpFunc) -> Result[void, PirError] {
     let sig = f.signature
     try lkpp_identity_text(out, sig.name)
     try lkpp_identity_text(out, lkp_identity_type(module, sig.result))
@@ -254,7 +260,7 @@ struct LkpLocalAbi {
     ids: HashMap[i64, i64],
     order: Vec[i64],
     callees: HashSet[String],
-    out: Bytes,
+    out: LkpIdentityWriter,
 }
 
 fn lkpp_local_edge(local: LkpLocalAbi, id: i64) -> Result[void, PirError] {
@@ -373,8 +379,9 @@ fn lkpp_local_globals(builder: LkpPirBuilder, local: LkpLocalAbi, node: LkpInst)
 fn lkpp_dependencies(body: LkpPirBody, invokes: HashMap[i64, String]) -> Result[Option[PirDigest], PirError] {
     let builder = body.builder
     let module = builder.module
-    let mut out = Bytes.new()
-    defer out.destroy()
+    let mut data = Bytes.new()
+    defer data.destroy()
+    let out = LkpIdentityWriter { data: data, start: 0 }
     let local = LkpLocalAbi {
         ids: HashMap[i64, i64].new(), order: Vec[i64].new(), callees: HashSet[String].create(), out: out,
     }
@@ -407,11 +414,11 @@ fn lkpp_dependencies(body: LkpPirBody, invokes: HashMap[i64, String]) -> Result[
             try lkpp_identity_digest(out, read.digest)
         }
     }
-    if out.len() == 0 { return Ok(None) }
+    if data.len() == 0 { return Ok(None) }
     if let PirBuildMode.VerifyOnly = builder.mode { return Ok(Some(pir_empty_digest())) }
     try lkpp_identity_text(out, "lkp.local-layout.v1")
     try lkpp_local_layout(module, local)
-    return Ok(Some(try pir_blake3(out)))
+    return Ok(Some(try pir_blake3(data)))
 }
 
 fn lkpp_callee(builder: LkpPirBuilder, name: String, intrinsic: bool, ty: u32) -> Result[u32, PirError] {
@@ -876,16 +883,18 @@ fn lkpp_signature_base(module: LkpModule) -> i64 {
 }
 
 fn lkpp_identity_prefix(module: LkpModule, pools: PirPools, mode: PirBuildMode) -> Result[void, PirError] {
+    let out = LkpIdentityWriter { data: pools.content, start: pools.content.len() }
     let profile = ["lkp.intrinsic", "lkp.index", "lkp.word", "lkp.string", "lkp.abi",
         "lkp.block-ref", "lkp.binding", "lkp.numeric-word", "lkp.expr-ref"]
     // Keep the ABI slot so type and signature IDs stay stable. Only backend
     // projection needs its digest. No instruction references this operand.
     for i in 0..profile.len() {
         let start = pools.content.len()
+        try lkpp_identity_budget(out.start, start, byte_len(profile[i]))
         try lkpp_append_text(pools.content, profile[i])
         if i == LKP_PIR_ABI {
             if let PirBuildMode.Publishable = mode {
-                try lkpp_identity_digest(pools.content, try lkpp_abi_graph(module))
+                try lkpp_identity_digest(out, try lkpp_abi_graph(module))
             }
         }
         let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
@@ -893,11 +902,11 @@ fn lkpp_identity_prefix(module: LkpModule, pools: PirPools, mode: PirBuildMode) 
     for i in 0..module.types.len() {
         let start = pools.content.len()
         let ty = module.types.index_get(i)
-        try lkpp_identity_text(pools.content, ty.kind)
-        try lkpp_identity_text(pools.content, lkp_identity_type(module, i))
+        try lkpp_identity_text(out, ty.kind)
+        try lkpp_identity_text(out, lkp_identity_type(module, i))
         let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
     }
-    for f in module.functions { let _stored = try lkpp_signature(module, pools, f) }
+    for f in module.functions { let _stored = try lkpp_signature(module, pools, out, f) }
     return Ok(void)
 }
 

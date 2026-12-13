@@ -16,7 +16,8 @@ import stage1.llvm_kir_parse.{
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest}
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
-import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source, lkp_to_pir}
+import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source, lkp_to_pir, lkpp_identity_budget}
+import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES}
 import stage1.pir.pir_model.{PirDigest, pir_digest_eq}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, PirEffectContract}
 import std.collections.{HashSet, Vec}
@@ -44,6 +45,12 @@ fn changed(a: String, b: String) -> Result[bool, String] {
 }
 
 fn check() -> Result[i64, String] {
+    // Two valid bodies already occupy more than one hash budget.
+    let start = 2 * (PIR_MAX_HASH_BYTES - 1)
+    let end = start + PIR_MAX_HASH_BYTES - 32
+    lkpp_identity_budget(start, end, 32) catch { return Ok(21) }
+    if let Ok(_) = lkpp_identity_budget(start, end, 33) { return Ok(22) }
+
     let scalar = "FN a i64\nRET (int 1)\nENDFN\n"
     let first = "STRUCT B x:i64\n"
     let second = "STRUCT B x:u8 y:ptr:i64\n"
