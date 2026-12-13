@@ -4,7 +4,8 @@ import stage1.hir_to_pir.{HirLoweringKind, HirLoweringNode, HirMatchForm, hir_lo
 import std.mem.{ArenaMgr}
 
 import stage1.llvm_kir_parse.{
-    LkpBodySource, LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature, lkp_display_type,
+    LkpBodySource, LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
+    lkp_cgu_reference, lkp_identity_type, lkp_string_less,
 }
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
@@ -46,6 +47,9 @@ struct LkpPirBuilder {
     symbols: HashMap[String, u32],
     files: HashMap[String, u16],
     signatures: HashMap[String, u32],
+    functions: HashMap[String, i64],
+    reads: HashMap[String, Vec[KpirDeclarationRead]],
+    mode: PirBuildMode,
     fallback_file: String,
 }
 
@@ -216,14 +220,19 @@ fn lkpp_identity_digest(out: Bytes, digest: PirDigest) -> Result[void, PirError]
 fn lkpp_signature(module: LkpModule, pools: PirPools, f: LkpFunc) -> Result[u32, PirError] {
     let out = pools.content
     let start = out.len()
+    try lkpp_signature_bytes(module, out, f)
+    return lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
+}
+
+fn lkpp_signature_bytes(module: LkpModule, out: Bytes, f: LkpFunc) -> Result[void, PirError] {
     let sig = f.signature
     try lkpp_identity_text(out, sig.name)
-    try lkpp_identity_text(out, lkp_display_type(module, sig.result, true))
+    try lkpp_identity_text(out, lkp_identity_type(module, sig.result))
     try lkpp_identity_int(out, if sig.runtime { 1 } else { 0 })
     try lkpp_identity_int(out, sig.params.len())
     for param in sig.params {
         try lkpp_identity_text(out, param.name)
-        try lkpp_identity_text(out, lkp_display_type(module, param.type_id, true))
+        try lkpp_identity_text(out, lkp_identity_type(module, param.type_id))
         try lkpp_identity_int(out, param.alignment)
     }
     try lkpp_identity_int(out, if f.borrow_mut_self { 1 } else { 0 })
@@ -235,7 +244,174 @@ fn lkpp_signature(module: LkpModule, pools: PirPools, f: LkpFunc) -> Result[u32,
     try lkpp_identity_text(out, f.temperature)
     try lkpp_identity_text(out, f.suspension)
     try lkpp_identity_text(out, f.export_symbol)
-    return lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
+    if f.tls_destructor != "" { try lkpp_identity_text(out, f.tls_destructor) }
+    return Ok(void)
+}
+
+// Number reachable types in first-use order. Edges are visited in layout
+// order and a node is registered before expanding it, including back edges.
+struct LkpLocalAbi {
+    ids: HashMap[i64, i64],
+    order: Vec[i64],
+    callees: HashSet[String],
+    out: Bytes,
+}
+
+fn lkpp_local_edge(local: LkpLocalAbi, id: i64) -> Result[void, PirError] {
+    if id < 0 { return lkpp_identity_int(local.out, -1) }
+    if let Some(index) = local.ids.get(id) { return lkpp_identity_int(local.out, index) }
+    let index = local.order.len()
+    let _stored = local.ids.insert(id, index)
+    try lkpp_push(local.order, id)
+    return lkpp_identity_int(local.out, index)
+}
+
+fn lkpp_local_fields(local: LkpLocalAbi, fields: Vec[LkpField]) -> Result[void, PirError] {
+    try lkpp_identity_int(local.out, fields.len())
+    for field in fields {
+        try lkpp_identity_text(local.out, field.name)
+        try lkpp_local_edge(local, field.type_id)
+        try lkpp_identity_int(local.out, field.alignment)
+    }
+    return Ok(void)
+}
+
+fn lkpp_local_layout(module: LkpModule, local: LkpLocalAbi) -> Result[void, PirError] {
+    let out = local.out
+    let mut i = 0
+    while i < local.order.len() {
+        let ty = module.types.index_get(local.order.index_get(i))
+        try lkpp_identity_text(out, ty.kind)
+        // Closure names and abi_slot contain module-local numbering.
+        try lkpp_identity_text(out, if ty.kind == "closure" { "" } else { ty.name })
+        try lkpp_identity_text(out, ty.package_fingerprint)
+        try lkpp_identity_text(out, ty.repr)
+        try lkpp_identity_int(out, ty.alignment)
+        try lkpp_identity_int(out, ty.tag_bits)
+        try lkpp_local_edge(local, ty.first)
+        try lkpp_local_edge(local, ty.second)
+        try lkpp_local_edge(local, ty.array_element)
+        if let Some(len) = ty.array_length {
+            try lkpp_identity_int(out, 1)
+            try lkpp_identity_word(out, len)
+        } else { try lkpp_identity_int(out, 0) }
+        try lkpp_identity_int(out, ty.members.len())
+        for member in ty.members { try lkpp_local_edge(local, member) }
+        try lkpp_local_fields(local, ty.fields)
+        try lkpp_identity_int(out, ty.cases.len())
+        for variant in ty.cases {
+            try lkpp_identity_text(out, variant.name)
+            try lkpp_local_edge(local, variant.result)
+            try lkpp_identity_int(out, if variant.runtime { 1 } else { 0 })
+            try lkpp_local_fields(local, variant.params)
+        }
+        if ty.kind == "dyn" {
+            try lkpp_local_edge(local, lkpp_trait_id(module, ty.name))
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn lkpp_trait_id(module: LkpModule, name: String) -> i64 {
+    for i in 0..module.types.len() {
+        let ty = module.types.index_get(i)
+        if ty.kind == "trait" && ty.name == name { return i }
+    }
+    return -1
+}
+
+// Scalar types already have a complete identity in the body hash.
+fn lkpp_root(module: LkpModule, local: LkpLocalAbi, id: i64) -> Result[void, PirError] {
+    if id < 0 { return Ok(void) }
+    let ty = module.types.index_get(id)
+    if ty.kind == ty.name && ty.kind != "struct" && ty.kind != "enum" && ty.kind != "trait" &&
+        ty.kind != "dyn" && ty.first < 0 && ty.members.is_empty() { return Ok(void) }
+    try lkpp_identity_text(local.out, "root")
+    return lkpp_local_edge(local, id)
+}
+
+fn lkpp_contract(builder: LkpPirBuilder, local: LkpLocalAbi, name: String, indirect: bool) -> Result[void, PirError] {
+    let Some(index) = builder.functions.get(name) else { return Ok(void) }
+    let f = builder.module.functions.index_get(index)
+    if indirect && local.callees.insert(name) {
+        // FN_ADDR, trampolines and vtable entries are words, unlike direct
+        // call symbols whose type already expands to the complete signature.
+        try lkpp_identity_text(local.out, "contract")
+        try lkpp_signature_bytes(builder.module, local.out, f)
+    }
+    try lkpp_root(builder.module, local, f.signature.result)
+    for param in f.signature.params { try lkpp_root(builder.module, local, param.type_id) }
+    return Ok(void)
+}
+
+fn lkpp_local_globals(builder: LkpPirBuilder, local: LkpLocalAbi, node: LkpInst) -> Result[void, PirError] {
+    let op = node.opcode
+    let context = op == "CTX_ID" || op == "ctx_get" || op == "evidence_get" || op == "ctx"
+    if !context && op != "make_dyn" { return Ok(void) }
+    let args = node.operands
+    for global in builder.module.globals {
+        if context {
+            if (global.kind != "CTX_KEY" && global.kind != "CTX_SLOT") ||
+                args.index_get(0).integer_bits != Some(global.context_id) { continue }
+        } else if global.kind != "VTABLE" || global.target != args.index_get(0).text ||
+            builder.module.types.index_get(global.type_id).name != args.index_get(1).text { continue }
+        try lkpp_identity_text(local.out, "global")
+        try lkpp_identity_text(local.out, global.kind)
+        try lkpp_identity_text(local.out, global.name)
+        try lkpp_identity_text(local.out, global.target)
+        try lkpp_identity_text(local.out, global.text)
+        try lkpp_identity_word(local.out, global.context_id)
+        try lkpp_local_edge(local, global.type_id)
+        try lkpp_identity_int(local.out, global.symbols.len())
+        for symbol in global.symbols { try lkpp_identity_text(local.out, symbol) }
+        for symbol in global.symbols { try lkpp_contract(builder, local, symbol, true) }
+    }
+    return Ok(void)
+}
+
+fn lkpp_dependencies(body: LkpPirBody, invokes: HashMap[i64, String]) -> Result[Option[PirDigest], PirError] {
+    let builder = body.builder
+    let module = builder.module
+    let mut out = Bytes.new()
+    defer out.destroy()
+    let local = LkpLocalAbi {
+        ids: HashMap[i64, i64].new(), order: Vec[i64].new(), callees: HashSet[String].create(), out: out,
+    }
+    defer {
+        let LkpLocalAbi { ids, order, callees, .. } = local
+        ids.destroy()
+        order.destroy()
+        callees.destroy()
+    }
+    let name = body.function.signature.name
+    try lkpp_contract(builder, local, name, false)
+    for id in body.instruction_order {
+        let node = module.instructions.index_get(id)
+        try lkpp_root(module, local, node.type_id)
+        for arg in node.operands {
+            if arg.kind == "type" || arg.kind == "binding" { try lkpp_root(module, local, arg.index) }
+        }
+        let target = lkp_cgu_reference(node)
+        if target != "" { try lkpp_contract(builder, local, target, node.opcode != "call") }
+        if let Some(resolved) = invokes.get(id) { try lkpp_contract(builder, local, resolved, false) }
+        try lkpp_local_globals(builder, local, node)
+    }
+    if let Some(reads) = builder.reads.get(name) {
+        reads.sort_by(|a: KpirDeclarationRead, b: KpirDeclarationRead| -> bool {
+            return lkp_string_less(a.declaration, b.declaration)
+        })
+        for read in reads {
+            try lkpp_identity_text(out, "read")
+            try lkpp_identity_text(out, read.declaration)
+            try lkpp_identity_digest(out, read.digest)
+        }
+    }
+    if out.len() == 0 { return Ok(None) }
+    if let PirBuildMode.VerifyOnly = builder.mode { return Ok(Some(pir_empty_digest())) }
+    try lkpp_identity_text(out, "lkp.local-layout.v1")
+    try lkpp_local_layout(module, local)
+    return Ok(Some(try pir_blake3(out)))
 }
 
 fn lkpp_callee(builder: LkpPirBuilder, name: String, intrinsic: bool, ty: u32) -> Result[u32, PirError] {
@@ -610,7 +786,7 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Resu
     return lkpp_structured_end(body, row, node)
 }
 
-fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64) -> Result[void, PirError] {
+fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64, dependencies: Option[PirDigest]) -> Result[void, PirError] {
     let pools = body.builder.pools
     let block = body.builder.module.blocks.index_get(block_id)
     let row = PirInst {
@@ -628,6 +804,15 @@ fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64) -> R
     }
     for cleanup in block.cleanups {
         try lkpp_extra(pools, try lkpp_ordinal(pools, builtin.to[i64](try lkpp_local_id(body, cleanup))))
+    }
+    // Optional entry-block metadata follows the cleanup ordinals. Its literal
+    // bytes participate in the standard KPIR body hash, never in execution.
+    if local == 0 {
+        if let Some(digest) = dependencies {
+            let offset = pools.content.len()
+            try pir_append_digest(pools.content, digest)
+            try lkpp_extra(pools, try lkpp_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_WORD), offset))
+        }
     }
     let descriptor = PirInst {
         opcode: PIR_CALL, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: start,
@@ -652,6 +837,8 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
     let prepared = with (mem: fn_hir_arena) { lkpp_prepare_body(builder, f) }
     let body = try prepared
     let invokes = with (mem: fn_hir_arena) { pir_borrow_invoke_targets(builder.module, f, builder.body_names) }
+    let facts = with (mem: fn_hir_arena) { lkpp_dependencies(body, invokes) }
+    let dependencies = try facts
     pir.record_fn_hir_watermark(fn_hir_arena.used())
 
     let insts = pools.insts.len()
@@ -670,7 +857,7 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
         try lkpp_push(pools.insts, row)
     }
     for b in 0..body.block_order.len() {
-        try lkpp_lower_block_descriptor(body, body.block_order.index_get(b), b)
+        try lkpp_lower_block_descriptor(body, body.block_order.index_get(b), b, dependencies)
     }
 
     let sig = builder.signatures.get(f.signature.name) ?? { return Err(PirError.InvalidRecord) }
@@ -707,7 +894,7 @@ fn lkpp_identity_prefix(module: LkpModule, pools: PirPools, mode: PirBuildMode) 
         let start = pools.content.len()
         let ty = module.types.index_get(i)
         try lkpp_identity_text(pools.content, ty.kind)
-        try lkpp_identity_text(pools.content, lkp_display_type(module, i, true))
+        try lkpp_identity_text(pools.content, lkp_identity_type(module, i))
         let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
     }
     for f in module.functions { let _stored = try lkpp_signature(module, pools, f) }
@@ -763,21 +950,28 @@ fn lkpp_prepare(builder: LkpPirBuilder, mode: PirBuildMode) -> Result[void, PirE
     let signature_base = lkpp_signature_base(builder.module)
     for i in 0..builder.module.functions.len() {
         let f = builder.module.functions.index_get(i)
+        let _index = builder.functions.insert(f.signature.name, i)
         let _stored = builder.signatures.insert(f.signature.name, try lkpp_id32(signature_base + i))
     }
     return Ok(void)
 }
 
-fn lkpp_builder(pir: PirModule, module: LkpModule, input: String) -> LkpPirBuilder {
+fn lkpp_builder(pir: PirModule, module: LkpModule, input: String, mode: PirBuildMode) -> LkpPirBuilder {
     return LkpPirBuilder {
         module: module, body_names: pir_borrow_body_names(module), pools: pir.pools(),
         symbols: HashMap[String, u32].new(), files: HashMap[String, u16].new(),
+        functions: HashMap[String, i64].new(), reads: HashMap[String, Vec[KpirDeclarationRead]].new(), mode: mode,
         signatures: HashMap[String, u32].new(), fallback_file: if input == "" { "module.kova" } else { input },
     }
 }
 
 fn lkpp_free_builder(builder: LkpPirBuilder) {
-    let LkpPirBuilder { body_names, symbols, files, signatures, .. } = builder
+    for f in builder.module.functions {
+        if let Some(rows) = builder.reads.get(f.signature.name) { rows.destroy() }
+    }
+    let LkpPirBuilder { body_names, symbols, files, signatures, functions, reads, .. } = builder
+    functions.destroy()
+    reads.destroy()
     body_names.destroy()
     symbols.destroy()
     files.destroy()
@@ -818,7 +1012,7 @@ fn lkp_pir_publish(pir: PirModule) -> Result[void, PirError] {
 pub fn lkp_to_pir_lowered(module: LkpModule, input: String) -> Result[PirModule, PirError] {
     if module.version != 2 { return Err(PirError.UnsupportedVersion) }
     let pir = try PirModule.create_in_arena()
-    let builder = lkpp_builder(pir, module, input)
+    let builder = lkpp_builder(pir, module, input, PirBuildMode.Publishable)
     defer lkpp_free_builder(builder)
     lkpp_lower(builder, pir) catch err {
         pir.destroy()
@@ -970,16 +1164,28 @@ fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: HashSet[String]
 // Body-derived types must have final IDs before the ABI prefix is written.
 // Discover them in the same window used for lowering, then reopen only
 // suspending bodies after the call graph's effects reach a fixed point.
-fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode) -> Result[void, String] {
+fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode,
+                     reads: Option[Vec[KpirDeclarationRead]]) -> Result[void, String] {
     let declarations = source.declarations()
     if declarations.version != 2 { return Err("PIR requires KIR version 2") }
     try source.visit(None, |_, _, arena| {
         pir.record_fn_hir_watermark(arena.used())
         return Ok(void)
     })
-    let builder = lkpp_builder(pir, declarations, input)
+    let builder = lkpp_builder(pir, declarations, input, mode)
     defer lkpp_free_builder(builder)
     lkpp_prepare(builder, mode) catch { return Err("PIR declaration lowering failed") }
+    if let Some(recorded) = reads {
+        for read in recorded {
+            if !builder.functions.contains(read.function) { continue }
+            if let Some(rows) = builder.reads.get(read.function) { rows.push(read) }
+            else {
+                let rows = Vec[KpirDeclarationRead].new()
+                rows.push(read)
+                let _stored = builder.reads.insert(read.function, rows)
+            }
+        }
+    }
     try source.visit(None, |module, fnc, arena| {
         let mut local = builder
         local.module = module
@@ -1055,7 +1261,7 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
                                      additional: Vec[PirEffectContract], reads: Option[Vec[KpirDeclarationRead]],
                                      mode: PirBuildMode) -> Result[(PirModule, PirVerification), String] {
     let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
-    lkpp_lower_source(source, pir, input, mode) catch error {
+    lkpp_lower_source(source, pir, input, mode, reads) catch error {
         pir.destroy()
         return Err(error)
     }

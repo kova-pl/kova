@@ -108,6 +108,7 @@ pub struct LkpFunc {
     pub export_symbol: String = "",
     pub borrow_mut_self: bool = false,
     pub wasm_math_intrinsic: bool = false,
+    pub tls_destructor: String = "",
 }
 
 // A block evaluates its tail before running its fallthrough cleanups.
@@ -347,31 +348,39 @@ fn lkp_type_name(module: LkpModule, id: i64) -> String {
 }
 
 pub fn lkp_display_type(module: LkpModule, id: i64, materialized: bool) -> String {
+    return lkp_render_type(module, id, materialized, false)
+}
+
+pub fn lkp_identity_type(module: LkpModule, id: i64) -> String {
+    return lkp_render_type(module, id, true, true)
+}
+
+fn lkp_render_type(module: LkpModule, id: i64, materialized: bool, stable: bool) -> String {
     let ty = module.types.index_get(id)
     if ty.kind == "mem" { return "ArenaMgr" }
     if ty.kind == "dyn" { return "dyn " + ty.name }
-    if ty.kind == "ptr" { return "*" + lkp_display_type(module, ty.first, materialized) }
-    if ty.kind == "ptr_mut" { return "*mut " + lkp_display_type(module, ty.first, materialized) }
-    if ty.kind == "slice" { return "[]" + lkp_display_type(module, ty.first, materialized) }
-    if ty.kind == "slice_mut" { return "[]mut " + lkp_display_type(module, ty.first, materialized) }
-    if ty.kind == "ref" { return "ref " + lkp_display_type(module, ty.first, materialized) }
-    if ty.kind == "opt" { return "Option[" + lkp_display_type(module, ty.first, materialized) + "]" }
-    if ty.kind == "res" { return "Result[" + lkp_display_type(module, ty.first, materialized) + ", " + lkp_display_type(module, ty.second, materialized) + "]" }
-    if ty.kind == "fnptr" || ty.kind == "errunion" {
-        let is_fn = ty.kind == "fnptr"
-        let mut name = if is_fn { "fn(" } else { "" }
+    if ty.kind == "ptr" { return "*" + lkp_render_type(module, ty.first, materialized, stable) }
+    if ty.kind == "ptr_mut" { return "*mut " + lkp_render_type(module, ty.first, materialized, stable) }
+    if ty.kind == "slice" { return "[]" + lkp_render_type(module, ty.first, materialized, stable) }
+    if ty.kind == "slice_mut" { return "[]mut " + lkp_render_type(module, ty.first, materialized, stable) }
+    if ty.kind == "ref" { return "ref " + lkp_render_type(module, ty.first, materialized, stable) }
+    if ty.kind == "opt" { return "Option[" + lkp_render_type(module, ty.first, materialized, stable) + "]" }
+    if ty.kind == "res" { return "Result[" + lkp_render_type(module, ty.first, materialized, stable) + ", " + lkp_render_type(module, ty.second, materialized, stable) + "]" }
+    if (stable && ty.kind == "closure") || ty.kind == "fnptr" || ty.kind == "errunion" {
+        let is_fn = ty.kind != "errunion"
+        let mut name = if ty.kind == "closure" { "closure(" } else if is_fn { "fn(" } else { "" }
         let mut i = 0
         while i < ty.members.len() {
             if i != 0 { name = name + (if is_fn { ", " } else { " | " }) }
-            name = name + lkp_display_type(module, ty.members.index_get(i), materialized)
+            name = name + lkp_render_type(module, ty.members.index_get(i), materialized, stable)
             i += 1
         }
-        if is_fn { name = name + ") -> " + lkp_display_type(module, ty.first, materialized) }
+        if is_fn { name = name + ") -> " + lkp_render_type(module, ty.first, materialized, stable) }
         return name
     }
     if materialized && ty.fields.is_empty() {
         match ty.array_length {
-            Some(n) => { return "[" + fmt_u64(n) + "]" + lkp_display_type(module, ty.array_element, materialized) },
+            Some(n) => { return "[" + fmt_u64(n) + "]" + lkp_render_type(module, ty.array_element, materialized, stable) },
             None => {},
         }
     }
@@ -560,7 +569,7 @@ fn lkp_signature_text(module: LkpModule, f: LkpFunc) -> String {
     return text + ")" + (if f.borrow_mut_self { " borrow_mut_self" } else { "" })
 }
 
-fn lkp_string_less(a: String, b: String) -> bool {
+pub fn lkp_string_less(a: String, b: String) -> bool {
     let mut i = 0
     while i < byte_len(a) && i < byte_len(b) {
         let lhs = byte_at(a, i)
@@ -591,11 +600,11 @@ fn lkp_cgu_location(module: LkpModule, loc: LkpLocation, override_file: String) 
     return file + " " + fmt_i64(loc.line) + " " + fmt_i64(loc.column) + "\n"
 }
 
-fn lkp_cgu_reference(inst: LkpInst) -> String {
+pub fn lkp_cgu_reference(inst: LkpInst) -> String {
     let op = inst.opcode
-    if op == "call" { return inst.operands.index_get(0).text }
+    if op == "call" && !inst.operands.is_empty() { return inst.operands.index_get(0).text }
     if op == "FN_ADDR" || op == "CLOSURE" || op == "SPAWN_CLOSURE" || op == "SCOPE_SPAWN_CLOSURE" {
-        return inst.operands.index_get(1).text
+        if inst.operands.len() > 1 { return inst.operands.index_get(1).text }
     }
     return ""
 }
@@ -954,6 +963,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     }
     let declaration_text = lkp_buffer_text(buffer)
     let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
+    // PIR bodies are target independent. The final object key below also
+    // includes the backend target and codegen options via options.fingerprint.
     let projected = module.cgu_contracts.len() > 0 || per_module || consistent ||
         (has_pir && options.fingerprint != "")
     let names = HashMap[String, i64].new()
