@@ -2,6 +2,10 @@
 
 package x.archive.tar
 
+import format
+import entry
+import pax
+
 import std.bytes.{Bytes}
 
 pub struct TarReader {
@@ -15,11 +19,10 @@ pub struct TarReader {
 }
 
 impl TarReader {
-    // The reader borrows the archive. Destroy the archive only after the
-    // reader and every returned entry are finished.
-    pub fn create(archive: Bytes) -> TarReader {
+    // The reader owns the archive; returned entries own independent payloads.
+    pub fn new(move archive: Bytes) -> TarReader {
         return TarReader {
-            archive: archive,
+            archive: move archive,
             offset: 0,
             global_pax: pax_values(),
             local_pax: pax_values(),
@@ -27,6 +30,14 @@ impl TarReader {
             finished: false,
             terminal_error: None,
         }
+    }
+
+    pub fn create(move archive: Bytes) -> TarReader {
+        return TarReader.new(move archive)
+    }
+
+    pub fn destroy(move self) -> void {
+        self.archive.destroy()
     }
 
     pub fn position(self) -> i64 {
@@ -41,7 +52,7 @@ impl TarReader {
         if self.archive.len() - self.offset < TAR_BLOCK_BYTES {
             return Err(TarErr.TruncatedHeader)
         }
-        let block = self.archive.slice(self.offset, self.offset + TAR_BLOCK_BYTES) catch {
+        let block = self.archive.slice_copy(self.offset, self.offset + TAR_BLOCK_BYTES) catch {
             return Err(TarErr.OutOfMemory)
         }
         return Ok(block)
@@ -51,7 +62,7 @@ impl TarReader {
         if size < 0 || size > self.archive.len() - self.offset {
             return Err(TarErr.TruncatedData)
         }
-        let payload = self.archive.slice(self.offset, self.offset + size) catch {
+        let payload = self.archive.slice_copy(self.offset, self.offset + size) catch {
             return Err(TarErr.OutOfMemory)
         }
         return Ok(payload)
@@ -73,7 +84,7 @@ impl TarReader {
     }
 
     fn consume_padding(mut self, size: i64) -> Result[void, TarErr] {
-        let padding = try tar_padding(size)
+        let padding = tar_padding(size)?
         if padding > self.archive.len() - self.offset {
             return Err(TarErr.TruncatedData)
         }
@@ -109,14 +120,14 @@ impl TarReader {
         if header.size > self.archive.len() - self.offset {
             return Err(TarErr.TruncatedData)
         }
-        let payload = try self.slice_payload(header.size)
-        let parsed = pax_parse(payload) catch error {
+        let mut payload = self.slice_payload(header.size)?
+        let parsed = pax_parse(mut payload) catch error {
             payload.destroy()
             return Err(error)
         }
         payload.destroy()
         self.offset += header.size
-        try self.consume_padding(header.size)
+        self.consume_padding(header.size)?
         if header.kind == TarType.PaxGlobal {
             self.global_pax = pax_overlay(self.global_pax, parsed)
         } else {
@@ -147,19 +158,19 @@ impl TarReader {
             return Ok(None)
         }
         while true {
-            let block = try self.read_block()
+            let mut block = self.read_block()?
             if self.zero_range(self.offset, self.offset + TAR_BLOCK_BYTES) {
                 block.destroy()
                 return self.finish_archive()
             }
-            let raw = tar_decode_header(block) catch error {
+            let raw = tar_decode_header(mut block) catch error {
                 block.destroy()
                 return Err(error)
             }
             block.destroy()
             self.offset += TAR_BLOCK_BYTES
             if raw.kind == TarType.PaxExtended || raw.kind == TarType.PaxGlobal {
-                try self.read_pax(raw)
+                self.read_pax(raw)?
                 continue
             }
 
@@ -178,7 +189,7 @@ impl TarReader {
             if header.size > self.archive.len() - self.offset {
                 return Err(TarErr.TruncatedData)
             }
-            let data = try self.slice_payload(header.size)
+            let data = self.slice_payload(header.size)?
             self.offset += header.size
             self.consume_padding(header.size) catch error {
                 data.destroy()
@@ -201,18 +212,19 @@ impl TarReader {
                 gid: header.gid,
                 mtime: header.mtime,
                 mtime_nsec: mtime_nsec,
-                data: data,
+                data: move data,
             }))
         }
     }
 
+    @io
     pub fn next(mut self) -> Result[Option[TarEntry], TarErr] {
         match self.terminal_error {
             Some(error) => { return Err(error) },
             None => {},
         }
         match self.read_next() {
-            Ok(value) => { return Ok(value) },
+            Ok(move value) => { return Ok(move value) },
             Err(error) => {
                 self.terminal_error = Some(error)
                 return Err(error)
