@@ -354,7 +354,7 @@ def test_explain_and_trace(kova):
     for code in RULES:
         result = kova.run("explain", "--diagnostic", code)
         card = json.loads(result.stdout)
-        assert set(card) == {"schema", "code", "invariant", "wrong", "right"}, card
+        assert set(card) == {"schema", "code", "slug", "category", "status", "invariant", "wrong", "right"}, card
         assert card["schema"] == "kova.diag-explain.v1" and card["code"] == code, card
         assert all(isinstance(card[key], str) and card[key] for key in ("invariant", "wrong", "right")), card
         assert len(re.findall(rb"\w+|[^\w\s]", result.stdout)) <= 160, card
@@ -362,7 +362,7 @@ def test_explain_and_trace(kova):
     assert any(error["code"] == "E0907" for error in arena_errors), arena_errors
     unknown = json.loads(kova.run("explain", "--diagnostic", "E9999", status=1).stdout)
     assert unknown == {
-        "schema": "kova.diag-explain.v1", "code": "E9999", "error": "unknown diagnostic code",
+        "schema": "kova.diag-explain.v1", "code": "E9999", "status": "unknown", "error": "unknown diagnostic code",
     }
 
     metadata = kova.source("a.out.obs-manifest.json", json.dumps({
@@ -374,7 +374,7 @@ def test_explain_and_trace(kova):
     assert b"explain [--diagnostic] <CODE>" in kova.run("--help").stdout
     assert b"explain [--diagnostic] <CODE>" in kova.run("explain", "--help").stdout
     for code in ("E0707", "W0116", "CLI1234"):
-        status = 0 if code == "E0707" else 1
+        status = 1 if code == "CLI1234" else 0
         assert kova.run("explain", code, status=status).stdout == kova.run(
             "explain", "--diagnostic", code, status=status,
         ).stdout
