@@ -196,6 +196,33 @@ fn main() {
 }
 """, "E0709", "overwrite")
 
+    def test_must_use_field_mutation_and_replacement(self):
+        source = """
+@unique
+@must_use("release")
+struct Lease { id: i64 }
+struct Holder { lease: Lease, count: i64 }
+fn finish(move h: Holder) {
+    let Holder { lease: move lease, count: count } = move h
+    let Lease { id: id } = move lease
+    println(f"{id} {count}")
+}
+fn main() {
+    let mut h = Holder { lease: Lease { id: 1 }, count: 0 }
+    h.count = 2
+"""
+        self.output(source + """
+    finish(move h)
+    h = Holder { lease: Lease { id: 3 }, count: 4 }
+    finish(move h)
+}
+""", "1 2\n3 4\n")
+        self.reject(source + """
+    h.lease = Lease { id: 3 }
+    finish(move h)
+}
+""", "E0709", "overwrite")
+
     def test_unique_destroy_requires_explicit_consumption(self):
         manual = """
 @unique
