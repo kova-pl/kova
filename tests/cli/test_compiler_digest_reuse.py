@@ -193,6 +193,89 @@ class CompilerDigestReuseTests(unittest.TestCase):
                 link(path, 22, False)
                 link(path, 22, True)
 
+    def project(self, native=False):
+        project = self.root / "project"
+        (project / "src").mkdir(parents=True)
+        (project / "mod.kova").write_text(
+            'Mod {name: "digest", version: "0.1.0", paths: ["src", "native", "mod.kova"]}\n')
+        source = "package digest\n"
+        if native:
+            (project / "native").mkdir()
+            (project / "native/value.c").write_text("long long value(void) { return 11; }\n")
+            source += ('extern "C" fn value() -> i64\n'
+                       'pub fn main() -> i64 { return unsafe { value() } }\n')
+        else:
+            source += "pub fn main() -> i64 { return 0 }\n"
+        (project / "src/main.kova").write_text(source)
+        self.env.update(KEEL_GLOBAL_CACHE_DIR=str(self.default_cache),
+                        KEEL_FRONTEND_CACHE="1", KEEL_CACHE_ACCEL="1")
+        return project
+
+    def project_build(self, project, *extra, expected=0):
+        output = project / "program"
+        result = subprocess.run(
+            [COMPILER, "build", ".", "-O0", "-o", output, "--timings", "--format=json", *extra],
+            cwd=project, env=self.env, capture_output=True, text=True, timeout=270)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(subprocess.run([output], timeout=270).returncode, expected)
+        return result
+
+    def test_noop_tracks_unused_archive(self):
+        project = self.project()
+        self.env.update(KEEL_NOOP_FASTPATH="1", KEEL_VERIFY_MIDEND="0", KEEL_BENCH_BUILD="0")
+        archive = self.root / "libunused.a"
+
+        # Some LLD versions report even unused archives. Model omission at
+        # the worker boundary, after the real linker has produced its output.
+        worker = self.root / "worker"
+        worker.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import subprocess
+import sys
+
+args = Path(sys.argv[-1]).read_bytes().split(b"\\0")
+subprocess.run([{str(COMPILER)!r}, *sys.argv[1:]], check=True, timeout=270)
+archive = {os.fsencode(archive)!r}
+for i, arg in enumerate(args):
+    if arg == b"-dependency_info":
+        report = Path(args[i + 1].decode())
+        report.write_bytes(report.read_bytes().replace(b"\\x10" + archive + b"\\0", b""))
+    elif arg.startswith(b"--dependency-file="):
+        report = Path(arg.split(b"=", 1)[1].decode())
+        report.write_bytes(report.read_bytes().replace(archive, b""))
+""")
+        worker.chmod(0o755)
+        self.env["KOVA_LLVM_BRIDGE_WORKER_EXE"] = str(worker)
+
+        def replace(value):
+            obj = self.root / "unused.o"
+            subprocess.run(["cc", "-x", "c", "-", "-c", "-o", obj],
+                           input=f"int unused(void) {{ return {value}; }}",
+                           text=True, check=True, capture_output=True, timeout=270)
+            replacement = self.root / "replacement.a"
+            subprocess.run(["ar", "rcs", replacement, obj], check=True,
+                           capture_output=True, timeout=270)
+            replacement.replace(archive)
+
+        def build(hit):
+            result = self.project_build(project, f"--link-lib={archive}")
+            timing = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual(bool(timing.get("noop_fastpath")), hit, result.stderr)
+            self.assertNotIn("closed link action hit", result.stderr)
+
+        replace(11)
+        build(False)
+        build(True)
+        record, = self.default_cache.glob("link-actions-v2/*/*")
+        files = json.loads(record.read_bytes().split(b"\n", 1)[1])["files"]
+        self.assertNotIn(str(archive), files)
+        before = archive.stat()
+        replace(22)
+        self.assertEqual(archive.stat().st_size, before.st_size)
+        os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+        build(False)
+        build(True)
+
     def test_running_image_survives_executable_path_swaps(self):
         # Run the swap after exec has selected the image, before the compiler
         # can inspect its own path. No timing window in the test process.
