@@ -203,7 +203,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
             (project / "native").mkdir()
             (project / "native/value.c").write_text("long long value(void) { return 11; }\n")
             source += ('extern "C" fn value() -> i64\n'
-                       'pub fn main() -> i64 { return unsafe { value() } }\n')
+                       '@io\npub fn main() -> i64 { return unsafe { value() } }\n')
         else:
             source += "pub fn main() -> i64 { return 0 }\n"
         (project / "src/main.kova").write_text(source)
@@ -248,6 +248,36 @@ class CompilerDigestReuseTests(unittest.TestCase):
                     self.assertIn("closed link action hit", result.stderr)
                     self.assertEqual(ref.read_bytes(), digest)
                     self.assertEqual(check.read_bytes(), expected)
+
+    def test_no_cache_bypasses_warm_native_and_compiler_caches(self):
+        project = self.project(native=True)
+        self.project_build(project, expected=11)
+        local = project / ".kova-cache"
+        obj, = (local / "native").glob("*.o")
+        # A persistent object hit would now return 99, even with unchanged source.
+        subprocess.run(["cc", "-x", "c", "-", "-c", "-o", obj],
+                       input="long long value(void) { return 99; }",
+                       text=True, check=True, capture_output=True, timeout=270)
+
+        def snapshot():
+            return {path: (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    for root in (local, self.default_cache)
+                    for path in root.rglob("*") for info in (path.stat(),)}
+
+        before = snapshot()
+        temporary = self.root / "tmp"
+        temporary.mkdir()
+        self.env.update(KEEL_NO_CACHE="1", KEEL_NOOP_FASTPATH="1", TMPDIR=str(temporary))
+        result = self.project_build(project, expected=11)
+        self.assertNotIn("[cache-trace]", result.stderr)
+        self.assertNotIn("hashing compiler executable", result.stderr)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(list(temporary.glob("keel-native-*")))
+        # A new object key must not be published either.
+        (project / "native/value.c").write_text("long long value(void) { return 22; }\n")
+        self.project_build(project, expected=22)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(list(temporary.glob("keel-native-*")))
 
     def test_noop_tracks_unused_archive(self):
         project = self.project()
