@@ -3,6 +3,7 @@
 package std.math
 
 import std.collections.{Vec}
+import std.mem.buffer.{buffer_alloc, buffer_copy, buffer_free}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
 
 const INLINE_LIMBS: i64 = 4
@@ -18,7 +19,8 @@ pub enum BigIntErr {
 // Assigning a value copies its handle. Use clone for independent ownership.
 pub struct BigUint {
     inline: [4]u32,
-    heap: Option[Vec[u32]],
+    heap: i64,
+    heap_capacity: i64,
     count: i64,
 }
 
@@ -38,8 +40,8 @@ fn bit_word(a: u32, b: u32, op: BitOperation) -> u32 {
     }
 }
 
-fn more_limbs(a: BigUint, b: BigUint) -> i64 {
-    return if a.count > b.count { a.count } else { b.count }
+fn more_limbs(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
 }
 
 impl BigUint {
@@ -50,7 +52,7 @@ impl BigUint {
 
     @no_alloc
     pub fn zero() -> BigUint {
-        return BigUint { inline: [0; 4], heap: None, count: 0 }
+        return BigUint { inline: [0; 4], heap: 0, heap_capacity: 0, count: 0 }
     }
 
     @no_alloc
@@ -61,57 +63,70 @@ impl BigUint {
         let low = builtin.truncate[u32](value)
         let high = builtin.truncate[u32](value >> 32)
         let count = if high != 0 { 2 } else { if low != 0 { 1 } else { 0 } }
-        return BigUint { inline: [low, high, 0, 0], heap: None, count: count }
+        return BigUint { inline: [low, high, 0, 0], heap: 0, heap_capacity: 0, count: count }
     }
 
     fn with_len(count: i64) -> BigUint {
         let mut value = BigUint.zero()
         value.count = count
         if count > INLINE_LIMBS {
-            let heap = Vec[u32].with_capacity(count)
+            let capacity = if count < INLINE_LIMBS * 2 { INLINE_LIMBS * 2 } else { count }
+            let heap = buffer_alloc(0, capacity * 4, 8)
+            assert_msg(heap != 0, "BigUint capacity allocation failed")
             let mut i = 0
             while i < count {
-                heap.push(0)
+                unsafe { ptr_store[u32](heap, i, 0) }
                 i += 1
             }
-            value.heap = Some(heap)
+            value.heap = heap
+            value.heap_capacity = capacity
         }
         return value
     }
 
     fn word(self, index: i64) -> u32 {
         if index >= self.count { return 0 }
-        if let Some(heap) = self.heap { return heap.index_get(index) }
+        if self.heap != 0 { return unsafe { ptr_load[u32](self.heap, index) } }
         return self.inline[index]
     }
 
     fn put(mut self, index: i64, word: u32) -> void {
-        if let Some(heap) = self.heap {
-            let _ = heap.set(index, word)
+        if self.heap != 0 {
+            unsafe { ptr_store[u32](self.heap, index, word) }
         } else {
             self.inline[index] = word
         }
     }
 
     fn append(mut self, word: u32) -> void {
-        if let Some(heap) = self.heap {
+        if self.heap != 0 {
             // A scratch value can retain slots above its logical length.
-            if self.count < heap.len() {
-                let _ = heap.set(self.count, word)
+            if self.count < self.heap_capacity {
+                unsafe { ptr_store[u32](self.heap, self.count, word) }
             } else {
-                heap.push(word)
+                let capacity = self.heap_capacity * 2
+                let heap = buffer_alloc(0, capacity * 4, 8)
+                assert_msg(heap != 0, "BigUint capacity allocation failed")
+                buffer_copy(heap, self.heap, self.count * 4)
+                buffer_free(self.heap, self.heap_capacity, 8)
+                self.heap = heap
+                self.heap_capacity = capacity
+                unsafe { ptr_store[u32](heap, self.count, word) }
             }
         } else if self.count < INLINE_LIMBS {
             self.inline[self.count] = word
         } else {
-            let heap = Vec[u32].with_capacity(INLINE_LIMBS * 2)
+            let capacity = INLINE_LIMBS * 2
+            let heap = buffer_alloc(0, capacity * 4, 8)
+            assert_msg(heap != 0, "BigUint capacity allocation failed")
             let mut i = 0
             while i < INLINE_LIMBS {
-                heap.push(self.inline[i])
+                unsafe { ptr_store[u32](heap, i, self.inline[i]) }
                 i += 1
             }
-            heap.push(word)
-            self.heap = Some(heap)
+            unsafe { ptr_store[u32](heap, INLINE_LIMBS, word) }
+            self.heap = heap
+            self.heap_capacity = capacity
         }
         self.count += 1
     }
@@ -125,21 +140,22 @@ impl BigUint {
     fn normalize(mut self) -> BigUint {
         self.trim()
         if self.count <= INLINE_LIMBS {
-            if let Some(heap) = self.heap {
+            if self.heap != 0 {
                 let mut i = 0
                 while i < self.count {
-                    self.inline[i] = heap.index_get(i)
+                    self.inline[i] = unsafe { ptr_load[u32](self.heap, i) }
                     i += 1
                 }
-                heap.release()
-                self.heap = None
+                buffer_free(self.heap, self.heap_capacity, 8)
+                self.heap = 0
+                self.heap_capacity = 0
             }
         }
         return self
     }
 
     pub fn release(self) -> void {
-        if let Some(heap) = self.heap { heap.release() }
+        if self.heap != 0 { buffer_free(self.heap, self.heap_capacity, 8) }
     }
 
     pub fn clone(self) -> BigUint {
@@ -186,7 +202,7 @@ impl BigUint {
     pub fn eq(self, other: BigUint) -> bool { return self.cmp(other) == 0 }
 
     pub fn add(self, other: BigUint) -> BigUint {
-        let count = more_limbs(self, other)
+        let count = more_limbs(self.count, other.count)
         let mut result = BigUint.with_len(count)
         let mut carry: u64 = 0
         let mut i = 0
@@ -365,11 +381,11 @@ impl BigUint {
     }
 
     pub fn bit_or(self, other: BigUint) -> BigUint {
-        return self.bitwise(other, BitOperation.Or, more_limbs(self, other))
+        return self.bitwise(other, BitOperation.Or, more_limbs(self.count, other.count))
     }
 
     pub fn bit_xor(self, other: BigUint) -> BigUint {
-        return self.bitwise(other, BitOperation.Xor, more_limbs(self, other))
+        return self.bitwise(other, BitOperation.Xor, more_limbs(self.count, other.count))
     }
 
     // Invert the low width bits and truncate any higher bits.
@@ -408,8 +424,8 @@ impl BigUint {
     fn format_radix(self, radix: u64, negative: bool) -> String {
         if self.is_zero() { return "0" }
         let mut remaining = self.clone()
-        let digits = Vec[u8].with_capacity(self.bit_len() / (if radix == 16 { 4 } else { 3 }) + 1)
-        defer { digits.release() }
+        let mut digits = Vec[u8].with_capacity(self.bit_len() / (if radix == 16 { 4 } else { 3 }) + 1)
+        defer { digits.destroy() }
         while !remaining.is_zero() {
             let digit = remaining.div_small(radix)
             digits.push(builtin.truncate[u8](if digit < 10 { 48 + digit } else { 87 + digit }))
@@ -613,7 +629,7 @@ impl BigInt {
         let mut a_carry: u64 = builtin.to[u64](a_mask & 1)
         let mut b_carry: u64 = builtin.to[u64](b_mask & 1)
         let mut out_carry: u64 = builtin.to[u64](out_mask & 1)
-        let count = more_limbs(self.magnitude, other.magnitude)
+        let count = more_limbs(self.magnitude.count, other.magnitude.count)
         let mut result = BigUint.with_len(count)
         let mut i = 0
         while i < count {
