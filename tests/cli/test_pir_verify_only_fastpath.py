@@ -38,6 +38,8 @@ import stage1.pir.lkp_to_pir.{
     PirBuildMode, PirVerification, lkp_pir_build_source, lkp_pir_build_source_with_mode,
 }
 import stage1.pir.pir_model.{PirError, pir_digest_eq, pir_empty_digest}
+import stage1.pir.pir_printer.{pir_print}
+import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract}
 import std.collections.{HashSet, Vec}
 import std.fs.{OsFs}
@@ -61,6 +63,14 @@ fn main() -> i64 {
         for pod in pods {
             if pod.effect_mask != PIR_EFFECT_ALLOC { return Ok(4) }
             if !pir_digest_eq(pod.body_blake3, pir_empty_digest()) { return Ok(5) }
+        }
+        match pir_print(verified) {
+            Err(PirError.UnverifiedModule) => {},
+            _ => { return Ok(18) },
+        }
+        if let Ok(projected) = lkp_from_pir(bodies.declarations(), verified) {
+            lkp_from_pir_destroy(projected)
+            return Ok(19)
         }
         match kpir_encode(verified) {
             Err(PirError.UnverifiedModule) => {},
