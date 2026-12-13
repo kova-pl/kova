@@ -38,6 +38,16 @@ fn f(arg: [u8; 4]) -> [u8; 8] {
                     'enum Payload[T, U] { Data([u8; 4]) }'):
             self.assertEqual(migrate(src)[0], src.replace('[u8; 4]', '[4]u8'))
 
+    def test_qualified_array_signatures(self):
+        for name, elem in (('Reader.read', 'u8'), ('Reader.read[T]', 'T'), ('Foo.Bar.baz[T]', 'u8')):
+            with self.subTest(name=name):
+                src = f'fn {name}(data: [{elem}; 4]) {{}}'
+                expected = f'fn {name}(data: [4]{elem}) {{}}'
+                self.assertEqual(migrate(src)[0], expected)
+                self.assertEqual(migrate(expected)[0], expected)
+        call = 'Reader.read(data: [value; 4])'
+        self.assertEqual(migrate(call)[0], call)
+
     def test_array_declaration_segments(self):
         src = ('let item = Thing { a: if let Some(x) = y { x } else { 0 }, b: [0; 4], '
                'c: { let z = 2; z }, d: ([value; 4], 1) }')

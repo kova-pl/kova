@@ -90,6 +90,10 @@ def declaration_keyword(tokens, opening, match):
     if k >= 0 and tokens[k].text == ']':
         k = match[k] - 1
     if k > 0 and tokens[k].kind == 'ident':
+        while k >= 2 and tokens[k-1].text == '.' and tokens[k-2].kind == 'ident':
+            k -= 2
+        if k == 0:
+            return None
         return tokens[k-1].text
     return None
 
