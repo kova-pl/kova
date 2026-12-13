@@ -376,6 +376,27 @@ fn dispose[T](move value: T, id: i64) { assert(false) }
 fn main() { let b = make() }
 """, "42\n")
 
+    def test_generic_private_methods_metadata(self):
+        self.metadata_client("""
+pub struct Handle { id: i64 }
+fn log_id(id: i64) { println(f"{id}") }
+impl Handle { fn release(self) { log_id(self.id) } }
+@unique
+pub struct Box[T] { value: T, handle: Handle }
+impl[T] Box[T] {
+    fn release_inner(self) { self.handle.release() }
+}
+impl[T] Drop for Box[T] { fn drop(move self) { self.release_inner() } }
+pub fn make() -> Box[i64] { return Box[i64] { value: 7, handle: Handle { id: 42 } } }
+""", """import provider.{make}
+fn log_id(id: i64) { assert(false) }
+fn main() { let x = make() }
+""", "42\n")
+        self.reject("""package client
+import provider.{make}
+fn main() { let x = make(); x.release_inner() }
+""", "E0201", "release_inner")
+
     def test_inferred_metadata_guarantees(self):
         provider = """
 @unique
