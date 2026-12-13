@@ -4,25 +4,16 @@
 @experimental(reason: "Test and simulation interfaces may change")
 package std.testing.snapshot
 
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.fs.{path_dirname, path_join}
-import std.internal.rt.{
-    keel_buf_as_str,
-    keel_buf_free,
-    keel_buf_new,
-    keel_buf_push_byte,
-    keel_buf_push_str,
-}
 import std.json.{JsonBuilder, json_pretty}
 import std.process.{env_get}
-import std.text.{byte_at, byte_slice, ends_with, lines, split_vec, starts_with}
+import std.text.{byte_at, byte_slice, ends_with, split_vec, starts_with}
 
 import diff.{unified_diff}
 import lock.{open_snapshot_lock, release_snapshot_lock}
-
-@no_suspend
-extern "C" fn keel_buf_take_text_value(buffer: i64) -> i64
 
 // Share the runtime OsFs capability between snapshot I/O and sidecar locking.
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -188,28 +179,37 @@ pub struct SnapshotOptions {
 }
 
 impl SnapshotOptions {
-    pub fn with_suite(move self, suite: String) -> SnapshotOptions {
-        let mut result = move self
+    // Builders borrow the receiver, including when its destruction is deferred.
+    // Each result owns its rules. Chain scalar settings before attaching rules
+    // to avoid copying populated vectors and having to destroy intermediates.
+    fn copy_options(self) -> SnapshotOptions {
+        return self.with_redactions(JsonRedactions {
+            rules: self.redactions.rules.clone(),
+            unordered_paths: self.redactions.unordered_paths.clone(),
+        })
+    }
+
+    pub fn with_suite(self, suite: String) -> SnapshotOptions {
+        let mut result = self.copy_options()
         result.suite = suite
         return result
     }
 
-    pub fn with_sort_lines(move self, enabled: bool) -> SnapshotOptions {
-        let mut result = move self
+    pub fn with_sort_lines(self, enabled: bool) -> SnapshotOptions {
+        let mut result = self.copy_options()
         result.sort_lines = enabled
         return result
     }
 
-    pub fn with_context_lines(move self, count: i64) -> SnapshotOptions {
-        let mut result = move self
+    pub fn with_context_lines(self, count: i64) -> SnapshotOptions {
+        let mut result = self.copy_options()
         result.context_lines = count
         return result
     }
 
-    // Takes ownership of the supplied rules and releases the previous rules.
-    pub fn with_redactions(move self, move redactions: JsonRedactions) -> SnapshotOptions {
+    // Takes ownership of the supplied rules. The receiver keeps its own rules.
+    pub fn with_redactions(self, move redactions: JsonRedactions) -> SnapshotOptions {
         let settings = self.settings()
-        self.destroy()
         return SnapshotOptions {
             directory: settings.directory,
             suite: settings.suite,
@@ -220,8 +220,8 @@ impl SnapshotOptions {
         }
     }
 
-    pub fn with_environment_update(move self, enabled: bool) -> SnapshotOptions {
-        let mut result = move self
+    pub fn with_environment_update(self, enabled: bool) -> SnapshotOptions {
+        let mut result = self.copy_options()
         result.respect_environment = enabled
         return result
     }
@@ -340,58 +340,42 @@ fn snapshot_path(directory: String, name: String, suffix: String) -> String {
     return path_join(directory, leaf)
 }
 
-fn byte_buffer_text(buffer: i64) -> String {
-    return unsafe { keel_buf_as_str(buffer) } + ""
-}
-
-fn json_quote_text(value: String) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    unsafe { keel_buf_push_byte(buffer, 34) }
+fn json_quote_text(value: String) -> Result[String, BytesErr] {
+    let mut buffer = Bytes.try_with_capacity(value.len() + 2)?
+    defer buffer.destroy()
+    buffer.push_byte(34)?
     let mut index = 0
     let length = value.len()
     while index < length {
         let ch = builtin.to[i64](value[index])
         if ch == 34 || ch == 92 {
-            unsafe {
-                keel_buf_push_byte(buffer, 92)
-                keel_buf_push_byte(buffer, ch)
-            }
+            buffer.push_byte(92)?
+            buffer.push_byte(builtin.truncate[u8](ch))?
         } else if ch == 8 {
-            unsafe { keel_buf_push_str(buffer, "\\b") }
+            buffer.append_str("\\b")?
         } else if ch == 9 {
-            unsafe { keel_buf_push_str(buffer, "\\t") }
+            buffer.append_str("\\t")?
         } else if ch == 10 {
-            unsafe { keel_buf_push_str(buffer, "\\n") }
+            buffer.append_str("\\n")?
         } else if ch == 12 {
-            unsafe { keel_buf_push_str(buffer, "\\f") }
+            buffer.append_str("\\f")?
         } else if ch == 13 {
-            unsafe { keel_buf_push_str(buffer, "\\r") }
+            buffer.append_str("\\r")?
         } else if ch < 32 {
             let high = ch >> 4
             let low = ch & 15
             let high_char = if high < 10 { high + 48 } else { high + 87 }
             let low_char = if low < 10 { low + 48 } else { low + 87 }
-            unsafe {
-                keel_buf_push_str(buffer, "\\u00")
-                keel_buf_push_byte(buffer, high_char)
-                keel_buf_push_byte(buffer, low_char)
-            }
+            buffer.append_str("\\u00")?
+            buffer.push_byte(builtin.truncate[u8](high_char))?
+            buffer.push_byte(builtin.truncate[u8](low_char))?
         } else {
-            unsafe { keel_buf_push_byte(buffer, ch) }
+            buffer.push_byte(builtin.truncate[u8](ch))?
         }
         index += 1
     }
-    unsafe { keel_buf_push_byte(buffer, 34) }
-    return byte_buffer_text(buffer)
-}
-
-fn snapshot_header_sorted(name: String, suite: String, kind: String, sort_lines: bool) -> String {
-    return "# " + SNAPSHOT_FORMAT + "\n" +
-    "name: " + json_quote_text(name) + "\n" +
-    "suite: " + json_quote_text(suite) + "\n" +
-    "kind: " + json_quote_text(kind) + "\n" +
-    "sort_lines: " + (if sort_lines { "true" } else { "false" }) + "\n\n"
+    buffer.push_byte(34)?
+    return buffer.to_str()
 }
 
 fn text_less(left: String, right: String) -> bool {
@@ -408,26 +392,6 @@ fn text_less(left: String, right: String) -> bool {
     return left_length < right_length
 }
 
-fn normalize_newlines(actual: String) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let length = actual.len()
-    let mut index = 0
-    while index < length {
-        let ch = builtin.to[i64](actual[index])
-        if ch == 13 {
-            unsafe { keel_buf_push_byte(buffer, 10) }
-            if index + 1 < length && actual[index + 1] == 10 {
-                index += 1
-            }
-        } else {
-            unsafe { keel_buf_push_byte(buffer, ch) }
-        }
-        index += 1
-    }
-    return byte_buffer_text(buffer)
-}
-
 fn trim_trailing_newlines(value: String) -> String {
     let length = value.len()
     let mut end = length
@@ -438,30 +402,36 @@ fn trim_trailing_newlines(value: String) -> String {
     return byte_slice(value, 0, end)
 }
 
-fn normalize_text(actual: String, sort_lines: bool) -> String {
-    let converted = normalize_newlines(actual)
-    let mut rows = lines(converted)
+fn normalize_text(actual: String, sort_lines: bool) -> Result[String, BytesErr] {
+    let mut rows = Vec[String].new()
     defer rows.destroy()
-    if sort_lines {
-        rows.sort_by(text_less)
+    // Split CR, LF and CRLF directly. A final separator terminates the last row.
+    let mut start = 0
+    while start < actual.len() {
+        let mut end = start
+        while end < actual.len() && actual[end] != 10 && actual[end] != 13 {
+            end += 1
+        }
+        rows.try_push(byte_slice(actual, start, end)) catch { return Err(BytesErr.OutOfMemory) }
+        start = end + 1
+        if start < actual.len() && actual[end] == 13 && actual[start] == 10 {
+            start += 1
+        }
     }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index = 0
-    while index < rows.len() {
-        if index > 0 { unsafe { keel_buf_push_byte(buffer, 10) } }
-        unsafe { keel_buf_push_str(buffer, rows.index_get(index)) }
-        index += 1
+    if sort_lines { rows.sort_by(text_less) }
+    let mut count = rows.len()
+    while count > 0 && rows.index_get(count - 1) == "" { count -= 1 }
+    let mut buffer = Bytes.try_with_capacity(actual.len())?
+    defer buffer.destroy()
+    for index in 0..count {
+        buffer.append_str(rows.index_get(index))?
+        buffer.push_byte(10)?
     }
-    let mut body = byte_buffer_text(buffer)
-    body = trim_trailing_newlines(body)
-    if body != "" {
-        body = body + "\n"
-    }
-    return body
+    return buffer.to_str()
 }
 
 struct JsonError {
+    kind: SnapshotErrorKind,
     offset: i64,
     reason: String,
 }
@@ -492,7 +462,11 @@ struct JsonParseResult {
 }
 
 fn snapshot_json_error(offset: i64, reason: String) -> JsonError {
-    return JsonError { offset: offset, reason: reason }
+    return JsonError { kind: SnapshotErrorKind.InvalidJson, offset: offset, reason: reason }
+}
+
+fn json_allocation_error(offset: i64, reason: String) -> JsonError {
+    return JsonError { kind: SnapshotErrorKind.Io, offset: offset, reason: reason }
 }
 
 fn json_skip_space(source: String, start: i64) -> i64 {
@@ -524,30 +498,48 @@ fn snapshot_json_hex_quad(source: String, start: i64) -> i64 {
     return value
 }
 
-fn push_utf8(buffer: i64, code: i64) -> void {
-    unsafe {
-        if code < 128 {
-            keel_buf_push_byte(buffer, code)
-        } else if code < 2048 {
-            keel_buf_push_byte(buffer, 192 | (code >> 6))
-            keel_buf_push_byte(buffer, 128 | (code & 63))
-        } else if code < 65536 {
-            keel_buf_push_byte(buffer, 224 | (code >> 12))
-            keel_buf_push_byte(buffer, 128 | ((code >> 6) & 63))
-            keel_buf_push_byte(buffer, 128 | (code & 63))
-        } else {
-            keel_buf_push_byte(buffer, 240 | (code >> 18))
-            keel_buf_push_byte(buffer, 128 | ((code >> 12) & 63))
-            keel_buf_push_byte(buffer, 128 | ((code >> 6) & 63))
-            keel_buf_push_byte(buffer, 128 | (code & 63))
-        }
+fn push_utf8(mut buffer: Bytes, code: i64) -> Result[void, BytesErr] {
+    if code < 128 {
+        buffer.push_byte(builtin.truncate[u8](code))?
+    } else if code < 2048 {
+        buffer.push_byte(builtin.truncate[u8](192 | (code >> 6)))?
+        buffer.push_byte(builtin.truncate[u8](128 | (code & 63)))?
+    } else if code < 65536 {
+        buffer.push_byte(builtin.truncate[u8](224 | (code >> 12)))?
+        buffer.push_byte(builtin.truncate[u8](128 | ((code >> 6) & 63)))?
+        buffer.push_byte(builtin.truncate[u8](128 | (code & 63)))?
+    } else {
+        buffer.push_byte(builtin.truncate[u8](240 | (code >> 18)))?
+        buffer.push_byte(builtin.truncate[u8](128 | ((code >> 12) & 63)))?
+        buffer.push_byte(builtin.truncate[u8](128 | ((code >> 6) & 63)))?
+        buffer.push_byte(builtin.truncate[u8](128 | (code & 63)))?
     }
+    return Ok(void)
+}
+
+// Bytes.to_str rejects NUL. JSON escapes can encode it, so copy the validated
+// UTF-8 by length using the same checked string ABI as the Bytes runtime.
+@repr(.c)
+struct JsonTextSnapshot {
+    words: [3]u64,
+    status: i64,
+}
+
+extern "C" fn keel_str_copy_snapshot(data: *const u8, size: usize, oom: i64) -> JsonTextSnapshot
+
+fn decoded_json_text(mut buffer: Bytes, pos: i64) -> Result[String, JsonError] {
+    let bytes = buffer.as_slice()
+    if bytes.len() == 0 { return Ok("") }
+    let copy = unsafe { keel_str_copy_snapshot(bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()), 1) }
+    if copy.status != 0 { return Err(json_allocation_error(pos, "out of memory decoding string")) }
+    let words = copy.words[0..3]
+    let address = unsafe { builtin.addr(words.as_ptr()) }
+    return Ok(unsafe { *ptr.from_addr[*const String](address) })
 }
 
 fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseResult, JsonError] {
-    let buffer = unsafe { keel_buf_new() }
-    if buffer == 0 { return Err(snapshot_json_error(start, "out of memory decoding string")) }
-    defer { unsafe { keel_buf_free(buffer) } }
+    let mut buffer = Bytes.new()
+    defer buffer.destroy()
     let mut pos = start + 1
     while pos < source.len() {
         let ch = byte_at(source, pos)
@@ -555,7 +547,7 @@ fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseRes
             return Ok(JsonParseResult {
                 node: SnapshotJsonNode {
                     kind: SnapshotJsonKind.String,
-                    scalar: unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) },
+                    scalar: decoded_json_text(mut buffer, pos)?,
                     children: Vec[JsonEntry].new(),
                 },
                 next: pos + 1,
@@ -564,55 +556,50 @@ fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseRes
         if ch < 32 {
             return Err(snapshot_json_error(pos, "control character in string"))
         }
-        if ch != 92 {
-            unsafe { keel_buf_push_byte(buffer, ch) }
-            pos += 1
-            continue
-        }
+        let mut decoded = ch
         pos += 1
-        if pos >= source.len() { return Err(snapshot_json_error(pos, "unterminated escape")) }
-        let escaped = byte_at(source, pos)
-        if escaped == 34 || escaped == 47 || escaped == 92 {
-            unsafe { keel_buf_push_byte(buffer, escaped) }
-            pos += 1
-        } else if escaped == 98 {
-            unsafe { keel_buf_push_byte(buffer, 8) }
-            pos += 1
-        } else if escaped == 102 {
-            unsafe { keel_buf_push_byte(buffer, 12) }
-            pos += 1
-        } else if escaped == 110 {
-            unsafe { keel_buf_push_byte(buffer, 10) }
-            pos += 1
-        } else if escaped == 114 {
-            unsafe { keel_buf_push_byte(buffer, 13) }
-            pos += 1
-        } else if escaped == 116 {
-            unsafe { keel_buf_push_byte(buffer, 9) }
-            pos += 1
-        } else if escaped == 117 {
-            if pos + 5 > source.len() { return Err(snapshot_json_error(pos, "short unicode escape")) }
-            let code = snapshot_json_hex_quad(source, pos + 1)
-            if code < 0 { return Err(snapshot_json_error(pos, "invalid unicode escape")) }
-            pos += 5
-            if code >= 55296 && code <= 56319 {
-                if pos + 6 > source.len() || byte_at(source, pos) != 92 ||
-                byte_at(source, pos + 1) != 117 {
-                    return Err(snapshot_json_error(pos, "missing low surrogate"))
+        if ch == 92 {
+            if pos >= source.len() { return Err(snapshot_json_error(pos, "unterminated escape")) }
+            let escaped = byte_at(source, pos)
+            if escaped == 117 {
+                if pos + 5 > source.len() { return Err(snapshot_json_error(pos, "short unicode escape")) }
+                let mut code = snapshot_json_hex_quad(source, pos + 1)
+                if code < 0 { return Err(snapshot_json_error(pos, "invalid unicode escape")) }
+                pos += 5
+                if code >= 55296 && code <= 56319 {
+                    if pos + 6 > source.len() || byte_at(source, pos) != 92 ||
+                    byte_at(source, pos + 1) != 117 {
+                        return Err(snapshot_json_error(pos, "missing low surrogate"))
+                    }
+                    let low = snapshot_json_hex_quad(source, pos + 2)
+                    if low < 56320 || low > 57343 {
+                        return Err(snapshot_json_error(pos, "invalid low surrogate"))
+                    }
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                    pos += 6
+                } else if code >= 56320 && code <= 57343 {
+                    return Err(snapshot_json_error(pos, "unexpected low surrogate"))
                 }
-                let low = snapshot_json_hex_quad(source, pos + 2)
-                if low < 56320 || low > 57343 {
-                    return Err(snapshot_json_error(pos, "invalid low surrogate"))
+                push_utf8(mut buffer, code) catch {
+                    return Err(json_allocation_error(pos, "out of memory decoding string"))
                 }
-                push_utf8(buffer, 65536 + (code - 55296) * 1024 + low - 56320)
-                pos += 6
-            } else if code >= 56320 && code <= 57343 {
-                return Err(snapshot_json_error(pos, "unexpected low surrogate"))
-            } else {
-                push_utf8(buffer, code)
+                continue
             }
-        } else {
-            return Err(snapshot_json_error(pos, "invalid escape"))
+            decoded = match escaped {
+                34 => 34,
+                47 => 47,
+                92 => 92,
+                98 => 8,
+                102 => 12,
+                110 => 10,
+                114 => 13,
+                116 => 9,
+                _ => { return Err(snapshot_json_error(pos, "invalid escape")) },
+            }
+            pos += 1
+        }
+        buffer.push_byte(builtin.truncate[u8](decoded)) catch {
+            return Err(json_allocation_error(pos, "out of memory decoding string"))
         }
     }
     return Err(snapshot_json_error(pos, "unterminated string"))
@@ -763,7 +750,11 @@ fn snapshot_json_parse_value(
             let key_text = key.node.scalar
             key.node.children.destroy()
             cursor = json_skip_space(source, value.next)
-            children.push(JsonEntry { key: key_text, value: move value.node })
+            children.try_push(JsonEntry { key: key_text, value: move value.node }) catch rejected {
+                json_node_destroy(move rejected.value.value)
+                destroy_json_entries(move children)
+                return Err(json_allocation_error(cursor, "out of memory storing JSON child"))
+            }
             if cursor < source.len() && byte_at(source, cursor) == 125 {
                 return Ok(JsonParseResult {
                     node: SnapshotJsonNode {
@@ -800,7 +791,11 @@ fn snapshot_json_parse_value(
                 return Err(error)
             }
             cursor = json_skip_space(source, value.next)
-            children.push(JsonEntry { key: "", value: move value.node })
+            children.try_push(JsonEntry { key: "", value: move value.node }) catch rejected {
+                json_node_destroy(move rejected.value.value)
+                destroy_json_entries(move children)
+                return Err(json_allocation_error(cursor, "out of memory storing JSON child"))
+            }
             if cursor < source.len() && byte_at(source, cursor) == 93 {
                 return Ok(JsonParseResult {
                     node: SnapshotJsonNode {
@@ -826,7 +821,7 @@ fn snapshot_json_parse_value(
 }
 
 fn parse_json_document(source: String) -> Result[SnapshotJsonNode, JsonError] {
-    let parsed = try snapshot_json_parse_value(source, 0, 0)
+    let parsed = snapshot_json_parse_value(source, 0, 0)?
     let end = json_skip_space(source, parsed.next)
     if end != source.len() {
         json_node_destroy(move parsed.node)
@@ -1008,7 +1003,7 @@ fn json_replacement(mut node: SnapshotJsonNode, action: JsonRedactionAction) -> 
     }
 }
 
-fn json_path_for_key(parent: String, key: String) -> String {
+fn json_path_for_key(parent: String, key: String) -> Result[String, BytesErr] {
     let mut identifier = key.len() > 0
     let mut index = 0
     while index < key.len() {
@@ -1020,8 +1015,8 @@ fn json_path_for_key(parent: String, key: String) -> String {
         }
         index += 1
     }
-    if identifier { return parent + "." + key }
-    return parent + "[" + json_quote_text(key) + "]"
+    if identifier { return Ok(parent + "." + key) }
+    return Ok(parent + "[" + json_quote_text(key)? + "]")
 }
 
 fn json_path_for_index(parent: String, index: i64) -> String {
@@ -1060,15 +1055,15 @@ impl SnapshotJsonNode {
         key: Option[String],
         rules: []JsonRedactionRule,
         unordered: []String,
-    ) -> void {
+    ) -> Result[void, BytesErr] {
         if let Some(action) = json_rule_matches(rules, JsonRedactionTarget.Path, path) {
             json_replacement(mut self, action)
-            return
+            return Ok(void)
         }
         if let Some(field) = key {
             if let Some(action) = json_rule_matches(rules, JsonRedactionTarget.Field, field) {
                 json_replacement(mut self, action)
-                return
+                return Ok(void)
             }
         }
         if self.kind == SnapshotJsonKind.String {
@@ -1077,23 +1072,24 @@ impl SnapshotJsonNode {
             } else if is_rfc3339_text(self.scalar) {
                 self.scalar = "[timestamp]"
             }
-            return
+            return Ok(void)
         }
         let object = self.kind == SnapshotJsonKind.Object
-        if !object && self.kind != SnapshotJsonKind.Array { return }
+        if !object && self.kind != SnapshotJsonKind.Array { return Ok(void) }
         for index in 0..self.children.len() {
             let mut entries = self.children.as_mut_slice()
             if object {
                 let field = entries[index].key
-                entries[index].value.redact(json_path_for_key(path, field), Some(field), rules, unordered)
+                entries[index].value.redact(json_path_for_key(path, field)?, Some(field), rules, unordered)?
             } else {
-                entries[index].value.redact(json_path_for_index(path, index), None, rules, unordered)
+                entries[index].value.redact(json_path_for_index(path, index), None, rules, unordered)?
             }
         }
         // Match paths against original indices, then sort fully redacted children.
         if object || path_matches(path, unordered) {
             sort_json_entries(mut self.children)
         }
+        return Ok(void)
     }
 
     fn emit(mut self, mut builder: JsonBuilder, key: Option[String]) -> void {
@@ -1195,21 +1191,36 @@ fn sort_json_entries(mut entries: Vec[JsonEntry]) -> void {
 }
 
 pub fn canonicalize_json(actual: String, mut redactions: JsonRedactions) -> Result[String, String] {
-    return canonicalize_with_rules(actual, redactions.rules.as_slice(), redactions.unordered_paths.as_slice())
+    let text = canonicalize_with_rules("", actual, redactions.rules.as_slice(), redactions.unordered_paths.as_slice()) catch error {
+        return Err(error.message)
+    }
+    return Ok(text)
 }
 
-fn canonicalize_with_rules(actual: String, rules: []JsonRedactionRule, unordered: []String) -> Result[String, String] {
+fn canonicalize_with_rules(
+    name: String,
+    actual: String,
+    rules: []JsonRedactionRule,
+    unordered: []String,
+) -> Result[String, SnapshotFailure] {
     let mut root = parse_json_document(actual) catch error {
-        return Err("invalid JSON at byte " + fmt_i64(error.offset) + ": " + error.reason)
+        if error.kind == SnapshotErrorKind.Io {
+            return Err(failure(error.kind, name, "", "", error.reason))
+        }
+        let message = "invalid JSON at byte " + fmt_i64(error.offset) + ": " + error.reason
+        return Err(failure(error.kind, name, "", "", message))
     }
-    root.redact("$", None, rules, unordered)
+    root.redact("$", None, rules, unordered) catch {
+        json_node_destroy(move root)
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not allocate JSON redaction path"))
+    }
     let mut builder = JsonBuilder.new()
     root.emit(mut builder, None)
     let compact = builder.finish()
     builder.close()
     json_node_destroy(move root)
     let pretty = json_pretty(compact, 2) catch {
-        return Err("could not render canonical JSON")
+        return Err(failure(SnapshotErrorKind.InvalidJson, name, "", "", "could not render canonical JSON"))
     }
     return Ok(trim_trailing_newlines(pretty) + "\n")
 }
@@ -1220,8 +1231,18 @@ fn build_snapshot_text(
     kind: String,
     sort_lines: bool,
     body: String,
-) -> String {
-    return snapshot_header_sorted(name, suite, kind, sort_lines) + body
+) -> Result[String, BytesErr] {
+    let mut buffer = Bytes.try_with_capacity(body.len())?
+    defer buffer.destroy()
+    buffer.append_str("# " + SNAPSHOT_FORMAT + "\nname: ")?
+    buffer.append_str(json_quote_text(name)?)?
+    buffer.append_str("\nsuite: ")?
+    buffer.append_str(json_quote_text(suite)?)?
+    buffer.append_str("\nkind: ")?
+    buffer.append_str(json_quote_text(kind)?)?
+    buffer.append_str(if sort_lines { "\nsort_lines: true\n\n" } else { "\nsort_lines: false\n\n" })?
+    buffer.append_str(body)?
+    return buffer.to_str()
 }
 
 fn read_baseline(fs: i64, path: String) -> Result[Option[String], SnapshotFailure] {
@@ -1318,19 +1339,15 @@ fn run_snapshot(
     }
 
     let body = if kind == "json" {
-        canonicalize_with_rules(actual, rules, unordered) catch message {
-            return Err(failure(
-                SnapshotErrorKind.InvalidJson,
-                name,
-                "",
-                "",
-                message,
-            ))
-        }
+        canonicalize_with_rules(name, actual, rules, unordered)?
     } else {
-        normalize_text(actual, options.sort_lines)
+        normalize_text(actual, options.sort_lines) catch {
+            return Err(failure(SnapshotErrorKind.Io, name, "", "", "cannot allocate normalized snapshot text"))
+        }
     }
-    let content = build_snapshot_text(name, options.suite, kind, options.sort_lines, body)
+    let content = build_snapshot_text(name, options.suite, kind, options.sort_lines, body) catch {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "cannot allocate rendered snapshot"))
+    }
     let baseline_path = snapshot_path(options.directory, name, "")
     let candidate_path = snapshot_path(options.directory, name, ".new")
     let update = options.respect_environment && update_from_environment()
@@ -1378,7 +1395,7 @@ fn run_snapshot(
         diff: "",
     }
     // A match with no candidate file needs no cleanup or lock file.
-    if unsafe { keel_fs_os_is_file(fs, candidate_path) } == 0 && try read_baseline(fs, baseline_path) == Some(content) {
+    if unsafe { keel_fs_os_is_file(fs, candidate_path) } == 0 && read_baseline(fs, baseline_path)? == Some(content) {
         return Ok(matched)
     }
 
@@ -1393,10 +1410,10 @@ fn run_snapshot(
     }
     defer release_snapshot_lock(lock)
 
-    let existing = try read_baseline(fs, baseline_path)
+    let existing = read_baseline(fs, baseline_path)?
     if existing == None {
         if update {
-            try write_snapshot(fs, baseline_path, content)
+            write_snapshot(fs, baseline_path, content)?
             remove_if_present(fs, candidate_path)
             return Ok(SnapshotOutcome {
                 action: SnapshotAction.Created,
@@ -1405,7 +1422,7 @@ fn run_snapshot(
                 diff: "",
             })
         }
-        try write_snapshot(fs, candidate_path, content)
+        write_snapshot(fs, candidate_path, content)?
         let diff_text = unified_diff(
             "",
             content,
@@ -1441,7 +1458,7 @@ fn run_snapshot(
         options.context_lines,
     )
     if update {
-        try write_snapshot(fs, baseline_path, content)
+        write_snapshot(fs, baseline_path, content)?
         remove_if_present(fs, candidate_path)
         return Ok(SnapshotOutcome {
             action: SnapshotAction.Updated,
@@ -1451,7 +1468,7 @@ fn run_snapshot(
         })
     }
 
-    try write_snapshot(fs, candidate_path, content)
+    write_snapshot(fs, candidate_path, content)?
     return Err(failure(
         SnapshotErrorKind.Mismatch,
         baseline_path,

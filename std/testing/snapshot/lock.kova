@@ -5,6 +5,18 @@ import std.text.{byte_at, byte_slice}
 
 extern "C" fn keel_cap_require(bit: u64) -> bool
 
+extern "C" fn keel_osfs_acquire_handle(id: i64) -> i64
+extern "C" fn keel_osfs_release_handle(handle: i64) -> void
+
+// Filesystem IDs are registry keys. Pin the native root until the sidecar
+// has its own file descriptor or handle.
+fn open_snapshot_lock(id: i64, path: String) -> i64 {
+    let fs = unsafe { keel_osfs_acquire_handle(id) }
+    if fs == 0 { return 0 }
+    defer { unsafe { keel_osfs_release_handle(fs) } }
+    return open_native_lock(fs, path)
+}
+
 // The runtime's keel_osfs_t holds a pointer to keel_osfs_root, whose first
 // member is the native directory handle. Borrow it while the OsFs is alive.
 fn snapshot_lock_root(fs: i64) -> i64 {
@@ -64,7 +76,7 @@ fn close_flock(lock: i64) -> void {
 extern "C" fn __openat(dirfd: i32, path: String, flags: i32, mode: i32) -> i32
 
 @cfg(target_os: "macos")
-fn open_snapshot_lock(fs: i64, path: String) -> i64 {
+fn open_native_lock(fs: i64, path: String) -> i64 {
     if !unsafe { keel_cap_require(2) } { return 0 } // KEEL_CAP_FS_WRITE
     let root = unsafe { ptr_load[i32](snapshot_lock_root(fs), 0) }
     // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY.
@@ -122,7 +134,7 @@ fn linux_lock_walk(root: i32, path: String, flags: i32) -> i32 {
 }
 
 @cfg(target_os: "linux")
-fn open_snapshot_lock(fs: i64, path: String) -> i64 {
+fn open_native_lock(fs: i64, path: String) -> i64 {
     if !unsafe { keel_cap_require(2) } { return 0 } // KEEL_CAP_FS_WRITE
     let root = unsafe { ptr_load[i32](snapshot_lock_root(fs), 0) }
     let flags: i32 = 0x2 | 0x40 | 0x800 | 0x80000 // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC
@@ -151,6 +163,9 @@ extern "C" fn LockFileEx(handle: i64, flags: u32, reserved: u32, low: u32, high:
 extern "C" fn CloseHandle(handle: i64) -> i32
 extern "C" fn GetFileInformationByHandleEx(handle: i64, kind: i32, info: i64, size: u32) -> i32
 extern "C" fn GetFileType(handle: i64) -> u32
+
+extern "C" fn GetModuleHandleA(name: String) -> i64
+extern "C" fn GetProcAddress(module: i64, name: String) -> i64
 
 type SnapshotNtCreate = fn(i64, u32, i64, i64, i64, u32, u32, u32, u32, i64, u32) -> i32
 
@@ -181,20 +196,24 @@ struct SnapshotLockOverlapped {
 }
 
 @cfg(target_os: "windows")
-fn open_snapshot_lock(fs: i64, path: String) -> i64 {
+fn open_native_lock(fs: i64, path: String) -> i64 {
     if !unsafe { keel_cap_require(2) } { return 0 } // KEEL_CAP_FS_WRITE
     if path.len() > 32767 { return 0 }
     let root = snapshot_lock_root(fs)
     let directory = unsafe { ptr_load[i64](root, 0) }
-    // The Windows keel_osfs_root stores its NtCreateFile pointer after the
-    // directory handle, canonical path pointer, and canonical path length.
-    let create = unsafe { ptr_load[SnapshotNtCreate](root, 3) }
+    let module = unsafe { GetModuleHandleA("ntdll.dll") }
+    if module == 0 { return 0 }
+    let address = unsafe { GetProcAddress(module, "NtCreateFile") }
+    if address == 0 { return 0 }
 
     // Share scratch storage for the output handle, IO_STATUS_BLOCK,
     // UNICODE_STRING, OBJECT_ATTRIBUTES, and the ASCII path widened to UTF-16.
     let scratch = unsafe { malloc(88 + path.len() * 2) }
     if scratch == 0 { return 0 }
     defer { unsafe { free(scratch) } }
+    // Reuse the output slot to load the native function pointer before the call.
+    unsafe { ptr_store[i64](scratch, 0, address) }
+    let create = unsafe { ptr_load[SnapshotNtCreate](scratch, 0) }
     let io = scratch + 8
     let name = scratch + 24
     let attributes = scratch + 40
