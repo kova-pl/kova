@@ -52,17 +52,27 @@ struct ZipWrittenRecord {
     local_offset: i64,
 }
 
+// Classic ZIP has no way to encode wider lengths or offsets without ZIP64.
+fn zip_check_u32(value: i64) -> Result[void, CompressErr] {
+    if value < 0 || value > 4294967295 { return Err(CompressErr.Unsupported) }
+    return Ok(void)
+}
+
 pub struct ZipWriter {
     out: Bytes,
     records: Vec[ZipWrittenRecord],
 }
 
 impl ZipWriter {
-    pub fn create() -> Result[ZipWriter, CompressErr] {
+    pub fn new() -> Result[ZipWriter, CompressErr] {
         return Ok(ZipWriter {
             out: buf_new_cap(512)?,
             records: Vec[ZipWrittenRecord].new(),
         })
+    }
+
+    pub fn create() -> Result[ZipWriter, CompressErr] {
+        return ZipWriter.new()
     }
 
     pub fn add_file(
@@ -73,10 +83,14 @@ impl ZipWriter {
     ) -> Result[void, CompressErr] {
         let safe_path = validate_safe_archive_path(path)?
         let path_bytes = safe_path.as_bytes()
-        if path_bytes.len() > 65535 {
+        if path_bytes.len() > 65535 || self.records.len() >= 65535 {
             return Err(CompressErr.Unsupported)
         }
 
+        let local_offset = self.out.len()
+        let uncomp_size = data.len()
+        zip_check_u32(local_offset)?
+        zip_check_u32(uncomp_size)?
         let mut payload = buf_new_cap(data.len() / 2 + 32)?
         defer payload.destroy()
 
@@ -89,10 +103,9 @@ impl ZipWriter {
             zstd_compress_into(mut payload, data, 0, data.len())?
         }
 
-        let crc = crc32_ieee_bytes(data, 0, data.len())
         let comp_size = payload.len()
-        let uncomp_size = data.len()
-        let local_offset = self.out.len()
+        zip_check_u32(comp_size)?
+        let crc = crc32_ieee_bytes(data, 0, data.len())
         let version_needed: u64 = if mcode == 93 { 63 } else { 20 }
 
         self.records.try_reserve(1) catch { return Err(CompressErr.QuotaExceeded) }
@@ -125,6 +138,7 @@ impl ZipWriter {
     pub fn finish(move self) -> Result[Bytes, CompressErr] {
         let mut writer = move self
         let cd_offset = writer.out.len()
+        zip_check_u32(cd_offset)?
         let count = writer.records.len()
         if count > 65535 {
             return Err(CompressErr.Unsupported)
@@ -132,6 +146,8 @@ impl ZipWriter {
         let mut i = 0
         while i < count {
             let rec = writer.records[i]
+            // Fixed central header plus name, with no extra fields or comment.
+            zip_check_u32(writer.out.len() - cd_offset + 46 + byte_len(rec.path))?
             let ver: u64 = if rec.method_code == 93 { 63 } else { 20 }
             // Unix regular file mode 0100644 (`0x81a4 << 16`)
             let ext_attr: u64 = 0x81a40000
@@ -261,7 +277,7 @@ pub struct ZipReader {
 }
 
 impl ZipReader {
-    pub fn open(archive: []u8, limits: DecompressLimits) -> Result[ZipReader, CompressErr] {
+    pub fn new(archive: []u8, limits: DecompressLimits) -> Result[ZipReader, CompressErr] {
         let eocd_pos = zip_find_eocd(archive)?
         let disk_num = u64_to_i64(buf_read_le(archive, eocd_pos + 4, 2)?)
         let cd_disk = u64_to_i64(buf_read_le(archive, eocd_pos + 6, 2)?)
@@ -432,6 +448,10 @@ impl ZipReader {
         })
     }
 
+    pub fn open(archive: []u8, limits: DecompressLimits) -> Result[ZipReader, CompressErr] {
+        return ZipReader.new(archive, limits)
+    }
+
     pub fn entry_count(self) -> i64 {
         return self.entries.len()
     }
@@ -565,4 +585,13 @@ pub fn zip_unpack_all_bytes(
     }
     reader.destroy()
     return Ok(out)
+}
+
+@test("Classic ZIP accepts the largest u32 and rejects ZIP64 fields")
+fn zip_field_width_test() -> void {
+    zip_check_u32(4294967295) catch { assert_eq(0, 1); return }
+    match zip_check_u32(4294967296) {
+        Err(CompressErr.Unsupported) => {},
+        _ => { assert_eq(0, 1) },
+    }
 }

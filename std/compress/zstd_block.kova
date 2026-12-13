@@ -186,25 +186,35 @@ struct ZstdBlockWorkspace {
 }
 
 impl ZstdBlockWorkspace {
-    fn create(literal_cap: i64) -> Result[ZstdBlockWorkspace, CompressErr] {
-        let cap = if literal_cap < 256 { 256 } else if literal_cap > 131072 { 131072 } else { literal_cap }
-        let literals = buf_new_cap(cap)?
-        let weights = buf_new_cap(256) catch err {
-            literals.destroy()
-            return Err(err)
-        }
-        return Ok(ZstdBlockWorkspace {
-            literals: move literals,
-            weights: move weights,
-            huffman: vec_i64_zeros(2048)?,
+    // Empty owners carry no backing storage. The frame owns them even if
+    // initialization stops partway through on an allocation failure.
+    @no_alloc
+    fn empty() -> ZstdBlockWorkspace {
+        return ZstdBlockWorkspace {
+            literals: Bytes.new(),
+            weights: Bytes.new(),
+            huffman: Vec[i64].new(),
             huff_log: 0,
-            counts: vec_i64_zeros(260)?,
-            weight_codes: ZstdFseTable.new(6)?,
-            literal_codes: ZstdFseTable.new(9)?,
-            offset_codes: ZstdFseTable.new(8)?,
-            match_codes: ZstdFseTable.new(9)?,
+            counts: Vec[i64].new(),
+            weight_codes: ZstdFseTable.empty(),
+            literal_codes: ZstdFseTable.empty(),
+            offset_codes: ZstdFseTable.empty(),
+            match_codes: ZstdFseTable.empty(),
             offsets: ZstdOffsets.create(),
-        })
+        }
+    }
+
+    fn ensure_ready(mut self, literal_cap: i64) -> Result[void, CompressErr] {
+        if self.huffman.len() != 0 { return Ok(void) }
+        self.literals = buf_new_cap(literal_cap)?
+        self.weights = buf_new_cap(256)?
+        self.counts = vec_i64_zeros(260)?
+        self.weight_codes = ZstdFseTable.new(6)?
+        self.literal_codes = ZstdFseTable.new(9)?
+        self.offset_codes = ZstdFseTable.new(8)?
+        self.match_codes = ZstdFseTable.new(9)?
+        self.huffman = vec_i64_zeros(2048)?
+        return Ok(void)
     }
 
     fn destroy(move self) -> void {
@@ -403,12 +413,12 @@ impl ZstdBlockWorkspace {
             if count > block_limit {
                 return Err(CompressErr.Malformed)
             }
+            let pos = cur.take(if kind == 0 { count } else { 1 })?
             limits.check_output_step(compressed_so_far + (cur.pos - start), already_produced, count)?
             if kind == 0 {
-                let pos = cur.take(count)?
                 buf_append_range(mut self.literals, input, pos, count)?
             } else {
-                let byte = u64_to_u8(cur.uint(1)?)
+                let byte = input[pos]
                 let mut i = 0
                 while i < count {
                     buf_push(mut self.literals, byte)?
@@ -736,4 +746,19 @@ fn zstd_encode_compressed_block_payload(
     bw = bw.put_bits(mut block_payload, 1, 1)? // RFC 8878 trailing 1-bit sentinel
     let _done = bw.align_flush(mut block_payload)?
     return Ok(block_payload.len() < chunk_len)
+}
+
+@test("Zstd workspace starts empty and preserves tables across blocks")
+fn zstd_workspace_test() -> void {
+    let mut ws = ZstdBlockWorkspace.empty()
+    defer ws.destroy()
+    assert_eq(ws.literals.capacity(), 0)
+    assert_eq(ws.weights.capacity(), 0)
+    assert_eq(ws.huffman.len() + ws.counts.len(), 0)
+    assert_eq(ws.weight_codes.entries.len() + ws.literal_codes.entries.len(), 0)
+    assert_eq(ws.offset_codes.entries.len() + ws.match_codes.entries.len(), 0)
+    ws.ensure_ready(131072) catch { assert_eq(0, 1); return }
+    ws.huffman.set(0, 42)
+    ws.ensure_ready(131072) catch { assert_eq(0, 1); return }
+    assert_eq(ws.huffman[0], 42)
 }

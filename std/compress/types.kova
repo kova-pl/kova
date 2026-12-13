@@ -89,13 +89,19 @@ impl DecompressLimits {
     // Safe default: 64 MiB max output, 1024:1 max expansion ratio, 16 MiB window (RFC 7932 WBITS=24), 4096 entries.
     @no_alloc
     @pure
-    pub fn default() -> DecompressLimits {
+    pub fn new() -> DecompressLimits {
         return DecompressLimits {
             max_output_bytes: 67108864,
             max_expansion_ratio: 1024,
             max_window_bytes: 16777216,
             max_entries: 4096,
         }
+    }
+
+    @no_alloc
+    @pure
+    pub fn default() -> DecompressLimits {
+        return DecompressLimits.new()
     }
 
     @no_alloc
@@ -440,7 +446,18 @@ pub fn crc32_ieee_slice(data: []u8) -> u32 {
     return crc ^ 0xffffffff
 }
 
-pub fn crc32_ieee_update(mut crc: u32, buf: []u8, start: i64, end: i64) -> u32 {
+// Intersect the requested half-open range with the slice before any arithmetic.
+@no_alloc
+@pure
+fn checksum_range(size: i64, first: i64, last: i64) -> (i64, i64) {
+    let start = if first < 0 { 0 } else { first }
+    let end = if last > size { size } else { last }
+    if start >= end { return (0, 0) }
+    return (start, end)
+}
+
+pub fn crc32_ieee_update(mut crc: u32, buf: []u8, first: i64, last: i64) -> u32 {
+    let (start, end) = checksum_range(buf.len(), first, last)
     let mut state = crc ^ 0xffffffff
     let mut i = start
     while i < end {
@@ -479,7 +496,8 @@ pub fn crc32c_slice(data: []u8) -> u32 {
     return crc ^ 0xffffffff
 }
 
-pub fn crc32c_bytes(buf: []u8, start: i64, end: i64) -> u32 {
+pub fn crc32c_bytes(buf: []u8, first: i64, last: i64) -> u32 {
+    let (start, end) = checksum_range(buf.len(), first, last)
     let mut crc: u32 = 0xffffffff
     let mut i = start
     while i < end {
@@ -503,7 +521,8 @@ pub fn adler32_slice(data: []u8) -> u32 {
     return (b << 16) | a
 }
 
-pub fn adler32_bytes(buf: []u8, start: i64, end: i64) -> u32 {
+pub fn adler32_bytes(buf: []u8, first: i64, last: i64) -> u32 {
+    let (start, end) = checksum_range(buf.len(), first, last)
     let mut a: u32 = 1
     let mut b: u32 = 0
     let mut i = start
@@ -596,7 +615,8 @@ fn buf_u32_le_unchecked(buf: []u8, pos: i64) -> u32 {
     return b0 | b1 | b2 | b3
 }
 
-pub fn xxh32_bytes(buf: []u8, start: i64, end: i64, seed: u32) -> u32 {
+pub fn xxh32_bytes(buf: []u8, first: i64, last: i64, seed: u32) -> u32 {
+    let (start, end) = checksum_range(buf.len(), first, last)
     let len = end - start
     let mut pos = start
     let mut h32: u32 = 0
@@ -669,7 +689,8 @@ fn buf_u64_le_unchecked(buf: []u8, pos: i64) -> u64 {
     return lo | (hi << 32)
 }
 
-pub fn xxh64_bytes(buf: []u8, start: i64, end: i64, seed: u64) -> u64 {
+pub fn xxh64_bytes(buf: []u8, first: i64, last: i64, seed: u64) -> u64 {
+    let (start, end) = checksum_range(buf.len(), first, last)
     let mut pos = start
     let mut hash: u64 = 0
     if end - start >= 32 {
@@ -787,8 +808,14 @@ pub struct CompressFixedBuf {
 impl CompressFixedBuf {
     @no_alloc
     @pure
-    pub fn create(storage: []mut u8) -> CompressFixedBuf {
+    pub fn new(storage: []mut u8) -> CompressFixedBuf {
         return CompressFixedBuf { storage: storage, len: 0 }
+    }
+
+    @no_alloc
+    @pure
+    pub fn create(storage: []mut u8) -> CompressFixedBuf {
+        return CompressFixedBuf.new(storage)
     }
 
     @no_alloc
@@ -804,4 +831,16 @@ impl CompressFixedBuf {
         let [..used] = self.storage[0..self.len]
         return used
     }
+}
+
+@test("Checksum ranges clamp both ends and preserve empty seeds")
+fn checksum_range_test() -> void {
+    let sample = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let b = sample.as_bytes()
+    assert_eq(crc32_ieee_bytes(b, -1, 100), crc32_ieee_slice(b))
+    assert_eq(crc32_ieee_update(17, b, 50, 100), 17)
+    assert_eq(crc32c_bytes(b, -5, 99), crc32c_slice(b))
+    assert_eq(adler32_bytes(b, 40, 50), 1)
+    assert_eq(xxh32_bytes(b, -1, 100, 7), xxh32_slice(b, 7))
+    assert_eq(xxh64_bytes(b, 100, -1, 7), xxh64_bytes(b, 0, 0, 7))
 }
