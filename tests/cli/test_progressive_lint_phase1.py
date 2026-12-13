@@ -279,6 +279,40 @@ fn main() -> i64 {{
         self.assertCountEqual([entry["rule"] for entry in entries], rules)
         self.assertTrue(all(entry["status"] == "needs_review" for entry in entries))
 
+    @staticmethod
+    def legacy_id(material):
+        digest = 1469598103934665603
+        for byte in material.encode():
+            digest = ((digest ^ byte) * 1099511628211) & ((1 << 48) - 1)
+        return f"{digest:012x}"
+
+    def test_id_only_split_baseline_requires_explicit_confirmation(self):
+        path = self.source("split.kova", """
+            @pure
+            @no_alloc
+            pub fn overflow() -> i8 { return builtin.lossy_to[i8](300) }
+            @pure
+            @no_alloc
+            pub fn fallback() -> i64 {
+                let value = Some(7)
+                return value ?? 0
+            }
+        """)
+        args = (path, "--ai-hints", "--show-acked")
+        findings = self.warnings(*args)
+        self.assertCountEqual([f["code"] for f in findings], ["W1107", "W1108"])
+        current = next(f["finding_id"] for f in findings if f["code"] == "W1107")
+        legacy = self.legacy_id("split.kova|unreachable_some_fallback|fallback|return value ?? 0")
+        ledger = self.write("kova.baseline.json", json.dumps({
+            "schema_version": 1, "entries": [{"id": current}, {"id": legacy}],
+        }))
+        warnings = self.warnings(*args, "--update-baseline", "--deny-warnings", status=1)
+        self.assertEqual([f["ack_status"] for f in warnings], ["unacked"] * 2)
+        entries = json.loads(ledger.read_text())["entries"]
+        self.assertEqual([e["status"] for e in entries], ["needs_review"] * 2)
+        self.lint(*args, "--ack-all", "--reason=reviewed both rules")
+        self.assertEqual([f["ack_status"] for f in self.warnings(*args)], ["acked_baseline"] * 2)
+
     def test_reads_legacy_baseline_and_prunes_only_active_clean_files(self):
         path = self.source("coverage.kova", """
             pub fn sample() -> void {
@@ -286,13 +320,10 @@ fn main() -> i64 {{
             }
         """)
         material = 'coverage.kova|unused_variables|sample|let obsolete = 1'
-        digest = 1469598103934665603
-        for byte in material.encode():
-            digest = ((digest ^ byte) * 1099511628211) & ((1 << 48) - 1)
         legacy = self.write("keel.baseline.json", json.dumps({
             "schema_version": 1,
             "entries": [{
-                "id": f"{digest:012x}", "rule": "unused_variables", "file": path.name,
+                "id": self.legacy_id(material), "rule": "unused_variables", "file": path.name,
                 "symbol": "sample", "reason": "legacy review",
             }, {
                 "id": "inactive", "rule": "silent_catch_swallow", "file": path.name,
