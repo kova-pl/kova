@@ -65,7 +65,7 @@ EXAMPLES = {
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
     "std.net.TcpListener": 'let mut s = TcpListener.bind("127.0.0.1", 0) catch { return }; defer s.close()',
-    "std.fs.File": 'fn read(file: File) -> i64 { let b = file.read(64) catch { return 0 }; return b.len() }',
+    "std.fs.File": 'fn read(mut file: File, dst: []mut u8) -> usize { return file.read(dst) catch { return 0 } }',
 }
 PREFERRED_MEMBERS = {
     "std.collections.HashMap": ("insert", "get", "remove"),
