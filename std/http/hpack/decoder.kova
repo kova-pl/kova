@@ -78,7 +78,7 @@ impl HpackDecoder {
             }
             try copy_byte_range(block, encoded.next, end)
         }
-        return Ok(DecodedString { bytes: bytes, next: end })
+        return Ok(DecodedString { bytes: move bytes, next: end })
     }
 
     fn decode_literal(self, block: ByteString, offset: i64, prefix_bits: i64, remaining: i64)
@@ -88,7 +88,8 @@ impl HpackDecoder {
         let name = if name_index.value == 0 {
             let literal = try self.decode_string(block, cursor, remaining)
             cursor = literal.next
-            literal.bytes
+            let DecodedString { bytes: move bytes, .. } = move literal
+            move bytes
         } else {
             let Some(resolved) = self.table.header(name_index.value) else { return Err(HpackErr.InvalidIndex) }
             if resolved.name.len() > remaining {
@@ -100,16 +101,17 @@ impl HpackDecoder {
             name.destroy()
             return Err(error)
         }
+        let DecodedString { bytes: move value_bytes, next: next } = move value
         return Ok(DecodedLiteral {
-            field: FieldBytes { name: name, value: value.bytes },
-            next: value.next,
+            field: FieldBytes { name: move name, value: move value_bytes },
+            next: next,
         })
     }
 
     fn decode_fields(
         mut self,
         block: ByteString,
-        output: Vec[DecodedHeader],
+        mut output: Vec[DecodedHeader],
     ) -> Result[void, HpackErr] {
         let mut offset = 0
         let mut remaining = self.max_header_list_size
@@ -155,22 +157,27 @@ impl HpackDecoder {
                 }
                 let literal = try self.decode_literal(block, offset, prefix_bits, remaining - 32)
                 offset = literal.next
-                literal.field
+                let DecodedLiteral { field: move field, .. } = move literal
+                move field
             }
 
             remaining -= header_field_size(field.view())
-            if !output.try_reserve(output.len() + 1) {
+            output.try_reserve(1) catch {
                 field.destroy()
                 return Err(HpackErr.BufferError)
             }
+            if representation == HeaderRepresentation.IncrementalIndexing {
+                self.table.add(field.view()) catch error {
+                    field.destroy()
+                    return Err(error)
+                }
+            }
+            let FieldBytes { name: move name, value: move value } = move field
             output.push(DecodedHeader {
-                name: field.name,
-                value: field.value,
+                name: move name,
+                value: move value,
                 representation: representation,
             })
-            if representation == HeaderRepresentation.IncrementalIndexing {
-                try self.table.add(field.view())
-            }
         }
         return Ok(void)
     }
@@ -184,15 +191,18 @@ impl HpackDecoder {
                 return Err(HpackErr.InvalidTableSizeUpdate)
             }
         }
-        let Ok(move output) = Vec[DecodedHeader].try_with_capacity(0) else { return Err(HpackErr.BufferError) }
-        self.decode_fields(block, output) catch error {
-            destroy_decoded_headers(output)
+        let Ok(move initial) = Vec[DecodedHeader].try_with_capacity(0) else { return Err(HpackErr.BufferError) }
+        let mut output = move initial
+        self.decode_fields(block, mut output) catch error {
+            destroy_decoded_headers(move output)
             return Err(error)
         }
-        return Ok(output)
+        return Ok(move output)
     }
 
-    pub fn destroy(mut self) -> void {
-        self.table.destroy()
+    pub fn destroy(move self) -> void {
+        let HpackDecoder { table: move table, .. } = move self
+        let mut table = move table
+        table.destroy()
     }
 }
