@@ -40,7 +40,7 @@ def assert_syntax_clean(compiler, entry):
         capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
-    snapshot = json.loads(result.stdout)
+    snapshot = json.loads(result.stdout)["targets"][0]
     assert snapshot["diagnostics"] == [], snapshot["diagnostics"]
 
 
@@ -53,7 +53,7 @@ def assert_sync_guard_move_flow(compiler):
         capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
     )
     assert result.returncode == 1, (result.stdout, result.stderr)
-    diagnostics = json.loads(result.stdout)["diagnostics"]
+    diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
     errors = sorted((item["line"], item["code"]) for item in diagnostics
                     if item["severity"] == "error")
     assert errors == [(line, "E0975") for line in expected], diagnostics

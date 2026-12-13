@@ -526,7 +526,7 @@ fn call(p: *mut void) { imported_native(p) }
         self.check("check", unresolved, status=1)
         malformed = self.write("malformed.kova", "fn main() -> Unknown { return missing().field + }\n")
         output = self.check("check", malformed, "--syntax-only", "--format=json", status=1)
-        diagnostic = json.loads(output)["diagnostics"][0]
+        diagnostic = json.loads(output)["targets"][0]["diagnostics"][0]
         self.assertEqual(diagnostic["code"], "E0101")
         self.assertGreater(diagnostic["offset"], 30)
 
@@ -765,7 +765,7 @@ struct Bad {
 }
 """)
         output = self.check("check", source, "--format=json", status=1)
-        diagnostics = json.loads(output)["diagnostics"]
+        diagnostics = json.loads(output)["targets"][0]["diagnostics"]
         self.assertTrue(any(d["code"] == "E0225" and d["line"] == 6 and d["col"] == 5
                             for d in diagnostics), diagnostics)
         unsafe_source = self.write("ffi-unsafe.kova", """

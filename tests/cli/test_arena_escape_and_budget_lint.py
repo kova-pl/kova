@@ -59,7 +59,7 @@ class ArenaEscapeTests(unittest.TestCase):
     def assert_escape(self, source):
         result = self.invoke("check", "--format=json", source)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        diagnostics = json.loads(result.stdout)["diagnostics"]
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
         errors = [d for d in diagnostics if d["code"] == "E0707"]
         self.assertTrue(errors, diagnostics)
         self.assertTrue(any("evacuate" in d["message"] and "owned" in d["message"] for d in errors), errors)

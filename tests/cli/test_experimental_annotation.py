@@ -33,7 +33,7 @@ def consumer(sdk, tmp_path):
                                 cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)
         assert result.returncode in (0, 1), result
         data = json.loads(result.stdout)
-        return data["diagnostics"] if command == "check" else data["warnings"] + data["errors"]
+        return data["targets"][0]["diagnostics"] if command == "check" else data["warnings"] + data["errors"]
 
     return library, run
 

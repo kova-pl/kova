@@ -267,7 +267,7 @@ class FailureLocationTests(Case):
         source = self.source('enum_alias_match.kova', 'enum Choice { A, B }\ntype Alias = Choice\nfn choose(c: Choice) -> i64 { return match c { Alias.A => 1, Alias.B => 2 } }\n')
         result = self.invoke(['check', source, '--format=json'])
         self.assertNotEqual(result.returncode, 0)
-        codes = {item['code'] for item in json.loads(result.stdout)['diagnostics']}
+        codes = {item['code'] for item in json.loads(result.stdout)['targets'][0]['diagnostics']}
         self.assertIn('E0844', codes)
 
     def test_hardening_fixture_diagnostics_preserve_site_text(self) -> None:

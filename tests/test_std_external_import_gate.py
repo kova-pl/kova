@@ -181,7 +181,7 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
         message = f"cannot import internal module `{package}`"
         if result.returncode == 1:
             try:
-                [diagnostic] = json.loads(result.stdout)["diagnostics"]
+                [diagnostic] = json.loads(result.stdout)["targets"][0]["diagnostics"]
                 if (
                     diagnostic["code"] == "E0925"
                     and diagnostic["severity"] == "error"

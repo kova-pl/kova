@@ -36,9 +36,20 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
     def assert_envelope(self, run, name, errors, diagnostics):
         self.assertEqual(run.returncode, int(errors != 0), run.stderr)
         self.assertEqual(run.stderr, b"")
-        expected = {"file": str(self.directory / name), "error_count": errors, "diagnostics": diagnostics}
-        self.assertEqual(json.loads(run.stdout), expected)
-        self.assertEqual(run.stdout, json.dumps(expected, separators=(",", ":")).encode() + b"\n")
+        report = json.loads(run.stdout)
+        target, = report["targets"]
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["checked"], 1)
+        self.assertEqual(report["failed"], int(errors != 0))
+        self.assertEqual(target["path"], str(self.directory / name))
+        self.assertEqual(len(target["diagnostics"]), len(diagnostics))
+        for actual, expected in zip(target["diagnostics"], diagnostics):
+            expected["file"] = str(self.directory / name)
+            expected["offset"] = sum(len(line) for line in (self.directory / name).read_bytes().splitlines(True)[:expected["line"] - 1]) + expected["col"] - 1
+            self.assertEqual({key: actual[key] for key in expected}, expected)
+        directory = self.check(name, (self.directory / name).read_text(), "--format=json", ".")
+        self.assertEqual((directory.returncode, directory.stdout, directory.stderr),
+                         (run.returncode, run.stdout, run.stderr))
 
     def test_passing_json_bytes(self):
         name = "valid.kova"
@@ -156,5 +167,5 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertEqual(run.stderr, b"")
         self.assertEqual(run.stdout,
-                         b'{"schema":"kova.agent-trace/1","code":"E0238","traces":'
-                         b'[{"loc":"effects.kova:4:8","trace":"outer -> middle -> leaf"}]}\n')
+                         b'{"schema":"kova.agent-trace/1","code":"E0238","traces":' +
+                         ('[{"loc":"' + str(self.directory / "effects.kova") + ':4:8","trace":"outer -> middle -> leaf"}]}\n').encode())

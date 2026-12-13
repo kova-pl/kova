@@ -167,7 +167,8 @@ fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan)
         }
     }
     if plan.command == "check" {
-        if driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") ||
+        if (plan.json_diagnostics && !driver_has_option(plan, "--emit-sema-json")) ||
+            driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") ||
             driver_has_option(plan, "--watch-cycles") || driver_has_option(plan, "--all-targets") || plan.inputs.len() > 1 {
             return stage1_check_report(frontend, plan)
         }
@@ -249,7 +250,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             if opts.emit_sema_json {
                 println(semantic_snapshot(st, false))
             } else {
-                println(diagnostic_json(st, opts.input))
+                stage1_write_diagnostics(opts, diagnostic_json(st, opts.input))
             }
         } else {
             cli_error(error)
@@ -475,8 +476,9 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
         cli_error("--emit-analysis requires one checked input")
         return DRIVER_USAGE
     }
-    if opts.syntax_only || opts.emit_sema_json || opts.emit_bmeta || opts.emit_llvm || opts.dump_ast ||
-        opts.dump_ir || opts.graph != "" || opts.analysis_path != "" || opts.kir_path != "" || opts.timings ||
+    let artifacts = opts.analysis_path != "" || opts.kir_path != "" || opts.header_path != "" || opts.emit_obj
+    if (opts.syntax_only && !opts.json_diagnostics) || opts.emit_sema_json || opts.emit_bmeta || opts.emit_llvm || opts.dump_ast ||
+        opts.dump_ir || opts.graph != "" || (artifacts && !opts.json_diagnostics) || opts.timings ||
         opts.wasm_chunks == "layered" {
         let mut result = 0
         for path in sources.files {
@@ -487,7 +489,17 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
         }
         return result
     }
-    let analyze = |path: String| { return stage1_check_source(path, opts) }
+    let analyze = |path: String| -> Result[String, String] {
+        if !artifacts { return stage1_check_source(path, opts) }
+        let mut target = opts
+        target.input = path
+        target.check_json_buffer = buf_new()
+        defer { unsafe { keel_buf_free(target.check_json_buffer) } }
+        let status = stage1_compile_command("check", target)
+        let snapshot = buf_as_str(target.check_json_buffer) + ""
+        if snapshot == "" && status != 0 { return Err("check failed while emitting artifacts") }
+        return Ok(snapshot)
+    }
     if driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") || driver_has_option(plan, "--watch-cycles") {
         return driver_check_watch(plan, sources, analyze, stage1_stdout)
     }
@@ -507,7 +519,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
     defer snapshot.destroy()
     with (mem: arena) {
         let check = || { return stage1_check_source_snapshot(path, opts, project) }
-        let report = if standard_input_path(path) || opts.verify_llvm {
+        let report = if standard_input_path(path) || opts.verify_llvm || opts.syntax_only {
             check().0
         } else {
             let options = frontend_cache_options_key(if opts.json_diagnostics { "check-report" } else { "check-human" }, opts, project, path)

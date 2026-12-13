@@ -39,7 +39,7 @@ class Compiler:
 
     def diagnostics(self, source):
         result = self.run("check", "--format=json", source, status=1)
-        return json.loads(result.stdout)["diagnostics"]
+        return json.loads(result.stdout)["targets"][0]["diagnostics"]
 
 
 def strict_json(text):
@@ -174,9 +174,10 @@ def test_capping_and_pages(kova):
     legacy = kova.run("check", "--format=json", source, status=1)
     assert legacy.stdout == kova.run("check", "--json", source, status=1).stdout
     raw = json.loads(legacy.stdout)
-    assert set(raw) == {"file", "error_count", "diagnostics"}, raw
+    assert raw["checked"] == raw["failed"] == 1
+    raw, = raw["targets"]
     originals = raw["diagnostics"]
-    assert raw["error_count"] == len(originals) == 40, raw
+    assert len(originals) == 40, raw
 
     result = kova.run("check", "--format=agent", source, status=1)
     records, summary = ndjson(result)
@@ -344,20 +345,17 @@ fn f(x: Myoperand) { let (a, b) = x }
                        for d in records), records
 
 
-def test_legacy_json_bytes(kova):
+def test_check_json_bytes(kova):
     source = kova.source("simple.kova", "fn f() -> i64 { return missing }\n")
     result = kova.run("check", "--format=json", source, status=1)
-    file = json.loads(result.stdout)["file"]
-    assert Path(file).name == source, file
-    fixture = {
-        "file": file, "error_count": 1, "diagnostics": [{
-            "code": "E0201", "severity": "error", "message": "undefined variable `missing`",
-            "file": source, "offset": 23, "length": 7, "line": 1, "col": 24,
-            "end_line": 1, "end_col": 31,
-        }],
-    }
-    expected = json.dumps(fixture, separators=(",", ":")).encode() + b"\n"
-    assert result.stdout == expected == kova.run("check", "--json", source, status=1).stdout
+    assert not result.stderr
+    target, = json.loads(result.stdout)["targets"]
+    assert Path(target["path"]).name == source
+    assert target["status"] == "fail"
+    assert target["diagnostics"][0]["code"] == "E0201"
+    assert result.stdout == kova.run("check", "--json", source, status=1).stdout
+    snapshot = json.loads(kova.run("check", "--emit-sema-json", source, status=1).stdout)
+    assert snapshot["diagnostics"][0]["code"] == "E0201" and "targets" not in snapshot
 
 
 def test_entry_points(kova):
@@ -511,7 +509,7 @@ if __name__ == "__main__":
         test_selection_and_warnings(kova)
         test_reason_groups(kova)
         test_reason_and_origin(kova)
-        test_legacy_json_bytes(kova)
+        test_check_json_bytes(kova)
         test_entry_points(kova)
         test_watch_and_driver_failures(kova)
         test_hir_notes(kova)

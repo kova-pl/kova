@@ -46,7 +46,7 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
         legacy = kova.diagnostics(source)
         diagnostic = next(d for d in legacy if d["code"] == code)
         if code == "E0920":
-            assert "hint" not in diagnostic, diagnostic
+            assert not diagnostic.get("hint"), diagnostic
         else:
             assert diagnostic["hint"] == matching[0]["hint"], diagnostic
         assert all(d["code"] != "E0980" for d in legacy), legacy
@@ -69,10 +69,14 @@ fn invalidate() -> u8 {
     full = kova.diagnostics(source)
     assert [d["reason"] for d in full] == ["borrow_return", "owner_mutation"], full
     hint = full[0]["hint"]
-    assert "ValidatedFrame" in hint and "hint" not in full[1], full
+    assert "ValidatedFrame" in hint and not full[1]["hint"], full
     for args in ((), ("--diagnostic-page=1",)):
-        records, _ = ndjson(kova.run("check", "--format=agent", *args, source, status=1))
-        assert [(r["reason"], r.get("hint")) for r in records] == [
+        records, summary = ndjson(kova.run("check", "--format=agent", *args, source, status=1))
+        while args and "next_page" in summary:
+            page, summary = ndjson(kova.run("check", "--format=agent",
+                                            f"--diagnostic-page={summary['next_page']}", source, status=1))
+            records.extend(page)
+        assert [(r["reason"], r.get("hint") or None) for r in records] == [
             ("borrow_return", hint), ("owner_mutation", None)], records
 
     pattern = kova.source("pattern.kova", "fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
@@ -83,8 +87,8 @@ fn invalidate() -> u8 {
                 assert len(result.stdout) <= 1024
             errors = json.loads(result.stdout)["errors"]
             fields = ("code", "reason", "origin_code", "hint")
-            assert [{k: d[k] for k in fields if k in d} for d in errors] == [
-                {k: d[k] for k in fields if k in d} for d in expected], errors
+            assert [{k: d[k] for k in fields if d.get(k)} for d in errors] == [
+                {k: d[k] for k in fields if d.get(k)} for d in expected], errors
 
     human = kova.run("check", source, status=1)
     lines = (human.stdout + human.stderr).decode().splitlines()

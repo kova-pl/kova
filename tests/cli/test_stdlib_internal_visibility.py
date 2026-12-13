@@ -40,7 +40,7 @@ import std.bytes.bitpack.{BitpackReader}
 fn main() -> i64 { return 0 }
 """)
     result = kova.run("check", "--format=json", source)
-    [warning] = json.loads(result.stdout)["diagnostics"]
+    [warning] = json.loads(result.stdout)["targets"][0]["diagnostics"]
     assert warning["code"] == "W0113"
     assert "std.alloc" in warning["message"]
 

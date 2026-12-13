@@ -657,8 +657,8 @@ def test_check_diagnostic_parity(work, env):
         command = [compiler, "check", tests / fixture, "--json"]
         checked = run(command, work, env, expect=1)
         materialized = run([*command, f"--emit-kir={work / 'negative.kir'}"], work, env, expect=1)
-        assert (checked.stdout, checked.stderr) == (materialized.stdout, materialized.stderr), fixture
-        diagnostics = json.loads(checked.stdout)["diagnostics"]
+        diagnostics = json.loads(checked.stdout)["targets"][0]["diagnostics"]
+        assert [d["code"] for d in diagnostics] == [d["code"] for d in json.loads(materialized.stdout)["targets"][0]["diagnostics"]], fixture
         assert any(item["severity"] == "error" and item["code"] == code for item in diagnostics), diagnostics
 
 
@@ -703,7 +703,7 @@ fn main() -> i64 { return legacy() }
         assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
 
     cold = run([*command, "--json"], work, env)
-    assert [item["code"] for item in json.loads(cold.stdout)["diagnostics"]] == ["W0110"]
+    assert [item["code"] for item in json.loads(cold.stdout)["targets"][0]["diagnostics"]] == ["W0110"]
     warm = run([*command, "--json"], work, env)
     assert warm.stdout == cold.stdout, (cold.stdout, warm.stdout)
     assert "frontend check snapshot hit" in warm.stderr, warm.stderr

@@ -388,7 +388,7 @@ fn main() -> i64 {
 def check_builtin_annotation(temp):
     source = temp / "invalid-annotation.kova"
     source.write_text("@unique\nfn invalid() {}\n", newline="\n")
-    diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
+    diagnostics = json.loads(run("check", source, "--format=json", expected=1))["targets"][0]["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
 
 
@@ -545,7 +545,7 @@ pub fn leak() -> Window {
     return Window { items: items[..] }
 }
 """)
-    diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["diagnostics"]
+    diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["targets"][0]["diagnostics"]
     assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", "x/example.kova")]
 
 

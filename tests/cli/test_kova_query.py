@@ -487,7 +487,7 @@ class KovaQueryTests(unittest.TestCase):
             result = subprocess.run([str(BIN), "check", "--format=json", source.name],
                                     cwd=project, env=self.compiler_env(), capture_output=True, timeout=60)
             self.assertNotEqual(result.returncode, 0)
-            self.assertEqual([d["code"] for d in json.loads(result.stdout)["diagnostics"]], ["E0925"])
+            self.assertEqual([d["code"] for d in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["E0925"])
 
     def test_recipe_and_intent_protocol(self):
         for selector in ("--how", "--problem", "--intent"):

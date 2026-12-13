@@ -289,6 +289,8 @@ impl ErrorManager for Policy {
             result = run([compiler, "check", name, flag], cwd=work)
             assert result.returncode == int(unsafe), transcript(result)
             document = json.loads(result.stdout)
+            if flag == "--json":
+                document = document["targets"][0]
             count = sum(item["code"] == "E1902" for item in document["diagnostics"])
             assert count == int(unsafe), document
 

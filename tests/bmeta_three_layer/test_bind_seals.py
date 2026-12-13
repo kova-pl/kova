@@ -87,7 +87,7 @@ fn check_seals() -> void {
 """)
             result = subprocess.run(check, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            errors = json.loads(result.stdout)["diagnostics"]
+            errors = json.loads(result.stdout)["targets"][0]["diagnostics"]
             self.assertIn(("E0935", 12), [(d["code"], d["line"]) for d in errors], errors)
             self.assertIn(("E0212", 13), [(d["code"], d["line"]) for d in errors], errors)
             self.assertTrue(any("[HIR_VOM_INVARIANT_SEAL]" in d["message"] for d in errors), errors)

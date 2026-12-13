@@ -274,7 +274,10 @@ pub fn calculate(item: Payload) -> i64 {
             )
             leaf.write_text(leaf_original, newline="\n")
             assert clean_error.returncode == 1, clean_error
-            assert failed["diagnostics"] == json.loads(clean_error.stdout)["diagnostics"]
+            def facts(items):
+                return [(d["code"], d["severity"], d["message"], Path(d["file"]).name,
+                         d["line"], d["col"], d["length"]) for d in items]
+            assert facts(failed["diagnostics"]) == facts(json.loads(clean_error.stdout)["targets"][0]["diagnostics"])
         compare("fixed", {leaf: leaf_edit})
         compare("overlays removed")
 

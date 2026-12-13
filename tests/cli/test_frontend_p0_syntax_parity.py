@@ -49,7 +49,7 @@ class FrontendParityTest(unittest.TestCase):
 
     def reject(self, code, diagnostic):
         output = self.invoke("check", self.source(code), "--format=json", status=1)
-        diagnostics = json.loads(output)["diagnostics"]
+        diagnostics = json.loads(output)["targets"][0]["diagnostics"]
         errors = [item for item in diagnostics if item["severity"] == "error"]
         self.assertIn(diagnostic, [item["code"] for item in errors], diagnostics)
         return next(item["message"] for item in errors if item["code"] == diagnostic)

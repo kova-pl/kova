@@ -344,7 +344,7 @@ fn main() -> i64 {
             with self.subTest(callback=callback):
                 result = self.run_kova("check", self.write("rejected.kova", source.replace("CALLBACK", callback)),
                                        "--format=json", status=1)
-                self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["diagnostics"]})
+                self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]})
 
     def test_scoped_lease_value_channel_and_task_transfers_in_source(self):
         local = """\
@@ -398,7 +398,7 @@ fn check_spawn() {
                 result = self.run_kova("check", path, "--format=json", status=int(diagnostic is not None))
                 if diagnostic is not None:
                     self.assertTrue(any(item["code"] == "E0943" and diagnostic in item["message"]
-                                        for item in json.loads(result.stdout)["diagnostics"]), result.stdout)
+                                        for item in json.loads(result.stdout)["targets"][0]["diagnostics"]), result.stdout)
 
     def test_truth_tables_use_compiler_contract(self):
         self.run_kova("run", self.write("arbitration.kova", ARBITRATION))
@@ -416,7 +416,7 @@ fn check_spawn() {
                 damaged["summary"]["semantic_facts"][3][0][3][0].append(payload)
                 self.write("provider.bmeta", json.dumps(damaged))
                 result = self.run_kova("check", consumer, "--format=json", status=1)
-                diags = json.loads(result.stdout)["diagnostics"]
+                diags = json.loads(result.stdout)["targets"][0]["diagnostics"]
                 self.assertEqual([item["code"] for item in diags], ["KFCT0003"])
         del document["summary"]["semantic_facts"]
         document["version"] = 1
@@ -437,11 +437,11 @@ fn check_spawn() {
         self.write("provider.bmeta", json.dumps(stale))
         result = self.run_kova("check", consumer, "--format=json", status=1)
         self.assertIn("l3_abi_v3", result.stdout)
-        self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["E0890"])
+        self.assertEqual([item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["E0890"])
         del document["summary"]["semantic_facts"]
         self.write("provider.bmeta", json.dumps(document))
         result = self.run_kova("check", consumer, "--format=json", status=1)
-        self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
+        self.assertEqual([item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["KFCT0003"])
 
     def test_v3_binary_envelope_rejects_downgraded_json_without_facts(self):
         document = self.emit(self.write("empty.kova", "package provider\n"))
@@ -522,7 +522,7 @@ fn main() -> i64 {
                 section[2:] = [fingerprint, rows]
                 self.write("provider.bmeta", json.dumps(document))
                 result = self.run_kova("check", consumer, "--format=json", status=1)
-                self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
+                self.assertEqual([item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["KFCT0003"])
 
     def test_cross_target_layout_proofs_are_rejected(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
@@ -533,7 +533,7 @@ fn main() -> i64 {
         consumer = self.write("consumer.kova", "import provider.{value}\nfn main() -> i64 { return 0 }\n")
         self.run_kova("check", consumer)
         result = self.run_kova("check", consumer, "--target=wasm32-unknown-unknown", "--format=json", status=1)
-        diagnostics = json.loads(result.stdout)["diagnostics"]
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
         self.assertEqual([item["code"] for item in diagnostics], ["E0890"])
         self.assertIn("layout target differs", json.dumps(diagnostics))
 

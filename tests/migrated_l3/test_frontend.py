@@ -250,7 +250,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         path = FIXTURES / "pass" / "managers_traits.kova"
         result = self.invoke(["check", str(path), "--syntax-only", "--format=json"], cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(result.stdout)["diagnostics"], [])
+        self.assertEqual(json.loads(result.stdout)["targets"][0]["diagnostics"], [])
         ast = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"], cwd=ROOT)
         self.assertEqual(ast.returncode, 0, ast.stderr)
         # The dump includes generated dependency packages.  The fixture's own
