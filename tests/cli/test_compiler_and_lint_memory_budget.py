@@ -263,22 +263,31 @@ pub fn main() -> i64 {{
         for package in ("one", "two"):
             (src / f"{package}_a.kova").write_text(
                 f"package separate.{package}\n"
-                f"pub struct Payload_{package} {{ words: [8]i64 }}\n", encoding="utf-8")
+                f"pub struct Payload_{package} {{ words: [20]i64 }}\n", encoding="utf-8")
             (src / f"{package}_b.kova").write_text(
                 f"package separate.{package}\n"
+                "@hot\n"
                 f"pub fn read_{package}(value: Payload_{package}) -> i64 {{ return value.words[0] }}\n",
                 encoding="utf-8")
-        result, _ = self.invoke("lint", "--format=json", "--no-baseline", src, trace=True)
-        self.assert_exit(result, 0)
-        report = json.loads(result.stdout)
-        self.assertEqual(report["checked"], 4)
-        self.assertEqual(report["errors"], [])
-        phases = [m[1] for m in TRACE_LINE.finditer(result.stderr)]
-        self.assertEqual(phases.count("lint_package_analysis"), 2)
-        self.assertEqual(phases.count("lint_file_check"), 4)
-        self.assertEqual([(Path(w["file"]).name, w["symbol"]) for w in report["warnings"]
-                          if w["code"] == "W1207"],
-                         [("one_b.kova", "read_one"), ("two_b.kova", "read_two")])
+        for flags in ((), ("--perf-hints",)):
+            with self.subTest(flags=flags):
+                result, _ = self.invoke("lint", "--format=json", "--no-baseline", *flags, src, trace=True)
+                self.assert_exit(result, 0)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["checked"], 4)
+                self.assertEqual(report["errors"], [])
+                phases = [m[1] for m in TRACE_LINE.finditer(result.stderr)]
+                self.assertEqual(phases.count("lint_package_analysis"), 2)
+                self.assertEqual(phases.count("lint_file_check"), 4)
+                self.assertEqual([(Path(w["file"]).name, w["symbol"]) for w in report["warnings"]
+                                  if w["code"] == "W1207"],
+                                 [("one_b.kova", "read_one"), ("two_b.kova", "read_two")])
+                copies = [w for w in report["warnings"] if w["code"].startswith("KOV-PERF-")]
+                expected = [(str(src / f"{pkg}_b.kova"), "KOV-PERF-001", 3, 17)
+                            for pkg in ("one", "two")] if flags else []
+                self.assertEqual([(w["file"], w["code"], w["line"], w["col"]) for w in copies], expected)
+                for warning in copies:
+                    self.assertIn("160 bytes", warning["message"])
 
     def test_lint_rechecks_siblings_after_package_analysis_fails(self):
         (self.directory / "mod.kova").write_text('Mod {name: "broken"}\n', encoding="utf-8")
