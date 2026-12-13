@@ -252,8 +252,12 @@ impl BigUint {
     }
 
     pub fn mul(self, other: BigUint) -> BigUint {
-        if self.is_zero() || other.is_zero() { return BigUint.zero() }
-        let mut result = BigUint.with_len(self.count + other.count - 1)
+        return require_limbs(self.try_mul(other))
+    }
+
+    fn try_mul(self, other: BigUint) -> Result[BigUint, BigIntErr] {
+        if self.is_zero() || other.is_zero() { return Ok(BigUint.zero()) }
+        let mut result = BigUint.try_with_len(self.count + other.count - 1)?
         let mut i = 0
         while i < self.count {
             let a = builtin.to[u64](self.word(i))
@@ -268,12 +272,13 @@ impl BigUint {
             }
             if i + j < result.count {
                 result.put(i + j, builtin.truncate[u32](carry))
-            } else if carry != 0 {
-                result.append(builtin.truncate[u32](carry))
+            } else if carry != 0 && !result.try_append(builtin.truncate[u32](carry)) {
+                result.release()
+                return Err(BigIntErr.OutOfMemory)
             }
             i += 1
         }
-        return result
+        return Ok(result)
     }
 
     // Also used by parsing and by division to shift in the next bit.
@@ -337,11 +342,15 @@ impl BigUint {
     }
 
     pub fn shl(self, bits: i64) -> BigUint {
+        return require_limbs(self.try_shl(bits))
+    }
+
+    fn try_shl(self, bits: i64) -> Result[BigUint, BigIntErr] {
         assert(bits >= 0)
-        if self.is_zero() { return BigUint.zero() }
+        if self.is_zero() { return Ok(BigUint.zero()) }
         let offset = bits / 32
         let shift = builtin.bitcast[u64](bits % 32)
-        let mut result = BigUint.with_len(self.count + offset)
+        let mut result = BigUint.try_with_len(self.count + offset)?
         let mut carry: u64 = 0
         let mut i = 0
         while i < self.count {
@@ -350,8 +359,11 @@ impl BigUint {
             carry = word >> 32
             i += 1
         }
-        if carry != 0 { result.append(builtin.truncate[u32](carry)) }
-        return result
+        if carry != 0 && !result.try_append(builtin.truncate[u32](carry)) {
+            result.release()
+            return Err(BigIntErr.OutOfMemory)
+        }
+        return Ok(result)
     }
 
     pub fn shr(self, bits: i64) -> BigUint {
@@ -459,19 +471,28 @@ impl BigUint {
 
     pub fn mod_pow(self, exponent: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
         if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
-        let mut result = BigUint.one().mod(modulus)?
+        if modulus.eq(BigUint.one()) { return Ok(BigUint.zero()) }
+        let mut result = BigUint.one()
         let mut base = self.mod(modulus)?
         let bits = exponent.bit_len()
         let mut i = 0
         while i < bits {
             if exponent.bit(i) != 0 {
-                let next = multiply_mod(result, base, modulus)?
+                let next = multiply_mod(result, base, modulus) catch err {
+                    result.release()
+                    base.release()
+                    return Err(err)
+                }
                 result.release()
                 result = next
             }
             i += 1
             if i < bits {
-                let squared = multiply_mod(base, base, modulus)?
+                let squared = multiply_mod(base, base, modulus) catch err {
+                    result.release()
+                    base.release()
+                    return Err(err)
+                }
                 base.release()
                 base = squared
             }
@@ -482,7 +503,7 @@ impl BigUint {
 }
 
 fn multiply_mod(a: BigUint, b: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
-    let product = a.mul(b)
+    let product = a.try_mul(b)?
     defer { product.release() }
     return product.mod(modulus)
 }
@@ -687,16 +708,26 @@ struct ModularScratch {
 }
 
 impl ModularScratch {
-    fn create(modulus: BigUint) -> ModularScratch {
+    fn create(modulus: BigUint) -> Result[ModularScratch, BigIntErr] {
         let n = modulus.count
         let low = modulus.word(0)
         if (low & 1) == 0 {
-            return ModularScratch {
-                words: BigUint.with_len(n + 1),
-                accumulator: BigUint.with_len(n),
-                candidate: BigUint.with_len(n),
-                inverse: 0,
+            let words = BigUint.try_with_len(n + 1)?
+            let accumulator = BigUint.try_with_len(n) catch err {
+                words.release()
+                return Err(err)
             }
+            let candidate = BigUint.try_with_len(n) catch err {
+                words.release()
+                accumulator.release()
+                return Err(err)
+            }
+            return Ok(ModularScratch {
+                words: words,
+                accumulator: accumulator,
+                candidate: candidate,
+                inverse: 0,
+            })
         }
         let two: u32 = 2
         let mut inverse: u32 = 1
@@ -705,12 +736,13 @@ impl ModularScratch {
             inverse = inverse.wrapping_mul(two.wrapping_sub(low.wrapping_mul(inverse)))
             i += 1
         }
-        return ModularScratch {
-            words: BigUint.with_len(2 * n + 1),
+        let words = BigUint.try_with_len(2 * n + 1)?
+        return Ok(ModularScratch {
+            words: words,
             accumulator: BigUint.zero(),
             candidate: BigUint.zero(),
             inverse: (~inverse).wrapping_add(1),
-        }
+        })
     }
 
     fn release(self) -> void {
@@ -751,22 +783,30 @@ impl BigUint {
         if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
         if modulus.eq(BigUint.one()) { return Ok(BigUint.zero()) }
 
-        let scratch = ModularScratch.create(modulus)
+        let scratch = ModularScratch.create(modulus)?
         defer { scratch.release() }
         let n = modulus.count
-        let mut r0 = BigUint.with_len(n)
-        let mut r1 = BigUint.with_len(n)
-        if scratch.inverse != 0 {
-            let radix = BigUint.one().shl(32 * n)
-            defer { radix.release() }
-            let shifted = self.shl(32 * n)
-            defer { shifted.release() }
-            r0.load_fixed(radix.mod(modulus)?)
-            r1.load_fixed(shifted.mod(modulus)?)
+        let shift = if scratch.inverse != 0 { 32 * n } else { 0 }
+        let mut r0 = BigUint.try_with_len(n)?
+        if shift != 0 {
+            let radix = BigUint.one().shift_mod(shift, modulus) catch err {
+                r0.release()
+                return Err(err)
+            }
+            r0.load_fixed(radix)
         } else {
             r0.put(0, 1)
-            r1.load_fixed(self.mod(modulus)?)
         }
+        let mut r1 = BigUint.try_with_len(n) catch err {
+            r0.release()
+            return Err(err)
+        }
+        let base = self.shift_mod(shift, modulus) catch err {
+            r0.release()
+            r1.release()
+            return Err(err)
+        }
+        r1.load_fixed(base)
 
         let mut i = exponent.len()
         while i > 0 {
@@ -789,6 +829,13 @@ impl BigUint {
         r1.release()
         if scratch.inverse != 0 { r0.ct_product(r0, BigUint.one(), modulus, scratch) }
         return Ok(r0.normalize())
+    }
+
+    fn shift_mod(self, bits: i64, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+        if bits == 0 { return self.mod(modulus) }
+        let shifted = self.try_shl(bits)?
+        defer { shifted.release() }
+        return shifted.mod(modulus)
     }
 
     fn load_fixed(mut self, value: BigUint) -> void {
