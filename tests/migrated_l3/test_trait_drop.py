@@ -309,3 +309,24 @@ fn main() {
     let x = move p.first
 }
 """, "1\n2\n")
+
+    def test_nested_field_replacement(self):
+        self.output(TICKET + """
+struct Payload { ticket: Ticket }
+@unique
+struct Owner { payload: Payload }
+impl Drop for Owner { fn drop(move self) { self.payload.ticket.drop() } }
+struct Wrapper { owner: Owner }
+fn next(fail: bool) -> Result[Ticket, i64] {
+    println("rhs")
+    if fail { return Err(0) }
+    return Ok(Ticket { id: 2 })
+}
+fn attempt(fail: bool) -> Result[i64, i64] {
+    let mut w = Wrapper { owner: Owner { payload: Payload { ticket: Ticket { id: 1 } } } }
+    w.owner.payload.ticket = try next(fail)
+    println("done")
+    return Ok(0)
+}
+fn main() { assert(attempt(false).is_ok()); assert(attempt(true).is_err()) }
+""", "rhs\n1\ndone\n2\nrhs\n1\n")
