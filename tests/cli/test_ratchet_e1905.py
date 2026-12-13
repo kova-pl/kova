@@ -163,6 +163,12 @@ def check_ratchet(compiler, directory, environment):
     base = git("rev-parse", "HEAD")
     explicit = ("--base-ref", base)
     check(*explicit)
+    invalid = run((compiler, "check", "--ack-all"), directory, environment, expected=2)
+    assert "require --ci-governance" in invalid.stderr, invalid
+    blanket = run((compiler, "check", "--ci-governance", "--ack-all", "--json", *explicit),
+                  directory, environment, expected=1)
+    findings = json.loads(blanket.stdout)["findings"]
+    assert [(f["code"], f["scope"]) for f in findings] == [("E1901", "--ack-all")], findings
 
     pattern = directory / "pattern.kova"
     pattern.write_text("fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")

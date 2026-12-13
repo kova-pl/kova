@@ -323,6 +323,7 @@ fn main() -> i64 {{
         self.assertEqual([f["ack_status"] for f in warnings], ["unacked"] * 2)
         entries = json.loads(ledger.read_text())["entries"]
         self.assertEqual([e["status"] for e in entries], ["needs_review"] * 2)
+        self.invoke("lint", *args, "--ack-all", status=2)
         self.lint(*args, "--ack-all", "--reason=reviewed both rules")
         self.assertEqual([f["ack_status"] for f in self.warnings(*args)], ["acked_baseline"] * 2)
 
