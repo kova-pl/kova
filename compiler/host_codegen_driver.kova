@@ -133,7 +133,7 @@ pub fn hcd_project_close(handle: i64) {
         let close = session.close
         close(session.handle)
     }
-    project.overlays.destroy()
+    project.overlays.drop()
     unsafe { free(handle) }
 }
 
@@ -196,7 +196,7 @@ fn hcd_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
 
 fn hcd_read_text(path: String, limit: i64) -> Result[String, String] {
     let bytes = try hcd_read_bytes(path, limit)
-    defer bytes.destroy()
+    defer bytes.drop()
     let text = bytes.to_str() catch { return Err("invalid UTF-8 in `" + path + "`") }
     return Ok(text)
 }
@@ -208,7 +208,7 @@ pub fn hcd_write_atomic(path: String, bytes: Bytes) -> bool {
     let name = host_path_basename(hps_path(path))
     if fs.is_file(name) {
         if let Ok(existing) = fs.read_bytes(name, bytes.len()) {
-            defer existing.destroy()
+            defer existing.drop()
             if existing.eq(bytes) { return true }
         }
     }
@@ -259,7 +259,7 @@ pub fn hcd_write_depfile(path: String, target: String, sources: Vec[String]) -> 
     }
     buf_push_byte(out, 10)
     let bytes = Bytes.from_str(buf_as_str(out)) catch { return false }
-    defer bytes.destroy()
+    defer bytes.drop()
     return hcd_write_atomic(path, bytes)
 }
 
@@ -295,7 +295,7 @@ fn hcd_wasm_archive(name: String, compiler_dir: String, runtime_dir: String) -> 
 
 fn hcd_file_digest(path: String) -> Result[String, String] {
     let bytes = try hcd_read_bytes(path, HCD_FILE_LIMIT)
-    defer bytes.destroy()
+    defer bytes.drop()
     return Ok(build_blake3_bytes(bytes))
 }
 
@@ -316,7 +316,7 @@ pub fn hcd_wasm_base_inputs(target: String, runtime_dir: String) -> Result[HcdWa
     let mut material = "keel-wasm-abi.v11\n" + target + "\n" + kind + (try hcd_file_digest(core))
     let archives = Vec[HcdWasmArchive].new()
     let mut complete = false
-    defer { if !complete { archives.destroy() } }
+    defer { if !complete { archives.drop() } }
     if modular {
         for pack in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
             let path = hcd_wasm_archive("libkeel_rt_" + pack + suffix + "_pic.a", compiler_dir, runtime_dir)
@@ -354,7 +354,7 @@ pub fn hcd_prepare_wasm_split(hooks: HcdHooks, handle: i64, input: String, front
         root: hcd_project_root(handle, input), input: input, frontend_project: frontend_project,
         plan: plan, target: target, apply: apply != 0, dry_run: dry_run != 0,
     }) catch error { return hcd_error(error) }
-    defer prepared.overlays.destroy()
+    defer prepared.overlays.drop()
     let close = prepared.session.close
     let session = prepared.session.handle
     if session == 0 { return 1 }
@@ -478,11 +478,11 @@ pub struct HcdProbeProcess {
 // settings are overridden and every environment value is restored on return.
 pub fn hcd_probe_execute(request: HcdProbeRequest, executable: String, hits: String) -> Result[HcdProbeProcess, String] {
     let args = hps_argv(if request.testing { 9223372036854775807 } else { request.args_start })
-    defer args.destroy()
+    defer args.drop()
     let storage = Vec[i64].new()
     defer {
         for buffer in storage { unsafe { keel_buf_free(buffer) } }
-        storage.destroy()
+        storage.drop()
     }
     let argv = unsafe { calloc(args.len() + 2, sizeof[i64]()) }
     if argv == 0 { return Err("cannot allocate probe argv") }
@@ -596,10 +596,10 @@ fn hcd_sample(result: HcdBenchResult, counters_path: String, opts: HcdBenchOptio
     let text = hcd_read_text(counters_path, 65536) catch { return result }
     let logical = build_json_raw(text, "logical_counters")
     let fields = Vec[HpsJsonField].new()
-    defer fields.destroy()
+    defer fields.drop()
     hps_json_fields(logical, fields) catch { return result }
     let counts = Vec[u64].new()
-    defer counts.destroy()
+    defer counts.drop()
     let total = HCD_COUNTERS.len() + (if opts.track_native { HCD_NATIVE_COUNTERS.len() } else { 0 })
     for i in 0..total {
         let name = hcd_sample_counter_name(i)
@@ -691,7 +691,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     if host_os() == "linux" { compile = compile.arg("--link-lib=--build-id") }
     if opts.track_native { compile = try hcd_native_audit_command(compile) }
     let compiled = compile.output() catch { return Err("benchmark compilation failed") }
-    defer compiled.destroy()
+    defer compiled.drop()
     if hcd_bench_status(compiled) != 0 {
         let output = compiled.stdout_str() catch { "" }
         if output != "" { let _written = stage1_stderr(output) }
@@ -703,7 +703,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     while index < opts.warmup {
         let child = Cmd.new(program) catch { return Err("benchmark warmup failed") }
         let output = child.max_output_bytes(65536).output() catch { return Err("benchmark warmup failed") }
-        defer output.destroy()
+        defer output.drop()
         if hcd_bench_status(output) != 0 { return Err("benchmark warmup failed") }
         index += 1
     }
@@ -718,7 +718,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
         let before = unsafe { keel_monotonic_now_ns() }
         let child = Cmd.new(program) catch { return Err("cannot start benchmark iteration") }
         let output = child.max_output_bytes(65536).output() catch { return Err("cannot start benchmark iteration") }
-        defer output.destroy()
+        defer output.drop()
         let elapsed = (unsafe { keel_monotonic_now_ns() }) - before
         let status = hcd_bench_status(output)
         if status != 0 { return Err("benchmark iteration exited with status " + i64_text(status)) }
@@ -742,7 +742,7 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
     let envelope = starts_with(metadata, "{")
     let limits = build_json_raw(if envelope { metadata } else { text }, "logical_counters")
     let fields = Vec[HpsJsonField].new()
-    defer fields.destroy()
+    defer fields.drop()
     hps_json_fields(limits, fields) catch { return Err("baseline requires a logical_counters object") }
     if fields.is_empty() { return Err("baseline requires a logical_counters object") }
     if envelope && (build_json_raw(text, "schema_version") != "1" ||
@@ -782,7 +782,7 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
 
 fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
     let result = Vec[HcdBenchResult].new()
-    defer result.destroy()
+    defer result.drop()
     let selected = hcd_selected_coro_mode()
     let coro_mode = if selected == "auto" {
         if opts.opt == 0 { "stackful" } else { "stackless" }
@@ -864,7 +864,7 @@ fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let status = if report.latency.is_empty() { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
     let build_id = if report.build_id == "" { "null" } else { bmeta_quote(report.build_id) }
     let varying = Vec[String].new()
-    defer varying.destroy()
+    defer varying.drop()
     for counter in report.counters {
         if counter.varying { varying.push(counter.name) }
     }
@@ -938,7 +938,7 @@ fn hcd_run_bench(opts: HcdBenchOptions, profile: bool) -> i64 {
     let missing = report.missing
     let counters = report.counters
     let instructions = report.instructions
-    defer { latency.destroy(); missing.destroy(); counters.destroy(); instructions.destroy() }
+    defer { latency.drop(); missing.drop(); counters.drop(); instructions.drop() }
     if profile { hcd_print_profile(opts, report); return report.status }
     if opts.json { hcd_print_bench_json(opts, report); return report.status }
     let samples = report.samples
@@ -959,7 +959,7 @@ fn hcd_positional(arg: String) -> bool { return arg != "" && !starts_with(arg, "
 
 fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
     let libraries = Vec[String].new()
-    defer libraries.destroy()
+    defer libraries.drop()
     let mut opts = HcdBenchOptions {
         input: "", opt: 3, iterations: if profile { 1 } else { 10 }, warmup: if profile { 0 } else { 1 },
         baseline: "", pmu: false, json: false, metric: "cpu",
@@ -1025,7 +1025,7 @@ fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
     if opts.input == "" { return hcd_usage(usage, false) }
     if profile {
         let metrics = split_vec(opts.metric, ",")
-        defer metrics.destroy()
+        defer metrics.drop()
         for metric in metrics {
             if !hcd_profile_metric(metric) && hcd_counter_index(metric) < 0 {
                 return hcd_usage("unknown profile metric: " + metric, false)
@@ -1164,7 +1164,7 @@ pub fn hcd_codegen_tool_args(hooks: HcdHooks, args: Vec[String]) -> i64 {
 pub fn hcd_codegen_tool(hooks: HcdHooks, argc: i64) -> i64 {
     if argc < 2 || argc > unsafe { keel_argc() } { return 2 }
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     for i in 0..argc { args.push(unsafe { keel_argv(i) }) }
     return hcd_codegen_tool_args(hooks, args)
 }

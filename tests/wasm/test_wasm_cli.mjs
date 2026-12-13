@@ -98,7 +98,7 @@ async function standalone(compiler, work, stage1) {
   await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
-    defer bytes.destroy()
+    defer bytes.drop()
     let data = bytes.as_mut_ptr()
     let value: u8 = 42
     let fallback: u8 = 0
@@ -183,7 +183,7 @@ fn main() -> i64 {
         box.value
     })
     assert_eq(island.with_mut(|box: ref mut Box| -> i64 { box.value }), 42)
-    island.destroy()
+    island.drop()
     return result
 }
 `)
@@ -533,7 +533,7 @@ fn main() -> i64 {
         Ok(value) => value,
         Err(_) => { return 0 },
     }
-    defer bytes.destroy()
+    defer bytes.drop()
     let text = match bytes.to_str() {
         Ok(value) => value,
         Err(_) => { return 0 },
@@ -568,14 +568,14 @@ async function nestedEagerImports(compiler, work, stage1) {
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
     "    let mut gc = LocalGcMgr.create(65536)",
-    "    defer gc.destroy()",
+    "    defer gc.drop()",
     "    gc.collect()",
     ...(stage1 ? [
       "    let arena = ArenaMgr.create(65536)",
       "    defer arena.destroy()",
       "    let island = MutIsland[Box].create_with_mgr(arena, Box { value: 1 })",
     ] : ["    let island = MutIsland[Box].create(65536, Box { value: 1 })"]),
-    "    island.destroy()",
+    "    island.drop()",
     "    return first.mount() + 1",
     "}",
   ].join("\n"))
@@ -935,7 +935,7 @@ import std.bytes.{Bytes}
 
 pub fn read() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
-    defer bytes.destroy()
+    defer bytes.drop()
     let data = bytes.as_mut_ptr()
     let value: u8 = 42
     let fallback: u8 = 0
@@ -973,15 +973,15 @@ pub fn entropy_status() -> i64 {
     let bytes = random_bytes(1) catch error {
         return if error == CryptoErr.BackendUnavailable { 1 } else { 2 }
     }
-    defer bytes.destroy()
+    defer bytes.drop()
     return 0
 }
 
 fn main() -> i64 {
     let input = Bytes.from_str("abc") catch { return 1 }
-    defer input.destroy()
+    defer input.drop()
     let digest = sha512(input) catch { return 2 }
-    defer digest.destroy()
+    defer digest.drop()
     if hex_encode_bytes(ByteString.from_bytes(digest)) !=
         "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +
         "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f" { return 3 }
@@ -991,17 +991,17 @@ fn main() -> i64 {
     if data[0] != 3 || data[1] != 0 || data[2] != 7 { return 4 }
 
     let key = Bytes.with_capacity(32) catch { return 5 }
-    defer key.destroy()
+    defer key.drop()
     key.set_len(32)
     let nonce = Bytes.with_capacity(12) catch { return 6 }
-    defer nonce.destroy()
+    defer nonce.drop()
     nonce.set_len(12)
     let aad = Bytes.with_capacity(0) catch { return 7 }
-    defer aad.destroy()
+    defer aad.drop()
     let sealed = aes256_gcm_seal(key, nonce, aad, input) catch { return 8 }
-    defer sealed.destroy()
+    defer sealed.drop()
     let opened = aes256_gcm_open(key, nonce, aad, sealed) catch { return 9 }
-    defer opened.destroy()
+    defer opened.drop()
     return if opened.eq(input) { 42 } else { 10 }
 }
 `)

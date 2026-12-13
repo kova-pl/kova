@@ -2,22 +2,18 @@
 
 package std.http.hpack
 
+import dynamic_table
+import representation
+import types
+
 import std.bytes.{Bytes}
 
+@unique
 pub struct HpackEncoder {
     table: DynamicTable,
     huffman: bool,
     pending_min_size: i64,
     pending_final_size: i64,
-}
-
-fn encoder_append(output: Bytes, part: Bytes) -> Result[void, HpackErr] {
-    output.append_bytes(part) catch {
-        part.destroy()
-        return Err(HpackErr.BufferError)
-    }
-    part.destroy()
-    return Ok(void)
 }
 
 impl HpackEncoder {
@@ -52,97 +48,104 @@ impl HpackEncoder {
     }
 
     pub fn set_max_table_size(mut self, max_size: i64) -> Result[void, HpackErr] {
-        try self.table.set_max_size(max_size)
+        self.table.set_max_size(max_size)?
         self.queue_size_update(max_size)
         return Ok(void)
     }
 
     pub fn set_table_limit(mut self, limit: i64) -> Result[void, HpackErr] {
         let previous = self.table.max_size()
-        try self.table.set_limit(limit)
+        self.table.set_limit(limit)?
         if self.table.max_size() < previous {
             self.queue_size_update(self.table.max_size())
         }
         return Ok(void)
     }
 
-    fn write_size_updates(self, output: Bytes) -> Result[void, HpackErr] {
+    fn write_size_updates(self, mut output: Bytes) -> Result[void, HpackErr] {
         if self.pending_final_size < 0 {
             return Ok(void)
         }
         if self.pending_min_size != self.pending_final_size {
-            try encoder_append(output, try encode_table_size_update(self.pending_min_size))
+            let minimum = encode_table_size_update(self.pending_min_size)?
+            representation_append(mut output, move minimum)?
         }
-        try encoder_append(output, try encode_table_size_update(self.pending_final_size))
+        let update = encode_table_size_update(self.pending_final_size)?
+        representation_append(mut output, move update)?
         return Ok(void)
     }
 
     fn encode_one(
         mut self,
-        output: Bytes,
+        mut output: Bytes,
         field: HeaderField,
         indexing: HeaderIndexing,
     ) -> Result[void, HpackErr] {
         let name_index = self.table.find_name_bytes(field.name) ?? 0
-        let encoded = try encode_literal(field, name_index, indexing, self.huffman)
-        try encoder_append(output, encoded)
+        let encoded = encode_literal(field, name_index, indexing, self.huffman)?
+        representation_append(mut output, move encoded)?
         if indexing == HeaderIndexing.Incremental {
-            try self.table.add(field)
+            self.table.add(field)?
         }
         return Ok(void)
     }
 
     fn encode_indexed_or_literal(
         mut self,
-        output: Bytes,
+        mut output: Bytes,
         field: HeaderField,
     ) -> Result[void, HpackErr] {
         let Some(index) = self.table.find_exact_bytes(field.name, field.value) else {
-            return self.encode_one(output, field, HeaderIndexing.Incremental)
+            return self.encode_one(mut output, field, HeaderIndexing.Incremental)
         }
-        return encoder_append(output, try encode_indexed(index))
+        let encoded = encode_indexed(index)?
+        return representation_append(mut output, move encoded)
     }
 
-    fn write_fields(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
+    fn write_fields(mut self, mut output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
     -> Result[void, HpackErr] {
         for field in fields {
             match policy {
-                Some(indexing) => try self.encode_one(output, field, indexing),
-                None => try self.encode_indexed_or_literal(output, field),
+                Some(indexing) => self.encode_one(mut output, field, indexing)?,
+                None => self.encode_indexed_or_literal(mut output, field)?,
             }
         }
         return Ok(void)
     }
 
-    fn write_block(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
+    fn write_block(mut self, mut output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
     -> Result[void, HpackErr] {
-        try self.write_size_updates(output)
+        self.write_size_updates(mut output)?
         if fields.len() == 0 || (policy != None && policy != Some(HeaderIndexing.Incremental)) {
-            return self.write_fields(output, fields, policy)
+            return self.write_fields(mut output, fields, policy)
         }
 
         // Lookups within the block see prior insertions and evictions. The live
         // table owns its existing entries until the entire block succeeds.
-        let mut staged = self
-        staged.table = try self.table.stage()
-        staged.write_fields(output, fields, policy) catch error {
-            staged.table.destroy()
+        let mut staged = HpackEncoder {
+            table: self.table.stage()?,
+            huffman: self.huffman,
+            pending_min_size: -1,
+            pending_final_size: -1,
+        }
+        staged.write_fields(mut output, fields, policy) catch error {
+            staged.drop()
             return Err(error)
         }
-        self.table.commit(staged.table)
-        return Ok(void)
+        let HpackEncoder { table: move table, .. } = move staged
+        return self.table.commit(move table)
     }
 
     fn encode_block(mut self, fields: []HeaderField, policy: Option[HeaderIndexing])
     -> Result[Bytes, HpackErr] {
-        let output = Bytes.with_capacity(64) catch { return Err(HpackErr.BufferError) }
-        self.write_block(output, fields, policy) catch error {
-            output.destroy()
+        let mut output = Bytes.try_with_capacity(64) catch { return Err(HpackErr.BufferError) }
+        self.write_block(mut output, fields, policy) catch error {
+            output.drop()
             return Err(error)
         }
         self.pending_min_size = -1
         self.pending_final_size = -1
-        return Ok(output)
+        return Ok(move output)
     }
 
     // Encode a complete header block. Exact static or dynamic matches become
@@ -156,8 +159,11 @@ impl HpackEncoder {
     -> Result[Bytes, HpackErr] {
         return self.encode_block(fields, Some(indexing))
     }
+}
 
-    pub fn destroy(mut self) -> void {
-        self.table.destroy()
+impl Drop for HpackEncoder {
+    fn drop(move self) -> void {
+        let HpackEncoder { table: move table, .. } = move self
+        table.drop()
     }
 }

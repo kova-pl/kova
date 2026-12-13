@@ -435,7 +435,7 @@ fn main() -> i64 {
         update(target)
         return target.value
     })
-    island.destroy()
+    island.drop()
     assert_eq(result, 42)
     return 0
 }

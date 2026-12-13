@@ -23,16 +23,16 @@ fn exercise() -> Result[void, RwLockErr] {
 
     {
         let first = try lock.read()
-        defer first.destroy()
+        defer first.drop()
         let second = try lock.read()
-        defer second.destroy()
+        defer second.drop()
         require("two readers share the value", first.get() == 7 && second.get() == 7)
         let shared = lock.snapshot()
         require("reader count", shared.readers == 2 && !shared.writer && !shared.upgrader)
 
         match lock.try_write() {
             Some(move writer) => {
-                writer.destroy()
+                writer.drop()
                 require("try_write must fail beside readers", false)
             },
             None => require("try_write fails beside readers", true),
@@ -45,12 +45,12 @@ fn exercise() -> Result[void, RwLockErr] {
         require("upgrader coexists with readers", upgradable.get() == 7)
         match lock.try_upgradable_read() {
             Some(move extra) => {
-                extra.destroy()
+                extra.drop()
                 require("second upgrader must be rejected", false)
             },
             None => require("single upgrader invariant", true),
         }
-        upgradable.destroy()
+        upgradable.drop()
     }
     require("all shared counts drained", lock.snapshot().readers == 0 &&
         !lock.snapshot().upgrader && lock.snapshot().waiting == 0,
@@ -66,7 +66,7 @@ fn exercise() -> Result[void, RwLockErr] {
     require("update returns the new value", writer.update(|value| value + 3) == 14)
     require("write excludes readers", match lock.try_read() {
         Some(move guard) => {
-            guard.destroy()
+            guard.drop()
             false
         },
         None => true,
@@ -74,7 +74,7 @@ fn exercise() -> Result[void, RwLockErr] {
     )
     require("write excludes a second writer", match lock.try_write() {
         Some(move guard) => {
-            guard.destroy()
+            guard.drop()
             false
         },
         None => true,
@@ -91,22 +91,22 @@ fn exercise() -> Result[void, RwLockErr] {
     let extra_seen = match lock.try_read() {
         Some(move guard) => {
             let value = guard.get()
-            guard.destroy()
+            guard.drop()
             value == 14
         },
         None => false,
     }
     if !extra_seen {
-        downgraded.destroy()
+        downgraded.drop()
         return Err(RwLockErr.Other)
     }
     require("readers coexist after downgrade", true)
-    downgraded.destroy()
+    downgraded.drop()
 
     {
         let granted = try lock.write()
         let automatic = move granted
-        defer automatic.destroy()
+        defer automatic.drop()
         automatic.set(21)
     }
     require("defer releases a write guard", lock.snapshot().writer == false &&
@@ -117,7 +117,7 @@ fn exercise() -> Result[void, RwLockErr] {
     let read_expired = match lock.read_until(expired_deadline) {
         Err(RwLockErr.TimedOut) => true,
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             false
         },
         Err(_) => false,
@@ -125,7 +125,7 @@ fn exercise() -> Result[void, RwLockErr] {
     let write_expired = match lock.write_until(expired_deadline) {
         Err(RwLockErr.TimedOut) => true,
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             false
         },
         Err(_) => false,
@@ -133,7 +133,7 @@ fn exercise() -> Result[void, RwLockErr] {
     let upgradable_expired = match lock.upgradable_read_until(expired_deadline) {
         Err(RwLockErr.TimedOut) => true,
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             false
         },
         Err(_) => false,
@@ -149,7 +149,7 @@ fn exercise() -> Result[void, RwLockErr] {
     let expired = match lock.write_until(monotonic_now_ns() + 1_000_000) {
         Err(RwLockErr.TimedOut) => true,
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             false
         },
         Err(_) => false,
@@ -158,7 +158,7 @@ fn exercise() -> Result[void, RwLockErr] {
     require("timed-out waiter leaves no queue", lock.snapshot().waiting == 0 &&
         lock.snapshot().readers == 1,
     )
-    held.destroy()
+    held.drop()
     require("timeout did not steal the reader", lock.snapshot().readers == 0)
     lock.destroy()
 
@@ -169,16 +169,16 @@ fn exercise() -> Result[void, RwLockErr] {
     arena.destroy()
     let arena_reader = arena_lock.read() catch error { return Err(error) }
     require("arena-created lock retains its cell", arena_reader.get() == 31)
-    arena_reader.destroy()
+    arena_reader.drop()
     let arena_writer = arena_lock.write() catch error { return Err(error) }
     arena_writer.set(32)
-    arena_writer.destroy()
+    arena_writer.drop()
     let arena_upgradable = arena_lock.upgradable_read() catch error { return Err(error) }
     let arena_after = arena_lock.snapshot()
     require("arena-created lock retains its queue", arena_after.upgrader &&
         arena_after.readers == 0 && arena_after.waiting == 0,
     )
-    arena_upgradable.destroy()
+    arena_upgradable.drop()
     arena_lock.destroy()
 
     let poisoned = RwLock[i64].create(1)
@@ -187,14 +187,14 @@ fn exercise() -> Result[void, RwLockErr] {
     require("poison is visible", poisoned.is_poisoned())
     match poisoned.read() {
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             require("poisoned read must fail", false)
         },
         Err(RwLockErr.Poisoned) => require("poisoned read reports poison", true),
         Err(_) => require("poisoned read error kind", false),
     }
     require("poison does not erase the existing guard", read.get() == 1)
-    read.destroy()
+    read.drop()
     require("poisoned lock counts drain", poisoned.snapshot().readers == 0 &&
         poisoned.snapshot().waiting == 0,
     )
@@ -212,11 +212,11 @@ fn exercise() -> Result[void, RwLockErr] {
     let points = RwLock[Point].create(Point { x: 3, y: 4 })
     let point_writer = try points.write()
     point_writer.set(Point { x: 5, y: 12 })
-    point_writer.destroy()
+    point_writer.drop()
     let point_reader = try points.read()
     let point = point_reader.get()
     require("generic struct value", point.x == 5 && point.y == 12)
-    point_reader.destroy()
+    point_reader.drop()
     points.destroy()
     return Ok(void)
 }

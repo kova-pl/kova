@@ -490,7 +490,9 @@ def contract_violations(root: Path) -> list[Violation]:
                 body = declaration_body(masked, impl.end())
                 target = re.search(r"\bfor\s+(\w+)", impl[0])
                 impls.append((impl.end(), impl.end() + len(body), target[1] if target else impl[1]))
-                if re.search(r"\bpub\s+fn\s+(?:destroy|close|release|drop|free)\s*\((?:move |mut )?self\b", body):
+                if target and impl[1] == "Drop" and re.search(r"\bfn\s+drop\s*\(\s*move\s+self\s*\)", body):
+                    cleanup.add(target[1])
+                elif not target and re.search(r"\bpub\s+fn\s+(?:destroy|close|release|drop|free)\s*\((?:move |mut )?self\b", body):
                     cleanup.add(impl[1])
             for fn in re.finditer(r"\bfn\s+(\w+)[^{};]*\{", masked):
                 owner = next((name for start, end, name in impls if start <= fn.start() < end), None)

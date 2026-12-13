@@ -30,11 +30,11 @@ Builder form with automatic cleanup when adding an entry fails.
 fn site_assets() -> Result[EmbedFs, std.fs.capability.FsErr] {
     let mut builder = EmbedFs.builder()
     builder.add_file("config/default.toml", "mode = \"safe\"") catch error {
-        builder.destroy()
+        builder.drop()
         return Err(error)
     }
     builder.add_dir("public/empty") catch error {
-        builder.destroy()
+        builder.drop()
         return Err(error)
     }
     return builder.build()
@@ -48,7 +48,7 @@ ancestor of another entry.
 
 `EmbedFs.from_assets` is an alias for `EmbedFs.from_entries`.
 `EmbedFsBuilder` is move-only. `build` consumes it on success or error.
-Call `destroy` to abandon a builder before building.
+Call `drop` to abandon a builder before building.
 
 ## Read-Only Contract
 
@@ -89,6 +89,6 @@ truncating. Closing a snapshot releases its entries and is idempotent.
 
 ## Ownership
 
-`EmbedFs.destroy` releases the backend's node and handle tables. Close handles
+`EmbedFs.drop` releases the backend's node and handle tables. Close handles
 before destroying their backend. Handles do not extend backend lifetime.
 Use a backend serially or synchronize concurrent access to it.

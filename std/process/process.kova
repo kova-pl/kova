@@ -44,6 +44,7 @@ fn process_status_error(status: i64) -> ProcessErr {
     }
 }
 
+@unique
 struct ProcessOutput {
     exit_code: i64,
     signaled: bool,
@@ -53,11 +54,11 @@ struct ProcessOutput {
     stderr: Bytes,
 }
 
-impl ProcessOutput {
-    fn destroy(move self) -> void {
+impl Drop for ProcessOutput {
+    fn drop(move self) -> void {
         let ProcessOutput { stdout: move stdout, stderr: move stderr, .. } = move self
-        stdout.destroy()
-        stderr.destroy()
+        stdout.drop()
+        stderr.drop()
     }
 }
 
@@ -83,7 +84,7 @@ fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> R
         unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) }
     }
     if count < 0 || count > size {
-        bytes.destroy()
+        bytes.drop()
         return Err(ProcessErr.System)
     }
     bytes.set_len(count)
@@ -97,7 +98,7 @@ fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], options: i64, max_by
     }
     let stdout = try process_take_bytes(handle, 0)
     let stderr = process_take_bytes(handle, 1) catch error {
-        stdout.destroy()
+        stdout.drop()
         return Err(error)
     }
     let signal_num = builtin.to[i64](unsafe { keel_process_capture_signal(handle.raw()) })
@@ -144,6 +145,7 @@ fn run_process(program: String, arguments: []String, directory: Option[String], 
     return process_capture(handle, config, max_output_bytes, timeout_ns)
 }
 
+@unique
 pub struct CmdOutput {
     pub exit_code: i64,
     pub signaled: bool,
@@ -183,9 +185,11 @@ impl CmdOutput {
     pub fn stderr_len(self) -> i64 {
         return self.raw.stderr.len()
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.raw.destroy()
+impl Drop for CmdOutput {
+    fn drop(move self) -> void {
+        self.raw.drop()
     }
 }
 
@@ -212,6 +216,7 @@ fn shell_quote(value: String) -> String {
     return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
+@unique
 pub struct Cmd {
     program: String,
     argv: Vec[String],
@@ -307,7 +312,7 @@ impl Cmd {
 
     // Consumes the argument buffer, so a Cmd must not be reused after running.
     pub fn output(move self) -> Result[CmdOutput, ProcessErr] {
-        defer self.destroy()
+        defer self.drop()
         let timeout = try self.timeout_ns()
         let raw = try run_process(self.program, self.argv.as_slice(), self.directory, self.overrides.as_slice(), self.max_bytes, timeout)
         return Ok(CmdOutput {
@@ -322,17 +327,17 @@ impl Cmd {
     pub fn output_checked(move self) -> Result[CmdOutput, ProcessErr] {
         let output = try self.output()
         if output.timed_out {
-            output.destroy()
+            output.drop()
             return Err(ProcessErr.TimedOut)
         }
         if output.signaled {
             let code = if output.exit_code == 0 { 128 + output.signal_num } else { output.exit_code }
-            output.destroy()
+            output.drop()
             return Err(ProcessErr.NonZeroExit(code))
         }
         if output.exit_code != 0 {
             let code = output.exit_code
-            output.destroy()
+            output.drop()
             return Err(ProcessErr.NonZeroExit(code))
         }
         return Ok(output)
@@ -341,7 +346,7 @@ impl Cmd {
     pub fn status(move self) -> Result[i64, ProcessErr] {
         let output = try self.output()
         if output.timed_out {
-            output.destroy()
+            output.drop()
             return Err(ProcessErr.TimedOut)
         }
         let code = if output.signaled && output.exit_code == 0 {
@@ -349,14 +354,16 @@ impl Cmd {
         } else {
             output.exit_code
         }
-        output.destroy()
+        output.drop()
         return Ok(code)
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for Cmd {
+    fn drop(move self) -> void {
         let Cmd { argv: move argv, overrides: move overrides, .. } = move self
-        argv.destroy()
-        overrides.destroy()
+        argv.drop()
+        overrides.drop()
     }
 }
 
@@ -380,7 +387,7 @@ pub fn current_dir() -> Result[String, ProcessErr] {
     let directory = unsafe { keel_os_cwd() }
     if directory == "" { return Err(ProcessErr.System) }
     let buffer = Bytes.from_str(directory) catch { return Err(ProcessErr.System) }
-    defer buffer.destroy()
+    defer buffer.drop()
     return Ok(buffer.to_str() catch { return Err(ProcessErr.InvalidUtf8) })
 }
 

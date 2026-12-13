@@ -3,6 +3,7 @@
 package std.http
 
 import std.bytes.{Bytes}
+import std.collections.{Deque}
 import std.net
 import std.tls
 import std.fmt
@@ -104,7 +105,7 @@ impl HttpClientConn {
             return Err(HttpErr.OutOfMemory)
         }
         incoming.body.collect(mut body) catch error {
-            body.destroy()
+            body.drop()
             return Err(error)
         }
         return Ok(HttpResponse {
@@ -199,7 +200,7 @@ impl HttpClientConn {
         let mut i = 0
         while i < chunks.len() {
             let bytes = try http_bytes_from_text(chunks[i])
-            defer bytes.destroy()
+            defer bytes.drop()
             try writer.write_chunk(bytes.as_slice())
             i += 1
         }
@@ -374,26 +375,39 @@ pub struct HttpTestClient {
     handler: Option[HttpRouteHandler],
 }
 
+impl HttpRouter {
+    // The client owns its table. Route strings and callbacks remain shared.
+    fn test_routes(self) -> HttpRouter {
+        let mut routes = Deque[HttpRoute].with_capacity(self.routes.len())
+        let mut i = 0
+        while i < self.routes.len() {
+            routes.push_back(self.routes.iter_get(i))
+            i += 1
+        }
+        return HttpRouter { routes: move routes }
+    }
+}
+
 impl HttpTestClient {
-    pub fn create(router: HttpRouter, chain: MiddlewareChain) -> HttpTestClient {
-        return HttpTestClient { router: router, chain: chain, handler: None }
+    pub fn create(mut router: HttpRouter, move chain: MiddlewareChain) -> HttpTestClient {
+        return HttpTestClient { router: router.test_routes(), chain: move chain, handler: None }
     }
 
     // Supply the same shared route-ID handler that dispatch() receives in production.
-    pub fn create_with_handler(router: HttpRouter, chain: MiddlewareChain,
+    pub fn create_with_handler(mut router: HttpRouter, move chain: MiddlewareChain,
         handler: HttpRouteHandler) -> HttpTestClient {
-        return HttpTestClient { router: router, chain: chain, handler: Some(handler) }
+        return HttpTestClient { router: router.test_routes(), chain: move chain, handler: Some(handler) }
     }
 
-    pub fn simple(router: HttpRouter) -> HttpTestClient {
+    pub fn simple(mut router: HttpRouter) -> HttpTestClient {
         let hooks: []HttpMiddleware = []
-        return HttpTestClient.create(router, MiddlewareChain.create(hooks, http_test_default_recover))
+        return HttpTestClient.create(mut router, MiddlewareChain.create(hooks, http_test_default_recover))
     }
 
-    pub fn simple_with_handler(router: HttpRouter, handler: HttpRouteHandler) -> HttpTestClient {
+    pub fn simple_with_handler(mut router: HttpRouter, handler: HttpRouteHandler) -> HttpTestClient {
         let hooks: []HttpMiddleware = []
         return HttpTestClient.create_with_handler(
-            router, MiddlewareChain.create(hooks, http_test_default_recover), handler)
+            mut router, MiddlewareChain.create(hooks, http_test_default_recover), handler)
     }
 
     pub fn get(self, path: String) -> RoutedResponse {
@@ -424,9 +438,14 @@ impl HttpTestClient {
         let mut request = HttpRequest {
             method: method, path: target.path, query: target.query, headers: headers, body: http_text_bytes(body),
         }
-        if let Some(handler) = self.handler {
-            return self.router.dispatch(move request, self.chain, handler)
+        let selection = self.router.select(request.method, request.path)
+        let invoker = match selection.handler {
+            Some(handler) => RouteInvoker.Closure(handler),
+            None => match self.handler {
+                Some(handler) => RouteInvoker.Handler(handler),
+                None => RouteInvoker.None,
+            },
         }
-        return self.router.handle_with_middleware(move request, self.chain)
+        return self.chain.run_invoke(move request, selection.matched, invoker)
     }
 }

@@ -186,14 +186,14 @@ fn main() -> i64 {
     let source = "KIR 2\nFN first i64\nRET (int 1)\nENDFN\nFN second i64\nRET (int 2)\nENDFN\n"
     let digest = kpir_declaration_digest("old declaration") catch { return 1 }
     let reads = Vec[KpirDeclarationRead].new()
-    defer reads.destroy()
+    defer reads.drop()
     reads.push(KpirDeclarationRead { function: "first", declaration: "const example.VALUE", digest: digest })
     reads.push(KpirDeclarationRead { function: "second", declaration: "layout example.Pair", digest: digest })
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         let contracts = Vec[PirEffectContract].new()
-        defer contracts.destroy()
+        defer contracts.drop()
         let (pir, verification) = try lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))
         defer pir.destroy()
         match verification { PirVerification.Published => {}, _ => { return Ok(2) }, }
@@ -203,17 +203,17 @@ fn main() -> i64 {
 
 fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
     let encoded = kpir_encode(pir) catch { return 8 }
-    defer encoded.destroy()
+    defer encoded.drop()
     if encoded.at(4) != Some(2) { return 9 }
     let decoded = kpir_decode(encoded) catch { return 10 }
     defer decoded.destroy()
     let changed = kpir_declaration_digest("new declaration") catch { return 11 }
     let current = HashMap[String, PirDigest].create()
-    defer current.destroy()
+    defer current.drop()
     let _constant = current.insert("const example.VALUE", changed)
     let _layout = current.insert("layout example.Pair", digest)
     let invalidated = HashSet[u32].create()
-    defer invalidated.destroy()
+    defer invalidated.drop()
     kpir_invalidate(decoded.read_pools(), current, invalidated) catch { return 12 }
     if invalidated.len() != 1 || !invalidated.contains(0) { return 13 }
     return 0

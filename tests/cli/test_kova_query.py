@@ -141,6 +141,9 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
 
     def test_index_is_reproducible(self):
         rows, examples = generator.build_rows(ROOT)
+        vec, = rows["e:std.collections.vec"]
+        self.assertIn(".drop()", vec["card"]["cleanup"])
+        self.assertIn("drop(move self) -> void", vec["_members"])
         self.assertNotIn("i:std.err.isolationbody.isolationcall", rows)
         self.assertNotIn("e:contextlayout.write_record", rows)
         version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
@@ -358,7 +361,8 @@ class KovaQueryTests(unittest.TestCase):
         methods = full["card"]["members"]
         self.assertEqual(len(methods), vec["card"]["total_members"])
         self.assertTrue(all("(" in method for method in methods))
-        self.assertIn("destroy(", self.run_query("Vec", "--full").stdout.decode())
+        self.assertIn(".drop()", vec["card"]["cleanup"])
+        self.assertIn("drop(", self.run_query("Vec", "--full").stdout.decode())
         limited, = self.query_json("Vec", "--limit=8")["results"]
         self.assertEqual(limited["card"]["members"], methods[:8])
         preview, = self.query_json("std.url.Url")["results"]

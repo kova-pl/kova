@@ -225,7 +225,7 @@ impl MemoryWriter {
     pub fn from_slice(src: []u8) -> Result[MemoryWriter, IoErr] {
         let mut writer = MemoryWriter.new()
         write_all(mut writer, src) catch error {
-            writer.destroy()
+            writer.drop()
             return Err(error)
         }
         return Ok(move writer)
@@ -259,9 +259,11 @@ impl MemoryWriter {
     pub fn clear(mut self) -> void {
         self.data.clear()
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.data.destroy()
+impl Drop for MemoryWriter {
+    fn drop(move self) -> void {
+        self.data.drop()
     }
 }
 
@@ -310,6 +312,7 @@ impl[R: Reader] Reader for LimitedReader[R] {
 
 /// Buffered adapter for copyable Reader values. For an owned unique File use
 /// std.fs.BufFileReader, which also consumes or returns the file on teardown.
+@unique
 pub struct BufReader[R] {
     inner: R,
     buffer: Bytes,
@@ -362,11 +365,11 @@ impl[R: Reader] BufReader[R] {
         }
         let mut out = io_allocate_buffer(if max_len < 128 { max_len } else { 128 })
         let result = self.read_until_into(mut out, delim, max_len) catch error {
-            out.destroy()
+            out.drop()
             return Err(error)
         }
         if !result {
-            out.destroy()
+            out.drop()
             return Ok(None)
         }
         return Ok(Some(out))
@@ -399,7 +402,7 @@ impl[R: Reader] BufReader[R] {
         let raw = try self.read_until(10, max_len)
         let Some(move value) = raw else { return Ok(None) }
         let mut bytes = move value
-        defer bytes.destroy()
+        defer bytes.drop()
         let len = bytes.len()
         let mut end = len
         if end > 0 && (bytes.at(end - 1) ?? 0) == 10 {
@@ -419,11 +422,11 @@ impl[R: Reader] BufReader[R] {
         }
         let mut out = io_allocate_buffer(n)
         self.read_up_to(mut out, n) catch error {
-            out.destroy()
+            out.drop()
             return Err(error)
         }
         if out.len() != n {
-            out.destroy()
+            out.drop()
             return Err(IoErr.UnexpectedEof)
         }
         return Ok(out)
@@ -433,7 +436,7 @@ impl[R: Reader] BufReader[R] {
         if max_bytes < 0 { return Err(IoErr.InvalidInput) }
         let mut out = io_allocate_buffer(if max_bytes < 1024 { max_bytes } else { 1024 })
         self.read_up_to(mut out, max_bytes) catch error {
-            out.destroy()
+            out.drop()
             return Err(error)
         }
         return Ok(out)
@@ -446,9 +449,11 @@ impl[R: Reader] BufReader[R] {
         }
         return Ok(void)
     }
+}
 
-    pub fn destroy(move self) -> void {
-        self.buffer.destroy()
+impl[R: Reader] Drop for BufReader[R] {
+    fn drop(move self) -> void {
+        self.buffer.drop()
     }
 }
 
@@ -472,6 +477,7 @@ impl[R: Reader] Reader for BufReader[R] {
 
 /// Buffered adapter for copyable Writer values. For an owned unique File use
 /// std.fs.BufFileWriter, which also consumes or returns the file on teardown.
+@unique
 pub struct BufWriter[W] {
     inner: W,
     buffer: Bytes,
@@ -508,18 +514,20 @@ impl[W: Writer] BufWriter[W] {
         return Ok(void)
     }
 
-    pub fn destroy(move self) -> void {
-        (move self).finish() catch {}
-    }
-
     /// Flush and free the buffer even on error. The caller still owns the inner
     /// writer. Inspect this result when discarding flush errors is unacceptable.
     pub fn finish(move self) -> Result[void, IoErr] {
         let mut writer = move self
         let result = writer.flush()
         let BufWriter { buffer: move buffer, inner: move inner, .. } = move writer
-        buffer.destroy()
+        buffer.drop()
         return result
+    }
+}
+
+impl[W: Writer] Drop for BufWriter[W] {
+    fn drop(move self) -> void {
+        (move self).finish() catch {}
     }
 }
 

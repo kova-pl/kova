@@ -31,7 +31,7 @@ class ContainerTests(unittest.TestCase):
             reads = "".join(f"    let v{i} = b.{name}\n" for i, name in enumerate(fields))
             source.write_text("import std.mem.{Block}\nfn main() {\n"
                               "    let b = Block[i64].new()\n" + reads +
-                              "    let frozen = (move b).freeze()\n    b.destroy()\n}\n")
+                              "    let frozen = (move b).freeze()\n    b.drop()\n}\n")
             run = subprocess.run(
                 [COMPILER, "check", source.relative_to(ROOT)], cwd=ROOT, timeout=280,
                 capture_output=True, text=True,

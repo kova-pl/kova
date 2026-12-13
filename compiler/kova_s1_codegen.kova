@@ -128,7 +128,7 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     let retain = verify_lowering || verify_final
     let header = Vec[String].new()
     let body = Vec[String].new()
-    defer { header.destroy(); body.destroy() }
+    defer { header.drop(); body.drop() }
     let status = compile_program(st, starts, timings, true, opts.build_timings,
         Some(KirCheckOutput { header: header, body: body, retain: retain }))
     if status == "" || !retain { return status }
@@ -142,7 +142,7 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
         })
         return status
     }
-    defer live.destroy()
+    defer live.drop()
     if !stage1_verify_check_lines(st, live, input, verify_lowering, st.hir_frontend_bodies) { return "" }
     if let Some(codegen) = opts.pir_codegen {
         if !codegen(st, live) { return "" }
@@ -158,7 +158,7 @@ fn stage1_restore_loaded_sources(project: i64, packed: Bytes) {
     while let Some(end) = packed.index_of_byte(0, start) {
         if end > start {
             let path = packed.slice(start, end) catch { return }
-            defer path.destroy()
+            defer path.drop()
             if let Ok(text) = path.to_str() { host_record_loaded_source(project, text) }
         }
         start = end + 1
@@ -175,17 +175,17 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
     ])
     let result = host_frontend_check(opts.frontend, project, input, key, false, || {
         let diagnosed = Vec[bool].with_capacity(1)
-        defer diagnosed.destroy()
+        defer diagnosed.drop()
         diagnosed.push(false)
         let capture = Vec[CheckDiagnosticSnapshot].with_capacity(1)
-        defer capture.destroy()
+        defer capture.drop()
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
         if opts.json_diagnostics { check_options.check_capture = Some(capture) }
         let mut diag_buf = Bytes.try_with_capacity(0) catch { return ("failed", false) }
-        defer diag_buf.destroy()
+        defer diag_buf.drop()
         let mut loaded_buf = Bytes.try_with_capacity(0) catch { return ("failed", false) }
-        defer loaded_buf.destroy()
+        defer loaded_buf.drop()
         let verification_arena = ArenaMgr.create(9223372036854775807)
         let (ok, has_diag) = with (mem: verification_arena) {
             let frontend_arena = ArenaMgr.create(9223372036854775807)
@@ -266,7 +266,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     stage_mem_mark(st.trace_memory, "frontend_start")
     st.std_sdk = host_std_sdk_open(opts.std_sdk)
     if st.std_sdk.is_some() { st.std_sdk_entries = Some(Vec[HpbStdSdkEntry].new()) }
-    defer { if let Some(entries) = st.std_sdk_entries { entries.destroy() } }
+    defer { if let Some(entries) = st.std_sdk_entries { entries.drop() } }
     st.reject_todo = opts.reject_todo
     if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf(false)) }
     st.check_diagnostics = opts.check_diagnostics
@@ -442,7 +442,7 @@ fn stage1_codegen_project(project: i64) -> i64 {
         host_project_cwd(project), host_project_input_count(project), host_project_x_dependency(project)) }
     if handle == 0 { return 0 }
     let overlays = host_project_overlays(project)
-    defer overlays.destroy()
+    defer overlays.drop()
     for overlay in overlays {
         if unsafe { hcd_overlay_add(handle, overlay.path, overlay.text) } != 0 {
             unsafe { hcd_project_close(handle) }
@@ -527,7 +527,7 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
         if direct_target != "" {
             match stage1_direct_debug_object(opts, kir, input, direct_target) {
                 Ok(contents) => {
-                    defer contents.destroy()
+                    defer contents.drop()
                     if unsafe { host_create_output_directory(output) } != 0 { return 1 }
                     if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                     direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + ")")
@@ -542,7 +542,7 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
         } else if opts.target == DIRECT_AARCH64_LINUX && !opts.verify_llvm && !inspect_ir && opts.coro_mode != "stackless" {
             match direct_aarch64_object(kir, input) {
                 Ok(contents) => {
-                    defer contents.destroy()
+                    defer contents.drop()
                     if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                     direct_backend_note(opts, "direct (aarch64 ELF64)")
                     if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
@@ -594,9 +594,9 @@ fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: Cl
                             timings: i64, cache_open: i64, todos: Vec[TestTodoCase],
                             test_frontend_arena: Option[ArenaMgr]) -> String {
     let mut kir_buf = Bytes.try_with_capacity(0) catch { return "" }
-    defer kir_buf.destroy()
+    defer kir_buf.drop()
     let mut loaded_buf = Bytes.try_with_capacity(0) catch { return "" }
-    defer loaded_buf.destroy()
+    defer loaded_buf.drop()
     let frontend_arena = test_frontend_arena ?? { ArenaMgr.create(9223372036854775807) }
     let copy_ok = with (mem: frontend_arena) {
         let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos))
@@ -648,12 +648,12 @@ fn kpir_cache_path(opts: CliOptions, command: String, input: String) -> String {
 fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String, PirDigest],
                          readers: HashSet[String]) {
     let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return }
-    defer bytes.destroy()
+    defer bytes.drop()
     let previous = kpir_decode(bytes) catch { return }
-    defer previous.destroy()
+    defer previous.drop()
     let pools = previous.read_pools()
     let invalidated = HashSet[u32].create()
-    defer invalidated.destroy()
+    defer invalidated.drop()
     kpir_invalidate(pools, current, invalidated) catch { return }
     for id in invalidated {
         let pod = pools.pods.index_get(builtin.to[i64](id))
@@ -664,7 +664,7 @@ fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String,
 
 fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) {
     let data = kpir_encode(pir) catch { return }
-    defer data.destroy()
+    defer data.drop()
     if data.len() > KPIR_CACHE_LIMIT { return }
     cache.fs.mkdir_all("kpir") catch { return }
     cache.fs.write_bytes_atomic(path, data) catch {}
@@ -673,7 +673,7 @@ fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) {
 fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
                          trace: bool) -> Result[void, String] {
     let reads = HashMap[u32, String].create()
-    defer reads.destroy()
+    defer reads.drop()
     for read in pools.decl_reads {
         let name = kpir_declaration_name(pools, read) catch { return Err("invalid PIR declaration read") }
         let prefix = reads.get(read.pod) ?? ""
@@ -725,7 +725,7 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             } else { None }
             defer { if let Some(open) = cache { build_cas_close(open) } }
             let invalidated = HashSet[String].create()
-            defer invalidated.destroy()
+            defer invalidated.drop()
             if let Some(open) = cache {
                 if let Some(reads) = st.kpir_read_capture {
                     kpir_previous_readers(open, cache_path, reads.digests, invalidated)
@@ -733,14 +733,13 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             }
             try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1")
             let nodes = Vec[LilKirNode].new()
-            defer nodes.destroy()
+            defer nodes.drop()
             let mut tls = false
             for i in 0..forms.len() {
                 let line = forms.index_get(i)
                 tls = tls || str_starts_with(line, "ATTR fn $tls.")
                 try lil_scan_line(nodes, line, i + 1)
             }
-            try lil_template_types(nodes)
             stage_mem_mark(st.trace_memory, "pir_default_codegen")
             let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: tls })
             stage_mem_mark(st.trace_memory, "pir_default_codegen_finished")
@@ -759,11 +758,11 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
                              backend: LilBackend, input: String, library_output: i64, release_cgus: bool) -> i64 {
     let testing = command == "test"
     let todos = Vec[TestTodoCase].new()
-    defer todos.destroy()
+    defer todos.drop()
     let arena = opts.depfile_arena ?? { ArenaMgr.create(9223372036854775807) }
     defer { if opts.depfile_arena.is_none() { arena.destroy() } }
     let status = Vec[i64].with_capacity(1)
-    defer status.destroy()
+    defer status.drop()
     status.push(1)
     let mut typed = opts
     typed.check_without_kir = true
@@ -842,7 +841,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         if testing { Some(ArenaMgr.create(9223372036854775807)) } else { None }
     defer { if let Some(arena) = test_frontend_arena { arena.destroy() } }
     let todos = Vec[TestTodoCase].new()
-    defer todos.destroy()
+    defer todos.drop()
     let kir = if cache_mode == 1 {
         capture_frontend_timings(opts.frontend, timings)
         unsafe { host_frontend_kir(opts.frontend) }
@@ -971,7 +970,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
         libraries = unsafe { host_native_link_args(project) }
     } else if opts.std_sdk != "" {
         let archives = host_std_sdk_archives(project, opts.std_sdk)
-        defer archives.destroy()
+        defer archives.drop()
         for path in archives { libraries = libraries + "\n" + path + "\n" }
     }
     if !str_eq(opts.probe, "") {
@@ -1010,7 +1009,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
                 libraries == "" && opts.coro_mode != "stackless" {
                 match direct_wasm32_object(kir) {
                     Ok(contents) => {
-                        defer contents.destroy()
+                        defer contents.drop()
                         if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                         direct_backend_note(opts, "direct (wasm32)")
                         if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
@@ -1028,7 +1027,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
                 let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
                 match stage1_direct_debug_object(opts, kir, input, direct_target) {
                     Ok(contents) => {
-                        defer contents.destroy()
+                        defer contents.drop()
                         let obj_out = if !str_eq(object_path, "") { object_path } else { stage1_direct_object_path(project, output, direct_target) }
                         if unsafe { host_create_output_directory(obj_out) } != 0 { return 1 }
                         if unsafe { host_create_output_directory(output) } != 0 { return 1 }
@@ -1120,7 +1119,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
     if (opts.backend == "direct" || strict_run) && direct_run_target != "" && opts.opt_level == 0 {
         match direct_x86_64_object_for_target(kir, input, direct_run_target) {
             Ok(contents) => {
-                defer contents.destroy()
+                defer contents.drop()
                 let obj_tmp = if !str_eq(opts.object_path, "") {
                     opts.object_path
                 } else {

@@ -3,6 +3,7 @@
 package std.math
 
 import std.collections.{Vec}
+import std.mem.buffer.{buffer_alloc, buffer_copy, buffer_free}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
 
 const INLINE_LIMBS: i64 = 4
@@ -11,14 +12,16 @@ pub enum BigIntErr {
     InvalidSyntax,
     Underflow,
     DivisionByZero,
+    OutOfMemory,
 }
 
-// Arithmetic returns independent results. Spilled values are backed by a Vec
-// in the active memory scope. Release each owned result once outside an arena.
+// Arithmetic returns independent results. Spilled values own a heap buffer.
+// Release each owned result once.
 // Assigning a value copies its handle. Use clone for independent ownership.
 pub struct BigUint {
     inline: [4]u32,
-    heap: Option[Vec[u32]],
+    heap: i64,
+    heap_capacity: i64,
     count: i64,
 }
 
@@ -38,8 +41,17 @@ fn bit_word(a: u32, b: u32, op: BitOperation) -> u32 {
     }
 }
 
-fn more_limbs(a: BigUint, b: BigUint) -> i64 {
-    return if a.count > b.count { a.count } else { b.count }
+fn more_limbs(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
+// Only callers with an infallible public signature may assert on allocation.
+fn require_limbs(allocation: Result[BigUint, BigIntErr]) -> BigUint {
+    let Ok(value) = allocation else {
+        assert_msg(false, "BigUint capacity allocation failed")
+        return BigUint.zero()
+    }
+    return value
 }
 
 impl BigUint {
@@ -50,7 +62,7 @@ impl BigUint {
 
     @no_alloc
     pub fn zero() -> BigUint {
-        return BigUint { inline: [0; 4], heap: None, count: 0 }
+        return BigUint { inline: [0; 4], heap: 0, heap_capacity: 0, count: 0 }
     }
 
     @no_alloc
@@ -61,59 +73,73 @@ impl BigUint {
         let low = builtin.truncate[u32](value)
         let high = builtin.truncate[u32](value >> 32)
         let count = if high != 0 { 2 } else { if low != 0 { 1 } else { 0 } }
-        return BigUint { inline: [low, high, 0, 0], heap: None, count: count }
+        return BigUint { inline: [low, high, 0, 0], heap: 0, heap_capacity: 0, count: count }
     }
 
     fn with_len(count: i64) -> BigUint {
+        return require_limbs(BigUint.try_with_len(count))
+    }
+
+    fn try_with_len(count: i64) -> Result[BigUint, BigIntErr] {
         let mut value = BigUint.zero()
         value.count = count
         if count > INLINE_LIMBS {
-            let heap = Vec[u32].with_capacity(count)
+            let capacity = if count < INLINE_LIMBS * 2 { INLINE_LIMBS * 2 } else { count }
+            let Some(bytes) = capacity.checked_mul(4) else { return Err(BigIntErr.OutOfMemory) }
+            let heap = buffer_alloc(0, bytes, 8)
+            if heap == 0 { return Err(BigIntErr.OutOfMemory) }
             let mut i = 0
             while i < count {
-                heap.push(0)
+                unsafe { ptr_store[u32](heap, i, 0) }
                 i += 1
             }
-            value.heap = Some(heap)
+            value.heap = heap
+            value.heap_capacity = capacity
         }
-        return value
+        return Ok(value)
     }
 
     fn word(self, index: i64) -> u32 {
         if index >= self.count { return 0 }
-        if let Some(heap) = self.heap { return heap.index_get(index) }
+        if self.heap != 0 { return unsafe { ptr_load[u32](self.heap, index) } }
         return self.inline[index]
     }
 
     fn put(mut self, index: i64, word: u32) -> void {
-        if let Some(heap) = self.heap {
-            let _ = heap.set(index, word)
+        if self.heap != 0 {
+            unsafe { ptr_store[u32](self.heap, index, word) }
         } else {
             self.inline[index] = word
         }
     }
 
     fn append(mut self, word: u32) -> void {
-        if let Some(heap) = self.heap {
-            // A scratch value can retain slots above its logical length.
-            if self.count < heap.len() {
-                let _ = heap.set(self.count, word)
+        let appended = self.try_append(word)
+        assert_msg(appended, "BigUint capacity allocation failed")
+    }
+
+    fn try_append(mut self, word: u32) -> bool {
+        let capacity = if self.heap == 0 { INLINE_LIMBS } else { self.heap_capacity }
+        if self.count == capacity {
+            let Some(bytes) = capacity.checked_mul(8) else { return false }
+            let heap = buffer_alloc(0, bytes, 8)
+            if heap == 0 { return false }
+            if self.heap != 0 {
+                buffer_copy(heap, self.heap, self.count * 4)
+                buffer_free(self.heap, self.heap_capacity, 8)
             } else {
-                heap.push(word)
+                let mut i = 0
+                while i < self.count {
+                    unsafe { ptr_store[u32](heap, i, self.inline[i]) }
+                    i += 1
+                }
             }
-        } else if self.count < INLINE_LIMBS {
-            self.inline[self.count] = word
-        } else {
-            let heap = Vec[u32].with_capacity(INLINE_LIMBS * 2)
-            let mut i = 0
-            while i < INLINE_LIMBS {
-                heap.push(self.inline[i])
-                i += 1
-            }
-            heap.push(word)
-            self.heap = Some(heap)
+            self.heap = heap
+            self.heap_capacity = capacity * 2
         }
+        self.put(self.count, word)
         self.count += 1
+        return true
     }
 
     fn trim(mut self) -> void {
@@ -125,31 +151,36 @@ impl BigUint {
     fn normalize(mut self) -> BigUint {
         self.trim()
         if self.count <= INLINE_LIMBS {
-            if let Some(heap) = self.heap {
+            if self.heap != 0 {
                 let mut i = 0
                 while i < self.count {
-                    self.inline[i] = heap.index_get(i)
+                    self.inline[i] = unsafe { ptr_load[u32](self.heap, i) }
                     i += 1
                 }
-                heap.release()
-                self.heap = None
+                buffer_free(self.heap, self.heap_capacity, 8)
+                self.heap = 0
+                self.heap_capacity = 0
             }
         }
         return self
     }
 
     pub fn release(self) -> void {
-        if let Some(heap) = self.heap { heap.release() }
+        if self.heap != 0 { buffer_free(self.heap, self.heap_capacity, 8) }
     }
 
     pub fn clone(self) -> BigUint {
-        let mut result = BigUint.with_len(self.count)
+        return require_limbs(self.try_clone())
+    }
+
+    fn try_clone(self) -> Result[BigUint, BigIntErr] {
+        let mut result = BigUint.try_with_len(self.count)?
         let mut i = 0
         while i < self.count {
             result.put(i, self.word(i))
             i += 1
         }
-        return result
+        return Ok(result)
     }
 
     pub fn is_zero(self) -> bool { return self.count == 0 }
@@ -186,7 +217,7 @@ impl BigUint {
     pub fn eq(self, other: BigUint) -> bool { return self.cmp(other) == 0 }
 
     pub fn add(self, other: BigUint) -> BigUint {
-        let count = more_limbs(self, other)
+        let count = more_limbs(self.count, other.count)
         let mut result = BigUint.with_len(count)
         let mut carry: u64 = 0
         let mut i = 0
@@ -215,18 +246,18 @@ impl BigUint {
 
     pub fn sub(self, other: BigUint) -> Result[BigUint, BigIntErr] {
         if self.cmp(other) < 0 { return Err(BigIntErr.Underflow) }
-        return Ok(self.difference(other))
-    }
-
-    fn difference(self, other: BigUint) -> BigUint {
-        let mut result = self.clone()
+        let mut result = self.try_clone()?
         result.subtract_into(other)
-        return result.normalize()
+        return Ok(result.normalize())
     }
 
     pub fn mul(self, other: BigUint) -> BigUint {
-        if self.is_zero() || other.is_zero() { return BigUint.zero() }
-        let mut result = BigUint.with_len(self.count + other.count - 1)
+        return require_limbs(self.try_mul(other))
+    }
+
+    fn try_mul(self, other: BigUint) -> Result[BigUint, BigIntErr] {
+        if self.is_zero() || other.is_zero() { return Ok(BigUint.zero()) }
+        let mut result = BigUint.try_with_len(self.count + other.count - 1)?
         let mut i = 0
         while i < self.count {
             let a = builtin.to[u64](self.word(i))
@@ -241,16 +272,17 @@ impl BigUint {
             }
             if i + j < result.count {
                 result.put(i + j, builtin.truncate[u32](carry))
-            } else if carry != 0 {
-                result.append(builtin.truncate[u32](carry))
+            } else if carry != 0 && !result.try_append(builtin.truncate[u32](carry)) {
+                result.release()
+                return Err(BigIntErr.OutOfMemory)
             }
             i += 1
         }
-        return result
+        return Ok(result)
     }
 
     // Also used by parsing and by division to shift in the next bit.
-    fn mul_add_small(mut self, factor: u64, digit: u64) -> void {
+    fn try_mul_add_small(mut self, factor: u64, digit: u64) -> bool {
         let mut carry = digit
         let mut i = 0
         while i < self.count {
@@ -259,7 +291,7 @@ impl BigUint {
             carry = product >> 32
             i += 1
         }
-        if carry != 0 { self.append(builtin.truncate[u32](carry)) }
+        return carry == 0 || self.try_append(builtin.truncate[u32](carry))
     }
 
     fn div_small(mut self, divisor: u64) -> u32 {
@@ -277,18 +309,22 @@ impl BigUint {
 
     pub fn div_rem(self, divisor: BigUint) -> Result[(BigUint, BigUint), BigIntErr] {
         if divisor.is_zero() { return Err(BigIntErr.DivisionByZero) }
-        if self.cmp(divisor) < 0 { return Ok((BigUint.zero(), self.clone())) }
+        if self.cmp(divisor) < 0 { return Ok((BigUint.zero(), self.try_clone()?)) }
         if divisor.count == 1 {
-            let mut quotient = self.clone()
+            let mut quotient = self.try_clone()?
             let remainder = quotient.div_small(builtin.to[u64](divisor.word(0)))
             return Ok((quotient.normalize(), BigUint.from_u64(builtin.to[u64](remainder))))
         }
-        let mut quotient = BigUint.with_len(self.count - divisor.count + 1)
+        let mut quotient = BigUint.try_with_len(self.count - divisor.count + 1)?
         let mut remainder = BigUint.zero()
         let mut i = self.bit_len()
         while i > 0 {
             i -= 1
-            remainder.mul_add_small(2, builtin.to[u64](self.bit(i)))
+            if !remainder.try_mul_add_small(2, builtin.to[u64](self.bit(i))) {
+                quotient.release()
+                remainder.release()
+                return Err(BigIntErr.OutOfMemory)
+            }
             if remainder.cmp(divisor) >= 0 {
                 remainder.subtract_into(divisor)
                 let slot = i / 32
@@ -300,17 +336,21 @@ impl BigUint {
     }
 
     pub fn mod(self, modulus: BigUint) -> Result[BigUint, BigIntErr] {
-        let (quotient, remainder) = try self.div_rem(modulus)
+        let (quotient, remainder) = self.div_rem(modulus)?
         quotient.release()
         return Ok(remainder)
     }
 
     pub fn shl(self, bits: i64) -> BigUint {
+        return require_limbs(self.try_shl(bits))
+    }
+
+    fn try_shl(self, bits: i64) -> Result[BigUint, BigIntErr] {
         assert(bits >= 0)
-        if self.is_zero() { return BigUint.zero() }
+        if self.is_zero() { return Ok(BigUint.zero()) }
         let offset = bits / 32
         let shift = builtin.bitcast[u64](bits % 32)
-        let mut result = BigUint.with_len(self.count + offset)
+        let mut result = BigUint.try_with_len(self.count + offset)?
         let mut carry: u64 = 0
         let mut i = 0
         while i < self.count {
@@ -319,8 +359,11 @@ impl BigUint {
             carry = word >> 32
             i += 1
         }
-        if carry != 0 { result.append(builtin.truncate[u32](carry)) }
-        return result
+        if carry != 0 && !result.try_append(builtin.truncate[u32](carry)) {
+            result.release()
+            return Err(BigIntErr.OutOfMemory)
+        }
+        return Ok(result)
     }
 
     pub fn shr(self, bits: i64) -> BigUint {
@@ -365,11 +408,11 @@ impl BigUint {
     }
 
     pub fn bit_or(self, other: BigUint) -> BigUint {
-        return self.bitwise(other, BitOperation.Or, more_limbs(self, other))
+        return self.bitwise(other, BitOperation.Or, more_limbs(self.count, other.count))
     }
 
     pub fn bit_xor(self, other: BigUint) -> BigUint {
-        return self.bitwise(other, BitOperation.Xor, more_limbs(self, other))
+        return self.bitwise(other, BitOperation.Xor, more_limbs(self.count, other.count))
     }
 
     // Invert the low width bits and truncate any higher bits.
@@ -408,8 +451,8 @@ impl BigUint {
     fn format_radix(self, radix: u64, negative: bool) -> String {
         if self.is_zero() { return "0" }
         let mut remaining = self.clone()
-        let digits = Vec[u8].with_capacity(self.bit_len() / (if radix == 16 { 4 } else { 3 }) + 1)
-        defer { digits.release() }
+        let mut digits = Vec[u8].with_capacity(self.bit_len() / (if radix == 16 { 4 } else { 3 }) + 1)
+        defer { digits.drop() }
         while !remaining.is_zero() {
             let digit = remaining.div_small(radix)
             digits.push(builtin.truncate[u8](if digit < 10 { 48 + digit } else { 87 + digit }))
@@ -428,19 +471,28 @@ impl BigUint {
 
     pub fn mod_pow(self, exponent: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
         if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
-        let mut result = try BigUint.one().mod(modulus)
-        let mut base = try self.mod(modulus)
+        if modulus.eq(BigUint.one()) { return Ok(BigUint.zero()) }
+        let mut result = BigUint.one()
+        let mut base = self.mod(modulus)?
         let bits = exponent.bit_len()
         let mut i = 0
         while i < bits {
             if exponent.bit(i) != 0 {
-                let next = try multiply_mod(result, base, modulus)
+                let next = multiply_mod(result, base, modulus) catch err {
+                    result.release()
+                    base.release()
+                    return Err(err)
+                }
                 result.release()
                 result = next
             }
             i += 1
             if i < bits {
-                let squared = try multiply_mod(base, base, modulus)
+                let squared = multiply_mod(base, base, modulus) catch err {
+                    result.release()
+                    base.release()
+                    return Err(err)
+                }
                 base.release()
                 base = squared
             }
@@ -451,7 +503,7 @@ impl BigUint {
 }
 
 fn multiply_mod(a: BigUint, b: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
-    let product = a.mul(b)
+    let product = a.try_mul(b)?
     defer { product.release() }
     return product.mod(modulus)
 }
@@ -477,7 +529,10 @@ fn parse_magnitude(text: String, start: i64, radix: u64) -> Result[BigUint, BigI
             result.release()
             return Err(BigIntErr.InvalidSyntax)
         }
-        result.mul_add_small(radix, digit)
+        if !result.try_mul_add_small(radix, digit) {
+            result.release()
+            return Err(BigIntErr.OutOfMemory)
+        }
         i += 1
     }
     return Ok(result)
@@ -516,13 +571,13 @@ impl BigInt {
     pub fn from_str(text: String) -> Result[BigInt, BigIntErr] {
         let negative = text.len() > 0 && text[0] == 45
         let start = if negative || (text.len() > 0 && text[0] == 43) { 1 } else { 0 }
-        return Ok(signed(try parse_magnitude(text, start, 10), negative))
+        return Ok(signed(parse_magnitude(text, start, 10)?, negative))
     }
 
     pub fn from_hex(text: String) -> Result[BigInt, BigIntErr] {
         let negative = text.len() > 0 && text[0] == 45
         let start = if negative || (text.len() > 0 && text[0] == 43) { 1 } else { 0 }
-        return Ok(signed(try parse_magnitude(text, skip_hex_prefix(text, start), 16), negative))
+        return Ok(signed(parse_magnitude(text, skip_hex_prefix(text, start), 16)?, negative))
     }
 
     pub fn to_str(self) -> String { return self.magnitude.format_radix(10, self.negative) }
@@ -556,9 +611,9 @@ impl BigInt {
             return signed(self.magnitude.add(other.magnitude), self.negative)
         }
         if self.magnitude.cmp(other.magnitude) >= 0 {
-            return signed(self.magnitude.difference(other.magnitude), self.negative)
+            return signed(require_limbs(self.magnitude.sub(other.magnitude)), self.negative)
         }
-        return signed(other.magnitude.difference(self.magnitude), other_negative)
+        return signed(require_limbs(other.magnitude.sub(self.magnitude)), other_negative)
     }
 
     pub fn add(self, other: BigInt) -> BigInt { return self.combine(other, other.negative) }
@@ -571,29 +626,29 @@ impl BigInt {
 
     // Quotient truncates toward zero, and the remainder has the dividend's sign.
     pub fn div_rem(self, divisor: BigInt) -> Result[(BigInt, BigInt), BigIntErr] {
-        let (quotient, remainder) = try self.magnitude.div_rem(divisor.magnitude)
+        let (quotient, remainder) = self.magnitude.div_rem(divisor.magnitude)?
         return Ok((signed(quotient, self.negative != divisor.negative), signed(remainder, self.negative)))
     }
 
     // Euclidean modulus in [0, |modulus|).
     pub fn mod(self, modulus: BigInt) -> Result[BigInt, BigIntErr] {
-        return Ok(signed(try self.mod_magnitude(modulus.magnitude), false))
+        return Ok(signed(self.mod_magnitude(modulus.magnitude)?, false))
     }
 
     fn mod_magnitude(self, modulus: BigUint) -> Result[BigUint, BigIntErr] {
-        let remainder = try self.magnitude.mod(modulus)
+        let remainder = self.magnitude.mod(modulus)?
         if self.negative && !remainder.is_zero() {
-            let positive = modulus.difference(remainder)
+            let positive = modulus.sub(remainder)
             remainder.release()
-            return Ok(positive)
+            return positive
         }
         return Ok(remainder)
     }
 
     pub fn mod_pow(self, exponent: BigUint, modulus: BigInt) -> Result[BigInt, BigIntErr] {
-        let base = try self.mod_magnitude(modulus.magnitude)
+        let base = self.mod_magnitude(modulus.magnitude)?
         defer { base.release() }
-        return Ok(signed(try base.mod_pow(exponent, modulus.magnitude), false))
+        return Ok(signed(base.mod_pow(exponent, modulus.magnitude)?, false))
     }
 
     pub fn shl(self, bits: i64) -> BigInt { return signed(self.magnitude.shl(bits), self.negative) }
@@ -601,7 +656,10 @@ impl BigInt {
     // Arithmetic right shift, including sign extension past the highest limb.
     pub fn shr(self, bits: i64) -> BigInt {
         let mut magnitude = self.magnitude.shr(bits)
-        if self.negative && self.magnitude.has_low_bits(bits) { magnitude.mul_add_small(1, 1) }
+        if self.negative && self.magnitude.has_low_bits(bits) {
+            let incremented = magnitude.try_mul_add_small(1, 1)
+            assert_msg(incremented, "BigUint capacity allocation failed")
+        }
         return signed(magnitude, self.negative)
     }
 
@@ -613,7 +671,7 @@ impl BigInt {
         let mut a_carry: u64 = builtin.to[u64](a_mask & 1)
         let mut b_carry: u64 = builtin.to[u64](b_mask & 1)
         let mut out_carry: u64 = builtin.to[u64](out_mask & 1)
-        let count = more_limbs(self.magnitude, other.magnitude)
+        let count = more_limbs(self.magnitude.count, other.magnitude.count)
         let mut result = BigUint.with_len(count)
         let mut i = 0
         while i < count {
@@ -650,16 +708,26 @@ struct ModularScratch {
 }
 
 impl ModularScratch {
-    fn create(modulus: BigUint) -> ModularScratch {
+    fn create(modulus: BigUint) -> Result[ModularScratch, BigIntErr] {
         let n = modulus.count
         let low = modulus.word(0)
         if (low & 1) == 0 {
-            return ModularScratch {
-                words: BigUint.with_len(n + 1),
-                accumulator: BigUint.with_len(n),
-                candidate: BigUint.with_len(n),
-                inverse: 0,
+            let words = BigUint.try_with_len(n + 1)?
+            let accumulator = BigUint.try_with_len(n) catch err {
+                words.release()
+                return Err(err)
             }
+            let candidate = BigUint.try_with_len(n) catch err {
+                words.release()
+                accumulator.release()
+                return Err(err)
+            }
+            return Ok(ModularScratch {
+                words: words,
+                accumulator: accumulator,
+                candidate: candidate,
+                inverse: 0,
+            })
         }
         let two: u32 = 2
         let mut inverse: u32 = 1
@@ -668,12 +736,13 @@ impl ModularScratch {
             inverse = inverse.wrapping_mul(two.wrapping_sub(low.wrapping_mul(inverse)))
             i += 1
         }
-        return ModularScratch {
-            words: BigUint.with_len(2 * n + 1),
+        let words = BigUint.try_with_len(2 * n + 1)?
+        return Ok(ModularScratch {
+            words: words,
             accumulator: BigUint.zero(),
             candidate: BigUint.zero(),
             inverse: (~inverse).wrapping_add(1),
-        }
+        })
     }
 
     fn release(self) -> void {
@@ -714,22 +783,30 @@ impl BigUint {
         if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
         if modulus.eq(BigUint.one()) { return Ok(BigUint.zero()) }
 
-        let scratch = ModularScratch.create(modulus)
+        let scratch = ModularScratch.create(modulus)?
         defer { scratch.release() }
         let n = modulus.count
-        let mut r0 = BigUint.with_len(n)
-        let mut r1 = BigUint.with_len(n)
-        if scratch.inverse != 0 {
-            let radix = BigUint.one().shl(32 * n)
-            defer { radix.release() }
-            let shifted = self.shl(32 * n)
-            defer { shifted.release() }
-            r0.load_fixed(try radix.mod(modulus))
-            r1.load_fixed(try shifted.mod(modulus))
+        let shift = if scratch.inverse != 0 { 32 * n } else { 0 }
+        let mut r0 = BigUint.try_with_len(n)?
+        if shift != 0 {
+            let radix = BigUint.one().shift_mod(shift, modulus) catch err {
+                r0.release()
+                return Err(err)
+            }
+            r0.load_fixed(radix)
         } else {
             r0.put(0, 1)
-            r1.load_fixed(try self.mod(modulus))
         }
+        let mut r1 = BigUint.try_with_len(n) catch err {
+            r0.release()
+            return Err(err)
+        }
+        let base = self.shift_mod(shift, modulus) catch err {
+            r0.release()
+            r1.release()
+            return Err(err)
+        }
+        r1.load_fixed(base)
 
         let mut i = exponent.len()
         while i > 0 {
@@ -752,6 +829,13 @@ impl BigUint {
         r1.release()
         if scratch.inverse != 0 { r0.ct_product(r0, BigUint.one(), modulus, scratch) }
         return Ok(r0.normalize())
+    }
+
+    fn shift_mod(self, bits: i64, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+        if bits == 0 { return self.mod(modulus) }
+        let shifted = self.try_shl(bits)?
+        defer { shifted.release() }
+        return shifted.mod(modulus)
     }
 
     fn load_fixed(mut self, value: BigUint) -> void {
@@ -890,8 +974,8 @@ impl BigUint {
 
 impl BigInt {
     pub fn mod_pow_ct(self, exponent: []u32, modulus: BigInt) -> Result[BigInt, BigIntErr] {
-        let base = try self.mod_magnitude(modulus.magnitude)
+        let base = self.mod_magnitude(modulus.magnitude)?
         defer { base.release() }
-        return Ok(signed(try base.mod_pow_ct(exponent, modulus.magnitude), false))
+        return Ok(signed(base.mod_pow_ct(exponent, modulus.magnitude)?, false))
     }
 }

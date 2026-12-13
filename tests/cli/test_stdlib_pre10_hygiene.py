@@ -102,10 +102,10 @@ fn memory() -> void {
     assert(!shared.is_empty())
     assert_eq(shared.len(), 1)
     assert_eq(shared.get(0) catch { -1 }, 42)
-    shared.destroy()
+    shared.drop()
 
     let slot = FrozenVersionSlot[i64].new(32, 1, 8) catch { assert(false); return }
-    defer slot.destroy()
+    defer slot.drop()
     assert_eq(slot.slot_id, builtin.lossy_to[u32](0))
     let epoch = slot.publish(42, 8) catch { assert(false); return }
     assert(epoch > 1)
@@ -113,7 +113,7 @@ fn memory() -> void {
 
 fn main() -> i64 {
     let mut primary = Vec[i64].new()
-    defer primary.destroy()
+    defer primary.drop()
     primary.push(42)
     assert_eq(primary.len(), 1)
     let ambient: Option[Deadline] = deadline()

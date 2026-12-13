@@ -24,7 +24,7 @@ class VecBytesTests(unittest.TestCase):
     def test_capacity_storage_and_recursive_drops(self):
         run = self.compile("run", "tests/fixtures/vec_bytes_unique.kova")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        # clear, popped owner, explicit destroy, nested drop, then stored and
+        # clear, popped owner, explicit drop, nested drop, then stored and
         # rejected values. Repeated or missing releases must fail the test.
         self.assertEqual(run.stdout.splitlines(),
                          [f"drop {n}" for n in (2, 1, 4, 5, 3, 6, 8, 7)])
@@ -44,7 +44,7 @@ class VecBytesTests(unittest.TestCase):
             for constructor, mutation in (("Vec[i64].new()", "push(1)"),
                                           ("Bytes.new()", "reserve(1)")):
                 for body, code in ((f"v.{mutation}", "E0203"),
-                                   ("v.destroy()\n    v.destroy()", "E0208")):
+                                   ("v.drop()\n    v.drop()", "E0208")):
                     with self.subTest(constructor=constructor, body=body):
                         path.write_text("import std.collections\nimport std.bytes\n"
                                         f"fn main() {{\n    let v = {constructor}\n    {body}\n}}\n")
@@ -63,7 +63,7 @@ class VecBytesTests(unittest.TestCase):
     def test_live_buffer_loans(self):
         for owner, push in (("Vec[i64]", "push(1)"), ("Bytes", "reserve(1)")):
             for borrow in ("as_slice", "as_mut_slice"):
-                for operation in (f"v.{push}", "v.clear()", "v.destroy()", "let other = move v"):
+                for operation in (f"v.{push}", "v.clear()", "v.drop()", "let other = move v"):
                     with self.subTest(owner=owner, borrow=borrow, operation=operation):
                         self.assert_rejected(f"""fn main() {{
     let mut v = {owner}.with_capacity(1)
@@ -76,7 +76,7 @@ class VecBytesTests(unittest.TestCase):
     def test_container_relocation_loans(self):
         for owner, push, change in (("Deque[i64]", "push_back(1)", "reserve(32)"),
                                     ("SmallVec[i64, 1]", "push(1)", "push(2)")):
-            for operation in (change, "destroy()"):
+            for operation in (change, "drop()"):
                 with self.subTest(owner=owner, operation=operation):
                     self.assert_rejected(f"""import std.collections.inline_vec.small_vec.{{SmallVec}}
 fn main() {{
@@ -98,8 +98,8 @@ fn main() {{
     let mut v = {owner}[Buf].with_capacity(1)
     v.push_back(Buf.with_capacity(64))
     let duplicate = v.iter_get(0)
-    duplicate.destroy()
-    v.destroy()
+    duplicate.drop()
+    v.drop()
 }}
 """, "E0713")
 
@@ -112,12 +112,12 @@ fn main() {{
     let mut tree = BTreeMap[i64, Buf].new()
     let _ = tree.insert(1, Buf.with_capacity(64))
     let duplicate = tree.{projection}
-    tree.destroy()
+    tree.drop()
 }}
 """, "E0713")
 
     def test_nested_assignment_keeps_outer_loan(self):
-        for operation in ("clear()", "push(2)", "destroy()"):
+        for operation in ("clear()", "push(2)", "drop()"):
             with self.subTest(operation=operation):
                 self.assert_rejected(f"""fn main() {{
     let mut v = Vec[i64].new()
@@ -132,7 +132,7 @@ fn main() {{
 
     def test_projected_and_deferred_loans(self):
         for body in ("let Some(s) = v.get(0) else { return }; v.clear(); assert(s.len() == 1)",
-                     "let s = v.as_slice(); let alias = s; v.destroy(); assert(alias.len() == 1)",
+                     "let s = v.as_slice(); let alias = s; v.drop(); assert(alias.len() == 1)",
                      "let s = v.as_slice(); defer assert(s.len() == 1); v.clear()"):
             with self.subTest(body=body):
                 self.assert_rejected(f"""fn main() {{

@@ -298,14 +298,14 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
                        aliases: i64, structs: i64, contracts: i64, enums: i64, traits: i64,
                        functions: i64, methods: i64, consts: i64, impls: i64,
                        private_fns: i64, private_consts: i64, layout_roots: i64,
-                       fact_rows: i64, facts: BmetaFactCache) {
+                       fact_rows: i64, facts: BmetaFactCache, drop_types: i64) {
     let mut ty = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
         let kind = aggregate_kind(st, ty)
         if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
             aggregate_arguments(st, ty) == 0 {
             bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, contracts, enums, traits, layout_roots,
-                fact_rows, Some(facts), ty)
+                fact_rows, Some(facts), ty, drop_types)
         }
         ty += 1
     }
@@ -313,7 +313,7 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
     while i < ivec_len(st.aggregate_templates) {
         let template = ivec_get(st.aggregate_templates, i)
         bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, contracts, enums, traits, layout_roots,
-            fact_rows, Some(facts), -1)
+            fact_rows, Some(facts), -1, drop_types)
         i += 1
     }
     bmeta_collect_aliases(st, owner, aliases)
@@ -341,7 +341,7 @@ fn bmeta_lazy_imports(st: CompilerState, owner: String) -> String {
     return ",\"lazy_imports\":[" + bmeta_join(paths, ",") + "]"
 }
 
-fn bmeta_private_layout(st: CompilerState, module: i64) -> String {
+fn bmeta_private_layout(st: CompilerState, module: i64, drop_types: i64, qualified: bool) -> String {
     let records = svec_new()
     let discard = svec_new()
     let roots = ivec_new()
@@ -354,11 +354,12 @@ fn bmeta_private_layout(st: CompilerState, module: i64) -> String {
         let kind = ivec_get(entry, 1)
         let pos = ivec_get(entry, 0)
         i += 1
-        if kind < AGG_STRUCT || kind > AGG_ENUM || ivec_get(entry, 5) != 0 ||
+        if (!qualified && !contains_number(drop_types, pos)) ||
+            kind < AGG_STRUCT || kind > AGG_ENUM || ivec_get(entry, 5) != 0 ||
             has_decl_flag(ivec_get(entry, 7), 16) || pos < 0 ||
             !same_package(st, token_package(st, pos), module) { continue }
         let record = if kind == AGG_ENUM { bmeta_enum(st, entry, parameters, roots) }
-            else { bmeta_struct(st, entry, parameters, discard) }
+            else { bmeta_struct(st, entry, parameters, discard, drop_types) }
         let category = if kind == AGG_ENUM { "enum" } else { "struct" }
         bmeta_insert(records, str_slice(record, 0, str_len(record) - 1) +
             ",\"public\":false,\"kind\":" + bmeta_quote(category) + "}")
@@ -416,9 +417,11 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
     let layout_roots = ivec_new()
     let fact_rows = svec_new()
     let facts = bmeta_fact_cache()
-    defer facts.values.destroy()
+    defer facts.values.drop()
+    let drop_types = ivec_new()
+    let helpers = bmeta_drop_helpers(st, owner, drop_types)
     canonical_bmeta_all(st, owner, implementation, aliases, structs, contracts, enums, traits, functions,
-                        methods, consts, impls, private_fns, private_consts, layout_roots, fact_rows, facts)
+                        methods, consts, impls, private_fns, private_consts, layout_roots, fact_rows, facts, drop_types)
     let mut fn_contracts = functions
     let mut method_contracts = methods
     if implementation {
@@ -427,9 +430,10 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
         bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false, layout_roots, 0, None)
     }
     let mut extra: String = bmeta_lazy_imports(st, svec_get(st.module_packages, owner))
-    if dependencies != 0 {
-        let private_layout = bmeta_private_layout(st, owner)
-        extra = extra + bmeta_package_dependencies(st, owner, dependencies) + private_layout
+    extra = extra + helpers
+    if dependencies != 0 { extra = extra + bmeta_package_dependencies(st, owner, dependencies) }
+    if dependencies != 0 || ivec_len(drop_types) > 0 {
+        extra = extra + bmeta_private_layout(st, owner, drop_types, dependencies != 0)
     }
     if extensions != 0 {
         extra = extra + bmeta_target_extension(st, owner)
@@ -523,11 +527,11 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     let layout_roots = ivec_new()
     let fact_rows = ivec_new()
     let fact_cache: Option[BmetaFactCache] = if store { Some(bmeta_fact_cache()) } else { None }
-    defer { if let Some(cache) = fact_cache { cache.values.destroy() } }
+    defer { if let Some(cache) = fact_cache { cache.values.drop() } }
     let body_indexes = Vec[BmetaBodyIndex].new()
     defer {
-        for index in body_indexes { index.bodies.destroy() }
-        body_indexes.destroy()
+        for index in body_indexes { index.bodies.drop() }
+        body_indexes.drop()
     }
     let mut i = 0
     while i < svec_len(st.module_packages) {
@@ -571,7 +575,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_type(st, owner, entry, 0, ivec_get(structs, bucket), ivec_get(contracts, bucket),
                                    ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket),
-                                   ivec_get(fact_rows, bucket), fact_cache, ty)
+                                   ivec_get(fact_rows, bucket), fact_cache, ty, 0)
             }
         }
         ty += 1
@@ -585,7 +589,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_type(st, owner, entry, ivec_get(template, 2), ivec_get(structs, bucket), ivec_get(contracts, bucket),
                                ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket),
-                               ivec_get(fact_rows, bucket), fact_cache, -1)
+                               ivec_get(fact_rows, bucket), fact_cache, -1, 0)
         }
         i += 1
     }

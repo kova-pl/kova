@@ -95,18 +95,18 @@ fn take_lease(pool: PermitPool) -> Result[PermitLease, i64] {
 fn quota_exit(channel: ByteBoundedChannel[i64], pool: PermitPool, mode: i64) -> Result[void, i64] {
     let reservation = channel.try_reserve_bytes(32) catch { return Err(2) }
     let lease = take_lease(pool) catch error {
-        reservation.destroy()
+        reservation.drop()
         return Err(error)
     }
     if mode == 4 {
-        let bytes = reservation.release() catch { lease.destroy(); return Err(5) }
+        let bytes = reservation.release() catch { lease.drop(); return Err(5) }
         let permits = lease.release(0) catch { return Err(6) }
         assert_eq(bytes, 0)
         assert_eq(permits, 3)
         return Ok(void)
     }
-    defer reservation.destroy()
-    defer lease.destroy()
+    defer reservation.drop()
+    defer lease.drop()
     assert_eq(channel.snapshot().reserved_bytes, 32)
     assert_eq(pool.snapshot().available_permits, 0)
     if mode == 0 { return Ok(void) }
@@ -163,10 +163,10 @@ struct CountedLease {
     drops: ByteBoundedChannel[i64],
 }
 
-impl CountedLease {
-    fn destroy(move self) {
+impl Drop for CountedLease {
+    fn drop(move self) -> void {
         let CountedLease { lease: move lease, drops: drops } = move self
-        lease.destroy()
+        lease.drop()
         assert(drops.try_send(1, 1).is_ok())
     }
 }
@@ -178,7 +178,7 @@ fn counted_lease(pool: PermitPool, drops: ByteBoundedChannel[i64]) -> Result[Cou
 
 fn abandon_permit(manager: TaskMgr) {
     let permit = manager.try_spawn_permit[CountedLease]() catch { assert(false); return }
-    defer permit.destroy()
+    defer permit.drop()
     assert_eq(manager.spawned(), 0)
 }
 
@@ -198,14 +198,14 @@ fn test_spawn_permit() {
     match manager.try_spawn_permit[CountedLease]() {
         Err(SpawnErr.Overloaded) => {},
         Err(_) => assert(false),
-        Ok(move unexpected) => { unexpected.destroy(); assert(false) },
+        Ok(move unexpected) => { unexpected.drop(); assert(false) },
     }
     assert_eq(pool.snapshot().available_permits, 0)
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    let permit = manager.try_spawn_permit[CountedLease]() catch { resource.destroy(); assert(false); return }
+    let permit = manager.try_spawn_permit[CountedLease]() catch { resource.drop(); assert(false); return }
     permit.spawn_with_permit(move || {
         let owned = move resource
-        defer owned.destroy()
+        defer owned.drop()
         assert_eq(owned.lease.permits, 3)
     })
     assert(manager.join(monotonic_now_ns() + 5000000000))
@@ -229,16 +229,16 @@ fn test_spawn_permit_canceled() {
     assert(scope[void](parent, Deadline.none(), |children| {
         assert(children.spawn(move || {
             let resource = counted_lease(pool, drops) catch { assert(false); return }
-            let bytes = channel.try_reserve_bytes(32) catch { resource.destroy(); assert(false); return }
+            let bytes = channel.try_reserve_bytes(32) catch { resource.drop(); assert(false); return }
             let permit = child.try_spawn_permit[(CountedLease, ByteReservation)]() catch {
-                bytes.destroy()
-                resource.destroy()
+                bytes.drop()
+                resource.drop()
                 assert(false)
                 return
             }
             permit.spawn_with_permit(move || {
-                resource.destroy()
-                bytes.destroy()
+                resource.drop()
+                bytes.drop()
                 assert_msg(false, "canceled task entered its body")
             })
         }).is_ok())

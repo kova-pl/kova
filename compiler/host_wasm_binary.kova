@@ -44,7 +44,7 @@ struct HwsSplitSession {
 
 pub fn hws_apply_result_json(result: HwsApplyResult) -> String {
     let edits = Vec[String].new()
-    defer edits.destroy()
+    defer edits.drop()
     for edit in result.edits {
         edits.push("{\"file\":" + hws_quote(edit.file) + ",\"line\":" + i64_text(edit.line) +
             ",\"package\":" + hws_quote(edit.package) + ",\"before\":" + hws_quote(edit.before) +
@@ -75,9 +75,9 @@ fn hws_stage_source(session: HwsSplitSession, file: String, targets: Vec[HwsRewr
     let path = try hws_source_path(session.root, file)
     let source = driver_tool_read(path) catch { return Err("cannot read project source") }
     let parsed = try hws_scan_source_imports(source, file)
-    defer parsed.imports.destroy()
+    defer parsed.imports.drop()
     let matched = Vec[String].new()
-    defer matched.destroy()
+    defer matched.drop()
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     let mut cursor = 0
@@ -207,17 +207,17 @@ fn hws_stage_rewrites(session: HwsSplitSession, dry_run: bool, candidates: Vec[H
     }
     defer hac_unlock_file(lock)
     let requests = session.plan.rewrites.clone()
-    defer requests.destroy()
+    defer requests.drop()
     requests.sort_by(|a: HwsRewrite, b: HwsRewrite| {
         return if a.file != b.file { build_less(a.file, b.file) } else { build_less(a.target, b.target) }
     })
     let staged = Vec[HwsStagedSource].new()
-    defer staged.destroy()
+    defer staged.drop()
     let mut i = 0
     while i < requests.len() {
         let file = requests.index_get(i).file
         let targets = Vec[HwsRewrite].new()
-        defer targets.destroy()
+        defer targets.drop()
         while i < requests.len() && requests.index_get(i).file == file {
             targets.push(requests.index_get(i))
             i += 1
@@ -261,7 +261,7 @@ fn hws_find_split_symbols(path: String, id: String) -> Result[HwsTraceSymbols, S
     let bundled = path + ".symbols.json"
     if hpb_is_file(bundled) { return hws_parse_trace_symbols(try hws_read(bundled)) }
     let names = try hpb_list(host_path_dirname(hps_absolute(path)))
-    defer names.destroy()
+    defer names.drop()
     for name in names {
         if !build_text_ends(name, ".symbols.json") { continue }
         let candidate = host_path_join(host_path_dirname(hps_absolute(path)), name)
@@ -327,7 +327,7 @@ pub fn hws_prepare_split(request: HwsPrepareRequest,
         return Ok(failed)
     }
     let edit_report = hws_stage_rewrites(session, true, overlays)
-    defer edit_report.edits.destroy()
+    defer edit_report.edits.drop()
     if request.dry_run || !edit_report.ok {
         let _written = stage1_stdout(hws_apply_result_json(edit_report))
     }
@@ -338,7 +338,7 @@ pub fn hws_prepare_split(request: HwsPrepareRequest,
     if request.dry_run { return Ok(HwsPrepared { handle: -1, overlays: overlays }) }
     let handle = unsafe { malloc(sizeof[HwsSplitSession]()) }
     if handle == 0 {
-        overlays.destroy()
+        overlays.drop()
         return Err("cannot allocate WASM split session")
     }
     unsafe { ptr_store[HwsSplitSession](handle, 0, session) }
@@ -349,7 +349,7 @@ pub fn hws_prepare_split(request: HwsPrepareRequest,
 fn hws_split_dependencies(plan: HwsChunkPlan, roots: Vec[String], deps: HashMap[String, Vec[String]],
     groups: HashMap[String, Vec[String]], requester: String, out: Vec[String]) -> Result[void, String] {
     let selected = Vec[String].new()
-    defer selected.destroy()
+    defer selected.drop()
     hws_expand(roots, deps, groups, selected)
     for name in selected {
         if !plan.indices.contains(name) { return Err("E_SPLIT_IMPORT: projected source does not produce package " + name) }
@@ -388,9 +388,9 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
     let groups = HashMap[String, Vec[String]].new()
     let deps = HashMap[String, Vec[String]].new()
     let roots = Vec[String].new()
-    defer groups.destroy()
-    defer deps.destroy()
-    defer roots.destroy()
+    defer groups.drop()
+    defer deps.drop()
+    defer roots.drop()
     for group in plan.groups { for name in group.members { groups.insert(name, group.members) } }
     roots.push(chunks.entry)
     for name in plan.eager_packages { roots.push(name) }
@@ -401,7 +401,7 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
     }
     let entry = hws_chunk(chunks, chunks.entry)
     let selected = Vec[String].new()
-    defer selected.destroy()
+    defer selected.drop()
     try hws_split_dependencies(chunks, roots, deps, groups, chunks.entry, selected)
     while !entry.preload.is_empty() { let _removed = entry.preload.pop() }
     for id in selected { entry.preload.push(id) }
@@ -410,8 +410,8 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
             if name == chunks.entry { continue }
             let requests = group.members.clone()
             let ids = Vec[String].new()
-            defer requests.destroy()
-            defer ids.destroy()
+            defer requests.drop()
+            defer ids.drop()
             hws_hint(plan, name, requests)
             try hws_split_dependencies(chunks, requests, deps, groups, name, ids)
             hws_set_field(chunks.prefetch, hws_chunk(chunks, name).logical_id, hps_json_array(ids), true)
@@ -420,7 +420,7 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
     for hint in plan.prefetch {
         if hint.name == chunks.entry { continue }
         let ids = Vec[String].new()
-        defer ids.destroy()
+        defer ids.drop()
         try hws_split_dependencies(chunks, hint.members, deps, groups, "", ids)
         let raw = hps_json_array(ids)
         hws_set_field(chunks.prefetch, hint.name, raw, true)
@@ -489,7 +489,7 @@ impl HwsReader {
         let length = try self.uint()
         let part = try self.take(length)
         let bytes = self.data.slice(part.position, part.end) catch { return Err(self.fail("truncated name")) }
-        defer bytes.destroy()
+        defer bytes.drop()
         let name = bytes.to_str() catch {
             let decoded = hws_decode_wasm_name(bytes) catch reason { return Err(self.fail(reason)) }
             decoded
@@ -626,11 +626,11 @@ pub fn hws_destroy_binary_sizes(module: HwsBinarySizes) {
     let exports = module.exports
     let names = module.names
     let needed = module.dylink_needed
-    sections.destroy()
-    functions.destroy()
-    exports.destroy()
-    names.destroy()
-    needed.destroy()
+    sections.drop()
+    functions.drop()
+    exports.drop()
+    names.drop()
+    needed.drop()
 }
 
 fn hws_binary_next(reader: HwsReader) -> i64 {
@@ -815,7 +815,7 @@ fn hws_binary_exports(mut reader: HwsReader, exports: Vec[HwsBinaryExport]) -> R
 
 fn hws_binary_names_finalize(result: HwsBinarySizes) {
     let exports = HashMap[i64, String].new()
-    defer exports.destroy()
+    defer exports.drop()
     for item in result.exports {
         if item.kind == 0 && !exports.contains(item.index) { exports.insert(item.index, item.name) }
     }
@@ -843,7 +843,7 @@ pub fn hws_parse_binary_sizes(bytes: Bytes) -> Result[HwsBinarySizes, String] {
     let mut complete = false
     defer { if !complete { hws_destroy_binary_sizes(sizes) } }
     let types = Vec[i64].new()
-    defer types.destroy()
+    defer types.drop()
     let mut data_count: Option[i64] = None
     let mut data_segments = 0
     let mut previous = 0

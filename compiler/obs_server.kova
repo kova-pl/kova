@@ -60,8 +60,8 @@ pub fn obs_server_create(config: ObsServerConfig) -> Result[ObsServer, ObsMtlsEr
     let targets = Vec[ObsServerTarget].new()
     for target in config.targets {
         let build = target.build_id.slice_owned(0, 32) catch {
-            for prior in targets { prior.build_id.destroy() }
-            targets.destroy(); state.destroy(); return Err(ObsMtlsErr.Memory)
+            for prior in targets { prior.build_id.drop() }
+            targets.drop(); state.drop(); return Err(ObsMtlsErr.Memory)
         }
         targets.push(ObsServerTarget { instance: target.instance, build_id: build })
     }
@@ -80,8 +80,8 @@ pub fn obs_server_destroy(server: ObsServer) {
     let state = server.state; let targets = server.config.targets
     obs_server_close(server)
     if let Some(listener) = server.listener { obs_mtls_listener_destroy(listener) }
-    for target in targets { target.build_id.destroy() }
-    targets.destroy(); state.destroy()
+    for target in targets { target.build_id.drop() }
+    targets.drop(); state.drop()
 }
 fn obs_server_reply(request: ObsFrame, status: i64) -> Option[ObsFrame] {
     let mut payload = Bytes.try_with_capacity(0) catch { return None }
@@ -131,7 +131,7 @@ fn obs_server_local(server: ObsServer, instance: String, request: ObsFrame) -> O
     let admission = request.opcode == 3 && reply.status == OBS_OK
     if reply.opcode != request.opcode || reply.request_id != request.request_id || reply.status < 0 || reply.status > 6 ||
         reply.payload.len() > OBS_MAX_PAYLOAD || (admission && reply.flags != OBS_SERVER_LEASE_FRESH && reply.flags != OBS_SERVER_LEASE_REPLAYED) || (!admission && reply.flags != 0) {
-        reply.payload.destroy(); return None
+        reply.payload.drop(); return None
     }
     return Some(reply)
 }
@@ -156,22 +156,22 @@ pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -
     let name_size = builtin.lossy_to[i64](obs_read_le(request.payload, 0, 1))
     if name_size == 0 || request.payload.len() < 1 + name_size { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
     let name_bytes = request.payload.slice(1, 1 + name_size) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
-    defer name_bytes.destroy()
+    defer name_bytes.drop()
     let instance = name_bytes.to_str() catch { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
     if !obs_server_instance(instance) { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
     let mut target_index = -1
     for i in 0..server.config.targets.len() { if server.config.targets.index_get(i).instance == instance { target_index = i } }
     if target_index < 0 { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
     let args = request.payload.slice(1 + name_size, request.payload.len()) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
-    defer args.destroy()
+    defer args.drop()
     if (request.opcode == 1 && args.len() != 0) || (request.opcode != 1 && args.len() < 64) {
         return obs_server_finish(server, peer, instance, request, OBS_BAD_REQUEST)
     }
     let mut empty = Bytes.try_with_capacity(0) catch { return None }
-    defer empty.destroy()
+    defer empty.drop()
     let manifest_request = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: empty }
     let Some(manifest) = obs_server_local(server, instance, manifest_request) else { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
-    defer manifest.payload.destroy()
+    defer manifest.payload.drop()
     let build = server.config.targets.index_get(target_index).build_id
     if manifest.status != OBS_OK || !obs_server_manifest_valid(manifest.payload, build) {
         return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
@@ -187,23 +187,23 @@ pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -
     let local = ObsFrame { opcode: request.opcode, flags: if open { OBS_SERVER_LEASE_ADMISSION } else { 0 }, request_id: request.request_id, status: OBS_OK, payload: args }
     let Some(reply) = obs_server_local(server, instance, local) else { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
     if (request.opcode == 2 || request.opcode == 4 || request.opcode == 5) && !obs_server_build_matches(reply, build) {
-        reply.payload.destroy(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
+        reply.payload.drop(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
     }
     let opened = open && reply.status == OBS_OK && reply.payload.len() == 16 && obs_read_le(reply.payload, 0, 8) != 0
-    if open && reply.status == OBS_OK && !opened { reply.payload.destroy(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    if open && reply.status == OBS_OK && !opened { reply.payload.drop(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
     if !obs_server_audit(server, peer, instance, request, obs_status_name(reply.status)) && open {
         // Only revoke a fresh admission. Replaying a key must never revoke the
         // pre-existing lease when the audit sink fails on this request.
         if opened && reply.flags == OBS_SERVER_LEASE_FRESH {
-            let close = args.slice_owned(0, 64) catch { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
-            defer close.destroy()
-            let id = reply.payload.slice(0, 8) catch { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
-            defer id.destroy()
-            close.append_bytes(id) catch { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            let close = args.slice_owned(0, 64) catch { reply.payload.drop(); return obs_server_reply(request, OBS_DENIED) }
+            defer close.drop()
+            let id = reply.payload.slice(0, 8) catch { reply.payload.drop(); return obs_server_reply(request, OBS_DENIED) }
+            defer id.drop()
+            close.append_bytes(id) catch { reply.payload.drop(); return obs_server_reply(request, OBS_DENIED) }
             let revoke = ObsFrame { opcode: 6, flags: 0, request_id: request.request_id, status: OBS_OK, payload: close }
-            if let Some(closed) = obs_server_local(server, instance, revoke) { closed.payload.destroy() }
+            if let Some(closed) = obs_server_local(server, instance, revoke) { closed.payload.drop() }
         }
-        reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED)
+        reply.payload.drop(); return obs_server_reply(request, OBS_DENIED)
     }
     if opened {
         // Clock epochs differ across hosts. Match obsd's duration extension;
@@ -229,9 +229,9 @@ pub fn obs_server_serve_once(server: ObsServer, deadline: u64) -> ObsServerResul
     let _active = server.state.set(0, 1)
     defer { obs_mtls_session_destroy(session); let _inactive = server.state.set(0, 0) }
     let request = obs_mtls_receive(session, deadline) catch { return ObsServerResult.Rejected }
-    defer request.payload.destroy()
+    defer request.payload.drop()
     let Some(reply) = obs_server_dispatch(server, session.peer_cn, request) else { return ObsServerResult.IoError }
-    defer reply.payload.destroy()
+    defer reply.payload.drop()
     obs_mtls_send(session, reply, deadline) catch { return ObsServerResult.IoError }
     return ObsServerResult.Served
 }
@@ -295,21 +295,21 @@ pub fn obs_server_catalog(config: ObsServerConfig, discovery: ObsServerDiscovery
     let requested = obs_read_le(request.payload, 0, 8)
     let cap = if max_tokens > OBS_MAX_PAYLOAD { OBS_MAX_PAYLOAD } else { max_tokens }
     let budget = if requested < builtin.lossy_to[u64](cap) { builtin.lossy_to[i64](requested) } else { cap }
-    let rows = Vec[String].new(); defer rows.destroy()
+    let rows = Vec[String].new(); defer rows.drop()
     let denied = obs_server_catalog_json(OBS_DENIED, 0, "\"token_budget\"", rows)
     // An empty successful catalog can fit even when the denial envelope cannot.
     let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", rows)
     if byte_len(minimum) > budget { return finish(OBS_DENIED, "") }
-    let mut empty = Bytes.try_with_capacity(0) catch { return None }; defer empty.destroy()
+    let mut empty = Bytes.try_with_capacity(0) catch { return None }; defer empty.drop()
     let mut missing_target = false; let mut row_bytes = 0
     for name in discovery.names {
         let mut available = false; let mut build_id = "null"
         if deadline == 0 || builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) < deadline {
             let query = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: empty }
             if let Some(reply) = (config.exchange)(name, query) {
-                defer reply.payload.destroy()
+                defer reply.payload.drop()
                 if reply.opcode == 1 && reply.request_id == query.request_id && reply.status == OBS_OK && reply.flags == 0 && reply.payload.len() == 256 {
-                    let build = reply.payload.slice(0, 32) catch { return None }; defer build.destroy()
+                    let build = reply.payload.slice(0, 32) catch { return None }; defer build.drop()
                     available = obs_server_manifest_valid(reply.payload, build)
                     if available { build_id = obs_agent_quote(obs_hex(build, 32)) }
                 }

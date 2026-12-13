@@ -469,7 +469,7 @@ fn main() -> i64 {
     if !decimal_formats_as(sum, "43.010") { return 8 }
     let mut rng = Rng.seeded(1)
     let items = Vec[i64].new()
-    defer items.destroy()
+    defer items.drop()
     rng.shuffle_i64(items)
     if items.len() != 0 { return 13 }
     items.push(42)
@@ -493,7 +493,7 @@ fn main() -> i64 {
     if future.elapsed_ns() != 0 { return 2 }
     if unix_now_ms() < 1600000000000 { return 3 }
     let random = Csprng.bytes(10) catch { return 4 }
-    defer random.destroy()
+    defer random.drop()
     if random.len() != 10 { return 5 }
     Csprng.fill(random) catch { return 6 }
     if random.len() != 10 { return 7 }

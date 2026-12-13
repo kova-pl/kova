@@ -202,7 +202,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         """)
         self.write("std/io/use.kova", """
             package std.io
-            impl Owner { pub fn destroy(move self) { free(self.ptr) } }
+            impl Drop for Owner { fn drop(move self) -> void { free(self.ptr) } }
             fn limit(c: Config) -> i64 { return c.limit }
         """)
         result, report = self.audit_json()

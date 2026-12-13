@@ -126,10 +126,10 @@ impl Ed25519Sha512 {
         self.count_bytes(self.used)
     }
 
-    fn update(mut self, input: Bytes) -> void {
+    fn update(mut self, input: []u8) -> void {
         let length = input.len()
         self.count_bytes(length)
-        let address = builtin.lossy_to[i64](builtin.addr(input.as_mut_ptr()))
+        let address = builtin.lossy_to[i64](builtin.addr(input.as_ptr()))
         let mut offset = 0
         while offset < length {
             let space = 128 - self.used
@@ -458,7 +458,7 @@ fn point_is_prime_order(p: Ed25519Point) -> bool {
     return !point_is_identity(p) && point_is_identity(point_multiply(p, SCALAR_ORDER))
 }
 
-fn expand_seed(seed: Bytes) -> [64]u8 {
+fn expand_seed(seed: []u8) -> [64]u8 {
     let mut hash = Ed25519Sha512.new()
     hash.update(seed)
     let mut expanded = hash.finish()
@@ -467,7 +467,7 @@ fn expand_seed(seed: Bytes) -> [64]u8 {
     return expanded
 }
 
-fn hash_challenge(r: [32]u8, key: [32]u8, first: Bytes, second: Option[Bytes]) -> Ed25519Scalar {
+fn hash_challenge(r: [32]u8, key: [32]u8, first: []u8, second: Option[[]u8]) -> Ed25519Scalar {
     let mut hash = Ed25519Sha512.new()
     hash.prefix(r, Some(key))
     hash.update(first)
@@ -477,7 +477,7 @@ fn hash_challenge(r: [32]u8, key: [32]u8, first: Bytes, second: Option[Bytes]) -
 
 // Derive a 32-byte public key from a secret 32-byte seed.
 // The caller owns the returned buffer.
-pub fn public_key_from_seed(seed: Bytes) -> Result[Bytes, CryptoErr] {
+fn public_key_bytes(seed: []u8) -> Result[Bytes, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
     let mut key = Bytes.try_with_capacity(PUBLIC_KEY_BYTES) catch { return Err(CryptoErr.System) }
 
@@ -493,9 +493,13 @@ pub fn public_key_from_seed(seed: Bytes) -> Result[Bytes, CryptoErr] {
     return Ok(key)
 }
 
-// Sign raw message bytes with a secret 32-byte seed.
-// The caller owns the returned 64-byte signature.
-pub fn sign(seed: Bytes, message: Bytes) -> Result[Bytes, CryptoErr] {
+// Derive a 32-byte public key from a secret 32-byte seed.
+// The caller owns the returned buffer.
+pub fn public_key_from_seed(seed: Bytes) -> Result[Bytes, CryptoErr] {
+    return public_key_bytes(seed.as_slice())
+}
+
+fn sign_seed(seed: []u8, message: []u8) -> Result[Bytes, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
     let mut signature = Bytes.try_with_capacity(SIGNATURE_BYTES) catch { return Err(CryptoErr.System) }
 
@@ -532,11 +536,17 @@ pub fn sign(seed: Bytes, message: Bytes) -> Result[Bytes, CryptoErr] {
     return Ok(signature)
 }
 
-fn verify_message(public_key: Bytes, first: Bytes, second: Option[Bytes], signature: Bytes) -> bool {
+// Sign raw message bytes with a secret 32-byte seed.
+// The caller owns the returned 64-byte signature.
+pub fn sign(seed: Bytes, message: Bytes) -> Result[Bytes, CryptoErr] {
+    return sign_seed(seed.as_slice(), message.as_slice())
+}
+
+fn verify_message(public_key: []u8, first: []u8, second: Option[[]u8], signature: []u8) -> bool {
     if public_key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES { return false }
 
-    let key_address = builtin.lossy_to[i64](builtin.addr(public_key.as_mut_ptr()))
-    let sig_address = builtin.lossy_to[i64](builtin.addr(signature.as_mut_ptr()))
+    let key_address = builtin.lossy_to[i64](builtin.addr(public_key.as_ptr()))
+    let sig_address = builtin.lossy_to[i64](builtin.addr(signature.as_ptr()))
     let mut key_bytes: [32]u8 = [0; 32]
     let mut r_bytes: [32]u8 = [0; 32]
     let mut sig_bytes: [64]u8 = [0; 64]
@@ -562,15 +572,16 @@ fn verify_message(public_key: Bytes, first: Bytes, second: Option[Bytes], signat
 
 // Return false for malformed keys or signatures and for signature mismatches.
 pub fn verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
-    return verify_message(public_key, message, None, signature)
+    return verify_message(public_key.as_slice(), message.as_slice(), None, signature.as_slice())
 }
 
 // Verify a signature over first followed by second without concatenating them.
 pub fn verify_parts(public_key: Bytes, first: Bytes, second: Bytes, signature: Bytes) -> bool {
-    return verify_message(public_key, first, Some(second), signature)
+    return verify_message(public_key.as_slice(), first.as_slice(), Some(second.as_slice()), signature.as_slice())
 }
 
 // Copies alias the stored key material. Destroy the key pair once after all uses.
+@unique
 pub struct KeyPair {
     seed: Bytes,
     verification_key: Bytes,
@@ -584,35 +595,38 @@ impl KeyPair {
     }
 
     pub fn sign(self, message: Bytes) -> Result[Bytes, CryptoErr] {
-        return sign(self.seed, message)
-    }
-
-    pub fn destroy(self) -> void {
-        destroy_seed(self.seed)
-        self.verification_key.destroy()
+        return sign_seed(self.seed.as_slice(), message.as_slice())
     }
 }
 
-fn destroy_seed(seed: Bytes) -> void {
-    zeroize_bytes(seed)
-    seed.destroy()
+impl Drop for KeyPair {
+    fn drop(move self) -> void {
+        let KeyPair { seed: move seed, verification_key: move verification_key,..} = move self
+        destroy_seed(move seed)
+        verification_key.drop()
+    }
+}
+
+fn destroy_seed(move mut seed: Bytes) -> void {
+    zeroize_bytes(mut seed)
+    seed.drop()
 }
 
 // Copy a secret 32-byte seed and derive its public key. The caller retains
-// ownership of the input seed and must release the returned pair with destroy.
-pub fn keypair_from_seed(seed: Bytes) -> Result[KeyPair, CryptoErr] {
+// ownership of the input seed and can release the returned pair early with drop.
+pub fn keypair_from_seed(mut seed: Bytes) -> Result[KeyPair, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
-    let key = try public_key_from_seed(seed)
+    let key = public_key_bytes(seed.as_slice())?
     let copy = seed.slice_copy(0, SEED_BYTES) catch {
-        key.destroy()
+        key.drop()
         return Err(CryptoErr.System)
     }
-    return Ok(KeyPair { seed: copy, verification_key: key })
+    return Ok(KeyPair { seed: move copy, verification_key: move key })
 }
 
 // Generate a key pair using operating-system randomness.
 pub fn generate_keypair() -> Result[KeyPair, CryptoErr] {
-    let seed = try random_bytes(SEED_BYTES)
-    defer destroy_seed(seed)
-    return keypair_from_seed(seed)
+    let mut seed = random_bytes(SEED_BYTES)?
+    defer destroy_seed(move seed)
+    return keypair_from_seed(mut seed)
 }

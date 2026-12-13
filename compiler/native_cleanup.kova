@@ -407,34 +407,66 @@ fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: St
     return f" (let {mark} i64 (call keel_cleanup_top)) (let {node} i64 {stack_words(st, pos, "island_pin_node", 6)}) (expr (call keel_island_pin_mut {target} (cast u64 {token}))) (expr (PTR_STORE ptr_mut:void {address}{island_handle_field(st)} {target})) (expr (PTR_STORE i64 {address} (int 5) {token})) (expr (call keel_cleanup_push {address} (scalar i32 5) {cleanup_callback(st, pos, "$cleanup.island.unpin")} {address})) (defer (block (expr (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0)))))"
 }
 
+fn resolve_drop_method(st: CompilerState, pos: i64, owner: i64) -> i64 {
+    let trait_ty = builtin_drop_trait(st)
+    if trait_ty < 0 { return -1 }
+    return lookup_trait_method_function(st, pos, owner, "drop", trait_ty)
+}
+
+fn owner_destructor(st: CompilerState, pos: i64, ty: i64) -> i64 {
+    if !is_struct_type(st, ty) && aggregate_kind(st, ty) != AGG_ENUM { return -1 }
+    let method = resolve_drop_method(st, pos, ty)
+    if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
+        fn_ret(st, method) == TY_VOID && !container_mut_receiver(st, method) { return method }
+    return -1
+}
+
+// A destructor replaces structural cleanup for every descendant. Its own
+// consuming receiver is unarmed, but nested owners still have boundaries.
+fn inside_drop_owner(st: CompilerState, pos: i64, binding: i64, place: String) -> bool {
+    let mut path = place
+    if str_starts_with(path, "(ARRAY_GET ") {
+        path = field_base_fragment("(field " + str_slice(path, 11, str_len(path)))
+    }
+    while str_starts_with(path, "(field ") {
+        path = field_base_fragment(path)
+        let ty = mutable_place_storage_type(st, path)
+        if ty < 0 || !type_is_unique(st, ty) { continue }
+        let method = owner_destructor(st, pos, ty)
+        if method < 0 { continue }
+        if binding == 0 && path == var_kir_value(st, binding) &&
+            method == read_state_cell(st.current_fn_id) { continue }
+        return true
+    }
+    return false
+}
+
 // Nested array and variant destructors share the enclosing place's flag.
 // Zero means an explicit drop, and -1 means the storage owns the cleanup.
 fn check_drop_effect(st: CompilerState, pos: i64, method: i64, scope: i64, boundary: bool) {
-    record_callee_suspension(st, pos, "destroy", method, scope, boundary)
+    let name = token_text(st, ivec_get(st.fn_positions, method))
+    record_callee_suspension(st, pos, name, method, scope, boundary)
     let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
-    check_resolved_call_effects(st, pos, method, "destroy", effects, false)
+    check_resolved_call_effects(st, pos, method, name, effects, false)
 }
 
 // A plan consists of (place, live flag, destructor) triples. Split records
-// into independently movable places. A destroy method owns its receiver
+// into independently movable places. A destructor owns its receiver
 // and therefore replaces structural cleanup at that boundary.
 fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i64, tracked: bool, pending: i64) {
     if !type_is_unique(st, ty) { return }
     let kind = aggregate_kind(st, ty)
     let methods = if tracked && pending >= 0 { ivec_new() } else { pending }
     let mut drop = ""
-    if is_struct_type(st, ty) || kind == AGG_ENUM {
-        let method = container_method(st, pos, place, ty, "destroy")
-        if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
-            fn_ret(st, method) == TY_VOID && !container_mut_receiver(st, method) {
-            if methods >= 0 {
-                let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
-                check_scoped_suspend(st, pos, "destroy", effects, false)
-                if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(st), err_boundary_active(st)) }
-                else { let _method = ivec_push(methods, method) }
-            }
-            drop = container_call(st, method, place, "")
+    let method = owner_destructor(st, pos, ty)
+    if method >= 0 {
+        if methods >= 0 {
+            let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
+            check_scoped_suspend(st, pos, token_text(st, ivec_get(st.fn_positions, method)), effects, false)
+            if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(st), err_boundary_active(st)) }
+            else { let _method = ivec_push(methods, method) }
         }
+        drop = container_call(st, method, place, "")
     }
     if drop == "" && (is_struct_type(st, ty) || kind == AGG_TUPLE) {
         let fields = member_types(st, ty)
@@ -665,9 +697,9 @@ fn affine_storage_transfer(st: CompilerState, pos: i64, binding: i64) -> bool {
 // Iterate the initialized range only. HashMap.iter_len compacts holes before
 // iter_get projects the key/value pair. Reallocation and removal transfer
 // ownership and never enter this path.
-fn emit_buffer_drops(st: CompilerState, pos: i64, owner: i64) {
+fn emit_buffer_drops(st: CompilerState, pos: i64, owner: i64, canonical_drop: bool) {
     let method = token_text(st, pos)
-    if method != "destroy" && method != "clear" && method != "reset" { return }
+    if !canonical_drop && method != "clear" && method != "reset" { return }
     if !affine_buffer_type(st, owner) || !type_is_unique(st, owner) { return }
     let receiver = var_kir_value(st, 0)
     let length = container_method(st, pos, receiver, owner, "iter_len")
