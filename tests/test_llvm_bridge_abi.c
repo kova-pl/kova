@@ -8,6 +8,8 @@
 
 #if defined(__APPLE__)
 #include <mach-o/loader.h>
+#include <stdbool.h>
+extern bool keel_macho_stack(const char *path, const char *const *args, size_t count);
 #endif
 #include <errno.h>
 #include <stdio.h>
@@ -458,6 +460,18 @@ static void test_native(const char *directory, const char *sdk)
     }
     CHECK(fclose(image) == 0);
     CHECK(stacksize == 33554432);
+
+    /* Exercise the parser on a real executable without LLD pre-validating inputs. */
+    const char *invalid[] = {
+        "", "0x", "-0x2000000", "+0x2000000", " 0x2000000", "0x2000000g",
+        "0", "0x2000001", "0x40004000", "0x10000000000000000",
+    };
+    const char *stack_args[] = {"-stack_size", "0x2000000"};
+    CHECK(keel_macho_stack(output, stack_args, 2));
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        stack_args[1] = invalid[i];
+        CHECK(!keel_macho_stack(output, stack_args, 2));
+    }
 #elif defined(_WIN32)
     test_coff_def_only(directory, output, object);
 #endif

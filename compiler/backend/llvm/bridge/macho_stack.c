@@ -79,9 +79,13 @@ bool keel_macho_stack(const char *path, const char *const *args, size_t count) {
     for (size_t i = 0; i + 1 < count; ++i)
         if (!strcmp(args[i], "-stack_size")) value = args[++i];
     if (!value) return true;
+    if (value[0] == '0' && (value[1] == 'x' || value[1] == 'X')) value += 2;
+    if (!*value || value[strspn(value, "0123456789abcdefABCDEF")]) return false;
     char *end;
+    errno = 0;
     uint64_t stack = strtoull(value, &end, 16);
-    if (*end || !stack || stack % getpagesize()) return false;
+    if (errno == ERANGE || *end || !stack || stack > (UINT64_C(1) << 30) ||
+        stack % (uint64_t)getpagesize()) return false;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
