@@ -136,6 +136,19 @@ fn checked(mut n: i64) -> i64 {{ return n }}
         assert target["annotations"][0]["typed_expr"][0] == "call"
 
 
+@pytest.mark.parametrize("visibility", ["", "pub "])
+def test_main_allows_io(kova, visibility):
+    source = kova.source("main.kova", visibility + 'fn main() { println("ok") }\n')
+    assert kova.run("run", source).stdout == b"ok\n"
+
+
+@pytest.mark.parametrize("visibility", ["", "pub "])
+def test_pure_main_rejects_io(kova, visibility):
+    source = kova.source("main.kova", '@pure\n' + visibility + 'fn main() { println("ok") }\n')
+    codes = {d["code"] for d in kova.diagnostics(source)}
+    assert codes and codes <= {"E0238", "E0209"}
+
+
 @pytest.mark.parametrize("prefix,contract,error", [
     ("", "", "E0238"), ("@io\n", "", None), ("", "@pure ", None),
 ])
