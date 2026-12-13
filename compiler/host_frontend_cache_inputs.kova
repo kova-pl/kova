@@ -363,7 +363,7 @@ extern "C" fn GetCurrentProcess() -> i64
 @cfg(target_os: "windows")
 extern "C" fn GetProcessTimes(process: i64, created: i64, exited: i64, kernel: i64, user: i64) -> i32
 @cfg(target_os: "windows")
-extern "C" fn QueryFullProcessImageNameW(process: i64, flags: u32, name: i64, count: i64) -> i32
+extern "C" fn K32GetMappedFileNameW(process: i64, address: i64, name: i64, capacity: u32) -> u32
 @cfg(target_os: "windows")
 extern "C" fn GetFinalPathNameByHandleW(file: i64, name: i64, capacity: u32, flags: u32) -> u32
 @cfg(target_os: "windows")
@@ -380,20 +380,18 @@ fn hfc_same_bytes(left: i64, right: i64, size: i64) -> bool {
 }
 
 @cfg(target_os: "windows")
-fn hfc_verify_image_path(process: i64, file: i64) -> Result[void, String] {
-    // Compare native names directly (PROCESS_NAME_NATIVE and VOLUME_NAME_NT).
-    // Reopening the module pathname would follow a redirected junction twice.
-    let storage = Bytes.with_capacity(2 * 65536 + 4) catch { return Err("cannot allocate image paths") }
+fn hfc_verify_image_path(process: i64, base: i64, file: i64) -> Result[void, String] {
+    // A process creation path can outlive a rename. Compare the mapping's
+    // current NT device path with the open handle's VOLUME_NAME_NT path.
+    if base == 0 { return Err("cannot locate running compiler image") }
+    let storage = Bytes.with_capacity(2 * 65536) catch { return Err("cannot allocate image paths") }
     defer storage.destroy()
     let image = hfc_bytes_address(storage)
     let opened = image + 65536
-    let count = opened + 65536
-    unsafe { ptr_store[u32](count, 0, 32768) }
-    if unsafe { QueryFullProcessImageNameW(process, 1, image, count) } == 0 {
-        return Err("cannot query process image path")
-    }
+    let mapped = unsafe { K32GetMappedFileNameW(process, base, image, 32768) }
+    if mapped == 0 || mapped >= 32768 { return Err("cannot query mapped compiler path") }
     let length = unsafe { GetFinalPathNameByHandleW(file, opened, 32768, 2) }
-    if length == 0 || length >= 32768 || length != unsafe { ptr_load[u32](count, 0) } ||
+    if length != mapped ||
         !hfc_same_bytes(image, opened, builtin.to[i64](length) * 2) {
         return Err("compiler path refers to a different image")
     }
@@ -403,14 +401,14 @@ fn hfc_verify_image_path(process: i64, file: i64) -> Result[void, String] {
 @cfg(target_os: "windows")
 fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
     let process = unsafe { GetCurrentProcess() }
-    try hfc_verify_image_path(process, unsafe { _get_osfhandle(fd) })
+    let base = unsafe { GetModuleHandleW(0) }
+    try hfc_verify_image_path(process, base, unsafe { _get_osfhandle(fd) })
     // Bound all offsets before accessing the PE32+ fields. ReadProcessMemory
     // fails on inaccessible pages instead of dereferencing an unchecked RVA.
-    let base = unsafe { GetModuleHandleW(0) }
     let prefix = Bytes.with_capacity(4096) catch { return Err("cannot allocate PE prefix") }
     defer prefix.destroy()
     let dos = hfc_bytes_address(prefix)
-    if base == 0 || unsafe { ReadProcessMemory(process, base, dos, 4096, 0) } == 0 ||
+    if unsafe { ReadProcessMemory(process, base, dos, 4096, 0) } == 0 ||
         unsafe { ptr_load[u16](dos, 0) } != 0x5a4d {
         return Err("cannot read running compiler DOS header")
     }
@@ -485,6 +483,7 @@ fn hfc_verify_compiler_stamp(fd: i32, stamp: InputFileStamp) -> Result[void, Str
     if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) {
         return Err("compiler changed while fingerprinting")
     }
+    if hfc_os() == "windows" { try hfc_verify_running_compiler(fd, stamp) }
     return Ok(void)
 }
 
