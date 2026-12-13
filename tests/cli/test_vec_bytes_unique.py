@@ -73,6 +73,22 @@ class VecBytesTests(unittest.TestCase):
 }}
 """, "E0712")
 
+    def test_container_relocation_loans(self):
+        for owner, push, change in (("Deque[i64]", "push_back(1)", "reserve(32)"),
+                                    ("SmallVec[i64, 1]", "push(1)", "push(2)")):
+            for operation in (change, "destroy()"):
+                with self.subTest(owner=owner, operation=operation):
+                    self.assert_rejected(f"""import std.collections.inline_vec.small_vec.{{SmallVec}}
+fn main() {{
+    let mut v = {owner}.new()
+    v.{push}
+    let Some(view) = v.get(0) else {{ return }}
+    let retained = view
+    v.{operation}
+    assert(retained[0] == 1)
+}}
+""", "E0712")
+
     def test_nested_assignment_keeps_outer_loan(self):
         for operation in ("clear()", "push(2)", "destroy()"):
             with self.subTest(operation=operation):
