@@ -6,6 +6,7 @@ import std.contracts.math.{requires, ensures, loop_invariant, decreases, proves,
 
 import x.cache
 import std.task.{is_canceled, monotonic_now_ns}
+import core.atomic.{atomic_load_u64}
 import core.obs.task_context.{current_task_envelope, debit_retry_budget}
 
 // Stable SiteIDs for failures produced by the resilience library.
@@ -404,6 +405,15 @@ fn retry_root(root: u64) -> u64 {
     return if root == 0 { observed } else { root }
 }
 
+// The current task owns the binding for this non-suspending read. A sibling
+// can spend the last token during wait, so only the dispatch debit is final.
+@no_suspend
+fn has_budget(require_budget: bool) -> bool {
+    let counter = current_task_envelope().retry_budget_ptr
+    if counter == 0 { return !require_budget }
+    return atomic_load_u64(builtin.lossy_to[usize](counter), .Acquire) != 0
+}
+
 @no_suspend
 fn retry_allowed(require_budget: bool) -> bool {
     if require_budget || current_task_envelope().retry_budget_ptr != 0 { return debit_retry_budget() }
@@ -441,12 +451,12 @@ fn retry_attempts[T, E](
         }
         root = retry_root(root)
         attempt += 1
-        if attempt >= max_attempts || is_canceled() || !retry_allowed(require_budget) {
+        if attempt >= max_attempts || is_canceled() || !has_budget(require_budget) {
             unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
             return result
         }
         wait(attempt - 1)
-        if is_canceled() {
+        if is_canceled() || !retry_allowed(require_budget) {
             unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
             return result
         }
