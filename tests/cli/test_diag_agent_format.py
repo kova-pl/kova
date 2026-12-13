@@ -87,7 +87,8 @@ fn leak() -> View {
     return wrap(items[..])
 }
 """)
-    assert [d["code"] for d in kova.diagnostics(borrowed)] == ["E0712", "E0712"]
+    # Wrapping the caller-owned input is valid. Only the local array escapes.
+    assert [(d["code"], d["line"]) for d in kova.diagnostics(borrowed)] == [("E0712", 6)]
 
     source = kova.source("optional_move.kova", """
 @unique
