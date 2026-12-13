@@ -560,7 +560,7 @@ fn store(data: *mut i64, index: i64, value: i64) {
                     self.assertIn(target.split("-msvc")[0] + "-msvc", stderr)
                     continue
                 self.run_command(
-                    clang, f"-fsanitize={sanitizer}", "-fms-runtime-lib=dll" if msvc else "-pthread",
+                    clang, f"-fsanitize={sanitizer}", *([] if msvc else ["-pthread"]),
                     driver, obj, "-o", executable,
                 )
                 env = {**os.environ, "ASAN_OPTIONS": "halt_on_error=1", "TSAN_OPTIONS": "halt_on_error=1"}
