@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_types.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -83,7 +84,8 @@ static const char* osfs_read_string(keel_osfs_t* fs, const char* path, size_t li
         fs_os_error = view.read_bounded(view.ctx, name, (uint8_t*)data, capacity, &length);
         if (fs_os_error == KEEL_IO_OK) {
             /* Keel's native String representation ends at its first NUL. */
-            if (memchr(data, '\0', length)) fs_os_error = KEEL_IO_OTHER;
+            if (memchr(data, '\0', length) || !keel_utf8_validate((const uint8_t*)data, length))
+                fs_os_error = KEEL_IO_INVALID_DATA;
             else if (length) {
                 data[length] = '\0';
                 return data;
