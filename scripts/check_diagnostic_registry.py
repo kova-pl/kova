@@ -9,6 +9,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = Path("compiler/diagnostics/registry.kova")
 CODE = re.compile(r"\b(?:(?:[EW]|CLI)[0-9]{4}|KOV-PERF-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b")
+POLICY = re.compile(r'\b(?:warn_policy|emit_policy_warning)\s*\(\s*'
+                    r'(?:(?:[^,;{}"]+,\s*){2})?(?P<rule>"(?:[^"\\]|\\.)*")')
 CARD = ("invariant", "wrong", "right")
 # A deletion or reactivation of a shipped tombstone must fail independently
 # of whether this checkout happens to contain any references to it.
@@ -22,10 +24,11 @@ ROW = re.compile(r'if (?P<keys>name == "[^"\n]+"(?: \|\| name == "[^"\n]+")*) \{
 FIELD = re.compile(rf'(\w+): ({STRING}|true|false)')
 
 
-def parse_registry(source):
+def parse_registry(source, *, policy_names=None):
     rules = {}
     names = {}
     slugs = {}
+    lint_end = source.find("pub fn diagnostic_registry_lookup")
     for match in ROW.finditer(source):
         fields = FIELD.findall(match["body"])
         row = {key: json.loads(value) for key, value in fields}
@@ -41,6 +44,9 @@ def parse_registry(source):
             if key in names or (CODE.fullmatch(key) and key != code):
                 raise ValueError(f"{code} colliding lookup key {key}")
             names[key] = code
+            if (policy_names is not None and match.start() < lint_end
+                    and row.get("status") == "active" and row["category"] == "warning"):
+                policy_names.add(key)
         if names.get(code) != code or (len(keys) > 1 and names.get(slug) != code):
             raise ValueError(f"{code} unreachable identity")
         if row.get("status") == "active":
@@ -61,7 +67,9 @@ def parse_registry(source):
 
 
 def audit(root=ROOT):
-    rules = parse_registry((root / REGISTRY).read_text(encoding="utf-8"))
+    registry = (root / REGISTRY).read_text(encoding="utf-8")
+    policy_names = set()
+    rules = parse_registry(registry, policy_names=policy_names)
     errors = []
     for code in sorted(TOMBSTONES):
         if rules.get(code, {}).get("status") != "retired":
@@ -80,6 +88,14 @@ def audit(root=ROOT):
             # Reading the former todo code in a legacy ledger is not an emission.
             if path == Path("compiler/lint/baseline.kova"):
                 source = source.replace('rule == "E1906"', '')
+            for match in POLICY.finditer(source):
+                rule = json.loads(match["rule"])
+                start = source.rfind("\n", 0, match.start()) + 1
+                if source[start:match.start()].lstrip().startswith(("//", "# ", "-- ")):
+                    continue
+                if rule not in policy_names:
+                    number = source.count("\n", 0, start) + 1
+                    errors.append(f"{path}:{number} unregistered policy warning {rule}")
             for number, line in enumerate(source.splitlines(), 1):
                 if line.lstrip().startswith(("//", "# ", "-- ")):
                     continue

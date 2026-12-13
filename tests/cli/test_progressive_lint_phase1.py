@@ -199,6 +199,17 @@ fn main() -> i64 {{
                     else:
                         self.assertNotIn("severity", item)
 
+    def test_check_policy_warning_identities(self):
+        self.source("ticket.kova", """
+            @must_use("keep the ticket")
+            fn ticket() -> i64 { return 1 }
+            pub fn exercise() { ticket() }
+        """)
+        target, = json.loads(self.invoke("check", "--format=json", "."))["targets"]
+        warning, = target["lints"]
+        self.assertEqual((warning["rule"], warning["code"]), ("must_use", "W0109"))
+        self.assertIn("unused value produced by `ticket`", warning["message"])
+
     def test_must_use_struct_and_named_underscore_result(self):
         path = self.source("must_use.kova", """
             @must_use("keep the ticket")

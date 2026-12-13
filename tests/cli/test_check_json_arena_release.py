@@ -48,7 +48,7 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
     def test_warning_json_bytes(self):
         run = self.check("b.kova", WARNING_SOURCE, "--format=json")
         self.assert_envelope(run, "b.kova", 0, [{
-            "code": "deprecated", "severity": "warning",
+            "code": "W0110", "severity": "warning",
             "message": "call to deprecated function `old`: use fresh",
             "file": "b.kova", "offset": 26, "length": 3, "line": 3, "col": 27,
             "end_line": 3, "end_col": 30,
@@ -68,7 +68,7 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
             "targets": [
                 {"path": clean, "status": "pass", "diagnostics": [], "lints": []},
                 {"path": warning, "status": "pass", "diagnostics": [{
-                    "code": "deprecated", "severity": "warning",
+                    "code": "W0110", "severity": "warning",
                     "message": "call to deprecated function `old`: use fresh", "hint": "", **warning_span,
                 }], "lints": [{
                     "rule": "deprecated", "code": "W0110", "severity": "warning",
@@ -107,7 +107,7 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
         source = source.replace("fn main", '@expect(must_use, reason: "exercise ordering")\nfn main')
         run = self.check(name, source, "--format=json")
         self.assert_envelope(run, name, 1, [{
-            "code": "deprecated", "severity": "warning",
+            "code": "W0110", "severity": "warning",
             "message": "call to deprecated function `pause_bool`: use another pause",
             "file": name, "offset": 15, "length": 10, "line": 15, "col": 16,
             "end_line": 15, "end_col": 26,

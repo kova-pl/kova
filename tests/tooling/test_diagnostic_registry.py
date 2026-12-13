@@ -38,6 +38,20 @@ class DiagnosticRegistryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"unregistered {code}"):
                     audit(root)
 
+    def test_policy_emitters_require_active_warning_keys(self):
+        root = self.fixture(self.source)
+        fixture = root / "compiler/fixture.kova"
+        fixture.write_text('warn_policy(st, pos, "deprecated", msg)\n'
+                           'emit_policy_warning(st, pos, "must_use", msg, policy)')
+        audit(root)
+        for call in ('warn_policy("unknown_rule")',
+                     'emit_policy_warning(st,\n pos, "unknown_rule", msg, policy)',
+                     'warn_policy(st, pos, "retired_w0112", msg)',
+                     'warn_policy(st, pos, "E0809", msg)'):
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, "unregistered policy"):
+                fixture.write_text(call)
+                audit(root)
+
     def test_reject_duplicate_codes_slugs_and_aliases(self):
         for before, after in (("W1108", "W1107"), ("match_guard_suspend", "guard_suspend"),
                               ('"unused_import"', '"unused_variable"')):

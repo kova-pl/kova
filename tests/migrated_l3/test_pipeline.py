@@ -793,7 +793,7 @@ class AnnotationContractTests(Case):
         self.assertNotEqual(result.returncode, 0)
         report = json.loads(result.stdout)
         self.assertEqual(sum((item['code'] == 'E0809' for item in report['diagnostics'])), 3)
-        deprecated = [item for item in report['diagnostics'] if item['code'] == 'deprecated']
+        deprecated = [item for item in report['diagnostics'] if item['code'] == 'W0110']
         self.assertEqual(len(deprecated), 1)
         self.assertEqual(deprecated[0]['severity'], 'warning')
         self.assertIn('since 1.0', deprecated[0]['message'])

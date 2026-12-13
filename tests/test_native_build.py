@@ -584,7 +584,7 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert patched["file"] == initial["file"], patched
     warnings = patched["diagnostics"]
     assert [(warning["severity"], warning["code"]) for warning in warnings] == [
-        ("warning", "deprecated"), ("warning", "deprecated")], warnings
+        ("warning", "W0110"), ("warning", "W0110")], warnings
     assert "`first_legacy`" in warnings[0]["message"], warnings
     assert "`second_legacy`" in warnings[1]["message"], warnings
 
@@ -699,11 +699,11 @@ fn main() -> i64 { return legacy() }
 """)
     for _ in range(2):
         warned = run(command, work, env)
-        assert "warning[deprecated]" in warned.stderr, warned.stderr
+        assert "warning[W0110]" in warned.stderr, warned.stderr
         assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
 
     cold = run([*command, "--json"], work, env)
-    assert [item["code"] for item in json.loads(cold.stdout)["diagnostics"]] == ["deprecated"]
+    assert [item["code"] for item in json.loads(cold.stdout)["diagnostics"]] == ["W0110"]
     warm = run([*command, "--json"], work, env)
     assert warm.stdout == cold.stdout, (cold.stdout, warm.stdout)
     assert "frontend check snapshot hit" in warm.stderr, warm.stderr

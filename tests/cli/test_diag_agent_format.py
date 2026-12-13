@@ -265,6 +265,7 @@ fn call() -> i64 {{ return old() }}
 ''')
     records, summary = ndjson(kova.run("check", "--format=agent", warning))
     assert summary["ok"] is True and summary["total_errors"] == 0 and len(records) == 1, (records, summary)
+    assert records[0]["code"] == "W0110", records
     assert records[0]["sev"] == "warn" and records[0]["msg"].endswith("…"), records
     assert len(records[0]["msg"].encode()) <= 96, records
     records, _ = ndjson(kova.run("check", "--format=agent", warning, inputs[0], status=1))
