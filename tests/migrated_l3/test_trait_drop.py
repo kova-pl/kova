@@ -171,6 +171,30 @@ fn main() {
 }
 """, "1\n2\n3\n")
 
+    def test_manual_mutation_and_replacement(self):
+        self.output(MANUAL + """
+fn main() {
+    let mut m = Manual { count: 0 }
+    m.count = 1
+    m.destroy()
+}
+""", "1\n")
+        self.reject(MANUAL + """
+fn main() {
+    let mut m = Manual { count: 0 }
+    m = Manual { count: 1 }
+    m.destroy()
+}
+""", "E0709")
+        self.reject(MANUAL + """
+struct Wrapper { inner: Manual }
+fn main() {
+    let mut w = Wrapper { inner: Manual { count: 0 } }
+    w.inner = Manual { count: 1 }
+    w.inner.destroy()
+}
+""", "E0709", "overwrite")
+
     def test_unique_destroy_requires_explicit_consumption(self):
         manual = """
 @unique
