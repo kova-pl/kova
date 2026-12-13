@@ -317,8 +317,8 @@ try {
         $new = Join-Path $transaction 'new'
         $old = Join-Path $transaction 'old'
         [IO.Directory]::CreateDirectory($new) | Out-Null
-        $directories = @('bin', 'lib', 'include', 'core', 'std', 'x', 'index')
-        $sharedDirectories = @('bin', 'lib', 'include')
+        $directories = @('bin', 'lib', 'include', 'runtime', 'core', 'std', 'x', 'index')
+        $sharedDirectories = @('bin', 'lib', 'include', 'runtime')
         foreach ($directory in $directories) {
             $source = Get-Item -LiteralPath (Join-Path $package $directory) -Force -ErrorAction SilentlyContinue
             if (-not $source.PSIsContainer) { continue }

@@ -418,26 +418,26 @@ trap 'exit 1' HUP INT TERM
 transaction=$(mktemp -d "$prefix/.kova-install.XXXXXX")
 mkdir -- "$transaction/new" "$transaction/journal"
 
-for directory in bin lib include core std x index; do
+for directory in bin lib include runtime core std x index; do
     source="$package/$directory"
     [ -d "$source" ] || continue
     [ ! -L "$source" ] || fail "archive contains a symlink in place of $directory/"
     staged="$transaction/new/$directory"
     cp -RP -- "$source" "$staged"
     case "$directory" in
-        bin|lib|include)
+        bin|lib|include|runtime)
             check_shared_tree "$staged" "$prefix/$directory"
             ;;
     esac
 done
 
-for directory in bin lib include core std x index; do
+for directory in bin lib include runtime core std x index; do
     staged="$transaction/new/$directory"
     [ -d "$staged" ] || continue
     destination="$prefix/$directory"
     journal="$transaction/journal/$directory"
     case "$directory" in
-        bin|lib|include) install_shared_tree "$staged" "$destination" "$journal" ;;
+        bin|lib|include|runtime) install_shared_tree "$staged" "$destination" "$journal" ;;
         *) mkdir -- "$journal"; swap_entry "$staged" "$destination" "$journal" ;;
     esac
 done

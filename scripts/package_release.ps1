@@ -93,7 +93,7 @@ try {
     }
     # Keep the same runtime source surface as the CMake SDK install.
     $runtimeSources = Get-ChildItem -LiteralPath (Join-Path $root 'runtime') -Recurse -File |
-        Where-Object { $_.Extension -in @('.kova', '.def') }
+        Where-Object { $_.Extension -in @('.kova', '.def', '.mjs') }
     foreach ($source in $runtimeSources) {
         $relative = $source.FullName.Substring($root.Length + 1)
         $destination = Join-Path $package $relative
