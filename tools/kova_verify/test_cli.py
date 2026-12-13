@@ -191,7 +191,9 @@ class VerifierCliTests(unittest.TestCase):
 
     def test_usage_errors_go_to_stderr(self):
         for args, expected in [
-            (["verify"], "requires at least one"),
+            (["verify"], "requires exactly one"),
+            (["verify", "a.kova", "b.kova"], "requires exactly one"),
+            (["verify", "a.kova", "--analysis-json=missing.json"], "requires exactly one"),
             (["--typo"], "unknown option"),
             (["verify", "source.kova", "--typo"], "unknown option"),
             (["verify", "--analysis-json=missing.json", "--typo"], "unknown option"),
