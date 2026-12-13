@@ -313,7 +313,11 @@ fn f(x: Myoperand) { let (a, b) = x }
     member = kova.source("member.kova", "fn f() { let x = meta.representation }")
     annotation = kova.source("annotation.kova", "fn f() { let x = meta.annotation }")
     unary = kova.source("unary.kova", "fn f() { let x = -true }")
+    parameter = kova.source("void_parameter.kova", "fn f(x: void) {}")
+    callback = kova.source("void_callback.kova", "fn f(cb: fn(void) -> i64) {}")
     cases = [
+        (parameter, "E0202", "invalid_void", None),
+        (callback, "E0202", "invalid_void", None),
         (tuple_shape, "E0202", "tuple_shape", None),
         (member, "E0815", "unknown_member", None),
         (annotation, "E0815", "unknown_member", None),
