@@ -2,6 +2,7 @@
 // Finish the thin executable before publishing it, without an external signer.
 #include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <mach-o/loader.h>
@@ -61,6 +62,18 @@ static bool set_stack(uint8_t *image, size_t size, uint64_t stack) {
     return !sig || refresh_page(image, size, (uint8_t *)&entry->stacksize - image, sig);
 }
 
+static bool write_all(int fd, const uint8_t *buf, size_t size) {
+    const size_t limit = 1u << 30; // Keep each write below Darwin's INT_MAX limit.
+    while (size) {
+        ssize_t n = write(fd, buf, size < limit ? size : limit);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        buf += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
 bool keel_macho_stack(const char *path, const char *const *args, size_t count) {
     const char *value = NULL;
     for (size_t i = 0; i + 1 < count; ++i)
@@ -86,7 +99,7 @@ bool keel_macho_stack(const char *path, const char *const *args, size_t count) {
         fd = mkstemp(tmp);
         ok = fd >= 0;
         if (ok) {
-            ok = write(fd, image, size) == (ssize_t)size && fchmod(fd, st.st_mode & 0777) == 0;
+            ok = write_all(fd, image, size) && fchmod(fd, st.st_mode & 0777) == 0;
             ok = close(fd) == 0 && ok && rename(tmp, path) == 0;
             if (!ok) unlink(tmp);
         }
