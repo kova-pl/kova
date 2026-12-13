@@ -13,8 +13,8 @@ struct StoredBlocks {
     crc: u32,
 }
 
-fn append_stored_blocks(
-    input: ByteString,
+fn append_stored_blocks[T: GzipInput](
+    input: T,
     start: i64,
     mut output: Bytes,
     expanded: i64,
@@ -72,8 +72,8 @@ fn append_stored_blocks(
     })
 }
 
-fn write_stored_payload(data: ByteString, mut output: Bytes) -> Result[void, GzipError] {
-    let size = data.len()
+fn write_stored_payload[T: GzipInput](data: T, mut output: Bytes) -> Result[void, GzipError] {
+    let size = data.gzip_len()
     let mut offset = 0
     while true {
         let remaining = size - offset
@@ -93,8 +93,8 @@ fn write_stored_payload(data: ByteString, mut output: Bytes) -> Result[void, Gzi
         }
     }
 
-    try push_u32_le(mut output, crc32_bytes(data))
-    try push_u32_le(mut output, builtin.truncate[u32](data.len()))
+    try push_u32_le(mut output, crc32_range(data, 0, size))
+    try push_u32_le(mut output, builtin.truncate[u32](size))
     return Ok(void)
 }
 
@@ -102,6 +102,22 @@ fn write_stored_payload(data: ByteString, mut output: Bytes) -> Result[void, Gzi
 // imposing a UTF-8 or NUL-free payload requirement.
 pub fn encode_stored(
     data: ByteString,
+    move header: GzipHeader,
+    limits: GzipLimits,
+) -> Result[Bytes, GzipError] {
+    return encode_input(data, move header, limits)
+}
+
+pub fn encode_stored_bytes(
+    data: []u8,
+    move header: GzipHeader,
+    limits: GzipLimits,
+) -> Result[Bytes, GzipError] {
+    return encode_input(GzipSlice { bytes: data }, move header, limits)
+}
+
+fn encode_input[T: GzipInput](
+    data: T,
     move header: GzipHeader,
     limits: GzipLimits,
 ) -> Result[Bytes, GzipError] {
@@ -128,16 +144,24 @@ pub fn encode_stored(
 
 // Decode every concatenated member and verify each trailer independently.
 pub fn decode(input: ByteString, limits: GzipLimits) -> Result[Bytes, GzipError] {
+    return decode_input(input, limits)
+}
+
+pub fn decode_bytes(input: []u8, limits: GzipLimits) -> Result[Bytes, GzipError] {
+    return decode_input(GzipSlice { bytes: input }, limits)
+}
+
+fn decode_input[T: GzipInput](input: T, limits: GzipLimits) -> Result[Bytes, GzipError] {
     if !limits_valid(limits) {
         return Err(GzipError.InvalidLimit)
     }
-    if input.len() == 0 {
+    if input.gzip_len() == 0 {
         return Err(GzipError.TruncatedHeader)
     }
     let mut output = Bytes.try_with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
     let mut offset = 0
     let mut expanded = 0
-    while offset < input.len() {
+    while offset < input.gzip_len() {
         let head = scan_header(input, offset, limits) catch error {
             output.destroy()
             return Err(error)

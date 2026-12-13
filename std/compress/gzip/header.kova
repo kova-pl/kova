@@ -3,7 +3,7 @@
 package std.compress.gzip
 
 import std.bytes.{Bytes}
-import std.encoding.{ByteString}
+import std.encoding.{ByteString, hex_decode}
 
 pub const FTEXT: u8 = 0x01
 pub const FHCRC: u8 = 0x02
@@ -130,31 +130,54 @@ fn limits_valid(limits: GzipLimits) -> bool {
     limits.max_output_bytes >= 0
 }
 
-fn available(input: ByteString, offset: i64) -> i64 {
-    if offset < 0 || offset > input.len() {
-        return 0
-    }
-    return input.len() - offset
+// Both the standalone codec and bounded streams borrow their input.
+trait GzipInput {
+    fn gzip_len(self) -> i64
+    fn gzip_at(self, offset: i64) -> Option[u8]
 }
 
-fn require_bytes(input: ByteString, offset: i64, count: i64) -> Result[void, GzipError] {
-    if count < 0 || offset < 0 || offset > input.len() || count > input.len() - offset {
+impl GzipInput for ByteString {
+    fn gzip_len(self) -> i64 { return self.len() }
+    fn gzip_at(self, offset: i64) -> Option[u8] { return self.at(offset) }
+}
+
+struct GzipSlice {
+    bytes: []u8,
+}
+
+impl GzipInput for GzipSlice {
+    fn gzip_len(self) -> i64 { return self.bytes.len() }
+    fn gzip_at(self, offset: i64) -> Option[u8] {
+        if offset < 0 || offset >= self.bytes.len() { return None }
+        return Some(self.bytes[offset])
+    }
+}
+
+fn available[T: GzipInput](input: T, offset: i64) -> i64 {
+    if offset < 0 || offset > input.gzip_len() {
+        return 0
+    }
+    return input.gzip_len() - offset
+}
+
+fn require_bytes[T: GzipInput](input: T, offset: i64, count: i64) -> Result[void, GzipError] {
+    if count < 0 || offset < 0 || offset > input.gzip_len() || count > input.gzip_len() - offset {
         return Err(GzipError.TruncatedHeader)
     }
     return Ok(void)
 }
 
-fn input_byte(input: ByteString, offset: i64) -> u8 {
-    return input.at(offset) ?? 0
+fn input_byte[T: GzipInput](input: T, offset: i64) -> u8 {
+    return input.gzip_at(offset) ?? 0
 }
 
-fn read_u16_le(input: ByteString, offset: i64) -> Result[u16, GzipError] {
+fn read_u16_le[T: GzipInput](input: T, offset: i64) -> Result[u16, GzipError] {
     try require_bytes(input, offset, 2)
     return Ok(builtin.to[u16](input_byte(input, offset)) |
         (builtin.to[u16](input_byte(input, offset + 1)) << 8))
 }
 
-fn read_u32_le(input: ByteString, offset: i64) -> Result[u32, GzipError] {
+fn read_u32_le[T: GzipInput](input: T, offset: i64) -> Result[u32, GzipError] {
     try require_bytes(input, offset, 4)
     return Ok(builtin.to[u32](input_byte(input, offset)) |
         (builtin.to[u32](input_byte(input, offset + 1)) << 8) |
@@ -176,8 +199,8 @@ fn crc32_update(mut crc: u32, byte: u8) -> u32 {
     return crc
 }
 
-fn crc32_range(input: ByteString, start: i64, end: i64) -> u32 {
-    if start < 0 || end < start || end > input.len() {
+fn crc32_range[T: GzipInput](input: T, start: i64, end: i64) -> u32 {
+    if start < 0 || end < start || end > input.gzip_len() {
         return 0
     }
     let mut crc: u32 = 0xffffffff
@@ -206,28 +229,33 @@ pub fn crc32_bytes(input: ByteString) -> u32 {
     return crc32_range(input, 0, input.len())
 }
 
-fn snapshot_buffer(move buffer: Bytes) -> ByteString {
-    let value = ByteString.from_slice(buffer.as_slice())
-    buffer.destroy()
-    return value
+fn hex_nibble(value: u8) -> u8 {
+    return if value < 10 { 48 + value } else { 87 + value }
 }
 
+// Encode binary fields as NUL-free text so the snapshot is fallible and
+// hex_decode derives its length from the actual backing string.
 fn copy_field(input: ByteString, start: i64, end: i64) -> Result[ByteString, GzipError] {
     let count = end - start
-    let mut buffer = Bytes.try_with_capacity(count) catch { return Err(GzipError.AllocationFailed) }
+    // The String ABI stores the encoded byte length in a u32.
+    if count > 2147483647 { return Err(GzipError.AllocationFailed) }
+    let mut buffer = Bytes.try_with_capacity(count * 2) catch { return Err(GzipError.AllocationFailed) }
+    defer buffer.destroy()
     let mut offset = start
     while offset < end {
-        buffer.push_byte(input_byte(input, offset)) catch {
-            buffer.destroy()
-            return Err(GzipError.AllocationFailed)
-        }
+        let byte = input_byte(input, offset)
+        try push_byte(mut buffer, hex_nibble(byte >> 4))
+        try push_byte(mut buffer, hex_nibble(byte & 15))
         offset += 1
     }
-    return Ok(snapshot_buffer(move buffer))
+    let text = buffer.to_str() catch { return Err(GzipError.AllocationFailed) }
+    if text.len() != count * 2 { return Err(GzipError.AllocationFailed) }
+    let field = hex_decode(text) catch { return Err(GzipError.AllocationFailed) }
+    return Ok(field)
 }
 
-fn read_optional(
-    input: ByteString,
+fn read_optional[T: GzipInput](
+    input: T,
     start: i64,
     mut offset: i64,
     field_limit: i64,
@@ -254,8 +282,8 @@ fn read_optional(
     return Err(GzipError.TruncatedHeader)
 }
 
-fn extra_range_valid(input: ByteString, start: i64, end: i64) -> bool {
-    if start < 0 || end < start || end > input.len() {
+fn extra_range_valid[T: GzipInput](input: T, start: i64, end: i64) -> bool {
+    if start < 0 || end < start || end > input.gzip_len() {
         return false
     }
     let mut offset = start
@@ -409,18 +437,18 @@ pub fn write_header(move header: GzipHeader, limits: GzipLimits) -> Result[Bytes
 }
 
 // Validate one header and record optional-field spans without copying them.
-fn scan_header(
-    input: ByteString,
+fn scan_header[T: GzipInput](
+    input: T,
     start: i64,
     limits: GzipLimits,
 ) -> Result[HeaderScan, GzipError] {
     if !limits_valid(limits) {
         return Err(GzipError.InvalidLimit)
     }
-    if start < 0 || start > input.len() {
+    if start < 0 || start > input.gzip_len() {
         return Err(GzipError.TruncatedHeader)
     }
-    let remaining = input.len() - start
+    let remaining = input.gzip_len() - start
     if remaining == 0 {
         return Err(GzipError.TruncatedHeader)
     }
@@ -525,6 +553,12 @@ fn scan_header(
         comment_start: comment_start,
         comment_end: comment_end,
     })
+}
+
+// Validate a buffered member without materializing optional fields.
+pub fn gzip_payload_offset(input: []u8, start: i64, limits: GzipLimits) -> Result[i64, GzipError] {
+    let scan = try scan_header(GzipSlice { bytes: input }, start, limits)
+    return Ok(scan.next_offset)
 }
 
 // Parse one header at a caller-selected byte offset and return the payload start.
