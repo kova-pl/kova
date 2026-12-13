@@ -416,6 +416,29 @@ impl[T] Drop for Box[T] {
 pub fn make() -> Box[i64] { return Box[i64] { value: 7, handle: Handle { id: 42 } } }
 """, "import provider.{make}\nfn main() { let x = make() }", "42\n42\n42\n42\n")
 
+    def test_generic_mixed_visibility_receivers_metadata(self):
+        self.metadata_client("""
+struct PrivHandle { id: i64 }
+impl PrivHandle { fn release(mut self) { println(f"private {self.id}") } }
+pub struct PubHandle { pub id: i64 }
+impl PubHandle {
+    @io
+    pub fn release(mut self) { println(f"public {self.id}") }
+}
+fn public_handle(id: i64) -> PubHandle { return PubHandle { id: id } }
+@unique
+pub struct Box[T] { value: T, priv_handle: PrivHandle }
+impl[T] Drop for Box[T] {
+    fn drop(move self) {
+        let mut h = self.priv_handle
+        h.release()
+        let mut p = public_handle(82)
+        p.release()
+    }
+}
+pub fn make() -> Box[i64] { return Box[i64] { value: 7, priv_handle: PrivHandle { id: 41 } } }
+""", "import provider.{make}\nfn main() { let x = make() }", "private 41\npublic 82\n")
+
     def test_generic_same_private_receiver_metadata(self):
         links = []
         for suffix, field, value, extra_field, extra_value in (
