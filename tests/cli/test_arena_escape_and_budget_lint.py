@@ -86,6 +86,31 @@ fn leak() -> {ty} {{
 """)
                 self.assert_escape(source)
 
+    def test_collection_storage_in_scratch(self):
+        for module, ty in [
+            ("collections", "EntityStore[i64]"),
+            ("collections.inline_vec", "SmallVec[i64, 4]"),
+            ("collections.ring_buf", "RingBuf[i64]"),
+            ("collections.btree", "BTreeMap[i64, i64]"),
+            ("collections.btree", "BTreeSet[i64]"),
+            ("collections.lru", "LruCache[i64, i64]"),
+            ("collections.inline_vec", "ArrayVec[i64, 4]"),
+        ]:
+            with self.subTest(ty=ty):
+                source = self.source(f"""import std.mem.{{ArenaMgr}}
+import std.{module}.{{{ty.split("[")[0]}}}
+fn child() -> {ty} {{ return {ty}.new() }}
+fn leak() -> {ty} {{
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) {{ child() }}
+}}
+""", imports=False)
+                if ty.startswith("ArrayVec"):
+                    self.assert_ok("check", source)
+                else:
+                    self.assert_escape(source)
+
     def test_transitive_aggregate_and_assignment_escape(self):
         for declarations, ty, body in [
             ("struct Box[T] { value: T }", "Box[Vec[i64]]", "return Box[Vec[i64]] { value: Vec[i64].new() }"),
