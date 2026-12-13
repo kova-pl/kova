@@ -360,6 +360,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         target = self.work / "CMakeFiles" / "kova-seed-boot.dir"
         target.mkdir(parents=True)
         sources = sorted((ROOT / "bootstrap").glob("seed_*_stubs.c"))
+        sources.append(ROOT / "bootstrap/seed_core_compat.c")
         self.assertTrue(sources)
         for extension in ("o", "obj"):
             with self.subTest(extension=extension):
@@ -766,6 +767,9 @@ int main(int argc, char **argv) {
         c = self.command("ninja", "-C", build, "-t", "commands", "kova-seed-boot").stdout
         self.assertIn(f"sccache{suffix}", cxx)
         self.assertNotIn(f"sccache{suffix}", c)
+        self.assertNotIn("keel_bootstrap_wait_core", c)
+        for source in ("seed_core_compat.c", "seed_sim_stubs.c"):
+            self.assertIn(source, c)
 
         self.command("cmake", "--build", build, "--target", "kova")
         self.assertFalse((build / f"kova-seed-boot{suffix}").exists())
