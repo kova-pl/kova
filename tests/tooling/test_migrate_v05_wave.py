@@ -103,11 +103,27 @@ let f = (Bytes.owned_with_capacity(8))?;
         self.assertIn('a = Bytes.owned_with_capacity(16)', result)
         self.assertIn('b = Bytes.try_with_capacity(16)?', result)
         self.assertIn('c = Bytes.try_with_capacity(16) catch', result)
-        self.assertIn('d = Bytes.try_with_capacity(n)', result)
+        self.assertIn('d = Bytes.owned_with_capacity(n)', result)
         self.assertIn('e = Bytes.try_with_capacity(8)?', result)
         self.assertIn('f = (Bytes.try_with_capacity(8))?', result)
-        self.assertEqual([r['classification'] for r in reports], ['infallible'] + ['fallible'] * 5)
+        self.assertEqual([r['classification'] for r in reports], ['ambiguous', 'fallible', 'fallible'] * 2)
         self.assertNotIn('Bytes.with_capacity', result)
+
+    def test_bytes_expected_type(self):
+        call = 'Bytes.owned_with_capacity(16)'
+        for context in ('fn f() -> Result[Bytes, BytesErr] { return (%) }',
+                        'fn f() -> Result[Bytes, BytesErr] { % }',
+                        'let mut b: Result[Bytes, BytesErr] = %'):
+            src = context.replace('%', call)
+            output, reports = migrate(src)
+            self.assertEqual(output, src.replace('owned_', 'try_'))
+            self.assertEqual(reports[0]['classification'], 'fallible')
+        for src, expected in [('let b: Bytes = ' + call, 'infallible'),
+                              ('try other(); let b = ' + call, 'ambiguous'),
+                              ('return wrap(' + call + ')?', 'ambiguous')]:
+            output, reports = migrate(src, enabled=['bytes'])
+            self.assertEqual(output, src)
+            self.assertEqual(reports[0]['classification'], expected)
 
     def test_diagnostics_json_agent_text_and_scope(self):
         src = 'fn f() {\n let value = 1;\n { let value = 2; value = 3; }\n value = 4;\n}\n'

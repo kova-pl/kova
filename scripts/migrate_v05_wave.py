@@ -238,6 +238,50 @@ def tries(source):
         source = replace(source, edits)
 
 
+def bytes_context(ts, match, start, after):
+    """Use only evidence about the call itself, not another call on its line."""
+    while start and ts[start-1].text == '(' and match[start-1] == after:
+        if start >= 2 and ts[start-2].kind == 'ident' and ts[start-2].text not in ('return', 'try'):
+            break  # Argument of another call.
+        start -= 1
+        after += 1
+    prev = ts[start-1].text if start else ''
+    if prev == 'try' or (after < len(ts) and ts[after].text in ('?', '??', 'catch')):
+        return 'fallible', 'propagated or caught'
+
+    def annotation(begin, end):
+        if begin < end and ts[begin].text == 'Result' and begin + 1 < end and ts[begin+1].text == '[' and match[begin+1] == end - 1:
+            return 'fallible', 'explicit Result type'
+        if begin + 1 == end and ts[begin].text == 'Bytes':
+            return 'infallible', 'explicit Bytes type'
+        return 'ambiguous', 'unknown expected type'
+
+    if prev == '=':
+        k = start - 2
+        if k >= 0 and ts[k].text == ']':
+            k = match[k] - 1
+        if k > 0 and ts[k-1].text == ':':
+            return annotation(k, start - 1)
+    if prev == 'return' or (prev == '{' and after < len(ts) and ts[after].text == '}'):
+        # Walk out through nested blocks, skipping completed delimiter pairs.
+        k = start - 1
+        while k >= 0:
+            if ts[k].text in (']', ')', '}'):
+                k = match[k]
+            elif ts[k].text == '{':
+                typ = k - 1
+                if typ >= 0 and ts[typ].text == ']':
+                    typ = match[typ] - 1
+                if typ > 0 and ts[typ-1].text == '->':
+                    return annotation(typ, k)
+                if k and ts[k-1].text == ')':
+                    params = match[k-1]
+                    if any(t.text == 'fn' for t in ts[max(0, params-5):params]):
+                        break
+            k -= 1
+    return 'ambiguous', 'no explicit result context'
+
+
 def constructors_and_bytes(source, enabled, extra):
     ts = lex(source)
     match = pairs(ts)
@@ -254,23 +298,7 @@ def constructors_and_bytes(source, enabled, extra):
         if a.text != 'Bytes' or method.text != 'owned_with_capacity':
             continue
         end = match[i+3]
-        args = ts[i+4:end]
-        literal = len(args) == 1 and args[0].kind == 'number' and re.fullmatch(r'[0-9][0-9_]*', args[0].text)
-        small = bool(literal and int(args[0].text.replace('_', '')) <= 4096)
-        # Follow postfix propagation/catch and inspect the current statement for try.
-        after = end + 1
-        # Parenthesized calls can be followed by propagation or a catch.
-        start = i
-        while start > 0 and ts[start-1].text == '(' and match[start-1] == after:
-            start -= 1
-            after += 1
-        propagated = after < len(ts) and ts[after].text in ('?', '??', 'catch')
-        k = i - 1
-        while k >= 0 and ts[k].text not in (';', '{', '}') and ts[k].line == a.line:
-            k -= 1
-        prefix_try = any(t.text == 'try' for t in ts[k+1:i])
-        classification = 'fallible' if propagated or prefix_try or not small else 'infallible'
-        reason = 'propagated or caught' if propagated or prefix_try else ('small constant' if small else 'non-literal or large length')
+        classification, reason = bytes_context(ts, match, i, end + 1)
         reports.append(dict(rule='bytes', line=a.line, column=a.column, classification=classification, reason=reason))
         if classification == 'fallible' and 'bytes' in enabled:
             edits.append((method.start, method.end, 'try_with_capacity'))
