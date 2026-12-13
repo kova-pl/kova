@@ -250,13 +250,44 @@ fn main() -> i64 {
 }
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
-        self.assertRegex(ir, r"sret\(")
+        # This is a private Kova call. Destination passing for >16 bytes
+        # is disabled on Windows (lil_register_compact_results). The LLVM
+        # aggregate return here does not imply a C register return.
+        if 'target triple = "x86_64-pc-windows-msvc"' in ir:
+            self.assertRegex(ir, r"(?m)^define [^\n]*%struct\.Large @keel_fn_large\(i64 ")
+        else:
+            self.assertRegex(ir, r"(?m)^define [^\n]*void @keel_fn_large\(ptr [^\n]*sret\(%struct\.Large\)")
         verified = re.search(r"^define [^\n]*@keel_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
         self.assertIsNotNone(verified, "missing verified frame reader in LLVM IR")
         loads = re.findall(r"^.*\bload i64, ptr .*align 8[^\n]*$", verified[1], re.M)
         self.assertTrue(loads, "missing aligned load in verified frame reader")
         self.assertTrue(all("!invariant.load" not in load for load in loads), loads)
         self.run_kova("run", source, "--opt=2")
+
+    def test_c_aggregate_return_wrappers(self):
+        # Check the C boundary before inlining can erase the wrapper calls.
+        source = self.write("aggregate.kova", """\
+package aggregate
+@repr(.c)
+pub struct Large { a: i64, b: i64, c: i64 }
+@repr(.c)
+pub struct Word { a: i64 }
+@export("wide_result")
+pub fn wide(value: i64) -> Large { return Large { a: value, b: 2, c: 3 } }
+@export("word_result")
+pub fn word(value: i64) -> Word { return Word { a: value } }
+""")
+        ir = self.run_kova("check", source, "--emit-llvm", "-O0").stdout
+        for name, record, signature in (
+            ("wide", "Large", r"void @wide_result\(ptr sret\(%struct\.Large\) align 8 %result, i64 "),
+            ("word", "Word", r"i64 @word_result\(i64 "),
+        ):
+            with self.subTest(name=name):
+                wrapper = re.search(r"^define (?:dllexport )?" + signature + r"[^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
+                self.assertIsNotNone(wrapper, f"wrong C return convention for {name}")
+                callee = f"%struct.{record} @keel_fn_{name}(i64 "
+                self.assertIn("define " + callee, ir)
+                self.assertIn("call " + callee, wrapper[1])
 
     def test_source_loops_only_request_vectorization_for_disjoint_accesses(self):
         source = self.write("loops.kova", """\
