@@ -32,7 +32,11 @@ class CapabilityIndexTests(unittest.TestCase):
         assert set(index) == {"prefix", "Stable", "Beta"}
         assert index["prefix"] == "std."
         assert "json" in index["Stable"]
-        assert {"archive.tar", "http", "crypto", "alloc", "tls"} <= set(index["Beta"])
+        packages = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())["packages"]
+        for group, tier in (("Stable", "TIER1_FREEZE"), ("Beta", "STD_EXPERIMENTAL")):
+            assert {"std." + name.split(".")[0] for name in index[group]} == {
+                name for name, row in packages.items() if row["tier"] == tier
+            }
         for group in ("Stable", "Beta"):
             for module in index[group]:
                 assert (tmp_path / f"std/std.{module}.txt").is_file()
@@ -94,8 +98,9 @@ class CapabilityIndexTests(unittest.TestCase):
         assert compact == kova.run("std", "std.json", "--compact").stdout
         assert b"JsonCursor.expect_eof" in compact
         assert b"pub fn encode[T: JsonEncode](value: T) -> String" in compact
-        assert b"pub " in kova.run("std", "archive.tar", "--compact").stdout
-        for invalid in ("../std.json", "std.internal", "std.internal.rt", "std.sys", "std.contracts", "x.toml"):
+        assert b"pub " in kova.run("std", "bytes.bitpack", "--compact").stdout
+        for invalid in ("../std.json", "std.internal", "std.internal.rt", "std.sys", "std.contracts",
+                        "archive.tar", "x.archive.tar", "x.toml"):
             rejected = kova.run("std", invalid, "--compact", status=1)
             assert not rejected.stdout
             assert b"no offline signature slice" in rejected.stderr
