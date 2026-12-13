@@ -37,32 +37,32 @@ fn score_summary(v: TensorSummaryView) -> i64 {
 
 // Opt 1 reads fields directly and moves the 48B aggregate to its new binding.
 fn run_showcase() -> i64 {
-    let meta = build_heavy_meta(5)
+    let tensor = build_heavy_meta(5)
     let view = TensorSummaryView {
-        rank_elems: meta.dim0 + meta.dim1,
-        leading_stride: meta.stride0,
+        rank_elems: tensor.dim0 + tensor.dim1,
+        leading_stride: tensor.stride0,
     }
     let s1 = score_summary(view)
-    let moved_meta = move meta
+    let moved_meta = move tensor
 
     // Opt 1 Unique Storage Reuse (`into_unique_block_or_clone` reuses slab in-place when ref_count == 1).
     let mut builder = BufferBuilder[i64].create(901, 7, 4, 64) catch _ { return -1 }
-    let _ = builder.write_next(10)
-    let _ = builder.write_next(20)
-    let _ = builder.write_next(30)
-    let _ = builder.write_next(40)
+    builder.write_next(10) catch { return -1 }
+    builder.write_next(20) catch { return -1 }
+    builder.write_next(30) catch { return -1 }
+    builder.write_next(40) catch { return -1 }
     let blk = (move builder).finish() catch _ { return -2 }
     let shared: SharedBuffer[i64] = (move blk).freeze() catch _ { return -3 }
-    let reused_blk = (move shared).into_unique_block_or_clone(902) catch _ { return -4 }
-    let mutated_blk = (move reused_blk).map_in_place(|x: i64| -> i64 { return x + 1 }) catch _ { return -5 }
-    let shared2 = (move mutated_blk).freeze() catch _ { return -6 }
+    let mut reused_blk = (move shared).into_unique_block_or_clone(902) catch _ { return -4 }
+    reused_blk.map_in_place(|x: i64| -> i64 { return x + 1 }) catch _ { return -5 }
+    let shared2 = (move reused_blk).freeze() catch _ { return -6 }
     let elem0 = shared2.get(0) catch _ { 0 }
     let _ = (move shared2).release()
 
     // Opt 3 Verified Frame invariant load + StringView16 prefix fast-reject.
     let raw_col = __alloc_state(128)
     let aligned_col = (raw_col + 63) & (-64)
-    unsafe { ptr_store_verified[i64](aligned_col, 0, 77) }
+    unsafe { ptr_store[i64](aligned_col, 0, 77) }
     let frame = ValidatedFrame.validate(903, 64, 64, 1) catch _ {
         __free_state(raw_col)
         return -7
@@ -74,7 +74,7 @@ fn run_showcase() -> i64 {
 
     // Opt 4 Monomorphized `@inline(always)` 4-instruction word-cursor bump allocation.
     let arena = BudgetArenaMgr.create(7, 4096)
-    defer arena.destroy()
+    defer { unsafe { arena.destroy() } }
     let slot_addr = alloc_typed_fast[HeavyTensorMeta, BudgetArenaMgr](arena)
     let alloc_ok: i64 = if slot_addr != 0 { 1 } else { 0 }
 

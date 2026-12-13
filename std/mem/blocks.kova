@@ -27,8 +27,8 @@ pub struct BufferBuilder[T] {
 
 @unique
 pub struct Block[T] {
-    pub alloc_id: u64,
-    pub owner_pool_id: u32,
+    alloc_id: u64,
+    owner_pool_id: u32,
     alignment: i64,
     len: i64,
     active_leases: i64,
@@ -144,9 +144,21 @@ impl[T] BufferBuilder[T] {
 }
 
 impl[T] Block[T] {
-    pub fn new(move builder: BufferBuilder[T]) -> Result[Block[T], BlockErr] {
-        return (move builder).finish()
+    /// Empty blocks have no slab. Use BufferBuilder.finish for populated blocks.
+    @no_alloc
+    @no_suspend
+    pub fn new() -> Block[T] {
+        return Block[T] {
+            alloc_id: 0, owner_pool_id: 0, alignment: alignof[T](),
+            len: 0, active_leases: 0, data_ptr: 0, ctrl_addr: 0,
+        }
     }
+
+    @inline(always)
+    pub fn alloc_id(self) -> u64 { return self.alloc_id }
+
+    @inline(always)
+    pub fn owner_pool_id(self) -> u32 { return self.owner_pool_id }
 
     @inline(always)
     pub fn len(self) -> i64 { return self.len }
@@ -167,9 +179,6 @@ impl[T] Block[T] {
         return Ok(void)
     }
 
-    @inline(always)
-    pub fn raw_data_addr(self) -> i64 { return self.data_ptr }
-
     pub fn freeze(move self) -> Result[SharedBuffer[T], BlockErr] {
         let Block {
             alloc_id: alloc_id,
@@ -184,7 +193,7 @@ impl[T] Block[T] {
             let _ = __block_slab_release(ctrl_addr)
             return Err(BlockErr.LiveLeaseConflict)
         }
-        __block_slab_publish(ctrl_addr, len)
+        if ctrl_addr != 0 { __block_slab_publish(ctrl_addr, len) }
         return Ok(SharedBuffer[T] {
             alloc_id: alloc_id,
             owner_pool_id: owner_pool_id,
@@ -218,11 +227,8 @@ impl[T: BitwiseCopy] Block[T] {
     }
 
     @effects_of(transform)
-    pub fn map_in_place(move self, transform: fn(T) -> T) -> Result[Block[T], BlockErr] {
-        if self.active_leases != 0 {
-            (move self).destroy()
-            return Err(BlockErr.LiveLeaseConflict)
-        }
+    pub fn map_in_place(mut self, transform: fn(T) -> T) -> Result[void, BlockErr] {
+        if self.active_leases != 0 { return Err(BlockErr.LiveLeaseConflict) }
         let mut i: i64 = 0
         while i < self.len {
             let cur = unsafe { ptr_load[T](self.data_ptr, i) }
@@ -230,7 +236,7 @@ impl[T: BitwiseCopy] Block[T] {
             unsafe { ptr_store[T](self.data_ptr, i, next) }
             i += 1
         }
-        return Ok(move self)
+        return Ok(void)
     }
 }
 
@@ -289,8 +295,8 @@ impl[T] SharedBuffer[T] {
 
     /// Thaw a uniquely owned full buffer. A shared or sliced buffer is returned intact.
     pub fn try_thaw(move self) -> Result[Block[T], SharedBuffer[T]] {
-        if __block_slab_ref_count(self.ctrl_addr) != 1 || self.slice_offset != 0 ||
-            self.slice_len != __block_slab_initialized_len(self.ctrl_addr) {
+        if self.ctrl_addr != 0 && (__block_slab_ref_count(self.ctrl_addr) != 1 || self.slice_offset != 0 ||
+            self.slice_len != __block_slab_initialized_len(self.ctrl_addr)) {
             return Err(move self)
         }
         let SharedBuffer { alloc_id, owner_pool_id, alignment, slice_offset: _, slice_len, data_ptr, ctrl_addr } = move self

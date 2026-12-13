@@ -94,7 +94,8 @@ fn memory() -> void {
     assert_eq(builder.len(), 0)
     builder.write_next(42) catch { assert(false); return }
     assert_eq(builder.len(), 1)
-    let block = Block[i64].new(move builder) catch { assert(false); return }
+    assert(Block[i64].new().is_empty())
+    let block = (move builder).finish() catch { assert(false); return }
     assert(!block.is_empty())
     assert_eq(block.len(), 1)
     let shared = SharedBuffer[i64].new(move block) catch { assert(false); return }
@@ -111,13 +112,10 @@ fn memory() -> void {
 }
 
 fn main() -> i64 {
-    let primary = Vec[i64].new()
+    let mut primary = Vec[i64].new()
     defer primary.destroy()
-    let legacy = Vec[i64].create()
-    defer legacy.destroy()
     primary.push(42)
     assert_eq(primary.len(), 1)
-    assert_eq(legacy.len(), 0)
     let ambient: Option[Deadline] = deadline()
     assert(ambient == None)
     let manager = TaskMgr.new(1)
