@@ -402,14 +402,75 @@ fn main() { let x = make(); x.release_inner() }
 struct Handle { id: i64 }
 impl Handle { fn release(self) { println(f"{self.id}") } }
 fn copy_handle(h: Handle) -> Handle { return h }
-fn finish(h: Handle) { let other: Handle = h; other.release(); copy_handle(h).release() }
+fn finish(h: Handle) {
+    h.release()
+    let other: Handle = h
+    other.release()
+    copy_handle(h).release()
+}
 @unique
 pub struct Box[T] { value: T, handle: Handle }
 impl[T] Drop for Box[T] {
     fn drop(move self) { let h = self.handle; h.release(); finish(h) }
 }
 pub fn make() -> Box[i64] { return Box[i64] { value: 7, handle: Handle { id: 42 } } }
-""", "import provider.{make}\nfn main() { let x = make() }", "42\n42\n42\n")
+""", "import provider.{make}\nfn main() { let x = make() }", "42\n42\n42\n42\n")
+
+    def test_generic_same_private_receiver_metadata(self):
+        links = []
+        for suffix, field, value, extra_field, extra_value in (
+            ("a", "id", 41, "", ""),
+            ("b", "code", 82, "pad: i64, ", "pad: 0, "),
+        ):
+            package = f"pkg_{suffix}"
+            box = f"Box{suffix.upper()}"
+            provider = self.source(f"{package}.kova", f"""package {package}
+struct Handle {{ {extra_field}{field}: i64 }}
+impl Handle {{ fn release(mut self) {{ println(f"{{self.{field}}}") }} }}
+@unique
+pub struct {box}[T] {{ value: T, pub handle: Handle }}
+impl[T] {box}[T] {{
+    fn finish(self) {{ let mut h = self.handle; h.release() }}
+}}
+impl[T] Drop for {box}[T] {{ fn drop(move self) {{ self.finish() }} }}
+pub fn make_{suffix}() -> {box}[i64] {{
+    return {box}[i64] {{ value: 7, handle: Handle {{ {extra_value}{field}: {value} }} }}
+}}
+""")
+            metadata = self.bmeta(provider)
+            self.assertFalse(metadata["summary"].get("qualified_imports"))
+            obj = provider.with_suffix(".o")
+            self.ok(["build", provider, "--emit-obj", "-o", obj])
+            provider.unlink()
+            self.source(f"{package}.bmeta", json.dumps(metadata))
+            links.append(f"--link-lib={obj}")
+
+        imports = """package client
+import pkg_a.{make_a}
+import pkg_b.{make_b}
+"""
+        consumer = self.source("client.kova", imports + """
+struct Handle { local: i64 }
+impl Handle { fn release(self) { println(f"{self.local}") } }
+fn main() {
+    let a = make_a()
+    let b = make_b()
+    drop(move a)
+    drop(move b)
+    let h = Handle { local: 99 }
+    h.release()
+}
+""")
+        exe = self.work / ("client" + SUFFIX)
+        self.ok(["build", consumer, *links, "-o", exe])
+        self.assertEqual(subprocess.check_output([exe], text=True, timeout=120), "41\n82\n99\n")
+        for suffix in ("a", "b"):
+            self.reject(imports + f"fn main() {{ let x = make_{suffix}(); x.finish() }}",
+                        "E0201", "finish")
+            self.reject(imports + f"fn main() {{ let mut x = make_{suffix}(); x.handle.release() }}",
+                        "E0201", "release")
+        self.reject(imports + "fn leak(h: Handle) { h.release() }\nfn main() {}",
+                    "E0202", "Handle")
 
     def test_inferred_metadata_guarantees(self):
         provider = """
