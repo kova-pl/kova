@@ -483,13 +483,37 @@ def contract_violations(root: Path) -> list[Violation]:
         cleanup = set()
         reads = set()
         for _, _, masked in files:
+            impls = []
             for impl in re.finditer(r"\bimpl(?:\[[^\]]*\])?\s+(\w+)\b[^{}]*\{", masked):
                 body = declaration_body(masked, impl.end())
+                target = re.search(r"\bfor\s+(\w+)", impl[0])
+                impls.append((impl.end(), impl.end() + len(body), target[1] if target else impl[1]))
                 if re.search(r"\bpub\s+fn\s+(?:destroy|close|release|drop|free)\s*\((?:move |mut )?self\b", body):
                     cleanup.add(impl[1])
             for fn in re.finditer(r"\bfn\s+\w+[^{};]*\{", masked):
                 body = declaration_body(masked, fn.end())
-                reads.update(re.findall(r"\.(\w+)\b(?!\s*=(?!=))", body))
+                receivers = dict(re.findall(r"\b(\w+)\s*:\s*(\w+)", fn[0].partition("(")[2]))
+                for start, end, owner in impls:
+                    if start <= fn.start() < end:
+                        receivers["self"] = owner
+                        break
+                # Resolve directly typed locals and struct initializers in source order.
+                for access in re.finditer(
+                    r"\blet\s+(?:mut\s+)?(\w+)\s*(?::\s*(\w+)|=\s*(?=(\w+)))"
+                    r"|(?<![.\w])(\w+)\s*\.\s*(\w+)\b(?!\s*(?:=(?!=)|\())", body
+                ):
+                    local, explicit, initializer, receiver, field = access.groups()
+                    if local:
+                        if explicit:
+                            receivers[local] = explicit
+                        elif initializer in receivers:
+                            # A field projection need not have its receiver's type.
+                            suffix = body[access.end() + len(initializer):].lstrip()
+                            receivers[local] = None if suffix.startswith(".") else receivers[initializer]
+                        else:
+                            receivers[local] = initializer
+                    elif receiver in receivers:
+                        reads.add((receivers[receiver], field))
 
         for path, source, masked in files:
             for decl in re.finditer(r"((?:@\w+(?:\([^)]*\))?\s+)*)(pub\s+)?struct\s+(\w+)[^{]*\{", masked):
@@ -497,7 +521,10 @@ def contract_violations(root: Path) -> list[Violation]:
                 body = declaration_body(masked, decl.end())
                 if name.endswith(("Policy", "Config")):
                     for field in re.findall(r"\b(\w+)\s*:", body):
-                        if field not in reads:
+                        # LoadedConfig.value is decoded output for callers, not an input policy.
+                        if (path, name, field) == ("x/config/config.kova", "LoadedConfig", "value"):
+                            continue
+                        if (name, field) not in reads:
                             failures.append(Violation("LINT-STD-DEAD-POLICY",
                                                       f"{name}.{field} has no runtime read", path))
                 if not public or "@unique" not in attrs or name in cleanup:
@@ -515,7 +542,7 @@ def contract_violations(root: Path) -> list[Violation]:
                 # Inspect original literal spelling only at a real, unmasked catch.
                 for catch in re.finditer(r"\bcatch\b", body):
                     tail = source[fn.end() + catch.end():]
-                    if re.match(r'\s*(?:\|\w+\|\s*)?\{\s*(?:return\s+)?(?:""|\[\]|0)\s*;?\s*\}', tail):
+                    if re.match(r'\s*(?:(?:\|\w+\||\w+)\s*)?\{\s*(?:return\s+)?(?:""|\[\]|0)\s*;?\s*\}', tail):
                         failures.append(Violation("LINT-STD-NO-SILENT-EMPTY",
                                                   f"{fn[1]} swallows failure without Result or Option", path))
                         break

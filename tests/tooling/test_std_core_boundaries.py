@@ -118,6 +118,37 @@ class StdCoreBoundaryTests(unittest.TestCase):
                               ["LINT-STD-UNIQUE-DESTROY", "LINT-STD-DEAD-POLICY"] +
                               ["LINT-STD-NO-SILENT-EMPTY"] * 3)
 
+    def test_policy_reads_are_scoped_to_the_receiver(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/policy.kova", """
+            package std.io
+            pub struct ReadPolicy { pub limit: i64, pub retries: i64 }
+            pub struct Other { pub limit: i64 }
+            fn limit(p: Other) -> i64 { return p.limit }
+            impl Other { pub fn get(self) -> i64 { return self.limit } }
+            impl ReadPolicy { pub fn attempts(self) -> i64 { return self.retries } }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-DEAD-POLICY")
+        self.assertIn("ReadPolicy.limit", violation["message"])
+
+    def test_named_catch_cannot_hide_an_empty_return(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/read.kova", """
+            package std.io
+            pub fn read_name() -> String { return read() catch error { return "" } }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-NO-SILENT-EMPTY")
+
     def test_split_cleanup_nested_owner_and_fallible_result(self):
         self.write_manifest()
         self.write("runtime/main.kova", "package rt")
