@@ -572,7 +572,7 @@ fn assertion_test() { builtin.assert(true) }
                     let scratch = ArenaMgr.create(4096)
                     defer scratch.destroy()
                     with (mem: scratch) {
-                        let item = new Node { id: buffer.index_get(0) }
+                        let item = new Node { id: buffer.len() }
                         total += item.id
                     }
                 }
