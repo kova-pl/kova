@@ -1,5 +1,6 @@
 """Build and test keel-verify with python3 tools/kova_verify/test_cli.py path/to/kova."""
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,39 @@ class VerifierCliTests(unittest.TestCase):
                        env={**os.environ, "Z3_BIN": self.z3}, check=True, timeout=60)
         subprocess.run([self.verifier, "verify-receipt", receipt, analysis], check=True, timeout=10)
         return analysis, receipt
+
+    def test_rejects_incomplete_or_invalid_discharges(self):
+        analysis, receipt = self.identity_receipt()
+        original = json.loads(receipt.read_text())
+        report, = original["functions"]
+        discharge, = report["discharges"]
+        self.assertTrue(discharge["vc_id"])
+        self.assertEqual(discharge["verdict"], "PROVED")
+
+        def reject(changed):
+            receipt.write_text(json.dumps(changed))
+            result = subprocess.run([self.verifier, "verify-receipt", receipt, analysis], timeout=10)
+            self.assertEqual(result.returncode, 1, changed)
+
+        reject(dict(original, functions=[]))
+        reject(dict(original, functions=[report, report]))
+        for rows in ([], [discharge, discharge], [{}], [{"verdict": "PROVED"}],
+                     [dict(discharge, vc_id="other")], [{"vc_id": discharge["vc_id"]}]):
+            reject(dict(original, functions=[dict(report, discharges=rows)]))
+        for verdict in ("UNKNOWN", "SKIPPED", "FAILED", None):
+            reject(dict(original, functions=[dict(report, verdict=verdict)]))
+            reject(dict(original, functions=[dict(report, discharges=[dict(discharge, verdict=verdict)])]))
+        for field in ("discharges", "verdict", "total_vcs", "discharged_vcs"):
+            changed = copy.deepcopy(original)
+            del changed["functions"][0][field]
+            reject(changed)
+        reject(dict(original, summary=dict(original["summary"], discharged_vcs=2)))
+
+        # Keep all identity metadata and counts but change the actual goal.
+        document = json.loads(analysis.read_text())
+        document["functions"][0]["annotations"][0]["arguments"][0]["source"] = '"result != x"'
+        analysis.write_text(json.dumps(document))
+        reject(original)
 
     def test_requires_boolean_todo_evidence(self):
         analysis, receipt = self.identity_receipt()
