@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_sync.h"
+#include "keel/runtime/rt_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -51,7 +52,65 @@ static void test_backlog(unsigned depth) {
     keel_ws_sched_destroy(ws);
 }
 
+enum operation { CHANNEL, SPAWN, IO };
+typedef struct {
+    backlog_t barrier;
+    keel_ws_sched_t* ws;
+    enum operation op;
+    unsigned iterations, peer_at;
+} hot_t;
+
+static void peer(void* arg) {
+    hot_t* hot = arg;
+    hot->peer_at = hot->iterations;
+}
+
+static void busy(void* arg) {
+    hot_t* hot = arg;
+    hold_worker(&hot->barrier);
+    keel_mpmc_chan_t* ch = keel_mpmc_chan_create(2);
+    keel_io_loop_t* loop = keel_io_loop_create_simulated();
+    keel_iobuf_t* buf = keel_iobuf_alloc(4);
+    CHECK(ch && loop && buf);
+    for (; hot->iterations < 512; ++hot->iterations) {
+        if (hot->op == CHANNEL) {
+            int64_t value;
+            CHECK(keel_mpmc_chan_send_wait(ch, 42, NULL, 0) == KEEL_WAIT_OK);
+            CHECK(keel_mpmc_chan_recv_wait(ch, &value, NULL, 0) == KEEL_WAIT_OK && value == 42);
+        } else if (hot->op == SPAWN) {
+            /* Admission stays full until the peer gets CPU time. */
+            keel_spawn_err_t status = keel_ws_sched_spawn(hot->ws, normal, &hot->barrier);
+            CHECK(status == KEEL_SPAWN_OVERLOADED || (hot->peer_at && status == KEEL_SPAWN_OK));
+        } else {
+            keel_inflight_io_t* io = keel_io_submit_read(loop, -1, &buf, 0);
+            keel_io_result_t result = {1, KEEL_IO_OK};
+            CHECK(io && keel_io_sim_post_cqe(loop, keel_io_inflight_id(io), result));
+            CHECK(keel_io_reap_orphans(loop) == 0); /* Pump the simulated CQ. */
+            CHECK(keel_io_await_inflight(io, &result, &buf) == KEEL_IO_OK);
+        }
+    }
+    CHECK(keel_iobuf_free(buf) && keel_io_loop_destroy(loop));
+    keel_mpmc_chan_destroy(ch);
+}
+
+static void test_budget(enum operation op, bool freeze) {
+    hot_t hot = {.ws = keel_ws_sched_create(1, 2), .op = op};
+    CHECK(hot.ws);
+    keel_ws_sched_set_freeze(hot.ws, freeze);
+    CHECK(keel_ws_sched_spawn(hot.ws, busy, &hot) == KEEL_SPAWN_OK);
+    while (!atomic_load(&hot.barrier.started)) keel_wait_spin_yield();
+    CHECK(keel_ws_sched_spawn(hot.ws, peer, &hot) == KEEL_SPAWN_OK);
+    atomic_store(&hot.barrier.release, true);
+    CHECK(keel_ws_sched_wait_idle(hot.ws, 0));
+    CHECK(hot.peer_at > 0 && hot.peer_at < 128);
+    keel_ws_sched_destroy(hot.ws);
+}
+
 int main(void) {
+    test_budget(CHANNEL, false);
+    test_budget(CHANNEL, true);
+    test_budget(SPAWN, false);
+    test_budget(IO, false);
     test_backlog(8);
     test_backlog(2048);
     return 0;
