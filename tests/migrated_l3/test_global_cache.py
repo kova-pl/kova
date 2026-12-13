@@ -501,6 +501,9 @@ class GlobalCacheCase(unittest.TestCase):
         worktree = self.make_worktree("worktree-manifest")
         _, cold, _ = self.build(worktree, expect_cold=True)
         manifest = self.manifest()
+        if os.name == "nt":
+            # Windows requires clearing the read-only attribute before deletion.
+            manifest.chmod(stat.S_IWRITE)
         manifest.unlink()
         binary, fallback, _ = self.build(worktree)
         self.assertEqual(fallback["cgu_hits"], fallback["cgu_total"], fallback)
