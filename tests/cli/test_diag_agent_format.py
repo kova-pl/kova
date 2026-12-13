@@ -220,20 +220,34 @@ def test_exact_deduplication(kova):
 
 
 def test_selection_and_warnings(kova):
-    inputs = [
-        kova.source(
-            f"group_{group}.kova",
-            "".join(f"fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
-        )
-        for group in range(4)
-    ]
-    records, summary = ndjson(kova.run("check", "--format=agent", *inputs, status=1))
-    files = [Path(d["loc"].rsplit(":", 2)[0]).name for d in records]
-    # Collection diagnostics carry absolute paths. The byte cap can leave
-    # room for each group's first record and no room for a second record.
-    assert summary["shown"] in (4, 5) and summary["total_errors"] == 12, summary
-    assert summary["suppressed"] == 12 - len(files), summary
-    assert files == [*inputs, inputs[0]][:len(files)], files
+    def check_groups(prefix, expected=None):
+        inputs = [
+            kova.source(
+                f"{prefix}group_{group}.kova",
+                "".join(f"fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
+            )
+            for group in range(4)
+        ]
+        records, summary = ndjson(kova.run("check", "--format=agent", *inputs, status=1))
+        files = [Path(d["loc"].rsplit(":", 2)[0]).name for d in records]
+        assert records and summary["total_errors"] == 12, summary
+        if expected is not None:
+            assert summary["shown"] == expected, summary
+        assert summary["suppressed"] == 12 - len(files), summary
+        assert files == [*inputs, inputs[0]][:len(files)], files
+        if len(files) <= 4:
+            assert all(d["suppressed"] == 2 for d in records), records
+        return inputs
+
+    # Collection locations are absolute. At the macOS pytest path length
+    # four groups fit only without line samples. Another 20 bytes per path
+    # leave space for a repeat, but not a fourth group with its count.
+    length = len(os.fsencode(kova.directory.resolve()))
+    cases = {114: 4, 134: 3}
+    inputs = check_groups("", cases.get(length))
+    for target, shown in cases.items():
+        if length < target:
+            check_groups("x" * (target - length), shown)
 
     invalid = kova.source("syntax.kova", """
 fn semantic_first() -> i64 { return missing }
