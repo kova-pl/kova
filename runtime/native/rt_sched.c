@@ -938,9 +938,7 @@ static void ready_task_parked(void* owner) {
 static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     ready_task_t* task = owner;
     ready_sched_t* sched = task->sched;
-    /* The task cannot run until this callback publishes it, so active_tasks
-     * is still nonzero. Registering before publication lets destroy reject
-     * active==0 while the callback still has a pointer to sched. */
+    /* Register before publication so destroy waits for the callback's tail. */
     atomic_fetch_add_explicit(&sched->in_flight_wakes, 1, memory_order_acq_rel);
     keel_sched_obs_worker_t* obs = task->obs_owner;
     keel_os_mutex_lock(&obs->gate);
@@ -952,19 +950,15 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     keel_os_mutex_unlock(&obs->gate);
     if (task->sim_id) keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_READY, task->sim_id, 0);
     void* home = keel_exec_home(rec);
+    bool broadcast = false;
     if (task->admission_lane) {
         ready_push(&sched->cleanup, task, false);
-        publish_work_fast(sched, false);
     } else if (home) {
-        /* A frozen or promoted task is bound to its home fixed-VA stack, so
-         * only that worker (or the local owner) may dispatch it. */
-        bool worker_home = keel_exec_home_is_worker(rec);
+        /* Only the home owner can resume this stack. Wake all to include that worker. */
+        broadcast = keel_exec_home_is_worker(rec);
         /* Ordinary yields must queue behind peers that spent their budget. */
-        ready_queue_t* queue = worker_home ? &((ws_worker_t*)home)->frozen_ready : &sched->local_frozen;
+        ready_queue_t* queue = broadcast ? &((ws_worker_t*)home)->frozen_ready : &sched->local_frozen;
         ready_push(queue, task, false);
-        /* A worker-homed task is only visible to one specific sleeper, so a
-         * single wakeup could land on the wrong worker and strand it. */
-        publish_work_fast(sched, worker_home);
     } else {
         ws_worker_t* worker = current_worker;
         /* Re-publishing the task that just yielded must remain on the steal
@@ -980,8 +974,8 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
         } else {
             queue_task(sched, task, true);
         }
-        publish_work_fast(sched, false);
     }
+    publish_work_fast(sched, broadcast);
     atomic_fetch_sub_explicit(&sched->in_flight_wakes, 1, memory_order_release);
 }
 
@@ -1136,13 +1130,19 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     /* Freeze eligibility is fixed at spawn, even if the scheduler flag changes. */
     const bool freezable = keel_exec_freezable(rec);
     if (freezable) {
-        int32_t result = kova_home_stack_prepare(home_stack, rec, &sched->stacks,
+        /* A new peer can pin before its first wait. Reserve the shared VA for
+         * runnable siblings, but keep sharing while all siblings are parked. */
+        bool isolate = home_stack->frozen_count && !keel_exec_home(rec) &&
+                       atomic_load_explicit(&frozen_ready->has_tasks, memory_order_relaxed);
+        kova_home_stack_t private_stack = {0};
+        int32_t result = kova_home_stack_prepare(isolate ? &private_stack : home_stack, rec, &sched->stacks,
                                                  worker ? (void*)worker : (void*)sched, worker != NULL);
         if (result != KOVA_HOME_RUN) {
             if (result == KOVA_HOME_WAIT) ready_task_parked(task);
             ready_push(result == KOVA_HOME_WAIT ? waiting : frozen_ready, task, false);
             return;
         }
+        if (isolate) keel_exec_promote(rec);
     }
     const bool was_on_shared = freezable && keel_exec_on_shared_stack(rec);
     keel_sim_chaos_t* chaos = sched->chaos;

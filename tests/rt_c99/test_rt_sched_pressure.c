@@ -184,16 +184,20 @@ static void spend_budget(keel_mpmc_chan_t* empty) {
     for (unsigned i = 0; i < 127; ++i) CHECK(!keel_mpmc_chan_try_recv(empty, &value));
 }
 
+enum receiver_state { NEW_RECEIVER, PINNED_RECEIVER, FROZEN_RECEIVER };
 typedef struct {
     backlog_t barrier;
     keel_mpmc_chan_t* channel;
     keel_cancel_state_t cancel;
+    keel_completion_t start;
+    enum receiver_state receiver;
     bool cancel_first, parked, finished;
 } select_pair_t;
 
 static void budget_sender(void* arg) {
     select_pair_t* pair = arg;
     hold_worker(&pair->barrier);
+    if (pair->receiver == FROZEN_RECEIVER) keel_completion_signal(&pair->start);
     spend_budget(pair->channel);
     if (pair->cancel_first) {
         int64_t value;
@@ -211,6 +215,9 @@ static void note_select_park(void* arg, keel_switch_stage_t stage) {
 
 static void select_receiver(void* arg) {
     select_pair_t* pair = arg;
+    if (pair->receiver == FROZEN_RECEIVER) CHECK(keel_completion_wait(&pair->start, NULL, 0) == KEEL_WAIT_OK);
+    /* An enclosing scope may already hold a pin when select starts. */
+    if (pair->receiver == PINNED_RECEIVER) keel_coro_pin_freeze();
     int64_t value = -1;
     size_t winner = KEEL_SELECT_NO_ARM;
     keel_select_arm_t arms[] = {
@@ -220,21 +227,25 @@ static void select_receiver(void* arg) {
     keel_carrier_set_switch_observer(note_select_park, pair);
     keel_wait_status_t status = keel_select_wait(arms, 2, NULL, 0, &winner);
     keel_carrier_set_switch_observer(NULL, NULL);
+    if (pair->receiver == PINNED_RECEIVER) keel_coro_unpin_freeze();
     if (pair->cancel_first) CHECK(status == KEEL_SYNC_WAIT_CANCELED && winner == 0 && value == -1);
     else CHECK(status == KEEL_WAIT_OK && winner == 1 && value == 42);
     pair->finished = true;
 }
 
-static void test_budget_select_drain(bool cancel_first) {
+static void test_budget_select_drain(enum receiver_state receiver, bool cancel_first) {
     if (!KEEL_CORO_FREEZE_SUPPORTED) return;
     keel_ws_sched_t* ws = keel_ws_sched_create(1, 2);
-    select_pair_t pair = {.channel = keel_mpmc_chan_create(1), .cancel_first = cancel_first};
+    select_pair_t pair = {.channel = keel_mpmc_chan_create(1), .cancel_first = cancel_first,
+                          .receiver = receiver};
     CHECK(ws && pair.channel);
     keel_cancel_init(&pair.cancel, NULL, 0);
+    keel_completion_init(&pair.start);
     keel_ws_sched_set_freeze(ws, true);
+    if (receiver == FROZEN_RECEIVER) CHECK(keel_ws_sched_spawn(ws, select_receiver, &pair) == KEEL_SPAWN_OK);
     CHECK(keel_ws_sched_spawn(ws, budget_sender, &pair) == KEEL_SPAWN_OK);
     while (!atomic_load(&pair.barrier.started)) keel_wait_spin_yield();
-    CHECK(keel_ws_sched_spawn(ws, select_receiver, &pair) == KEEL_SPAWN_OK);
+    if (receiver != FROZEN_RECEIVER) CHECK(keel_ws_sched_spawn(ws, select_receiver, &pair) == KEEL_SPAWN_OK);
     keel_ws_sched_begin_drain(ws);
     atomic_store(&pair.barrier.release, true);
     CHECK(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + UINT64_C(5000000000)));
@@ -247,14 +258,14 @@ static void test_budget_select_drain(bool cancel_first) {
 }
 
 typedef struct {
-    backlog_t barrier;
+    keel_completion_t start;
     keel_mpmc_chan_t* empty;
     unsigned yields, resumed;
 } yield_pair_t;
 
 static void exhaust_repeatedly(void* arg) {
     yield_pair_t* pair = arg;
-    hold_worker(&pair->barrier);
+    keel_completion_signal(&pair->start);
     for (unsigned round = 1; round <= 8; ++round) {
         int64_t value;
         spend_budget(pair->empty);
@@ -266,6 +277,7 @@ static void exhaust_repeatedly(void* arg) {
 
 static void yield_until_resumed(void* arg) {
     yield_pair_t* pair = arg;
+    CHECK(keel_completion_wait(&pair->start, NULL, 0) == KEEL_WAIT_OK);
     while (pair->resumed < 8) {
         CHECK(++pair->yields <= 16);
         keel_coro_yield();
@@ -276,13 +288,14 @@ static void test_frozen_fifo(bool local) {
     if (!KEEL_CORO_FREEZE_SUPPORTED) return;
     yield_pair_t pair = {.empty = keel_mpmc_chan_create(1)};
     CHECK(pair.empty);
+    /* Park the yielder first so both peers resume on the shared stack. */
+    keel_completion_init(&pair.start);
     if (local) {
         keel_local_sched_t* sched = keel_local_sched_create(2);
         CHECK(sched);
         keel_local_sched_set_freeze(sched, true);
-        CHECK(keel_local_sched_spawn(sched, exhaust_repeatedly, &pair) == KEEL_SPAWN_OK);
         CHECK(keel_local_sched_spawn(sched, yield_until_resumed, &pair) == KEEL_SPAWN_OK);
-        atomic_store(&pair.barrier.release, true);
+        CHECK(keel_local_sched_spawn(sched, exhaust_repeatedly, &pair) == KEEL_SPAWN_OK);
         CHECK(keel_local_sched_wait_idle(sched, 0));
         CHECK(keel_local_sched_stack_stats(sched).thaw_count >= 16);
         keel_local_sched_destroy(sched);
@@ -290,10 +303,8 @@ static void test_frozen_fifo(bool local) {
         keel_ws_sched_t* sched = keel_ws_sched_create(1, 2);
         CHECK(sched);
         keel_ws_sched_set_freeze(sched, true);
-        CHECK(keel_ws_sched_spawn(sched, exhaust_repeatedly, &pair) == KEEL_SPAWN_OK);
-        while (!atomic_load(&pair.barrier.started)) keel_wait_spin_yield();
         CHECK(keel_ws_sched_spawn(sched, yield_until_resumed, &pair) == KEEL_SPAWN_OK);
-        atomic_store(&pair.barrier.release, true);
+        CHECK(keel_ws_sched_spawn(sched, exhaust_repeatedly, &pair) == KEEL_SPAWN_OK);
         CHECK(keel_ws_sched_wait_idle(sched, 0));
         CHECK(keel_ws_sched_stack_stats(sched).thaw_count >= 16);
         keel_ws_sched_destroy(sched);
@@ -428,8 +439,10 @@ int main(void) {
     test_local_cleanup_priority();
     test_frozen_fifo(true);
     test_frozen_fifo(false);
-    test_budget_select_drain(false);
-    test_budget_select_drain(true);
+    test_budget_select_drain(NEW_RECEIVER, false);
+    test_budget_select_drain(PINNED_RECEIVER, false);
+    test_budget_select_drain(FROZEN_RECEIVER, false);
+    test_budget_select_drain(FROZEN_RECEIVER, true);
     test_handoff_priority();
     test_budget(MIXED_STACKS, true);
     test_drain();
