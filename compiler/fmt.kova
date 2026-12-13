@@ -162,28 +162,46 @@ fn fmt_valid_format_spec(spec: String) -> bool {
     return true
 }
 
-fn fmt_template_end(src: String, quote: i64) -> i64 {
+struct FmtTemplateScan {
+    end: i64,
+    reason: String,
+}
+
+fn fmt_invalid_template() -> FmtTemplateScan {
+    return FmtTemplateScan { end: -1, reason: "invalid template string" }
+}
+
+fn fmt_template_end(src: String, quote: i64, word: String) -> FmtTemplateScan {
+    if !fmt_template_tag(word) {
+        let message = retired_template_message(word)
+        if !str_eq(message, "") {
+            return FmtTemplateScan { end: -1, reason: "E0920: " + message }
+        }
+        // Leave an ordinary quoted string for the caller's next iteration.
+        return FmtTemplateScan { end: quote, reason: "" }
+    }
     let len: i64 = str_len(src)
     let mut i: i64 = quote + 1
     while i < len {
         let c: i64 = str_at(src, i)
         let next: i64 = str_at(src, i + 1)
-        if c == BYTE_DQUOTE { return i + 1 }
+        if c == BYTE_DQUOTE { return FmtTemplateScan { end: i + 1, reason: "" } }
         if c == BYTE_BACKSLASH && next != BYTE_LBRACE && next != BYTE_RBRACE &&
             i + 1 < len {
             i += 2
         } else if (c == BYTE_LBRACE || c == BYTE_RBRACE) && c == next {
             i += 2
         } else if c == BYTE_LBRACE {
-            i = fmt_template_hole_end(src, i + 1)
-            if i < 0 { return -1 }
+            let hole = fmt_template_hole_end(src, i + 1)
+            if hole.end < 0 { return hole }
+            i = hole.end
         } else if c == BYTE_RBRACE || fmt_is_newline(c) {
-            return -1
+            return fmt_invalid_template()
         } else {
             i += 1
         }
     }
-    return -1
+    return fmt_invalid_template()
 }
 
 fn fmt_matching_close(open: i64) -> i64 {
@@ -192,7 +210,7 @@ fn fmt_matching_close(open: i64) -> i64 {
     return TOK_RBRACE
 }
 
-fn fmt_template_hole_end(src: String, start: i64) -> i64 {
+fn fmt_template_hole_end(src: String, start: i64) -> FmtTemplateScan {
     let len: i64 = str_len(src)
     let closes: i64 = ivec_new()
     let mut depth: i64 = 0
@@ -201,14 +219,14 @@ fn fmt_template_hole_end(src: String, start: i64) -> i64 {
     while i < len {
         let c: i64 = str_at(src, i)
         if depth == 0 && c == BYTE_RBRACE {
-            if !seen { return -1 }
-            return i + 1
+            if !seen { return fmt_invalid_template() }
+            return FmtTemplateScan { end: i + 1, reason: "" }
         }
         if depth == 0 && c == BYTE_COLON && str_at(src, i + 1) == BYTE_COLON {
             seen = true
             i += 2
         } else if depth == 0 && c == BYTE_COLON {
-            if !seen { return -1 }
+            if !seen { return fmt_invalid_template() }
             let spec_start: i64 = i + 1
             i = spec_start
             while i < len && str_at(src, i) != BYTE_RBRACE &&
@@ -217,9 +235,9 @@ fn fmt_template_hole_end(src: String, start: i64) -> i64 {
             }
             if str_at(src, i) != BYTE_RBRACE ||
                 !fmt_valid_format_spec(str_slice(src, spec_start, i)) {
-                return -1
+                return fmt_invalid_template()
             }
-            return i + 1
+            return FmtTemplateScan { end: i + 1, reason: "" }
         }
         if c == TOK_LPAREN || c == TOK_LBRACKET || c == TOK_LBRACE {
             let close: i64 = fmt_matching_close(c)
@@ -232,32 +250,33 @@ fn fmt_template_hole_end(src: String, start: i64) -> i64 {
             seen = true
             i += 1
         } else if c == TOK_RPAREN || c == TOK_RBRACKET || c == TOK_RBRACE {
-            if depth == 0 || ivec_get(closes, depth - 1) != c { return -1 }
+            if depth == 0 || ivec_get(closes, depth - 1) != c { return fmt_invalid_template() }
             depth -= 1
             seen = true
             i += 1
         } else if c == BYTE_DQUOTE {
             i = fmt_string_end(src, i)
-            if i < 0 { return -1 }
+            if i < 0 { return fmt_invalid_template() }
             seen = true
         } else if c == BYTE_QUOTE {
             i = fmt_char_end(src, i)
-            if i < 0 { return -1 }
+            if i < 0 { return fmt_invalid_template() }
             seen = true
         } else if fmt_is_alpha(c) {
             let word_start: i64 = i
             while fmt_is_alnum(str_at(src, i)) { i += 1 }
             let word: String = str_slice(src, word_start, i)
-            if str_at(src, i) == BYTE_DQUOTE && fmt_template_tag(word) {
-                i = fmt_template_end(src, i)
-                if i < 0 { return -1 }
+            if str_at(src, i) == BYTE_DQUOTE {
+                let nested = fmt_template_end(src, i, word)
+                if nested.end < 0 { return nested }
+                i = nested.end
             }
             seen = true
         } else if c == BYTE_SLASH && str_at(src, i + 1) == BYTE_SLASH {
             i = fmt_line_comment_end(src, i)
         } else if c == BYTE_SLASH && str_at(src, i + 1) == TOK_STAR {
             i = fmt_block_comment_end(src, i)
-            if i < 0 { return -1 }
+            if i < 0 { return fmt_invalid_template() }
         } else if !fmt_is_space(c) && !fmt_is_newline(c) {
             seen = true
             i += 1
@@ -265,7 +284,7 @@ fn fmt_template_hole_end(src: String, start: i64) -> i64 {
             i += 1
         }
     }
-    return -1
+    return fmt_invalid_template()
 }
 
 fn fmt_number_end(src: String, start: i64) -> i64 {
@@ -392,19 +411,15 @@ fn fmt_scan(content: String) -> FmtScan {
             if !str_eq(retired, "") {
                 return FmtScan { ok: false, reason: retired, pieces: pieces }
             }
-            if str_at(content, i) == BYTE_DQUOTE && !fmt_template_tag(word) {
-                let message = retired_template_message(word)
-                if !str_eq(message, "") {
-                    return FmtScan { ok: false, reason: "E0920: " + message, pieces: pieces }
+            let mut end: i64 = i
+            if str_at(content, i) == BYTE_DQUOTE {
+                let template = fmt_template_end(content, i, word)
+                if template.end < 0 {
+                    return FmtScan { ok: false, reason: template.reason, pieces: pieces }
                 }
+                end = template.end
             }
-            if str_at(content, i) == BYTE_DQUOTE && fmt_template_tag(word) {
-                let end: i64 = fmt_template_end(content, i)
-                if end < 0 {
-                    return FmtScan {
-                        ok: false, reason: "invalid template string", pieces: pieces,
-                    }
-                }
+            if end > i {
                 fmt_add_piece(pieces, TOK_TEMPLATE_START,
                     str_slice(content, start, end), start, false)
                 i = end

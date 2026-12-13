@@ -609,14 +609,18 @@ fn receive(channel: i64) -> i64 {
             with self.subTest(tag=tag):
                 status, document = self.check_json(f'fn f() {{ let x = {tag}"{{42}}" }}\n', "--syntax-only")
                 self.assertNotEqual(status, 0)
+                message = f'`{tag}"..."` template literals are retired in v0.5.0; use {replacement} instead.'
                 self.assertEqual(
                     [(item["code"], item["message"]) for item in document["diagnostics"]],
-                    [("E0920", f'`{tag}"..."` template literals are retired in v0.5.0; use {replacement} instead.')],
+                    [("E0920", message)],
                 )
-                result = self.invoke(["fmt", "--stdin"], input_text=f'fn f() {{ let x = {tag}"" }}\n')
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("E0920", result.stderr)
-                self.assertIn(replacement, result.stderr)
+                literal = f'{tag}""'
+                nested = f'f"{{{literal}}}"'
+                for expr in (literal, nested, f'f"{{{nested}}}"'):
+                    with self.subTest(expr=expr):
+                        result = self.invoke(["fmt", "--stdin"], input_text=f'fn f() {{ let x = {expr} }}\n')
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(f"E0920: {message}", result.stderr)
 
     def test_v02_syntax_formatting(self) -> None:
         # test_v02_syntax_formatting: canonical derive, ranges, tuple loops,
