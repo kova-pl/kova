@@ -19,6 +19,7 @@ TOOLCHAIN_SDK_LOCK = ROOT / "toolchain-sdk.lock.json"
 FETCH_TOOLCHAIN_SDK = ROOT / "scripts" / "fetch_toolchain_sdk.py"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 NIGHTLY_YML = ROOT / ".github" / "workflows" / "nightly.yml"
+NIGHTLY_BUILD_YML = ROOT / ".github" / "workflows" / "_nightly-build.yml"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
@@ -205,7 +206,8 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         )
 
     def test_nightly_runtime_cache_hashes_native_configuration(self):
-        workflow = NIGHTLY_YML.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/_nightly-build.yml", NIGHTLY_YML.read_text(encoding="utf-8"))
+        workflow = NIGHTLY_BUILD_YML.read_text(encoding="utf-8")
         self.assertIn("scripts/ci_cache_helper.py native-keys", workflow)
         self.assertIn("--llvm-root", workflow)
         self.assertIn("--github-output", workflow)
@@ -344,7 +346,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             workflow = workflow_path.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow_path.name):
                 self.assertNotIn("setup_windows_llvm.ps1", workflow)
-        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
+        for workflow_path in (NIGHTLY_BUILD_YML, RELEASE_YML):
             workflow = workflow_path.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow_path.name):
                 self.assertIn(
