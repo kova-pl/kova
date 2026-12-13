@@ -121,7 +121,7 @@ class StageBSdkTests(unittest.TestCase):
     def test_consumer_links_precompiled_sdk(self):
         for target in (native_sdk_target(), "wasm32-unknown-unknown"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
-                self.check_consumer_sdk(Path(directory), target)
+                self.check_consumer_sdk(Path(directory).resolve(), target)
 
     def check_consumer_sdk(self, root, target):
         kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(strict=True), root)
@@ -173,8 +173,8 @@ class StageBSdkTests(unittest.TestCase):
             kova.run(*command)
             dependencies = depfile.read_text()
             for name, row in records["packages"].items():
-                assert str((generation / row["bmeta"]).resolve()) in dependencies, name
-                assert str((generation / row["archive"]).resolve()) in dependencies, name
+                assert (generation / row["bmeta"]).resolve().as_posix() in dependencies, name
+                assert (generation / row["archive"]).resolve().as_posix() in dependencies, name
             assert "sdk_generic.kova" in dependencies and "sdk_uncached.kova" in dependencies
             assert "sdk_ready.kova" not in dependencies
             if wasm:
@@ -191,13 +191,13 @@ class StageBSdkTests(unittest.TestCase):
             companion.write_bytes(original_companion + b"\n// tampered\n")
             kova.run(*command)
             dependencies = depfile.read_text()
-            assert str(generic.resolve()) in dependencies
-            assert str((generation / generic_row["archive"]).resolve()) not in dependencies
+            assert generic.resolve().as_posix() in dependencies
+            assert (generation / generic_row["archive"]).resolve().as_posix() not in dependencies
             if not wasm:
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
             companion.unlink()
             kova.run(*command)
-            assert str((generation / generic_row["archive"]).resolve()) not in depfile.read_text()
+            assert (generation / generic_row["archive"]).resolve().as_posix() not in depfile.read_text()
             companion.write_bytes(original_companion)
 
             generic.write_text(generic.read_text().replace("return 1", "return 2"))
@@ -226,14 +226,14 @@ class StageBSdkTests(unittest.TestCase):
             assert original_archive.read_bytes() == original_bytes
             assert (generation / "packages.json").read_bytes() == manifest_bytes
             kova.run(*command)
-            assert str(new_archive.resolve()) in depfile.read_text()
+            assert new_archive.resolve().as_posix() in depfile.read_text()
 
             # Swap in a well-formed archive with the wrong digest.
             new_archive.write_bytes(original_bytes)
             kova.run(*command)
             dependencies = depfile.read_text()
             assert "sdk_ready.kova" in dependencies
-            assert str(new_archive.resolve()) not in dependencies
+            assert new_archive.resolve().as_posix() not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 3
