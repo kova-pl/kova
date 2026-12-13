@@ -286,6 +286,7 @@ class GlobalCacheCase(unittest.TestCase):
 
     def build(self, worktree: Path, output: str = "program", *options: str,
               env: dict | None = None, expect_cold: bool | None = None):
+        output += SUFFIX
         arguments = [
             "build", "main.kova", "--timings", "--json",
             f"--global-cache-dir={self.cache}", *options, "-o", output,
@@ -370,7 +371,7 @@ class GlobalCacheCase(unittest.TestCase):
         warm_binary, _, _ = self.build(first, expect_cold=False)
         self.assertEqual(warm_binary, first_binary)
         move_binary, moved, _ = self.build(second, expect_cold=False)
-        self.assertEqual(move_binary, second / "program")
+        self.assertEqual(move_binary, second / f"program{SUFFIX}")
         self.assertEqual(moved["cgu_total"], cold["cgu_total"], moved)
         self.assertEqual(moved["cgu_hits"], moved["cgu_total"], moved)
         self.assertEqual(moved["cgu_misses"], 0, moved)
