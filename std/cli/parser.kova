@@ -32,14 +32,15 @@ fn missing_value(option: String, usage: String) -> CommandError {
         "option '" + option + "' requires a value", option, usage)
 }
 
-fn next_value(args: Vec[String], index: i64, kind: OptKind, option: String,
+fn next_value(args: []String, index: i64, kind: OptKind, option: String,
               usage: String) -> Result[String, CommandError] {
-    let Some(next) = args.get(index + 1) else { return Err(missing_value(option, usage)) }
+    if index + 1 >= args.len() { return Err(missing_value(option, usage)) }
+    let next = args[index + 1]
     if !cli_can_take_value(next, kind) { return Err(missing_value(option, usage)) }
     return Ok(next)
 }
 
-fn parse_long(scope: CliScope, slots: MatchTable, args: Vec[String], index: i64,
+fn parse_long(scope: CliScope, slots: MatchTable, args: []String, index: i64,
               split: LongSplit, usage: String) -> Result[i64, CommandError] {
     let mut slot = locate_opt(scope, split.name)
     let mut negated = false
@@ -91,7 +92,7 @@ fn version_text(scope: CliScope, flag: String, usage: String) -> Result[String, 
     return Ok(scope.command.name + " " + version + "\n")
 }
 
-fn parse_short(scope: CliScope, slots: MatchTable, args: Vec[String], index: i64, token: String,
+fn parse_short(scope: CliScope, slots: MatchTable, args: []String, index: i64, token: String,
                usage: String) -> Result[ShortResult, CommandError] {
     let length = unsafe { keel_str_byte_len(token) }
     let mut pos = 1
@@ -167,7 +168,7 @@ fn merge_child_options(scope: CliScope, mut slots: MatchTable, child: Matches,
     return Ok(slots)
 }
 
-fn parse_level(scope: CliScope, args: Vec[String], start: i64,
+fn parse_level(scope: CliScope, args: []String, start: i64,
                env: CliEnvLookup, root: CliCommandSpec) -> Result[ParseResult, CommandError] {
     let cmd = scope.command
     let usage = help_usage(scope)
@@ -181,11 +182,11 @@ fn parse_level(scope: CliScope, args: Vec[String], start: i64,
     let mut sub_matches: Option[ref SubMatchNode] = None
     let mut index = start
     while index < args.len() {
-        let token = args.get(index) ?? ""
+        let token = args[index]
         if token == "--" {
             index += 1
             while index < args.len() {
-                trailing = trailing.push(args.get(index) ?? "")
+                trailing = trailing.push(args[index])
                 index += 1
             }
             break
@@ -255,14 +256,12 @@ fn parse_level(scope: CliScope, args: Vec[String], start: i64,
 
 impl CliCommandSpec {
     pub fn parse(self, args: Vec[String]) -> Result[ParseResult, CommandError] {
-        return self.parse_with_env(args, cli_env_get)
+        return self.parse_slice(args.as_slice())
     }
 
     pub fn parse_slice(self, args: []String) -> Result[ParseResult, CommandError] {
-        let values = Vec[String].with_capacity(args.len())
-        defer values.destroy()
-        for arg in args { values.push(arg) }
-        return self.parse(values)
+        try self.validate()
+        return parse_level(CliScope { command: self, inherited: [] }, args, 0, cli_env_get, self)
     }
 
     pub fn parse_argv(self) -> Result[ParseResult, CommandError] {
@@ -276,26 +275,26 @@ impl CliCommandSpec {
             },
             None => {},
         }
-        let values = Vec[String].with_capacity(if count > 0 { count - 1 } else { 0 })
+        let mut values = Vec[String].with_capacity(if count > 0 { count - 1 } else { 0 })
         defer values.destroy()
         let mut index = 1
         while index < count {
             values.push(unsafe { keel_argv(index) })
             index += 1
         }
-        return self.parse(values)
+        return self.parse_slice(values.as_slice())
     }
 
     pub fn parse_with_env(self, args: Vec[String],
                           env_lookup: CliEnvLookup) -> Result[ParseResult, CommandError] {
         try self.validate()
-        return parse_level(CliScope { command: self, inherited: [] }, args, 0, env_lookup, self)
+        return parse_level(CliScope { command: self, inherited: [] }, args.as_slice(), 0, env_lookup, self)
     }
 }
 
 impl Command {
     pub fn parse(self, args: Vec[String]) -> Result[ParseResult, CommandError] {
-        return self.spec.parse(args)
+        return self.spec.parse(move args)
     }
 
     pub fn parse_slice(self, args: []String) -> Result[ParseResult, CommandError] {
@@ -308,6 +307,6 @@ impl Command {
 
     pub fn parse_with_env(self, args: Vec[String],
                           env_lookup: CliEnvLookup) -> Result[ParseResult, CommandError] {
-        return self.spec.parse_with_env(args, env_lookup)
+        return self.spec.parse_with_env(move args, env_lookup)
     }
 }
