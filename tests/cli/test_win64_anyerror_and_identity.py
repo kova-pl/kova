@@ -91,7 +91,13 @@ class WindowsIdentityTests(unittest.TestCase):
                 with compiler.open("rb") as image:
                     return hashlib.file_digest(image, "sha256").hexdigest()
 
-            first = build("first", str(compiler))
+            # An updater holding DELETE requires every reader to share delete.
+            import _winapi
+            handle = _winapi.CreateFile(str(compiler), 0x10000, 7, 0, 3, 0, 0)
+            try:
+                first = build("first", str(compiler))
+            finally:
+                _winapi.CloseHandle(handle)
             self.assertEqual(len(first), 1)
             self.assertEqual(next(iter(first)).read_text("ascii"), digest())
             self.assertEqual(build("second", "alternate-name.exe", hit=True), first)
