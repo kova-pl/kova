@@ -295,7 +295,7 @@ enum PaddedTag { First, Second }
         self.assertEqual([d["code"] for d in diagnostics], ["E0946"])
         self.assertIn("padding", diagnostics[0]["message"])
 
-    def test_invalid_alignment_reports_e0815(self):
+    def test_invalid_alignment_reports_e0816(self):
         for alignment in ("0", "3", "8192", "-8", '"64"'):
             with self.subTest(alignment=alignment):
                 source = self.kova.source("invalid_alignment.kova", f"""\
@@ -303,7 +303,7 @@ enum PaddedTag { First, Second }
 struct Aligned {{ value: i64 }}
 """)
                 diagnostics = self.kova.diagnostics(source)
-                self.assertEqual([d["code"] for d in diagnostics], ["E0815"])
+                self.assertEqual([d["code"] for d in diagnostics], ["E0816"])
                 self.assertIn("power of two", diagnostics[0]["message"])
 
     def test_legacy_align_has_migration_diagnostic(self):

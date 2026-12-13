@@ -604,10 +604,10 @@ fn current(xs: [i64; 2], v: Result[i64, String]) -> Result[i64, String] {
         for flags in [(), ('--ai-hints',)]:
             result = self.run_lint(source, *flags, '--format=json')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            hints = [w for w in json.loads(result.stdout)['warnings'] if w['code'] in ('W0113', 'W0114')]
-            self.assertCountEqual([w['code'] for w in hints], ['W0113', 'W0114'] if flags else [])
+            hints = [w for w in json.loads(result.stdout)['warnings'] if w['code'] in ('W0115', 'W0114')]
+            self.assertCountEqual([w['code'] for w in hints], ['W0115', 'W0114'] if flags else [])
             for hint in hints:
-                self.assertIn('[T; N]' if hint['code'] == 'W0113' else 'expr?', hint['ai_hint'])
+                self.assertIn('[T; N]' if hint['code'] == 'W0115' else 'expr?', hint['ai_hint'])
 
     def test_bare_anyerror_erasure(self):
         """C++ 932-951: only the public bare AnyError boundary is hinted."""
