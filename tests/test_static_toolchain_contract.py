@@ -23,6 +23,20 @@ NIGHTLY_BUILD_YML = ROOT / ".github" / "workflows" / "_nightly-build.yml"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
+class CompilerStackTests(unittest.TestCase):
+    def test_compiler_stack_reserves_leave_user_defaults_unchanged(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        linker = (ROOT / "compiler/llvm_lower_link.kova").read_text(encoding="utf-8")
+        self.assertIn("-Wl,-stack_size,0x2000000", cmake)
+        self.assertIn("_keel_seed_link_before -dead_strip -stack_size 0x2000000", cmake)
+        self.assertIn("-z stack-size=33554432", cmake)
+        self.assertIn("/subsystem:console /OPT:REF /STACK:33554432", cmake)
+        self.assertIn('if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }', linker)
+        for prefix in ("stack-size=", "/STACK:"):
+            with self.subTest(prefix=prefix):
+                self.assertIn(f'if options.self_link {{ "{prefix}33554432" }} else {{ "{prefix}8388608" }}', linker)
+
+
 class SetupPosixStaticLlvmTests(unittest.TestCase):
     def run_setup(self, *args):
         return subprocess.run(
