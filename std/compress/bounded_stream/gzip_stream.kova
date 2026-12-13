@@ -9,11 +9,10 @@
 package std.compress.bounded_stream.gzip_stream
 
 import std.bytes.{Bytes}
-import std.compress.gzip.{GzipError, GzipHeader, GzipLimits, decode, encode_stored,
-    read_header,
+import std.compress.gzip.{GzipError, GzipHeader, GzipLimits, decode_bytes, encode_stored_bytes,
+    gzip_payload_offset,
 }
 import std.encoding.{ByteString}
-import std.mem.{ArenaMgr}
 
 pub const MAX_WINDOW_BYTES: i64 = 32768
 
@@ -146,7 +145,7 @@ fn bounded_gzip_new_buffer() -> Result[Bytes, BoundedError] {
     return Ok(buffer)
 }
 
-fn bounded_gzip_append(dst: Bytes, src: ByteString) -> Result[void, BoundedError] {
+fn bounded_gzip_append(mut dst: Bytes, src: ByteString) -> Result[void, BoundedError] {
     let mut offset = 0
     while offset < src.len() {
         let Some(byte) = src.at(offset) else { return Err(BoundedError.InvalidArgument) }
@@ -157,40 +156,16 @@ fn bounded_gzip_append(dst: Bytes, src: ByteString) -> Result[void, BoundedError
 }
 
 fn bounded_gzip_append_range(
-    dst: Bytes,
-    src: Bytes,
+    mut dst: Bytes,
+    src: []u8,
     start: i64,
     end: i64,
 ) -> Result[void, BoundedError] {
     if start < 0 || end < start || end > src.len() {
         return Err(BoundedError.InvalidArgument)
     }
-    let chunk = src.slice_copy(start, end) catch {
-        return Err(BoundedError.AllocationFailed)
-    }
-    defer chunk.destroy()
-    dst.append_bytes(chunk) catch { return Err(BoundedError.AllocationFailed) }
+    dst.append(src[start..end]) catch { return Err(BoundedError.AllocationFailed) }
     return Ok(void)
-}
-
-// Allocate the result independently of the codec arena. Copy the bytes while
-// the arena is live, then return only the caller-owned destination.
-fn bounded_gzip_transcode_owned(data: ByteString, limits: GzipLimits, encode_header: Option[GzipHeader])
--> Result[Bytes, GzipError] {
-    let Some(scratch) = ArenaMgr.try_create(9223372036854775807) else {
-        return Err(GzipError.AllocationFailed)
-    }
-    defer scratch.destroy()
-    let mut output = Bytes.try_with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
-    errdefer output.destroy()
-    with (mem: scratch) {
-        let source = try match encode_header {
-            Some(header) => encode_stored(data, header, limits),
-            None => decode(data, limits),
-        }
-        output.append_bytes(source) catch { return Err(GzipError.AllocationFailed) }
-    }
-    return Ok(output)
 }
 
 fn bounded_gzip_stored_wire_size(payload_bytes: i64)
@@ -213,30 +188,26 @@ fn bounded_gzip_stored_wire_size(payload_bytes: i64)
     return Ok(base + blocks * 5)
 }
 
-fn bounded_gzip_byte(input: ByteString, offset: i64) -> u8 {
-    return input.at(offset) ?? 0
-}
-
-fn bounded_gzip_u16_le(input: ByteString, offset: i64) -> Result[i64, BoundedError] {
+fn bounded_gzip_u16_le(input: []u8, offset: i64) -> Result[i64, BoundedError] {
     if offset < 0 || offset > input.len() || input.len() - offset < 2 {
         return Err(BoundedError.Truncated)
     }
-    let low = builtin.to[i64](bounded_gzip_byte(input, offset))
-    let high = builtin.to[i64](bounded_gzip_byte(input, offset + 1))
+    let low = builtin.to[i64](input[offset])
+    let high = builtin.to[i64](input[offset + 1])
     return Ok(low | (high << 8))
 }
 
-fn bounded_gzip_has_magic(input: ByteString, offset: i64) -> bool {
+fn bounded_gzip_has_magic(input: []u8, offset: i64) -> bool {
     if offset < 0 || offset > input.len() || input.len() - offset < 2 {
         return false
     }
-    let first = bounded_gzip_byte(input, offset)
-    let second = bounded_gzip_byte(input, offset + 1)
+    let first = input[offset]
+    let second = input[offset + 1]
     return first == 0x1f && second == 0x8b
 }
 
 fn bounded_gzip_trailing_error(
-    input: ByteString,
+    input: []u8,
     offset: i64,
     policy: GzipMemberPolicy,
 ) -> BoundedError {
@@ -248,9 +219,9 @@ fn bounded_gzip_trailing_error(
 }
 
 // Locate RFC 1952 members without expanding them. This makes member policy,
-// trailing data, and truncation decisions before `gzip.decode` allocates.
+// trailing data, and truncation decisions before decoding allocates output.
 fn bounded_gzip_scan(
-    input: ByteString,
+    input: []u8,
     limits: BoundedLimits,
     policy: GzipMemberPolicy,
 ) -> Result[GzipScan, BoundedError] {
@@ -266,7 +237,7 @@ fn bounded_gzip_scan(
         }
         if members > 0 && !bounded_gzip_has_magic(input, offset) {
             if members < limits.max_members && input.len() - offset == 1 &&
-            bounded_gzip_byte(input, offset) == 0x1f {
+            input[offset] == 0x1f {
                 return Err(BoundedError.Truncated)
             }
             return Err(BoundedError.TrailingData)
@@ -274,21 +245,19 @@ fn bounded_gzip_scan(
         if members >= limits.max_members {
             return Err(BoundedError.MemberLimitExceeded)
         }
-        let parsed = read_header(input, offset, wire) catch error {
+        let payload = gzip_payload_offset(input, offset, wire) catch error {
             return Err(bounded_gzip_map_error(error))
         }
-        if parsed.next_offset <= offset || parsed.next_offset > input.len() {
-            parsed.destroy()
+        if payload <= offset || payload > input.len() {
             return Err(BoundedError.InvalidHeader)
         }
-        let mut block = parsed.next_offset
-        parsed.destroy()
+        let mut block = payload
         let mut final = false
         while !final {
             if block >= input.len() {
                 return Err(BoundedError.Truncated)
             }
-            let header = bounded_gzip_byte(input, block)
+            let header = input[block]
             final = (header & 1) != 0
             let block_type = (header >> 1) & 3
             if block_type == 3 {
@@ -339,16 +308,16 @@ pub struct GzipWriter {
 }
 
 impl GzipWriter {
-    pub fn create(limits: BoundedLimits) -> Result[GzipWriter, BoundedError] {
+    pub fn new(limits: BoundedLimits) -> Result[GzipWriter, BoundedError] {
         try limits.validate()
-        let input = try bounded_gzip_new_buffer()
-        let output = bounded_gzip_new_buffer() catch error {
+        let mut input = try bounded_gzip_new_buffer()
+        let mut output = bounded_gzip_new_buffer() catch error {
             input.destroy()
             return Err(error)
         }
         return Ok(GzipWriter {
-            input: input,
-            output: output,
+            input: move input,
+            output: move output,
             limits: limits,
             received: 0,
             compressed: 0,
@@ -359,6 +328,10 @@ impl GzipWriter {
             input_released: false,
             output_released: false,
         })
+    }
+
+    pub fn create(limits: BoundedLimits) -> Result[GzipWriter, BoundedError] {
+        return GzipWriter.new(limits)
     }
 
     fn usable_failure(self) -> Option[BoundedError] {
@@ -373,13 +346,11 @@ impl GzipWriter {
 
     fn release_storage(mut self) -> void {
         if !self.input_released {
-            let input = self.input
-            input.destroy()
+            self.input = Bytes.new()
             self.input_released = true
         }
         if !self.output_released {
-            let output = self.output
-            output.destroy()
+            self.output = Bytes.new()
             self.output_released = true
         }
     }
@@ -411,7 +382,7 @@ impl GzipWriter {
         if data.len() > self.limits.max_expanded_bytes - self.received {
             return Err(self.fail(BoundedError.ExpandedLimitExceeded))
         }
-        bounded_gzip_append(self.input, data) catch error {
+        bounded_gzip_append(mut self.input, data) catch error {
             return Err(self.fail(error))
         }
         self.received += data.len()
@@ -437,24 +408,25 @@ impl GzipWriter {
         if wire_size > self.limits.max_compressed_bytes {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
-        let input = self.input
-        let encoded = bounded_gzip_transcode_owned(
-            ByteString.from_bytes(input),
+        let transcoded = encode_stored_bytes(
+            self.input.as_slice(),
+            GzipHeader.new(),
             bounded_gzip_wire_limits(self.limits, self.limits.max_expanded_bytes),
-            Some(GzipHeader.new()),
-        ) catch error {
-            return Err(self.fail(bounded_gzip_map_error(error)))
+        )
+        match transcoded {
+            Ok(move output) => { self.output = move output },
+            Err(error) => {
+                return Err(self.fail(bounded_gzip_map_error(error)))
+            },
         }
-        if encoded.len() > self.limits.max_compressed_bytes {
-            encoded.destroy()
+        let encoded_len = self.output.len()
+        if encoded_len > self.limits.max_compressed_bytes {
+            self.output = Bytes.new()
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
-        input.destroy()
+        self.input = Bytes.new()
         self.input_released = true
-        let previous_output = self.output
-        previous_output.destroy()
-        self.output = encoded
-        self.compressed = encoded.len()
+        self.compressed = encoded_len
         self.output_cursor = 0
         self.state = GZIP_STATE_FINISHED
         return Ok(void)
@@ -462,7 +434,7 @@ impl GzipWriter {
 
     pub fn read(
         mut self,
-        dst: Bytes,
+        mut dst: Bytes,
         max_bytes: i64,
     ) -> Result[i64, BoundedError] {
         match self.usable_failure() {
@@ -481,8 +453,15 @@ impl GzipWriter {
             return Ok(0)
         }
         let end = self.output_cursor + count
-        bounded_gzip_append_range(dst, self.output, self.output_cursor, end) catch error {
-            return Err(self.fail(error))
+        let appended = bounded_gzip_append_range(
+            mut dst,
+            self.output.as_slice(),
+            self.output_cursor,
+            end,
+        )
+        match appended {
+            Ok(_) => {},
+            Err(error) => { return Err(self.fail(error)) },
         }
         self.output_cursor = end
         return Ok(count)
@@ -526,15 +505,16 @@ impl GzipWriter {
         self.destroy()
     }
 
-    fn destroy(self) -> void {
-        if !self.input_released {
-            let input = self.input
-            input.destroy()
-        }
-        if !self.output_released {
-            let output = self.output
-            output.destroy()
-        }
+    fn destroy(move self) -> void {
+        let GzipWriter {
+            input: move input,
+            output: move output,
+            input_released: input_released,
+            output_released: output_released,
+            ..,
+        } = move self
+        if !input_released { input.destroy() }
+        if !output_released { output.destroy() }
     }
 }
 
@@ -556,23 +536,27 @@ pub struct GzipReader {
 }
 
 impl GzipReader {
-    pub fn create(limits: BoundedLimits) -> Result[GzipReader, BoundedError] {
-        return GzipReader.create_with_policy(limits, GzipMemberPolicy.SingleMember)
+    pub fn new(limits: BoundedLimits) -> Result[GzipReader, BoundedError] {
+        return GzipReader.new_with_policy(limits, GzipMemberPolicy.SingleMember)
     }
 
-    pub fn create_with_policy(
+    pub fn create(limits: BoundedLimits) -> Result[GzipReader, BoundedError] {
+        return GzipReader.new(limits)
+    }
+
+    pub fn new_with_policy(
         limits: BoundedLimits,
         policy: GzipMemberPolicy,
     ) -> Result[GzipReader, BoundedError] {
         try limits.validate()
-        let input = try bounded_gzip_new_buffer()
-        let output = bounded_gzip_new_buffer() catch error {
+        let mut input = try bounded_gzip_new_buffer()
+        let mut output = bounded_gzip_new_buffer() catch error {
             input.destroy()
             return Err(error)
         }
         return Ok(GzipReader {
-            input: input,
-            output: output,
+            input: move input,
+            output: move output,
             limits: limits,
             policy: policy,
             compressed: 0,
@@ -587,6 +571,13 @@ impl GzipReader {
         })
     }
 
+    pub fn create_with_policy(
+        limits: BoundedLimits,
+        policy: GzipMemberPolicy,
+    ) -> Result[GzipReader, BoundedError] {
+        return GzipReader.new_with_policy(limits, policy)
+    }
+
     fn usable_failure(self) -> Option[BoundedError] {
         if self.failed {
             return Some(self.failure)
@@ -599,13 +590,11 @@ impl GzipReader {
 
     fn release_storage(mut self) -> void {
         if !self.input_released {
-            let input = self.input
-            input.destroy()
+            self.input = Bytes.new()
             self.input_released = true
         }
         if !self.output_released {
-            let output = self.output
-            output.destroy()
+            self.output = Bytes.new()
             self.output_released = true
         }
     }
@@ -645,7 +634,7 @@ impl GzipReader {
         if chunk.len() > self.limits.max_compressed_bytes - self.input.len() {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
-        bounded_gzip_append(self.input, chunk) catch error {
+        bounded_gzip_append(mut self.input, chunk) catch error {
             return Err(self.fail(error))
         }
         return Ok(void)
@@ -663,29 +652,29 @@ impl GzipReader {
         if self.compressed == 0 {
             return Err(self.fail(BoundedError.Truncated))
         }
-        let source = ByteString.from_bytes(self.input)
         let ceiling = self.limits.expansion_allowance(self.compressed)
-        let scan = bounded_gzip_scan(source, self.limits, self.policy) catch error {
-            return Err(self.fail(error))
+        let scanned = bounded_gzip_scan(self.input.as_slice(), self.limits, self.policy)
+        let scan = match scanned {
+            Ok(value) => value,
+            Err(error) => { return Err(self.fail(error)) },
         }
-        let decoded = bounded_gzip_transcode_owned(
-            source,
+        let transcoded = decode_bytes(
+            self.input.as_slice(),
             bounded_gzip_wire_limits(self.limits, ceiling),
-            None,
-        ) catch error {
-            if error == GzipError.QuotaExceeded {
-                return Err(self.fail(self.expansion_failure()))
-            }
-            return Err(self.fail(bounded_gzip_map_error(error)))
+        )
+        match transcoded {
+            Ok(move output) => { self.output = move output },
+            Err(error) => {
+                if error == GzipError.QuotaExceeded {
+                    return Err(self.fail(self.expansion_failure()))
+                }
+                return Err(self.fail(bounded_gzip_map_error(error)))
+            },
         }
-        self.expanded = decoded.len()
+        self.expanded = self.output.len()
         self.members = scan.members
-        let input = self.input
-        input.destroy()
+        self.input = Bytes.new()
         self.input_released = true
-        let previous_output = self.output
-        previous_output.destroy()
-        self.output = decoded
         self.output_cursor = 0
         self.state = GZIP_STATE_FINISHED
         return Ok(void)
@@ -693,7 +682,7 @@ impl GzipReader {
 
     pub fn read(
         mut self,
-        dst: Bytes,
+        mut dst: Bytes,
         max_bytes: i64,
     ) -> Result[i64, BoundedError] {
         match self.usable_failure() {
@@ -712,8 +701,15 @@ impl GzipReader {
             return Ok(0)
         }
         let end = self.output_cursor + count
-        bounded_gzip_append_range(dst, self.output, self.output_cursor, end) catch error {
-            return Err(self.fail(error))
+        let appended = bounded_gzip_append_range(
+            mut dst,
+            self.output.as_slice(),
+            self.output_cursor,
+            end,
+        )
+        match appended {
+            Ok(_) => {},
+            Err(error) => { return Err(self.fail(error)) },
         }
         self.output_cursor = end
         return Ok(count)
@@ -761,14 +757,15 @@ impl GzipReader {
         self.destroy()
     }
 
-    fn destroy(self) -> void {
-        if !self.input_released {
-            let input = self.input
-            input.destroy()
-        }
-        if !self.output_released {
-            let output = self.output
-            output.destroy()
-        }
+    fn destroy(move self) -> void {
+        let GzipReader {
+            input: move input,
+            output: move output,
+            input_released: input_released,
+            output_released: output_released,
+            ..,
+        } = move self
+        if !input_released { input.destroy() }
+        if !output_released { output.destroy() }
     }
 }
