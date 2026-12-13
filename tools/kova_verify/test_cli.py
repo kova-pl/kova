@@ -46,6 +46,13 @@ class VerifierCliTests(unittest.TestCase):
             cwd=ROOT, check=True, timeout=180,
         )
 
+    def test_kernel_check_is_unsupported(self):
+        for args in (["--kernel-check"], ["verify", "--solver-proof", "--kernel-check"],
+                     ["verify-receipt", "receipt", "analysis", "--kernel-check"]):
+            result = subprocess.run([self.verifier, *args], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--kernel-check is not yet implemented; use --solver-proof", result.stdout)
+
     def verify(self, source_text, *, status, verdict, function, directory="."):
         source = self.scratch / directory / "source.kova"
         source.parent.mkdir(exist_ok=True)
