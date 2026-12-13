@@ -4,6 +4,7 @@ import build_cas
 import build_dag
 import host_cache_accel
 import host_project_build
+import opt.input_discovery_index.{InputFileStamp}
 import opt.cacheable_env_key.{cacheable_environment_fingerprint}
 import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot, scan_kir_function_spans}
 import opt.projection_cas.{ProjectionCas}
@@ -67,6 +68,10 @@ fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     if root.path == "" || root.source == "fallback" { return hfc_compiler_digest(fd, stamp) }
     let fs = build_cache_directory(root.path) catch { return hfc_compiler_digest(fd, stamp) }
     defer fs.destroy()
+    return hfc_compiler_digest_for_stamp(fd, stamp, fs, root.path)
+}
+
+fn hfc_compiler_digest_for_stamp(fd: i32, stamp: InputFileStamp, fs: BuildCacheFs, root: String) -> Result[String, String] {
     let mut material = Buf.new()
     defer material.destroy()
     material.append("kova.compiler-content-digest.v2\n")
@@ -74,14 +79,18 @@ fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     let key = host_frontend_digest(material.finish())
     let slot = build_cache_path("compiler-digests", key) + ".ref"
     let saved = fs.read_to_string(slot, 64) catch { "" }
-    if build_digest_valid(saved) {
-        try hfc_verify_compiler_stamp(fd, stamp)
-        build_cas_trace("compiler-digest", root.path, 1, 0, key, "")
+    // Bind the raw SHA-256 ref to its stamp. A torn pair or a hex-to-hex
+    // bit flip must be a miss, even when the digest still parses.
+    let check = fs.read_to_string(slot + ".check", 64) catch { "" }
+    if build_digest_valid(saved) && check == sha256_hex(key + saved) {
+        hfc_verify_compiler_stamp(fd, stamp) catch error { return Err(error) }
+        build_cas_trace("compiler-digest", root, 1, 0, key, "")
         return Ok(saved)
     }
-    build_cas_trace("compiler-digest", root.path, 0, 1, key, "")
-    let digest = try hfc_compiler_digest(fd, stamp)
+    build_cas_trace("compiler-digest", root, 0, 1, key, "")
+    let digest = hfc_compiler_digest(fd, stamp) catch error { return Err(error) }
     fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
+    fs.write_atomic(slot + ".check", sha256_hex(key + digest)) catch { return Ok(digest) }
     fs.write_atomic(slot, digest) catch { return Ok(digest) }
     return Ok(digest)
 }
@@ -91,6 +100,7 @@ fn hfc_cached_compiler_digest(frontend: Option[HfcScope]) -> Result[String, Stri
 }
 
 fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> Result[String, String] {
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return Err("compiler cache disabled") }
     let Some(scope) = frontend else { return hfc_shared_compiler_digest(override) }
     let digests = scope.compiler_digest
     if let Some(digest) = digests.get(0) {
