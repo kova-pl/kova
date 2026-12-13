@@ -95,6 +95,8 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     assert any("`_g`" in m for m in violations), guard
     assert all(
         "@sync_lock_guard" in m and "`async_rpc_fetch`" in m
+        and "end the guard's lexical scope or unlock it before this call" in m
+        and m.endswith("; suspend chain: async_rpc_fetch")
         for m in violations
     ), guard
     assert all("trace" not in d for d in guard), guard
