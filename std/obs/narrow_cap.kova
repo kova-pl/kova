@@ -45,16 +45,26 @@ impl[T] NarrowCap[T] {
     }
 }
 
-// All copies debit the same atomic word. Only the creating owner destroys
-// the budget, after joining tasks and settling in-flight attempts.
+/// Sole owner. Join all users of the handle before destroying the budget.
+@unique
 pub struct SharedRetryBudget {
-    pub remaining: i64,
-    pub spent: i64,
+    counter: RetryBudgetHandle,
+}
+
+pub type RetryBudget = SharedRetryBudget
+
+/// Copies share one atomic counter and must not outlive the owner.
+pub struct RetryBudgetHandle {
     limit: i64,
     state: i64,
 }
 
-pub type RetryBudget = SharedRetryBudget
+/// Independent values that remain valid after the owner is destroyed.
+pub struct RetryBudgetSnapshot {
+    pub limit: i64,
+    pub remaining: i64,
+    pub spent: i64,
+}
 
 impl SharedRetryBudget {
     pub fn create(limit: i64) -> SharedRetryBudget {
@@ -62,26 +72,35 @@ impl SharedRetryBudget {
         let state = __alloc_state(sizeof[i64]())
         assert_msg(state != 0, "retry budget allocation failed")
         unsafe { keel_retry_counter_init(builtin.lossy_to[usize](state), cap) }
-        return SharedRetryBudget { remaining: cap, spent: 0, limit: cap, state: state }
+        return SharedRetryBudget { counter: RetryBudgetHandle { limit: cap, state: state } }
     }
 
     @no_alloc
     @no_suspend
-    pub fn snapshot(self) -> SharedRetryBudget {
+    pub fn handle(self) -> RetryBudgetHandle { return self.counter }
+
+    @no_alloc
+    @no_suspend
+    pub fn snapshot(self) -> RetryBudgetSnapshot { return self.counter.snapshot() }
+
+    pub fn destroy(move self) {
+        __free_state(self.counter.state)
+    }
+}
+
+impl RetryBudgetHandle {
+    @no_alloc
+    @no_suspend
+    pub fn snapshot(self) -> RetryBudgetSnapshot {
         let left = unsafe { keel_retry_counter_load(builtin.lossy_to[usize](self.state)) }
-        return SharedRetryBudget { remaining: left, spent: self.limit - left, limit: self.limit, state: self.state }
+        return RetryBudgetSnapshot { remaining: left, spent: self.limit - left, limit: self.limit }
     }
 
     @must_use("check the retry debit before retrying")
     @no_alloc
     @no_suspend
-    pub fn try_debit(self) -> (SharedRetryBudget, bool) {
-        let paid = unsafe { keel_retry_counter_try_debit(builtin.lossy_to[usize](self.state)) }
-        return (self.snapshot(), paid)
-    }
-
-    pub fn destroy(self) {
-        __free_state(self.state)
+    pub fn try_debit(self) -> bool {
+        return unsafe { keel_retry_counter_try_debit(builtin.lossy_to[usize](self.state)) }
     }
 }
 
@@ -136,13 +155,13 @@ pub struct CausalContext {
     pub trace_id: u64,
     pub span_id: u64,
     pub parent_span_id: u64,
-    budget: RetryBudget,
+    budget: RetryBudgetHandle,
 }
 
 impl CausalContext {
     @no_alloc
     @no_suspend
-    pub fn root(trace_id: u64, span_id: u64, budget: RetryBudget) -> CausalContext {
+    pub fn root(trace_id: u64, span_id: u64, budget: RetryBudgetHandle) -> CausalContext {
         return CausalContext { trace_id: trace_id, span_id: span_id, parent_span_id: 0, budget: budget }
     }
 
@@ -154,7 +173,7 @@ impl CausalContext {
 
     @no_alloc
     @no_suspend
-    pub fn from_rpc(incoming: RpcCausalContext, span_id: u64, budget: RetryBudget) -> CausalContext {
+    pub fn from_rpc(incoming: RpcCausalContext, span_id: u64, budget: RetryBudgetHandle) -> CausalContext {
         return CausalContext {
             trace_id: incoming.trace_id, span_id: span_id,
             parent_span_id: incoming.parent_span_id, budget: budget,
@@ -171,8 +190,7 @@ impl CausalContext {
     @no_alloc
     @no_suspend
     pub fn prepare_rpc_retry(self) -> Option[RpcCausalContext] {
-        let (_, paid) = self.budget.try_debit()
-        if !paid { return None }
+        if !self.budget.try_debit() { return None }
         return Some(self.rpc_context())
     }
 

@@ -58,18 +58,18 @@ fn run_chaos_suite(root: ServerCompositionRoot) -> i64 {
     let c2_score: i64 = if backpressure_hold == HOLD_REASON_BYTE_QUOTA_FULL { 20 } else { 0 }
 
     // Chaos 3: Optimistic 8-way fanout retry storm capped by single shared retry budget (limit = 3).
-    let mut budget = SharedRetryBudget.create(root.retry_budget_total)
+    let owner = SharedRetryBudget.create(root.retry_budget_total)
+    defer owner.destroy()
+    let budget = owner.handle()
     let mut links = BoundedSpanLinks4.empty()
     let mut leg: i64 = 0
     let mut allowed_retries: i64 = 0
     while leg < 8 {
-        let (next_budget, permitted) = budget.try_debit()
-        budget = next_budget
-        if permitted { allowed_retries += 1 }
+        if budget.try_debit() { allowed_retries += 1 }
         links = links.link_parent(builtin.lossy_to[u64](1000 + leg))
         leg += 1
     }
-    let c3_score: i64 = if allowed_retries == 3 && budget.remaining == 0 && links.count == 4 && links.overflowed == 4 { 30 } else { 0 }
+    let c3_score: i64 = if allowed_retries == 3 && budget.snapshot().remaining == 0 && links.count == 4 && links.overflowed == 4 { 30 } else { 0 }
 
     // Chaos 4: High-cardinality random label flood capped cleanly into `__overflow__`.
     let mut card = BoundedCardinalityTable.new(4)
