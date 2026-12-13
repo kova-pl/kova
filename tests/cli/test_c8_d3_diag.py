@@ -75,6 +75,17 @@ fn invalidate() -> u8 {
         assert [(r["reason"], r.get("hint")) for r in records] == [
             ("borrow_return", hint), ("owner_mutation", None)], records
 
+    pattern = kova.source("pattern.kova", "fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
+    for fmt in ("json", "agent"):
+        for path, expected in ((source, full), (pattern, kova.diagnostics(pattern))):
+            result = kova.run("lint", "--format=" + fmt, path, status=1)
+            if fmt == "agent":
+                assert len(result.stdout) <= 1024
+            errors = json.loads(result.stdout)["errors"]
+            fields = ("code", "reason", "origin_code", "hint")
+            assert [{k: d[k] for k in fields if k in d} for d in errors] == [
+                {k: d[k] for k in fields if k in d} for d in expected], errors
+
     human = kova.run("check", source, status=1)
     lines = (human.stdout + human.stderr).decode().splitlines()
     errors = [line for line in lines if "[E0712]" in line]
