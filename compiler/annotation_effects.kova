@@ -919,11 +919,18 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
     return has_decl_flag(flags, 32)
 }
 
-fn infer_private_effects(st: CompilerState, pos: i64, id: i64) -> bool {
+// Public main may omit @io, so callers must follow its body just as
+// they do for a private function, even when called through an alias.
+fn requires_public_io_annotation(flags: i64, name: String) -> bool {
+    return has_decl_flag(flags, 16) && !str_eq(name, "main")
+}
+
+fn infer_local_body_effects(st: CompilerState, pos: i64, id: i64) -> bool {
     let decl = ivec_get(st.fn_positions, id)
     let flags = ivec_get(st.fn_flags, id)
     return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(st, decl) &&
-        !has_decl_flag(flags, 16) && !has_decl_flag(flags, DECL_EFFECTS_OF) &&
+        !requires_public_io_annotation(flags, token_text(st, decl)) &&
+        !has_decl_flag(flags, DECL_EFFECTS_OF) &&
         same_package(st, token_package(st, pos), token_package(st, decl))
 }
 
@@ -948,7 +955,7 @@ fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: Strin
     if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
         note_body_effect(st, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
     }
-    if !lazy && read_state_cell(st.effect_scope) != 0 && infer_private_effects(st, pos, id) {
+    if !lazy && read_state_cell(st.effect_scope) != 0 && infer_local_body_effects(st, pos, id) {
         let caller = read_state_cell(st.current_fn_id)
         // Scoped fields become part of the diagnostic record. Keep their
         // allocation, suspension and I/O effects visible to the log caller.
@@ -983,7 +990,7 @@ fn note_resolved_io_body(st: CompilerState, pos: i64, id: i64, name: String) {
     let flags = ivec_get(st.fn_flags, id)
     if read_state_cell(st.effect_scope) != 0 && decl >= 0 && !is_extern_c(flags) &&
         !metadata_declaration(st, decl) &&
-        (!has_decl_flag(flags, 16) || bundled_effect_declaration(st, decl)) {
+        (!requires_public_io_annotation(flags, token_text(st, decl)) || bundled_effect_declaration(st, decl)) {
         body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO)
     }
 }
@@ -1176,7 +1183,7 @@ fn validate_body_effects(st: CompilerState) {
             report_error_at(st, node.pos, "E0238", "method `" + node.name +
                 "` may perform I/O through a non-`@io` trait contract: " +
                 node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_IO))
-        } else if (has_decl_flag(flags, 16) && !str_eq(node.name, "main")) || has_decl_flag(flags, 32) {
+        } else if requires_public_io_annotation(flags, node.name) || has_decl_flag(flags, 32) {
             let io_trace = effect_trace(st, index + 1, BODY_EFFECT_IO)
             report_error_at(st, node.pos, "E0238", "function `" + node.name +
                 "` requires `@io`: " + node.name + " -> " + io_trace)
