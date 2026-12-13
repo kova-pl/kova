@@ -1049,6 +1049,10 @@ if(NOT MSVC)
 endif()
 add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
 if(WIN32)
+    # COFF resolves the observation client's UDS imports in both the portable
+    # seed and Stage-1. Keep the fallback in a separate runtime member so
+    # neither compiler depends on the observation VM it must first build.
+    target_sources(keel_rt PRIVATE runtime/native/rt_obs_uds_windows.c)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
@@ -1746,9 +1750,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endif()
     if(WIN32)
-        # Only the portable seed needs the UDS fallback here. Keep it out of
-        # LINK_LIBRARIES, which also supplies the production backend response.
-        target_sources(kova-seed-boot PRIVATE runtime/native/rt_obs_uds_windows.c)
+        if(KEEL_PREBUILT_RUNTIME_DIR)
+            # Older runtime bundles provide the fallback only in the already
+            # built observation archive. No compiler dependency cycle here.
+            target_link_libraries(kova-seed-boot PRIVATE keel_rt_obs_stub)
+        endif()
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
             target_link_options(kova-seed-boot PRIVATE /STACK:8388608)

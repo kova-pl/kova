@@ -11,7 +11,6 @@ import sys
 
 
 ENTRY_OBJECTS = {
-    "rt_obs_uds_windows.c.o", "rt_obs_uds_windows.c.obj",
     "boot_from_kir.c.o", "boot_from_kir.c.obj",
     "seed_wait_stubs.c.o", "seed_wait_stubs.c.obj",
     "seed_carrier_wait_stubs.c.o", "seed_carrier_wait_stubs.c.obj",

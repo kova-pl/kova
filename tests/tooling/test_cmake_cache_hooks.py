@@ -135,6 +135,8 @@ class CMakeCacheHooksTests(unittest.TestCase):
         for library in ("ws2_32", "bcrypt", "synchronization"):
             self.assertIn(library, runtime.group(1).split())
 
+        self.assertIn("target_sources(keel_rt PRIVATE runtime/native/rt_obs_uds_windows.c)", cmake)
+        self.assertNotIn("keel_seed_obs_uds", cmake)
         seed = re.search(
             r'set\(_keel_seed_link_before ""\).*?'
             r"    elseif\(WIN32\)(.*?)\n    else\(\)",
@@ -359,10 +361,9 @@ class CMakeCacheHooksTests(unittest.TestCase):
         target.mkdir(parents=True)
         sources = sorted((ROOT / "bootstrap").glob("seed_*_stubs.c"))
         self.assertTrue(sources)
-        sources.append(ROOT / "runtime/native/rt_obs_uds_windows.c")
         for extension in ("o", "obj"):
             with self.subTest(extension=extension):
-                stubs = [f"CMakeFiles/kova-seed-boot.dir/{source.relative_to(ROOT).as_posix()}.{extension}"
+                stubs = [f"CMakeFiles/kova-seed-boot.dir/bootstrap/{source.name}.{extension}"
                          for source in sources]
                 (target / "link.txt").write_text(
                     f"cc {' '.join(stubs)} -o kova-seed-boot libkeel_rt.a\n", encoding="utf-8",
