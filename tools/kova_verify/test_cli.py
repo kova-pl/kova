@@ -46,8 +46,9 @@ class VerifierCliTests(unittest.TestCase):
             cwd=ROOT, check=True, timeout=180,
         )
 
-    def verify(self, source_text, *, status, verdict, function):
-        source = self.scratch / "source.kova"
+    def verify(self, source_text, *, status, verdict, function, directory="."):
+        source = self.scratch / directory / "source.kova"
+        source.parent.mkdir(exist_ok=True)
         receipt = self.scratch / "receipt.json"
         receipt.unlink(missing_ok=True)
         source.write_text(source_text, encoding="utf-8")
@@ -62,6 +63,13 @@ class VerifierCliTests(unittest.TestCase):
         self.assertEqual(report["verdict"], verdict, report)
         self.assertGreater(report["total_vcs"], 0, report)
         return report
+
+    def test_moving_body_does_not_prove_refinement(self):
+        for directory, tier in (("contracts", "ModelProven"), ("src", "BodyContractProven")):
+            with self.subTest(directory=directory):
+                report = self.verify(CONTRACT.replace("BODY", "cursor + 1"), status=0,
+                                     verdict="PROVED", function="increment", directory=directory)
+                self.assertEqual(report["evidence_tier"], tier)
 
     def test_incomplete_helper_prevents_proof(self):
         self.assert_incomplete('fn helper() -> i64 { std.todo("pending") }', "helper()")
