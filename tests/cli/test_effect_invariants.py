@@ -197,3 +197,17 @@ fn local[T](n: T, first: @{effect} fn(T) -> i64) -> i64 {{
 @{effect}
 fn field[T](n: T, h: Holder[T]) -> i64 {{ return h.action(n) }}
 """, None if guaranteed else code)
+
+
+@pytest.mark.parametrize("body,error", [
+    ("return move value", None),
+    ("if flag { return move value }; return move value", None),
+    ("if flag { return move value }; return Item { n: 0 }", "E0238"),
+    ("return Item { n: 0 }", "E0238"),
+])
+def test_armed_destructor_paths(kova, body, error):
+    check(kova, f"""@unique
+struct Item {{ n: i64 }}
+impl Item {{ fn destroy(move self) {{ println("drop") }} }}
+pub fn pass(move value: Item, flag: bool) -> Item {{ {body} }}
+""", error)
