@@ -430,8 +430,10 @@ fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, S
         headers > stamp.size || entry < headers || entry >= size {
         return Err("invalid compiler PE image bounds")
     }
-    // Include the DOS stub, timestamp, optional header (including CheckSum),
-    // section table and padding. Reject any loader edits as unverifiable.
+    // ASLR may rewrite only PE32+ ImageBase. Compare every other header
+    // byte, including the section table and padding.
+    let image_base_offset = offset + 48
+    let after_base = image_base_offset + 8
     let bytes = Bytes.with_capacity(headers * 2) catch { return Err("cannot allocate PE headers") }
     defer bytes.destroy()
     let disk = hfc_bytes_address(bytes)
@@ -439,7 +441,14 @@ fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, S
     let count = builtin.lossy_to[usize](headers)
     if unsafe { ReadProcessMemory(process, base, mapped, count, 0) } == 0 ||
         builtin.to[i64](unsafe { pread(fd, bytes.as_mut_ptr(), count, 0) }) != headers ||
-        !hfc_same_bytes(mapped, disk, headers) {
+        !hfc_same_bytes(mapped, disk, image_base_offset) ||
+        !hfc_same_bytes(mapped + after_base, disk + after_base, headers - after_base) {
+        return Err("compiler headers differ from running image")
+    }
+    let mapped_base = unsafe { ptr_load[i64](mapped + image_base_offset, 0) }
+    let disk_base = unsafe { ptr_load[i64](disk + image_base_offset, 0) }
+    let dll_characteristics = unsafe { ptr_load[u16](disk + offset + 94, 0) }
+    if mapped_base != disk_base && ((dll_characteristics & 0x40) == 0 || mapped_base != base) {
         return Err("compiler headers differ from running image")
     }
     // A rename over the same name can even preserve the mapped bytes
