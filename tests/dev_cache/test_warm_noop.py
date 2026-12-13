@@ -124,30 +124,46 @@ def exercise(compiler: Path, root: Path) -> None:
     os.utime(manifest, ns=(manifest.stat().st_atime_ns, future))
     memos = workspace / ".kova-cache" / "noop-builds-v2"
 
-    # mod.kova is captured before project resolution. Change one byte after
-    # leaf discovery, while the cold build still has std and linking ahead.
     args = [compiler, "build", ".", "-o", output, "-O0", "--timings", "--format=json"]
+
+    def mutate_after_capture(target: Path, offset: int, value: bytes) -> list[str]:
+        with subprocess.Popen(args, cwd=workspace, env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            watchdog = threading.Timer(240, proc.kill)
+            watchdog.start()
+            try:
+                messages = []
+                for line in proc.stderr:
+                    messages.append(line)
+                    if "captured racy no-op input " in line and line.rstrip().endswith("/leaf.kova"):
+                        with target.open("r+b") as handle:
+                            handle.seek(offset)
+                            handle.write(value)
+                        os.utime(target, ns=(target.stat().st_atime_ns, future))
+                stdout = proc.stdout.read()
+                assert proc.wait() == 0, (stdout, messages)
+            finally:
+                watchdog.cancel()
+        assert not list(memos.glob("??/*")), "mutated input seeded a no-op manifest"
+        return messages
+
+    # The loader reads B after discovery keyed A. Even if the no-op stamp
+    # check catches the edit, a poisoned KIR would survive restoring A.
+    original_source = source.read_bytes()
+    messages = mutate_after_capture(source, original_source.index(b'"one"') + 1, b"two")
+    program("two")
+    assert any("no-op cache skipped: source differs from frontend fingerprint" in line
+               and "leaf.kova" in line for line in messages), messages
+    assert not list(cache.rglob("entries/*/*.json")), "published KIR under stale source digest"
+    source.write_bytes(original_source)
+    os.utime(source, ns=(source.stat().st_atime_ns, future))
+
+    # mod.kova was captured before project resolution and isn't loader text.
     version_byte = manifest.read_bytes().index(b"0.1.0") + 4
-    with subprocess.Popen(args, cwd=workspace, env=env, text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        watchdog = threading.Timer(240, proc.kill)
-        watchdog.start()
-        try:
-            messages = []
-            for line in proc.stderr:
-                messages.append(line)
-                if "captured racy no-op input " in line and line.rstrip().endswith("/leaf.kova"):
-                    with manifest.open("r+b") as handle:
-                        handle.seek(version_byte)
-                        handle.write(b"1")
-                    os.utime(manifest, ns=(manifest.stat().st_atime_ns, future))
-            stdout = proc.stdout.read()
-            assert proc.wait() == 0, (stdout, messages)
-        finally:
-            watchdog.cancel()
+    messages = mutate_after_capture(manifest, version_byte, b"1")
+    program("one")
     assert any("racy input changed during build " in line and line.rstrip().endswith("/mod.kova")
                for line in messages), messages
-    assert not list(memos.glob("??/*")), "mutated input seeded a no-op manifest"
     manifest.write_text(MANIFEST, encoding="utf-8")
     time.sleep(0.05)
     os.utime(source, ns=(source.stat().st_atime_ns, time.time_ns() + 60_000_000_000))

@@ -127,7 +127,7 @@ struct HfcSession {
     base: Option[HfcEntry],
     pending: Vec[HfcPackage],
     loaded: Vec[String],
-    check_digests: Option[HashMap[String, String]] = None,
+    source_digests: HashMap[String, String],
     patches: Vec[HfcPatch],
     imports: HashMap[String, String],
     import_graph: HashMap[String, Vec[String]],
@@ -174,7 +174,7 @@ fn hfc_destroy_session(session: HfcSession) {
     if let Some(entry) = base { hfc_destroy_entry(entry) }
     hfc_destroy_packages(pending)
     loaded.destroy()
-    if let Some(digests) = session.check_digests { digests.destroy() }
+    session.source_digests.destroy()
     patches.destroy()
     imports.destroy()
     for i in 0..import_graph.len() { import_graph.iter_get(i).value.destroy() }
@@ -424,7 +424,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let mut session = HfcSession {
         project: project, services: services, fs: fs, interface_cas: Some(interface_cas), local: local,
         cache_root: cache_root, comptime_frame: comptime_frame,
-        state_key: "", key: "", inputs: inputs,
+        state_key: "", key: "", inputs: inputs, source_digests: HashMap[String, String].new(),
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
         imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
         import_graph: HashMap[String, Vec[String]].new(),
@@ -450,6 +450,8 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     if exact_sources { cache_options = cache_options + "\nexact_sources=1" }
     session.state_key = cacheable_environment_fingerprint("frontend", [compiler, cache_options, dependencies])
     session.key = hfc_entry_key(session.state_key, inputs.files)
+    for file in inputs.files { let _ = session.source_digests.insert(file.id, file.digest) }
+    for file in inputs.dependencies { let _ = session.source_digests.insert(file.id, file.digest) }
 
     if !restore_build {
         success = true
@@ -584,7 +586,7 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
         return HfcCheckResult { report: check().0 }
     }
     defer host_frontend_end(frontend)
-    let mut session = hfc_session(frontend) ?? { return HfcCheckResult { report: check().0 } }
+    let session = hfc_session(frontend) ?? { return HfcCheckResult { report: check().0 } }
     let root = host_path_dirname(host_root_path(path))
     let fs = session.fs
     let slot = hfc_blob("checks", session.key, ".ref")
@@ -609,11 +611,6 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
         hfc_debug("invalid frontend check snapshot; rechecking")
     }
     build_cas_trace("frontend", session.cache_root, 0, 1, session.key, "check snapshot absent or invalid")
-    let digests = HashMap[String, String].new()
-    for file in session.inputs.files { let _ = digests.insert(file.id, file.digest) }
-    for file in session.inputs.dependencies { let _ = digests.insert(file.id, file.digest) }
-    session.check_digests = Some(digests)
-    hfc_set_session(frontend, session)
     let (report, checked) = check()
     if checked {
         if let Some(current) = hfc_session(frontend) {
@@ -670,23 +667,26 @@ fn hfc_check_source_matches(digests: HashMap[String, String], id: String, path: 
     return host_content_sha256(source) == expected
 }
 
-// Verify the bytes before metadata expansion or source projection during a check miss.
+fn hfc_reject_source(frontend: Option[HfcScope], mut session: HfcSession, reason: String) {
+    session.cacheable = false
+    hfc_set_session(frontend, session)
+    if let Some(capture) = session.inputs.capture { hno_abort(capture, reason) }
+    hfc_debug(reason + "; disabling cache storage")
+}
+
+// Validate loader bytes before expansion. Patch projections come from the
+// base entry's verified metadata and are not the original source text.
 pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path: String,
-                                source: String, bmeta: HpbBmetaRead) {
-    let Some(mut session) = hfc_session(frontend) else { return }
+                                source: String, bmeta: HpbBmetaRead, projected: bool) {
+    let Some(session) = hfc_session(frontend) else { return }
     if session.project != project || session.mode == 1 { return }
     let Some(id) = session.inputs.ids.get(path) else {
-        session.cacheable = false
-        hfc_set_session(frontend, session)
-        hfc_debug("source outside frontend fingerprint; disabling cache storage")
+        hfc_reject_source(frontend, session, "source outside frontend fingerprint " + path)
         return
     }
-    if let Some(digests) = session.check_digests {
-        if session.cacheable && !hfc_check_source_matches(digests, id, path, source, bmeta) {
-            session.cacheable = false
-            hfc_set_session(frontend, session)
-            hfc_debug("source differs from frontend fingerprint; disabling cache storage")
-        }
+    if !projected && !hfc_check_source_matches(session.source_digests, id, path, source, bmeta) {
+        hfc_reject_source(frontend, session, "source differs from frontend fingerprint " + path)
+        return
     }
     session.loaded.push(id)
 }
@@ -752,15 +752,13 @@ pub fn host_frontend_project_signatures(frontend: Option[HfcScope]) -> bool {
 }
 
 pub fn host_frontend_record_surface(frontend: Option[HfcScope], file: String, source: String, surface: String, shape: String, headers: String) {
-    let Some(mut session) = hfc_session(frontend) else { return }
+    let Some(session) = hfc_session(frontend) else { return }
     if !session.cacheable { return }
     let Some(id) = session.inputs.ids.get(file) else { return }
     if session.mode == 2 {
         let patch = session.patches.index_get(session.next_patch)
         if id == patch.file.id && host_content_sha256(source) != patch.file.digest {
-            hfc_debug("patch: source changed after fingerprinting")
-            session.cacheable = false
-            hfc_set_session(frontend, session)
+            hfc_reject_source(frontend, session, "patch: source changed after fingerprinting " + file)
             return
         }
     }
