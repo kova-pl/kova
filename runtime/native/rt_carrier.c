@@ -7,6 +7,7 @@
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
 #include "rt_sched_home.h"
+#include "rt_stack_quota.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
@@ -1080,8 +1081,7 @@ keel_stack_t* keel_exec_stack(const keel_exec_rec_t* rec) { return rec ? rec->st
 
 void keel_exec_promote(keel_exec_rec_t* rec) {
     if (!rec || !rec->on_shared_stack) return;
-    /* The running frames stay at the same virtual addresses; only ownership
-     * changes, so no copy or pointer fixup is needed. */
+    /* Transfer ownership without changing any stack address. */
     rec->on_shared_stack = false;
 }
 
@@ -1090,10 +1090,10 @@ bool keel_exec_thaw(keel_exec_rec_t* rec, keel_stack_t* stack) {
     size_t bytes = kova_thaw_stack(&rec->frozen_image, stack);
     if (!bytes) return false;
     rec->frozen = false;
+    rec->on_shared_stack = rec->stack == NULL;
     rec->stack = stack;
-    rec->on_shared_stack = true;
     keel_stack_attach(stack, &rec->machine);
-    keel_stack_pool_note_thaw(rec->pool, bytes);
+    kova_stack_note_thaw(rec->pool, bytes, !rec->on_shared_stack);
     return true;
 }
 
@@ -1118,13 +1118,9 @@ void keel_exec_run_thread(keel_exec_rec_t* rec) {
 
 void keel_exec_dispose(keel_exec_rec_t* rec) {
     if (rec->coroutine) {
-        if (rec->frozen_image.buffer) {
-            free(rec->frozen_image.buffer);
-            rec->frozen_image.buffer = NULL;
-            rec->frozen = false;
-        }
-        /* A shared fixed-VA stack stays owned by its home worker until the
-         * scheduler is destroyed. */
+        if (rec->frozen && rec->stack && !keel_exec_thaw(rec, rec->stack)) abort();
+        free(rec->frozen_image.buffer);
+        /* The home worker owns the shared stack. */
         if (!rec->on_shared_stack && rec->stack) keel_stack_release(rec->pool, rec->stack);
         rec->stack = NULL;
     }
@@ -1196,9 +1192,7 @@ void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
     }
 }
 
-/* Copy the live slice of a parked fixed-VA execution stack into the heap. The
- * caller holds the carrier gate, so no foreign waker can publish the task
- * READY while the copy is in flight. */
+/* The carrier gate keeps wakers from publishing a partially copied image. */
 static bool freeze_record(keel_exec_rec_t* rec) {
 #if KEEL_CORO_FREEZE_SUPPORTED
 #if defined(__x86_64__)
@@ -1210,9 +1204,11 @@ static bool freeze_record(keel_exec_rec_t* rec) {
     size_t used = kova_freeze_stack(&rec->frozen_image, rec->stack, &rec->machine, redzone);
     if (!used) return false;
     rec->frozen = true;
-    rec->stack = NULL;
+    /* Release private pages but reserve the exact addresses for stack aliases. */
+    if (rec->on_shared_stack) rec->stack = NULL;
+    else kova_stack_os_reclaim(rec->stack);
     rec->on_shared_stack = false;
-    keel_stack_pool_note_freeze(rec->pool, used);
+    kova_stack_note_freeze(rec->pool, used, rec->stack != NULL);
     return true;
 #else
     (void)rec;
@@ -1231,6 +1227,7 @@ void keel_carrier_warn_stall(uint64_t started_ns) {
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     keel_os_mutex_lock(&rec->gate);
     if (rec->phase != KEEL_CARRIER_READY) abort();
+    if (rec->frozen && !keel_exec_thaw(rec, rec->stack)) abort();
     rec->phase = KEEL_CARRIER_RUNNING;
     rec->scheduler = scheduler;
     keel_os_mutex_unlock(&rec->gate);
@@ -1270,38 +1267,23 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     }
 
     keel_os_mutex_lock(&rec->gate);
-    bool ready = true;
-    if (rec->phase == KEEL_CARRIER_PARKING && !rec->pending_wake) {
-        if (!rec->deadline_ns || keel_monotonic_now_ns() < rec->deadline_ns) {
-            if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0) {
-                (void)freeze_record(rec);
-            } else if (rec->stack && !rec->on_shared_stack && rec->pool &&
-                       rec->pool->reclaim_watermark != KEEL_STACK_RECLAIM_DISABLED) {
-                void* sp = keel_stack_sp(&rec->machine);
-                size_t pages = keel_stack_reclaim_below_sp(rec->stack, sp);
-                if (pages) keel_stack_pool_note_reclaim(rec->pool, pages);
-            }
-            rec->phase = KEEL_CARRIER_PARKED;
-            if (rec->scheduler_ops->parked) rec->scheduler_ops->parked(rec->owner);
-            ready = false;
-            if (rec->deadline_ns) {
-                rec->scheduler_ops->deadline_add(rec->owner, rec->episode, rec->deadline_ns);
-            }
-        }
+    bool park = rec->phase == KEEL_CARRIER_PARKING && !rec->pending_wake &&
+                (!rec->deadline_ns || keel_monotonic_now_ns() < rec->deadline_ns);
+    /* Freeze before publishing either a park or a yield to a waker. */
+    if (rec->freeze_eligible && rec->freeze_pin_depth == 0) {
+        (void)freeze_record(rec);
+    } else if (park && rec->stack && !rec->on_shared_stack && rec->pool &&
+               rec->pool->reclaim_watermark != KEEL_STACK_RECLAIM_DISABLED) {
+        size_t pages = keel_stack_reclaim_below_sp(rec->stack, keel_stack_sp(&rec->machine));
+        if (pages) keel_stack_pool_note_reclaim(rec->pool, pages);
     }
-    if (ready) {
-        /* A freeze-eligible task may return RUNNING (yield), with a concurrent
-         * pending wake, or after its deadline expired. It must not remain on
-         * the shared fixed-VA stack while another task can be dispatched over
-         * it. Freeze inline before publishing READY; if the copy is impossible
-         * the scheduler promotes it off *shared instead. */
-        if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0) {
-            (void)freeze_record(rec);
-        }
-        rec->phase = KEEL_CARRIER_READY;
+    rec->phase = park ? KEEL_CARRIER_PARKED : KEEL_CARRIER_READY;
+    if (park) {
+        if (rec->scheduler_ops->parked) rec->scheduler_ops->parked(rec->owner);
+        if (rec->deadline_ns) rec->scheduler_ops->deadline_add(rec->owner, rec->episode, rec->deadline_ns);
     }
     keel_os_mutex_unlock(&rec->gate);
-    if (ready) rec->scheduler_ops->ready(rec->owner, rec);
+    if (!park) rec->scheduler_ops->ready(rec->owner, rec);
     return false;
 }
 

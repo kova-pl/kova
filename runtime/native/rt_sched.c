@@ -1127,13 +1127,11 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     kova_home_stack_t* home_stack = worker ? &worker->home_stack : &sched->local_home_stack;
     ready_queue_t* frozen_ready = worker ? &worker->frozen_ready : &sched->local_frozen;
     ready_queue_t* waiting = worker ? &worker->waiting : &sched->local_waiting;
-    /* Freeze eligibility is fixed at spawn, even if the scheduler flag changes. */
-    const bool freezable = keel_exec_freezable(rec);
-    if (freezable) {
-        /* A new peer can pin before its first wait. Reserve the shared VA for
-         * runnable siblings, but keep sharing while all siblings are parked. */
-        bool isolate = home_stack->frozen_count && !keel_exec_home(rec) &&
-                       atomic_load_explicit(&frozen_ready->has_tasks, memory_order_relaxed);
+    /* A private lease stays with its task across freeze/thaw. Only first
+     * dispatch and shared-stack thaw need the worker's home state. */
+    if (keel_exec_freezable(rec) && !keel_exec_stack(rec)) {
+        /* A parked sibling can wake after the new peer has already pinned. */
+        bool isolate = home_stack->frozen_count && !keel_exec_home(rec);
         kova_home_stack_t private_stack = {0};
         int32_t result = kova_home_stack_prepare(isolate ? &private_stack : home_stack, rec, &sched->stacks,
                                                  worker ? (void*)worker : (void*)sched, worker != NULL);
@@ -1144,7 +1142,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         }
         if (isolate) keel_exec_promote(rec);
     }
-    const bool was_on_shared = freezable && keel_exec_on_shared_stack(rec);
+    const bool was_on_shared = keel_exec_on_shared_stack(rec);
     keel_sim_chaos_t* chaos = sched->chaos;
     task->ops = 128;
     if (chaos) {
@@ -1203,8 +1201,8 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         if (released) home_stack->busy = NULL;
         keel_exec_recycle(rec, worker ? &worker->fibers : &sched->local_fibers);
         ready_task_retire(task, true);
-    } else {
-        released = freezable && kova_home_stack_return(home_stack, rec, &sched->stacks, was_on_shared);
+    } else if (was_on_shared) {
+        released = kova_home_stack_return(home_stack, rec, &sched->stacks, true);
     }
     while (released && (task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
 }

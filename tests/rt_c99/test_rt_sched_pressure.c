@@ -258,6 +258,61 @@ static void test_budget_select_drain(enum receiver_state receiver, bool cancel_f
 }
 
 typedef struct {
+    keel_completion_t wake, done;
+    keel_stack_t* sibling_stack;
+    bool pinned;
+} parked_pair_t;
+
+static void parked_sibling(void* arg) {
+    parked_pair_t* pair = arg;
+    pair->sibling_stack = keel_exec_stack(keel_task_current_exec());
+    CHECK(keel_completion_wait(&pair->wake, NULL, 0) == KEEL_WAIT_OK);
+    CHECK(pair->pinned && keel_exec_stack(keel_task_current_exec()) == pair->sibling_stack);
+    keel_completion_signal(&pair->done);
+}
+
+static void pin_before_wake(void* arg) {
+    parked_pair_t* pair = arg;
+    CHECK(pair->sibling_stack);
+    keel_coro_pin_freeze();
+    pair->pinned = true;
+    keel_completion_signal(&pair->wake);
+    CHECK(keel_completion_wait(&pair->done, NULL, 0) == KEEL_WAIT_OK);
+    CHECK(keel_exec_stack(keel_task_current_exec()) != pair->sibling_stack);
+    pair->pinned = false;
+    keel_coro_unpin_freeze();
+}
+
+static void test_parked_sibling_pin(bool local) {
+    if (!KEEL_CORO_FREEZE_SUPPORTED) return;
+    parked_pair_t pair = {0};
+    keel_completion_init(&pair.wake);
+    keel_completion_init(&pair.done);
+    uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    keel_stack_stats_t stacks;
+    if (local) {
+        keel_local_sched_t* sched = keel_local_sched_create(2);
+        CHECK(sched);
+        keel_local_sched_set_freeze(sched, true);
+        CHECK(keel_local_sched_spawn(sched, parked_sibling, &pair) == KEEL_SPAWN_OK);
+        CHECK(keel_local_sched_spawn(sched, pin_before_wake, &pair) == KEEL_SPAWN_OK);
+        CHECK(keel_local_sched_wait_idle(sched, deadline));
+        stacks = keel_local_sched_stack_stats(sched);
+        keel_local_sched_destroy(sched);
+    } else {
+        keel_ws_sched_t* sched = keel_ws_sched_create(1, 2);
+        CHECK(sched);
+        keel_ws_sched_set_freeze(sched, true);
+        CHECK(keel_ws_sched_spawn(sched, parked_sibling, &pair) == KEEL_SPAWN_OK);
+        CHECK(keel_ws_sched_spawn(sched, pin_before_wake, &pair) == KEEL_SPAWN_OK);
+        CHECK(keel_ws_sched_wait_idle(sched, deadline));
+        stacks = keel_ws_sched_stack_stats(sched);
+        keel_ws_sched_destroy(sched);
+    }
+    CHECK(stacks.freeze_count == 1 && stacks.thaw_count == 1 && !stacks.frozen_live);
+}
+
+typedef struct {
     keel_completion_t start;
     keel_mpmc_chan_t* empty;
     unsigned yields, resumed;
@@ -288,7 +343,7 @@ static void test_frozen_fifo(bool local) {
     if (!KEEL_CORO_FREEZE_SUPPORTED) return;
     yield_pair_t pair = {.empty = keel_mpmc_chan_create(1)};
     CHECK(pair.empty);
-    /* Park the yielder first so both peers resume on the shared stack. */
+    /* Park the yielder first so both peers resume through the home queue. */
     keel_completion_init(&pair.start);
     if (local) {
         keel_local_sched_t* sched = keel_local_sched_create(2);
@@ -436,6 +491,8 @@ static void test_local_permit_drain(void) {
 }
 
 int main(void) {
+    test_parked_sibling_pin(true);
+    test_parked_sibling_pin(false);
     test_local_cleanup_priority();
     test_frozen_fifo(true);
     test_frozen_fifo(false);
