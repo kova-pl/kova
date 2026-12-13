@@ -14,7 +14,7 @@ SCRIPT = Path(__file__).resolve().parents[2] / "cmake" / "prepare_stage0_std.py"
 def test_stages_legacy_atomic_source_layout(tmp_path):
     root = SCRIPT.parents[1]
     staged = tmp_path / "stage0-sources"
-    subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova"], check=True)
+    subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova", "--portable-seed"], check=True)
 
     assert (staged / "std/compress/lz4.kova").is_file()
     assert not (staged / "std/compress/zstd.kova").exists()

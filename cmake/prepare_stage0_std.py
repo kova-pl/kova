@@ -91,6 +91,8 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
+    parser.add_argument("--portable-seed", action="store_true",
+                        help="apply compatibility transformations for the portable seed")
     args = parser.parse_args()
     mem = Path("mem") / args.mem_source
     if args.destination.exists():
@@ -104,83 +106,89 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            stage_std_source(path, destination)
-    # The compiler still relies on shared, handle-backed Vec/Bytes and map
-    # values. The seed cannot instantiate their affine replacements. Pin only
-    # the affected Tier-0 sources, including pre-scoped locks and task wrappers.
-    # Rebuild with git archive --format=zip using the archive comment (commit)
-    # and its .kova member names. No Git history is required at build time.
-    with zipfile.ZipFile(args.source / "cmake/stage0_std.zip") as archive:
-        for entry in archive.namelist():
-            if not entry.endswith(".kova"):
-                continue
-            path = Path(archive.extract(entry, args.destination))
-            stage_std_source(path, path)
-    compatible = re.sub(
-        r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
-        "",
-        (args.destination / "std" / mem).read_text(encoding="utf-8"),
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    # The endian value types use layout witness derives introduced after the seed.
-    compatible = compatible.replace("import endian\n", "")
-    compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
-    (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
+            if args.portable_seed:
+                stage_std_source(path, destination)
+            else:
+                shutil.copy2(path, destination)
+    if args.portable_seed:
+        # The compiler still relies on shared, handle-backed Vec/Bytes and map
+        # values. The seed cannot instantiate their affine replacements. Pin only
+        # the affected Tier-0 sources, including pre-scoped locks and task wrappers.
+        # Rebuild with git archive --format=zip using the archive comment (commit)
+        # and its .kova member names. No Git history is required at build time.
+        with zipfile.ZipFile(args.source / "cmake/stage0_std.zip") as archive:
+            for entry in archive.namelist():
+                if not entry.endswith(".kova"):
+                    continue
+                path = Path(archive.extract(entry, args.destination))
+                stage_std_source(path, path)
+        compatible = re.sub(
+            r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
+            "",
+            (args.destination / "std" / mem).read_text(encoding="utf-8"),
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        # The endian value types use layout witness derives introduced after the seed.
+        compatible = compatible.replace("import endian\n", "")
+        compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
+        (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
     shutil.copytree(args.source / "core", args.destination / "core")
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
-    atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
-    (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
-    (staged_rt / "atomic.kova").write_text(
-        atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
-    )
+    if args.portable_seed:
+        atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
+        (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
+        (staged_rt / "atomic.kova").write_text(
+            atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
+        )
     link_source(staged_rt, args.destination / "rt")
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
-    for path in compiler.rglob("*.kova"):
-        source = path.read_text(encoding="utf-8")
-        compatible = seed_compiler_source(path.name, source)
-        if compatible != source:
-            path.write_text(compatible, encoding="utf-8")
-    # Stage-0 has single-callback effect contracts and predates I/O effect
-    # checking. Stage-1 checks the complete contracts in the original sources.
-    for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):
-        path = compiler / "dev_cache" / name
-        source = path.read_text(encoding="utf-8")
-        path.write_text(re.sub(r"^@effects_of\([^\n]*, [^\n]*\)\n", "", source, flags=re.MULTILINE),
-                        encoding="utf-8")
-    # The portable seed still assigns the arena provenance to the whole
-    # `with` expression after evacuate. Compute this digest in the caller's
-    # arena for Stage-0. Stage-1 retains the scratch arena of the original.
-    digest = compiler / "bmeta_emit.kova"
-    source = digest.read_text(encoding="utf-8")
-    digest.write_text(source.replace(
-        "    let scratch = ArenaMgr.create(9223372036854775807)\n"
-        "    defer scratch.destroy()\n"
-        "    return with (mem: scratch) {\n"
-        "        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))\n"
-        "    }",
-        "    return bmeta_shared_body_digest_impl(st, index, root)",
-    ), encoding="utf-8")
-    # As with the digest above, Stage-0 misattributes the evacuated result.
-    # Parse into the declaration arena when building with the portable seed.
-    contracts = compiler / "hir_contracts.kova"
-    source = contracts.read_text(encoding="utf-8")
-    original = (
-        "    let checked = with (mem: fn_hir_arena) {\n"
-        "        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)\n"
-        "        fn_hir_arena.evacuate(value)\n"
-        "    }"
-    )
-    if source.count(original) != 1:
-        raise ValueError("expected one hir contract arena expression")
-    contracts.write_text(source.replace(
-        original,
-        "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
-    ), encoding="utf-8")
+    if args.portable_seed:
+        for path in compiler.rglob("*.kova"):
+            source = path.read_text(encoding="utf-8")
+            compatible = seed_compiler_source(path.name, source)
+            if compatible != source:
+                path.write_text(compatible, encoding="utf-8")
+        # Stage-0 has single-callback effect contracts and predates I/O effect
+        # checking. Stage-1 checks the complete contracts in the original sources.
+        for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):
+            path = compiler / "dev_cache" / name
+            source = path.read_text(encoding="utf-8")
+            path.write_text(re.sub(r"^@effects_of\([^\n]*, [^\n]*\)\n", "", source, flags=re.MULTILINE),
+                            encoding="utf-8")
+        # The portable seed still assigns the arena provenance to the whole
+        # `with` expression after evacuate. Compute this digest in the caller's
+        # arena for Stage-0. Stage-1 retains the scratch arena of the original.
+        digest = compiler / "bmeta_emit.kova"
+        source = digest.read_text(encoding="utf-8")
+        digest.write_text(source.replace(
+            "    let scratch = ArenaMgr.create(9223372036854775807)\n"
+            "    defer scratch.destroy()\n"
+            "    return with (mem: scratch) {\n"
+            "        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))\n"
+            "    }",
+            "    return bmeta_shared_body_digest_impl(st, index, root)",
+        ), encoding="utf-8")
+        # As with the digest above, Stage-0 misattributes the evacuated result.
+        # Parse into the declaration arena when building with the portable seed.
+        contracts = compiler / "hir_contracts.kova"
+        source = contracts.read_text(encoding="utf-8")
+        original = (
+            "    let checked = with (mem: fn_hir_arena) {\n"
+            "        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)\n"
+            "        fn_hir_arena.evacuate(value)\n"
+            "    }"
+        )
+        if source.count(original) != 1:
+            raise ValueError("expected one hir contract arena expression")
+        contracts.write_text(source.replace(
+            original,
+            "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
+        ), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 
 
