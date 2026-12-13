@@ -127,7 +127,7 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     records, _ = ndjson(kova.run("check", "--format=agent", guard_source, status=1))
     assert any(r.get("callee") == "async_rpc_fetch" for r in records), records
 
-    # Multi-target check supplies a placeholder hint in the original record.
+    # Expanded records must preserve the multi-target hint exactly once.
     clean = kova.source("clean_hint.kova", "fn clean() {}")
     expanded, _ = ndjson(kova.run(
         "check", "--format=agent", "--diagnostic-page=1",

@@ -4,10 +4,12 @@ import json
 import os
 from unittest.mock import patch
 from bundled_sdk import stage_sdk
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
 from test_diag_agent_format import CONFORMANCE, Compiler, ndjson
 
 
@@ -42,9 +44,54 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
         matching = [d for d in records if d["code"] == code]
         assert matching and all(term in matching[0]["hint"] for term in terms), records
         legacy = kova.diagnostics(source)
-        assert any(d["code"] == code and "hint" not in d for d in legacy), legacy
+        diagnostic = next(d for d in legacy if d["code"] == code)
+        if code == "E0920":
+            assert "hint" not in diagnostic, diagnostic
+        else:
+            assert diagnostic["hint"] == matching[0]["hint"], diagnostic
         assert all(d["code"] != "E0980" for d in legacy), legacy
     assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712"]
+
+
+def test_reason_scoped_channels(kova):
+    source = kova.source("scope.kova", """
+fn escape() -> []i64 {
+    let items: [2]i64 = [10, 20]
+    return items[..]
+}
+fn invalidate() -> u8 {
+    let mut s = "abc"
+    let bytes = s.as_bytes()
+    s = "x"
+    return bytes[0]
+}
+""")
+    full = kova.diagnostics(source)
+    assert [d["reason"] for d in full] == ["borrow_return", "owner_mutation"], full
+    hint = full[0]["hint"]
+    assert "ValidatedFrame" in hint and "hint" not in full[1], full
+    for args in ((), ("--diagnostic-page=1",)):
+        records, _ = ndjson(kova.run("check", "--format=agent", *args, source, status=1))
+        assert [(r["reason"], r.get("hint")) for r in records] == [
+            ("borrow_return", hint), ("owner_mutation", None)], records
+
+    human = kova.run("check", source, status=1)
+    lines = (human.stdout + human.stderr).decode().splitlines()
+    errors = [line for line in lines if "[E0712]" in line]
+    assert len(errors) == 2 and hint in errors[0] and "hint:" not in errors[1], lines
+
+    path = kova.directory / source
+    session = (lsp_frame("initialize", request_id=1, params={})
+               + lsp_frame("initialized", params={})
+               + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                   "uri": path.as_uri(), "version": 1, "languageId": "kova", "text": path.read_text()}})
+               + lsp_frame("shutdown", request_id=2) + lsp_frame("exit"))
+    result = subprocess.run([kova.executable, "lsp"], cwd=kova.directory, input=session,
+                            capture_output=True, timeout=90, check=True)
+    messages = [d["message"] for reply in lsp_responses(result.stdout)
+                if reply.get("method") == "textDocument/publishDiagnostics"
+                for d in reply["params"]["diagnostics"] if d["code"] == "E0712"]
+    assert len(messages) == 2 and hint in messages[0] and "hint:" not in messages[1], messages
 
 
 def test_rule_cards(kova):
@@ -212,6 +259,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
         test_d3_repairs(compiler)
+        test_reason_scoped_channels(compiler)
         test_aggregate_parameter_returns(compiler)
         test_slice_input_union(compiler)
         test_string_bytes_place(compiler)
