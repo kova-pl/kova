@@ -542,6 +542,55 @@ fn assertion_test() { builtin.assert(true) }
         """)
         self.findings(self.lint(path), "W1201", "unmanaged", "slices")
 
+    def test_strict_ai_loop_advice_and_lexical_arena_scope(self):
+        path = self.source("""
+            import std.mem.{ArenaMgr}
+            import std.collections.{Vec}
+            struct Node { id: i64 }
+
+            @io
+            pub fn mixed() -> i64 {
+                let mut total = 0
+                let arena = ArenaMgr.create(4096)
+                defer arena.destroy()
+                for i in 0..2 { let before = new Node { id: i }; total += before.id }
+                with (mem: arena) {
+                    for i in 0..2 { let managed = new Node { id: i }; total += managed.id }
+                }
+                for i in 0..2 { let after = new Node { id: i }; total += after.id }
+                return total
+            }
+
+            @io
+            pub fn reused() -> i64 {
+                let mut buffer = Vec[i64].with_capacity(2)
+                defer buffer.destroy()
+                let mut total = 0
+                for i in 0..2 {
+                    buffer.clear()
+                    buffer.push(i)
+                    let scratch = ArenaMgr.create(4096)
+                    defer scratch.destroy()
+                    with (mem: scratch) {
+                        let item = new Node { id: buffer.index_get(0) }
+                        total += item.id
+                    }
+                }
+                return total
+            }
+        """)
+        report = json.loads(self.invoke(path, "--strict-ai", "--preset=agent", status=1))
+        self.assertEqual(report["errors"], [])
+        warnings = self.findings(report, "W1201", "mixed", "mixed")
+        self.assertEqual([w["line"] for w in warnings], [10, 14])
+        for warning in warnings:
+            for field in ("message", "ai_hint", "suggested_annotation"):
+                self.assertIn(".clear()", warning[field])
+                self.assertNotIn("with (mem:", warning[field])
+        accumulated, = self.findings(report, "W1211", "mixed")
+        self.assertEqual(accumulated["line"], 12)
+        self.assertTrue(accumulated["denied"])
+
     def test_large_copy_uses_exact_layout_and_honors_explicit_budget(self):
         # The copy budget annotation is available in bundled sources.
         sdk = self.work / "sdk"
