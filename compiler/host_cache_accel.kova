@@ -196,7 +196,14 @@ extern "C" fn GetFileInformationByHandleEx(handle: i64, kind: i32, info: i64, si
 
 @cfg(target_os: "windows")
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    if path == "" || path.len() >= 32767 { return Err("cannot stamp input " + path) }
+    let file = try hca_open_windows_file(path, 0x80, 7) // FILE_READ_ATTRIBUTES, share read/write/delete
+    defer { let _closed = unsafe { CloseHandle(file) } }
+    return hca_windows_handle_stamp(file, path)
+}
+
+@cfg(target_os: "windows")
+fn hca_open_windows_file(path: String, access: u32, share: u32) -> Result[i64, String] {
+    if path == "" || path.len() > 32767 * 3 { return Err("cannot stamp input " + path) }
     // UTF-16 uses at most one code unit per byte of UTF-8, plus the terminator.
     let capacity = path.len() + 1
     let wide = Bytes.with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
@@ -205,11 +212,13 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
     if unsafe { MultiByteToWideChar(65001, 8, path, -1, name, builtin.lossy_to[i32](capacity)) } == 0 {
         return Err("cannot decode input path " + path)
     }
-    // FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING.
-    let file = unsafe { CreateFileW(name, 0x80, 7, 0, 3, 0, 0) }
+    let file = unsafe { CreateFileW(name, access, share, 0, 3, 0, 0) } // OPEN_EXISTING
     if file == -1 { return Err("cannot open input metadata " + path) }
-    defer { let _closed = unsafe { CloseHandle(file) } }
+    return Ok(file)
+}
 
+@cfg(target_os: "windows")
+fn hca_windows_handle_stamp(file: i64, path: String) -> Result[InputFileStamp, String] {
     let info = Bytes.with_capacity(40) catch { return Err("cannot allocate input metadata") }
     defer info.destroy()
     let address = builtin.lossy_to[i64](builtin.addr(info.as_mut_ptr()))

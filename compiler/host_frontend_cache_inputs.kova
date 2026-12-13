@@ -219,7 +219,15 @@ fn hfc_compiler_path() -> Result[String, String] {
 
 @cfg(target_os: "windows")
 fn hfc_compiler_path() -> Result[String, String] {
-    return Err("running compiler image identity is unavailable")
+    // The host converts GetModuleFileNameW to UTF-8 and normalizes separators.
+    // Restore extended drive/UNC spelling before opening long paths.
+    let path = unsafe { keel_rt_host_executable() }
+    if path == "" { return Err("cannot resolve compiler executable") }
+    let native = replace_all(path, "/", "\\")
+    if starts_with(path, "//") {
+        return Ok("\\\\?\\UNC\\" + build_str_slice(native, 2, native.len()))
+    }
+    return Ok("\\\\?\\" + native)
 }
 
 extern "C" fn openat(directory: i32, path: String, flags: i32) -> i32
@@ -237,7 +245,19 @@ fn hfc_compiler_open(path: String) -> i32 {
 }
 
 @cfg(target_os: "windows")
-fn hfc_compiler_open(path: String) -> i32 { return -1 }
+extern "C" fn _open_osfhandle(handle: i64, flags: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn _get_osfhandle(fd: i32) -> i64
+
+@cfg(target_os: "windows")
+fn hfc_compiler_open(path: String) -> i32 {
+    // GENERIC_READ, FILE_SHARE_READ. Hold the file against writes and deletion
+    // through both the memo lookup and hashing. The CRT owns it on success.
+    let file = hca_open_windows_file(path, 0x80000000, 1) catch { return -1 }
+    let fd = unsafe { _open_osfhandle(file, 0x8000) } // _O_RDONLY | _O_BINARY
+    if fd < 0 { let _closed = unsafe { CloseHandle(file) } }
+    return fd
+}
 
 @cfg(target_os: "linux")
 extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
@@ -340,12 +360,19 @@ fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] { 
 
 @cfg(target_os: "windows")
 fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
-    return Err("running compiler image identity is unavailable")
+    let path = try hfc_compiler_path()
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("compiler path refers to a different image")
+    }
+    return Ok(void)
 }
 
 @cfg(target_os: "windows")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    return Err("compiler handle metadata is unavailable")
+    let file = unsafe { _get_osfhandle(fd) }
+    let stamp = try hca_windows_handle_stamp(file, path)
+    if stamp.size <= 0 { return Err("empty compiler executable") }
+    return Ok(stamp)
 }
 
 @cfg(target_os: "linux")
@@ -355,7 +382,17 @@ extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 
 @cfg(target_os: "windows")
-fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize { return -1 }
+extern "C" fn _lseeki64(fd: i32, offset: i64, origin: i32) -> i64
+@cfg(target_os: "windows")
+extern "C" fn _read(fd: i32, data: *mut u8, count: u32) -> i32
+
+@cfg(target_os: "windows")
+fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize {
+    // This descriptor is private to hfc_shared_compiler_digest. The read
+    // limit bounds count below the CRT's signed 32-bit maximum.
+    if unsafe { _lseeki64(fd, offset, 0) } != offset { return -1 }
+    return builtin.to[isize](unsafe { _read(fd, data, builtin.lossy_to[u32](count)) })
+}
 
 fn hfc_verify_compiler_stamp(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
     if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) {

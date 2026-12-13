@@ -1,6 +1,9 @@
 """Win64 callback ABI and running compiler identity regressions."""
 
+import hashlib
+import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,7 +11,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova"))).resolve()
 
 
 class Win64CallbackTests(unittest.TestCase):
@@ -43,6 +46,66 @@ fn main() -> void {
 """)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("foreign record lacks repr(c): struct:Bad", result.stderr)
+
+
+@unittest.skipUnless(os.name == "nt", "requires the Windows image provider")
+class WindowsIdentityTests(unittest.TestCase):
+    def test_relocated_image_reuse_and_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            compiler = root / "编译器 path" / "kova.exe"
+            compiler.parent.mkdir()
+            shutil.copy2(KOVA, compiler)
+            # Change only a trailing PE overlay, keeping file size and mtime fixed.
+            with compiler.open("ab") as image:
+                image.write(b"A")
+            env = dict(
+                os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
+                KOVA_STD_DIR=str(ROOT / "std"), KEEL_CACHE_ACCEL="1",
+                KOVA_CACHE_TRACE="1", KEEL_CGU_CACHE="1", KEEL_NO_CACHE="0", KEEL_NOOP_FASTPATH="0",
+                PATH=str(KOVA.parent) + os.pathsep + os.environ["PATH"],
+            )
+            response = KOVA.with_name("keel_backend_libs.rsp")
+            if response.exists():
+                env["KEEL_BACKEND_RSP"] = str(response)
+
+            def build(name, command, hit=False):
+                cwd = root / name
+                cwd.mkdir()
+                (cwd / "hello.kova").write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
+                result = subprocess.run(
+                    [command, "build", "hello.kova", "-O0", "-o", "hello.exe",
+                     f"--global-cache-dir={cache}"],
+                    cwd=cwd, executable=compiler, env=env, capture_output=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                prefix = b"[cache-trace] "
+                traces = [json.loads(line[len(prefix):]) for line in result.stderr.splitlines()
+                          if line.startswith(prefix)]
+                self.assertEqual([t["hits"] for t in traces if t["layer"] == "compiler-digest"],
+                                 [int(hit)], result.stderr)
+                return {p: p.stat().st_mtime_ns for p in cache.glob("compiler-digests/*/*.ref")}
+
+            def digest():
+                with compiler.open("rb") as image:
+                    return hashlib.file_digest(image, "sha256").hexdigest()
+
+            first = build("first", str(compiler))
+            self.assertEqual(len(first), 1)
+            self.assertEqual(next(iter(first)).read_text("ascii"), digest())
+            self.assertEqual(build("second", "alternate-name.exe", hit=True), first)
+
+            replacement = compiler.with_suffix(".new")
+            shutil.copy2(compiler, replacement)
+            with replacement.open("r+b") as image:
+                image.seek(-1, os.SEEK_END)
+                image.write(b"B")
+            shutil.copystat(compiler, replacement)
+            replacement.replace(compiler)
+            changed = build("third", str(compiler))
+            new, = changed.keys() - first.keys()
+            self.assertEqual(new.read_text("ascii"), digest())
 
 
 if __name__ == "__main__":
