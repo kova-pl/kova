@@ -2,15 +2,17 @@
 
 package std.http.hpack
 
+import huffman
+import integer
+import types
+
 import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
-fn representation_append(output: Bytes, part: Bytes) -> Result[void, HpackErr] {
-    output.append_bytes(part) catch {
-        part.destroy()
-        return Err(HpackErr.BufferError)
-    }
+fn representation_append(mut output: Bytes, move part: Bytes) -> Result[void, HpackErr] {
+    let result = output.append_bytes(part.as_slice())
     part.destroy()
+    result catch { return Err(HpackErr.BufferError) }
     return Ok(void)
 }
 
@@ -20,30 +22,30 @@ pub fn encode_string(input: String, huffman: bool) -> Result[Bytes, HpackErr] {
 
 fn encode_string_bytes(input: ByteString, huffman: bool) -> Result[Bytes, HpackErr] {
     let payload = if huffman {
-        try huffman_encode_bytes(input)
+        huffman_encode_bytes(input)?
     } else {
-        try copy_byte_range(input, 0, input.len())
+        copy_byte_range(input, 0, input.len())?
     }
     let prefix = if huffman { 128 } else { 0 }
     let length = encode_integer(payload.len(), 7, prefix) catch error {
         payload.destroy()
         return Err(error)
     }
-    let output = Bytes.with_capacity(length.len() + payload.len()) catch {
+    let mut output = Bytes.try_with_capacity(length.len() + payload.len()) catch {
         length.destroy()
         payload.destroy()
         return Err(HpackErr.BufferError)
     }
-    representation_append(output, length) catch error {
+    representation_append(mut output, move length) catch error {
         output.destroy()
         payload.destroy()
         return Err(error)
     }
-    representation_append(output, payload) catch error {
+    representation_append(mut output, move payload) catch error {
         output.destroy()
         return Err(error)
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
 pub fn encode_indexed(index: i64) -> Result[Bytes, HpackErr] {
@@ -68,12 +70,12 @@ pub fn encode_literal(field: HeaderField, name_index: i64, indexing: HeaderIndex
         HeaderIndexing.Incremental => 6,
         _ => 4,
     }
-    let output = Bytes.with_capacity(64) catch { return Err(HpackErr.BufferError) }
+    let mut output = Bytes.try_with_capacity(64) catch { return Err(HpackErr.BufferError) }
     let name_prefix = encode_integer(name_index, prefix_bits, prefix) catch error {
         output.destroy()
         return Err(error)
     }
-    representation_append(output, name_prefix) catch error {
+    representation_append(mut output, move name_prefix) catch error {
         output.destroy()
         return Err(error)
     }
@@ -82,7 +84,7 @@ pub fn encode_literal(field: HeaderField, name_index: i64, indexing: HeaderIndex
             output.destroy()
             return Err(error)
         }
-        representation_append(output, name) catch error {
+        representation_append(mut output, move name) catch error {
             output.destroy()
             return Err(error)
         }
@@ -91,11 +93,11 @@ pub fn encode_literal(field: HeaderField, name_index: i64, indexing: HeaderIndex
         output.destroy()
         return Err(error)
     }
-    representation_append(output, value) catch error {
+    representation_append(mut output, move value) catch error {
         output.destroy()
         return Err(error)
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
 pub fn encode_table_size_update(size: i64) -> Result[Bytes, HpackErr] {

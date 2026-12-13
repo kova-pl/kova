@@ -2,6 +2,10 @@
 
 package std.http.hpack
 
+import static_table
+import types
+
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
 
@@ -22,9 +26,8 @@ pub struct DynamicTable {
     limit: i64,
     size: i64,
     first: i64,
+    // Slots before first contain empty buffers until compaction.
     entries: Vec[FieldBytes],
-    // A staged table borrows its oldest surviving entries from the live table.
-    borrowed_entries: i64,
 }
 
 impl DynamicTable {
@@ -35,8 +38,7 @@ impl DynamicTable {
             limit: max_size,
             size: 0,
             first: 0,
-            entries: Vec[FieldBytes].create(),
-            borrowed_entries: 0,
+            entries: Vec[FieldBytes].new(),
         }
     }
 
@@ -47,14 +49,14 @@ impl DynamicTable {
     pub fn is_empty(self) -> bool { return self.len() == 0 }
 
     fn evict_oldest(mut self) -> void {
-        let oldest = self.entries[self.first]
-        self.size -= header_field_size(oldest.view())
-        self.first += 1
-        if self.borrowed_entries > 0 {
-            self.borrowed_entries -= 1
-        } else {
-            oldest.destroy()
+        let empty = FieldBytes { name: Bytes.new(), value: Bytes.new() }
+        let Ok(move oldest) = self.entries.replace(self.first, move empty) else {
+            assert_msg(false, "missing oldest HPACK entry")
+            return
         }
+        self.size -= oldest.size()
+        oldest.destroy()
+        self.first += 1
     }
 
     fn trim(mut self) -> void {
@@ -67,20 +69,28 @@ impl DynamicTable {
         let live = self.len()
         let mut index = 0
         while index < live {
-            self.entries.set(index, self.entries[self.first + index])
+            self.entries.swap(index, self.first + index)
             index += 1
         }
         while self.entries.len() > live {
-            self.entries.pop()
+            let Some(move empty) = self.entries.pop() else { break }
+            empty.destroy()
         }
         self.first = 0
     }
 
     fn stage(self) -> Result[DynamicTable, HpackErr] {
-        let mut entries = Vec[FieldBytes].try_with_capacity(self.len()) catch { return Err(HpackErr.BufferError) }
+        // Staged evictions must never release the live table's buffers.
+        let mut entries = Vec[FieldBytes].try_with_capacity(self.len()) catch {
+            return Err(HpackErr.BufferError)
+        }
+        let fields = self.entries.as_slice()
         for index in self.first..self.entries.len() {
-            let Some(field) = self.entries.get(index) else { return Err(HpackErr.BufferError) }
-            entries.push(try FieldBytes.copy(field[0].view()))
+            let entry = FieldBytes.copy_buffers(fields[index].name, fields[index].value) catch error {
+                destroy_entries(move entries)
+                return Err(error)
+            }
+            entries.push(move entry)
         }
         return Ok(DynamicTable {
             max_size: self.max_size,
@@ -88,24 +98,55 @@ impl DynamicTable {
             size: self.size,
             first: 0,
             entries: move entries,
-            borrowed_entries: 0,
         })
     }
 
-    fn commit(mut self, staged: DynamicTable) -> void {
-        // Release entries dropped by the staged block and transfer the rest with its vector.
-        while self.len() > staged.borrowed_entries {
-            self.evict_oldest()
+    fn commit(mut self, move staged: DynamicTable) -> Result[void, HpackErr] {
+        // Reserve before releasing the original entries so failure is atomic.
+        self.entries.try_reserve_total(builtin.lossy_to[usize](staged.len())) catch {
+            staged.destroy()
+            return Err(HpackErr.BufferError)
         }
-        let previous = self.entries
-        self.entries = staged.entries
-        self.first = staged.first
-        self.size = staged.size
-        previous.destroy()
+        self.clear()
+        let DynamicTable { entries: move entries, size: size, first: first, .. } = move staged
+        let mut source = move entries
+        while source.len() > first {
+            let Some(move entry) = source.pop() else { break }
+            self.entries.push(move entry)
+        }
+        source.destroy()
+        self.entries.reverse()
+        self.size = size
+        return Ok(void)
     }
 
-    // Index is the HPACK wire index: 62 is newest and 61 is static. Dynamic
-    // fields borrow entry storage until the next mutation or table destruction.
+    fn copy_name(self, index: i64, remaining: i64) -> Result[Bytes, HpackErr] {
+        if index <= 61 {
+            let Some(field) = static_field(index) else { return Err(HpackErr.InvalidIndex) }
+            if field.name.len() > remaining { return Err(HpackErr.HeaderListTooLarge) }
+            return copy_byte_range(field.name, 0, field.name.len())
+        }
+        if index - 62 >= self.len() { return Err(HpackErr.InvalidIndex) }
+        let slot = self.entries.len() - 1 - (index - 62)
+        return copy_name_buffer(self.entries.as_slice()[slot].name, remaining)
+    }
+
+    fn copy_field(self, index: i64, remaining: i64) -> Result[FieldBytes, HpackErr] {
+        if index <= 61 {
+            let Some(field) = static_field(index) else { return Err(HpackErr.InvalidIndex) }
+            if header_field_size(field) > remaining { return Err(HpackErr.HeaderListTooLarge) }
+            return FieldBytes.copy(field)
+        }
+        if index - 62 >= self.len() { return Err(HpackErr.InvalidIndex) }
+        let slot = self.entries.len() - 1 - (index - 62)
+        let fields = self.entries.as_slice()
+        if fields[slot].name.len() + fields[slot].value.len() + 32 > remaining {
+            return Err(HpackErr.HeaderListTooLarge)
+        }
+        return FieldBytes.copy_buffers(fields[slot].name, fields[slot].value)
+    }
+
+    // Index is the HPACK wire index. 62 is newest and 61 is static.
     pub fn header(self, index: i64) -> Option[HeaderField] {
         if index < 1 {
             return None
@@ -117,7 +158,13 @@ impl DynamicTable {
         if depth >= self.len() {
             return None
         }
-        return Some(self.entries[self.entries.len() - 1 - depth].view())
+        // Public snapshots remain readable after eviction.
+        let fields = self.entries.as_slice()
+        let slot = self.entries.len() - 1 - depth
+        return Some(HeaderField {
+            name: ByteString.from_bytes(fields[slot].name),
+            value: ByteString.from_bytes(fields[slot].value),
+        })
     }
 
     // Dynamic-only access; indices are 62, 63, ... with 62 newest.
@@ -133,10 +180,12 @@ impl DynamicTable {
     fn find_exact_bytes(self, name: ByteString, value: ByteString) -> Option[i64] {
         let found = static_find_exact_bytes(name, value)
         if found != None { return found }
+        let fields = self.entries.as_slice()
         let mut depth = 0
         while depth < self.len() {
-            let field = self.entries[self.entries.len() - 1 - depth].view()
-            if field_bytes_equal(field.name, name) && field_bytes_equal(field.value, value) {
+            let slot = self.entries.len() - 1 - depth
+            if buffer_equal(fields[slot].name, name) &&
+                buffer_equal(fields[slot].value, value) {
                 return Some(62 + depth)
             }
             depth += 1
@@ -151,10 +200,11 @@ impl DynamicTable {
     fn find_name_bytes(self, name: ByteString) -> Option[i64] {
         let found = static_find_name_bytes(name)
         if found != None { return found }
+        let fields = self.entries.as_slice()
         let mut depth = 0
         while depth < self.len() {
-            let field = self.entries[self.entries.len() - 1 - depth].view()
-            if field_bytes_equal(field.name, name) {
+            let slot = self.entries.len() - 1 - depth
+            if buffer_equal(fields[slot].name, name) {
                 return Some(62 + depth)
             }
             depth += 1
@@ -168,18 +218,30 @@ impl DynamicTable {
             self.clear()
             return Ok(void)
         }
-        let entry = try FieldBytes.copy(field)
+        return self.insert(FieldBytes.copy(field)?)
+    }
+
+    fn add_bytes(mut self, name: []u8, value: []u8) -> Result[void, HpackErr] {
+        if name.len() + value.len() + 32 > self.max_size {
+            self.clear()
+            return Ok(void)
+        }
+        return self.insert(FieldBytes.duplicate(name, value)?)
+    }
+
+    fn insert(mut self, move field: FieldBytes) -> Result[void, HpackErr] {
+        let entry_size = field.size()
         if self.first > 0 && self.first >= self.len() {
             self.compact()
         }
-        if !self.entries.try_reserve(self.entries.len() + 1) {
-            entry.destroy()
+        self.entries.try_reserve(1) catch {
+            field.destroy()
             return Err(HpackErr.BufferError)
         }
         while self.size > self.max_size - entry_size {
             self.evict_oldest()
         }
-        self.entries.push(entry)
+        self.entries.push(move field)
         self.size += entry_size
         return Ok(void)
     }
@@ -217,8 +279,16 @@ impl DynamicTable {
         self.first = 0
     }
 
-    pub fn destroy(mut self) -> void {
-        self.clear()
-        self.entries.destroy()
+    pub fn destroy(move self) -> void {
+        let DynamicTable { entries: move entries, .. } = move self
+        destroy_entries(move entries)
     }
+}
+
+fn destroy_entries(move entries: Vec[FieldBytes]) -> void {
+    let mut owned = move entries
+    while let Some(move field) = owned.pop() {
+        field.destroy()
+    }
+    owned.destroy()
 }
