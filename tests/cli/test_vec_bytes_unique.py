@@ -89,6 +89,20 @@ fn main() {{
 }}
 """, "E0712")
 
+    def test_unique_iteration_rejected(self):
+        for owner in ("Deque", "RingBuf"):
+            with self.subTest(owner=owner):
+                self.assert_rejected(f"""import std.collections.ring_buf.{{RingBuf}}
+import std.fmt.{{Buf}}
+fn main() {{
+    let mut v = {owner}[Buf].with_capacity(1)
+    v.push_back(Buf.with_capacity(64))
+    let duplicate = v.iter_get(0)
+    duplicate.destroy()
+    v.destroy()
+}}
+""", "E0713")
+
     def test_nested_assignment_keeps_outer_loan(self):
         for operation in ("clear()", "push(2)", "destroy()"):
             with self.subTest(operation=operation):
