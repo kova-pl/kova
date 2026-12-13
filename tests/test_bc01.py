@@ -228,9 +228,10 @@ import a
 import a_b
 fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
 """)
-        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=a_b.o", "-o", "downstream")
+        executable = self.root / ("downstream.exe" if os.name == "nt" else "downstream")
+        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=a_b.o", "-o", executable)
         result = subprocess.run(
-            [self.root / ("downstream.exe" if os.name == "nt" else "downstream")],
+            [executable],
             cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
         )
         self.assertEqual(result.stdout.strip(), "33")
@@ -258,8 +259,8 @@ fn main() {
     print_i64(value.measure() + value.offset())
 }
 """)
-        self.kova("build", "main.kova", "--link-lib=dep.o", "-o", "consumer")
         executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
+        self.kova("build", "main.kova", "--link-lib=dep.o", "-o", executable)
         result = subprocess.run([executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True)
         self.assertEqual(result.stdout.strip(), "42")
         self.source("main.kova", prelude + "impl dep.Measure for dep.Value {}\n")
@@ -390,9 +391,10 @@ pub fn checked(value: i64) -> T { return a.checked(value) }
 pub fn forward(value: b.T) -> b.T { return value }
 fn main() { print_i64(forward(b.checked(42)).value) }
 """)
-        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=b.o", "-o", "consumer")
+        executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
+        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=b.o", "-o", executable)
         result = subprocess.run(
-            [self.root / ("consumer.exe" if os.name == "nt" else "consumer")],
+            [executable],
             cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
         )
         self.assertEqual(result.stdout.strip(), "42")

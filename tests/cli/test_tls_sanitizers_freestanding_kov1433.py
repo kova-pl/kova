@@ -14,13 +14,55 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+THREAD_DRIVER = r"""
+#include <stdint.h>
+static int worker(intptr_t value);
+#ifdef _WIN32
+#include <windows.h>
+static DWORD WINAPI start(void *arg) { return worker((intptr_t)arg); }
+static int run_worker(intptr_t value) {
+    HANDLE thread = CreateThread(NULL, 0, start, (void *)value, 0, NULL);
+    if (!thread) return 1;
+    DWORD status;
+    int failed = WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0 ||
+                 !GetExitCodeThread(thread, &status) || status;
+    CloseHandle(thread);
+    return failed;
+}
+#else
+#include <pthread.h>
+static void *start(void *arg) { return (void *)(intptr_t)worker((intptr_t)arg); }
+static int run_worker(intptr_t value) {
+    pthread_t thread;
+    void *result;
+    return pthread_create(&thread, NULL, start, (void *)value) ||
+           pthread_join(thread, &result) || result;
+}
+#endif
+"""
+
+
 class Kov1433Tests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="kova-kov1433-")
         self.addCleanup(directory.cleanup)
         self.work = Path(directory.name)
         self.compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
-        self.runtime = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build")).resolve() / "libkeel_rt.a"
+        build = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build")).resolve()
+        archive = "keel_rt.lib" if os.name == "nt" else "libkeel_rt.a"
+        self.runtime = Path(os.environ.get("KOVA_TEST_RUNTIME", build / archive))
+
+    def link_tls(self, clang, source, driver):
+        obj = self.work / "tls.o"
+        executable = self.work / ("tls.exe" if os.name == "nt" else "tls")
+        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
+        flags = ["-pthread"]
+        if os.name == "nt":
+            crt = os.environ.get("KOVA_TEST_CRT", "MultiThreadedDLL")
+            mode = "dll" if crt.endswith("DLL") else "static"
+            flags = ["-fms-runtime-lib=" + mode + ("_dbg" if "Debug" in crt else "")]
+        self.run_command(clang, *flags, driver, obj, self.runtime, "-o", executable)
+        return executable
 
     def run_command(self, *args, status=0, env=None):
         # Keep complete output available for IR/JSON assertions and report
@@ -81,9 +123,7 @@ fn exercise(value: i64, next: i64) -> i64 {
     return previous
 }
 """)
-        driver = self.source(r"""
-#include <pthread.h>
-#include <stdint.h>
+        driver = self.source(THREAD_DRIVER + r"""
 extern int64_t exercise_tls(int64_t, int64_t);
 static int64_t destroyed[4];
 static int count;
@@ -91,26 +131,18 @@ void record_destructor(int64_t value) {
     if (count < 4) destroyed[count] = value;
     ++count;
 }
-static void *exercise(void *arg) {
-    int64_t value = (intptr_t)arg;
-    if (exercise_tls(value - 1, value) || exercise_tls(value, value + 1) != value - 1) return arg;
-    return NULL;
+static int worker(intptr_t value) {
+    return exercise_tls(value - 1, value) || exercise_tls(value, value + 1) != value - 1;
 }
 int main(void) {
     for (intptr_t value = 10; value <= 20; value += 10) {
-        pthread_t thread;
-        void *result;
-        if (pthread_create(&thread, NULL, exercise, (void *)value) ||
-            pthread_join(thread, &result) || result) return 1;
+        if (run_worker(value)) return 1;
     }
     return !(count == 4 && destroyed[0] == 11 && destroyed[1] == 10 &&
              destroyed[2] == 21 && destroyed[3] == 20);
 }
 """, "driver.c")
-        obj = self.work / "tls.o"
-        executable = self.work / "tls"
-        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
-        self.run_command(clang, "-pthread", driver, obj, self.runtime, "-o", executable)
+        executable = self.link_tls(clang, source, driver)
         self.run_command(executable)
 
     def test_native_tls_destructors_span_multiple_chunks(self):
@@ -135,9 +167,7 @@ fn exercise() {
 @export("exercise_late_tls")
 fn exercise_late() { cell_65 = 65 }
 """)
-        driver = self.source(r"""
-#include <pthread.h>
-#include <stdint.h>
+        driver = self.source(THREAD_DRIVER + r"""
 
 extern void exercise_tls(void);
 extern void exercise_late_tls(void);
@@ -150,16 +180,15 @@ void record_destructor(int64_t value) {
     if (value == 64 || value == 65) exercise_late_tls();
 }
 
-static void *worker(void *arg) {
-    (void)arg;
+static int worker(intptr_t value) {
+    (void)value;
     exercise_tls();
     exercise_tls();
-    return NULL;
+    return 0;
 }
 
 int main(void) {
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, worker, NULL) || pthread_join(thread, NULL)) return 1;
+    if (run_worker(0)) return 1;
     if (count != 65 || destroyed[0] != 64 || destroyed[1] != 65) return 2;
     for (unsigned i = 2; i < 65; ++i) {
         if (destroyed[i] != 65 - i) return 3;
@@ -167,10 +196,7 @@ int main(void) {
     return 0;
 }
 """, "driver.c")
-        obj = self.work / "tls.o"
-        executable = self.work / "tls"
-        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
-        self.run_command(clang, "-pthread", driver, obj, self.runtime, "-o", executable)
+        executable = self.link_tls(clang, source, driver)
         self.run_command(executable)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX thread exit and signal status")
@@ -283,13 +309,20 @@ fn exercise() {
 #include <stdint.h>
 #include <stdio.h>
 extern void exercise_tls(void);
+#ifdef _WIN32
+#include <windows.h>
+// Process detach runs after CRT stream teardown. Write to the inherited handle.
+void record_destructor(int64_t value) {
+    DWORD written;
+    const char *line = value == 10 ? "10\n" : value == 20 ? "20\n" : "??\n";
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, 3, &written, NULL);
+}
+#else
 void record_destructor(int64_t value) { printf("%lld\n", (long long)value); }
+#endif
 int main(void) { exercise_tls(); return 0; }
 """, "driver.c")
-        obj = self.work / "tls.o"
-        executable = self.work / "tls"
-        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
-        self.run_command(clang, "-pthread", driver, obj, self.runtime, "-o", executable)
+        executable = self.link_tls(clang, source, driver)
         stdout, _ = self.run_command(executable)
         self.assertEqual(stdout, "20\n10\n")
 
@@ -485,6 +518,20 @@ int main(void) {
 }
 """, "ThreadSanitizer: data race")
 
+    def stage_asan_runtime(self, clang, target):
+        # MSVC links an import library. The loader needs its matching DLL
+        # beside the fault executable, even when clang itself is on PATH.
+        runtime = Path(self.run_command(clang, "-print-runtime-dir")[0].strip())
+        arch = target.split("-")[0]
+        names = (f"clang_rt.asan_dynamic-{arch}.dll", "clang_rt.asan_dynamic.dll")
+        for directory in (runtime, Path(shutil.which(clang)).parent):
+            for name in names:
+                dll = directory / name
+                if dll.is_file():
+                    shutil.copy2(dll, self.work / name)
+                    return dll
+        self.fail(f"missing ASan DLL for {target} in {runtime} or beside {clang}")
+
     def sanitizer_fault(self, sanitizer, harness, report):
         clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
         source = self.source("""
@@ -495,20 +542,35 @@ fn store(data: *mut i64, index: i64, value: i64) {
 }
 """)
         driver = self.source(harness, "driver.c")
+        target = self.run_command(clang, "-dumpmachine")[0].strip()
+        msvc = "-windows-msvc" in target
+        runtime = self.stage_asan_runtime(clang, target) if msvc and sanitizer == "address" else None
         for opt in ("-O0", "-O2"):
             with self.subTest(sanitizer=sanitizer, opt=opt):
                 obj = self.work / "probe.o"
-                executable = self.work / "fault"
+                executable = self.work / ("fault.exe" if os.name == "nt" else "fault")
                 self.run_command(
                     self.compiler, "build", source, "--emit-obj", "--export-only",
                     f"--sanitize={sanitizer}", opt, "-o", obj,
                 )
+                if sanitizer == "thread" and msvc:
+                    # Probe the driver before it can encounter the POSIX headers.
+                    _, stderr = self.run_command(clang, "-fsanitize=thread", "-###", driver, status=1)
+                    self.assertIn("unsupported option '-fsanitize=thread' for target", stderr)
+                    self.assertIn(target.split("-msvc")[0] + "-msvc", stderr)
+                    continue
                 self.run_command(
-                    clang, f"-fsanitize={sanitizer}", "-pthread", driver, obj, "-o", executable,
+                    clang, f"-fsanitize={sanitizer}", "-fms-runtime-lib=dll" if msvc else "-pthread",
+                    driver, obj, "-o", executable,
                 )
                 env = {**os.environ, "ASAN_OPTIONS": "halt_on_error=1", "TSAN_OPTIONS": "halt_on_error=1"}
-                _, stderr = self.run_command(executable, status=None, env=env)
-                self.assertIn(report, stderr)
+                result = subprocess.run(executable, cwd=self.work, env=env, capture_output=True, timeout=120)
+                stderr = result.stderr.decode(errors="replace")
+                details = (f"{target} runtime={runtime} exit={result.returncode} "
+                           f"(0x{result.returncode & 0xffffffff:08x}) stdout={result.stdout[-1024:]!r} "
+                           f"stderr={stderr[-4096:]}")
+                self.assertNotEqual(result.returncode, 0, details)
+                self.assertIn(report, stderr, details)
 
 
 if __name__ == "__main__":

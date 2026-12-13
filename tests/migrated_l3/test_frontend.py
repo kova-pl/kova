@@ -31,6 +31,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .temp_cleanup import cleanup_temp_directory
+else:
+    from temp_cleanup import cleanup_temp_directory
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build" / "macos-arm64-release"
@@ -73,7 +78,7 @@ def read(path: Path) -> str:
 class FrontendCase(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="keel-frontend-l3-")
-        self.addCleanup(temporary.cleanup)
+        self.addCleanup(cleanup_temp_directory, temporary)
         self.root = Path(temporary.name).resolve()
         self.env = {
             **os.environ,

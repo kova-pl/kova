@@ -46,7 +46,43 @@ def native_sdk_target():
     return f"{arch}-unknown-linux-{libc}"
 
 
+def depfile_prerequisites(depfile):
+    """Decode the single rule emitted by hcd_write_depfile."""
+    _, _, sources = depfile.read_text(encoding="utf-8").partition(": ")
+    paths = set()
+    word = []
+    slashes = 0
+    for char in sources.rstrip("\n") + " ":
+        if char == "\\":
+            slashes += 1
+            continue
+        # hcd_depfile_path doubles backslashes before a delimiter or
+        # quoted character, then adds one more to quote the character.
+        quoted = char in " \t#:"
+        word.append("\\" * (slashes // 2 if quoted else slashes))
+        if char in " \t" and slashes % 2 == 0:
+            path = "".join(word).replace("$$", "$")
+            if path:
+                paths.add(Path(path))
+            word.clear()
+        else:
+            word.append(char)
+        slashes = 0
+    return paths
+
+
 class StageBSdkTests(unittest.TestCase):
+    def test_depfile_prerequisites_with_spaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            depfile = Path(directory) / "consumer.d"
+            depfile.write_text(
+                r"C:/build\ dir/out.exe: C:/SDK\ cache/lib\ \#1$$.a C:/src/main.kova" + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(depfile_prerequisites(depfile), {
+                Path("C:/SDK cache/lib #1$.a"), Path("C:/src/main.kova"),
+            })
+
     def test_unused_battery_does_not_change_binary(self):
         for target in ("native", "wasm32-unknown-unknown"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
@@ -121,7 +157,7 @@ class StageBSdkTests(unittest.TestCase):
     def test_consumer_links_precompiled_sdk(self):
         for target in (native_sdk_target(), "wasm32-unknown-unknown"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
-                self.check_consumer_sdk(Path(directory), target)
+                self.check_consumer_sdk(Path(directory).resolve(), target)
 
     def check_consumer_sdk(self, root, target):
         kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(strict=True), root)
@@ -154,6 +190,8 @@ class StageBSdkTests(unittest.TestCase):
         records = json.loads(manifest_bytes)
         generation = cache / "generations" / hashlib.sha256(manifest_bytes).hexdigest()
         ready = root / "std/sdk_ready/sdk_ready.kova"
+        generic = root / "std/sdk_generic/sdk_generic.kova"
+        uncached = root / "std/sdk_uncached/sdk_uncached.kova"
         fallback_source = ready.read_text()
         ready.unlink()
         source = kova.source("consumer.kova", "import std.sdk_ready.{answer}\n"
@@ -171,48 +209,48 @@ class StageBSdkTests(unittest.TestCase):
                 target_flags.append("--libc=" + target.rsplit("-", 1)[1])
             command = ("build", source, *target_flags, f"--emit-depfile={depfile}", "-o", output)
             kova.run(*command)
-            dependencies = depfile.read_text()
+            dependencies = depfile_prerequisites(depfile)
             for name, row in records["packages"].items():
-                assert str((generation / row["bmeta"]).resolve()) in dependencies, name
-                assert str((generation / row["archive"]).resolve()) in dependencies, name
-            assert "sdk_generic.kova" in dependencies and "sdk_uncached.kova" in dependencies
-            assert "sdk_ready.kova" not in dependencies
+                assert (generation / row["bmeta"]).resolve() in dependencies, name
+                assert (generation / row["archive"]).resolve() in dependencies, name
+            assert generic in dependencies and uncached in dependencies
+            assert ready not in dependencies
             if wasm:
                 assert output.read_bytes().startswith(b"\x00asm")
             else:
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
 
-            generic = root / "std/sdk_generic/sdk_generic.kova"
             generic_row = records["packages"]["std.sdk_generic"]
+            generic_archive = (generation / generic_row["archive"]).resolve()
             companion = generation / generic_row["comptime"]
             original_companion = companion.read_bytes()
             assert b"\n" in original_companion
             # Preserve the metadata fingerprint prefix while changing the body.
             companion.write_bytes(original_companion + b"\n// tampered\n")
             kova.run(*command)
-            dependencies = depfile.read_text()
-            assert str(generic.resolve()) in dependencies
-            assert str((generation / generic_row["archive"]).resolve()) not in dependencies
+            dependencies = depfile_prerequisites(depfile)
+            assert generic.resolve() in dependencies
+            assert generic_archive not in dependencies
             if not wasm:
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
             companion.unlink()
             kova.run(*command)
-            assert str((generation / generic_row["archive"]).resolve()) not in depfile.read_text()
+            assert generic_archive not in depfile_prerequisites(depfile)
             companion.write_bytes(original_companion)
 
             generic.write_text(generic.read_text().replace("return 1", "return 2"))
             kova.run(*command)
-            dependencies = depfile.read_text()
-            assert records["packages"]["std.sdk_ready"]["archive"] in dependencies
-            assert records["packages"]["std.sdk_generic"]["archive"] not in dependencies
+            dependencies = depfile_prerequisites(depfile)
+            row = records["packages"]["std.sdk_ready"]
+            original_archive = generation / row["archive"]
+            assert original_archive in dependencies
+            assert generic_archive not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 1
 
             # A linker holding the paths from the first build can still open
             # exactly the bytes it validated after another SDK is published.
-            row = records["packages"]["std.sdk_ready"]
-            original_archive = generation / row["archive"]
             original_bytes = original_archive.read_bytes()
             assert hashlib.sha256(original_bytes).hexdigest() == row["archive_sha256"]
             ready.write_text(fallback_source.replace("return 41", "return 43"))
@@ -226,14 +264,14 @@ class StageBSdkTests(unittest.TestCase):
             assert original_archive.read_bytes() == original_bytes
             assert (generation / "packages.json").read_bytes() == manifest_bytes
             kova.run(*command)
-            assert str(new_archive.resolve()) in depfile.read_text()
+            assert new_archive.resolve() in depfile_prerequisites(depfile)
 
             # Swap in a well-formed archive with the wrong digest.
             new_archive.write_bytes(original_bytes)
             kova.run(*command)
-            dependencies = depfile.read_text()
-            assert "sdk_ready.kova" in dependencies
-            assert str(new_archive.resolve()) not in dependencies
+            dependencies = depfile_prerequisites(depfile)
+            assert ready in dependencies
+            assert new_archive.resolve() not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 3
@@ -246,8 +284,9 @@ class StageBSdkTests(unittest.TestCase):
                     (wrong_generation / manifest.name).write_bytes(changed)
                     manifest.write_bytes(changed)
                     kova.run(*command)
-                    dependencies = depfile.read_text()
-                    assert "sdk_ready.kova" in dependencies and "/cache/" not in dependencies
+                    dependencies = depfile_prerequisites(depfile)
+                    assert ready in dependencies
+                    assert not any(cache in path.parents for path in dependencies)
 
     def test_concurrent_publication_serializes_cache_and_archive(self):
         with tempfile.TemporaryDirectory() as directory:

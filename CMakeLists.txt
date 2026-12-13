@@ -94,6 +94,18 @@ if(_keel_backend_candidate)
     include(cmake/KeelBootstrapBackend.cmake)
     keel_read_bootstrap_backend("${_keel_backend_candidate}" _keel_prebuilt_backend_inputs _keel_backend_error)
     if(NOT _keel_backend_error AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+        # The MSVC build uses a native .lib for the C runtime but retains
+        # libkova_rt_core.a for the sibling archive loaded by self-link.
+        foreach(_input IN LISTS _keel_prebuilt_backend_inputs)
+            get_filename_component(_name "${_input}" NAME)
+            string(TOLOWER "${_name}" _name)
+            if(_name STREQUAL "keel_rt.lib")
+                get_filename_component(_dir "${_input}" DIRECTORY)
+                if(EXISTS "${_dir}/libkova_rt_core.a")
+                    list(APPEND _keel_prebuilt_backend_inputs "${_dir}/libkova_rt_core.a")
+                endif()
+            endif()
+        endforeach()
         keel_check_bootstrap_host_shims("${_keel_backend_candidate}" _keel_backend_error
             ${_keel_prebuilt_backend_inputs})
     endif()
@@ -1037,11 +1049,11 @@ if(NOT MSVC)
 endif()
 add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
 if(WIN32)
+    # COFF resolves the observation client's UDS imports in both the portable
+    # seed and Stage-1. Keep the fallback in a separate runtime member so
+    # neither compiler depends on the observation VM it must first build.
+    target_sources(keel_rt PRIVATE runtime/native/rt_obs_uds_windows.c)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
-    # The portable seed still imports the COFF UDS fallback. Keep its input
-    # upstream of the compiler that produces the native observation object.
-    add_library(keel_seed_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(keel_seed_obs_uds PRIVATE runtime/abi/include)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1738,9 +1750,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endif()
     if(WIN32)
-        # COFF bootstrap extracts only the two UDS compatibility functions.
-        # The observation VM lives in a separate member used after Stage-1.
-        target_link_libraries(kova-seed-boot PRIVATE keel_seed_obs_uds)
+        if(KEEL_PREBUILT_RUNTIME_DIR)
+            # Older runtime bundles provide the fallback only in the already
+            # built observation archive. No compiler dependency cycle here.
+            target_link_libraries(kova-seed-boot PRIVATE keel_rt_obs_stub)
+        endif()
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
             target_link_options(kova-seed-boot PRIVATE /STACK:8388608)
@@ -1755,9 +1769,6 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set_property(TARGET kova-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
         set(_keel_backend_link_deps keel_llvm_bridge keel_rt ${_keel_static_tls_target}
             "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_LIST_FILE}")
-        if(TARGET keel_seed_obs_uds)
-            list(APPEND _keel_backend_link_deps keel_seed_obs_uds)
-        endif()
     else()
         set(_keel_backend_link_deps kova-seed-boot)
     endif()
@@ -3008,6 +3019,10 @@ add_test(NAME kova_kpir_binary_protocol
 set_tests_properties(kova_kpir_binary_protocol PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
 set_tests_properties(kova_pir_roundtrip_and_hash kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
+if(WIN32)
+    # Allow the cold KPIR fixture build its full 240s plus protocol checks.
+    set_tests_properties(kova_kpir_binary_protocol PROPERTIES TIMEOUT 300)
+endif()
 
 add_test(NAME kova_direct_x86_64_pir_diff
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
@@ -3037,6 +3052,8 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
+set_property(TEST kova_tls_sanitizers_freestanding_kov1433 APPEND PROPERTY ENVIRONMENT
+    "KOVA_TEST_RUNTIME=$<TARGET_FILE:keel_rt>" "KOVA_TEST_CRT=${_keel_msvc_runtime}")
 set_tests_properties(kova_progressive_lint_phase2_cfg kova_llvm_zero_ll_bootstrap
     PROPERTIES TIMEOUT 1200)
 

@@ -7,10 +7,14 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT, tool
+
+sys.path.insert(0, str(ROOT / "tests"))
+from migrated_l3.compiler_sidecar import stage_shared_bridge
 
 
 PIR_MODULE = "kova llvm input: pir-module"
@@ -245,7 +249,8 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
                     cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
                 )
             if result.returncode:
-                self.fail("\n".join(log.read_text(errors="replace").splitlines()[-80:]))
+                tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
+                self.fail(f"{stage} compiler {compiler} exited {result.returncode}\n{tail}")
             digests = {}
             for artifact in (binary, archive, kir):
                 with artifact.open("rb") as file:
@@ -254,6 +259,7 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
 
         stage2, stage2_log = build(self.compiler, "stage2")
         shutil.copy2(binary, intermediate)
+        stage_shared_bridge(self.compiler, intermediate)
         stage3, stage3_log = build(intermediate, "stage3")
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
             with self.subTest(stage=stage):

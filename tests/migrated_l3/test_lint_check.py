@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from compiler_sidecar import stage_distribution_compiler
+from temp_cleanup import cleanup_temp_directory
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = None
@@ -59,22 +60,6 @@ LINT_MAIN = 'package lintdemo.main\n\nimport std.math\nimport std.io\nimport hel
 AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\n@io\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.budget ?? 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 
-def cleanup_temp_directory(directory):
-    """Clean up a TemporaryDirectory, retrying transient Windows WinError 32 locks."""
-    if os.name != 'nt':
-        directory.cleanup()
-        return
-    delays = (0.05, 0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5)
-    for attempt in range(len(delays) + 1):
-        try:
-            directory.cleanup()
-            return
-        except PermissionError as error:
-            if getattr(error, 'winerror', None) != 32 or attempt == len(delays):
-                raise
-            time.sleep(delays[attempt])
-
-
 class CleanupTempDirectoryTests(unittest.TestCase):
     """Verify bounded Windows WinError 32 retry behavior during tearDown cleanup."""
 
@@ -94,6 +79,15 @@ class CleanupTempDirectoryTests(unittest.TestCase):
             cleanup_temp_directory(StubDirectory())
         self.assertEqual(attempts, 3)
         self.assertEqual(sleep.call_count, 2)
+
+    def test_retries_directory_not_empty_on_windows(self):
+        busy = OSError('directory not empty')
+        busy.winerror = 145
+        directory = mock.Mock()
+        directory.cleanup.side_effect = [busy, None]
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep'):
+            cleanup_temp_directory(directory)
+        self.assertEqual(directory.cleanup.call_count, 2)
 
     def test_preserves_winerror_32_after_retries_exhaust(self):
         attempts = 0
