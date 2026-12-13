@@ -220,6 +220,35 @@ class CompilerDigestReuseTests(unittest.TestCase):
         self.assertEqual(subprocess.run([output], timeout=270).returncode, expected)
         return result
 
+    def test_digest_checks_are_bound_to_stamp_keys_and_repaired(self):
+        project = self.project()
+        self.project_build(project)
+        compiler, = self.default_cache.glob("compiler-digests/*/*.ref")
+        refs = [compiler]
+        # Portable Darwin stamps bypass persistent dependency refs.
+        if sys.platform != "darwin" or ARCH == "arm64":
+            refs.append(next(self.default_cache.glob("frontend-v1/link-dep-digests/*/*.ref")))
+        for ref in refs:
+            digest = ref.read_bytes()
+            check = ref.with_suffix(".ref.check")
+            expected = hashlib.sha256(ref.stem.encode() + digest).hexdigest().encode()
+            self.assertEqual(check.read_bytes(), expected)
+            for damage in ("missing", "truncated", "mismatched", "hex flip"):
+                with self.subTest(slot=ref.parent.parent.name, damage=damage):
+                    if damage == "missing":
+                        check.unlink()
+                    elif damage == "truncated":
+                        check.write_bytes(expected[:13])
+                    elif damage == "mismatched":
+                        check.write_bytes(hashlib.sha256(b"wrong-key" + digest).hexdigest().encode())
+                    else:
+                        ref.write_bytes(digest[:-1] + (b"1" if digest.endswith(b"0") else b"0"))
+                    result = self.project_build(project)
+                    self.assertEqual("hashing compiler executable" in result.stderr, ref == compiler)
+                    self.assertIn("closed link action hit", result.stderr)
+                    self.assertEqual(ref.read_bytes(), digest)
+                    self.assertEqual(check.read_bytes(), expected)
+
     def test_noop_tracks_unused_archive(self):
         project = self.project()
         self.env.update(KEEL_NOOP_FASTPATH="1", KEEL_VERIFY_MIDEND="0", KEEL_BENCH_BUILD="0")
