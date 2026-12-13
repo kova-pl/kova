@@ -420,9 +420,7 @@ void keel_coro_stack_check(size_t frame_bytes) {
     }
 }
 
-void* keel_systemstack_call(void* (*fn)(void*), void* arg) {
-    return keel_carrier_call_on_native_stack(fn, arg);
-}
+void* keel_systemstack_call(void* (*fn)(void*), void* arg) { return keel_carrier_call_on_native_stack(fn, arg); }
 
 bool keel_coro_set_slab_stack_size(size_t bytes) {
     if (bytes && bytes != KEEL_CORO_SLAB_SMALL_STACK_SIZE &&
@@ -771,13 +769,9 @@ void kova_stack_os_reclaim(keel_stack_t* stack) {
 #endif
 }
 
-void* keel_stack_usable_low(const keel_stack_t* stack) {
-    return (char*)stack->base + stack->guard;
-}
+void* keel_stack_usable_low(const keel_stack_t* stack) { return (char*)stack->base + stack->guard; }
 
-void* keel_stack_usable_top(const keel_stack_t* stack) {
-    return (char*)stack->base + stack->bytes;
-}
+void* keel_stack_usable_top(const keel_stack_t* stack) { return (char*)stack->base + stack->bytes; }
 
 void* keel_stack_sp(const keel_machine_ctx_t* ctx) {
 #if defined(_WIN32)

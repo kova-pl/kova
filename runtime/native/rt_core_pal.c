@@ -25,9 +25,7 @@ void kova_core_lock_domain(void) {
     while (atomic_flag_test_and_set_explicit(&kova_domain_gate, memory_order_acquire)) {}
 }
 
-void kova_core_unlock_domain(void) {
-    atomic_flag_clear_explicit(&kova_domain_gate, memory_order_release);
-}
+void kova_core_unlock_domain(void) { atomic_flag_clear_explicit(&kova_domain_gate, memory_order_release); }
 
 bool kova_core_slot_cleanup_matches(const keel_cleanup_node_t* node, keel_cleanup_fn_t callback) {
     return node->fn == callback;
@@ -35,13 +33,9 @@ bool kova_core_slot_cleanup_matches(const keel_cleanup_node_t* node, keel_cleanu
 
 static void kova_core_free_cap_slot(keel_scoped_slot_t* slot) { free(slot); }
 
-void kova_core_mark_heap_cap_slot(keel_scoped_slot_t* slot) {
-    slot->dispose = kova_core_free_cap_slot;
-}
+void kova_core_mark_heap_cap_slot(keel_scoped_slot_t* slot) { slot->dispose = kova_core_free_cap_slot; }
 
-bool kova_core_is_heap_cap_slot(const keel_scoped_slot_t* slot) {
-    return slot->dispose == kova_core_free_cap_slot;
-}
+bool kova_core_is_heap_cap_slot(const keel_scoped_slot_t* slot) { return slot->dispose == kova_core_free_cap_slot; }
 
 typedef struct {
     _Atomic uint64_t owner;
@@ -176,9 +170,7 @@ void kova_core_capture_allocation_pcs(uintptr_t* output) {
     for (size_t i = 0; i < count; ++i) output[i] = (uintptr_t)pcs[i];
 }
 
-size_t kova_core_scheduler_active(keel_ws_sched_t* scheduler) {
-    return keel_ws_sched_stats(scheduler).active_tasks;
-}
+size_t kova_core_scheduler_active(keel_ws_sched_t* scheduler) { return keel_ws_sched_stats(scheduler).active_tasks; }
 
 size_t kova_core_scheduler_stacks(keel_ws_sched_t* scheduler) {
     return keel_ws_sched_stack_stats(scheduler).live_stacks;
@@ -219,9 +211,7 @@ static _Atomic uint32_t kova_probe_hits;
 
 void* kova_core_probe_counter(void) { return &kova_probe_hits; }
 
-FILE* kova_core_open_probe(void) {
-    return kova_core_open_env_output("KEEL_EPHEMERAL_PROBE_OUT", "ab");
-}
+FILE* kova_core_open_probe(void) { return kova_core_open_env_output("KEEL_EPHEMERAL_PROBE_OUT", "ab"); }
 
 void kova_core_write_probe(FILE* output, keel_ephemeral_probe_hit_t hit) {
     (void)fwrite(&hit, sizeof(hit), 1, output);

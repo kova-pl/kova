@@ -26,9 +26,7 @@ static void sl_global_frame_sub(size_t bytes) {
     keel_rt_atomic_sub(&g_frame_live, (int64_t)bytes, memory_order_acq_rel);
 }
 
-static size_t sl_align16(size_t value) {
-    return ((value ? value : 1) + 15u) & ~(size_t)15u;
-}
+static size_t sl_align16(size_t value) { return ((value ? value : 1) + 15u) & ~(size_t)15u; }
 
 #define SLAB_HEADER_SIZE ((sizeof(keel_async_slab_chunk_t) + 15u) & ~(size_t)15u)
 
@@ -41,9 +39,7 @@ static void sl_budget_trap(void) {
     keel_rt_fatal_trap(message);
 }
 
-static uint8_t* slab_chunk_data(keel_async_slab_chunk_t* chunk) {
-    return (uint8_t*)chunk + SLAB_HEADER_SIZE;
-}
+static uint8_t* slab_chunk_data(keel_async_slab_chunk_t* chunk) { return (uint8_t*)chunk + SLAB_HEADER_SIZE; }
 
 KEEL_WASM_ABI void keel_async_slab_init(keel_async_slab_t* slab, size_t limit) {
     if (slab) *slab = (keel_async_slab_t){.limit = limit ? limit : KEEL_ASYNC_FRAME_LIMIT};
@@ -242,7 +238,5 @@ void keel_rt_audit_resize(size_t old_size, size_t new_size) {
                        memory_order_relaxed);
 }
 
-void keel_rt_audit_change_handles(int delta) {
-    keel_rt_atomic_add(&audit_live_handles, delta, memory_order_relaxed);
-}
+void keel_rt_audit_change_handles(int delta) { keel_rt_atomic_add(&audit_live_handles, delta, memory_order_relaxed); }
 #endif

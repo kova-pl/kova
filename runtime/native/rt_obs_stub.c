@@ -169,9 +169,7 @@ uint64_t keel_obs_pal_now(const keel_obs_stub_t *stub) {
 #endif
 }
 
-size_t keel_obs_pal_size(void) {
-    return sizeof(keel_obs_stub_t);
-}
+size_t keel_obs_pal_size(void) { return sizeof(keel_obs_stub_t); }
 
 bool keel_obs_pal_initialize(keel_obs_stub_t *stub) {
 #if !defined(_WIN32)
@@ -204,9 +202,7 @@ void keel_obs_pal_destroy(keel_obs_stub_t *stub) {
 #endif
 }
 
-const keel_obs_tier0_site_t *keel_obs_pal_sites(void) {
-    return keel_obs_tier0_sites;
-}
+const keel_obs_tier0_site_t *keel_obs_pal_sites(void) { return keel_obs_tier0_sites; }
 
 bool keel_obs_pal_warm(keel_obs_stub_t *stub) {
 #if defined(_WIN32)
@@ -354,9 +350,7 @@ static bool uds_darwin_enter(int directory, uint64_t expires) {
            obs_monotonic_now() < expires && pthread_fchdir_np(directory) == 0;
 }
 
-static int uds_darwin_dup(int fd) {
-    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
-}
+static int uds_darwin_dup(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
 
 static int uds_darwin_connect(int fd, const void *address, uint32_t size) {
     if (connect(fd, address, size) == 0) return UDS_CONNECT_DONE;
@@ -583,9 +577,7 @@ int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     return -1;
 }
 
-int keel_obs_serve_once(keel_obs_stub_t *stub) {
-    return obs_windows_serve(stub);
-}
+int keel_obs_serve_once(keel_obs_stub_t *stub) { return obs_windows_serve(stub); }
 #endif
 
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)

@@ -238,9 +238,7 @@ KEEL_WASM_ABI void* keel_wasm_aligned_alloc(size_t alignment, size_t size) {
     return base + offset;
 }
 
-KEEL_WASM_ABI void* malloc(size_t size) {
-    return keel_wasm_aligned_alloc(WASM_HEAP_ALIGN, size);
-}
+KEEL_WASM_ABI void* malloc(size_t size) { return keel_wasm_aligned_alloc(WASM_HEAP_ALIGN, size); }
 
 KEEL_WASM_ABI void* calloc(size_t count, size_t size) {
     /* Include the header in the limit. A plain SIZE_MAX multiply-overflow
@@ -377,17 +375,11 @@ KEEL_WASM_ABI void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 KEEL_WASM_ABI void keel_trap(const char* msg) { wasm_trap(KEEL_TRAP_KIND_RUNTIME, msg); }
 KEEL_WASM_ABI void keel_rt_fatal_trap(const char* msg) { keel_trap(msg); }
 
-KEEL_WASM_ABI void keel_assert_eq(int64_t lhs, int64_t rhs) {
-    if (lhs != rhs) keel_trap("assertion failed");
-}
+KEEL_WASM_ABI void keel_assert_eq(int64_t lhs, int64_t rhs) { if (lhs != rhs) keel_trap("assertion failed"); }
 
-KEEL_WASM_ABI int32_t keel_wasm_last_trap_kind(void) {
-    return wasm_trap_kind;
-}
+KEEL_WASM_ABI int32_t keel_wasm_last_trap_kind(void) { return wasm_trap_kind; }
 
-KEEL_WASM_ABI const char* keel_wasm_last_trap_message(void) {
-    return wasm_trap_kind < 0 ? NULL : wasm_trap_message;
-}
+KEEL_WASM_ABI const char* keel_wasm_last_trap_message(void) { return wasm_trap_kind < 0 ? NULL : wasm_trap_message; }
 
 /* Track active scopes through the cleanup chain so unwinding restores the
  * previous arena automatically. Explicit evidence nodes live in the caller. */

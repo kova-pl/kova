@@ -94,9 +94,7 @@ static void format_id(uint8_t* bytes, uint64_t bits) {
     }
 }
 
-static bool is_envelope_id(int64_t id) {
-    return id == TASK_LOCAL_TRACE || id == TASK_LOCAL_SPAN;
-}
+static bool is_envelope_id(int64_t id) { return id == TASK_LOCAL_TRACE || id == TASK_LOCAL_SPAN; }
 
 static void restore_envelope_id(const keel_task_local_t* local) {
     if (!is_envelope_id(local->id)) return;
@@ -241,9 +239,7 @@ KEEL_WASM_ABI int64_t keel_obs_task_request_scratch(void) {
     return (int64_t)(intptr_t)slot;
 }
 
-KEEL_WASM_ABI void keel_obs_task_request_scratch_free(int64_t address) {
-    free((void*)(intptr_t)address);
-}
+KEEL_WASM_ABI void keel_obs_task_request_scratch_free(int64_t address) { free((void*)(intptr_t)address); }
 
 KEEL_WASM_ABI bool keel_obs_task_request_get(int64_t address) {
     return keel_task_local_get(TASK_LOCAL_REQUEST, address);

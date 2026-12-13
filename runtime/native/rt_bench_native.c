@@ -24,9 +24,7 @@ static void* real_realloc(void* pointer, size_t size) {
     return malloc_zone_realloc(pointer_zone(pointer), pointer, size);
 }
 
-static void real_free(void* pointer) {
-    if (pointer) malloc_zone_free(pointer_zone(pointer), pointer);
-}
+static void real_free(void* pointer) { if (pointer) malloc_zone_free(pointer_zone(pointer), pointer); }
 #else
 #define BENCH_WRAP(name) __wrap_##name
 #define real_malloc __real_malloc
@@ -58,9 +56,7 @@ static void lock(void) {
     while (atomic_flag_test_and_set_explicit(&gate, memory_order_acquire)) {}
 }
 
-static void unlock(void) {
-    atomic_flag_clear_explicit(&gate, memory_order_release);
-}
+static void unlock(void) { atomic_flag_clear_explicit(&gate, memory_order_release); }
 
 static allocation_t** find(uintptr_t address) {
     allocation_t** slot = &allocations[(address >> 4 ^ address >> 16) % BUCKETS];
@@ -88,13 +84,9 @@ static void forget(allocation_t** slot) {
     real_free(entry);
 }
 
-void keel_bench_native_start(void) {
-    atomic_store_explicit(&enabled, true, memory_order_release);
-}
+void keel_bench_native_start(void) { atomic_store_explicit(&enabled, true, memory_order_release); }
 
-uint64_t keel_bench_thread_native_calls(void) {
-    return thread_alloc_calls;
-}
+uint64_t keel_bench_thread_native_calls(void) { return thread_alloc_calls; }
 
 void keel_bench_native_snapshot(keel_bench_native_snapshot_t* snapshot) {
     lock();

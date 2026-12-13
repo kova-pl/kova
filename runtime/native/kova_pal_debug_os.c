@@ -392,9 +392,7 @@ static int read_pipe(int pipe, uint8_t* buffer, size_t len) {
     return errno == EAGAIN || errno == EINTR ? -2 : -1;
 }
 
-static void close_reader(keel_reactor_t* reactor, int reader) {
-    keel_reactor_close_fd(reactor, reader);
-}
+static void close_reader(keel_reactor_t* reactor, int reader) { keel_reactor_close_fd(reactor, reader); }
 
 static bool process_status(process_t* process, keel_process_output_t* output) {
     int status;
@@ -528,9 +526,7 @@ uint32_t kova_pal_debug_image_reserve(void) {
     return next;
 }
 
-keel_debug_image_record_t* kova_pal_debug_image_slot(uint32_t slot) {
-    return &debug_images[slot].record;
-}
+keel_debug_image_record_t* kova_pal_debug_image_slot(uint32_t slot) { return &debug_images[slot].record; }
 
 void kova_pal_debug_image_commit(uint32_t slot) {
     atomic_store_explicit(&debug_images[slot].ready, true, memory_order_release);
@@ -853,9 +849,7 @@ void kova_pal_debug_discover_images(void) {
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
-__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) {
-    kova_pal_debug_discover_images();
-}
+__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) { kova_pal_debug_discover_images(); }
 #endif
 
 
