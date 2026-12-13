@@ -2963,7 +2963,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         validate_mem_operation(st, pos, id)
         if through_bound {
             let _visible = check_internal_access(st, pos, ivec_get(st.fn_positions, id), flags)
-            flags = trait_method_flags(st, bound, lookup_member(st, bound, name))
+            if bound != builtin_drop_trait(st) {
+                flags = trait_method_flags(st, bound, lookup_member(st, bound, name))
+            }
         } else {
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
@@ -5757,7 +5759,11 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         write_state_cell(st.current_fn_id, id)
         let effect_scope = function_effect_node(st, id)
         write_state_cell(st.effect_scope, effect_scope)
-        if implementation != 0 {
+        let canonical_drop = implementation != 0 && ivec_get(implementation, 1) == builtin_drop_trait(st) &&
+            token_text(st, ivec_get(st.fn_positions, id)) == "drop"
+        if canonical_drop {
+            set_drop_effect_contract(st, effect_scope)
+        } else if implementation != 0 {
             let trait_ty = ivec_get(implementation, 1)
             let member = lookup_member(st, trait_ty, token_text(st, ivec_get(st.fn_positions, id)))
             if member >= 0 {
@@ -5810,11 +5816,12 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         }
         for parameter in 0..ivec_len(param_types) {
             if ivec_get(ivec_get(declaration_signature, 11), parameter) != 0 &&
-                !(parameter == 0 && has_receiver(st, id) && token_text(st, ivec_get(st.fn_positions, id)) == "destroy") {
+                !(parameter == 0 && has_receiver(st, id) &&
+                  (canonical_drop || token_text(st, ivec_get(st.fn_positions, id)) == "destroy")) {
                 register_affine_drop(st, parameter)
             }
         }
-        if has_receiver(st, id) { emit_buffer_drops(st, pos, ivec_get(param_types, 0)) }
+        if has_receiver(st, id) { emit_buffer_drops(st, pos, ivec_get(param_types, 0), canonical_drop) }
         let mut_header = if has_mut_entry { mutable_entry_signature(st, id, kir_name, false) } else { "" }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }
