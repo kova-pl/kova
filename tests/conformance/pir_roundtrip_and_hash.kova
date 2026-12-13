@@ -306,6 +306,14 @@ fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
     let pod = pools.pods.index_get(1)
     assert(pir_digest_eq(pod.body_blake3, try pir_body_blake3(module, module.read_pools().pods.index_get(1))))
     let disassembly = try pir_print(module)
+    assert(pir_print(loaded).is_err())
+    let parsed = lkp_parse_kir(WIRE_KIR) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let views = HashSet[String].create()
+    let contracts = Vec[PirEffectContract].new()
+    defer { views.destroy(); contracts.destroy() }
+    contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
+    try require_published(try lkp_pir_verify(parsed, loaded, views, Some(contracts)))
     assert_eq(try pir_print(loaded), disassembly)
     for fragment in ["demo.helper", "demo.entry", "helper.kova", "entry.kova", "switch ", "aggregate ", "call ["] {
         assert(contains(disassembly, fragment))
@@ -314,7 +322,7 @@ fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
 }
 
 @test
-fn synthetic_disassembly() -> Result[void, PirError] {
+fn unpublished_synthetic_module_cannot_print() -> Result[void, PirError] {
     let module = try synthetic_fixture(false)
     defer module.destroy()
     let pod = module.read_pools().pods.index_get(1)
@@ -322,37 +330,15 @@ fn synthetic_disassembly() -> Result[void, PirError] {
     assert_eq(pod.edges_start, 1)
     assert_eq(pod.decl_span_id, 0)
     assert_eq(pod.scope_id, 1)
-    let expected = "pir v1\n" +
-        "fn @\"demo.helper\":\"(u8,u8)->u8\" effects=0x0 decl_span=0 scope=0\n" +
-        "  span 0 \"demo.kova\":4:1\n" +
-        "  scope 0 parent=- span=0\n" +
-        "  block bb0 ; span=0 scope=0\n" +
-        "  jump bb1 ; span=0 scope=0\n" +
-        "  block bb1 ; span=0 scope=0\n" +
-        "  return 0x00:\"u8\" ; span=0 scope=0\n" +
-        "  edge bb0 -> bb1\n" +
-        "end\n" +
-        "fn @\"demo.entry\":\"(fnptr)->Pair\" effects=0x102030405060709 decl_span=0 scope=1\n" +
-        "  span 0 \"demo.kova\":10:1\n" +
-        "  span 1 \"demo.kova\":12:5\n" +
-        "  scope 0 parent=- span=0\n" +
-        "  scope 1 parent=0 span=1\n" +
-        "  block bb0 ; span=1 scope=1\n" +
-        "  %0:\"(u8,u8)->u8\" = param 0 ; span=1 scope=1\n" +
-        "  %1:\"u8\" = call [@\"demo.helper\":\"(u8,u8)->u8\", 0x00:\"u8\", 0x01:\"u8\"] ; span=1 scope=1\n" +
-        "  %2:\"u8\" = call [%0:\"(u8,u8)->u8\", %1:\"u8\", 0x01:\"u8\"] ; span=1 scope=1\n" +
-        "  switch [%2:\"u8\", bb2, 0x00:\"u8\", bb1] ; span=1 scope=1\n" +
-        "  block bb1 ; span=1 scope=1\n" +
-        "  jump bb2 ; span=1 scope=1\n" +
-        "  block bb2 ; span=1 scope=1\n" +
-        "  %3:\"Pair{u8,u8}\" = aggregate [%1:\"u8\", %2:\"u8\"] ; span=1 scope=1\n" +
-        "  return %3:\"Pair{u8,u8}\" ; span=1 scope=1\n" +
-        "  edge bb0 -> bb1\n" +
-        "  edge bb0 -> bb2\n" +
-        "  edge bb1 -> bb2\n" +
-        "end\n"
-    assert_eq(try pir_print(module), expected)
-    return Ok(void)
+    try pir_validate(module.read_pools())
+    assert(!module.is_publishable())
+    let _ = pir_print(module) catch error {
+        return match error {
+            PirError.UnverifiedModule => Ok(void),
+            _ => Err(error),
+        }
+    }
+    return Err(PirError.InvalidRecord)
 }
 
 @test
@@ -414,7 +400,8 @@ fn empty_module_roundtrips() -> Result[void, PirError] {
     defer loaded.destroy()
     assert(!loaded.is_publishable())
     assert(kpir_encode(loaded).is_err())
-    assert_eq(try pir_print(loaded), "pir v1\n")
+    assert(pir_print(loaded).is_err())
+    assert_eq(try pir_print(module), "pir v1\n")
     return Ok(void)
 }
 

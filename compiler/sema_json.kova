@@ -284,15 +284,19 @@ struct CheckDiagnosticSnapshot {
     file: String,
     errors: i64,
     diagnostics: Vec[SnapshotDiagnostic],
+    lints: Vec[DriverToolDiagnostic],
     before_verification: i64,
     sources: Vec[CheckDiagnosticSource],
+    include_trace: bool,
 }
 
-fn check_diagnostic_snapshot(st: CompilerState, path: String, verify: bool) -> CheckDiagnosticSnapshot {
+fn check_diagnostic_snapshot(st: CompilerState, path: String, verify: bool, human: bool) -> CheckDiagnosticSnapshot {
     let before_verification = ivec_len(st.diagnostic_spans) / 3
     hir_modal_check_trap_decisions(st)
+    let lints = Vec[DriverToolDiagnostic].new()
+    hir_lint_collect(st, lints)
     lint_unfulfilled_expects(st)
-    let include_trace = agent_trace_enabled()
+    let include_trace = human || agent_trace_enabled()
     let diagnostics = Vec[SnapshotDiagnostic].new()
     for i in 0..(ivec_len(st.diagnostic_spans) / 3) {
         diagnostics.push(snapshot_diagnostic(st, i, include_trace))
@@ -310,30 +314,35 @@ fn check_diagnostic_snapshot(st: CompilerState, path: String, verify: bool) -> C
     }
     return CheckDiagnosticSnapshot {
         file: diagnostic_file(st, path), errors: error_count(st), diagnostics: diagnostics,
-        before_verification: before_verification, sources: sources,
+        before_verification: before_verification, sources: sources, lints: lints, include_trace: include_trace,
     }
 }
 
-fn check_diagnostic_json(snapshot: CheckDiagnosticSnapshot, verifier: CompilerState) -> String {
+fn check_diagnostic_json(snapshot: CheckDiagnosticSnapshot, verifier: CompilerState, collection: bool) -> String {
     let output = svec_new()
     // Preserve the order of compilation, verification, and finalization diagnostics.
     for i in 0..snapshot.before_verification {
-        let _diag = svec_push(output, snapshot_diagnostic_json(snapshot.diagnostics.index_get(i), true))
+        let _diag = svec_push(output, snapshot_diagnostic_json(snapshot.diagnostics.index_get(i), !collection))
     }
     for i in 0..(ivec_len(verifier.diagnostic_spans) / 3) {
-        let mut diag = snapshot_diagnostic(verifier, i, false)
+        let mut diag = snapshot_diagnostic(verifier, i, snapshot.include_trace)
         for source in snapshot.sources {
             if source.file == diag.file {
                 diag.offset = (source.lines.get(diag.line - 1) ?? 0) + diag.col - 1
                 break
             }
         }
-        let _diag = svec_push(output, snapshot_diagnostic_json(diag, true))
+        let _diag = svec_push(output, snapshot_diagnostic_json(diag, !collection))
     }
     for i in snapshot.before_verification..snapshot.diagnostics.len() {
-        let _diag = svec_push(output, snapshot_diagnostic_json(snapshot.diagnostics.index_get(i), true))
+        let _diag = svec_push(output, snapshot_diagnostic_json(snapshot.diagnostics.index_get(i), !collection))
     }
-    return diagnostic_envelope(snapshot.file, snapshot.errors + error_count(verifier), "[" + bmeta_join(output, ",") + "]")
+    let rows = "[" + bmeta_join(output, ",") + "]"
+    if collection {
+        // The collection driver and relocatable cache only consume these arrays.
+        return "{\"diagnostics\":" + rows + ",\"lints\":" + lint_snapshot_json(snapshot.lints) + "}"
+    }
+    return diagnostic_envelope(snapshot.file, snapshot.errors + error_count(verifier), rows)
 }
 
 fn snapshot_files_json(st: CompilerState, include_kir_paths: bool) -> String {

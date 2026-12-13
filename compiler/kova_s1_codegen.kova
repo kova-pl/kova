@@ -64,7 +64,7 @@ import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import llvm_kir_module
 import llvm_lower_types
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
-import stage1.pir.pir_model.{PirDigest, PirModule, PirReadPools}
+import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.pir_verify_scc.{pir_symbol}
 import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate}
@@ -152,6 +152,11 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     return status
 }
 
+fn stage1_verify_check_plan(verifier: CompilerState, plan: CheckVerification, input: String) -> bool {
+    return stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, plan.pir_facts.frontend_bodies) &&
+        kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
+}
+
 fn stage1_restore_loaded_sources(project: i64, packed: Bytes) {
     let mut start = 0
     // The packed list contains NUL separators, which Bytes.to_str rejects.
@@ -209,12 +214,11 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
             if let Some(plan) = plans.get(0) {
                 verifier.trace_memory = plan.trace_memory
                 stage_mem_mark(plan.trace_memory, "frontend_released")
-                let verified = stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, plan.pir_facts.frontend_bodies) &&
-                    kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
+                let verified = stage1_verify_check_plan(verifier, plan, input)
                 ok = ok && verified
             }
             let has_diag = if let Some(snapshot) = capture.get(0) {
-                diag_buf.append_str(check_diagnostic_json(snapshot, verifier)).is_ok()
+                diag_buf.append_str(check_diagnostic_json(snapshot, verifier, false)).is_ok()
             } else {
                 false
             }
@@ -314,7 +318,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
         if let Some(capture) = opts.check_capture {
-            capture.push(check_diagnostic_snapshot(st, in_path, kir != ""))
+            capture.push(check_diagnostic_snapshot(st, in_path, kir != "", false))
         }
         return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
@@ -662,12 +666,17 @@ fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String,
     }
 }
 
-fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) {
-    let data = kpir_encode(pir) catch { return }
+fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) -> Result[void, String] {
+    // Cache I/O is best effort. An unpublished module is a compiler error.
+    let data = kpir_encode(pir) catch error {
+        if let PirError.UnverifiedModule = error { return Err("KPIR cache requires published PIR") }
+        return Ok(void)
+    }
     defer data.destroy()
-    if data.len() > KPIR_CACHE_LIMIT { return }
-    cache.fs.mkdir_all("kpir") catch { return }
+    if data.len() > KPIR_CACHE_LIMIT { return Ok(void) }
+    cache.fs.mkdir_all("kpir") catch { return Ok(void) }
     cache.fs.write_bytes_atomic(path, data) catch {}
+    return Ok(void)
 }
 
 fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
@@ -747,7 +756,7 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             if status == 0 {
                 if let Some(open) = cache {
                     if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
-                        kpir_save_readers(open, cache_path, pir)
+                        try kpir_save_readers(open, cache_path, pir)
                     }
                 }
             }

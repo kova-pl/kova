@@ -520,7 +520,37 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
 }
 
 fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
+    let trace = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
+    let frontend = ArenaMgr.create(9223372036854775807)
+    let plans = Vec[CheckVerification].with_capacity(1)
+    let mut options = opts
+    options.check_verification = Some(plans)
+    let snapshot = with (mem: frontend) {
+        let rows = stage1_check_source_frontend(path, options, project, trace)
+        // Evacuate both graphs recursively, including diagnostic traces, lint
+        // hints and fix strings. No source records or AST handles escape.
+        if let Some(plan) = plans.pop() { plans.push(frontend.evacuate(plan)) }
+        frontend.evacuate(rows)
+    }
+    // This project is closed after the report. Cache dependencies are tracked
+    // separately by the frontend session.
+    host_reset_loaded_sources(project)
+    frontend.destroy()
+    stage_mem_mark(trace, "frontend_released")
+    let mut verifier = st_new(false)
+    verifier.trace_memory = trace
+    write_state_cell(verifier.json_diagnostics, 1)
+    if let Some(plan) = plans.get(0) {
+        let _verified = stage1_verify_check_plan(verifier, plan, path)
+    }
+    stage_mem_mark(trace, "check_report_json")
+    let report = check_diagnostic_json(snapshot, verifier, true)
+    return (report, snapshot.errors + error_count(verifier) == 0)
+}
+
+fn stage1_check_source_frontend(path: String, opts: CliOptions, project: i64, trace: bool) -> CheckDiagnosticSnapshot {
     let mut st = st_new(false)
+    st.trace_memory = trace
     st.reject_todo = opts.reject_todo
     if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf(false)) }
     st.frontend = opts.frontend
@@ -537,8 +567,8 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
             let _checked = stage1_compile_check(st, starts, path, opts, 0, false)
         }
     }
-    let report = semantic_check_snapshot(st, !opts.syntax_only, !opts.json_diagnostics)
-    return (report, error_count(st) == 0)
+    let verify = if let Some(plans) = opts.check_verification { !plans.is_empty() } else { false }
+    return check_diagnostic_snapshot(st, path, verify, !opts.json_diagnostics)
 }
 
 fn stage1_open_project(frontend: Option[HfcScope], input: String, command: String, target: String, system_libs: i64,
