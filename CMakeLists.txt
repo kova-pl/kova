@@ -94,6 +94,18 @@ if(_keel_backend_candidate)
     include(cmake/KeelBootstrapBackend.cmake)
     keel_read_bootstrap_backend("${_keel_backend_candidate}" _keel_prebuilt_backend_inputs _keel_backend_error)
     if(NOT _keel_backend_error AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+        # The MSVC build uses a native .lib for the C runtime but retains
+        # libkova_rt_core.a for the sibling archive loaded by self-link.
+        foreach(_input IN LISTS _keel_prebuilt_backend_inputs)
+            get_filename_component(_name "${_input}" NAME)
+            string(TOLOWER "${_name}" _name)
+            if(_name STREQUAL "keel_rt.lib")
+                get_filename_component(_dir "${_input}" DIRECTORY)
+                if(EXISTS "${_dir}/libkova_rt_core.a")
+                    list(APPEND _keel_prebuilt_backend_inputs "${_dir}/libkova_rt_core.a")
+                endif()
+            endif()
+        endforeach()
         keel_check_bootstrap_host_shims("${_keel_backend_candidate}" _keel_backend_error
             ${_keel_prebuilt_backend_inputs})
     endif()
