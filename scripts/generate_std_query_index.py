@@ -558,7 +558,7 @@ def build_rows(root):
         module, export = declarations[symbol]
         exact[word] = {symbol: result(module, export, members[symbol], example, preferred="recv")}
 
-    rows = dict(implementations)
+    rows = {key: sorted(group, key=rank) for key, group in implementations.items()}
     for prefix, table in (("e", exact), ("d", domains), ("a", keywords), ("l", summary), ("t", types)):
         for key, results in table.items():
             if results:

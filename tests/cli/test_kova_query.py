@@ -503,6 +503,8 @@ class KovaQueryTests(unittest.TestCase):
             self.run_query(*args, status=2)
 
     def test_impl_and_redirects(self):
+        first, = self.query_json("--impl", "Fs", "--limit=1")["results"]
+        self.assertEqual((first["owner"], first["stability"]), ("MemFs", "stable"))
         self.assertEqual(self.query_json("--impl", "HashKey.String")["results"][0]["trait"], "HashKey")
         for old, new in (("std.config", "x.config"), ("std.extract", "std.bytes.bitpack")):
             self.assertEqual(self.query_json(old)["suggestions"], [new])
