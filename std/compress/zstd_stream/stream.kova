@@ -5,6 +5,7 @@ package std.compress.zstd_stream
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
+import std.mem.buffer.{buffer_destroy}
 
 import entropy
 import xxh64
@@ -413,7 +414,7 @@ impl ZstdEncoder {
         }
         self.closed = true
         self.finished = true
-        self.output.clear()
+        zstd_release_buffer(mut self.output)
         self.output_cursor = 0
     }
 }
@@ -427,6 +428,15 @@ pub fn encode_all(data: ByteString, limits: ZstdLimits,
     try encoder.write(data)
     try encoder.finish()
     return encoder.read(encoder.available())
+}
+
+// Stream buffers always use the global heap. Detach before freeing the
+// descriptor, which owns the payload even after the buffer was drained.
+fn zstd_release_buffer(mut buffer: Bytes) -> void {
+    let handle = buffer.runtime_handle()
+    let capacity = buffer.capacity()
+    buffer = Bytes.new()
+    buffer_destroy(handle, capacity, 8)
 }
 
 fn zstd_blank_buffer(capacity: i64) -> Result[Bytes, ZstdErr] {
@@ -470,7 +480,9 @@ fn zstd_apply_seq_table(mut table: FseTable, block: SliceBytes, offset: i64,
             return Err(ZstdErr.Malformed)
         }
         table.reset()
-        table.entries.push(FseEntry { symbol: symbol, nb_bits: 0, baseline: 0 })
+        table.entries.try_push(FseEntry { symbol: symbol, nb_bits: 0, baseline: 0 }) catch {
+            return Err(ZstdErr.OutOfMemory)
+        }
         return Ok(SeqTableStep { next: offset + 1, valid: true, accuracy: 0 })
     }
     if mode == 0 {
@@ -925,7 +937,9 @@ impl ZstdDecoder {
             }
             let mut index = 0
             while index < lit_size {
-                literals.push(builtin.truncate[u8](block.at(header_size + index) & 255))
+                literals.try_push(builtin.truncate[u8](block.at(header_size + index) & 255)) catch {
+                    return Err(ZstdErr.OutOfMemory)
+                }
                 index += 1
             }
             return Ok(header_size + lit_size)
@@ -936,7 +950,9 @@ impl ZstdDecoder {
             }
             let mut index = 0
             while index < lit_size {
-                literals.push(builtin.truncate[u8](block.at(header_size) & 255))
+                literals.try_push(builtin.truncate[u8](block.at(header_size) & 255)) catch {
+                    return Err(ZstdErr.OutOfMemory)
+                }
                 index += 1
             }
             return Ok(header_size + 1)
@@ -1279,14 +1295,14 @@ impl ZstdDecoder {
         }
         self.closed = true
         self.finished = true
-        self.input.clear()
+        zstd_release_buffer(mut self.input)
         self.cursor = 0
-        self.output.clear()
+        zstd_release_buffer(mut self.output)
         self.output_cursor = 0
-        self.ll_table.reset()
-        self.of_table.reset()
-        self.ml_table.reset()
-        self.huf_table.reset()
+        self.ll_table.release()
+        self.of_table.release()
+        self.ml_table.release()
+        self.huf_table.release()
     }
 }
 

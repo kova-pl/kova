@@ -7,6 +7,7 @@ package std.compress.zstd_stream
 
 import std.collections.{Vec}
 import std.encoding.{ByteString}
+import std.mem.buffer.{buffer_destroy}
 
 /// Errors that retire a streaming handle and remain sticky until `close`.
 pub enum ZstdErr {
@@ -255,6 +256,20 @@ struct FseEntry {
     baseline: i64,
 }
 
+// Both table entry types contain only i64 fields and use global-heap Vecs.
+// Empty slices have null pointers, so expose a reserved slot if a failed
+// rebuild left an empty allocation. push_reserved never allocates.
+fn zstd_release_entries[T](mut entries: Vec[T], move placeholder: T) -> void {
+    let capacity = entries.capacity()
+    if capacity == 0 { return }
+    if entries.is_empty() {
+        entries.push_reserved(move placeholder) catch { assert(false) }
+    }
+    let data = unsafe { builtin.lossy_to[i64](builtin.addr(entries.as_slice().as_ptr())) }
+    entries = Vec[T].new()
+    buffer_destroy(data, capacity, alignof[T]())
+}
+
 struct FseTable {
     accuracy: i64,
     entries: Vec[FseEntry],
@@ -268,6 +283,11 @@ impl FseTable {
     fn reset(mut self) -> void {
         self.accuracy = 0
         self.entries.clear()
+    }
+
+    fn release(mut self) -> void {
+        self.accuracy = 0
+        zstd_release_entries[FseEntry](mut self.entries, FseEntry { symbol: 0, nb_bits: 0, baseline: 0 })
     }
 
     fn destroy(move self) -> void {
@@ -341,11 +361,11 @@ fn zstd_build_fse(mut table: FseTable, normalized: [512]i64, max_symbol: i64,
             return Err(ZstdErr.Malformed)
         }
         let bits = accuracy - zstd_highbit(next_state)
-        table.entries.push(FseEntry {
+        table.entries.try_push(FseEntry {
             symbol: symbol,
             nb_bits: bits,
             baseline: (next_state << bits) - table_size,
-        })
+        }) catch { return Err(ZstdErr.OutOfMemory) }
         state += 1
     }
     return Ok(void)
@@ -455,6 +475,11 @@ impl HufTable {
         self.entries.clear()
     }
 
+    fn release(mut self) -> void {
+        self.max_bits = 0
+        zstd_release_entries[ZstdHufEntry](mut self.entries, ZstdHufEntry { symbol: 0, nb_bits: 0 })
+    }
+
     fn destroy(move self) -> void {
         let HufTable { entries: move entries, .. } = move self
         entries.destroy()
@@ -524,7 +549,9 @@ fn zstd_build_huf(mut table: HufTable, weights: [256]i64, weight_count: i64,
             let value = ordered[symbol_offset + symbol]
             let mut repeat = 0
             while repeat < length {
-                table.entries.push(ZstdHufEntry { symbol: value, nb_bits: bits })
+                table.entries.try_push(ZstdHufEntry { symbol: value, nb_bits: bits }) catch {
+                    return Err(ZstdErr.OutOfMemory)
+                }
                 repeat += 1
             }
             position += length
@@ -681,7 +708,9 @@ fn zstd_decode_huf_stream(data: SliceBytes, mut table: HufTable,
     while output.len() - start < count {
         let index = bits.peek(table.max_bits)
         let entry = try zstd_huf_entry(mut table, index)
-        output.push(builtin.truncate[u8](entry.symbol))
+        output.try_push(builtin.truncate[u8](entry.symbol)) catch {
+            return Err(ZstdErr.OutOfMemory)
+        }
         bits.skip(entry.nb_bits)
     }
     if !bits.done() {
