@@ -129,6 +129,7 @@ def check_ratchet(compiler, directory, environment):
         report = json.loads(result.stdout)
         assert report["ok"] == (expected is None), report
         if expected is not None:
+            assert all(f.get("reason") for f in report["findings"] if f["code"] == "E1905"), report
             assert any(f["code"] == "E1905" and expected in f["message"] for f in report["findings"]), report
         else:
             assert report["findings"] == [], report
@@ -165,6 +166,12 @@ def check_ratchet(compiler, directory, environment):
 
     variants.write_text(linux + requires + ensures + identity + other)
     check(*explicit, expected="@requires on fn identity")
+    agent = run((compiler, "check", "--ci-governance", "--format=agent", *explicit),
+                directory, environment, expected=1)
+    assert len(agent.stdout.encode()) <= 1024
+    *records, summary = map(json.loads, agent.stdout.splitlines())
+    assert summary["schema"] == "kova.agent/1"
+    assert any(r["code"] == "E1905" and r["reason"] == "requires_strengthened" for r in records), records
     variants.write_text(linux + identity + other)
     check(*explicit, expected="@ensures on fn identity")
     variants.write_text('@cfg(pointer_width = 64)\n@cfg(target_os = "linux")\n' + ensures + identity + other)

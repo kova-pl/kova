@@ -272,6 +272,48 @@ fn call() -> i64 {{ return old() }}
     assert [r.get("sev", "error") for r in records] == ["error", "error", "warn"], records
 
 
+def test_reason_groups(kova):
+    source = kova.source("groups.kova", """
+fn a() -> i64 { return true }
+fn b() -> i64 { return true }
+fn c() -> i64 { return true }
+fn id[T](x: T) -> T { return x }
+fn d() -> i64 { return id[i64, bool](1) }
+fn e() -> i64 { return id[i64, bool](2) }
+fn f() -> i64 { return id[i64, bool](3) }
+""")
+    full = kova.diagnostics(source)
+    assert [d["reason"] for d in full] == ["type_mismatch"] * 3 + ["generic_arity"] * 3, full
+    records, summary = ndjson(kova.run("check", "--format=agent", source, status=1))
+    assert [r["reason"] for r in records] == ["type_mismatch", "generic_arity"] * 2, records
+    assert all(r["code"] == "E0202" and "origin_code" not in r for r in records)
+    assert [r.get("more_lines") for r in records] == [[4], [8], None, None], records
+    assert summary["suppressed"] == 2
+
+
+def test_reason_and_origin(kova):
+    pattern = kova.source("pattern.kova", "fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
+    # A recursive declaration trips cycle detection before the VM depth limit.
+    depth = kova.source("depth.kova", "".join(
+        f"comptime fn f{i}() -> i64 {{ return f{i+1}() }}\n" for i in range(66)
+    ) + "comptime fn f66() -> i64 { return 1 }\nconst DEEP = comptime f0()\n")
+    cases = [
+        (pattern, "E0844", "literal_range", "E0202"),
+        (CONFORMANCE / "v02_neg_array_slice_escape.kova", "E0712", "borrow_return", None),
+        (CONFORMANCE / "core_i7_neg_repr_transparent.kova", "E0815", "invalid_representation", None),
+        (CONFORMANCE / "core_i7_neg_comptime_arithmetic.kova", "E0813", "division_by_zero", None),
+        (depth, "E0813", "depth_limit", None),
+        (CONFORMANCE / "wb56_neg_comptime_index_bounds.kova", "E0813", "index_bounds", None),
+    ]
+    clean = kova.source("clean_reasons.kova", "fn clean() {}")
+    for source, code, reason, origin in cases:
+        compact, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+        expanded, _ = ndjson(kova.run("check", "--format=agent", "--diagnostic-page=1", clean, source, status=1))
+        for records in (kova.diagnostics(source), compact, expanded):
+            assert any(d["code"] == code and d.get("reason") == reason and d.get("origin_code") == origin
+                       for d in records), records
+
+
 def test_legacy_json_bytes(kova):
     source = kova.source("simple.kova", "fn f() -> i64 { return missing }\n")
     result = kova.run("check", "--format=json", source, status=1)
@@ -437,6 +479,8 @@ if __name__ == "__main__":
         test_capping_and_pages(kova)
         test_exact_deduplication(kova)
         test_selection_and_warnings(kova)
+        test_reason_groups(kova)
+        test_reason_and_origin(kova)
         test_legacy_json_bytes(kova)
         test_entry_points(kova)
         test_watch_and_driver_failures(kova)

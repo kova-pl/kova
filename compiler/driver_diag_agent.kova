@@ -18,6 +18,8 @@ const AGENT_BYTES: i64 = 1024
 
 struct AgentDiagnostic {
     original: String,
+    reason: String = "",
+    origin_code: String = "",
     code: String,
     file: String,
     line: i64,
@@ -30,15 +32,17 @@ struct AgentDiagnostic {
 }
 
 fn agent_read_diagnostics(envelope: String, diagnostics: Vec[AgentDiagnostic]) {
-    let entries = hps_gov_array(envelope, "diagnostics")
+    let governance = starts_with(envelope, "{\"ok\":")
+    let entries = hps_gov_array(envelope, if governance { "findings" } else { "diagnostics" })
     defer entries.destroy()
     for entry in entries {
         let code = lsp_string(entry, "code") ?? ""
-        let severity = lsp_string(entry, "severity") ?? ""
+        let severity = if governance { "error" } else { lsp_string(entry, "severity") ?? "" }
         if code != "" && (severity == "error" || severity == "warning") {
             diagnostics.push(AgentDiagnostic {
                 original: entry, code: code, warning: severity == "warning",
-                file: lsp_string(entry, "file") ?? "<cli>",
+                reason: lsp_string(entry, "reason") ?? "", origin_code: lsp_string(entry, "origin_code") ?? "",
+                file: lsp_string(entry, if governance { "scope" } else { "file" }) ?? "<cli>",
                 line: lsp_integer(entry, "line") ?? 1, col: lsp_integer(entry, "col") ?? 1,
                 message: lsp_string(entry, "message") ?? "", trace: lsp_string(entry, "trace") ?? "",
                 order: diagnostics.len(), cascade: false,
@@ -52,7 +56,7 @@ fn agent_read_output(output: String, diagnostics: Vec[AgentDiagnostic]) {
     while let Some(part) = lines.next() {
         lines = part.rest
         let line = part.value
-        if starts_with(line, "{\"diagnostics\":[") ||
+        if starts_with(line, "{\"ok\":false,\"findings\":[") || starts_with(line, "{\"diagnostics\":[") ||
             (starts_with(line, "{\"file\":") && lsp_integer(line, "error_count").is_some()) {
             agent_read_diagnostics(line, diagnostics)
         } else if starts_with(line, "{\"schema_version\":1,\"command\":\"check\",") {
@@ -114,7 +118,7 @@ fn agent_source_less(a: AgentDiagnostic, b: AgentDiagnostic) -> bool {
     return a.order < b.order
 }
 
-fn agent_group(d: AgentDiagnostic) -> String { return bmeta_quote(d.file) + d.code }
+fn agent_group(d: AgentDiagnostic) -> String { return bmeta_quote(d.file) + d.code + ":" + d.reason }
 
 fn agent_representatives(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDiagnostic]) {
     let syntax_files = HashSet[String].create()
@@ -126,7 +130,7 @@ fn agent_representatives(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentD
     for d in diagnostics { if agent_syntax(d) { let _inserted = syntax_files.insert(d.file) } }
     for d in diagnostics {
         let group = agent_group(d)
-        let key = group + f":{d.line}:{d.col}:" + bmeta_bool(d.warning) + d.message
+        let key = group + ":" + d.origin_code + f":{d.line}:{d.col}:" + bmeta_bool(d.warning) + d.message
         if seen.contains(key) { continue }
         let _inserted = seen.insert(key)
         let mut entry = d
@@ -153,13 +157,13 @@ fn agent_group_summary(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDia
     let d = selected.index_get(index)
     for i in 0..index {
         let other = selected.index_get(i)
-        if other.file == d.file && other.code == d.code { return "" }
+        if other.file == d.file && other.code == d.code && other.reason == d.reason { return "" }
     }
     let lines = Vec[i64].new()
     defer lines.destroy()
     let mut suppressed = 0
     for other in diagnostics {
-        if other.file != d.file || other.code != d.code { continue }
+        if other.file != d.file || other.code != d.code || other.reason != d.reason { continue }
         let mut shown = false
         for i in index..count {
             if selected.index_get(i).order == other.order { shown = true; break }
@@ -231,7 +235,10 @@ fn agent_compact_line(d: AgentDiagnostic, group: String) -> String {
     } else if d.trace != "" {
         detail = ",\"note\":" + bmeta_quote(agent_message(d.trace))
     }
-    return "{\"code\":" + bmeta_quote(d.code) + ",\"loc\":" + bmeta_quote(agent_location(d)) +
+    return "{\"code\":" + bmeta_quote(d.code) +
+        (if d.reason == "" { "" } else { ",\"reason\":" + bmeta_quote(d.reason) }) +
+        (if d.origin_code == "" { "" } else { ",\"origin_code\":" + bmeta_quote(d.origin_code) }) +
+        ",\"loc\":" + bmeta_quote(agent_location(d)) +
         (if d.warning { ",\"sev\":\"warn\"" } else { "" }) + ",\"msg\":" + bmeta_quote(agent_message(message)) +
         detail + hint + group + "}\n"
 }

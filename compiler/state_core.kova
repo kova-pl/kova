@@ -1,6 +1,7 @@
 package kova_stage1
 
 import diag_perf_serial
+import diagnostics.registry.{diagnostic_reason}
 import std.text.{replace_all}
 
 import opt.generic_gec.{GenericExactEntry}
@@ -111,6 +112,11 @@ struct PackageImport {
     item: String,
     compat_module: i64 = -1,
     distribution: bool = false,
+}
+
+struct DiagnosticIdentity {
+    reason: String,
+    origin_code: String,
 }
 
 struct CompilerState {
@@ -244,6 +250,7 @@ struct CompilerState {
     expect_rules: i64,
     expect_fulfilled: i64,
     diagnostic_strings: i64,
+    diagnostic_identities: Vec[DiagnosticIdentity],
     diagnostic_spans: i64,
     diagnostic_traces: HashMap[i64, String],
 
@@ -790,6 +797,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         expect_rules: svec_new(),
         expect_fulfilled: ivec_new(),
         diagnostic_strings: svec_new(),
+        diagnostic_identities: Vec[DiagnosticIdentity].new(),
         diagnostic_spans: ivec_new(),
         diagnostic_traces: HashMap[i64, String].new(),
         annotations: ivec_new(),
@@ -1395,18 +1403,32 @@ fn report_error(st: CompilerState, code: String, file: String, line: i64, col: i
 const DIAGNOSTICS_CYCLES_ONLY: i64 = 2
 
 fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64, length: i64, msg: String) {
+    save_error_from(st, code, code, file, line, col, length, msg)
+}
+
+fn save_error_from(st: CompilerState, code: String, original: String, file: String,
+                   line: i64, col: i64, length: i64, msg: String) {
     let suppression = read_state_cell(st.suppress_diagnostics)
     if suppression != 0 && (suppression != DIAGNOSTICS_CYCLES_ONLY || code != "E0810") { return }
-    save_diagnostic(st, "error", code, file, line, col, length, msg)
+    save_diagnostic_from(st, "error", code, original, file, line, col, length, msg)
     write_state_cell(st.err_count, error_count(st) + 1)
 }
 
 fn save_diagnostic(st: CompilerState, severity: String, code: String, file: String,
                    line: i64, col: i64, length: i64, msg: String) {
+    save_diagnostic_from(st, severity, code, code, file, line, col, length, msg)
+}
+
+fn save_diagnostic_from(st: CompilerState, severity: String, code: String, original: String,
+                        file: String, line: i64, col: i64, length: i64, msg: String) {
+    let reason = diagnostic_reason(original, msg)
     if let Some(diagnosed) = st.check_diagnostics { diagnosed.set(0, true) }
     if read_state_cell(st.json_diagnostics) == 0 {
         unsafe { keel_eprintln(file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + severity + "[" + code + "]: " + msg) }
     } else {
+        st.diagnostic_identities.push(DiagnosticIdentity {
+            reason: reason, origin_code: if code == original { "" } else { original },
+        })
         let _file: i64 = svec_push(st.diagnostic_strings, file)
         let _code: i64 = svec_push(st.diagnostic_strings, code)
         let _message: i64 = svec_push(st.diagnostic_strings, msg)
@@ -1442,7 +1464,7 @@ fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: St
     let span = ivec_len(st.diagnostic_spans)
     let note = if trace == "" { "" } else { replace_all(replace_all(trace, "\r", " "), "\n", " ") }
     let human = note != "" && read_state_cell(st.json_diagnostics) == 0
-    save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location),
+    save_error_from(st, diagnostic, code, svec_get(st.tok_files, location), token_line(st, location),
         ivec_get(st.tok_cols, location), length, if human { msg + " (note: " + note + ")" } else { msg })
     if note != "" && ivec_len(st.diagnostic_spans) > span {
         let _stored = st.diagnostic_traces.insert(span, note)
