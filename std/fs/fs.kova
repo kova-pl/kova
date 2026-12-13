@@ -15,8 +15,6 @@ extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_temp_dir(fs: i64) -> String
 @cfg(target_family: "native")
-extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
-@cfg(target_family: "native")
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes_handle: i64) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
@@ -133,7 +131,15 @@ impl OsFs {
 
     pub fn write_atomic(self, path: String, content: String) -> Result[void, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
-        return fs_result(unsafe { keel_fs_os_write_atomic(self.handle.raw(), path, content) })
+        return self.write_slice(path, content.as_bytes())
+    }
+
+    fn write_slice(self, path: String, data: []u8) -> Result[void, FsErr] {
+        // The native writer requires a non-null handle even for empty files.
+        let mut bytes = Bytes.try_with_capacity(if data.len() == 0 { 1 } else { data.len() }) catch { return Err(FsErr.LimitExceeded) }
+        defer bytes.destroy()
+        bytes.append_bytes(data) catch { return Err(FsErr.LimitExceeded) }
+        return self.write_bytes_atomic(path, mut bytes)
     }
 
     pub fn write_all(self, path: String, content: String) -> Result[void, FsErr] {
@@ -729,14 +735,9 @@ pub fn read_to_string(path: String) -> Result[String, FsErr] {
 pub fn write_bytes(path: String, data: []u8) -> Result[void, FsErr] {
     let (fs, name) = try file_target(path)
     defer fs.destroy()
-    let mut bytes = Bytes.new()
-    defer bytes.destroy()
-    bytes.append_bytes(data) catch { return Err(FsErr.LimitExceeded) }
-    return fs.write_bytes_atomic(name, mut bytes)
+    return fs.write_slice(name, data)
 }
 
 pub fn write_string(path: String, text: String) -> Result[void, FsErr] {
-    let (fs, name) = try file_target(path)
-    defer fs.destroy()
-    return fs.write_atomic(name, text)
+    return write_bytes(path, text.as_bytes())
 }
