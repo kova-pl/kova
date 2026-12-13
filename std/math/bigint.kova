@@ -15,8 +15,8 @@ pub enum BigIntErr {
     OutOfMemory,
 }
 
-// Arithmetic returns independent results. Spilled values are backed by a Vec
-// in the active memory scope. Release each owned result once outside an arena.
+// Arithmetic returns independent results. Spilled values own a heap buffer.
+// Release each owned result once.
 // Assigning a value copies its handle. Use clone for independent ownership.
 pub struct BigUint {
     inline: [4]u32,
@@ -45,6 +45,15 @@ fn more_limbs(a: i64, b: i64) -> i64 {
     return if a > b { a } else { b }
 }
 
+// Only callers with an infallible public signature may assert on allocation.
+fn require_limbs(allocation: Result[BigUint, BigIntErr]) -> BigUint {
+    let Ok(value) = allocation else {
+        assert_msg(false, "BigUint capacity allocation failed")
+        return BigUint.zero()
+    }
+    return value
+}
+
 impl BigUint {
     @no_alloc
     pub fn new(value: u64) -> BigUint {
@@ -68,12 +77,17 @@ impl BigUint {
     }
 
     fn with_len(count: i64) -> BigUint {
+        return require_limbs(BigUint.try_with_len(count))
+    }
+
+    fn try_with_len(count: i64) -> Result[BigUint, BigIntErr] {
         let mut value = BigUint.zero()
         value.count = count
         if count > INLINE_LIMBS {
             let capacity = if count < INLINE_LIMBS * 2 { INLINE_LIMBS * 2 } else { count }
-            let heap = buffer_alloc(0, capacity * 4, 8)
-            assert_msg(heap != 0, "BigUint capacity allocation failed")
+            let Some(bytes) = capacity.checked_mul(4) else { return Err(BigIntErr.OutOfMemory) }
+            let heap = buffer_alloc(0, bytes, 8)
+            if heap == 0 { return Err(BigIntErr.OutOfMemory) }
             let mut i = 0
             while i < count {
                 unsafe { ptr_store[u32](heap, i, 0) }
@@ -82,7 +96,7 @@ impl BigUint {
             value.heap = heap
             value.heap_capacity = capacity
         }
-        return value
+        return Ok(value)
     }
 
     fn word(self, index: i64) -> u32 {
@@ -156,13 +170,17 @@ impl BigUint {
     }
 
     pub fn clone(self) -> BigUint {
-        let mut result = BigUint.with_len(self.count)
+        return require_limbs(self.try_clone())
+    }
+
+    fn try_clone(self) -> Result[BigUint, BigIntErr] {
+        let mut result = BigUint.try_with_len(self.count)?
         let mut i = 0
         while i < self.count {
             result.put(i, self.word(i))
             i += 1
         }
-        return result
+        return Ok(result)
     }
 
     pub fn is_zero(self) -> bool { return self.count == 0 }
@@ -228,13 +246,9 @@ impl BigUint {
 
     pub fn sub(self, other: BigUint) -> Result[BigUint, BigIntErr] {
         if self.cmp(other) < 0 { return Err(BigIntErr.Underflow) }
-        return Ok(self.difference(other))
-    }
-
-    fn difference(self, other: BigUint) -> BigUint {
-        let mut result = self.clone()
+        let mut result = self.try_clone()?
         result.subtract_into(other)
-        return result.normalize()
+        return Ok(result.normalize())
     }
 
     pub fn mul(self, other: BigUint) -> BigUint {
@@ -290,13 +304,13 @@ impl BigUint {
 
     pub fn div_rem(self, divisor: BigUint) -> Result[(BigUint, BigUint), BigIntErr] {
         if divisor.is_zero() { return Err(BigIntErr.DivisionByZero) }
-        if self.cmp(divisor) < 0 { return Ok((BigUint.zero(), self.clone())) }
+        if self.cmp(divisor) < 0 { return Ok((BigUint.zero(), self.try_clone()?)) }
         if divisor.count == 1 {
-            let mut quotient = self.clone()
+            let mut quotient = self.try_clone()?
             let remainder = quotient.div_small(builtin.to[u64](divisor.word(0)))
             return Ok((quotient.normalize(), BigUint.from_u64(builtin.to[u64](remainder))))
         }
-        let mut quotient = BigUint.with_len(self.count - divisor.count + 1)
+        let mut quotient = BigUint.try_with_len(self.count - divisor.count + 1)?
         let mut remainder = BigUint.zero()
         let mut i = self.bit_len()
         while i > 0 {
@@ -576,9 +590,9 @@ impl BigInt {
             return signed(self.magnitude.add(other.magnitude), self.negative)
         }
         if self.magnitude.cmp(other.magnitude) >= 0 {
-            return signed(self.magnitude.difference(other.magnitude), self.negative)
+            return signed(require_limbs(self.magnitude.sub(other.magnitude)), self.negative)
         }
-        return signed(other.magnitude.difference(self.magnitude), other_negative)
+        return signed(require_limbs(other.magnitude.sub(self.magnitude)), other_negative)
     }
 
     pub fn add(self, other: BigInt) -> BigInt { return self.combine(other, other.negative) }
@@ -603,9 +617,9 @@ impl BigInt {
     fn mod_magnitude(self, modulus: BigUint) -> Result[BigUint, BigIntErr] {
         let remainder = self.magnitude.mod(modulus)?
         if self.negative && !remainder.is_zero() {
-            let positive = modulus.difference(remainder)
+            let positive = modulus.sub(remainder)
             remainder.release()
-            return Ok(positive)
+            return positive
         }
         return Ok(remainder)
     }
