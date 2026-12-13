@@ -71,7 +71,7 @@ def package_entries(root, requested):
         name: row for name, row in manifest["packages"].items()
         if name.startswith("std.") and row["tier"] not in ("TIER1_FREEZE", "INTERNAL_ONLY")
     }
-    sources, modules = scan_std(root, batteries)
+    sources, modules = scan_std(root, batteries, manifest.get("query_files"))
     modules = {name: source for name, source in modules.items() if signatures_in_module(source, sources, modules)}
     if requested:
         for name in sorted(set(requested)):

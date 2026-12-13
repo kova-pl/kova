@@ -20,7 +20,7 @@ class CharterTests(unittest.TestCase):
     def test_manifest_cutover(self):
         packages = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())["packages"]
         internal = {name for name, row in packages.items() if row.get("visibility") == "internal"}
-        self.assertEqual(internal, {"std.sys", "std.internal", "std.contracts"})
+        self.assertEqual(internal, {"std.sys", "std.internal", "std.contracts", "std.recipes"})
         experimental = set()
         for source in (ROOT / "std").rglob("*.kova"):
             experimental.update(re.findall(
@@ -33,7 +33,7 @@ class CharterTests(unittest.TestCase):
         rows = table("Tier")
         self.assertCountEqual([row[0] for row in rows], expected.keys())
         counts = {"TIER1_FREEZE": 23, "STD_EXPERIMENTAL": 12,
-                  "MOVE_TO_X": 13, "INTERNAL_ONLY": 3}
+                  "MOVE_TO_X": 13, "INTERNAL_ONLY": 4}
         for tier, count, names in rows:
             with self.subTest(tier=tier):
                 self.assertEqual(int(count), counts[tier])

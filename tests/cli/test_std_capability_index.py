@@ -48,13 +48,14 @@ class CapabilityIndexTests(unittest.TestCase):
             assert private[4:] not in index["Stable"] + index["Beta"]
             assert not list((tmp_path / "std").glob(private + ".*"))
             assert private not in summary.decode() + signatures
-        assert not any("internal" in path.name or path.name.startswith("x.") for path in (tmp_path / "std").iterdir())
+        assert not any("internal" in path.name for path in (tmp_path / "std").iterdir())
 
 
     def test_only_public_stable_and_beta_exports(self):
         tmp_path = self.directory
         (tmp_path / "contracts").mkdir()
         (tmp_path / "contracts/std_core_manifest.json").write_text(json.dumps({
+            "query_files": {"std/sample.kova": "std.sample"},
             "packages": {
                 "std.sample": {"tier": "TIER1_FREEZE"},
                 "std.draft": {"tier": "TIER1_FREEZE", "stability": "Experimental"},
@@ -99,8 +100,10 @@ class CapabilityIndexTests(unittest.TestCase):
         assert b"JsonCursor.expect_eof" in compact
         assert b"pub fn encode[T: JsonEncode](value: T) -> String" in compact
         assert b"pub " in kova.run("std", "bytes.bitpack", "--compact").stdout
+        assert b"pub " in kova.run("std", "x.toml", "--compact").stdout
+        assert b"TarEntry" in kova.run("std", "x.archive.tar", "--compact").stdout
         for invalid in ("../std.json", "std.internal", "std.internal.rt", "std.sys", "std.contracts",
-                        "archive.tar", "x.archive.tar", "x.toml"):
+                        "archive.tar", "x.archive.unknown", "x.unknown"):
             rejected = kova.run("std", invalid, "--compact", status=1)
             assert not rejected.stdout
             assert b"no offline signature slice" in rejected.stderr

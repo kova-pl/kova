@@ -24,7 +24,7 @@ def sdk(kova, monkeypatch):
 
 
 @pytest.mark.parametrize("module", [
-    "std.internal", "std.contracts", "std.internal.task.{is_canceled}", "std.contracts.math",
+    "std.internal", "std.contracts", "std.recipes", "std.recipes.io_read_exact", "std.internal.task.{is_canceled}", "std.contracts.math",
     "std.sys", "std.sys.workspace", "core.obs", "core.atomic", "core.obs.task_context",
 ])
 def test_reserved_import(kova, module):

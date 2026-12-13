@@ -17,7 +17,7 @@ below before comparing the freeze. Internal visibility always takes precedence.
 | TIER1_FREEZE | 23 | std.bytes, std.collections, std.encoding, std.err, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
 | STD_EXPERIMENTAL | 12 | std.alloc, std.cli, std.compress, std.crypto, std.http, std.meta, std.obs, std.signal, std.testing, std.tls, std.unicode, std.uuid |
 | MOVE_TO_X | 13 | x.archive, x.cache, x.config, x.csv, x.decimal, x.diag, x.dotenv, x.resilience, x.schema, x.semver, x.toml, x.validate, x.yaml |
-| INTERNAL_ONLY | 3 | std.sys, std.contracts, std.internal |
+| INTERNAL_ONLY | 4 | std.sys, std.contracts, std.internal, std.recipes |
 
 - Core public contracts stay compatible through 0.5.x. Isolate unstable
   items such as advanced memory managers and reactors with item-level

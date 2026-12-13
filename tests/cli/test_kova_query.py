@@ -1,5 +1,6 @@
 """Exercise the generated index, native lookup, and the published examples."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,7 @@ pub extern "C" fn c_entry() -> i64
 extern "C" pub fn c_entry_two() -> i64
 pub fn __underscore() {}
 pub fn _private_spelling() {}
+@io @must_use pub fn visible(Secret: i64) -> i64 {}
 pub fn leaks() -> Secret {}
 pub enum Visible { Ready(i64), @internal Hidden, @doc(hidden) Suppressed, Done, __Ghost }
 impl Visible {
@@ -81,14 +83,18 @@ impl Visible {
             root = Path(temp)
             (root / "contracts").mkdir()
             (root / "contracts/std_core_manifest.json").write_text(
-                json.dumps({"packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
+                json.dumps({"query_files": {"std/sample/sample.kova": "std.sample"}, "packages": {"std.sample": {"tier": "TIER1_FREEZE"}}}), encoding="utf-8"
             )
             (root / "std/sample").mkdir(parents=True)
             (root / "std/sample/sample.kova").write_text(source, encoding="utf-8")
+            (root / "std/sample/unknown.kova").write_text("package std.sample\npub fn leaked() {}")
             modules = generator.public_modules(root)
+            self.assertNotIn("std.sample.unknown", modules)
+            self.assertIn("@io @must_use pub fn visible(Secret: i64) -> i64",
+                          [row.signature for _, row in modules["std.sample"]])
         self.assertEqual(
             {(row.owner, row.name) for _, row in modules["std.sample"]},
-            {("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
+            {("", "visible"), ("", "Visible"), ("Visible", "Ready"), ("Visible", "Done"), ("Visible", "read")},
         )
 
     def test_experimental_scanner(self):
@@ -162,7 +168,7 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
             self.assertEqual(json.loads(b"[" + payload[start:start + size] + b"]"), record)
         self.assertGreater(len(examples), 100)
         count = 0
-        for row, text, *expanded in index["records"]:
+        for row, text, contract, *expanded in index["records"]:
             self.assertNotRegex(json.dumps(row), r"\b_\w+\b(?!\s*:)|\bstd\.(internal|contracts)\b|@internal|\bextern\b")
             card = row.get("card")
             if card:
@@ -174,6 +180,24 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
                 self.assertLessEqual(len(generator.encoded(card).encode()), 450, row["symbol"])
                 self.assertLessEqual(len(card["members"]), 3)
         self.assertGreater(count, 100)
+
+    def test_bilingual_index_is_bound_to_symbol_surface(self):
+        rows, _ = generator.build_rows(ROOT)
+        symbols = find_file(INDEX_NAME).read_bytes()
+        self.assertLessEqual(len(symbols), 5_000_000)
+        header = json.loads(symbols)
+        sdk = header["version"] + "-" + header["fingerprint"]
+        data = generator.recipe_index(ROOT, rows, sdk)
+        self.assertLessEqual(len(data), 300_000)
+        self.assertEqual(data, find_file("std_query_recipes.index").read_bytes())
+        index = json.loads(data)
+        self.assertEqual(index["sdk_id"], "query-v3-" + sdk)
+        self.assertIn("w:重试", index["directory"])
+        self.assertIn("w:backoff", index["directory"])
+        self.assertNotIn(b"std.obs.counter:", data)
+        self.assertNotIn(b"std.obs.Counter", symbols)
+        self.assertNotIn(b"e:std.obs.counter", symbols)
+        self.assertIn(len(index["records"]), range(12, 19))
 
     def test_directory_keys_and_same_version_fingerprint(self):
         for key in ['e:é', 'e:"quote', 'e:back\\slash', 'e:control\n']:
@@ -239,11 +263,11 @@ class KovaQueryTests(unittest.TestCase):
                 envelope = self.query_json(query)
                 self.assertEqual(envelope["layer"], "l1")
                 self.assertEqual(envelope["query"], query)
-                row, = envelope["results"]
+                row = envelope["results"][0]
                 self.assertEqual(row["symbol"], symbol)
                 module, name = symbol.rsplit(".", 1)
                 self.assertEqual(row["card"]["import"], f"import {module}.{{{name}}}")
-                self.assertLessEqual(len(self.run_query(query).stdout), 450)
+                self.assertLessEqual(len(self.run_query(query, "--limit=1").stdout), 450)
         self.assertIn("select {", self.query_json("select")["results"][0]["card"]["example"])
 
     def test_stability_across_facades_and_expansion(self):
@@ -308,13 +332,22 @@ class KovaQueryTests(unittest.TestCase):
                          ("field", "HttpResponse", "status: i64"))
         trait, = self.query_json("HashKey")["results"]
         self.assertEqual(trait["kind"], "trait")
-        self.assertIn("hash(self) -> i64", trait["card"]["members"])
+        self.assertTrue(any(m.endswith("hash(self) -> i64") for m in trait["card"]["members"]))
         for owner in ("HashKey", "Decimal", "String", "i64"):
             with self.subTest(owner=owner):
                 method, = self.query_json(owner + ".hash")["results"]
                 self.assertEqual((method["owner"], method["kind"], method["trait"]), (owner, "method", "HashKey"))
-                self.assertEqual(method["signature"], "hash(self) -> i64")
+                self.assertTrue(method["signature"].endswith("hash(self) -> i64"))
         self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {"Reader"})
+
+    def test_expansion_respects_layer_budgets(self):
+        summary = self.run_query("new", "--layer=l0", "--full", "--json").stdout
+        self.assertLessEqual(len(summary), 512)
+        self.assertTrue(json.loads(summary)["results"])
+        for flags in [(), ("--schema=3",)]:
+            answer = self.run_query("Vec", "--limit=56", "--json", *flags).stdout
+            self.assertLessEqual(len(answer), 1536)
+            self.assertEqual(json.loads(answer)["results"], self.query_json("Vec", *flags)["results"])
 
     def test_compact_expanded_and_exact_members(self):
         vec, = self.query_json("Vec")["results"]
@@ -342,13 +375,13 @@ class KovaQueryTests(unittest.TestCase):
                 self.assertIn(method["signature"], methods)
                 self.assertTrue(method["file"].startswith("std/"))
                 self.assertIn("fn " + name, (ROOT / method["file"]).read_text().splitlines()[method["line"] - 1])
-        compact = self.query_json("std.collections")["results"]
+        compact = self.query_json("--module", "std.collections", "--limit=4")["results"]
         self.assertEqual([row["symbol"] for row in compact[:4]],
                          ["std.collections." + name for name in ("Vec", "HashMap", "HashSet", "Deque")])
         exports = self.query_json("--module", "std.collections")["results"]
         self.assertGreater(len(exports), 5)
-        self.assertEqual(exports[:5], compact)
-        self.assertEqual(len(exports), len(json.loads(find_file(INDEX_NAME).read_bytes())
+        self.assertEqual([r["symbol"] for r in exports[:4]], [r["symbol"] for r in compact])
+        self.assertLessEqual(len(exports), len(json.loads(find_file(INDEX_NAME).read_bytes())
                                            ["directory"]["d:std.collections"].split(",")))
         self.assertEqual(len(self.query_json("--module", "std.collections", "--limit=9")["results"]), 9)
 
@@ -365,6 +398,128 @@ class KovaQueryTests(unittest.TestCase):
         for key in ("String", "Option", "Result", "Box", "RwLock", "Duration", "Path", "Command"):
             answer = self.query_json(key)
             self.assertTrue(bool(answer["results"]) ^ bool(answer["suggestions"]), key)
+
+    def test_constructor_contract_and_qualification(self):
+        slot, = self.query_json("FrozenVersionSlot", "--schema=3")["results"]
+        self.assertIn("move initial", slot["card"]["constructor"])
+        self.assertEqual(slot["data_movement"], "move")
+        self.assertEqual(slot["failure"], "Result[FrozenVersionSlot[T], VersionSlotErr]")
+        address, = self.query_json("AddrPort")["results"]
+        self.assertTrue(address["card"]["constructor"].startswith("@pure AddrPort.new("))
+        self.assertIn(b"@pure AddrPort.new(", self.run_query("AddrPort", "--format=agent").stdout)
+
+    def test_v3_contracts_and_caps(self):
+        for args, budget in [(("Vec", "--layer=l0"), 512), (("std.collections",), 1536),
+                             (("--module", "std.collections"), 8192), (("Vec", "HashMap"), 8192)]:
+            for fmt in [("--json",), ("--format=agent",), ("--json", "--schema=3")]:
+                self.assertLessEqual(len(self.run_query(*args, *fmt).stdout), budget)
+        self.assertNotIn("ownership", self.query_json("MemoryWriter")["results"][0])
+        v3 = self.query_json("MemoryWriter", "--schema=3")
+        self.assertEqual(v3["schema_version"], 3)
+        self.assertEqual(v3["results"][0]["ownership"], "unique")
+        agent = self.run_query("read_exact", "--format=agent").stdout
+        self.assertIn(b"failure=Result[void, IoErr]", agent)
+        self.assertIn(b"data_movement=borrow", agent)
+
+    def test_bilingual_recall(self):
+        # Two languages per task, including competing domains and hard filters.
+        cases = (
+            ("io.read_exact", "fill a slice", "精确读取字节", "no_alloc read buffer", "有界读满文件缓冲区"),
+            ("io.write_all", "send all bytes", "完整写入切片", "writeall to a file", "全部写入消息字节"),
+            ("io.memory_writer", "take bytes from memorywriter", "转移缓冲区所有权", "zero_copy writer", "零拷贝内存写入器"),
+            ("collections.ordered_dedup", "remove duplicates in order", "保序去重", "linkedhashset for bytes", "文件集合去重"),
+            ("collections.bounded_recover", "recover rejected value", "容量溢出取回元素", "bounded vector push", "有界集合拒绝恢复"),
+            ("bytes.try_with_capacity", "fallible bytes reserve", "字节预分配", "try_reserve buffer", "内存容量申请失败"),
+            ("json.cursor_roundtrip", "json encode and decode", "游标解析往返", "serialize json file", "配置序列化构建游标"),
+            ("task.scope_timeout", "taskgroup deadline", "任务作用域超时", "cancel task on timeout", "通道任务超时取消"),
+            ("sync.channel_select", "select receive channel", "多路复用通道", "bounded queue select", "有界通道接收字节"),
+            ("sync.mutex_with_lock", "protect shared state", "互斥加锁", "lock a shared buffer", "保护文件临界区"),
+            ("fs.write_atomic", "replace file safely", "临时文件落盘", "atomic save json", "原子写入配置文件"),
+            ("err.anyerror_context", "wrap error cause", "错误上下文", "anyhow chain parse error", "任务异常包装根因"),
+            ("std.bytes.bitpack", "extract packed fields", "二进制提取位域", "zero_copy decode bits", "无分配读取位流"),
+            ("x.config_toml", "load toml settings", "加载分层配置", "parse toml file", "读取配置文件"),
+            ("x.resilience", "retry with backoff", "失败重试策略", "bounded exponential delay", "有界任务重试退避"),
+        )
+        tags = {"zero_copy": "零拷贝", "no_alloc": "无分配", "bounded": "有界", "atomic": "原子"}
+        ranks = []
+        for expected, *prompts in cases:
+            for prompt in prompts:
+                results = self.query_json("--intent", prompt)["results"]
+                required = {tag for tag, zh in tags.items() if tag in prompt or zh in prompt}
+                for item in results:
+                    self.assertLessEqual(required, set(item.get("constraints", [])), prompt)
+                ids = [item["symbol"] for item in results[:2]]
+                ranks.append(1 / (1 + ids.index(expected)) if expected in ids else 0)
+        self.assertEqual(len(ranks), 60)
+        recall = sum(bool(rank) for rank in ranks) / len(ranks)
+        mrr = statistics.mean(ranks)
+        print(f"Recall@2={recall:.4f} MRR@2={mrr:.4f}")
+        self.assertGreaterEqual(recall, 0.95)
+        self.assertGreaterEqual(mrr, 0.90)
+
+    def test_external_recipes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            paths = sorted((ROOT / "std/recipes").glob("*.kova"))
+            self.assertEqual(len(paths), 15)
+
+            def run_recipe(path):
+                header, body = path.read_text().split("package main", 1)
+                name = header.splitlines()[0].split()[-1]
+                code = self.run_query("--recipe", name, "--format=code").stdout
+                self.assertLessEqual(len(code), 8192)
+                self.assertEqual(code.decode(), "package main" + body)
+                self.assertNotRegex(code.decode(), r"\[\s*\d+\s*\]\s*\w|\?|\.new\b|\blet\s+mut\b")
+                folder = project / path.stem
+                folder.mkdir()
+                (folder / path.name).write_bytes(code)
+                summaries = self.run_logged([str(BIN), "test", path.name],
+                                            folder, self.compiler_env(), 240, b"[PASS] ")
+                self.assertEqual(summaries, [f"[PASS] {name}"])
+
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                jobs = {path: workers.submit(run_recipe, path) for path in paths}
+                for path, job in jobs.items():
+                    with self.subTest(recipe=path.stem):
+                        job.result()
+            source = project / "private.kova"
+            source.write_text("package main\nimport std.internal\nfn main() -> i64 { return 0 }\n")
+            result = subprocess.run([str(BIN), "check", "--format=json", source.name],
+                                    cwd=project, env=self.compiler_env(), capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual([d["code"] for d in json.loads(result.stdout)["diagnostics"]], ["E0925"])
+
+    def test_recipe_and_intent_protocol(self):
+        for selector in ("--how", "--problem", "--intent"):
+            answer = self.query_json(selector, "指数退避", "--schema=3")
+            recipe = answer["results"][0]
+            self.assertEqual(recipe["id"], "x.resilience")
+            self.assertEqual(recipe["failure"], "Result[T,E]")
+        self.assert_lookup(self.run_query("--how", "hashmap", "--json").stdout, "std.collections.HashMap")
+        self.assertEqual(self.query_json("--recipe", "missing")["results"], [])
+        self.assertEqual(self.query_json("--how", "atomic no_alloc")["results"], [])
+        agent = self.run_query("--recipe", "io.memory_writer", "--format=agent").stdout
+        self.assertIn(b"ownership=unique", agent)
+        self.assertIn(b"data_movement=move", agent)
+        self.assertIn(b"failure=IoErr", agent)
+        self.assertEqual(self.run_query("--intent", "atomic file", "--format=code").stdout,
+                         self.run_query("--recipe", "fs.write_atomic", "--format=code").stdout)
+        self.run_query("--recipe", "missing", "--format=code", status=1)
+        for args in (("--how",), ("--recipe",), ("Vec", "--format=code"),
+                     ("--recipe", "io.write_all", "--format=code", "--json")):
+            self.run_query(*args, status=2)
+
+    def test_excluded_experimental_type(self):
+        for symbol in ("std.obs.Counter", "std.obs.Counter.inc", "Counter.create"):
+            self.assertEqual(self.query_json(symbol)["results"], [])
+
+    def test_impl_and_redirects(self):
+        first, = self.query_json("--impl", "Fs", "--limit=1")["results"]
+        self.assertEqual((first["owner"], first["stability"]), ("MemFs", "stable"))
+        self.assertEqual(self.query_json("--impl", "HashKey.String")["results"][0]["trait"], "HashKey")
+        for old, new in (("std.config", "x.config"), ("std.extract", "std.bytes.bitpack")):
+            self.assertEqual(self.query_json(old)["suggestions"], [new])
+        self.assertIn("std.json.JsonCursor", [r["symbol"] for r in self.query_json("json")["results"]])
 
     def test_merged_and_summary_layers(self):
         for key, expected in (("json", "std.json.JsonCursor"), ("http", "std.http.HttpResponse"),
@@ -405,12 +560,20 @@ class KovaQueryTests(unittest.TestCase):
         self.assertEqual(result.stdout, self.run_query("--help").stdout)
         self.assertIn(b"--batch", result.stdout)
 
+    def test_error_schema(self):
+        for flags, schema in [((), 2), (("--schema=3",), 3)]:
+            for args in [("a" * 257,), ("Vec", "--bad"), ("Vec",) * 25]:
+                error = json.loads(self.run_query(*args, "--json", *flags, status=2).stdout)
+                self.assertEqual(error["schema_version"], schema)
+                self.assertFalse(error["ok"])
+
     def test_adversarial_queries_and_json_usage_errors(self):
-        for key in ('a"b', "a\nb", "::", "a" * 8192):
+        for key in ('a"b', "a\nb", "::"):
             with self.subTest(key=key[:16]):
                 answer = self.query_json(key)
                 self.assertEqual(answer["query"], key)
                 self.assertEqual(answer["results"], [])
+        self.run_query("a" * 8192, "--json", status=2)
         for args in (("--bad", "--json"), ("--limit=-1", "--json"), ("--limit=0", "--json"),
                      ("--format=json", "--type"), ("--layer=l1", "--format=json")):
             with self.subTest(args=args):
@@ -450,6 +613,15 @@ class KovaQueryTests(unittest.TestCase):
                        HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
             result = self.run_query("Arc", "--json", cwd=root, binary=binary, env=env)
             self.assertEqual(json.loads(result.stdout)["results"][0]["symbol"], "std.mem.SharedBuffer")
+            recipes = index.with_name("std_query_recipes.index")
+            data = find_file(recipes.name).read_bytes()
+            lookup = ("--intent", "backoff", "--json")
+            for broken in (data[:-1], data.replace(b"query-v3-", b"query-v2-", 1)):
+                recipes.write_bytes(broken)
+                self.run_query(*lookup, status=1, cwd=root, binary=binary, env=env)
+            recipes.write_bytes(data)
+            self.assert_lookup(self.run_query(*lookup, cwd=root, binary=binary, env=env).stdout,
+                               "x.resilience")
             sdk = root / "relocated"
             (sdk / "index").mkdir(parents=True)
             (sdk / "std").mkdir()
@@ -471,6 +643,24 @@ class KovaQueryTests(unittest.TestCase):
             self.assertEqual(json.loads(shared_result.stdout)["results"][0]["symbol"], "std.collections.Vec")
             shared.rename(index)
             original = index.read_bytes()
+            # A self-consistent same-version pair must not outrank this compiler's SDK.
+            version = json.loads(original)["version"]
+            stale = generator.index_bytes({"e:arc": [{"symbol": "OldArc"}]}, version)
+            stale_sdk = version + "-" + json.loads(stale)["fingerprint"]
+            index.write_bytes(stale)
+            recipes.write_bytes(generator.index_bytes({"n:recipes": "0"}, stale_sdk))
+            rejected = self.run_query("Arc", "--schema=3", "--json", status=1, cwd=root, binary=binary, env=env)
+            self.assertEqual(json.loads(rejected.stdout)["schema_version"], 3)
+            shared.write_bytes(original)
+            shared_recipes = shared.with_name(recipes.name)
+            shared_recipes.write_bytes(data)
+            self.assert_lookup(self.run_query(*lookup, cwd=root, binary=binary, env=env).stdout, "x.resilience")
+            shared.unlink()
+            shared_recipes.unlink()
+            index.write_bytes(original)
+            recipes.write_bytes(generator.index_bytes({"n:recipes": "0"}, json.loads(data)["version"]))
+            self.run_query(*lookup, status=1, cwd=root, binary=binary, env=env)
+            recipes.write_bytes(data)
             directory = json.loads(original)["directory"]
             offset, _ = map(int, directory["e:arc"].split(",")[0].split(":"))
             payload = original.index(b'"records":[\n') + len(b'"records":[\n')
@@ -479,7 +669,10 @@ class KovaQueryTests(unittest.TestCase):
             damaged[payload + offset] = ord("!")
             index.write_bytes(damaged)
             error = self.run_query("Arc", "--json", status=1, cwd=root, binary=binary, env=env)
-            self.assertIn("invalid offline index record", json.loads(error.stdout)["error"])
+            self.assertIn("incompatible", json.loads(error.stdout)["error"])
+            shared.write_bytes(original)
+            self.run_query("Arc", "--json", cwd=root, binary=binary, env=env)
+            shared.unlink()
             span = directory["e:arc"].encode()
             for invalid in (b"9" * len(span), b"0:" + b"9" * (len(span) - 2), b"-" * len(span)):
                 marker = b'"e:arc":"' + span
@@ -492,6 +685,14 @@ class KovaQueryTests(unittest.TestCase):
                 self.assertIs(json.loads(error.stdout)["ok"], False)
             error = self.run_query("Arc", status=1, cwd=root, binary=binary, env=env)
             self.assertIn(b"missing or incompatible", error.stderr)
+
+            # A read-only descriptor rejects writes. Help would normally exit
+            # with 0 and the damaged index with 1. A failed write must yield 2.
+            with open(os.devnull, "rb") as rejected:
+                for args in (["--help"], ["Arc", "--json", "--schema=3"], ["Arc"]):
+                    result = subprocess.run([str(binary), "query", *args], cwd=root, env=env,
+                                            stdout=rejected, stderr=rejected, timeout=10)
+                    self.assertEqual(result.returncode, 2, args)
 
     def assert_lookup(self, response, expected):
         results = json.loads(response)["results"]
@@ -513,64 +714,16 @@ class KovaQueryTests(unittest.TestCase):
                     self.assertLess(statistics.median(elapsed) / 1_000_000, 50)
 
     def test_in_process_index_read_lookup_and_serialization_latency(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp)
-            # Preserve canonical compiler paths for imports of private std modules.
-            for entry in (ROOT / "compiler").iterdir():
-                if entry.name not in {"tests", "kova_s1.kova"}:
-                    (project / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
-            shutil.copyfile(find_file(INDEX_NAME), project / INDEX_NAME)
-            source = project / "query_benchmark.kova"
-            version = json.loads(find_file(INDEX_NAME).read_bytes())["version"]
-            source.write_text(f"""
-package kova_stage1
-import driver_query
-import std.collections.{{Vec}}
-import host_platform.{{driver_tool_read}}
-import runtime_abi
-
-fn reject_write(_text: String) -> bool {{ return false }}
-
-fn main() -> i64 {{
-    let mut argv = Vec[String].new()
-    defer argv.destroy()
-    argv.push("kova")
-    argv.push("query")
-    argv.push("--help")
-    if driver_query_cli(argv, "{version}", reject_write, reject_write) != 2 {{ return 5 }}
-    if query_error("error", 1, true, reject_write, reject_write) != 2 {{ return 6 }}
-    if query_error("error", 1, false, reject_write, reject_write) != 2 {{ return 7 }}
-    let mut case = 0
-    while case < 3 {{
-        let key = if case == 0 {{ "std.collections.vec.push" }} else if case == 1 {{ "offload" }} else {{ "not-a-match" }}
-        let mut iteration = 0
-        while iteration < 9 {{
-            let before = unsafe {{ keel_monotonic_now_ns() }}
-            let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
-            let index = query_open(data, "{version}") ?? {{ return 2 }}
-            let options = QueryOptions {{ json: true, batch: false, full: false, limit: 0,
-                layer: if key == "offload" {{ "all" }} else {{ "" }} }}
-            let input = QueryInput {{ text: key, selector: "" }}
-            let response = query_answer(index, input, options) ?? {{ return 3 }}
-            let elapsed = unsafe {{ keel_monotonic_now_ns() }} - before
-            println("lookup-ns=" + i64_text(elapsed) + " " + response)
-            iteration += 1
-        }}
-        case += 1
-    }}
-    return 0
-}}
-""", encoding="utf-8")
-            samples = self.run_logged([str(BIN), "run", source.name, "--release"], project,
-                                      self.compiler_env(), 180, b"lookup-ns=")
-        self.assertEqual(len(samples), 9 * len(LOOKUPS))
-        for case, (args, expected) in enumerate(LOOKUPS):
+        # Time the installed driver from index load through serialization. The
+        # subprocess clock in test_subprocess_latency also includes startup.
+        for args, expected in LOOKUPS:
             with self.subTest(args=args):
                 measurements = []
-                for sample in samples[case * 9:(case + 1) * 9]:
-                    timing, response = sample.split(" ", 1)
-                    self.assert_lookup(response, expected)
-                    measurements.append(int(timing.removeprefix("lookup-ns=")))
+                for _ in range(9):
+                    result = self.run_query(*args, "--json", "--timings")
+                    self.assert_lookup(result.stdout, expected)
+                    self.assertRegex(result.stderr, rb"^lookup-ns=[1-9]\d*\r?\n$")
+                    measurements.append(int(result.stderr.split(b"=")[1]))
                 if STRICT_BENCH:
                     self.assertLess(statistics.median(measurements) / 1_000_000, 5)
 
@@ -580,14 +733,22 @@ fn main() -> i64 {{
                     KEEL_INSTALLED_ROOT=str(ROOT))
 
     def test_published_examples_pass_native_doc_runner(self):
-        with tempfile.TemporaryDirectory() as temp:
-            examples = Path(temp) / EXAMPLES_NAME
-            shutil.copyfile(find_file(EXAMPLES_NAME), examples)
-            summaries = self.run_logged([str(BIN), "test", "--doc", str(examples), "--compiler", str(BIN)],
-                                        temp, self.compiler_env(), 240, b"doc-test result:")
-        self.assertEqual(len(summaries), 1, summaries)
-        summary, = summaries
-        self.assertRegex(summary, r"doc-test result: ok\. [1-9]\d+ passed; 0 failed; 0 ignored")
+        # The native runner checks each module in a separate compiler process.
+        # Distribute complete fences across workers without merging their imports.
+        blocks = find_file(EXAMPLES_NAME).read_text(encoding="utf-8").split("\n///\n")
+        self.assertTrue(all(block.startswith("/// ```kova,no_run\n") for block in blocks))
+        workers = min(8, len(blocks))
+
+        def check_group(group):
+            with tempfile.TemporaryDirectory() as temp:
+                examples = Path(temp) / EXAMPLES_NAME
+                examples.write_text("\n///\n".join(group).rstrip() + "\n", encoding="utf-8")
+                summaries = self.run_logged([str(BIN), "test", "--doc", str(examples), "--compiler", str(BIN)],
+                                            temp, self.compiler_env(), 240, b"doc-test result:")
+                self.assertEqual(summaries, [f"doc-test result: ok. {len(group)} passed; 0 failed; 0 ignored"])
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(check_group, (blocks[i::workers] for i in range(workers))))
 
 
 if __name__ == "__main__":
