@@ -117,6 +117,60 @@ def metadata_inputs(metadata, source, root):
     return json.loads(header), inputs
 
 
+def valid_hex(value, width):
+    return isinstance(value, str) and len(value) == width and bool(re.fullmatch("[0-9a-f]+", value))
+
+
+def valid_fact_row(row):
+    # Wire v3 stores one value vector per result/parameter plus function effects.
+    if not isinstance(row, list) or len(row) != 5:
+        return False
+    kind, symbol, signature, values, effects = row
+    if (kind not in ("fn", "type") or not isinstance(symbol, str) or not symbol
+            or not valid_hex(signature, 64) or not isinstance(values, list) or not values
+            or (kind == "type" and len(values) != 1)):
+        return False
+
+    def vector(items, fields, required=()):
+        return (isinstance(items, list) and len(items) == len(fields)
+                and all((item is None and i not in required) or
+                        (type(item) is field and (field is bool or 0 <= item < 2**63))
+                        for i, (item, field) in enumerate(zip(items, fields))))
+
+    value_types = (int, int, int, int, int, int, int, int, bool, int, bool, int)
+    effect_types = (int, int, bool, int, bool, int, bool, bool, bool)
+    return (all(vector(value, value_types, (0, 1, 2, 3, 4, 9)) for value in values)
+            and vector(effects, effect_types))
+
+
+def validate_metadata(document, name):
+    if not isinstance(document, dict):
+        raise ValueError(f"invalid metadata emitted for {name}")
+    version = document.get("version")
+    fingerprint = document.get("fingerprint")
+    summary = document.get("summary")
+    if (type(version) is not int or version not in (1, 2, 3)
+            or not isinstance(fingerprint, str) or not fingerprint or not isinstance(summary, dict)):
+        raise ValueError(f"invalid metadata emitted for {name}")
+    facts = summary.get("semantic_facts")
+    if version >= 2 and (not isinstance(facts, list) or len(facts) != 4
+                         or type(facts[0]) is not int or facts[0] != version
+                         or not isinstance(facts[1], str) or not facts[1].strip()):
+        raise ValueError(f"invalid v{version} semantic facts or target emitted for {name}")
+    if version == 3:
+        layers = summary.get("bmeta_layers")
+        if (not valid_hex(fingerprint, 16) or document.get("semantic_fingerprint") != fingerprint
+                or not isinstance(layers, dict) or layers.get("abi") != "l3_abi_v3"
+                or layers.get("l3_anchored_to_l1") is not True
+                or not all(valid_hex(layers.get(key), 16) for key in
+                           ("l1_public_contract", "l2_private_impl_summary", "l3_entry_abi"))
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_ .-]*", facts[1])
+                or not valid_hex(facts[2], 64) or not isinstance(facts[3], list)
+                or not all(valid_fact_row(row) for row in facts[3])):
+            raise ValueError(f"invalid v3 metadata emitted for {name}")
+    return summary
+
+
 def precompile(args, root, staging):
     env = {
         **os.environ, "KEEL_SOURCE_ROOT": str(root), "KOVA_STD_DIR": str(root / "std"),
@@ -143,17 +197,7 @@ def precompile(args, root, staging):
         options = [source, f"--target={args.target}", "--opt=0", "--backend=llvm"]
         invoke([args.kova, "check", *options, "--emit-sema-json", "--emit-bmeta"], root, env, log, metadata)
         document, inputs = metadata_inputs(metadata, source, root)
-        version = document.get("version")
-        fingerprint = document.get("fingerprint")
-        if type(version) is not int or version not in (1, 2) or not isinstance(fingerprint, str) or not fingerprint:
-            raise ValueError(f"invalid metadata emitted for {name}")
-        summary = document["summary"]
-        if version == 2:
-            # The v2 semantic facts section carries the target layout at index 1.
-            facts = summary.get("semantic_facts")
-            if (not isinstance(facts, list) or len(facts) != 4 or facts[0] != 2
-                    or not isinstance(facts[1], str) or not facts[1]):
-                raise ValueError(f"invalid v2 semantic facts or target emitted for {name}")
+        summary = validate_metadata(document, name)
         invoke([args.kova, "check", *options, "--emit-llvm"], root, env, log, ir)
         isolated, exports = archive_ir(ir.read_text(encoding="utf-8"), summary)
         ir.write_text(isolated, encoding="utf-8", newline="\n")

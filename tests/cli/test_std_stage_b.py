@@ -19,7 +19,7 @@ from test_diag_agent_format import Compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from precompile_std import SDK_ABI, publish, seal_generation, write_archive
+from precompile_std import SDK_ABI, publish, seal_generation, validate_metadata, write_archive
 
 
 def sdk_tool(key, fallback):
@@ -47,6 +47,25 @@ def native_sdk_target():
 
 
 class StageBSdkTests(unittest.TestCase):
+    def test_metadata_versions_and_invalid_v3_sections(self):
+        layers = dict(abi="l3_abi_v3", l3_anchored_to_l1=True, l1_public_contract="a"*16,
+                      l2_private_impl_summary="b"*16, l3_entry_abi="c"*16)
+        facts = [3, "wasm32-unknown-unknown 4 little", "d"*64, []]
+        doc = dict(version=3, fingerprint="e"*16, semantic_fingerprint="e"*16,
+                   summary=dict(bmeta_layers=layers, semantic_facts=facts))
+        validate_metadata(doc, "std.sdk_generic")
+        for bad in ([], [2, *facts[1:]], [3.0, *facts[1:]], [3, "", *facts[2:]],
+                    [*facts[:2], "bad", []], [*facts[:3], {}], [*facts[:3], [[]]]):
+            with self.subTest(facts=bad), self.assertRaises(ValueError):
+                validate_metadata(dict(doc, summary=dict(doc["summary"], semantic_facts=bad)), "std.sdk_generic")
+        for bad in (dict(version=True), dict(version=4), dict(semantic_fingerprint=""),
+                    dict(summary=dict(semantic_facts=facts))):
+            with self.subTest(fields=bad), self.assertRaises(ValueError):
+                validate_metadata({**doc, **bad}, "std.sdk_generic")
+        validate_metadata(dict(version=1, fingerprint="legacy", summary={}), "std.sdk_generic")
+        validate_metadata(dict(version=2, fingerprint="legacy", summary=dict(
+            semantic_facts=[2, *facts[1:]])), "std.sdk_generic")
+
     def test_unused_battery_does_not_change_binary(self):
         for target in ("native", "wasm32-unknown-unknown"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
@@ -109,7 +128,7 @@ class StageBSdkTests(unittest.TestCase):
                 assert {"std.http", "std.crypto", "std.compress"} <= records["packages"].keys()
                 for name, row in records["packages"].items():
                     metadata = json.load(package.extractfile(f"{generation}/{row['bmeta']}"))
-                    assert metadata["version"] in (1, 2) and metadata["fingerprint"]
+                    validate_metadata(metadata, name)
                     archive_bytes = package.extractfile(f"{generation}/{row['archive']}").read()
                     assert archive_bytes.startswith(b"!<arch>\n"), name
                     assert hashlib.sha256(archive_bytes).hexdigest() == row["archive_sha256"], name
