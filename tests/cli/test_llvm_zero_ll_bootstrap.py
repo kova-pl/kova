@@ -105,7 +105,12 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
                     assembly.write_text(ir, encoding="utf-8")
                     for _ in range(2):
                         self.command(clang, f"--target={triple}", "-x", "ir", "-c", assembly, "-o", output)
-                        artifacts.append(output.read_bytes())
+                        data = output.read_bytes()
+                        if triple == "x86_64-pc-windows-msvc":
+                            # Foreign Clang writes wall time into COFF TimeDateStamp
+                            # even with SOURCE_DATE_EPOCH. Keep native output strict.
+                            data = data[:4] + bytes(4) + data[8:]
+                        artifacts.append(data)
                 self.assertTrue(artifacts[0].startswith(magic))
                 self.assertEqual(*artifacts)
                 info = self.command(readobj, "--file-headers", "--symbols", output, read=True)
