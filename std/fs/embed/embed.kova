@@ -184,22 +184,6 @@ fn embed_name(path: String) -> String {
     return path
 }
 
-fn embed_prefixes(path: String) -> Vec[String] {
-    let mut prefixes = Vec[String].new()
-    if path == "." {
-        return prefixes
-    }
-    let mut index = 0
-    let size = embed_text_len(path)
-    while index < size {
-        if embed_text_byte(path, index) == 47 {
-            prefixes.push(embed_text_slice(path, 0, index))
-        }
-        index += 1
-    }
-    return prefixes
-}
-
 fn embed_find(nodes: []EmbedNode, path: String) -> Option[i64] {
     let mut index = 0
     while index < nodes.len() {
@@ -280,7 +264,7 @@ impl EmbedFsBuilder {
         if entry.kind != FileKind.File && entry.kind != FileKind.Directory {
             return Err(FsErr.InvalidOptions)
         }
-        let relative = try embed_normalize(PathView.posix(entry.path))
+        let relative = embed_normalize(PathView.posix(entry.path))?
         if relative == "." && entry.kind != FileKind.Directory {
             return Err(FsErr.InvalidPath)
         }
@@ -374,7 +358,7 @@ fn embed_populate_nodes(entries: []EmbedEntry, mut nodes: Vec[EmbedNode]) -> Res
     index = 0
     while index < explicit_count {
         let node = nodes.index_get(index)
-        try embed_add_parents(mut nodes, node.path)
+        embed_add_parents(mut nodes, node.path)?
         index += 1
     }
 
@@ -397,11 +381,15 @@ fn embed_populate_nodes(entries: []EmbedEntry, mut nodes: Vec[EmbedNode]) -> Res
 }
 
 fn embed_add_parents(mut nodes: Vec[EmbedNode], path: String) -> Result[void, FsErr] {
-    let prefixes = embed_prefixes(path)
-    defer prefixes.destroy()
+    let size = embed_text_len(path)
     let mut index = 0
-    while index < prefixes.len() {
-        let parent = prefixes[index]
+    while index < size {
+        if embed_text_byte(path, index) != 47 {
+            index += 1
+            continue
+        }
+        let parent = embed_text_slice(path, 0, index)
+        if embed_text_len(parent) != index { return Err(FsErr.LimitExceeded) }
         let existing = embed_find(nodes.as_slice(), parent)
         match existing {
             Some(parent_index) => {
@@ -497,7 +485,7 @@ impl EmbedHandleTable {
     }
 
     fn node_index(self, serial: i64) -> Result[i64, FsErr] {
-        let index = match (try self.active_index(serial)) {
+        let index = match (self.active_index(serial)?) {
             Some(value) => value,
             None => { return Err(FsErr.Closed) },
         }
@@ -508,7 +496,7 @@ impl EmbedHandleTable {
     }
 
     fn close(mut self, serial: i64) -> Result[void, FsErr] {
-        match (try self.active_index(serial)) {
+        match (self.active_index(serial)?) {
             Some(index) => { let _ = self.active.swap_remove(index) },
             None => {},
         }
@@ -603,12 +591,12 @@ impl EmbedFs {
     }
 
     fn file_node(self, file: FileToken) -> Result[i64, FsErr] {
-        let serial = try self.handle_serial(file.token())
+        let serial = self.handle_serial(file.token())?
         return self.file_handles.node_index(serial)
     }
 
     fn dir_node(self, dir: Dir) -> Result[i64, FsErr] {
-        let serial = try self.handle_serial(dir.token())
+        let serial = self.handle_serial(dir.token())?
         return self.dir_handles.node_index(serial)
     }
 }
@@ -625,24 +613,24 @@ impl Fs for EmbedFs {
         if options.needs_write() {
             return Err(FsErr.ReadOnly)
         }
-        let relative = try embed_normalize(path)
-        let index = try self.node_index(relative)
-        let node = try self.node(index)
+        let relative = embed_normalize(path)?
+        let index = self.node_index(relative)?
+        let node = self.node(index)?
         if node.kind != FileKind.File {
             return Err(FsErr.NotAFile)
         }
-        let serial = try self.file_handles.open(index)
+        let serial = self.file_handles.open(index)?
         return Ok(FileToken.from_token(self.token(serial)))
     }
 
     pub fn open_dir(mut self, path: PathView) -> Result[Dir, FsErr] {
-        let relative = try embed_normalize(path)
-        let index = try self.node_index(relative)
-        let node = try self.node(index)
+        let relative = embed_normalize(path)?
+        let index = self.node_index(relative)?
+        let node = self.node(index)?
         if node.kind != FileKind.Directory {
             return Err(FsErr.NotADirectory)
         }
-        let serial = try self.dir_handles.open(index)
+        let serial = self.dir_handles.open(index)?
         return Ok(Dir.from_token(self.token(serial)))
     }
 
@@ -650,7 +638,7 @@ impl Fs for EmbedFs {
         if max_entries < 0 {
             return Err(FsErr.InvalidOptions)
         }
-        let dir_index = try self.dir_node(dir)
+        let dir_index = self.dir_node(dir)?
         let mut builder = match ReadDirBuilder.new(max_entries) {
             Ok(value) => value,
             Err(error) => { return Err(error) },
@@ -674,9 +662,9 @@ impl Fs for EmbedFs {
         path: PathView,
         follow_symlinks: bool,
     ) -> Result[Metadata, FsErr] {
-        let relative = try embed_normalize(path)
-        let index = try self.node_index(relative)
-        let node = try self.node(index)
+        let relative = embed_normalize(path)?
+        let index = self.node_index(relative)?
+        let node = self.node(index)?
         let len = if node.kind == FileKind.File {
             builtin.lossy_to[u64](embed_text_len(node.content))
         } else {
@@ -710,8 +698,8 @@ impl Fs for EmbedFs {
         if max_bytes < 0 {
             return Err(FsErr.InvalidOptions)
         }
-        let node_index = try self.file_node(file)
-        let start = try embed_offset(offset)
+        let node_index = self.file_node(file)?
+        let start = embed_offset(offset)?
         let node = self.nodes.index_get(node_index)
         let size = embed_text_len(node.content)
         if start >= size || max_bytes == 0 {
@@ -732,22 +720,22 @@ impl Fs for EmbedFs {
     }
 
     pub fn sync_file(self, file: FileToken) -> Result[void, FsErr] {
-        let _ = try self.file_node(file)
+        let _ = self.file_node(file)?
         return Ok(void)
     }
 
     pub fn sync_dir(self, dir: Dir) -> Result[void, FsErr] {
-        let _ = try self.dir_node(dir)
+        let _ = self.dir_node(dir)?
         return Ok(void)
     }
 
     pub fn close_file(mut self, file: FileToken) -> Result[void, FsErr] {
-        let serial = try self.handle_serial(file.token())
+        let serial = self.handle_serial(file.token())?
         return self.file_handles.close(serial)
     }
 
     pub fn close_dir(mut self, dir: Dir) -> Result[void, FsErr] {
-        let serial = try self.handle_serial(dir.token())
+        let serial = self.handle_serial(dir.token())?
         return self.dir_handles.close(serial)
     }
 }
