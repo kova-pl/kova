@@ -60,6 +60,8 @@ fn check() -> Result[i64, String] {
     defer old.destroy()
     if let Ok(wrong) = lkp_from_pir(edited, old) { lkp_from_pir_destroy(wrong); return Ok(4) }
 
+    let body_only = "FN a i64\nRET (sizeof struct:B)\nENDFN\n"
+    if !(try changed(first + body_only, second + body_only)) { return Ok(20) }
     let graph = "STRUCT C child:struct:D\nFN a i64 c:struct:C\nRET (int 1)\nENDFN\n"
     let d = "STRUCT D parent:ptr:struct:C n:i64\n"
     if !(try changed(d + graph, "STRUCT D parent:ptr:struct:C n:u8\n" + graph)) { return Ok(5) }
