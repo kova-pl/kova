@@ -85,7 +85,7 @@ fn test_engine_lazy_requirements(cache: BuildCas) {
     let producer_id = engine_test_ok(build_engine_add(engine, producer, producer_options, build_blake3_hex("lazy-producer"), false))
     let inactive = engine_test_ok(build_engine_plan(engine, "lazy_consumer")); defer build_plan_destroy(inactive)
     assert_eq(inactive.order.len(), 1)
-    let calls = Vec[i64].new(); defer calls.destroy()
+    let calls = Vec[i64].new(); defer calls.drop()
     let execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String] = |step: BuildEngineStep, deps: Vec[BuildEngineResult]| {
         if step.manifest.name == "lazy_consumer" { assert_eq(deps.len(), 1); assert_eq(deps.index_get(0).step, producer_id) }
         calls.push(if step.manifest.name == "app" { producer_id } else { consumer_id })
@@ -125,18 +125,18 @@ fn test_engine_keys() {
     engine_test_error(build_engine_input_key(engine, -1), "invalid build step")
 }
 fn test_engine_cache_query(cache: BuildCas) {
-    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy()
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.drop()
     assert_msg(!engine_test_ok(build_cache_lookup(cache, "query", upstreams)).is_some(), "cold query")
-    let calls = Vec[i64].new(); defer calls.destroy(); calls.push(0)
+    let calls = Vec[i64].new(); defer calls.drop(); calls.push(0)
     let execute: fn() -> Result[BuildActionOutput, String] = || {
         calls.set(0, calls.index_get(0) + 1)
         return Ok(BuildActionOutput { bytes: engine_test_bytes("query output"), used: Vec[BuildUsedSymbols].new() })
     }
-    let first = engine_test_ok(build_cached_action(cache, "query", upstreams, execute)); first.bytes.destroy()
+    let first = engine_test_ok(build_cached_action(cache, "query", upstreams, execute)); first.bytes.drop()
     let Some(hit) = engine_test_ok(build_cache_lookup(cache, "query", upstreams)) else { assert_msg(false, "warm query"); return }
-    assert_msg(hit.hit && hit.cutoff == 0, "exact query"); hit.bytes.destroy(); assert_eq(calls.index_get(0), 1)
+    assert_msg(hit.hit && hit.cutoff == 0, "exact query"); hit.bytes.drop(); assert_eq(calls.index_get(0), 1)
     let changed = engine_test_ok(build_cache_lookup(cache, "changed", upstreams)); assert_msg(!changed.is_some(), "input invalidation")
-    let symbols = Vec[BuildSymbol].new(); defer symbols.destroy()
+    let symbols = Vec[BuildSymbol].new(); defer symbols.drop()
     symbols.push(build_symbol(0, "answer", "fn answer() -> i64", false, false, ""))
     let previous = engine_test_ok(build_bmeta("lib", symbols, build_blake3_hex("lib-v1")))
     upstreams.push(previous)
@@ -145,12 +145,12 @@ fn test_engine_cache_query(cache: BuildCas) {
         used.push(BuildUsedSymbols { pkg: "lib", referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() })
         return Ok(BuildActionOutput { bytes: engine_test_bytes("consumer"), used: used })
     }
-    let consumer = engine_test_ok(build_cached_action(cache, "cutoff-query", upstreams, compile)); let consumer_digest = consumer.digest; consumer.bytes.destroy()
+    let consumer = engine_test_ok(build_cached_action(cache, "cutoff-query", upstreams, compile)); let consumer_digest = consumer.digest; consumer.bytes.drop()
     upstreams.set(0, engine_test_ok(build_bmeta("lib", symbols, build_blake3_hex("lib-v2"))))
     let exact_path = build_cache_path("ac", build_action_key("cutoff-query", upstreams))
     assert_msg(!cache.fs.is_file(exact_path), "no promoted record")
     let Some(early) = engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)) else { assert_msg(false, "semantic query"); return }
-    assert_eq(early.cutoff, 1); early.bytes.destroy()
+    assert_eq(early.cutoff, 1); early.bytes.drop()
     assert_msg(!cache.fs.is_file(exact_path), "query must not publish")
     engine_test_void(cache.fs.write_all(build_cas_path(consumer_digest), "corrupt"))
     assert_msg(!engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)).is_some(), "corrupt blob is a miss")
@@ -159,11 +159,11 @@ fn engine_test_edit(engine: BuildEngine, id: i64, source: String) {
     let mut step = engine.steps.index_get(id); step.source_digest = build_blake3_hex(source); engine.steps.set(id, step)
 }
 fn engine_test_summary(pkg: String, signature: String, unused_body: String, future: bool) -> Bytes {
-    let symbols = Vec[BuildSymbol].new(); defer symbols.destroy()
+    let symbols = Vec[BuildSymbol].new(); defer symbols.drop()
     symbols.push(build_symbol(0, "answer", signature, false, false, ""))
     symbols.push(build_symbol(0, "unused", "fn unused[T](T) -> T", true, false, unused_body))
     if future { symbols.push(build_symbol(0, "future", "fn future()", false, false, "")) }
-    let metadata = engine_test_ok(build_bmeta(pkg, symbols, "")); defer metadata.symbols.destroy()
+    let metadata = engine_test_ok(build_bmeta(pkg, symbols, "")); defer metadata.symbols.drop()
     // JSON with whitespace enters through the same normalization as KBM3.
     return engine_test_bytes("\n  " + build_bmeta_json(metadata) + "\n")
 }
@@ -183,12 +183,12 @@ fn test_engine_execution(cache: BuildCas, root: String) {
     let lib_id = engine_test_ok(build_engine_add(engine, library, options, build_blake3_hex("library-v1"), false))
     let binary_id = engine_test_ok(build_engine_add(engine, binary, options, build_blake3_hex("binary-v1"), true))
     let _unrelated_id = engine_test_ok(build_engine_add(engine, unrelated, options, build_blake3_hex("unrelated"), false))
-    let calls = Vec[i64].new(); defer calls.destroy(); let mut i = 0
+    let calls = Vec[i64].new(); defer calls.drop(); let mut i = 0
     while i < 4 { calls.push(0); i += 1 }
     // Mutable fixture state belongs to this test, never to the build engine.
-    let state = Vec[String].new(); defer state.destroy()
+    let state = Vec[String].new(); defer state.drop()
     state.push("fn answer() -> i64"); state.push("unused-v1"); state.push("object-v1"); state.push(""); state.push("")
-    let flags = Vec[bool].new(); defer flags.destroy(); flags.push(false); flags.push(false); flags.push(false)
+    let flags = Vec[bool].new(); defer flags.drop(); flags.push(false); flags.push(false); flags.push(false)
     let execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String] = |step: BuildEngineStep, deps: Vec[BuildEngineResult]| {
         let name = step.manifest.name; let slot = if name == "library" { 0 } else if name == "consumer" { 1 } else if name == "binary" { 2 } else { 3 }
         calls.set(slot, calls.index_get(slot) + 1)
@@ -197,10 +197,10 @@ fn test_engine_execution(cache: BuildCas, root: String) {
         let mut metadata = if name == "library" { engine_test_summary(name, state.index_get(0), state.index_get(1), flags.index_get(0)) }
             else { engine_test_summary(name, "fn answer() -> i64", "unused", false) }
         if flags.index_get(2) {
-            let decoded = engine_test_ok(build_bmeta_decode(metadata)); let normalized = engine_test_ok(build_bmeta_encode(decoded)); decoded.symbols.destroy()
-            metadata.destroy(); metadata = normalized
+            let decoded = engine_test_ok(build_bmeta_decode(metadata)); let normalized = engine_test_ok(build_bmeta_encode(decoded)); decoded.symbols.drop()
+            metadata.drop(); metadata = normalized
         }
-        if state.index_get(4) == name { metadata.destroy(); return Ok(BuildEngineArtifact { bytes: engine_test_bytes("bad metadata"), bmeta: engine_test_bytes("{}"), used: used }) }
+        if state.index_get(4) == name { metadata.drop(); return Ok(BuildEngineArtifact { bytes: engine_test_bytes("bad metadata"), bmeta: engine_test_bytes("{}"), used: used }) }
         let mut text = name + ":" + build_i64_text(calls.index_get(slot))
         if name == "library" { text = state.index_get(2) }
         let mut d = 0
@@ -221,7 +221,7 @@ fn test_engine_execution(cache: BuildCas, root: String) {
     let cold = engine_test_ok(build_engine_run(engine, cache, "binary", execute))
     assert_eq(cold.len(), 3); assert_eq(cold.index_get(0).step, lib_id); assert_eq(cold.index_get(1).step, app_id); assert_eq(cold.index_get(2).step, binary_id)
     assert_msg(!cold.index_get(0).hit && !cold.index_get(1).hit && !cold.index_get(2).hit, "cold dependency execution")
-    let direct = Vec[BuildEngineResult].new(); defer direct.destroy(); direct.push(cold.index_get(0))
+    let direct = Vec[BuildEngineResult].new(); defer direct.drop(); direct.push(cold.index_get(0))
     let Some(queried) = engine_test_ok(build_engine_cache_lookup(engine, cache, app_id, direct)) else { assert_msg(false, "engine cache query"); return }
     let queried_results = Vec[BuildEngineResult].new(); queried_results.push(queried); build_engine_results_destroy(queried_results)
     direct.clear(); build_engine_results_destroy(cold); engine_test_counts(calls, 1, 1, 1)
@@ -263,7 +263,7 @@ fn test_engine_execution(cache: BuildCas, root: String) {
     let binary_metadata = engine_test_ok(build_engine_run(engine, cache, "binary", execute))
     assert_msg(!binary_metadata.index_get(0).hit && binary_metadata.index_get(1).hit && binary_metadata.index_get(2).hit, "JSON and KBM3 normalize identically")
     engine_test_counts(calls, 8, 11, 11); direct.push(binary_metadata.index_get(0))
-    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy()
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.drop()
     let input_key = engine_test_ok(build_engine_upstreams(engine, app_id, direct, upstreams))
     let record = engine_test_ok(cache.fs.read_to_string(build_cache_path("ac", build_action_key(input_key, upstreams)), 16777216))
     let digest = build_json_text(record, "artifact"); engine_test_void(cache.fs.write_all(build_cas_path(digest), "broken envelope"))
