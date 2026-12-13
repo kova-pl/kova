@@ -201,9 +201,9 @@ fn main() -> i64 {
     assert(pir.fn_hir_high_watermark() > 0)
     assert(pir.fn_hir_high_watermark() < 2097152)
     let contracts = Vec[PirEffectContract].new()
-    defer contracts.destroy()
+    defer contracts.drop()
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     contracts.push(PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })
     contracts.push(PirEffectContract { symbol: "heap", roots: PIR_EFFECT_ALLOC })
     let rejected = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 5 }
@@ -223,7 +223,7 @@ fn main() -> i64 {
     match verified { PirVerification.Published => {}, _ => { return 8 }, }
     assert(pir.is_publishable())
     let encoded = kpir_encode(pir) catch { return 10 }
-    defer encoded.destroy()
+    defer encoded.drop()
     let decoded = kpir_decode(encoded) catch { return 11 }
     defer decoded.destroy()
     let _restore = contracts.set(0, PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })

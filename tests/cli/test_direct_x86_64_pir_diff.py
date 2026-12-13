@@ -153,7 +153,7 @@ fn main() -> i64 {
             let pools = pir.pools()
             assert(!pir.is_publishable())
             let views = HashSet[String].create()
-            defer views.destroy()
+            defer views.drop()
             let verified = lkp_pir_verify(parsed, pir, views, None) catch { return 21 }
             match verified { PirVerification.Published => {}, _ => { return 22 }, }
             assert(pir.is_publishable())
@@ -170,7 +170,7 @@ fn main() -> i64 {
                 let bytes = kpir_encode(pir) catch error {
                     return match error { PirError.UnverifiedModule => 0, _ => 24 }
                 }
-                bytes.destroy()
+                bytes.drop()
                 return 25
             }
             let object = direct_x86_64_object_from_pir(parsed, pir, "main.kova", target) catch message {
@@ -178,7 +178,7 @@ fn main() -> i64 {
                 eprintln(message)
                 return 26
             }
-            object.destroy()
+            object.drop()
             return 27
         }
         if action == "abi-mismatch" {
@@ -192,11 +192,11 @@ fn main() -> i64 {
                 eprintln(message)
                 return 0
             }
-            object.destroy()
+            object.drop()
             return 17
         }
         let bytes = kpir_encode(pir) catch { return 6 }
-        defer bytes.destroy()
+        defer bytes.drop()
         if action == "roundtrip" {
             let decoded = kpir_decode(bytes) catch { return 12 }
             defer decoded.destroy()
@@ -209,7 +209,7 @@ fn main() -> i64 {
                 eprintln(message)
                 return 13
             }
-            object.destroy()
+            object.drop()
             return 20
         } else {
             fs.write_bytes_atomic("slice.kpir", bytes) catch { return 7 }
@@ -219,7 +219,7 @@ fn main() -> i64 {
             eprintln(message)
             return 10
         }
-        defer obj.destroy()
+        defer obj.drop()
         fs.write_bytes_atomic("direct.o", obj) catch { return 11 }
     }
     return 0

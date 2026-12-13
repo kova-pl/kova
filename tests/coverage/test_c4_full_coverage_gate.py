@@ -449,14 +449,14 @@ pub fn main() -> i32 {{
 
     cov_destroy_file_summary(sum)
     cov_destroy_fast_snapshot(snaps.index_get(0))
-    snaps.destroy()
-    phys.destroy()
+    snaps.drop()
+    phys.drop()
     cov_destroy_covfun_record(recs.index_get(0))
-    recs.destroy()
-    vf.destroy()
+    recs.drop()
+    vf.drop()
     cov_destroy_fn_plan(plan)
     cov_destroy_covmap_bundle(covmap)
-    files.destroy()
+    files.drop()
     return 0
 }}
 """,

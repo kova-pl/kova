@@ -162,7 +162,7 @@ fn main() -> i64 {
     let outer = ArenaMgr.create(65536)
     let copied = copy_into_caller(outer)
     assert_eq(copied.index_get(0), 42)
-    copied.destroy()
+    copied.drop()
     outer.destroy()
     return 0
 }
@@ -222,8 +222,8 @@ fn main() -> i64 {
     let b = from_plain()
     assert_eq(a.to_str() catch { return 2 }, "owned helper")
     assert_eq(b.to_str() catch { return 3 }, "owned helper")
-    a.destroy()
-    b.destroy()
+    a.drop()
+    b.drop()
     return 0
 }
 """)
@@ -259,8 +259,8 @@ fn main() -> i64 {
     scratch.destroy()
     assert_eq(owned.len(), 0)
     assert_eq(copy.to_str() catch { return 4 }, "copied")
-    owned.destroy()
-    copy.destroy()
+    owned.drop()
+    copy.drop()
     return 0
 }
 """)

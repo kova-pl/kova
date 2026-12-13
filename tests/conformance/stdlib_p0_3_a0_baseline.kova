@@ -16,7 +16,7 @@ extern "C" fn keel_rt_audit_alloc_total() -> i64
 @test("HashMap and HashSet preserve live iteration order")
 fn check_map_order() -> void {
     let map = HashMap[i64, i64].with_capacity(16)
-    defer map.destroy()
+    defer map.drop()
     for key in 0..6 { assert(map.insert(key, key + 10).is_none()) }
     assert_eq(map.remove(1) ?? -1, 11)
     assert_eq(map.remove(5) ?? -1, 15)
@@ -29,13 +29,13 @@ fn check_map_order() -> void {
     let second = map.get_index(1) ?? { assert(false); return }
     assert_eq(second.key, 3)
     let keys = map.keys()
-    defer keys.destroy()
+    defer keys.drop()
     assert_eq(keys[0], 4)
     assert_eq(keys[1], 3)
     assert_eq(keys[2], 1)
     assert_eq(keys[3], 2)
     let values = map.values()
-    defer values.destroy()
+    defer values.drop()
     assert_eq(values[3], 32)
 
     map.rehash() catch { assert(false); return }
@@ -54,7 +54,7 @@ fn check_map_order() -> void {
     assert_eq(map.iter_get(0).key, 7)
 
     let set = HashSet[i64].with_capacity(8)
-    defer set.destroy()
+    defer set.drop()
     assert(set.insert(1) && set.insert(2) && set.insert(3))
     assert(set.remove(2))
     assert(set.insert(2))
@@ -65,7 +65,7 @@ fn check_map_order() -> void {
 @test("Reserved HashMap churn makes zero allocation attempts")
 fn check_map_reserved() -> void {
     let map = HashMap[i64, i64].with_capacity(16)
-    defer map.destroy()
+    defer map.drop()
     let buckets = map.bucket_capacity()
     assert_eq(map.capacity(), 16)
     let before = unsafe { keel_rt_audit_alloc_total() }
@@ -86,7 +86,7 @@ fn check_map_reserved() -> void {
 @test("HashMap front removals preserve the remaining order")
 fn check_map_front_removals() -> void {
     let map = HashMap[i64, i64].with_capacity(10000)
-    defer map.destroy()
+    defer map.drop()
     for key in 0..10000 { let _ = map.insert(key, key) }
 
     let start = monotonic_now_ns()
@@ -105,7 +105,7 @@ fn check_map_front_removals() -> void {
 @test("Collection cleanup visits only live entries")
 fn check_collection_cleanup() -> void {
     let seen = Vec[i64].new()
-    defer seen.destroy()
+    defer seen.drop()
 
     let map = HashMap[i64, i64].new()
     let _ = map.insert(1, 10)
@@ -182,20 +182,20 @@ fn check_map_cleanup_alias(destroy: bool) -> void {
         let _ = map.insert(key, value)
     }
     let removed = map.remove(1) ?? { assert(false); return }
-    removed.destroy()
+    removed.drop()
 
     let alias = map
     let seen = Vec[i64].new()
-    defer seen.destroy()
+    defer seen.drop()
     let lengths = Vec[i64].new()
-    defer lengths.destroy()
+    defer lengths.drop()
     let cleanup = |key: i64, value: Bytes| {
         lengths.push(alias.iter_len())
         assert_eq(alias.len(), 0)
         assert(match alias.get(key) { None => true, Some(_) => false })
         assert_eq(value.to_str() catch { "" }, fmt_i64(key))
         seen.push(key)
-        value.destroy()
+        value.drop()
     }
     if destroy {
         map.destroy_with(cleanup)
@@ -206,7 +206,7 @@ fn check_map_cleanup_alias(destroy: bool) -> void {
         let _ = map.insert(4, value)
         assert_eq(map.iter_len(), 1)
         assert_eq(map.iter_get(0).key, 4)
-        map.destroy_with(|_, value| { value.destroy() })
+        map.destroy_with(|_, value| { value.drop() })
     }
     assert_eq(seen.len(), 3)
     for index in 0..3 {
@@ -224,9 +224,9 @@ fn check_map_cleanup_aliases() -> void {
 @test("Canonical collection constructors and teardown")
 fn check_collection_constructors() -> void {
     let mut min = PriorityQueue[i64].new()
-    defer min.destroy()
+    defer min.drop()
     let mut max = PriorityQueue[i64].create_max()
-    defer max.destroy()
+    defer max.drop()
     min.push(1, 10)
     min.push(2, 20)
     max.push(1, 10)
@@ -237,23 +237,23 @@ fn check_collection_constructors() -> void {
     assert_eq(high.value, 20)
 
     let bits = BitSet.new(17)
-    defer bits.destroy()
+    defer bits.drop()
     assert_eq(bits.bit_len(), 17)
     let mut ring = RingBuf[i64].with_capacity(4)
-    defer ring.destroy()
+    defer ring.drop()
     assert_eq(ring.len(), 0)
     let mut lru = LruCache[i64, i64].with_capacity(4)
-    defer lru.destroy()
+    defer lru.drop()
     assert_eq(lru.capacity(), 4)
 
     let mut map = BTreeMap[i64, i64].new()
-    defer map.destroy()
+    defer map.drop()
     let _ = map.insert(2, 20)
     let _ = map.insert(1, 10)
     assert_eq(map.iter_len(), 2)
     assert_eq(map.iter_get(0).key, 1)
     let mut set = BTreeSet[i64].new()
-    defer set.destroy()
+    defer set.drop()
     assert(set.insert(1))
 }
 
@@ -305,7 +305,7 @@ fn check_token_defers() -> void {
 
 fn write_file(path: String, fs: OsFs) -> Result[void, FsErr] {
     let mut file = try File.open(fs, path, OpenOptions.create_new())
-    defer (move file).destroy()
+    defer (move file).drop()
     let data = "abcdef"
     let bytes = data.as_bytes()
     let count = file.write(bytes) catch { return Err(FsErr.Other) }
@@ -329,13 +329,13 @@ fn check_file_destroy() -> Result[void, FsErr] {
     defer manager.destroy()
     let permit = manager.try_spawn_permit[File]() catch { return Err(FsErr.Other) }
     let file = File.open(fs, path, OpenOptions.read_only()) catch error {
-        permit.destroy()
+        permit.drop()
         return Err(error)
     }
     permit.spawn_with_permit(move || {
-        defer (move file).destroy()
+        defer (move file).drop()
         let data = Bytes.owned_with_capacity(6) catch { assert(false); return }
-        defer data.destroy()
+        defer data.drop()
         assert_eq(file.read_into(data, 0) catch { -1 }, 0)
         assert_eq(file.read_into(data, 4) catch { -1 }, 4)
         assert_eq(file.read_into(data, 4) catch { -1 }, 2)
@@ -375,7 +375,7 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
     assert_eq(writer.buffered(), 6)
     let (move written, flushed) = writer.into_inner()
     assert(flushed.is_ok())
-    assert_eq((written.metadata() catch { written.destroy(); return Err(FsErr.Other) }).size(), 6)
+    assert_eq((written.metadata() catch { written.drop(); return Err(FsErr.Other) }).size(), 6)
     try written.close()
 
     let input = try File.open(fs, source, OpenOptions.read_only())
@@ -383,32 +383,32 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
     assert_eq((reader.read_byte() catch { None }) ?? 0, 97)
     let prefix = reader.read_until(99, 8) catch { None }
     match prefix {
-        Some(bytes) => { assert_eq(bytes.to_str() catch { "" }, "bc"); bytes.destroy() },
+        Some(bytes) => { assert_eq(bytes.to_str() catch { "" }, "bc"); bytes.drop() },
         None => assert(false),
     }
-    let rest = reader.read_all(8) catch { reader.destroy(); return Err(FsErr.Other) }
+    let rest = reader.read_all(8) catch { reader.drop(); return Err(FsErr.Other) }
     assert_eq(rest.to_str() catch { "" }, "def")
-    rest.destroy()
+    rest.drop()
     let returned = reader.into_inner()
-    let eof = returned.read_bytes(1) catch { returned.destroy(); return Err(FsErr.Other) }
+    let eof = returned.read_bytes(1) catch { returned.drop(); return Err(FsErr.Other) }
     assert_eq(eof.len(), 0)
-    eof.destroy()
+    eof.drop()
     try returned.close()
 
     let input_copy = try File.open(fs, source, OpenOptions.read_only())
     let output_copy = File.open(fs, destination, OpenOptions.create_new()) catch error {
-        input_copy.destroy()
+        input_copy.drop()
         return Err(error)
     }
     assert_eq(io_copy_files(move input_copy, move output_copy, 2) catch { -1 }, 6)
     let copied = try fs.read_bytes(destination, 16)
     assert_eq(copied.to_str() catch { "" }, "abcdef")
-    copied.destroy()
+    copied.drop()
 
     // Error paths must return or close both unique owners too.
     let invalid_input = try File.open(fs, source, OpenOptions.read_only())
     let invalid_output = File.open(fs, destination, OpenOptions.read_write()) catch error {
-        invalid_input.destroy()
+        invalid_input.drop()
         return Err(error)
     }
     assert(match io_copy_files(move invalid_input, move invalid_output, 0) {
@@ -423,10 +423,10 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
 
     let discard_read = try File.open(fs, source, OpenOptions.read_only())
     let buffered_read = BufFileReader.create(move discard_read, 2)
-    defer buffered_read.destroy()
+    defer buffered_read.drop()
     let discard_write = try File.open(fs, destination, OpenOptions.read_write())
     let mut buffered_write = BufFileWriter.create(move discard_write, 8)
-    defer buffered_write.destroy()
+    defer buffered_write.drop()
     assert_eq(buffered_write.write_str("abc") catch { -1 }, 3)
     return Ok(void)
 }

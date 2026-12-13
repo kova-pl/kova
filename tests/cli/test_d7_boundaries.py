@@ -58,9 +58,9 @@ class D7Boundaries(unittest.TestCase):
     def test_cold_packet_moves_once(self):
         for use in ("root.context(\"outer\")", "root.with_field(\"k\", \"v\")"):
             self.reject('import std.err.{AnyError}\nfn main() { let root = AnyError.msg("x"); '
-                        'let wrapped = ' + use + '; root.destroy(); wrapped.destroy() }', "E0208")
+                        'let wrapped = ' + use + '; root.drop(); wrapped.drop() }', "E0208")
         self.reject('import std.err.{AnyError}\nfn main() { let root = AnyError.msg("x"); '
-                    'let copy = root; root.destroy(); copy.destroy() }', "E0713")
+                    'let copy = root; root.drop(); copy.drop() }', "E0713")
 
     def test_frame_text_cannot_escape(self):
         for field in ("code", "message"):

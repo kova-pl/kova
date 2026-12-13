@@ -53,9 +53,9 @@ import std.mem.{FrozenIsland}
 fn consume(frozen: FrozenIsland[i64]) {
     frozen.with_ref(|root: ref frozen i64| -> void {
         let taken = move frozen
-        taken.destroy()
+        taken.drop()
     })
-    frozen.destroy()
+    frozen.drop()
 }
 
 fn main() {}
@@ -71,7 +71,7 @@ fn main() {
     island.with_mut(|root: ref mut i64| -> void {
         island.with_ref(|inner: ref i64| -> void {})
     })
-    island.destroy()
+    island.drop()
 }
 """, 1)
         self.assertIn("error[E0904]", diagnostic)
@@ -84,7 +84,7 @@ import std.mem.{MutIsland}
 
 fn return_text(move island: MutIsland[i64], text: String) -> String {
     let result = island.with_mut(|root: ref mut i64| -> String { return text })
-    island.destroy()
+    island.drop()
     return result
 }
 
@@ -93,7 +93,7 @@ fn return_values(move island: MutIsland[i64], values: Vec[i64]) -> Vec[i64] {
         let alias = values
         alias
     })
-    island.destroy()
+    island.drop()
     return result
 }
 
@@ -112,8 +112,8 @@ fn main() {
         let result = inner.with_mut(|nested: ref mut i64| -> String { return text })
         println(result)
     })
-    inner.destroy()
-    outer.destroy()
+    inner.drop()
+    outer.drop()
 }
 """, 0)
 
@@ -129,7 +129,7 @@ fn main() {{
         let text = "allocated inside the island " + "with another fragment"
         {result}
     }})
-    island.destroy()
+    island.drop()
     println(result)
 }}
 """, 1)

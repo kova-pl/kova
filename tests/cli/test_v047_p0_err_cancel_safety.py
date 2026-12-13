@@ -118,7 +118,7 @@ fn main() {
     assert_eq(error.depth(), 1)
     assert(error.code() == "OUT_OF_MEMORY" && error.root_code() == "OUT_OF_MEMORY")
     println(error.format_json())
-    error.destroy()
+    error.drop()
     assert_eq(AnyError.live_count(), baseline)
 }
 """, ['{"code":"OUT_OF_MEMORY","message":"cold error allocation failed","site_id":0,"fields":[],"causes":[]}'])

@@ -202,12 +202,12 @@ import std.err.{AnyError}
 @unique
 struct OwnedBytes { raw: Bytes, id: i64 }
 impl OwnedBytes {
-    fn destroy(move self) { let id = self.id; self.raw.destroy(); println(f"buf {id}") }
+    fn destroy(move self) { let id = self.id; self.raw.drop(); println(f"buf {id}") }
 }
 @unique
 struct OwnedError { raw: AnyError }
 impl OwnedError {
-    fn destroy(move self) { self.raw.destroy(); println("err") }
+    fn destroy(move self) { self.raw.drop(); println("err") }
 }
 fn owned(text: String, id: i64) -> OwnedBytes {
     let raw = Bytes.from_str(text) catch { assert(false); Bytes.new() }
@@ -244,10 +244,10 @@ fn f() {
 fn main() {
     let mut items = Vec[Ticket].new()
     items.push(Ticket { n: 1 })
-    items.destroy()
+    items.drop()
     let mut map = HashMap[i64, Ticket].new()
     let _ = map.insert(0, Ticket { n: 2 })
-    map.destroy()
+    map.drop()
     println("0")
 }
 """, [1, 2, 0])
