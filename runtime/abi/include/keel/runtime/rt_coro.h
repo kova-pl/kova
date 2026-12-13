@@ -215,6 +215,7 @@ enum {
     KEEL_OBS_WAIT_LOCK = 3,
     KEEL_OBS_WAIT_IO = 4,
     KEEL_OBS_WAIT_TASK = 5,
+    KEEL_OBS_WAIT_CHANNEL = 6,
 };
 
 typedef struct keel_sched_obs_worker keel_sched_obs_worker_t;
@@ -272,6 +273,16 @@ typedef struct {
     uint64_t idle_wait_count;
     bool sleeping;
 } keel_ws_worker_stats_t;
+
+/* Per-worker gauges sampled once per shard. Runnable includes queued and
+ * executing tasks. Steals, worker parks and rejected submissions are totals. */
+typedef struct {
+    alignas(64) uint64_t active_tasks;
+    uint64_t runqueue_depth, steals, parks;
+    uint64_t io_waiters, channel_waiters, overload_rejections;
+    uint32_t cleanup_in_use, runnable_ppm;
+} RuntimePressureVector;
+bool keel_ws_sched_pressure(keel_ws_sched_t*, RuntimePressureVector* out);
 
 /* Normal tasks (including reservations and parked tasks) use max_tasks.
  * Zero selects this bounded default. Each cleanup class has its own slot. */

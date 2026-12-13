@@ -64,7 +64,11 @@ enum {
 
 typedef struct {
     uint64_t limit; /* Immutable after the ledger is published. */
+#ifdef __cplusplus
     uint64_t inflight;
+#else
+    _Atomic(uint64_t) inflight;
+#endif
 } keel_admission_lane_t;
 
 typedef struct {

@@ -1280,6 +1280,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
                 if (pages) keel_stack_pool_note_reclaim(rec->pool, pages);
             }
             rec->phase = KEEL_CARRIER_PARKED;
+            if (rec->scheduler_ops->parked) rec->scheduler_ops->parked(rec->owner);
             ready = false;
             if (rec->deadline_ns) {
                 rec->scheduler_ops->deadline_add(rec->owner, rec->episode, rec->deadline_ns);

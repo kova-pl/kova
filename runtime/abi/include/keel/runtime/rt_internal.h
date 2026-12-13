@@ -547,6 +547,7 @@ typedef struct {
      * outside the carrier gate. */
     void (*deadline_add)(void* owner, keel_wake_target_t* target, uint64_t deadline_ns);
     void (*deadline_remove)(void* owner, keel_wake_target_t* target);
+    void (*parked)(void* owner); /* Before releasing the carrier gate to wakers. */
 } keel_exec_scheduler_ops_t;
 
 /* Coalesce ready work from a batch of native reactor notifications. End the

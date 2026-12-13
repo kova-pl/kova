@@ -8,7 +8,7 @@ import rt.sync.blocking.{Waiter, Transfer, WaitRequest, WaitCancellation, WaitAp
                          initialize_waiter, empty_waiter, wait_limits, shield_deadline, probe_waiter,
                          bind_node, subscribe_wait, unsubscribe_wait, keel_carrier_may_freeze,
                          keel_coro_pin_freeze, keel_coro_unpin_freeze, keel_wait_op_init,
-                         keel_wait_op_destroy, keel_wait_op_try_complete}
+                         keel_wait_op_destroy, keel_wait_op_try_complete, keel_wait_op_park_resource}
 import rt.sync.resources.{completion_apply}
 import rt.sync.storage.{source_for}
 import rt.sync.mpmc_wait.{channel_transfer, setup_channel_waiter, probe_channel, register_channel}
@@ -36,7 +36,6 @@ const MAX_REGISTRATION_BYTES: usize = 18446744073709551615
 
 extern "C" fn calloc(count: usize, size: usize) -> usize
 extern "C" fn free(address: usize)
-extern "C" fn keel_wait_op_park(op: usize, deadline: u64) -> i32
 extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_task_exec_canceled(task: usize) -> bool
 
@@ -255,6 +254,7 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
         }
     }
 
+    let mut channel_wait = false
     let mut interrupted_arm = NO_ARM
     let interruption = sync_interrupted(request + 8, unsafe { builtin.addr(builtin.stack_addr(interrupted_arm)) })
     if interruption != PENDING {
@@ -263,12 +263,16 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
         let mut i: usize = 0
         while i < count {
             let waiter = registrations + i * size
-            register_arm(waiter, read_arm(arms, i), i, waiter + transfer_offset, op)
+            let arm = read_arm(arms, i)
+            if arm.kind == RECV_ARM || arm.kind == SEND_ARM { channel_wait = true }
+            register_arm(waiter, arm, i, waiter + transfer_offset, op)
             i += 1
         }
     }
 
-    let outcome = unsafe { keel_wait_op_park(op, limits.deadline) }
+    // Count one blocked task regardless of the number of channel arms.
+    let kind: u16 = if channel_wait { 6 } else { 0 }
+    let outcome = unsafe { keel_wait_op_park_resource(op, limits.deadline, true, kind, 0) }
     let mut i: usize = 0
     while i < count {
         let waiter = registrations + i * size
