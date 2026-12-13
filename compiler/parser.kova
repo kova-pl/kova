@@ -1938,6 +1938,9 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     let contract = function_effects(st, ty)
     let effects = conditional_callback_effects(st, value, contract)
+    if read_state_cell(st.guard_depth) > 0 && has_decl_flag(effects, 1) && !has_decl_flag(contract, 1) {
+        report_error_at(st, pos, "E0845", "match guard cannot call a suspendable callback")
+    }
     check_dispatch_suspend(st, pos, "function value", effects, false)
     let foreign = has_decl_flag(effects, FN_ABI_EXTERN_C)
     if foreign && read_state_cell(st.unsafe_depth) == 0 {
@@ -3269,9 +3272,15 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
     if callable_type(st, ty) {
         let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
         let value = svec_get(ivec_get(operands, 0), index)
-        let effects = conditional_callback_effects(st, value, function_effects(st, signature))
+        let effects = function_effects(st, signature)
+        if forwarded_effect_parameter(st, value) {
+            // Forwarding defers body effects only. A guard must be safe here.
+            if read_state_cell(st.guard_depth) > 0 && !has_decl_flag(effects, 1) {
+                report_error_at(st, pos, "E0914", "match guard requires a non-suspending callback")
+            }
+            return
+        }
         note_indirect_io(st, pos, "callback", value, effects)
-        if forwarded_effect_parameter(st, value) { return }
         let target = effect_callable(st, value)
         let missing = BODY_GUARANTEES & ~effects
         if target < 0 || (target > 0 && infer_private_effects(st, pos, target - 1)) {
