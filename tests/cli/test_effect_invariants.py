@@ -172,3 +172,13 @@ fn guarded(n: i64, cb: {promise}fn() -> bool) -> i64 {{
     return match n {{ _ if {call} => 1, _ => 0 }}
 }}
 """, None if promise else code)
+
+
+@pytest.mark.parametrize("payload,error", [("cb", None), ("make()", "E0238")])
+def test_enum_callback_storage(kova, payload, error):
+    check(kova, f"""enum Job {{ Run(fn() -> i64) }}
+@io
+fn make() -> fn() -> i64 {{ println("make"); return target }}
+fn target() -> i64 {{ return 1 }}
+pub fn store(cb: fn() -> i64) -> Job {{ return Job.Run({payload}) }}
+""", error)
