@@ -313,6 +313,29 @@ fn main() -> i64 {{
         self.assertEqual(self.lint(helper, "--changed")["checked"], 0)
         self.invoke("lint", "--since=nonexistent-lint-test-rev", status=2)
 
+    def test_agent_denies_unbounded_arena_constructors(self):
+        path = self.source("arenas.kova", """
+            import std.mem.{ArenaMgr}
+
+            @io
+            pub fn budgets() {
+                let bounded = ArenaMgr.new(4096)
+                defer bounded.destroy()
+                let public_arena = ArenaMgr.new(9_223_372_036_854_775_807)
+                defer public_arena.destroy()
+                let legacy = ArenaMgr.create(9223372036854775807)
+                defer legacy.destroy()
+                if let Some(arena) = ArenaMgr.try_create(9223372036854775807) {
+                    arena.destroy()
+                }
+            }
+        """)
+        report = self.lint(path, "--preset=agent", "--no-baseline", status=1)
+        self.assertEqual(report["errors"], [])
+        warnings = [w for w in report["warnings"] if w["code"] == "W1210"]
+        self.assertEqual([w["line"] for w in warnings], [7, 9, 11])
+        self.assertTrue(all(w["denied"] for w in warnings))
+
     def test_agent_rules_and_safe_widening_fix(self):
         path = self.source("agent.kova", """
             import std.mem.{ArenaMgr}
