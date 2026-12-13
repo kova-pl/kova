@@ -386,14 +386,14 @@ verify_issue37() {
 
 verify_issue38() {
     local template="$fixtures/core_i38_pos_templates"
-    KEEL_LOG=0 verify run "$template.kova" 0 '' "$template.stdout"
-    KEEL_LOG=1 verify run "$template.kova" 0 '' "$template.enabled.stdout"
+    verify run "$template.kova" 0 '' "$template.stdout"
+    verify check "$fixtures/core_i38_neg_log.kova" 1 E0920
     verify check "$fixtures/core_i38_neg_stray_brace.kova" 1 E0830
     verify check "$fixtures/core_i38_neg_empty_hole.kova" 1 E0831
     verify check "$fixtures/core_i38_neg_precision.kova" 1 E0832
     verify check "$fixtures/core_i38_neg_alloc.kova" 1 E0834
-    verify check "$fixtures/core_i38_neg_sql_comment.kova" 1 E0835
-    verify check "$fixtures/core_i38_neg_cmd_program.kova" 1 E0836
+    verify check "$fixtures/core_i38_neg_sql_comment.kova" 1 E0920
+    verify check "$fixtures/core_i38_neg_cmd_program.kova" 1 E0920
 }
 
 verify_issue39() {
