@@ -64,7 +64,39 @@ static void test_backlog(unsigned depth) {
     keel_ws_sched_destroy(ws);
 }
 
-enum operation { CHANNEL, SPAWN, IO };
+typedef struct {
+    backlog_t backlog;
+    keel_ws_sched_t* ws;
+    keel_completion_t wake;
+} handoff_t;
+
+static void await_handoff(void* arg) {
+    handoff_t* h = arg;
+    CHECK(keel_completion_wait(&h->wake, NULL, 0) == KEEL_WAIT_OK);
+    normal(&h->backlog);
+}
+
+static void fill_deque(void* arg) {
+    handoff_t* h = arg;
+    for (unsigned i = 0; i < 30; ++i)
+        CHECK(keel_ws_sched_spawn(h->ws, normal, &h->backlog) == KEEL_SPAWN_OK);
+    keel_completion_signal(&h->wake);
+    keel_ws_sched_run_cleanup(h->ws, KEEL_CLEANUP_CANCEL_PROPAGATION, cleanup, &h->backlog);
+}
+
+static void test_handoff_priority(void) {
+    handoff_t h = {.ws = keel_ws_sched_create(1, 32)};
+    CHECK(h.ws);
+    keel_ws_sched_set_freeze(h.ws, false);
+    keel_completion_init(&h.wake);
+    CHECK(keel_ws_sched_spawn(h.ws, await_handoff, &h) == KEEL_SPAWN_OK);
+    CHECK(keel_ws_sched_spawn(h.ws, fill_deque, &h) == KEEL_SPAWN_OK);
+    CHECK(keel_ws_sched_wait_idle(h.ws, 0));
+    CHECK(h.backlog.cleanup == 1 && h.backlog.normal == 31);
+    keel_ws_sched_destroy(h.ws);
+}
+
+enum operation { CHANNEL, SPAWN, IO, MIXED_STACKS };
 typedef struct {
     backlog_t barrier;
     keel_ws_sched_t* ws;
@@ -74,6 +106,7 @@ typedef struct {
 
 static void peer(void* arg) {
     hot_t* hot = arg;
+    if (hot->op == MIXED_STACKS) keel_coro_yield();
     hot->peer_at = hot->iterations;
 }
 
@@ -85,7 +118,7 @@ static void busy(void* arg) {
     keel_iobuf_t* buf = keel_iobuf_alloc(4);
     CHECK(ch && loop && buf);
     for (; hot->iterations < 512; ++hot->iterations) {
-        if (hot->op == CHANNEL) {
+        if (hot->op == CHANNEL || hot->op == MIXED_STACKS) {
             int64_t value;
             CHECK(keel_mpmc_chan_send_wait(ch, 42, NULL, 0) == KEEL_WAIT_OK);
             CHECK(keel_mpmc_chan_recv_wait(ch, &value, NULL, 0) == KEEL_WAIT_OK && value == 42);
@@ -111,6 +144,8 @@ static void test_budget(enum operation op, bool freeze) {
     keel_ws_sched_set_freeze(hot.ws, freeze);
     CHECK(keel_ws_sched_spawn(hot.ws, busy, &hot) == KEEL_SPAWN_OK);
     while (!atomic_load(&hot.barrier.started)) keel_wait_spin_yield();
+    /* Put this peer on the ordinary resumed queue after its first turn. */
+    if (op == MIXED_STACKS) keel_ws_sched_set_freeze(hot.ws, false);
     CHECK(keel_ws_sched_spawn(hot.ws, peer, &hot) == KEEL_SPAWN_OK);
     atomic_store(&hot.barrier.release, true);
     CHECK(keel_ws_sched_wait_idle(hot.ws, 0));
@@ -228,6 +263,8 @@ static void test_local_permit_drain(void) {
 }
 
 int main(void) {
+    test_handoff_priority();
+    test_budget(MIXED_STACKS, true);
     test_drain();
     test_local_permit_drain();
     test_wait_pressure();

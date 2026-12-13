@@ -119,7 +119,7 @@ typedef struct {
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
     uint32_t pops, run_next_streak;
-    bool budget_turn;
+    bool defer_thaw;
     keel_sched_obs_worker_t obs;
 } ws_worker_t;
 _Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
@@ -337,8 +337,8 @@ void kova_sched_consume_op(void) {
     ready_task_t* task = current_ready_task();
     if (!task || --task->ops) return;
     if (!keel_carrier_on_coro_stack() || keel_trap_policy_active()) { task->ops = 1; return; }
-    if (task->sched->num_workers) current_worker->budget_turn = true;
-    else task->sched->local_budget_turn = true;
+    if (keel_exec_home_is_worker(task->rec)) current_worker->defer_thaw = true;
+    else if (keel_exec_home(task->rec)) task->sched->local_budget_turn = true;
     keel_coro_yield();
 }
 
@@ -900,8 +900,8 @@ keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_
 
 static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
     ws_worker_t* worker = current_worker;
-    if (worker && worker->sched == sched) {
-        /* Keep yielded work behind fresh local work and visible to thieves. */
+    /* Budget yields join the global FIFO behind already injected peers. */
+    if (worker && worker->sched == sched && (!resumed || task->ops)) {
         if (resumed) {
             ready_push(&worker->resumed, task, true);
             return;
@@ -1216,12 +1216,8 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     ++worker->pops;
     ready_task_t* cleanup = ready_pop(&sched->cleanup, true);
     if (cleanup) return cleanup;
-    if (worker->budget_turn) {
-        worker->budget_turn = false;
-        ready_task_t* peer = ready_pop(&sched->injection, true);
-        if (!peer) peer = (ready_task_t*)kova_sched_deque_pop(&worker->deque);
-        if (peer) return peer;
-    }
+    bool defer_thaw = worker->defer_thaw;
+    worker->defer_thaw = false;
     /* Bypass the direct slot periodically so frozen, injected, queued, and
      * expired work cannot be starved by a wake-handoff ping-pong. */
     bool fair = worker->run_next_streak >= 15;
@@ -1234,15 +1230,15 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
         }
         worker->run_next_streak = 0;
     }
-    /* Thawing own frozen tasks first keeps every home stack hot and avoids a
-     * task being stranded behind stealable work. */
-    ready_task_t* task = ready_pop(&worker->frozen_ready, true);
+    /* On budget exhaustion give all other queues a turn before thawing. */
+    ready_task_t* task = defer_thaw ? NULL : ready_pop(&worker->frozen_ready, true);
     if (!task && (fair || (worker->pops & 31) == 0)) {
         task = ready_pop(&sched->injection, true);
     }
     if (!task) task = (ready_task_t*)kova_sched_deque_pop(&worker->deque);
     if (!task) task = ready_pop(&worker->resumed, false);
     if (!task) task = ready_pop(&sched->injection, true);
+    if (!task && defer_thaw) task = ready_pop(&worker->frozen_ready, true);
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
     task = worker_take_run_next(worker);
