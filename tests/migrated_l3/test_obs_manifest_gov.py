@@ -95,8 +95,18 @@ def finding_counts(document):
     return counts
 
 
+def governance_root(work):
+    if (work / ".git").exists():
+        return
+    checked(["git", "init", "-q"], cwd=work)
+    for message in ("baseline", "review"):
+        checked(["git", "-c", "user.name=Governance Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--no-gpg-sign", "--allow-empty", "-qm", message], cwd=work)
+
+
 def governance_cli(compiler, work, evidence, *, acks=None, extra=(), status=1):
     write(work / "evidence.json", json.dumps(evidence))
+    governance_root(work)
     env = fixture_environment(work)
     if acks is not None:
         write(work / "acks.json", json.dumps(acks))
@@ -774,6 +784,7 @@ def check_manifest_cli(compiler, work):
     assert specialization["symbol"] == "coro_stackless_demo.spill_child", specialization
     assert specialization["coro_frame_bytes"] > 1024, specialization
 
+    governance_root(work)
     governance = run(
         [compiler, "check", "--ci-governance", "--ack-all", "--json"], cwd=work,
         env=fixture_environment(work))

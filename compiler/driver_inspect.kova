@@ -27,6 +27,24 @@ fn inspect_json_raw_field(row: String, key: String, fallback: String) -> String 
     return if raw == "" { fallback } else { raw }
 }
 
+// Keep a valid empty array distinct from missing, partial or ill-typed facts.
+const INSPECT_UNKNOWN: String = "[\"UNKNOWN\"]"
+
+fn inspect_metadata(raw: String, field: String) -> String {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_array_start() catch { return INSPECT_UNKNOWN }
+    while cursor.next_array_elem() catch { return INSPECT_UNKNOWN } {
+        if field == "inferred_effects" {
+            let item = cursor.read_raw_value() catch { return INSPECT_UNKNOWN }
+            if driver_lint_text(item, "function") == "" { return INSPECT_UNKNOWN }
+        } else {
+            let _name = cursor.read_string() catch { return INSPECT_UNKNOWN }
+        }
+    }
+    cursor.expect_eof() catch { return INSPECT_UNKNOWN }
+    return raw
+}
+
 fn inspect_source_prefix(path: String, virtual: String) -> (String, String) {
     let root = driver_find_project_root(host_path_dirname(path))
     if root == "" { return ("", "") }
@@ -247,8 +265,12 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
     let callers = Vec[String].new(); defer callers.destroy()
     let contexts = Vec[String].new(); defer contexts.destroy()
     let allocations = Vec[String].new(); defer allocations.destroy()
-    let effects = driver_lint_array(row, "effects"); defer effects.destroy()
-    for effect in effects { annotations.push("@" + (hps_json_string(effect) ?? { "" })) }
+    if inspect_metadata(lsp_raw(row, "effects"), "effects") == INSPECT_UNKNOWN {
+        annotations.push("UNKNOWN")
+    } else {
+        let effects = driver_lint_array(row, "effects"); defer effects.destroy()
+        for effect in effects { annotations.push("@" + (hps_json_string(effect) ?? { "UNKNOWN" })) }
+    }
     for call in evidence.calls {
         let caller = driver_lint_text(call, "caller")
         let callee = driver_lint_text(call, "callee")
@@ -372,11 +394,11 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
     let snapshot = try analyze(path, source)
     let all_files = driver_lint_array(snapshot, "files")
     defer all_files.destroy()
-    let mut package = ""; let mut imports = "[]"
+    let mut package = ""; let mut imports_raw = ""
     for file in all_files {
         if driver_graph_path(host_path_dirname(path), driver_lint_text(file, "path")) != path { continue }
         package = driver_lint_text(file, "package")
-        imports = inspect_json_raw_field(file, "imports", "[]")
+        imports_raw = lsp_raw(file, "imports")
         break
     }
     let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
@@ -393,7 +415,9 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
     let references = driver_lint_array(snapshot, "references"); defer references.destroy()
     let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
     let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
-    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.destroy()
+    let inferred = inspect_metadata(lsp_raw(snapshot, "inferred_effects"), "inferred_effects")
+    let effects = if inferred == INSPECT_UNKNOWN { Vec[String].new() } else { driver_lint_array(snapshot, "inferred_effects") }
+    defer effects.destroy()
     let evidence = InspectEvidence { symbols: declarations, references: references,
         calls: calls, contexts: contexts, effects: effects }
     let symbols = Vec[String].new(); defer symbols.destroy()
@@ -405,9 +429,17 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
     let opportunities = Vec[String].new(); defer opportunities.destroy()
     let risks = Vec[String].new(); defer risks.destroy()
     let boundaries = Vec[String].new(); defer boundaries.destroy()
-    let dependencies = Vec[String].new(); defer dependencies.destroy()
-    hps_json_items(imports, dependencies) catch { dependencies.clear() }
-    for dependency in dependencies { boundaries.push("package " + package + " depends on " + (hps_json_string(dependency) ?? { "" })) }
+    let imports = inspect_metadata(imports_raw, "imports")
+    if imports == INSPECT_UNKNOWN {
+        boundaries.push("package " + package + " imports UNKNOWN")
+    } else {
+        let cursor = JsonCursor.create(imports)
+        cursor.expect_array_start() catch { return Err("invalid imports") }
+        while cursor.next_array_elem() catch { return Err("invalid imports") } {
+            let dependency = cursor.read_string() catch { return Err("invalid import") }
+            boundaries.push("package " + package + " depends on " + dependency)
+        }
+    }
     if boundaries.is_empty() { boundaries.push("package " + package + " has no cross-package imports") }
     for warning in warnings {
         if driver_lint_text(warning, "ack_status") != "unacked" { continue }
@@ -434,7 +466,7 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
             ",\"call_graph\":" + inspect_json_raw_field(snapshot, "call_graph", "[]") +
             ",\"context_uses\":" + inspect_json_raw_field(snapshot, "context_uses", "[]") +
             ",\"mgr_graph\":" + inspect_json_raw_field(snapshot, "mgr_graph", "{}") +
-            ",\"inferred_effects\":" + inspect_json_raw_field(snapshot, "inferred_effects", "[]") + attribution.json + "}")
+            ",\"inferred_effects\":" + inferred + attribution.json + "}")
     } else {
         println("file: " + path)
         println("package: " + package)

@@ -25,6 +25,7 @@ import lexer
 import kinds
 import state
 import std.bytes.{Bytes}
+import std.process.{Cmd}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
@@ -41,7 +42,7 @@ fn hps_gov_bmeta(name: String) -> bool { return ends_with(name, ".bmeta") || end
 fn hps_gov_review(base: GovernanceBase, changes: Vec[HpsGovChange]) -> Result[String, String] {
     let root = base.root
     let id = base.revision
-    if root == "" { return Ok("") }
+    if root == "" || id == "" { return Err("missing governance root or baseline") }
     let diff = try hps_gov_git(root, hps_args(["diff", "--no-ext-diff", "--binary", id, "--"]))
     let listing = try hps_gov_git(root, hps_args(["diff", "--name-only", "--no-renames", id, "--"]))
     if diff.status != 0 || listing.status != 0 { return Err("cannot read the reviewed Git diff") }
@@ -279,9 +280,13 @@ fn hps_gov_masks(text: String, masks: Vec[HpsGovMask]) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hps_gov_ack(acks: Vec[String], scope: String, hash: String, now: i64) -> bool {
+fn hps_gov_ack(acks: Vec[String], scope: String, hash: String, now: i64, baseline: String) -> bool {
     if hash == "" { return false }
-    for ack in acks {
+    let mut i = 0
+    while i < acks.len() {
+        let ack = acks.index_get(i)
+        i += 1
+        if baseline != "" && hps_gov_field(ack, "baseline_sha") != baseline { continue }
         if trim(hps_gov_field(ack, "ack_id")) != "" && trim(hps_gov_field(ack, "author")) != "" &&
             trim(hps_gov_field(ack, "reason")) != "" && hps_gov_field(ack, "scope") == scope &&
             (lsp_integer(ack, "expires_epoch") ?? { 0 }) > now && hps_gov_field(ack, "diff_sha256") == hash {
@@ -307,7 +312,7 @@ fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: 
             hps_gov_finding(findings, "E1901", change.path, error)
             return
         }
-        if relaxed && !hps_gov_ack(acks, change.path, hash, now) {
+        if relaxed && !hps_gov_ack(acks, change.path, hash, now, "") {
             hps_gov_finding(findings, "E1901", change.path, "baseline relaxation requires a bound human acknowledgement")
         }
     } else if hps_gov_bmeta(name) {
@@ -322,7 +327,7 @@ fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: 
             for next in current { if next.name == mask.name { remaining = next.effects; break } }
             let lost = mask.effects & builtin.lossy_to[u64](GUARANTEE_MASK) & ~remaining
             let scope = change.path + ":" + mask.name
-            if lost == 0 || hps_gov_ack(acks, scope, hash, now) { continue }
+            if lost == 0 || hps_gov_ack(acks, scope, hash, now, "") { continue }
             let mut message = "public contract lost"
             if (lost & 8) != 0 { message = message + " no_block" }
             if (lost & 2) != 0 { message = message + " @no_alloc" }
@@ -378,7 +383,7 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
     let hash = if blanket || reviewed == "" || acks.is_empty() { "" } else { sha256_hex(reviewed) }
     let now = unsafe { keel_wall_now_ns() } / 1000000000
     for change in changes { hps_gov_artifact(change, acks, hash, now, findings) }
-    try governance_verify_sources(base, |scope: String| { return hps_gov_ack(acks, scope, hash, now) }, findings)
+    try governance_verify_sources(base, |scope: String| { return hps_gov_ack(acks, scope, hash, now, base.revision) }, findings)
     let traps = hps_gov_array(evidence, "trap_paths")
     defer traps.destroy()
     for trap in traps {
@@ -410,7 +415,9 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
     if input != "" || hpb_manifest_file(entry) != "" {
         let args = hps_args(["check", entry, "--emit-sema-json"])
         defer args.destroy()
-        let report = try hps_gov_capture(hps_compiler_path(compiler), args)
+        let program = hps_compiler_path(compiler)
+        let cmd = Cmd.new(program) catch { return Err("cannot create governance compiler") }
+        let report = try hps_capture_cmd(cmd.env("CI", "true").args(args), program)
         if report.text != "" {
             let _snapshot = try build_canonical_json(report.text)
             let issues = hps_gov_array(report.text, "diagnostics")
@@ -423,9 +430,6 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
             }
         }
         if report.status != 0 && findings.is_empty() { return Err("semantic governance check failed\n" + report.error) }
-    }
-    if base.root == "" && reviewed == "" && findings.is_empty() {
-        return Err("governance requires a Git worktree or supplied governance evidence")
     }
     return Ok(void)
 }
