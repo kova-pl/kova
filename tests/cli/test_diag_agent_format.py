@@ -297,7 +297,22 @@ def test_reason_and_origin(kova):
     depth = kova.source("depth.kova", "".join(
         f"comptime fn f{i}() -> i64 {{ return f{i+1}() }}\n" for i in range(66)
     ) + "comptime fn f66() -> i64 { return 1 }\nconst DEEP = comptime f0()\n")
+    unknown = kova.source("unknown.kova", "fn f(x: Missing) {}")
+    receiver = kova.source("receiver.kova", """
+struct Value { n: i64 }
+impl Value { fn get(self) -> i64 { return self.n } }
+fn f() -> i64 { return Value.get() }
+""")
+    array = kova.source("array.kova", "fn f() { let xs: [2]i64 = [1] }")
+    recursive = kova.source("recursive.kova", "struct Node { next: Node }")
+    overflow = kova.source("overflow.kova", "const BIG = comptime 9223372036854775807 + 1")
     cases = [
+        (unknown, "E0202", "unknown_type", None),
+        (receiver, "E0202", "receiver_mismatch", None),
+        (array, "E0202", "array_length", None),
+        (recursive, "E0202", "recursive_value", None),
+        (overflow, "E0813", "overflow", None),
+        (CONFORMANCE / "wb56_neg_comptime_quota.kova", "E0813", "storage_quota", None),
         (pattern, "E0844", "literal_range", "E0202"),
         (CONFORMANCE / "v02_neg_array_slice_escape.kova", "E0712", "borrow_return", None),
         (CONFORMANCE / "core_i7_neg_repr_transparent.kova", "E0815", "invalid_representation", None),
