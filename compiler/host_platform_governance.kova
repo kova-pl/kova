@@ -281,12 +281,12 @@ fn hps_gov_masks(text: String, masks: Vec[HpsGovMask]) -> Result[void, String] {
 }
 
 fn hps_gov_ack(acks: Vec[String], scope: String, hash: String, now: i64, baseline: String) -> bool {
-    if hash == "" { return false }
+    if hash == "" || trim(baseline) == "" { return false }
     let mut i = 0
     while i < acks.len() {
         let ack = acks.index_get(i)
         i += 1
-        if baseline != "" && hps_gov_field(ack, "baseline_sha") != baseline { continue }
+        if hps_gov_field(ack, "baseline_sha") != baseline { continue }
         if trim(hps_gov_field(ack, "ack_id")) != "" && trim(hps_gov_field(ack, "author")) != "" &&
             trim(hps_gov_field(ack, "reason")) != "" && hps_gov_field(ack, "scope") == scope &&
             (lsp_integer(ack, "expires_epoch") ?? { 0 }) > now && hps_gov_field(ack, "diff_sha256") == hash {
@@ -303,7 +303,7 @@ fn hps_gov_artifact_snapshot(raw: String) -> String {
     return if decoded == "" { " " } else { decoded }
 }
 
-fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: i64, findings: Vec[HpsGovFinding]) {
+fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: i64, baseline: String, findings: Vec[HpsGovFinding]) {
     let name = host_path_basename(change.path)
     let before = hps_gov_artifact_snapshot(change.before)
     let after = hps_gov_artifact_snapshot(change.after)
@@ -312,7 +312,7 @@ fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: 
             hps_gov_finding(findings, "E1901", change.path, error)
             return
         }
-        if relaxed && !hps_gov_ack(acks, change.path, hash, now, "") {
+        if relaxed && !hps_gov_ack(acks, change.path, hash, now, baseline) {
             hps_gov_finding(findings, "E1901", change.path, "baseline relaxation requires a bound human acknowledgement")
         }
     } else if hps_gov_bmeta(name) {
@@ -327,7 +327,7 @@ fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: 
             for next in current { if next.name == mask.name { remaining = next.effects; break } }
             let lost = mask.effects & builtin.lossy_to[u64](GUARANTEE_MASK) & ~remaining
             let scope = change.path + ":" + mask.name
-            if lost == 0 || hps_gov_ack(acks, scope, hash, now, "") { continue }
+            if lost == 0 || hps_gov_ack(acks, scope, hash, now, baseline) { continue }
             let mut message = "public contract lost"
             if (lost & 8) != 0 { message = message + " no_block" }
             if (lost & 2) != 0 { message = message + " @no_alloc" }
@@ -382,7 +382,7 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
     if blanket { hps_gov_finding(findings, "E1901", "--ack-all", "blanket acknowledgement is prohibited in CI") }
     let hash = if blanket || reviewed == "" || acks.is_empty() { "" } else { sha256_hex(reviewed) }
     let now = unsafe { keel_wall_now_ns() } / 1000000000
-    for change in changes { hps_gov_artifact(change, acks, hash, now, findings) }
+    for change in changes { hps_gov_artifact(change, acks, hash, now, base.revision, findings) }
     try governance_verify_sources(base, |scope: String| { return hps_gov_ack(acks, scope, hash, now, base.revision) }, findings)
     let traps = hps_gov_array(evidence, "trap_paths")
     defer traps.destroy()
