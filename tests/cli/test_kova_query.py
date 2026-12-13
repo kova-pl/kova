@@ -244,11 +244,11 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn("select {", self.query_json("select")["results"][0]["card"]["example"])
 
     def test_stability_across_facades_and_expansion(self):
-        for symbol in ("std.http.HttpClient", "std.mem.ArenaIsland", "std.io.Reactor"):
+        for symbol in ("std.http.HttpClient", "std.mem.ArenaIsland", "std.io.Reactor", "std.obs.ProgressIncident"):
             with self.subTest(symbol=symbol):
                 row, = self.query_json(symbol, "--full")["results"]
                 self.assertEqual(row["stability"], "experimental")
-        for symbol in ("std.io.Reader", "std.collections.Vec"):
+        for symbol in ("std.io.Reader", "std.collections.Vec", "std.bytes.bitpack.BitpackReader", "std.regex.Regex"):
             row, = self.query_json(symbol, "--full")["results"]
             self.assertEqual(row["stability"], "stable")
 
