@@ -378,7 +378,7 @@ fn main() { let b = make() }
 
     def test_generic_private_methods_metadata(self):
         self.metadata_client("""
-pub struct Handle { id: i64 }
+struct Handle { id: i64 }
 fn log_id(id: i64) { println(f"{id}") }
 impl Handle { fn release(self) { log_id(self.id) } }
 @unique
@@ -389,7 +389,7 @@ impl[T] Box[T] {
 impl[T] Drop for Box[T] { fn drop(move self) { self.release_inner() } }
 pub fn make() -> Box[i64] { return Box[i64] { value: 7, handle: Handle { id: 42 } } }
 """, """import provider.{make}
-fn log_id(id: i64) { assert(false) }
+fn release_inner() { assert(false) }
 fn main() { let x = make() }
 """, "42\n")
         self.reject("""package client
