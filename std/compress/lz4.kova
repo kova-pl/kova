@@ -2,6 +2,8 @@
 
 package std.compress
 
+import types
+
 import std.bytes.{Bytes}
 import types
 
@@ -77,7 +79,7 @@ pub fn lz4_block_compress_slice(
             dst[out_pos] = to_u8((token_lit << 4) | token_ml)
             out_pos += 1
             if lit_len >= 15 {
-                out_pos = try lz4_write_len_ext_slice(dst, out_pos, lit_len - 15)
+                out_pos = lz4_write_len_ext_slice(dst, out_pos, lit_len - 15)?
             }
             if lit_len > dst.len() - out_pos {
                 return Err(CompressErr.QuotaExceeded)
@@ -95,7 +97,7 @@ pub fn lz4_block_compress_slice(
             dst[out_pos + 1] = to_u8((dist >> 8) & 255)
             out_pos += 2
             if match_dec >= 15 {
-                out_pos = try lz4_write_len_ext_slice(dst, out_pos, match_dec - 15)
+                out_pos = lz4_write_len_ext_slice(dst, out_pos, match_dec - 15)?
             }
             pos += mlen
             anchor = pos
@@ -113,7 +115,7 @@ pub fn lz4_block_compress_slice(
     dst[out_pos] = to_u8(last_tok << 4)
     out_pos += 1
     if last_lits >= 15 {
-        out_pos = try lz4_write_len_ext_slice(dst, out_pos, last_lits - 15)
+        out_pos = lz4_write_len_ext_slice(dst, out_pos, last_lits - 15)?
     }
     if last_lits > dst.len() - out_pos {
         return Err(CompressErr.QuotaExceeded)
@@ -136,7 +138,7 @@ pub fn lz4_block_decompress_slice(
     if src.len() == 0 {
         return Ok(0)
     }
-    try limits.check_window(65536)
+    limits.check_window(65536)?
     let mut in_pos = 0
     let mut out_pos = 0
     while in_pos < src.len() {
@@ -160,7 +162,7 @@ pub fn lz4_block_decompress_slice(
         if lit_len > src.len() - in_pos {
             return Err(CompressErr.Malformed)
         }
-        try limits.check_output_step(in_pos + lit_len, out_pos, lit_len)
+        limits.check_output_step(in_pos + lit_len, out_pos, lit_len)?
         if lit_len > dst.len() - out_pos {
             return Err(CompressErr.QuotaExceeded)
         }
@@ -197,7 +199,7 @@ pub fn lz4_block_decompress_slice(
                 }
             }
         }
-        try limits.check_output_step(in_pos, out_pos, match_len)
+        limits.check_output_step(in_pos, out_pos, match_len)?
         if match_len > dst.len() - out_pos {
             return Err(CompressErr.QuotaExceeded)
         }
@@ -216,15 +218,15 @@ pub fn lz4_block_decompress_slice(
 // Bytes LZ4 Block Codec
 // ============================================================================
 
-fn lz4_put_ext_len(out: Bytes, mut rem: i64) -> Result[void, CompressErr] {
+fn lz4_put_ext_len(mut out: Bytes, mut rem: i64) -> Result[void, CompressErr] {
     while rem >= 255 {
-        try buf_push_i64(out, 255)
+        buf_push_i64(mut out, 255)?
         rem -= 255
     }
-    return buf_push_i64(out, rem)
+    return buf_push_i64(mut out, rem)
 }
 
-pub fn lz4_block_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -> Result[void, CompressErr] {
+pub fn lz4_block_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -232,7 +234,7 @@ pub fn lz4_block_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -
     if total == 0 {
         return Ok(void)
     }
-    let hash_tab = vec_i64_zeros(4096)
+    let mut hash_tab = vec_i64_zeros(4096)?
     defer hash_tab.destroy()
 
     let mut anchor = start
@@ -243,7 +245,7 @@ pub fn lz4_block_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -
     while pos <= mf_limit {
         let h_u32 = buf_u32_le_unchecked(input, pos).wrapping_mul(2654435761) >> 20
         let h = u32_to_i64(h_u32) & 4095
-        let cand = (hash_tab.get(h) ?? 0) - 1
+        let cand = hash_tab[h] - 1
         hash_tab.set(h, pos + 1)
 
         let dist = pos - cand
@@ -251,7 +253,7 @@ pub fn lz4_block_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -
         if cand >= start && dist > 0 && dist <= 65535 &&
             buf_u32_le_unchecked(input, cand) == buf_u32_le_unchecked(input, pos) {
             mlen = 4
-            while pos + mlen < match_limit && input.at(cand + mlen) == input.at(pos + mlen) {
+            while pos + mlen < match_limit && input[cand + mlen] == input[pos + mlen] {
                 mlen += 1
             }
         }
@@ -260,14 +262,14 @@ pub fn lz4_block_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -
             let tok_l = if lit_len >= 15 { 15 } else { lit_len }
             let mdec = mlen - 4
             let tok_m = if mdec >= 15 { 15 } else { mdec }
-            try buf_push_i64(out, (tok_l << 4) | tok_m)
+            buf_push_i64(mut out, (tok_l << 4) | tok_m)?
             if lit_len >= 15 {
-                try lz4_put_ext_len(out, lit_len - 15)
+                lz4_put_ext_len(mut out, lit_len - 15)?
             }
-            try buf_append_range(out, input, anchor, lit_len)
-            try buf_put_le(out, to_u64(dist), 2)
+            buf_append_range(mut out, input, anchor, lit_len)?
+            buf_put_le(mut out, to_u64(dist), 2)?
             if mdec >= 15 {
-                try lz4_put_ext_len(out, mdec - 15)
+                lz4_put_ext_len(mut out, mdec - 15)?
             }
             pos += mlen
             anchor = pos
@@ -277,16 +279,16 @@ pub fn lz4_block_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -
     }
     let last_lits = end - anchor
     let last_tok = if last_lits >= 15 { 15 } else { last_lits }
-    try buf_push_i64(out, last_tok << 4)
+    buf_push_i64(mut out, last_tok << 4)?
     if last_lits >= 15 {
-        try lz4_put_ext_len(out, last_lits - 15)
+        lz4_put_ext_len(mut out, last_lits - 15)?
     }
-    return buf_append_range(out, input, anchor, last_lits)
+    return buf_append_range(mut out, input, anchor, last_lits)
 }
 
-pub fn lz4_block_compress_bytes(input: Bytes) -> Result[Bytes, CompressErr] {
-    let out = try buf_new_cap(input.len() + input.len() / 255 + 16)
-    lz4_block_compress_into(out, input, 0, input.len()) catch err {
+pub fn lz4_block_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
+    let mut out = buf_new_cap(input.len() + input.len() / 255 + 16)?
+    lz4_block_compress_into(mut out, input, 0, input.len()) catch err {
         out.destroy()
         return Err(err)
     }
@@ -294,8 +296,8 @@ pub fn lz4_block_compress_bytes(input: Bytes) -> Result[Bytes, CompressErr] {
 }
 
 pub fn lz4_block_decompress_into(
-    out: Bytes,
-    input: Bytes,
+    mut out: Bytes,
+    input: []u8,
     start: i64,
     end: i64,
     history_floor: i64,
@@ -303,6 +305,22 @@ pub fn lz4_block_decompress_into(
     compressed_so_far: i64,
     limits: DecompressLimits,
 ) -> Result[void, CompressErr] {
+    return lz4_decode_block(mut out, input, start, end, history_floor, total_out_origin,
+        compressed_so_far, 9223372036854775807, limits)
+}
+
+fn lz4_decode_block(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    history_floor: i64,
+    total_out_origin: i64,
+    compressed_so_far: i64,
+    block_max: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    let block_start = out.len()
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -311,7 +329,7 @@ pub fn lz4_block_decompress_into(
     }
     let mut pos = start
     while pos < end {
-        let token = u8_to_i64(input.at(pos) ?? to_u8(0))
+        let token = u8_to_i64(input[pos])
         pos += 1
         let mut lit_len = token >> 4
         if lit_len == 15 {
@@ -319,7 +337,7 @@ pub fn lz4_block_decompress_into(
                 if pos >= end {
                     return Err(CompressErr.Malformed)
                 }
-                let ext = u8_to_i64(input.at(pos) ?? to_u8(0))
+                let ext = u8_to_i64(input[pos])
                 pos += 1
                 lit_len += ext
                 if ext != 255 {
@@ -330,12 +348,15 @@ pub fn lz4_block_decompress_into(
         if lit_len > end - pos {
             return Err(CompressErr.Malformed)
         }
-        try limits.check_output_step(
+        if lit_len > block_max - (out.len() - block_start) {
+            return Err(CompressErr.Malformed)
+        }
+        limits.check_output_step(
             compressed_so_far + (pos - start) + lit_len,
             out.len() - total_out_origin,
             lit_len,
-        )
-        try buf_append_range(out, input, pos, lit_len)
+        )?
+        buf_append_range(mut out, input, pos, lit_len)?
         pos += lit_len
 
         if pos == end {
@@ -344,7 +365,7 @@ pub fn lz4_block_decompress_into(
         if end - pos < 2 {
             return Err(CompressErr.Malformed)
         }
-        let offset = u64_to_i64(try buf_read_le(input, pos, 2))
+        let offset = u64_to_i64(buf_read_le(input, pos, 2)?)
         pos += 2
         if offset <= 0 || offset > out.len() - history_floor || offset > limits.max_window_bytes {
             return Err(CompressErr.Malformed)
@@ -355,7 +376,7 @@ pub fn lz4_block_decompress_into(
                 if pos >= end {
                     return Err(CompressErr.Malformed)
                 }
-                let ext = u8_to_i64(input.at(pos) ?? to_u8(0))
+                let ext = u8_to_i64(input[pos])
                 pos += 1
                 match_len += ext
                 if ext != 255 {
@@ -363,20 +384,23 @@ pub fn lz4_block_decompress_into(
                 }
             }
         }
-        try limits.check_output_step(
+        if match_len > block_max - (out.len() - block_start) {
+            return Err(CompressErr.Malformed)
+        }
+        limits.check_output_step(
             compressed_so_far + (pos - start),
             out.len() - total_out_origin,
             match_len,
-        )
-        try buf_copy_match(out, match_len, offset)
+        )?
+        buf_copy_match(mut out, match_len, offset)?
     }
     return Ok(void)
 }
 
-pub fn lz4_block_decompress_bytes(input: Bytes, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
-    try limits.check_window(65536)
-    let out = try buf_new_cap(64)
-    lz4_block_decompress_into(out, input, 0, input.len(), 0, 0, 0, limits) catch err {
+pub fn lz4_block_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
+    limits.check_window(65536)?
+    let mut out = buf_new_cap(64)?
+    lz4_block_decompress_into(mut out, input, 0, input.len(), 0, 0, 0, limits) catch err {
         out.destroy()
         return Err(err)
     }
@@ -388,13 +412,13 @@ pub fn lz4_block_decompress_bytes(input: Bytes, limits: DecompressLimits) -> Res
 // ============================================================================
 
 struct Lz4Cursor {
-    bytes: Bytes,
+    bytes: []u8,
     pos: i64,
     end: i64,
 }
 
 impl Lz4Cursor {
-    fn open(bytes: Bytes, pos: i64, end: i64) -> Lz4Cursor {
+    fn open(bytes: []u8, pos: i64, end: i64) -> Lz4Cursor {
         return Lz4Cursor { bytes: bytes, pos: pos, end: end }
     }
 
@@ -408,7 +432,7 @@ impl Lz4Cursor {
     }
 
     fn uint(mut self, count: i64) -> Result[u64, CompressErr] {
-        let start = try self.take(count)
+        let start = self.take(count)?
         return buf_read_le(self.bytes, start, count)
     }
 }
@@ -425,54 +449,54 @@ fn lz4_bd_max_bytes(bd_code: i64) -> i64 {
     }
 }
 
-pub fn lz4_compress_into(out: Bytes, input: Bytes, start: i64, end: i64) -> Result[void, CompressErr] {
+pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
     let size = end - start
-    try buf_put_le(out, LZ4_FRAME_MAGIC, 4)
+    buf_put_le(mut out, LZ4_FRAME_MAGIC, 4)?
 
     let desc_start = out.len()
     // FLG = 0x6c: Version=01 (0x40) | B.Independence=1 (0x20) | C.Size=1 (0x08) | C.Checksum=1 (0x04)
-    try buf_push_i64(out, 0x6c)
+    buf_push_i64(mut out, 0x6c)?
     // BD = 0x40: BlockMaxSize = 4 (64 KiB)
-    try buf_push_i64(out, 0x40)
-    try buf_put_le(out, to_u64(size), 8)
-    let hc = (xxh32_bytes(out, desc_start, out.len(), 0) >> 8) & 0xff
-    try buf_push(out, u32_to_u8(hc))
+    buf_push_i64(mut out, 0x40)?
+    buf_put_le(mut out, to_u64(size), 8)?
+    let hc = (xxh32_bytes(out.as_slice(), desc_start, out.len(), 0) >> 8) & 0xff
+    buf_push(mut out, u32_to_u8(hc))?
 
     if size > 0 {
-        let block_buf = try buf_new_cap(LZ4_MAX_BLOCK_CHUNK + 512)
+        let mut block_buf = buf_new_cap(LZ4_MAX_BLOCK_CHUNK + 512)?
         defer block_buf.destroy()
         let mut pos = start
         while pos < end {
             let chunk_end = if end - pos <= LZ4_MAX_BLOCK_CHUNK { end } else { pos + LZ4_MAX_BLOCK_CHUNK }
             let chunk_len = chunk_end - pos
             block_buf.clear()
-            try lz4_block_compress_into(block_buf, input, pos, chunk_end)
+            lz4_block_compress_into(mut block_buf, input, pos, chunk_end)?
             if block_buf.len() < chunk_len {
-                try buf_put_le(out, to_u64(block_buf.len()), 4)
-                try buf_append_range(out, block_buf, 0, block_buf.len())
+                buf_put_le(mut out, to_u64(block_buf.len()), 4)?
+                buf_append_range(mut out, block_buf.as_slice(), 0, block_buf.len())?
             } else {
                 // High bit 0x80000000 marks uncompressed block
                 let raw_hdr = to_u64(chunk_len) | 0x80000000
-                try buf_put_le(out, raw_hdr, 4)
-                try buf_append_range(out, input, pos, chunk_len)
+                buf_put_le(mut out, raw_hdr, 4)?
+                buf_append_range(mut out, input, pos, chunk_len)?
             }
             pos = chunk_end
         }
     }
 
     // EndMark (0x00000000) + Content XXH32 checksum
-    try buf_put_le(out, 0, 4)
+    buf_put_le(mut out, 0, 4)?
     let content_xxh = xxh32_bytes(input, start, end, 0)
-    try buf_put_le(out, u32_to_u64(content_xxh), 4)
+    buf_put_le(mut out, u32_to_u64(content_xxh), 4)?
     return Ok(void)
 }
 
-pub fn lz4_compress_bytes(input: Bytes) -> Result[Bytes, CompressErr] {
-    let out = try buf_new_cap(input.len() / 2 + 32)
-    lz4_compress_into(out, input, 0, input.len()) catch err {
+pub fn lz4_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
+    let mut out = buf_new_cap(input.len() / 2 + 32)?
+    lz4_compress_into(mut out, input, 0, input.len()) catch err {
         out.destroy()
         return Err(err)
     }
@@ -480,8 +504,8 @@ pub fn lz4_compress_bytes(input: Bytes) -> Result[Bytes, CompressErr] {
 }
 
 pub fn lz4_decompress_into(
-    out: Bytes,
-    input: Bytes,
+    mut out: Bytes,
+    input: []u8,
     start: i64,
     end: i64,
     limits: DecompressLimits,
@@ -493,15 +517,15 @@ pub fn lz4_decompress_into(
     let mut cur = Lz4Cursor.open(input, start, end)
     let mut frames = 0
     while cur.pos < cur.end {
-        let magic = try cur.uint(4)
+        let magic = cur.uint(4)?
         if magic == LZ4_FRAME_MAGIC {
             frames += 1
             if limits.max_entries > 0 && frames > limits.max_entries {
                 return Err(CompressErr.QuotaExceeded)
             }
             let desc_start = cur.pos
-            let flg_u64 = try cur.uint(1)
-            let bd_u64 = try cur.uint(1)
+            let flg_u64 = cur.uint(1)?
+            let bd_u64 = cur.uint(1)?
             let flg = u64_to_i64(flg_u64)
             let bd = u64_to_i64(bd_u64)
 
@@ -519,11 +543,11 @@ pub fn lz4_decompress_into(
                 return Err(CompressErr.Malformed)
             }
             let needed_window = if block_indep { 65536 } else { block_max }
-            try limits.check_window(if needed_window < 65536 { 65536 } else { needed_window })
+            limits.check_window(if needed_window < 65536 { 65536 } else { needed_window })?
 
             let mut declared_size = -1
             if has_content_size {
-                let cs_u64 = try cur.uint(8)
+                let cs_u64 = cur.uint(8)?
                 let rem_budget = limits.max_output_bytes - (out.len() - out_origin)
                 if rem_budget >= 0 && cs_u64 > to_u64(rem_budget) {
                     return Err(CompressErr.QuotaExceeded)
@@ -531,13 +555,13 @@ pub fn lz4_decompress_into(
                 declared_size = u64_to_i64(cs_u64)
             }
             if has_dict_id {
-                let dict_id = try cur.uint(4)
+                let dict_id = cur.uint(4)?
                 if dict_id != 0 {
                     return Err(CompressErr.Unsupported)
                 }
             }
             let desc_end = cur.pos
-            let hc_u64 = try cur.uint(1)
+            let hc_u64 = cur.uint(1)?
             let expected_hc = u64_to_u32(hc_u64)
             let actual_hc = (xxh32_bytes(input, desc_start, desc_end, 0) >> 8) & 0xff
             if expected_hc != actual_hc {
@@ -546,7 +570,7 @@ pub fn lz4_decompress_into(
 
             let frame_out_start = out.len()
             while true {
-                let bhdr_u64 = try cur.uint(4)
+                let bhdr_u64 = cur.uint(4)?
                 if bhdr_u64 == 0 {
                     break
                 }
@@ -556,48 +580,46 @@ pub fn lz4_decompress_into(
                     return Err(CompressErr.Malformed)
                 }
                 let comp_before = cur.pos - start
-                let bstart = try cur.take(bsize)
+                let bstart = cur.take(bsize)?
                 let bend = cur.pos
                 if has_block_csum {
-                    let bcs_u64 = try cur.uint(4)
+                    let bcs_u64 = cur.uint(4)?
                     if u64_to_u32(bcs_u64) != xxh32_bytes(input, bstart, bend, 0) {
                         return Err(CompressErr.ChecksumMismatch)
                     }
                 }
                 if is_uncompressed {
-                    try limits.check_output_step(cur.pos - start, out.len() - out_origin, bsize)
-                    try buf_append_range(out, input, bstart, bsize)
+                    limits.check_output_step(cur.pos - start, out.len() - out_origin, bsize)?
+                    buf_append_range(mut out, input, bstart, bsize)?
                 } else {
                     let block_out_before = out.len()
                     let hist_floor = if block_indep { block_out_before } else { frame_out_start }
-                    try lz4_block_decompress_into(
-                        out,
+                    lz4_decode_block(
+                        mut out,
                         input,
                         bstart,
                         bend,
                         hist_floor,
                         out_origin,
                         comp_before,
+                        block_max,
                         limits,
-                    )
-                    if out.len() - block_out_before > block_max {
-                        return Err(CompressErr.Malformed)
-                    }
+                    )?
                 }
             }
             if declared_size >= 0 && out.len() - frame_out_start != declared_size {
                 return Err(CompressErr.Malformed)
             }
             if has_content_csum {
-                let ccs_u64 = try cur.uint(4)
-                let actual_ccs = xxh32_bytes(out, frame_out_start, out.len(), 0)
+                let ccs_u64 = cur.uint(4)?
+                let actual_ccs = xxh32_bytes(out.as_slice(), frame_out_start, out.len(), 0)
                 if u64_to_u32(ccs_u64) != actual_ccs {
                     return Err(CompressErr.ChecksumMismatch)
                 }
             }
         } else if (magic & 0xfffffff0) == 0x184d2a50 {
-            let skip_u64 = try cur.uint(4)
-            let _p = try cur.take(u64_to_i64(skip_u64))
+            let skip_u64 = cur.uint(4)?
+            let _p = cur.take(u64_to_i64(skip_u64))?
         } else {
             return Err(CompressErr.Malformed)
         }
@@ -605,9 +627,9 @@ pub fn lz4_decompress_into(
     return Ok(void)
 }
 
-pub fn lz4_decompress_bytes(input: Bytes, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
-    let out = try buf_new_cap(64)
-    lz4_decompress_into(out, input, 0, input.len(), limits) catch err {
+pub fn lz4_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
+    let mut out = buf_new_cap(64)?
+    lz4_decompress_into(mut out, input, 0, input.len(), limits) catch err {
         out.destroy()
         return Err(err)
     }
@@ -620,11 +642,11 @@ pub struct Lz4Compressor {
 }
 
 impl Lz4Compressor {
-    pub fn create() -> Result[Lz4Compressor, CompressErr] {
-        return Ok(Lz4Compressor { buffer: try buf_new_cap(256), finished: false })
+    pub fn new() -> Result[Lz4Compressor, CompressErr] {
+        return Ok(Lz4Compressor { buffer: buf_new_cap(256)?, finished: false })
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.buffer.destroy()
     }
 }
@@ -632,10 +654,10 @@ impl Lz4Compressor {
 impl Compressor for Lz4Compressor {
     pub fn compress_step(
         mut self,
-        src: Bytes,
+        src: []u8,
         src_pos: i64,
         src_end: i64,
-        dst: Bytes,
+        mut dst: Bytes,
         finish: bool,
     ) -> Result[StreamStep, CompressErr] {
         if self.finished {
@@ -643,13 +665,13 @@ impl Compressor for Lz4Compressor {
         }
         let take = src_end - src_pos
         if take > 0 {
-            try buf_append_range(self.buffer, src, src_pos, take)
+            buf_append_range(mut self.buffer, src, src_pos, take)?
         }
         if !finish {
             return Ok(StreamStep { status: StreamStatus.NeedInput, consumed: take, produced: 0 })
         }
         let before = dst.len()
-        try lz4_compress_into(dst, self.buffer, 0, self.buffer.len())
+        lz4_compress_into(mut dst, self.buffer.as_slice(), 0, self.buffer.len())?
         self.buffer.clear()
         self.finished = true
         return Ok(StreamStep {
@@ -672,7 +694,7 @@ pub struct Lz4Decompressor {
 impl Lz4Decompressor {
     @no_alloc
     @pure
-    pub fn create() -> Lz4Decompressor {
+    pub fn new() -> Lz4Decompressor {
         return Lz4Decompressor { done: false }
     }
 }
@@ -680,17 +702,17 @@ impl Lz4Decompressor {
 impl Decompressor for Lz4Decompressor {
     pub fn decompress_step(
         mut self,
-        src: Bytes,
+        src: []u8,
         src_pos: i64,
         src_end: i64,
-        dst: Bytes,
+        mut dst: Bytes,
         limits: DecompressLimits,
     ) -> Result[StreamStep, CompressErr] {
         if self.done {
             return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
         }
         let before = dst.len()
-        try lz4_decompress_into(dst, src, src_pos, src_end, limits)
+        lz4_decompress_into(mut dst, src, src_pos, src_end, limits)?
         self.done = true
         return Ok(StreamStep {
             status: StreamStatus.Done,
@@ -709,7 +731,7 @@ pub fn lz4_block_compress_fixed(
     src: []u8,
     mut dst: CompressFixedBuf,
 ) -> Result[CompressFixedBuf, CompressErr] {
-    dst.len = try lz4_block_compress_slice(src, dst.storage)
+    dst.len = lz4_block_compress_slice(src, dst.storage)?
     return Ok(dst)
 }
 
@@ -719,6 +741,25 @@ pub fn lz4_block_decompress_fixed(
     mut dst: CompressFixedBuf,
     limits: DecompressLimits,
 ) -> Result[CompressFixedBuf, CompressErr] {
-    dst.len = try lz4_block_decompress_slice(src, dst.storage, limits)
+    dst.len = lz4_block_decompress_slice(src, dst.storage, limits)?
     return Ok(dst)
+}
+
+@test("LZ4 checks the block allowance before each match and literal run")
+fn lz4_block_limit_test() -> void {
+    // One literal, a four-byte match, then two final literals.
+    let input: []u8 = [16, 65, 1, 0, 32, 66, 67]
+    let mut out = Bytes.new()
+    defer out.destroy()
+    let limits = DecompressLimits.default()
+    match lz4_decode_block(mut out, input, 0, input.len(), 0, 0, 0, 4, limits) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    assert_eq(out.len(), 1)
+    match lz4_decode_block(mut out, input, 0, input.len(), 1, 0, 0, 6, limits) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    assert_eq(out.len(), 6)
 }
