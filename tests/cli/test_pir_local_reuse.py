@@ -1,0 +1,139 @@
+"""KOV-1556 checks for the streaming producer and the local reuse boundary."""
+
+import os
+import unittest
+
+from test_direct_x86_64_pir_diff import CompilerTest, ROOT
+
+
+DRIVER = r"""
+package pir_local_reuse
+
+import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
+import stage1.llvm_kir_parse.{
+    LkpCguOptions, lkp_free_module, lkp_free_shards, lkp_parse_kir, lkp_partition_cgus,
+}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest}
+import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
+import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source, lkp_to_pir}
+import stage1.pir.pir_model.{PirDigest, pir_digest_eq}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, PirEffectContract}
+import std.collections.{HashSet, Vec}
+import std.fmt.{fmt_u64}
+
+fn key(text: String, fingerprint: String) -> Result[(PirDigest, String), String] {
+    let module = try lkp_parse_kir("KIR 2\n" + text)
+    defer lkp_free_module(module)
+    let pir = lkp_to_pir(module, "unit.kova") catch { return Err("lowering") }
+    defer pir.destroy()
+    let digest = pir.read_pools().pods.index_get(0).body_blake3
+    let mut f = module.functions.index_get(0)
+    f.pir_cache_key = fmt_u64(digest.word0) + "/" + fmt_u64(digest.word1) + "/" +
+        fmt_u64(digest.word2) + "/" + fmt_u64(digest.word3)
+    let _stored = module.functions.set(0, f)
+    let units = lkp_partition_cgus(module, 1, LkpCguOptions { fingerprint: fingerprint })
+    defer lkp_free_shards(units)
+    return Ok((digest, units.index_get(0).key))
+}
+
+fn changed(a: String, b: String) -> Result[bool, String] {
+    let left = try key(a, "target")
+    let right = try key(b, "target")
+    return Ok(!pir_digest_eq(left.0, right.0) && left.1 != right.1)
+}
+
+fn check() -> Result[i64, String] {
+    let scalar = "FN a i64\nRET (int 1)\nENDFN\n"
+    let first = "STRUCT B x:i64\n"
+    let second = "STRUCT B x:u8 y:ptr:i64\n"
+    let a = try key(first + scalar, "target")
+    let b = try key(second + scalar, "target")
+    if !pir_digest_eq(a.0, b.0) || a.1 == "" || a.1 != b.1 { return Ok(1) }
+    let other = try key(first + scalar, "other-target")
+    if a.1 == other.1 { return Ok(2) }
+    let original = try lkp_parse_kir("KIR 2\n" + first + scalar)
+    defer lkp_free_module(original)
+    let edited = try lkp_parse_kir("KIR 2\n" + second + scalar)
+    defer lkp_free_module(edited)
+    let old = lkp_to_pir(original, "unit.kova") catch { return Ok(3) }
+    defer old.destroy()
+    if let Ok(wrong) = lkp_from_pir(edited, old) { lkp_from_pir_destroy(wrong); return Ok(4) }
+
+    let graph = "STRUCT C child:struct:D\nFN a i64 c:struct:C\nRET (int 1)\nENDFN\n"
+    let d = "STRUCT D parent:ptr:struct:C n:i64\n"
+    if !(try changed(d + graph, "STRUCT D parent:ptr:struct:C n:u8\n" + graph)) { return Ok(5) }
+    let renumbered = try key(first + d + graph, "target")
+    let plain = try key(d + graph, "target")
+    if !pir_digest_eq(plain.0, renumbered.0) { return Ok(6) }
+    let call = "FN a i64\nRET (call b)\nENDFN\nFN b i64\nRET (int 0)\nENDFN\n"
+    if !(try changed(call, call + "ATTR fn b noinline\n")) { return Ok(7) }
+    let read = "FN a i64\nRET (CTX_ID 17)\nENDFN\n"
+    if !(try changed("CTX_KEY 17 i64\n" + read, "CTX_KEY 17 u8\n" + read)) { return Ok(8) }
+
+    let text = "KIR 2\n; @file 0 \"unit.kova\"\n; @loc 0 2 1 pub\nFN a i64\n" +
+        "EXPR (ctx_get 17 i64)\nRET (call b)\nENDFN\nFN b i64\nRET (int 0)\nENDFN\nATTR fn b may_suspend\n"
+    let module = try lkp_parse_kir(text)
+    defer lkp_free_module(module)
+    let full = lkp_to_pir(module, "unit.kova") catch { return Ok(9) }
+    defer full.destroy()
+    let expected = kpir_encode(full) catch { return Ok(10) }
+    defer expected.destroy()
+    let views = HashSet[String].create()
+    defer views.destroy()
+    let contracts = Vec[PirEffectContract].new()
+    defer contracts.destroy()
+    return lkp_with_body_source[i64](text, None, |source: LkpBodySource| -> Result[i64, String] {
+        let before = source.declarations().types.len()
+        let (pir, status) = try lkp_pir_build_source(source, "unit.kova", views, contracts, None)
+        defer pir.destroy()
+        match status { PirVerification.Published => {}, _ => { return Ok(11) }, }
+        if source.declarations().types.len() <= before { return Ok(12) }
+        let actual = kpir_encode(pir) catch { return Ok(13) }
+        defer actual.destroy()
+        if !actual.eq(expected) { return Ok(14) }
+        let decoded = kpir_decode(actual) catch { return Ok(15) }
+        defer decoded.destroy()
+        let projected = try lkp_from_pir(module, decoded)
+        defer lkp_from_pir_destroy(projected)
+        for pod in decoded.read_pools().pods {
+            if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { return Ok(16) }
+        }
+        let reads = Vec[KpirDeclarationRead].new()
+        defer reads.destroy()
+        let mut prior = pir.read_pools().pods.index_get(0).body_blake3
+        for value in ["1", "2"] {
+            let digest = kpir_declaration_digest(value) catch { return Ok(17) }
+            reads.clear()
+            reads.push(KpirDeclarationRead { function: "a", declaration: "const limit", digest: digest })
+            let (next, _) = try lkp_pir_build_source(source, "unit.kova", views, contracts, Some(reads))
+            defer next.destroy()
+            let pods = next.read_pools().pods
+            if pir_digest_eq(prior, pods.index_get(0).body_blake3) ||
+                !pir_digest_eq(pir.read_pools().pods.index_get(1).body_blake3, pods.index_get(1).body_blake3) {
+                return Ok(18)
+            }
+            prior = pods.index_get(0).body_blake3
+        }
+        return Ok(0)
+    })
+}
+
+fn main() -> i64 { return check() catch message { println(message); 19 } }
+"""
+
+
+class StreamingPasses(unittest.TestCase):
+    def test_only_reopen_suspending_bodies(self):
+        source = (ROOT / "compiler/pir/lkp_to_pir.kova").read_text(encoding="utf-8")
+        self.assertEqual(source.count("source.visit(None,"), 1)
+        self.assertEqual(source.count("source.visit(Some(may_suspend),"), 1)
+
+
+class LocalReuse(CompilerTest):
+    def test_reuse_abi_projection_and_streamed_bytes(self):
+        source = self.directory / "reuse.kova"
+        source.write_text(DRIVER, encoding="utf-8")
+        binary = self.directory / ("reuse.exe" if os.name == "nt" else "reuse")
+        self.command(self.compiler, "build", source, "-o", binary)
+        self.command(binary)
