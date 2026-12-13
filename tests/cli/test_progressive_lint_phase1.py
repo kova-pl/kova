@@ -179,6 +179,26 @@ fn main() -> i64 {{
         report = self.lint(path, "--no-baseline", "--perf-hints", status=1)
         self.assertIn("E0809", {item["code"] for item in report["errors"]})
 
+    def test_agent_strict_perf_hint_has_error_severity(self):
+        path = self.source("perf.kova", """
+            struct Huge { words: [20]i64 }
+            @hot
+            pub fn consume(value: Huge) -> i64 { return value.words[0] }
+        """)
+        args = ("lint", path, "--no-baseline", "--format=agent", "--perf-hints")
+        for flags, status in [((), 0), (("--preset=strict",), 1)]:
+            with self.subTest(flags=flags):
+                report = json.loads(self.invoke(*args, *flags, status=status))
+                self.assertEqual(report["errors"], [])
+                findings = [item for item in report["warnings"] if item["code"] == "KOV-PERF-001"]
+                self.assertTrue(findings)
+                for item in findings:
+                    self.assertTrue(item["ai_hint"])
+                    if status == 1:
+                        self.assertEqual(item["severity"], "error")
+                    else:
+                        self.assertNotIn("severity", item)
+
     def test_must_use_struct_and_named_underscore_result(self):
         path = self.source("must_use.kova", """
             @must_use("keep the ticket")
