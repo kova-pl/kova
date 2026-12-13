@@ -1,4 +1,4 @@
-"""End-to-end tests for canonical Drop and the legacy transition."""
+"""End-to-end tests for built-in Drop and explicit consumption."""
 
 import json
 import subprocess
@@ -90,7 +90,8 @@ trait Drop { fn drop(self) }
 struct Other { n: i64 }
 impl Drop for Other { fn drop(self) { assert(false) } }
 fn drop(n: i64) { println("local") }
-fn main() { let x = Other { n: 0 }; drop(1) }
+impl Other { fn finish(move self) {} }
+fn main() { let x = Other { n: 0 }; x.finish(); drop(1) }
 """, "local\n")
         self.reject(TICKET + "impl Ticket { fn drop(move self) {} }", "E0724", "conflict")
         self.reject("""
@@ -110,17 +111,60 @@ import helper.{drop}
 fn main() { drop(1); let drop = 7; assert(drop == 7) }
 """, "imported\n")
 
-    def test_legacy_and_canonical_precedence(self):
+    def test_destroy_is_an_ordinary_method(self):
         self.output(TICKET + """
-impl Ticket { fn destroy(move self) { println("wrong") } }
+impl Ticket { fn destroy(move self) { println("manual") } }
+struct Handle { n: i64 }
+impl Handle { fn destroy(move self) { println(f"{self.n}") } }
+fn main() {
+    let a = Ticket { id: 1 }
+    let b = Ticket { id: 2 }
+    b.destroy()
+    let mut h = Handle { n: 3 }
+    h = Handle { n: 4 }
+    let other = Handle { n: 5 }
+    drop(other)
+    let explicit = Handle { n: 6 }
+    explicit.destroy()
+}
+""", "manual\n2\n6\n1\n")
+
+    def test_unique_destroy_requires_explicit_consumption(self):
+        manual = """
 @unique
-struct Old { n: i64 }
-impl Old {
-    fn destroy(move self) { println("legacy") }
+struct Token { n: i64 }
+impl Token {
+    fn destroy(move self) { println(f"{self.n}") }
     fn drop(self) { println("wrong") }
 }
-fn main() { let a = Ticket { id: 1 }; let b = Old { n: 2 } }
-""", "legacy\n1\n")
+"""
+        for body in ("", "t = Token { n: 2 }; t.destroy()"):
+            self.reject(manual + "fn f() { let mut t = Token { n: 1 }; " + body + " }",
+                        "E0709", "implement Drop or explicitly consume")
+        self.output(manual + """
+fn main() {
+    let a = Token { n: 1 }
+    let b = Token { n: 2 }
+    let c = Token { n: 3 }
+    defer a.destroy()
+    b.destroy()
+    drop(move c)
+}
+""", "2\n1\n")
+        self.reject(manual + "fn f(move t: Token) { t.destroy(); t.destroy() }", "E0208")
+        self.reject(manual.replace("destroy(move self)", "destroy(self)") +
+                    "fn f(move t: Token) { t.destroy() }", "E0709")
+
+    def test_linear_destroy_requires_explicit_consumption(self):
+        linear = """
+@unique
+@must_use("finish")
+struct Token { n: i64 }
+impl Token { fn destroy(move self) { let Token { n: n } = move self; println(f"{n}") } }
+"""
+        for body in ("", "drop(move t)"):
+            self.reject(linear + "fn f() { let t = Token { n: 1 }; " + body + " }", "E0709")
+        self.output(linear + "fn main() { let t = Token { n: 1 }; defer t.destroy() }", "1\n")
 
     def test_generic_and_enum_structural_cleanup(self):
         self.output(TICKET + """
@@ -300,13 +344,19 @@ struct Owner { inner: Ticket }
 impl Drop for Owner { fn drop(move self) { drop(move self.inner) } }
 struct Pair { first: Owner, second: Ticket }
 """
-        for fixture in (owner, owner.replace("Drop for Owner { fn drop", "Owner { fn destroy")):
-            self.reject(fixture + "fn f(move x: Owner) { let t = move x.inner }", "E0713")
-            self.reject(fixture + "fn f(move p: Pair) { p.first.inner.drop() }", "E0713")
-            self.output(fixture + """
+        self.reject(owner + "fn f(move x: Owner) { let t = move x.inner }", "E0713")
+        self.reject(owner + "fn f(move p: Pair) { p.first.inner.drop() }", "E0713")
+        self.output(owner + """
 fn main() {
     let p = Pair { first: Owner { inner: Ticket { id: 1 } }, second: Ticket { id: 2 } }
     let x = move p.first
+}
+""", "1\n2\n")
+        manual = owner.replace("Drop for Owner { fn drop", "Owner { fn destroy")
+        self.output(manual + """
+fn main() {
+    let p = Pair { first: Owner { inner: Ticket { id: 1 } }, second: Ticket { id: 2 } }
+    let t = move p.first.inner
 }
 """, "1\n2\n")
 
