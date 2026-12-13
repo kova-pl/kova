@@ -528,6 +528,8 @@ fn store(data: *mut i64, index: i64, value: i64) {
 }
 """)
         driver = self.source(harness, "driver.c")
+        target = self.run_command(clang, "-dumpmachine")[0].strip()
+        msvc = "-windows-msvc" in target
         for opt in ("-O0", "-O2"):
             with self.subTest(sanitizer=sanitizer, opt=opt):
                 obj = self.work / "probe.o"
@@ -536,6 +538,12 @@ fn store(data: *mut i64, index: i64, value: i64) {
                     self.compiler, "build", source, "--emit-obj", "--export-only",
                     f"--sanitize={sanitizer}", opt, "-o", obj,
                 )
+                if sanitizer == "thread" and msvc:
+                    # Probe the driver before it can encounter the POSIX headers.
+                    _, stderr = self.run_command(clang, "-fsanitize=thread", "-###", driver, status=1)
+                    self.assertIn("unsupported option '-fsanitize=thread' for target", stderr)
+                    self.assertIn(target.split("-msvc")[0] + "-msvc", stderr)
+                    continue
                 self.run_command(
                     clang, f"-fsanitize={sanitizer}", "-pthread", driver, obj, "-o", executable,
                 )
