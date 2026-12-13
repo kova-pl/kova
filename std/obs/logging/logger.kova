@@ -67,41 +67,54 @@ pub struct Logger {
     source: dyn LogContextSource,
 }
 
-struct ContextLayout {
-    layout: dyn LogLayout,
-    source: dyn LogContextSource,
-}
-
-impl LogLayout for ContextLayout {
-    fn write_record(self, move record: LogRecord, mut sink: dyn LogSink) -> Result[void, LogErr] {
+impl Logger {
+    fn context_overlay(self, mut fields: LogFields) -> LogFields {
         let mut inherited = scoped_log_fields()
         defer inherited.destroy()
         let mut overlay = LogFields.empty()
         let mut index = 0
         while let Some(entry) = inherited.entry_at(index) {
-            if record.fields.get(entry.key).is_none() {
+            if fields.get(entry.key).is_none() {
                 assert(overlay.set(entry.key, entry.value))
             }
             index += 1
         }
         if let Some(current) = self.source.current() {
-            if current.trace_id != "" && record.fields.get("trace_id").is_none() {
+            if current.trace_id != "" && fields.get("trace_id").is_none() {
                 let _ = overlay.set_if_absent("trace_id", LogValue.Text(current.trace_id))
             }
-            if current.span_id != "" && record.fields.get("span_id").is_none() {
+            if current.span_id != "" && fields.get("span_id").is_none() {
                 let _ = overlay.set_if_absent("span_id", LogValue.Text(current.span_id))
             }
         }
         if let Some(request) = request_id().get() {
-            if record.fields.get("request_id").is_none() {
+            if fields.get("request_id").is_none() {
                 let _ = overlay.set_if_absent("request_id", LogValue.Text(request))
             }
         }
-        return self.layout.write_record(record.with_overlay(move overlay), mut sink)
+        return overlay
     }
-}
 
-impl Logger {
+    // A record owns its storage. Snapshot the borrowed entries so a spill
+    // never aliases the caller's map or its separately allocated count.
+    fn write_enabled(mut self, level: LogLevel, target: String, callsite: Callsite,
+        message: String, mut fields: LogFields) -> Result[void, LogErr] {
+        let mut explicit = LogFields.empty()
+        let mut index = 0
+        while let Some(entry) = fields.entry_at(index) {
+            if !explicit.set(entry.key, entry.value) {
+                explicit.destroy()
+                return Err(LogErr.OutOfMemory)
+            }
+            index += 1
+        }
+        let overlay = self.context_overlay(mut fields)
+        let mut record = LogRecord.new(level, target, callsite.id, message, move explicit)
+            .with_overlay(move overlay)
+        defer record.destroy()
+        return self.layout.write_record(mut record, mut self.sink)
+    }
+
     // The logger takes ownership of filter and registry copies. Destroy the
     // logger once after emission; the sink remains owned by its creator.
     pub fn new(move filter: LogFilter, move registry: CallsiteRegistry,
@@ -147,11 +160,9 @@ impl Logger {
     // The caller has already passed `enabled`. Read context once for each
     // admitted record. Explicit fields win without mutating caller storage.
     pub fn emit_enabled(mut self, level: LogLevel, callsite: Callsite,
-        message: String, move fields: LogFields) -> Result[void, LoggerErr] {
+        message: String, mut fields: LogFields) -> Result[void, LoggerErr] {
         let Some(target) = self.registry.lookup(callsite) else { return Err(LoggerErr.UnknownCallsite) }
-        let record = LogRecord.new(level, target, callsite.id, message, move fields)
-        let layout = ContextLayout { layout: self.layout, source: self.source }
-        let written = layout.write_record(move record, mut self.sink)
+        let written = self.write_enabled(level, target, callsite, message, mut fields)
         let result: Result[void, LoggerErr] = match written {
             Ok(_) => Ok(void),
             Err(error) => Err(LoggerErr.Layout(error)),
