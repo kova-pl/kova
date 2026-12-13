@@ -23,7 +23,7 @@ fn f() {
     RESOURCE = """
 @unique
 struct Ticket { n: i64 }
-impl Ticket { fn destroy(move self) { println(f"{self.n}") } }
+impl Drop for Ticket { fn drop(move self) -> void { println(f"{self.n}") } }
 struct Pair { first: Ticket, second: Ticket }
 """
 
@@ -38,7 +38,7 @@ fn main() {
     let mut p = Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
     p.first = Ticket { n: 3 }
     let t = move p.first
-    t.destroy()
+    t.drop()
 }
 """, [1, 3, 2])
 
@@ -79,7 +79,7 @@ fn fail() -> Result[i64, i64] { return Err(1) }
 fn attempt(flag: bool) -> Result[i64, i64] {
     let a = Ticket { n: 1 }
     let b = Ticket { n: 2 }
-    if flag { a.destroy() }
+    if flag { a.drop() }
     let n = try fail()
     return Ok(n)
 }
@@ -98,7 +98,7 @@ fn main() {
     small.send(move first) catch { assert(false) }
     small.send(Ticket { n: 2 }) catch { assert(false) }
     let received = small.recv() catch { return }
-    received.destroy()
+    received.drop()
     small.destroy()
     let big = Channel[Pair].new(1)
     big.send(Pair { first: Ticket { n: 3 }, second: Ticket { n: 4 } }) catch { assert(false) }
@@ -144,11 +144,11 @@ fn main() {
 fn offset() -> i64 { println("0"); return 1 }
 fn main() {
     let t = Ticket { n: 1 }
-    defer t.destroy()
+    defer t.drop()
     let mut array: [2]Ticket = [Ticket { n: 2 }, Ticket { n: 3 }]
     array[1] = Ticket { n: 4 }
     let item = move array[offset()]
-    item.destroy()
+    item.drop()
 }
 """, [3, 0, 4, 2, 1])
 
@@ -201,13 +201,13 @@ import std.err.{AnyError}
 
 @unique
 struct OwnedBytes { raw: Bytes, id: i64 }
-impl OwnedBytes {
-    fn destroy(move self) { let id = self.id; self.raw.drop(); println(f"buf {id}") }
+impl Drop for OwnedBytes {
+    fn drop(move self) -> void { let id = self.id; self.raw.drop(); println(f"buf {id}") }
 }
 @unique
 struct OwnedError { raw: AnyError }
-impl OwnedError {
-    fn destroy(move self) { self.raw.drop(); println("err") }
+impl Drop for OwnedError {
+    fn drop(move self) -> void { self.raw.drop(); println("err") }
 }
 fn owned(text: String, id: i64) -> OwnedBytes {
     let raw = Bytes.from_str(text) catch { assert(false); Bytes.new() }
@@ -266,7 +266,7 @@ fn f(items: Vec[Ticket]) { let copy = items.METHOD() }
 fn f() {
     let items: [1]Pair = [Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }]
     let t = move items[0].first
-    t.destroy()
+    t.drop()
 }
 """)
         self.assertIn("E0713", self.diagnostic_codes(source))
@@ -276,12 +276,12 @@ fn f() {
 @unique
 @must_use("finish the permit")
 struct Permit { n: i64 }
-impl Permit { fn destroy(move self) {} }
+impl Permit { fn finish(move self) -> void {} }
 struct Wrapper { first: Permit, second: Permit }
 fn f() {
     let wrapper = Wrapper { first: Permit { n: 1 }, second: Permit { n: 2 } }
     let p = move wrapper.first
-    p.destroy()
+    p.finish()
 }
 """)
         self.assertIn("E0709", self.diagnostic_codes(source))
@@ -314,7 +314,7 @@ enum Event { Data(Ticket, Ticket), Empty }
 fn f(flag: bool) {
     let e = Event.Data(Ticket { n: 1 }, Ticket { n: 2 })
     match e {
-        Event.Data(move first, _) if flag => { first.destroy() },
+        Event.Data(move first, _) if flag => { first.drop() },
         _ => {},
     }
 }
@@ -349,7 +349,7 @@ fn crash() -> i64 {
     t = Ticket { n: 2 }
     let p = Pair { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
     let moved = move p.first
-    moved.destroy()
+    moved.drop()
     assert_msg(false, "stop")
     return 0
 }
