@@ -59,13 +59,16 @@ fn hno_read_file(row: Vec[String], path: String) -> Result[HnoFile, String] {
     } })
 }
 
-fn hno_unchanged_file(file: HnoFile, allow_touch: bool) -> bool {
+fn hno_unchanged_file(file: HnoFile, kind: String) -> bool {
     let current = hca_file_stamp(file.path) catch { return false }
     if current.size != file.stamp.size { return false }
     if input_stamp_equal(file.stamp, current) {
         // Portable stamps cannot detect a same-size replacement with restored mtime.
-        if current.ctime_ns > 0 { return true }
-    } else if !allow_touch { return false }
+        if kind != "R" && current.ctime_ns > 0 { return true }
+    } else if kind != "F" { return false }
+    // Only ordinary inputs allow a metadata-only touch. Racy inputs need
+    // both the original identity and the original bytes, even on later hits.
+    hfc_debug("verifying no-op SHA-256 " + file.path)
     let checked = hno_file(file.path, current) catch { return false }
     return checked.sha256 == file.sha256
 }
@@ -96,7 +99,7 @@ fn hno_write_manifest(fs: BuildCacheFs, slot: String, header: String, link: HnoL
 
 fn hno_publish(frontend: Option[HfcScope], capture: HnoCapture, local: String, slot: String, key: String) -> Result[void, String] {
     let link = capture.link.get(0) ?? { return Ok(void) }
-    if capture.project.is_empty() || !hno_unchanged_file(link.output, false) { return Ok(void) }
+    if capture.project.is_empty() || !hno_unchanged_file(link.output, "O") { return Ok(void) }
     let mut rows = Buf.new()
     defer rows.destroy()
     for entry in capture.files {
@@ -123,8 +126,8 @@ fn hno_validate_row(line: String, cwd: String, output: String) -> Result[void, S
     if row.len() < 2 { return Err("incomplete no-op manifest row") }
     let path = try hno_decode_path(cwd, row.index_get(1))
     let kind = row.index_get(0)
-    let unchanged = if kind == "F" {
-        hno_unchanged_file(try hno_read_file(row, path), true)
+    let unchanged = if kind == "F" || kind == "R" {
+        hno_unchanged_file(try hno_read_file(row, path), kind)
     } else if kind == "A" {
         row.len() == 3 && hfc_canonical(path) == row.index_get(2)
     } else if kind == "D" {
@@ -162,7 +165,7 @@ fn hno_hit(local: BuildCacheFs, root: String, slot: String, cwd: String, key: St
     if !build_digest_valid(blob) || blob_end + 1 == body.len() { return Err("incomplete no-op manifest") }
     let resolved = hfc_canonical(path)
     let restoring = resolved == ""
-    if !restoring && (resolved != path || !hno_unchanged_file(file, false) || unsafe { keel_rt_host_executable_access(path) } != 0) {
+    if !restoring && (resolved != path || !hno_unchanged_file(file, "O") || unsafe { keel_rt_host_executable_access(path) } != 0) {
         return Err("no-op output changed")
     }
     let mut start = blob_end + 1
@@ -213,7 +216,7 @@ fn hno_eligible(plan: DriverCommandPlan) -> bool {
 fn hno_request_key(frontend: Option[HfcScope], plan: DriverCommandPlan, cwd: String, input: String) -> Result[String, String] {
     let mut out = Buf.new()
     defer out.destroy()
-    out.append("keel.noop.v1\n")
+    out.append("keel.noop.v2\n")
     hca_frame(out, cwd)
     let compiler = hfc_canonical(unsafe { keel_rt_host_executable() })
     let stamp = try hca_file_stamp(compiler)
@@ -294,7 +297,7 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     let local = hpb_weak_path(hpb_absolute(cwd, hac_local_cache_root(
         if location.root == "" { start } else { location.root }, "")))
     let key = hno_request_key(frontend, plan, cwd, input) catch { return build(frontend) }
-    let slot = build_cache_path("noop-builds-v1", key)
+    let slot = build_cache_path("noop-builds-v2", key)
     let root = hac_global_cache_root(driver_option(plan, "--global-cache-dir") ?? { "" })
     if let Ok(fs) = BuildCacheFs.open(local) {
         let hit = hno_hit(fs, root, slot, cwd, key, scope.gc_queue)
