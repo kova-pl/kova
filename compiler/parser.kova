@@ -5927,13 +5927,10 @@ fn parse_branch_hint(st: CompilerState) -> String {
 
 fn parse_template(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
-    let tag: String = peek_text(st)
-    let lazy: bool = str_eq(tag, "log")
     advance(st)
     let flags: i64 = read_state_cell(st.current_fn_flags)
     note_body_effect(st, pos, "format a template", BODY_EFFECT_ALLOC)
-    if lazy { note_body_effect(st, pos, "log template (stdout)", BODY_EFFECT_IO | BODY_EFFECT_IMPURE) }
-    if has_decl_flag(flags, 64) || (lazy && has_decl_flag(flags, 32)) {
+    if has_decl_flag(flags, 64) {
         report_error_at(st, pos, "E0834", "template violates the enclosing function effects")
     }
     let parts: i64 = svec_new()
@@ -5945,17 +5942,8 @@ fn parse_template(st: CompilerState) -> String {
         if !consume_kind(st, 26) { break }
         let hole: i64 = cur_pos(st)
         let depth: i64 = read_state_cell(st.template_depth)
-        let previous_inline: i64 = read_state_cell(st.inline_mode)
         write_state_cell(st.template_depth, depth + 1)
-        if lazy {
-            let skipped: i64 = flow_split(st, "")
-            write_state_cell(st.inline_mode, 1)
-            parse_operand(st, operands)
-            flow_join(st, skipped)
-            write_state_cell(st.inline_mode, previous_inline)
-        } else {
-            parse_operand(st, operands)
-        }
+        parse_operand(st, operands)
         let mut ty: i64 = get_last_ty(st)
         if peek_kind(st) != 27 {
             write_state_cell(st.template_depth, depth)
@@ -5965,7 +5953,7 @@ fn parse_template(st: CompilerState) -> String {
         }
         let mut spec: String = peek_text(st)
         let mut reported: bool = false
-        if str_eq(tag, "f") && !template_accepts(ty, spec) {
+        if !template_accepts(ty, spec) {
             if str_eq(spec, "?") {
                 let values: i64 = ivec_get(operands, 0)
                 let index: i64 = svec_len(values) - 1
@@ -5999,7 +5987,7 @@ fn parse_template(st: CompilerState) -> String {
             }
         }
         write_state_cell(st.template_depth, depth)
-        if !reported && ty >= 0 && (!template_accepts(ty, spec) || (str_eq(tag, "sql") && !str_eq(spec, ""))) {
+        if !reported && ty >= 0 && !template_accepts(ty, spec) {
             report_error_at(st, hole, "E0833", "invalid template parameter or format for " + type_name(st, ty))
         }
         let _spec: i64 = svec_push(specs, spec)
@@ -6010,23 +5998,8 @@ fn parse_template(st: CompilerState) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    if lazy {
-        let values: i64 = ivec_get(operands, 0)
-        let preludes: i64 = ivec_get(operands, 1)
-        let types: i64 = ivec_get(operands, 2)
-        let mut i: i64 = 0
-        while i < svec_len(values) {
-            let statements: String = svec_get(preludes, i)
-            if !str_eq(statements, "") {
-                let block: String = kir_block(statements, svec_get(values, i))
-                svec_set(values, i, "(with_expr " + ty_to_kir(st, ivec_get(types, i)) + " none " + block + ")")
-            }
-            i += 1
-        }
-    } else {
-        emit_operand_preludes(st, operands, -1)
-    }
-    return lower_template(st, pos, tag, parts, specs, operands)
+    emit_operand_preludes(st, operands, -1)
+    return lower_template(st, parts, specs, ivec_get(operands, 0))
 }
 
 fn parse_invariant_check(st: CompilerState, pos: i64) -> String {
