@@ -400,6 +400,26 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn(b"failure=Result[void, IoErr]", agent)
         self.assertIn(b"data_movement=borrow", agent)
 
+    def test_recipe_and_intent_protocol(self):
+        for selector in ("--how", "--problem", "--intent"):
+            answer = self.query_json(selector, "指数退避", "--schema=3")
+            recipe = answer["results"][0]
+            self.assertEqual(recipe["id"], "x.resilience")
+            self.assertEqual(recipe["failure"], "Result[T,E]")
+        self.assert_lookup(self.run_query("--how", "hashmap", "--json").stdout, "std.collections.HashMap")
+        self.assertEqual(self.query_json("--recipe", "missing")["results"], [])
+        self.assertEqual(self.query_json("--how", "atomic no_alloc")["results"], [])
+        agent = self.run_query("--recipe", "io.memory_writer", "--format=agent").stdout
+        self.assertIn(b"ownership=unique", agent)
+        self.assertIn(b"data_movement=move", agent)
+        self.assertIn(b"failure=IoErr", agent)
+        self.assertEqual(self.run_query("--intent", "atomic file", "--format=code").stdout,
+                         self.run_query("--recipe", "fs.write_atomic", "--format=code").stdout)
+        self.run_query("--recipe", "missing", "--format=code", status=1)
+        for args in (("--how",), ("--recipe",), ("Vec", "--format=code"),
+                     ("--recipe", "io.write_all", "--format=code", "--json")):
+            self.run_query(*args, status=2)
+
     def test_impl_and_redirects(self):
         self.assertEqual(self.query_json("--impl", "HashKey.String")["results"][0]["trait"], "HashKey")
         for old, new in (("std.config", "x.config"), ("std.extract", "std.bytes.bitpack")):
@@ -491,6 +511,15 @@ class KovaQueryTests(unittest.TestCase):
                        HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
             result = self.run_query("Arc", "--json", cwd=root, binary=binary, env=env)
             self.assertEqual(json.loads(result.stdout)["results"][0]["symbol"], "std.mem.SharedBuffer")
+            recipes = index.with_name("std_query_recipes.index")
+            data = find_file(recipes.name).read_bytes()
+            lookup = ("--intent", "backoff", "--json")
+            for broken in (data[:-1], data.replace(b"query-v3-", b"query-v2-", 1)):
+                recipes.write_bytes(broken)
+                self.run_query(*lookup, status=1, cwd=root, binary=binary, env=env)
+            recipes.write_bytes(data)
+            self.assert_lookup(self.run_query(*lookup, cwd=root, binary=binary, env=env).stdout,
+                               "x.resilience")
             sdk = root / "relocated"
             (sdk / "index").mkdir(parents=True)
             (sdk / "std").mkdir()
@@ -592,7 +621,7 @@ fn main() -> i64 {{
             let before = unsafe {{ keel_monotonic_now_ns() }}
             let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
             let index = query_open(data, "{version}") ?? {{ return 2 }}
-            let options = QueryOptions {{ json: true, agent: false, schema: 2, batch: false, full: false, limit: 0,
+            let options = QueryOptions {{ json: true, agent: false, code: false, schema: 2, batch: false, full: false, limit: 0,
                 layer: if key == "offload" {{ "all" }} else {{ "" }} }}
             let input = QueryInput {{ text: key, selector: "" }}
             let response = query_answer(index, input, options) ?? {{ return 3 }}
