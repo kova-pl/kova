@@ -3,6 +3,7 @@
 import argparse
 import re
 import shutil
+import zipfile
 from pathlib import Path
 
 
@@ -41,6 +42,11 @@ def stage_std_source(source, destination):
         shutil.copy2(source, destination)
         return
     text = source.read_text(encoding="utf-8")
+    if source.parts[-2:] == ("collections", "collections.kova"):
+        text = text.replace("    fn hash(self) -> i64 { return unsafe { keel_collection_hash_string",
+                            "    pub fn hash(self) -> i64 { return unsafe { keel_collection_hash_string")
+    if source.parts[-2:] == ("fmt", "fmt.kova"):
+        text += "\nimpl Buf { pub fn destroy(self) -> void { self.close() } }\n"
     # The seed understands the original keel_str_t field but lacks slice.as_ptr().
     if source.name == "bytes.kova" and source.parent.name == "bytes":
         text = text.replace("words: [3]u64,", "text: String,").replace(
@@ -52,23 +58,41 @@ def stage_std_source(source, destination):
     destination.write_text(seed_std_source(text), encoding="utf-8")
 
 
+def seed_compiler_source(name, text):
+    text = lower_drop_calls(text).replace("Bytes.try_with_capacity(", "Bytes.owned_with_capacity(")
+    # The handle-based constructors are fallible. Keep each caller's error type.
+    if "Bytes.new()" in text:
+        constructor = {
+            "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
+            "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
+            "host_debug_format.kova": 'Bytes.create() catch { return Err("cannot write " + path) }',
+            "table_derive_json.kova": "Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }",
+            "wasm32_direct_emitter.kova": "try Bytes.create()",
+            "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
+            "pir_printer.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
+            "pir_model.kova": "Bytes.owned_with_capacity(0) catch { return Err(PirError.OutOfMemory) }",
+        }[name]
+        text = text.replace("Bytes.new()", constructor)
+    # Legacy lookups return values directly instead of one-element slices.
+    if name in ("host_cache_gc.kova", "host_driver_tools.kova", "direct_wasm32.kova"):
+        text = re.sub(r"\b(count|info|next|blob|file|index)\[0\]", r"\1", text)
+    if name in ("host_cache_gc.kova", "direct_wasm32.kova", "wasm32_direct_emitter.kova"):
+        text = text.replace(".as_slice()", "")
+        text = re.sub(r"\[\](Wasm\w+)", r"Vec[\1]", text)
+        text = re.sub(r"\b(actions_view|actions|known|params|results|functions|extra_types|signatures)\[(\w+)\]",
+                      r"\1.index_get(\2)", text)
+    if name == "engine.kova":
+        text = text.replace("let slot = item.value[0]", "let slot = item.value")
+    return text
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
     args = parser.parse_args()
-    standard = args.source / "std"
     mem = Path("mem") / args.mem_source
-    compatible = re.sub(
-        r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
-        "",
-        (standard / mem).read_text(encoding="utf-8"),
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    # The endian value types use layout witness derives introduced after the seed.
-    compatible = compatible.replace("import endian\n", "")
-    compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
@@ -81,7 +105,27 @@ def main():
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
             stage_std_source(path, destination)
-    (args.destination / "std" / mem).write_text(seed_std_source(compatible), encoding="utf-8")
+    # The compiler still relies on shared, handle-backed Vec/Bytes and map
+    # values. The seed cannot instantiate their affine replacements. Pin only
+    # the affected Tier-0 sources, including pre-scoped locks and task wrappers.
+    # Rebuild with git archive --format=zip using the archive comment (commit)
+    # and its .kova member names. No Git history is required at build time.
+    with zipfile.ZipFile(args.source / "cmake/stage0_std.zip") as archive:
+        for entry in archive.namelist():
+            if not entry.endswith(".kova"):
+                continue
+            path = Path(archive.extract(entry, args.destination))
+            stage_std_source(path, path)
+    compatible = re.sub(
+        r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
+        "",
+        (args.destination / "std" / mem).read_text(encoding="utf-8"),
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    # The endian value types use layout witness derives introduced after the seed.
+    compatible = compatible.replace("import endian\n", "")
+    compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
+    (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
@@ -98,8 +142,9 @@ def main():
     shutil.copytree(args.source / "compiler", compiler)
     for path in compiler.rglob("*.kova"):
         source = path.read_text(encoding="utf-8")
-        if ".drop()" in source:
-            path.write_text(lower_drop_calls(source), encoding="utf-8")
+        compatible = seed_compiler_source(path.name, source)
+        if compatible != source:
+            path.write_text(compatible, encoding="utf-8")
     # Stage-0 has single-callback effect contracts and predates I/O effect
     # checking. Stage-1 checks the complete contracts in the original sources.
     for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):

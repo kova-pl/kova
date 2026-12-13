@@ -26,8 +26,14 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     assert "import core.atomic." not in mem
     assert "impl[Root] MutIsland[Root] {" in mem
     assert "Drop for" not in mem
-    owners = (staged / "std/bytes/bytes.kova").read_text()
-    assert "impl Bytes {\n    pub fn destroy(move self)" in owners
+    owners = (staged / "std/fs/fs.kova").read_text()
+    assert "impl Drop for File" not in owners
+    assert "pub fn destroy(move self)" in owners.rsplit("impl File {", 1)[1].split("\n}", 1)[0]
+    generic = (staged / "std/collections/inline_vec/array_vec.kova").read_text()
+    assert "Drop for ArrayVec" not in generic
+    assert "pub fn destroy(move self)" in generic.rsplit("impl[T, const N: usize] ArrayVec[T, N] {", 1)[1]
+    assert "fn(mut T)" not in (staged / "std/sync/locks.kova").read_text()
+    assert "Bytes.owned_with_capacity(" in (staged / "compiler/kova_s1_codegen.kova").read_text()
     assert "defer lines.destroy()" in (staged / "compiler/driver_doc_render.kova").read_text()
     assert "__format_buffer.drop()" in (staged / "compiler/hir_derive.kova").read_text()
     assert "scratch.evacuate(bmeta_shared_body_digest_impl" not in (staged / "compiler/bmeta_emit.kova").read_text()
