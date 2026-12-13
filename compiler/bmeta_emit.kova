@@ -1635,7 +1635,7 @@ fn bmeta_drop_receiver(st: CompilerState, helper: BmetaDropHelper, pos: i64) -> 
             if source >= 0 { return generic_definition_type_atom(st, source) }
         }
     }
-    return pos
+    return -1
 }
 
 // Preserve the original impl parameters, bounds and target pattern, but
@@ -1653,6 +1653,47 @@ fn bmeta_drop_impl_head(st: CompilerState, helper: BmetaDropHelper) -> String {
     let head = source_tokens(st, start, cur_pos(st))
     set_pos(st, saved)
     return head + " {"
+}
+
+fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i64,
+                     pending: Vec[BmetaDropHelper], seen: i64) -> bool {
+    let template = lookup_function_template(st, symbol)
+    let mut decl = -1
+    let mut callee = 0
+    let mut flags = 0
+    if template != 0 {
+        decl = ivec_get(template, 0)
+        flags = ivec_get(template, 6)
+        callee = ivec_get(template, 3)
+    } else {
+        let id = lookup_fn(st, symbol)
+        if id < 0 { return false }
+        decl = ivec_get(st.fn_positions, id)
+        flags = ivec_get(st.fn_flags, id)
+        for j in 0..ivec_len(st.declarations) {
+            let item = ivec_get(st.declarations, j)
+            if ivec_get(item, 0) == id { callee = ivec_get(item, 1); break }
+        }
+    }
+    if decl < 0 || has_decl_flag(flags, 16) || has_decl_flag(flags, 1024) ||
+        !same_package(st, owner, token_package(st, decl)) || callee == 0 || ivec_get(callee, 7) < 0 { return false }
+    if seen != 0 && !contains_number(seen, decl) {
+        let _seen = ivec_push(seen, decl)
+        pending.push(BmetaDropHelper { decl: decl, signature: callee, receiver: receiver, template: template })
+    }
+    return true
+}
+
+fn bmeta_drop_method(st: CompilerState, pos: i64, receiver: i64, pending: Vec[BmetaDropHelper], seen: i64) -> bool {
+    let target = package_declaration_name(st, receiver)
+    let method = token_text(st, pos)
+    let owner = token_package(st, pos)
+    if lookup_aggregate_template(st, target) != 0 {
+        return bmeta_drop_callee(st, owner, impl_template_name(target, method), receiver, pending, seen)
+    }
+    let ty = lookup_aggregate(st, target)
+    if ty < first_aggregate_type() { return false }
+    return bmeta_drop_callee(st, owner, method_name(st, ty, method), receiver, pending, seen)
 }
 
 fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[BmetaDropHelper], seen: i64) -> String {
@@ -1674,49 +1715,30 @@ fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[Bm
         let next = ivec_get(st.tok_kinds, pos + 1)
         if next != TOK_LPAREN && next != TOK_LBRACKET { continue }
         let previous = ivec_get(st.tok_kinds, pos - 1)
-        let mut symbol = package_declaration_name(st, pos)
-        let mut receiver = -1
+        let mut found = false
         if previous == TOK_DOT || previous == PARAMETER_VALUE_DOT {
             if generic_definition_call_open(st, pos + 1) < 0 { continue }
             let base = bmeta_drop_receiver(st, helper, pos - 2)
-            if base < 0 { continue }
-            let target = package_declaration_name(st, base)
-            let aggregate = lookup_aggregate_template(st, target)
-            if aggregate != 0 {
-                receiver = ivec_get(ivec_get(aggregate, 5), 0)
-                symbol = impl_template_name(target, token_text(st, pos))
+            let receiver = if base < 0 { -1 } else { package_type_position(st, package_declaration_name(st, base)) }
+            if receiver >= 0 {
+                found = bmeta_drop_method(st, pos, receiver, pending, seen)
             } else {
-                let ty = lookup_aggregate(st, target)
-                if ty < first_aggregate_type() { continue }
-                receiver = ivec_get(aggregate_entry(st, ty), 0)
-                symbol = method_name(st, ty, token_text(st, pos))
+                // Locals, match bindings and call results may have no type
+                // token. Keep all matching private methods under the same
+                // prefix so specialization can dispatch on the actual type.
+                let entries = aggregate_table(st)
+                for i in 0..(ivec_len(entries) + ivec_len(st.aggregate_templates)) {
+                    let entry = if i < ivec_len(entries) { ivec_get(entries, i) }
+                        else { ivec_get(ivec_get(st.aggregate_templates, i - ivec_len(entries)), 5) }
+                    let target = ivec_get(entry, 0)
+                    if target < 0 || ivec_get(entry, 5) != 0 || !same_package(st, owner, token_package(st, target)) { continue }
+                    if bmeta_drop_method(st, pos, target, pending, seen) { found = true }
+                }
             }
-        }
-        let template = lookup_function_template(st, symbol)
-        let mut decl = -1
-        let mut callee = 0
-        let mut flags = 0
-        if template != 0 {
-            decl = ivec_get(template, 0)
-            flags = ivec_get(template, 6)
-            callee = ivec_get(template, 3)
         } else {
-            let id = lookup_fn(st, symbol)
-            if id < 0 { continue }
-            decl = ivec_get(st.fn_positions, id)
-            flags = ivec_get(st.fn_flags, id)
-            for j in 0..ivec_len(st.declarations) {
-                let item = ivec_get(st.declarations, j)
-                if ivec_get(item, 0) == id { callee = ivec_get(item, 1); break }
-            }
+            found = bmeta_drop_callee(st, owner, package_declaration_name(st, pos), -1, pending, seen)
         }
-        if decl < 0 || has_decl_flag(flags, 16) || has_decl_flag(flags, 1024) ||
-            !same_package(st, owner, token_package(st, decl)) || callee == 0 || ivec_get(callee, 7) < 0 { continue }
-        let _call = ivec_push(positions, pos)
-        if seen != 0 && !contains_number(seen, decl) {
-            let _seen = ivec_push(seen, decl)
-            pending.push(BmetaDropHelper { decl: decl, signature: callee, receiver: receiver, template: template })
-        }
+        if found { let _call = ivec_push(positions, pos) }
     }
     let source = source_tokens_prefixed(st, start, end, prefix, positions)
     if helper.decl >= 0 && helper.receiver >= 0 {

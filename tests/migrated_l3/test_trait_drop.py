@@ -397,6 +397,20 @@ import provider.{make}
 fn main() { let x = make(); x.release_inner() }
 """, "E0201", "release_inner")
 
+    def test_generic_local_receiver_metadata(self):
+        self.metadata_client("""
+struct Handle { id: i64 }
+impl Handle { fn release(self) { println(f"{self.id}") } }
+fn copy_handle(h: Handle) -> Handle { return h }
+fn finish(h: Handle) { let other: Handle = h; other.release(); copy_handle(h).release() }
+@unique
+pub struct Box[T] { value: T, handle: Handle }
+impl[T] Drop for Box[T] {
+    fn drop(move self) { let h = self.handle; h.release(); finish(h) }
+}
+pub fn make() -> Box[i64] { return Box[i64] { value: 7, handle: Handle { id: 42 } } }
+""", "import provider.{make}\nfn main() { let x = make() }", "42\n42\n42\n")
+
     def test_inferred_metadata_guarantees(self):
         provider = """
 @unique
