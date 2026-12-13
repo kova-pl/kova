@@ -345,11 +345,12 @@ int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t p
 }
 
 int keel_pal_fs_sync(int64_t fd, int kind) {
-    HANDLE file = kind < 2 ? HANDLE_OF(fd) : ReOpenFile(HANDLE_OF(fd), FILE_WRITE_DATA, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
-    if (file == INVALID_HANDLE_VALUE) return keel_pal_fs_errno();
-    int status = FlushFileBuffers(file) ? 0 : keel_pal_fs_errno();
-    if (kind >= 2) CloseHandle(file);
-    return status;
+    if (kind < 2) return FlushFileBuffers(HANDLE_OF(fd)) ? 0 : keel_pal_fs_errno();
+    HANDLE dir = ReOpenFile(HANDLE_OF(fd), FILE_WRITE_DATA, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    DWORD error = dir != INVALID_HANDLE_VALUE && FlushFileBuffers(dir) ? 0 : GetLastError();
+    if (dir != INVALID_HANDLE_VALUE) CloseHandle(dir);
+    /* Unprivileged callers may be denied directory flushes even after a successful publish. */
+    return error && error != ERROR_ACCESS_DENIED ? win_error(error) : 0;
 }
 int keel_pal_fs_append_mode(int64_t fd, bool append) { (void)fd; (void)append; return 0; }
 int64_t keel_pal_fs_transfer(int64_t fd, int64_t offset, void *data, size_t size, int kind) {
