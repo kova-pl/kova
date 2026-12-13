@@ -7,11 +7,14 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT, tool
-from tests.migrated_l3.compiler_sidecar import stage_shared_bridge
+
+sys.path.insert(0, str(ROOT / "tests"))
+from migrated_l3.compiler_sidecar import stage_shared_bridge
 
 
 PIR_MODULE = "kova llvm input: pir-module"
