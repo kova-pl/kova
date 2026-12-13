@@ -60,6 +60,12 @@ fn gcd_pow2(alignment: i64, byte_offset: i64) -> i64 {
     return if mod_align == 0 { alignment } else { mod_align & -mod_align }
 }
 
+// Callers check the slot against the allocated capacity before projection.
+fn block_slot[T](data: i64, index: i64) -> *mut T {
+    let address = data + index * sizeof[T]()
+    return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
+}
+
 impl[T] BufferBuilder[T] {
     @inline(always)
     pub fn len(self) -> i64 { return self.initialized_len }
@@ -99,9 +105,10 @@ impl[T] BufferBuilder[T] {
         })
     }
 
-    pub fn write_next(mut self, value: T) -> Result[void, BlockErr] {
+    pub fn write_next(mut self, move value: T) -> Result[void, BlockErr] {
         if self.initialized_len >= self.capacity { return Err(BlockErr.CapacityFull) }
-        unsafe { ptr_store[T](__block_slab_data_addr(self.ctrl_addr), self.initialized_len, value) }
+        let slot = block_slot[T](__block_slab_data_addr(self.ctrl_addr), self.initialized_len)
+        unsafe { *slot = move value }
         self.initialized_len += 1
         return Ok(void)
     }
@@ -116,7 +123,7 @@ impl[T] BufferBuilder[T] {
             ctrl_addr: ctrl_addr,
         } = move self
         if initialized_len != capacity {
-            let _freed = __block_slab_release(ctrl_addr)
+            let _freed = __block_slab_release[T](ctrl_addr, initialized_len)
             return Err(BlockErr.IncompleteInit)
         }
         return Ok(Block[T] {
@@ -136,10 +143,10 @@ impl[T] BufferBuilder[T] {
             owner_pool_id: _p,
             alignment: _al,
             capacity: _c,
-            initialized_len: _i,
+            initialized_len: initialized_len,
             ctrl_addr: ctrl_addr,
         } = move self
-        let _freed = __block_slab_release(ctrl_addr)
+        let _freed = __block_slab_release[T](ctrl_addr, initialized_len)
     }
 }
 
@@ -172,10 +179,12 @@ impl[T] Block[T] {
     @inline(always)
     pub fn active_leases(self) -> i64 { return self.active_leases }
 
-    pub fn set(mut self, index: i64, value: T) -> Result[void, BlockErr] {
+    pub fn set(mut self, index: i64, move value: T) -> Result[void, BlockErr] {
         if self.active_leases != 0 { return Err(BlockErr.LiveLeaseConflict) }
         if index < 0 || index >= self.len { return Err(BlockErr.OutOfBounds) }
-        unsafe { ptr_store[T](self.data_ptr, index, value) }
+        let slot = block_slot[T](self.data_ptr, index)
+        builtin.drop_in_place[T](unsafe { *slot })
+        unsafe { *slot = move value }
         return Ok(void)
     }
 
@@ -190,7 +199,7 @@ impl[T] Block[T] {
             ctrl_addr: ctrl_addr,
         } = move self
         if active_leases != 0 {
-            let _ = __block_slab_release(ctrl_addr)
+            let _ = __block_slab_release[T](ctrl_addr, len)
             return Err(BlockErr.LiveLeaseConflict)
         }
         if ctrl_addr != 0 { __block_slab_publish(ctrl_addr, len) }
@@ -210,12 +219,12 @@ impl[T] Block[T] {
             alloc_id: _a,
             owner_pool_id: _p,
             alignment: _al,
-            len: _n,
+            len: len,
             active_leases: _l,
             data_ptr: _,
             ctrl_addr: ctrl_addr,
         } = move self
-        let _freed = __block_slab_release(ctrl_addr)
+        let _freed = __block_slab_release[T](ctrl_addr, len)
     }
 }
 
@@ -317,7 +326,8 @@ impl[T] SharedBuffer[T] {
 
     pub fn release(move self) -> bool {
         let SharedBuffer { alloc_id: _a, owner_pool_id: _p, alignment: _al, slice_offset: _o, slice_len: _n, data_ptr: _, ctrl_addr } = move self
-        return __block_slab_release(ctrl_addr)
+        if ctrl_addr == 0 { return false }
+        return __block_slab_release[T](ctrl_addr, __block_slab_initialized_len(ctrl_addr))
     }
 }
 

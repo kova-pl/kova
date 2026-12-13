@@ -43,6 +43,11 @@ fn main() {
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("E0713", run.stdout + run.stderr)
 
+    def test_block_recursive_drop(self):
+        lines = self.execute(COMPILER, "run", "tests/fixtures/block_unique.kova")
+        self.assertEqual(lines, ["drop 1", "drop 2", "drop 4", "drop 3", "drop 6",
+                                 "drop 5", "last slice", "drop 8", "drop 7"])
+
     def test_owners(self):
         drops = self.execute(COMPILER, "run", "tests/fixtures/containers_unique.kova")
         self.assertCountEqual(drops, [f"drop {n}" for n in range(1, 18)])
