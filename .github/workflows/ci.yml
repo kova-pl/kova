@@ -650,10 +650,11 @@ jobs:
     steps:
       - *checkout
 
-      - name: Install macOS build dependencies
+      - &macos-tools
+        name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
-          brew install openssl@3 ccache
+          brew install openssl@3 ccache zstd
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           # Upstream Clang needs the platform SDK for native C inputs to Kova builds.
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
@@ -661,7 +662,8 @@ jobs:
 
       - *setup-host-clang
 
-      - name: Fetch the pinned macOS toolchain SDK
+      - &macos-sdk
+        name: Fetch the pinned macOS toolchain SDK
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
@@ -720,6 +722,7 @@ jobs:
           KOVA_CACHE_STATS: '1'
         run: |
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
+            "-DCMAKE_PROJECT_INCLUDE=$GITHUB_WORKSPACE/scripts/ci_macos_ctest.cmake" \
             "-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER" \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
@@ -793,38 +796,16 @@ jobs:
             test -s "$out_dir/results.md"
           done
 
-      - name: Configure isolated test compiler cache
-        id: test-cas
-        if: inputs.warm_only != true && github.event_name != 'push'
+      # Only main publishes Actions caches. Carry this run's bounded CAS
+      # in the artifact as well, so a cold merge queue build warms its shards.
+      - name: Snapshot the macOS build CAS
+        if: inputs.warm_only != true
         run: |
-          cache_dir="$RUNNER_TEMP/kova-ci-macos-test-cas"
-          rm -rf "$cache_dir"
-          mkdir -p "$cache_dir"
-          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
-            "$cache_dir" >> "$GITHUB_ENV"
-
-      - name: Test Stage-1, external std imports, and native libraries
-        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          cgu='^kova_cgu_codegen_tests$'
-          preset="${BUILD_DIR##*/}"
-          cgu_rc=0
-          ctest --preset "$preset" -R "$cgu" || cgu_rc=$?
-          rest_rc=0
-          ctest --preset "$preset" --parallel 3 -E "$cgu" || rest_rc=$?
-          if (( cgu_rc != 0 )); then
-            exit "$cgu_rc"
-          fi
-          exit "$rest_rc"
-
-      - name: Run discovered pure-Kova test suites
-        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
-        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --force-parallel --parallel 3 --timeout 300
-
-      - name: Verify the VS Code LSP stdio client
-        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
-        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
+          mkdir -p "$KEEL_GLOBAL_CACHE_DIR"
+          python3 scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 768
+          tar -cf "$BUILD_DIR/build-cas.tar" -C "$KEEL_GLOBAL_CACHE_DIR" .
+      - *pack-tests
+      - *upload-tests
 
   windows-x64-build:
     needs: [ci-escalation]
@@ -1042,6 +1023,54 @@ jobs:
 
       - *linux-oom-diagnostics
 
+  macos-arm64-tests:
+    needs: [ci-escalation, macos-arm64-build]
+    if: inputs.warm_only != true && needs.ci-escalation.outputs.run_macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      BUILD_DIR: build/macos-arm64-release
+      BUILD_JOB: macos-arm64-build
+      CMAKE_OSX_DEPLOYMENT_TARGET: '13.0'
+      KEEL_CGU_JOBS: '2'
+      KOVA_CACHE_GC_INTERVAL_SECONDS: disabled
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *macos-tools
+      - *setup-host-clang
+      - *macos-sdk
+      - *node
+      - *download-tests
+      - *unpack-tests
+      - *configure-test-cas
+      - *restore-build-cas
+      - name: Restore this run's macOS build CAS
+        run: tar -xf "$BUILD_DIR/build-cas.tar" -C "$KEEL_GLOBAL_CACHE_DIR"
+
+      - name: Test Stage-1, external std imports, and native libraries
+        id: ctest
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+        run: |
+          python3 scripts/run_ctest_shard.py --preset "${BUILD_DIR##*/}" \
+            --shard "$SHARD" --count "$SHARD_COUNT" --jobs 3
+
+      - name: Run discovered pure-Kova test suites
+        if: ${{ !cancelled() && steps.ctest.outcome != 'skipped' && matrix.shard == 3 }}
+        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --force-parallel --parallel 3 --timeout 300
+
+      - name: Verify the VS Code LSP stdio client
+        if: ${{ !cancelled() && steps.ctest.outcome != 'skipped' && matrix.shard == 1 }}
+        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
+
   linux-x64-extras:
     needs: [ci-escalation, linux-x64-build]
     if: inputs.warm_only != true && needs.ci-escalation.outputs.run_linux == 'true'
@@ -1219,7 +1248,7 @@ jobs:
           esac
 
   macos-arm64:
-    needs: [ci-escalation, macos-arm64-build]
+    needs: [ci-escalation, macos-arm64-build, macos-arm64-tests]
     if: always() && inputs.warm_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1231,7 +1260,7 @@ jobs:
           IS_DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           LANE: ${{ needs.ci-escalation.outputs.lane }}
           RUN_PLATFORM: ${{ needs.ci-escalation.outputs.run_macos }}
-          PLATFORM_RESULTS: build=${{ needs.macos-arm64-build.result }}
+          PLATFORM_RESULTS: build=${{ needs.macos-arm64-build.result }} tests=${{ needs.macos-arm64-tests.result }}
         run: *check-platform-results
 
   windows-x64-tests:

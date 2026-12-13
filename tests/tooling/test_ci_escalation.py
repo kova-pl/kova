@@ -289,7 +289,7 @@ class WorkflowContractTests(unittest.TestCase):
     DRAFT_PR_ENV = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
     PLATFORM_JOBS = {
         "linux-x64": ("build", "tests", "extras"),
-        "macos-arm64": ("build",),
+        "macos-arm64": ("build", "tests"),
         "windows-x64": ("build", "tests"),
     }
 
