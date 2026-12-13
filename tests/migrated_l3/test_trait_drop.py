@@ -148,10 +148,11 @@ struct Wrapper { inner: Manual }
 enum Event { Empty, Data(Wrapper) }
 """
         wrapper = "Wrapper { inner: Manual { count: 1 } }"
-        for expr in (wrapper, f"Event.Data({wrapper})", f"({wrapper}, 0)", f"[{wrapper}]"):
+        for init in (f" = {wrapper}", f" = Event.Data({wrapper})", f" = ({wrapper}, 0)",
+                     f": [1]Wrapper = [{wrapper}]"):
             for name in ("w", "_"):
-                with self.subTest(expr=expr, name=name):
-                    self.reject(types + f"fn main() {{ let {name} = {expr} }}", "E0709")
+                with self.subTest(init=init, name=name):
+                    self.reject(types + f"fn main() {{ let {name}{init} }}", "E0709")
 
     def test_manual_wrapper_consumption_and_drop_boundary(self):
         self.output(MANUAL + """
