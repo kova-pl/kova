@@ -230,6 +230,7 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
 
 // Observation satisfies the Result obligation but leaves its payload owned.
 const FLOW_UNIQUE_RESULT: i64 = 7
+const FLOW_MANUAL_OWNER: i64 = 8
 const FLOW_AFFINE: i64 = 6
 const FLOW_OWNED_CAPTURE: i64 = 5
 const FLOW_EXIT_UNKNOWN: i64 = -1
@@ -273,10 +274,10 @@ fn flow_update_drop(st: CompilerState, plan: i64, slot: i64, replace: bool) {
 }
 
 fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
-    flow_binding_event_with_ownership(st, id, op, pos, true)
+    flow_binding_event_with_ownership(st, id, op, pos, true, false)
 }
 
-fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i64, owns_value: bool) {
+fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i64, owns_value: bool, receiver: bool) {
     let graph: i64 = read_state_cell(st.move_flow)
     if graph == 0 || id < 0 {
         return
@@ -299,7 +300,16 @@ fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i
         let tracked: i64 = ivec_get(graph, 2)
         let mut obligation: i64 = 0
         if op == 3 || op == 10 {
-            obligation = linear_obligation(st, var_type(st, id))
+            let ty = var_type(st, id)
+            obligation = linear_obligation(st, ty)
+            // A consuming method is itself an explicit sink. Structural
+            // wrappers still clean up their independently owned fields.
+            if op == 3 && obligation == FLOW_AFFINE && !receiver &&
+                (is_struct_type(st, ty) || aggregate_kind(st, ty) == AGG_ENUM) &&
+                has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 4) &&
+                lookup_trait_impl(st, builtin_drop_trait(st), ty) == 0 {
+                obligation = FLOW_MANUAL_OWNER
+            }
             if op == 10 {
                 obligation = 3
                 operation = 3
@@ -350,13 +360,13 @@ fn flow_reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
     return name
 }
 
-fn flow_reg_parameter(st: CompilerState, pos: i64, ty: i64, is_mut: i64, moves: bool) -> String {
+fn flow_reg_parameter(st: CompilerState, pos: i64, ty: i64, is_mut: i64, moves: bool, receiver: bool) -> String {
     let name: String = reg_var(st, pos, ty, is_mut)
     let mut op: i64 = 3
     if !moves && aggregate_kind(st, ty) != 5 && type_is_unique(st, ty) {
         op = 10
     }
-    flow_binding_event(st, var_count(st) - 1, op, pos)
+    flow_binding_event_with_ownership(st, var_count(st) - 1, op, pos, true, receiver)
     return name
 }
 
@@ -416,19 +426,6 @@ fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
         if operand != var_kir_value(st, binding) && linear_obligation(st, var_type(st, binding)) == 1 {
             report_error_at(st, pos, "E0709", "cannot partially move a strict `@must_use` owner; consume the whole value")
             return
-        }
-        // The bundled legacy BitSet consumes its sole resource explicitly
-        // in resize/release. Treat that final destroy as consuming self so
-        // early exits still run the whole-owner plan, but success disarms it.
-        if binding == 0 && bundled_effect_declaration(st, pos) && token_text(st, pos) == "destroy" &&
-            declaration_in_package(st, var_type(st, binding), "std.collections", "BitSet") &&
-            operand == pattern_field(var_kir_value(st, binding), "words", 0) {
-            let current = token_text(st, ivec_get(st.fn_positions, read_state_cell(st.current_fn_id)))
-            if current == "resize" || current == "release" {
-                update_affine_drop(st, binding, var_kir_value(st, binding), false)
-                flow_binding_event(st, binding, 2, pos)
-                return
-            }
         }
         if inside_drop_owner(st, pos, binding, operand) {
             report_error_at(st, pos, "E0713", "cannot partially move an owner with a destructor")
@@ -765,7 +762,9 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             } else if op == 3 {
                 states = 1
             } else if (op == 6 || op == 7) && moved == 0 {
-                if analysis.obligation == 1 || analysis.obligation == FLOW_OWNED_CAPTURE {
+                if analysis.obligation == FLOW_MANUAL_OWNER {
+                    report_move_failure(st, analysis, pos, "E0709", "implement Drop or explicitly consume `@unique` resource")
+                } else if analysis.obligation == 1 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0709", "live `@unique` resource would be lost")
                 } else if analysis.obligation == 2 || analysis.obligation == FLOW_UNIQUE_RESULT {
                     report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
@@ -773,7 +772,8 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             } else if op == 8 && moved != 1 && analysis.obligation == FLOW_UNIQUE_RESULT {
                 report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` Result payload")
             } else if op == 8 && moved == 0 {
-                if analysis.obligation == FLOW_AFFINE || analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
+                if analysis.obligation == FLOW_AFFINE || analysis.obligation == FLOW_MANUAL_OWNER ||
+                    analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")

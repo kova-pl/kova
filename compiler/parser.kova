@@ -2059,7 +2059,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
         let ty: i64 = ivec_get(params, i)
         let mutable = scoped_mut_parameter(scoped, i)
         let location = ivec_get(locations, i)
-        let name = if mutable { flow_reg_parameter(st, location, type_component(st, ty, 0), 1, false) }
+        let name = if mutable { flow_reg_parameter(st, location, type_component(st, ty, 0), 1, false, false) }
             else { flow_reg_var(st, location, ty, 0) }
         track_borrowed_parameter(st, location, ty)
         let argument = if mutable { "$scoped_mut." + name } else { name }
@@ -2348,7 +2348,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     }
     if svec_len(ivec_get(operands, 0)) != 0 {
         let signature: i64 = ivec_get(template, 3)
-        if receiver_moves(ivec_get(signature, 11), token_text(st, pos)) {
+        if receiver_moves(ivec_get(signature, 11)) {
             flow_argument(st, operands, 0, pos, 2)
         }
     }
@@ -3051,7 +3051,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     }
     let mut place_call: bool = false
     if instance && id >= 0 && is_bind_local_kir(st, receiver) &&
-        (container_mut_receiver(st, id) || receiver_moves(ivec_get(st.fn_moves, id), name)) {
+        (container_mut_receiver(st, id) || receiver_moves(ivec_get(st.fn_moves, id))) {
         report_error_at(st, pos, "E0930",
             "[HIR_VOM_MUT_METHOD_FORBIDDEN] cannot call mutating or consuming method `" + name +
             "` on read-only projection; repair: call read-only methods or mutate the underlying owner")
@@ -3064,7 +3064,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         ivec_set(ivec_get(operands, 3), 0, 1)
         place_call = true
     }
-    if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
+    if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id)) {
         if id == read_state_cell(st.current_fn_id) { check_recursive_drop(st, pos, receiver) }
         flow_argument(st, operands, 0, pos, 2)
     }
@@ -3232,7 +3232,7 @@ fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64)
     if container_mut_receiver(st, id) && (!dyn_receiver_mutable(st, receiver) || read_state_cell(st.guard_depth) > 0) {
         report_error_at(st, pos, "E0203", "`index_get` requires a mutable receiver outside guards")
     }
-    if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
+    if receiver_moves(ivec_get(st.fn_moves, id)) { flow_value_use(st, pos, receiver, ty, 2) }
     set_last_ty(st, fn_ret(st, id))
     return track_scoped_allocation(st, container_call(st, id, receiver, " " + key))
 }
@@ -3261,7 +3261,7 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
     if container_mut_receiver(st, id) && (!writable || ty != owner) {
         report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver; " + mutable_owner_hint(st, receiver))
     }
-    if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
+    if receiver_moves(ivec_get(st.fn_moves, id)) { flow_value_use(st, pos, receiver, ty, 2) }
     check_placement_origin_escape(st, pos, placement_origin(st, get_last_ty(st), value), expression_arena_depth(st, receiver))
     if read_state_cell(st.island_frame) != 0 {
         let destination = island_value_origin(st, owner, receiver)
@@ -4150,7 +4150,7 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
         let _get: bool = validate_container_method(st, pos, get, "iter_get", owner, 2)
         item_ty = fn_ret(st, get)
         if container_mut_receiver(st, len) || container_mut_receiver(st, get) ||
-            receiver_moves(ivec_get(st.fn_moves, len), "iter_len") || receiver_moves(ivec_get(st.fn_moves, get), "iter_get") ||
+            receiver_moves(ivec_get(st.fn_moves, len)) || receiver_moves(ivec_get(st.fn_moves, get)) ||
             fn_ret(st, len) != 0 || ivec_get(fn_param_types(st, get), 1) != 0 || item_ty == 3 {
             report_error_at(st, pos, "E0202", "expected `iter_len(self) -> i64` and `iter_get(self, i64) -> T`")
         }
@@ -5737,7 +5737,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 report_error_at(st, pos, "E0200", "duplicate parameter `" + param + "`")
             }
             let moves: bool = ivec_get(ivec_get(declaration_signature, 11), i) != 0
-            let binding: String = flow_reg_parameter(st, pos, param_ty, ivec_get(param_mut, i), moves)
+            let binding: String = flow_reg_parameter(st, pos, param_ty, ivec_get(param_mut, i), moves, i == 0 && has_receiver(st, id))
             hir_lint_local(st, var_count(st) - 1, true, i == 0 && container_mut_receiver(st, id))
             track_borrowed_parameter(st, pos, param_ty)
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
@@ -5898,8 +5898,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         }
         for parameter in 0..ivec_len(param_types) {
             if ivec_get(ivec_get(declaration_signature, 11), parameter) != 0 &&
-                !(parameter == 0 && has_receiver(st, id) &&
-                  (canonical_drop || token_text(st, ivec_get(st.fn_positions, id)) == "destroy")) {
+                !(parameter == 0 && canonical_drop) {
                 register_affine_drop(st, parameter)
             }
         }
@@ -6057,7 +6056,7 @@ fn parse_template(st: CompilerState) -> String {
                     let method: i64 = container_method(st, hole, original, owner, "debug_str")
                     if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
                         fn_ret(st, method) == 1 && !container_mut_receiver(st, method) &&
-                        !receiver_moves(ivec_get(st.fn_moves, method), "debug_str") {
+                        !receiver_moves(ivec_get(st.fn_moves, method)) {
                         let _ok: bool = validate_container_method(st, hole, method, "debug_str", owner, 1)
                         rendered = container_call(st, method, original, "")
                     }
