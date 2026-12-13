@@ -263,6 +263,22 @@ fn main() -> i64 {{
         self.assertEqual([item["finding_id"] for item in findings], [item["finding_id"] for item in entries])
         self.assertEqual([item["ack_status"] for item in findings], ["acked_baseline", "unacked"])
 
+    def test_split_baseline_requires_review_even_for_matching_ids(self):
+        path = self.source("split.kova", "pub fn f() -> i64 { let unused = 1; return 2 }")
+        finding, = self.warnings(path, code="W0102")
+        rules = ["W1107", "E0810", "E0712", "E1906", "E0815", "suspicious_float_bitcast_or_const_overflow"]
+        ledger = self.write("kova.baseline.json", json.dumps({
+            "schema_version": 2,
+            "entries": [{"id": finding["finding_id"] if i == 0 else str(i),
+                         "rule": rule, "rel_file": path.name, "status": "confirmed_ok"}
+                        for i, rule in enumerate(rules)],
+        }))
+        report = self.lint(path, "--update-baseline", "--show-acked")
+        self.assertEqual(report["warnings"][0]["ack_status"], "unacked")
+        entries = json.loads(ledger.read_text())["entries"]
+        self.assertCountEqual([entry["rule"] for entry in entries], rules)
+        self.assertTrue(all(entry["status"] == "needs_review" for entry in entries))
+
     def test_reads_legacy_baseline_and_prunes_only_active_clean_files(self):
         path = self.source("coverage.kova", """
             pub fn sample() -> void {

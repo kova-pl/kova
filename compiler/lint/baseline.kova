@@ -12,6 +12,13 @@ import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
 
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 
+// Older ledgers used both codes and slugs. The old numeric-conversion
+// slug also covered constant Some fallbacks, even in schema v2.
+fn baseline_split_rule(rule: String) -> bool {
+    return rule == "W1107" || rule == "E0810" || rule == "E0712" ||
+        rule == "E1906" || rule == "E0815" || rule == driver_lint_rule("W1107")
+}
+
 fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text); try cursor.expect_object_start()
     while true { let Some(field) = (try cursor.next_object_field()) else { break }
@@ -19,9 +26,11 @@ fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry
         else if field == "entries" {
             try cursor.expect_array_start()
             while try cursor.next_array_elem() {
+                let mut code = ""
                 let mut entry = DriverLintBaselineEntry {}; try cursor.expect_object_start()
                 while true { let Some(key) = (try cursor.next_object_field()) else { break }
                     if key == "id" { entry.id = try cursor.read_string() }
+                    else if key == "code" { code = try cursor.read_string() }
                     else if key == "rule" { entry.rule = try cursor.read_string() }
                     else if key == "file" || key == "rel_file" { entry.file = try cursor.read_string() }
                     else if key == "symbol" { entry.symbol = try cursor.read_string() }
@@ -31,6 +40,10 @@ fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry
                     else if key == "reason" { entry.reason = try cursor.read_string() }
                     else if key == "confirmed_at" { entry.confirmed_at = try cursor.read_string() }
                     else { try cursor.skip_value() }
+                }
+                if entry.rule == "" { entry.rule = code }
+                if baseline_split_rule(code) || baseline_split_rule(entry.rule) {
+                    if entry.status != "confirmed_split" { entry.status = "needs_review" }
                 }
                 if entry.id == "" { return Err(JsonDecodeErr.InvalidSyntax) }; entries.push(entry)
             }
@@ -69,12 +82,14 @@ fn driver_lint_upsert(entries: Vec[DriverLintBaselineEntry], finding: DriverLint
     let stamp = driver_lint_today()
     let entry = DriverLintBaselineEntry { id: finding.finding_id, rule: finding.diagnostic.rule, file: finding.relative_file,
         symbol: finding.symbol, ast_subject_key: finding.ast_subject_key, ordinal: finding.ordinal,
+        status: if baseline_split_rule(finding.diagnostic.rule) { "confirmed_split" } else { "confirmed_ok" },
         reason: reason, confirmed_at: stamp }
     let mut i = 0
     while i < entries.len() { if entries.index_get(i).id == entry.id { entries.set(i, entry); return }; i += 1 }; entries.push(entry)
 }
 
 fn driver_lint_entry_matches(entry: DriverLintBaselineEntry, finding: DriverLintFinding) -> bool {
+    if entry.status == "needs_review" { return false }
     if entry.ast_subject_key == "" { return entry.id == finding.legacy_id || entry.id == finding.finding_id }
     return entry.file == finding.relative_file && entry.rule == finding.diagnostic.rule &&
         entry.symbol == finding.symbol && entry.ast_subject_key == finding.ast_subject_key && entry.ordinal == finding.ordinal
@@ -103,6 +118,7 @@ fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBase
 
 fn driver_lint_baseline_covered(entry: DriverLintBaselineEntry, analyzed: Vec[String],
     perf_analyzed: Vec[String], policies: HashMap[String, DriverLintOptions]) -> bool {
+    if entry.status == "needs_review" { return false }
     let Some(options) = policies.get(entry.file) else { return false }
     if !driver_lint_rule_active(entry.rule, options) { return false }
     let coverage = if driver_lint_perf_rule(entry.rule) { perf_analyzed } else { analyzed }
