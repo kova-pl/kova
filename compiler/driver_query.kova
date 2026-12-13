@@ -8,7 +8,7 @@ import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{contains, byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3]|--format=json|agent|code] [--layer=l0|all] [--full] [--limit=N]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3]|--format=json|agent|code] [--layer=l0|all] [--full] [--limit=N] [--timings]\n"
 
 struct QueryIndex {
     data: String,
@@ -182,6 +182,7 @@ struct QueryOptions {
     code: bool,
     schema: i64,
     batch: bool,
+    timings: bool,
     layer: String,
     full: bool,
     limit: i64,
@@ -593,7 +594,7 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
 }
 
 fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOptions] {
-    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, batch: false, layer: "", full: false, limit: 0 }
+    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, batch: false, timings: false, layer: "", full: false, limit: 0 }
     let mut at = 2
     while at < argv.len() {
         let arg = argv.index_get(at)
@@ -610,6 +611,8 @@ fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOpti
             options.layer = if arg == "--layer=l0" { "l0" } else { "all" }
         } else if arg == "--batch" && !options.batch {
             options.batch = true
+        } else if arg == "--timings" && !options.timings {
+            options.timings = true
         } else if arg == "--full" && !options.full {
             options.full = true
         } else if starts_with(arg, "--limit=") && options.limit == 0 {
@@ -669,6 +672,7 @@ pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> b
     let inputs = Vec[QueryInput].new()
     defer inputs.destroy()
     let options = query_options(argv, inputs) ?? { return query_error(QUERY_USAGE, 2, json, schema, out, err) }
+    let start = if options.timings { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let index = query_load(version, "index/std_query.index", QUERY_SYMBOLS) ?? {
         return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, options.schema, out, err)
     }
@@ -707,5 +711,9 @@ pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> b
         text = builder.finish()
     }
     if json { text = text + "\n" }
+    if options.timings {
+        let elapsed = unsafe { keel_monotonic_now_ns() } - start
+        if !err("lookup-ns=" + i64_text(elapsed) + "\n") { return 2 }
+    }
     return driver_write(text, out, 0)
 }

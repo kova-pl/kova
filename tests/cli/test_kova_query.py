@@ -686,6 +686,14 @@ class KovaQueryTests(unittest.TestCase):
             error = self.run_query("Arc", status=1, cwd=root, binary=binary, env=env)
             self.assertIn(b"missing or incompatible", error.stderr)
 
+            # A read-only descriptor rejects writes. Help would normally exit
+            # with 0 and the damaged index with 1. A failed write must yield 2.
+            with open(os.devnull, "rb") as rejected:
+                for args in (["--help"], ["Arc", "--json", "--schema=3"], ["Arc"]):
+                    result = subprocess.run([str(binary), "query", *args], cwd=root, env=env,
+                                            stdout=rejected, stderr=rejected, timeout=10)
+                    self.assertEqual(result.returncode, 2, args)
+
     def assert_lookup(self, response, expected):
         results = json.loads(response)["results"]
         if expected is None:
@@ -706,65 +714,16 @@ class KovaQueryTests(unittest.TestCase):
                     self.assertLess(statistics.median(elapsed) / 1_000_000, 50)
 
     def test_in_process_index_read_lookup_and_serialization_latency(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp)
-            # Preserve canonical compiler paths for imports of private std modules.
-            for entry in (ROOT / "compiler").iterdir():
-                if entry.name not in {"tests", "kova_s1.kova"}:
-                    (project / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
-            shutil.copyfile(find_file(INDEX_NAME), project / INDEX_NAME)
-            source = project / "query_benchmark.kova"
-            version = json.loads(find_file(INDEX_NAME).read_bytes())["version"]
-            source.write_text(f"""
-package kova_stage1
-import driver_query
-import query_fingerprints.{{QUERY_SYMBOLS}}
-import std.collections.{{Vec}}
-import host_platform.{{driver_tool_read}}
-import runtime_abi
-
-fn reject_write(_text: String) -> bool {{ return false }}
-
-fn main() -> i64 {{
-    let mut argv = Vec[String].new()
-    defer argv.destroy()
-    argv.push("kova")
-    argv.push("query")
-    argv.push("--help")
-    if driver_query_cli(argv, "{version}", reject_write, reject_write) != 2 {{ return 5 }}
-    if query_error("error", 1, true, 3, reject_write, reject_write) != 2 {{ return 6 }}
-    if query_error("error", 1, false, 2, reject_write, reject_write) != 2 {{ return 7 }}
-    let mut case = 0
-    while case < 3 {{
-        let key = if case == 0 {{ "std.collections.vec.push" }} else if case == 1 {{ "offload" }} else {{ "not-a-match" }}
-        let mut iteration = 0
-        while iteration < 9 {{
-            let before = unsafe {{ keel_monotonic_now_ns() }}
-            let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
-            let index = query_open(data, "{version}", QUERY_SYMBOLS) ?? {{ return 2 }}
-            let options = QueryOptions {{ json: true, agent: false, code: false, schema: 2, batch: false, full: false, limit: 0,
-                layer: if key == "offload" {{ "all" }} else {{ "" }} }}
-            let input = QueryInput {{ text: key, selector: "" }}
-            let response = query_answer(index, input, options) ?? {{ return 3 }}
-            let elapsed = unsafe {{ keel_monotonic_now_ns() }} - before
-            println("lookup-ns=" + i64_text(elapsed) + " " + response)
-            iteration += 1
-        }}
-        case += 1
-    }}
-    return 0
-}}
-""", encoding="utf-8")
-            samples = self.run_logged([str(BIN), "run", source.name, "--release"], project,
-                                      self.compiler_env(), 180, b"lookup-ns=")
-        self.assertEqual(len(samples), 9 * len(LOOKUPS))
-        for case, (args, expected) in enumerate(LOOKUPS):
+        # Time the installed driver from index load through serialization. The
+        # subprocess clock in test_subprocess_latency also includes startup.
+        for args, expected in LOOKUPS:
             with self.subTest(args=args):
                 measurements = []
-                for sample in samples[case * 9:(case + 1) * 9]:
-                    timing, response = sample.split(" ", 1)
-                    self.assert_lookup(response, expected)
-                    measurements.append(int(timing.removeprefix("lookup-ns=")))
+                for _ in range(9):
+                    result = self.run_query(*args, "--json", "--timings")
+                    self.assert_lookup(result.stdout, expected)
+                    self.assertRegex(result.stderr, rb"^lookup-ns=[1-9]\d*\r?\n$")
+                    measurements.append(int(result.stderr.split(b"=")[1]))
                 if STRICT_BENCH:
                     self.assertLess(statistics.median(measurements) / 1_000_000, 5)
 
