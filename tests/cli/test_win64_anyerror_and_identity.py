@@ -7,11 +7,26 @@ import shutil
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova"))).resolve()
+
+
+def replace_with_retry(src, dst):
+    deadline = time.monotonic() + 5
+    delay = 0.05
+    while True:
+        try:
+            return src.replace(dst)
+        except PermissionError:
+            remaining = deadline - time.monotonic()
+            if os.name != "nt" or remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.2)
 
 
 class Win64CallbackTests(unittest.TestCase):
@@ -239,7 +254,7 @@ class WindowsIdentityTests(unittest.TestCase):
                 image.seek(-1, os.SEEK_END)
                 image.write(b"B")
             shutil.copystat(compiler, replacement)
-            replacement.replace(compiler)
+            replace_with_retry(replacement, compiler)
             changed = build("third", str(compiler))
             new, = changed.keys() - first.keys()
             self.assertEqual(new.read_text("ascii"), digest())
