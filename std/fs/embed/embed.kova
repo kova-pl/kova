@@ -185,7 +185,7 @@ fn embed_name(path: String) -> String {
 }
 
 fn embed_prefixes(path: String) -> Vec[String] {
-    let prefixes = Vec[String].create()
+    let mut prefixes = Vec[String].new()
     if path == "." {
         return prefixes
     }
@@ -200,14 +200,10 @@ fn embed_prefixes(path: String) -> Vec[String] {
     return prefixes
 }
 
-fn embed_find(nodes: Vec[EmbedNode], path: String) -> Option[i64] {
+fn embed_find(nodes: []EmbedNode, path: String) -> Option[i64] {
     let mut index = 0
     while index < nodes.len() {
-        let node = match nodes.get(index) {
-            Some(value) => value,
-            None => { return None },
-        }
-        if node.path == path {
+        if nodes[index].path == path {
             return Some(index)
         }
         index += 1
@@ -216,19 +212,18 @@ fn embed_find(nodes: Vec[EmbedNode], path: String) -> Option[i64] {
 }
 
 fn embed_push_node(
-    nodes: Vec[EmbedNode],
+    mut nodes: Vec[EmbedNode],
     path: String,
     kind: FileKind,
     content: String,
 ) -> bool {
-    let len = nodes.len()
-    if !nodes.try_reserve(len + 1) {
+    if nodes.try_reserve(1).is_err() {
         return false
     }
     nodes.push(EmbedNode {
-        path: path,
+        path: move path,
         kind: kind,
-        content: content,
+        content: move content,
         name: "",
         parent_index: -1,
     })
@@ -268,10 +263,9 @@ pub struct EmbedFsBuilder {
 
 impl EmbedFsBuilder {
     pub fn new() -> EmbedFsBuilder {
-        return EmbedFsBuilder { entries: Vec[EmbedEntry].create() }
+        return EmbedFsBuilder { entries: Vec[EmbedEntry].new() }
     }
 
-    @doc(hidden)
     pub fn create() -> EmbedFsBuilder { return EmbedFsBuilder.new() }
 
     pub fn add_file(mut self, path: String, content: String) -> Result[void, FsErr] {
@@ -290,7 +284,7 @@ impl EmbedFsBuilder {
         if relative == "." && entry.kind != FileKind.Directory {
             return Err(FsErr.InvalidPath)
         }
-        if embed_find_entries(self.entries, relative) {
+        if embed_find_entries(self.entries.as_slice(), relative) {
             return Err(FsErr.AlreadyExists)
         }
         let normalized = EmbedEntry {
@@ -298,7 +292,7 @@ impl EmbedFsBuilder {
             kind: entry.kind,
             content: if entry.kind == FileKind.File { entry.content } else { "" },
         }
-        if !self.entries.try_reserve(self.entries.len() + 1) {
+        if self.entries.try_reserve(1).is_err() {
             return Err(FsErr.LimitExceeded)
         }
         self.entries.push(normalized)
@@ -306,9 +300,17 @@ impl EmbedFsBuilder {
     }
 
     pub fn build(move self) -> Result[EmbedFs, FsErr] {
-        let EmbedFsBuilder { entries: entries,..} = move self
-        defer entries.destroy()
-        let nodes = try embed_build_nodes(entries)
+        let EmbedFsBuilder { entries: move owned_entries,..} = move self
+        let mut entries = move owned_entries
+        let built = embed_build_nodes(entries.as_slice())
+        let nodes = match built {
+            Ok(move value) => value,
+            Err(error) => {
+                entries.destroy()
+                return Err(error)
+            },
+        }
+        entries.destroy()
         let issuer = match embed_issuer() {
             Ok(value) => value,
             Err(error) => {
@@ -333,9 +335,9 @@ impl EmbedFsBuilder {
         }
         return Ok(EmbedFs {
             issuer: issuer,
-            nodes: nodes,
-            file_handles: file_handles,
-            dir_handles: dir_handles,
+            nodes: move nodes,
+            file_handles: move file_handles,
+            dir_handles: move dir_handles,
         })
     }
 
@@ -344,12 +346,12 @@ impl EmbedFsBuilder {
     }
 }
 
-fn embed_build_nodes(entries: Vec[EmbedEntry]) -> Result[Vec[EmbedNode], FsErr] {
-    let nodes = match Vec[EmbedNode].try_with_capacity(entries.len()) {
+fn embed_build_nodes(entries: []EmbedEntry) -> Result[Vec[EmbedNode], FsErr] {
+    let mut nodes = match Vec[EmbedNode].try_with_capacity(entries.len()) {
         Ok(move value) => value,
         Err(_) => { return Err(FsErr.LimitExceeded) },
     }
-    match embed_populate_nodes(entries, nodes) {
+    match embed_populate_nodes(entries, mut nodes) {
         Ok(_) => { return Ok(nodes) },
         Err(error) => {
             nodes.destroy()
@@ -358,14 +360,11 @@ fn embed_build_nodes(entries: Vec[EmbedEntry]) -> Result[Vec[EmbedNode], FsErr] 
     }
 }
 
-fn embed_populate_nodes(entries: Vec[EmbedEntry], nodes: Vec[EmbedNode]) -> Result[void, FsErr] {
+fn embed_populate_nodes(entries: []EmbedEntry, mut nodes: Vec[EmbedNode]) -> Result[void, FsErr] {
     let mut index = 0
     while index < entries.len() {
-        let entry = match entries.get(index) {
-            Some(value) => value,
-            None => { return Err(FsErr.Other) },
-        }
-        if entry.path != "." && !embed_push_node(nodes, entry.path, entry.kind, entry.content) {
+        let entry = entries[index]
+        if entry.path != "." && !embed_push_node(mut nodes, entry.path, entry.kind, entry.content) {
             return Err(FsErr.LimitExceeded)
         }
         index += 1
@@ -374,56 +373,45 @@ fn embed_populate_nodes(entries: Vec[EmbedEntry], nodes: Vec[EmbedNode]) -> Resu
     let explicit_count = nodes.len()
     index = 0
     while index < explicit_count {
-        let node = match nodes.get(index) {
-            Some(value) => value,
-            None => { return Err(FsErr.Other) },
-        }
-        try embed_add_parents(nodes, node.path)
+        let node = nodes.index_get(index)
+        try embed_add_parents(mut nodes, node.path)
         index += 1
     }
 
     nodes.sort_by(embed_node_less)
     index = 0
     while index < nodes.len() {
-        let mut node = match nodes.get(index) {
-            Some(value) => value,
-            None => { return Err(FsErr.Other) },
-        }
+        let mut node = nodes.index_get(index)
         let parent = embed_parent(node.path)
         if parent != "." {
-            node.parent_index = match embed_find(nodes, parent) {
+            node.parent_index = match embed_find(nodes.as_slice(), parent) {
                 Some(value) => value,
                 None => { return Err(FsErr.Other) },
             }
         }
         node.name = embed_name(node.path)
-        nodes.set(index, node)
+        nodes.set(index, move node)
         index += 1
     }
     return Ok(void)
 }
 
-fn embed_add_parents(nodes: Vec[EmbedNode], path: String) -> Result[void, FsErr] {
+fn embed_add_parents(mut nodes: Vec[EmbedNode], path: String) -> Result[void, FsErr] {
     let prefixes = embed_prefixes(path)
     defer prefixes.destroy()
     let mut index = 0
     while index < prefixes.len() {
-        let parent = match prefixes.get(index) {
-            Some(value) => value,
-            None => { return Err(FsErr.Other) },
-        }
-        match embed_find(nodes, parent) {
+        let parent = prefixes[index]
+        let existing = embed_find(nodes.as_slice(), parent)
+        match existing {
             Some(parent_index) => {
-                let node = match nodes.get(parent_index) {
-                    Some(value) => value,
-                    None => { return Err(FsErr.Other) },
-                }
+                let node = nodes.index_get(parent_index)
                 if node.kind != FileKind.Directory {
                     return Err(FsErr.NotADirectory)
                 }
             },
             None => {
-                if !embed_push_node(nodes, parent, FileKind.Directory, "") {
+                if !embed_push_node(mut nodes, parent, FileKind.Directory, "") {
                     return Err(FsErr.LimitExceeded)
                 }
             },
@@ -433,14 +421,10 @@ fn embed_add_parents(nodes: Vec[EmbedNode], path: String) -> Result[void, FsErr]
     return Ok(void)
 }
 
-fn embed_find_entries(entries: Vec[EmbedEntry], path: String) -> bool {
+fn embed_find_entries(entries: []EmbedEntry, path: String) -> bool {
     let mut index = 0
     while index < entries.len() {
-        let entry = match entries.get(index) {
-            Some(value) => value,
-            None => { return false },
-        }
-        if entry.path == path {
+        if entries[index].path == path {
             return true
         }
         index += 1
@@ -469,7 +453,7 @@ impl EmbedHandleTable {
             Ok(move value) => value,
             Err(_) => { return Err(FsErr.LimitExceeded) },
         }
-        let last_issued = match Vec[i64].try_with_capacity(1) {
+        let mut last_issued = match Vec[i64].try_with_capacity(1) {
             Ok(move value) => value,
             Err(_) => {
                 active.destroy()
@@ -477,41 +461,35 @@ impl EmbedHandleTable {
             },
         }
         last_issued.push(0)
-        return Ok(EmbedHandleTable { active: active, last_issued: last_issued })
+        return Ok(EmbedHandleTable { active: move active, last_issued: move last_issued })
     }
 
-    fn destroy(self) -> void {
-        let active = self.active
-        let last_issued = self.last_issued
+    fn destroy(move self) -> void {
+        let EmbedHandleTable { active: move active, last_issued: move last_issued,..} = move self
         active.destroy()
         last_issued.destroy()
     }
 
-    fn open(self, node_index: i64) -> Result[i64, FsErr] {
-        let serial = (self.last_issued.get(0) ?? 0) + 1
-        if serial >= EMBED_HANDLE_STRIDE || !self.active.try_reserve(self.active.len() + 1) {
+    fn open(mut self, node_index: i64) -> Result[i64, FsErr] {
+        let serial = self.last_issued.index_get(0) + 1
+        if serial >= EMBED_HANDLE_STRIDE || self.active.try_reserve(1).is_err() {
             return Err(FsErr.LimitExceeded)
         }
         self.active.push(EmbedActiveHandle { serial: serial, node_index: node_index })
         self.last_issued.set(0, serial)
-        return Ok(serial)
+        return Ok(self.last_issued.index_get(0))
     }
 
     // Each successful open issues the next serial. An issued serial with no
     // live record belongs to a closed handle.
     fn active_index(self, serial: i64) -> Result[Option[i64], FsErr] {
-        if serial <= 0 || serial > (self.last_issued.get(0) ?? 0) {
+        if serial <= 0 || serial > self.last_issued.index_get(0) {
             return Err(FsErr.InvalidHandle)
         }
         let mut index = 0
         while index < self.active.len() {
-            match self.active.get(index) {
-                Some(handle) => {
-                    if handle.serial == serial {
-                        return Ok(Some(index))
-                    }
-                },
-                None => { return Err(FsErr.Other) },
+            if self.active.index_get(index).serial == serial {
+                return Ok(Some(index))
             }
             index += 1
         }
@@ -524,12 +502,12 @@ impl EmbedHandleTable {
             None => { return Err(FsErr.Closed) },
         }
         return match self.active.get(index) {
-            Some(handle) => Ok(handle.node_index),
+            Some(handle) => Ok(handle[0].node_index),
             None => Err(FsErr.Other),
         }
     }
 
-    fn close(self, serial: i64) -> Result[void, FsErr] {
+    fn close(mut self, serial: i64) -> Result[void, FsErr] {
         match (try self.active_index(serial)) {
             Some(index) => { let _ = self.active.swap_remove(index) },
             None => {},
@@ -547,26 +525,19 @@ pub struct EmbedFs {
 }
 
 impl EmbedFs {
-    pub fn new(entries: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
-        return EmbedFs.from_entries(entries)
+    pub fn new(move entries: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
+        return EmbedFs.from_entries(move entries)
     }
 
     pub fn builder() -> EmbedFsBuilder {
-        return EmbedFsBuilder.create()
+        return EmbedFsBuilder.new()
     }
 
-    pub fn from_entries(entries: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
-        let mut builder = EmbedFsBuilder.create()
+    pub fn from_entries(move entries: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
+        let mut builder = EmbedFsBuilder.new()
         let mut index = 0
         while index < entries.len() {
-            let entry = match entries.get(index) {
-                Some(value) => value,
-                None => {
-                    builder.destroy()
-                    entries.destroy()
-                    return Err(FsErr.Other)
-                },
-            }
+            let entry = entries.index_get(index)
             match builder.add_entry(entry) {
                 Ok(_) => {},
                 Err(error) => {
@@ -581,14 +552,14 @@ impl EmbedFs {
         return builder.build()
     }
 
-    pub fn from_assets(assets: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
-        return EmbedFs.from_entries(assets)
+    pub fn from_assets(move assets: Vec[EmbedEntry]) -> Result[EmbedFs, FsErr] {
+        return EmbedFs.from_entries(move assets)
     }
 
-    pub fn destroy(self) -> void {
-        let nodes = self.nodes
-        let file_handles = self.file_handles
-        let dir_handles = self.dir_handles
+    pub fn destroy(move self) -> void {
+        let EmbedFs { nodes: move nodes, file_handles: move file_handles,
+            dir_handles: move dir_handles,..,
+        } = move self
         nodes.destroy()
         file_handles.destroy()
         dir_handles.destroy()
@@ -598,7 +569,7 @@ impl EmbedFs {
         if path == "." {
             return Ok(-1)
         }
-        return match embed_find(self.nodes, path) {
+        return match embed_find(self.nodes.as_slice(), path) {
             Some(index) => Ok(index),
             None => Err(FsErr.NotFound),
         }
@@ -615,7 +586,7 @@ impl EmbedFs {
             })
         }
         return match self.nodes.get(index) {
-            Some(value) => Ok(value),
+            Some(value) => Ok(value[0]),
             None => Err(FsErr.InvalidHandle),
         }
     }
@@ -680,19 +651,13 @@ impl Fs for EmbedFs {
             return Err(FsErr.InvalidOptions)
         }
         let dir_index = try self.dir_node(dir)
-        let mut builder = match ReadDirBuilder.create(max_entries) {
+        let mut builder = match ReadDirBuilder.new(max_entries) {
             Ok(value) => value,
             Err(error) => { return Err(error) },
         }
         let mut index = 0
         while index < self.nodes.len() {
-            let node = match self.nodes.get(index) {
-                Some(value) => value,
-                None => {
-                    builder.destroy()
-                    return Err(FsErr.Other)
-                },
-            }
+            let node = self.nodes.index_get(index)
             if node.parent_index == dir_index {
                 if !builder.try_push(DirEntry { name: node.name, kind: node.kind }) {
                     builder.destroy()
@@ -747,10 +712,7 @@ impl Fs for EmbedFs {
         }
         let node_index = try self.file_node(file)
         let start = try embed_offset(offset)
-        let node = match self.nodes.get(node_index) {
-            Some(value) => value,
-            None => { return Err(FsErr.InvalidHandle) },
-        }
+        let node = self.nodes.index_get(node_index)
         let size = embed_text_len(node.content)
         if start >= size || max_bytes == 0 {
             return embed_copy_bytes(node.content, 0, 0)
