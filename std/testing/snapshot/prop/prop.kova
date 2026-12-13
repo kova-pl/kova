@@ -30,7 +30,7 @@ struct PropState {
 
 // A context borrows the current case. Use it only inside the property callback.
 pub struct PropCtx {
-    state: Vec[PropState],
+    state: []mut PropState,
     input: Option[DecisionLogView],
     output: DecisionLog,
 }
@@ -38,12 +38,12 @@ pub struct PropCtx {
 pub type Property = fn(PropCtx) -> bool
 
 impl PropCtx {
-    fn choose(self, upper: u64) -> u64 {
+    fn choose(mut self, upper: u64) -> u64 {
         let index = self.output.len()
-        let mut state = self.state.index_get(0)
+        let mut state = self.state[0]
         if index == CHOICE_LIMIT {
             state.overflow = true
-            self.state.set(0, state)
+            self.state[0] = state
             return 0
         }
 
@@ -78,13 +78,13 @@ impl PropCtx {
             self.output.push(PAYLOAD_BYTES, upper, value),
             "could not record property choice",
         )
-        self.state.set(0, state)
+        self.state[0] = state
         return value
     }
 
     // Both endpoints are inclusive. Choice zero gives the in-range integer
     // closest to zero. Across zero, positive values precede negative values.
-    pub fn gen_int_range(self, min_value: i64, max_value: i64) -> i64 {
+    pub fn gen_int_range(mut self, min_value: i64, max_value: i64) -> i64 {
         assert_msg(min_value <= max_value, "invalid property integer range")
         let lower = builtin.bitcast[u64](min_value)
         let upper = builtin.bitcast[u64](max_value)
@@ -95,11 +95,11 @@ impl PropCtx {
         return - builtin.bitcast[i64](choice - upper - 1) - 1
     }
 
-    pub fn gen_bool(self) -> bool {
+    pub fn gen_bool(mut self) -> bool {
         return self.choose(1) != 0
     }
 
-    fn gen_sequence(self, max_len: i64, first: u8, last: u8) -> Result[Bytes, BytesErr] {
+    fn gen_sequence(mut self, max_len: i64, first: u8, last: u8) -> Result[Bytes, BytesErr] {
         assert_msg(max_len >= 0 && max_len < CHOICE_LIMIT, "property sequence limit must be 0..255")
         let length = builtin.bitcast[i64](self.choose(builtin.bitcast[u64](max_len)))
         let mut bytes = try Bytes.try_with_capacity(length)
@@ -116,21 +116,21 @@ impl PropCtx {
     }
 
     // Generate 0..max_len bytes. Destroy the returned buffer after use.
-    pub fn gen_bytes(self, max_len: i64) -> Result[Bytes, BytesErr] {
+    pub fn gen_bytes(mut self, max_len: i64) -> Result[Bytes, BytesErr] {
         return self.gen_sequence(max_len, 0, 255)
     }
 
     // Generate 0..max_len printable ASCII characters.
-    pub fn gen_ascii(self, max_len: i64) -> Result[String, BytesErr] {
+    pub fn gen_ascii(mut self, max_len: i64) -> Result[String, BytesErr] {
         let bytes = try self.gen_sequence(max_len, 32, 126)
         defer bytes.destroy()
         return bytes.to_str()
     }
 
-    pub fn gen_pick[T](self, items: Vec[T]) -> Option[T] {
-        if items.is_empty() { return None }
+    pub fn gen_pick[T](mut self, items: []T) -> Option[T] {
+        if items.len() == 0 { return None }
         let index = self.choose(builtin.bitcast[u64](items.len() - 1))
-        return items.get(builtin.bitcast[i64](index))
+        return Some(items[builtin.bitcast[i64](index)])
     }
 }
 
@@ -178,7 +178,7 @@ impl PropReplay {
         }
         let seed = try parse_choice_number(seed_text)
         let log = DecisionLog.new()
-        if !parse_choices(records, log) {
+        if !parse_choices(records.as_slice(), log) {
             log.destroy()
             return Err(PropError.InvalidReplay)
         }
@@ -202,10 +202,10 @@ fn parse_choice_number(text: String) -> Result[u64, PropError] {
     return Ok(value)
 }
 
-fn parse_choices(records: Vec[String], log: DecisionLog) -> bool {
+fn parse_choices(records: []String, log: DecisionLog) -> bool {
     let mut index = 1
     while index < records.len() {
-        let Some(pair) = split_once(records.index_get(index), " ") else { return false }
+        let Some(pair) = split_once(records[index], " ") else { return false }
         let upper = parse_choice_number(pair.0) catch { return false }
         let choice = parse_choice_number(pair.1) catch { return false }
         if choice > upper || !log.push(PAYLOAD_BYTES, upper, choice) { return false }
@@ -225,11 +225,11 @@ fn run_case(
     exact: bool,
     property: Property,
 ) -> Result[PropRun, PropError] {
-    let state = Vec[PropState].with_capacity(1)
+    let mut state = Vec[PropState].with_capacity(1)
     defer state.destroy()
     state.push(PropState { rng: Rng.seeded(seed), invalid_replay: false, overflow: false })
     let output = DecisionLog.new()
-    let passed = property(PropCtx { state: state, input: input, output: output })
+    let passed = property(PropCtx { state: state.as_mut_slice(), input: input, output: output })
     let final_state = state.index_get(0)
     if final_state.overflow {
         output.destroy()
