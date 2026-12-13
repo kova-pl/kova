@@ -87,30 +87,35 @@ def replace(source, edits):
 def in_type_context(tokens, idx, match):
     """Recognize syntactic type introducers and nested type argument lists."""
     j = idx - 1
+    while j >= 0:
+        if j and tokens[j].text in ('const', 'mut') and tokens[j-1].text == '*':
+            j -= 2
+        elif tokens[j].text == 'mut' and j and tokens[j-1].text == ']':
+            j -= 1
+        elif tokens[j].text == ']' and match[j] == j - 1:
+            j -= 2
+        else:
+            break
     if j < 0:
         return False
     prev = tokens[j].text
     if prev in ('->', 'as'):
         return True
     if prev == ':':
-        # Colons also introduce struct literal values. Recognize declarations
-        # and function parameters, rather than assuming every colon is a type.
-        stack = []
-        for k in range(j):
-            if tokens[k].text in ('[', '(', '{'):
-                stack.append(k)
-            elif tokens[k].text in (']', ')', '}') and stack:
-                stack.pop()
-        boundary = stack[-1] if stack else -1
-        segment = tokens[boundary + 1:j]
-        if any(t.text in ('let', 'const', 'static') for t in segment):
+        # Only the immediate declaration head may introduce this annotation.
+        k = j - 2
+        if k >= 0 and tokens[k].text == 'mut':
+            k -= 1
+        if k >= 0 and tokens[k].text in ('let', 'const', 'static'):
             return True
-        if stack and tokens[stack[-1]].text == '(':
-            opening = stack[-1]
-            return any(t.text == 'fn' for t in tokens[max(0, opening-5):opening])
-        for opening in reversed(stack):
-            if tokens[opening].text == '{':
-                return any(t.text in ('struct', 'enum') for t in tokens[max(0, opening-5):opening])
+        k = j - 1
+        while k >= 0:
+            if tokens[k].text in (']', ')', '}'):
+                k = match[k]
+            elif tokens[k].text in ('(', '{', '['):
+                keyword = {'(': ('fn',), '{': ('struct', 'enum'), '[': ()}[tokens[k].text]
+                return any(t.text in keyword for t in tokens[max(0, k-5):k])
+            k -= 1
         return False
     if prev == '=':
         k = j - 1
@@ -135,6 +140,8 @@ def in_type_context(tokens, idx, match):
                 return name[:1].isupper() or in_type_context(tokens, opening - 1, match)
             return in_type_context(tokens, opening, match)
         if tokens[opening].text == '(' and opening > 0:
+            if prev in ('(', ',') and in_type_context(tokens, opening, match):
+                return True
             # Enum variant tuple payloads are type-only.
             for b in reversed(stack[:-1]):
                 if tokens[b].text == '{':
@@ -149,7 +156,7 @@ def arrays(source):
         match = pairs(ts)
         edit = None
         for i in reversed(range(len(ts))):
-            if ts[i].text != '[' or not in_type_context(ts, i, match):
+            if ts[i].text != '[':
                 continue
             end = match[i]
             j = i + 1
@@ -162,7 +169,7 @@ def arrays(source):
                     break
                 else:
                     j += 1
-            if semi is None or semi == i + 1 or semi + 1 == end:
+            if semi is None or semi == i + 1 or semi + 1 == end or not in_type_context(ts, i, match):
                 continue
             # Preserve the original trivia attached to each side of the semicolon.
             elem = source[ts[i].end:ts[semi].start]

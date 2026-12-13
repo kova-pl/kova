@@ -32,6 +32,19 @@ fn f(arg: [u8; 4]) -> [u8; 8] {
         for expected in ('type Grid = [2][4]u8', 'field: [8]Option[i64]', 'Vec[[4]u8]', 'Data([4]u8)', 'arg: [4]u8', '-> [8]u8', 'as [4]u8', '[0; 64]', 'other: [value; 4]', '[0u8; 16]'):
             self.assertIn(expected, result)
 
+    def test_array_declaration_segments(self):
+        src = ('let item = Thing { a: if let Some(x) = y { x } else { 0 }, b: [0; 4], '
+               'c: { let z = 2; z }, d: ([value; 4], 1) }')
+        self.assertEqual(migrate(src)[0], src)
+
+    def test_array_type_constructors(self):
+        for wrapper in ('*const {}', '*mut {}', '[]{}', '[]mut {}', '({}, i64)',
+                        '(i64, {})', '(*const []mut {}, i64)'):
+            src = 'let mut x: ' + wrapper.format('[u8; 4]') + ' = init()'
+            expected = src.replace('[u8; 4]', '[4]u8')
+            self.assertEqual(migrate(src)[0], expected)
+            self.assertEqual(migrate(expected)[0], expected)
+
     def test_try_expressions(self):
         src = '''let a = try foo(a, b);
 let b = try self.read(buf);
