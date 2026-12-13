@@ -29,7 +29,7 @@ import fmt_layout
 import std.collections.{Vec, HashMap}
 import std.bytes.{Bytes}
 import std.mem.{ArenaMgr}
-import std.json.{JsonCursor}
+import std.json.{JsonCursor, JsonDecodeErr}
 import std.text.{byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
 fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
@@ -262,6 +262,33 @@ struct LspSymbol {
     end_col: i64,
 }
 
+// Read each symbol once. Rebuilding a JSON tree for each field retains
+// every intermediate allocation until the semantic query arena is released.
+fn lsp_read_symbol(cursor: JsonCursor) -> Result[LspSymbol, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut symbol = LspSymbol {
+        file: "", offset: 0, length: 0, name: "", kind: "", owner: "",
+        signature: "", ty: "", doc: "", public: false, end_line: 0, end_col: 0,
+    }
+    while true {
+        let Some(key) = (try cursor.next_object_field()) else { break }
+        if key == "file" { symbol.file = try cursor.read_string() }
+        else if key == "offset" { symbol.offset = try cursor.read_i64() }
+        else if key == "length" { symbol.length = try cursor.read_i64() }
+        else if key == "name" { symbol.name = try cursor.read_string() }
+        else if key == "kind" { symbol.kind = try cursor.read_string() }
+        else if key == "owner" { symbol.owner = try cursor.read_string() }
+        else if key == "signature" { symbol.signature = try cursor.read_string() }
+        else if key == "type" { symbol.ty = try cursor.read_string() }
+        else if key == "doc" { symbol.doc = try cursor.read_string() }
+        else if key == "is_pub" { symbol.public = try cursor.read_bool() }
+        else if key == "end_line" { symbol.end_line = try cursor.read_i64() }
+        else if key == "end_col" { symbol.end_col = try cursor.read_i64() }
+        else { try cursor.skip_value() }
+    }
+    return Ok(symbol)
+}
+
 struct LspReference {
     file: String,
     offset: i64,
@@ -316,15 +343,8 @@ fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], p
     let items = JsonCursor.create(snapshot_symbols(st, anchors, svec_new(), false))
     if items.expect_array_start().is_ok() {
         while items.next_array_elem() catch { false } {
-            let item = items.read_raw_value() catch { break }
-            symbols.push(LspSymbol {
-                file: lsp_item_text(item, "file"), offset: lsp_item_int(item, "offset"),
-                length: lsp_item_int(item, "length"), name: lsp_item_text(item, "name"),
-                kind: lsp_item_text(item, "kind"), owner: lsp_item_text(item, "owner"),
-                signature: lsp_item_text(item, "signature"), ty: lsp_item_text(item, "type"),
-                doc: lsp_item_text(item, "doc"), public: lsp_raw(item, "is_pub") == "true",
-                end_line: lsp_item_int(item, "end_line"), end_col: lsp_item_int(item, "end_col")
-            })
+            let symbol = lsp_read_symbol(items) catch { break }
+            symbols.push(symbol)
         }
     }
 
