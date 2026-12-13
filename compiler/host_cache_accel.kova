@@ -8,7 +8,7 @@ import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
 import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{blake3_hex_bytes_buf, sha256_hex_bytes_buf}
+import std.crypto.{blake3_hex_bytes_buf, sha256_hex_bytes}
 import std.encoding.{hex_encode_bytes}
 import std.fmt.{Buf}
 
@@ -23,7 +23,7 @@ pub fn hca_enabled(setting: String) -> bool { return setting != "0" }
 
 @cfg(target_os: "windows")
 extern "C" fn BCryptHash(algorithm: i64, secret: i64, secret_size: u32,
-    input: *mut u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
+    input: *const u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
 
 @cfg(target_os: "macos")
 extern "C" fn CC_SHA256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
@@ -32,42 +32,38 @@ extern "C" fn CC_SHA256(data: *const u8, length: u32, output: *mut u8) -> *mut u
 extern "C" fn keel_host_sha256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
 
 @cfg(target_os: "windows")
-fn hca_hash_into(data: *mut u8, size: u32, output: *mut u8) -> bool {
+fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
     // BCRYPT_SHA256_ALG_HANDLE is a predefined Windows algorithm handle.
     return unsafe { BCryptHash(0x41, 0, 0, data, size, output, 32) } == 0
 }
 
 @cfg(target_os: "macos")
-fn hca_hash_into(data: *mut u8, size: u32, output: *mut u8) -> bool {
-    return unsafe { builtin.addr(CC_SHA256(builtin.ptr_cast[*const u8](data), size, output)) } != 0
+fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
+    return unsafe { builtin.addr(CC_SHA256(data, size, output)) } != 0
 }
 
 @cfg(target_os: "linux")
-fn hca_hash_into(data: *mut u8, size: u32, output: *mut u8) -> bool {
-    return unsafe { builtin.addr(keel_host_sha256(builtin.ptr_cast[*const u8](data), size, output)) } != 0
+fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
+    return unsafe { builtin.addr(keel_host_sha256(data, size, output)) } != 0
 }
 
-fn hca_native_sha256(bytes: Bytes) -> Option[String] {
-    if bytes.len() > 4294967295 { return None }
+fn hca_native_sha256(input: []u8) -> Option[String] {
+    if input.len() > 4294967295 { return None }
     let mut digest = Bytes.try_with_capacity(32) catch { return None }
     defer digest.destroy()
-    if !hca_hash_into(bytes.as_mut_ptr(), builtin.lossy_to[u32](bytes.len()), digest.as_mut_ptr()) { return None }
+    let data = unsafe { input.as_ptr() }
+    if !hca_hash_into(data, builtin.lossy_to[u32](input.len()), digest.as_mut_ptr()) { return None }
     digest.set_len(32)
-    return Some(hex_encode_bytes(ByteString.from_bytes(digest)))
+    let snapshot = ByteString.from_slice(digest.as_slice())
+    // Detach the returned text from the digest buffer's borrow.
+    return Some(hex_encode_bytes(snapshot) + "")
 }
 
-@cfg(target_os: "windows")
-fn hca_sha256(bytes: Bytes) -> String {
-    return hca_native_sha256(bytes) ?? { sha256_hex_bytes_buf(bytes) }
+fn hca_sha256_slice(input: []u8) -> String {
+    return hca_native_sha256(input) ?? { sha256_hex_bytes(ByteString.from_slice(input)) + "" }
 }
 
-@cfg(target_os: "macos")
-fn hca_sha256(bytes: Bytes) -> String {
-    return hca_native_sha256(bytes) ?? { sha256_hex_bytes_buf(bytes) }
-}
-
-@cfg(target_os: "linux")
-fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
+fn hca_sha256(bytes: Bytes) -> String { return hca_sha256_slice(bytes.as_slice()) }
 
 struct HcaInputSnapshot {
     enabled: bool,
