@@ -703,6 +703,14 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     const int64_t head_size = (int64_t)strlen(head);
     keel_http_wire_timeouts(wire, 30 * second, 30 * second);
     require(keel_tcp_send_str(peers.client, head) == head_size, "write streaming header");
+    /* Queue a second of rate credit before starting the 200 ms grace clock.
+     * The reader consumes it in separate 1 KiB reads before the paced tail.
+     * Losing consumed credit must still time out during that 600 ms tail. */
+    const char burst[4096] = {0};
+    if (fast) {
+        require(keel_tcp_send_bytes(peers.client, burst, sizeof(burst)) == (int64_t)sizeof(burst),
+                "queue initial streaming credit");
+    }
     int64_t available = keel_http_wire_scan_begin(wire, 1, max_frame);
     require(available > 0, "begin streaming exchange");
     while (available < head_size) {
@@ -728,7 +736,7 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     }
     const uint64_t elapsed = keel_monotonic_now_ns() - start;
     if (fast && !exchange_timeout) {
-        require(count == 0 && total == trickle.size * trickle.rounds,
+        require(count == 0 && total == (int64_t)sizeof(burst) + trickle.size * trickle.rounds,
                 "consumed bytes retain their rate credit across reads");
     } else {
         require(count == KEEL_HTTP_TIMED_OUT && keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT,
