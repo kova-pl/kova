@@ -24,6 +24,13 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     assert "@experimental" not in mem
     assert "@experimental" not in (staged / "std/crypto/crypto.kova").read_text()
     assert "import core.atomic." not in mem
+    assert "impl[Root] MutIsland[Root] {" in mem
+    assert "Drop for" not in mem
+    owners = (staged / "std/bytes/bytes.kova").read_text()
+    assert "impl Bytes {\n    pub fn destroy(move self)" in owners
+    assert "defer lines.destroy()" in (staged / "compiler/driver_doc_render.kova").read_text()
+    assert "__format_buffer.drop()" in (staged / "compiler/hir_derive.kova").read_text()
+    assert "scratch.evacuate(bmeta_shared_body_digest_impl" not in (staged / "compiler/bmeta_emit.kova").read_text()
     core_atomic = (staged / "core/atomic.kova").read_text(encoding="utf-8")
     assert "package core.atomic" in core_atomic
     for layout in ("runtime", "rt"):

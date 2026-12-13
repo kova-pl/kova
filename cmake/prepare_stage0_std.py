@@ -23,6 +23,19 @@ def strip_visibility_annotations(text):
     return re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text)
 
 
+def lower_drop_calls(text):
+    # Preserve source fragments the compiler emits for the next stage.
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\.drop\(\)',
+                  lambda match: ".destroy()" if match[0] == ".drop()" else match[0], text)
+
+
+def seed_std_source(text):
+    # Keep generic parameters and bounds on the seed's inherent impl.
+    text = re.sub(r"(?m)^(impl(?:\[[^\n]*?\])?) Drop for ", r"\1 ", text)
+    text = re.sub(r"(?m)^([ \t]*)(?:pub )?fn drop\(move self\)", r"\1pub fn destroy(move self)", text)
+    return lower_drop_calls(strip_visibility_annotations(text))
+
+
 def stage_std_source(source, destination):
     if source.suffix != ".kova":
         shutil.copy2(source, destination)
@@ -36,7 +49,7 @@ def stage_std_source(source, destination):
             "            return Ok(unsafe { *ptr.from_addr[*const String](address) })",
             "            return Ok(snapshot.text)",
         )
-    destination.write_text(strip_visibility_annotations(text), encoding="utf-8")
+    destination.write_text(seed_std_source(text), encoding="utf-8")
 
 
 def main():
@@ -68,7 +81,7 @@ def main():
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
             stage_std_source(path, destination)
-    (args.destination / "std" / mem).write_text(strip_visibility_annotations(compatible), encoding="utf-8")
+    (args.destination / "std" / mem).write_text(seed_std_source(compatible), encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
@@ -83,6 +96,10 @@ def main():
     link_source(staged_rt, args.destination / "rt")
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
+    for path in compiler.rglob("*.kova"):
+        source = path.read_text(encoding="utf-8")
+        if ".drop()" in source:
+            path.write_text(lower_drop_calls(source), encoding="utf-8")
     # Stage-0 has single-callback effect contracts and predates I/O effect
     # checking. Stage-1 checks the complete contracts in the original sources.
     for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):
