@@ -19,6 +19,8 @@
 #include "kova_pal_io.h"
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #endif
 #if defined(__linux__)
@@ -592,6 +594,38 @@ int64_t keel_io_offload_create(int64_t workers, int64_t capacity) {
 
 void keel_io_offload_destroy(int64_t pool) { keel_offload_pool_destroy((keel_offload_pool_t*)(intptr_t)pool); }
 
+#if !defined(_WIN32)
+static ssize_t stdio_write(int fd, const void* data, size_t size) {
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    int error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    if (error) { errno = error; return -1; }
+
+    ssize_t count = -1;
+    if (sigpending(&pending) == 0) {
+        bool already_pending = sigismember(&pending, SIGPIPE) == 1;
+        count = write(fd, data, size);
+        // Consume only a new SIGPIPE. Ignored signals may never become pending.
+        if (count < 0 && errno == EPIPE && !already_pending) {
+#if defined(__APPLE__)
+            int signo;
+            if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1)
+                while (sigwait(&blocked, &signo) == EINTR) {}
+#else
+            const struct timespec now = {0};
+            while (sigtimedwait(&blocked, NULL, &now) < 0 && errno == EINTR) {}
+#endif
+            errno = EPIPE;
+        }
+    }
+    int saved = errno;
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = saved;
+    return count;
+}
+#endif
+
 int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length) {
     if (stream < 0 || stream > 2 || length < 0) return -1;
     if (!length) return 0;
@@ -611,7 +645,7 @@ int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length) {
     ssize_t count;
     do {
         count = stream == 0 ? read(stream, (void*)address, size)
-                            : write(stream, (const void*)address, size);
+                            : stdio_write(stream, (const void*)address, size);
     } while (count < 0 && errno == EINTR);
     return count;
 #endif

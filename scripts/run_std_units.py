@@ -38,10 +38,25 @@ def run_suite(source):
     return True
 
 
+def check_closed_pipe(compiler):
+    source = SUITES.parent / "fixtures/stdio/closed_pipe.kova"
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "closed_pipe"
+        subprocess.run([compiler, "build", source, "-o", binary], check=True, timeout=300)
+        # Close the only reader before spawn. Popen restores SIGPIPE to default.
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            subprocess.run([binary], stdout=pipe, stderr=pipe, check=True, timeout=10)
+    print("stdio/closed_pipe 1/1 passed", flush=True)
+
+
 if __name__ == "__main__":
     sources = sorted(SUITES.rglob("*.kova"))
     if not sources:
         sys.exit("No std_units suites found")
     with ThreadPoolExecutor(max_workers=3) as workers:
         results = list(workers.map(run_suite, sources))
+    if os.name == "posix":
+        check_closed_pipe(sys.argv[1])
     sys.exit(0 if all(results) else 1)
