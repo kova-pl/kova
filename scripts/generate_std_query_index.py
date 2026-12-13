@@ -59,7 +59,7 @@ EXAMPLES = {
     "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
     "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
     "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
-    "std.regex.Regex": 'let re = Regex.compile("a+") catch { return }',
+    "std.regex.Regex": 'let re = Regex.compile("a+") catch { return }; defer re.destroy()',
     "std.json.JsonBuilder": 'let mut json = JsonBuilder.new(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',

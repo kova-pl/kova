@@ -392,7 +392,8 @@ class KovaQueryTests(unittest.TestCase):
             single = self.query_json(answer["query"])
             self.assertEqual(single, {**{k: batch[k] for k in batch if k != "queries"}, **answer})
         self.assertEqual(self.query_json("--batch", "Vec")["queries"], batch["queries"][:1])
-        for key in ("x.toml", "x.yaml", "x.config"):
+        packages = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())["packages"]
+        for key in sorted(name for name in packages if name.startswith("x.")):
             results = self.query_json("--module", key)["results"]
             self.assertTrue(results)
             self.assertTrue(all(row["scope"] == "x" and row["stability"] == "x" and row["file"].startswith("x/") for row in results))
