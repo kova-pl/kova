@@ -6,6 +6,12 @@
 
 extern int64_t keel_rt_audit_alloc_total(void);
 static int64_t direct;
+static int64_t releases;
+
+void measured_free(void *ptr) {
+    if (ptr) ++releases;
+    free(ptr);
+}
 
 void *measured_malloc(size_t size) {
     ++direct;
@@ -29,6 +35,10 @@ int64_t measured_total(void) {
 extern void keel_fn_main(void);
 int main(void) {
     keel_fn_main();
+#ifdef CHECK_BLOCK_FREES
+    // Five nonempty slabs, each with one payload and one control header.
+    return direct == 10 && releases == direct ? 0 : 1;
+#endif
     // The reservation and spill phases must exercise the redirected calls.
     return direct > 0 ? 0 : 1;
 }
