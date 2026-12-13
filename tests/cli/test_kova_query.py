@@ -733,14 +733,22 @@ class KovaQueryTests(unittest.TestCase):
                     KEEL_INSTALLED_ROOT=str(ROOT))
 
     def test_published_examples_pass_native_doc_runner(self):
-        with tempfile.TemporaryDirectory() as temp:
-            examples = Path(temp) / EXAMPLES_NAME
-            shutil.copyfile(find_file(EXAMPLES_NAME), examples)
-            summaries = self.run_logged([str(BIN), "test", "--doc", str(examples), "--compiler", str(BIN)],
-                                        temp, self.compiler_env(), 240, b"doc-test result:")
-        self.assertEqual(len(summaries), 1, summaries)
-        summary, = summaries
-        self.assertRegex(summary, r"doc-test result: ok\. [1-9]\d+ passed; 0 failed; 0 ignored")
+        # The native runner checks each module in a separate compiler process.
+        # Distribute complete fences across workers without merging their imports.
+        blocks = find_file(EXAMPLES_NAME).read_text(encoding="utf-8").split("\n///\n")
+        self.assertTrue(all(block.startswith("/// ```kova,no_run\n") for block in blocks))
+        workers = min(8, len(blocks))
+
+        def check_group(group):
+            with tempfile.TemporaryDirectory() as temp:
+                examples = Path(temp) / EXAMPLES_NAME
+                examples.write_text("\n///\n".join(group).rstrip() + "\n", encoding="utf-8")
+                summaries = self.run_logged([str(BIN), "test", "--doc", str(examples), "--compiler", str(BIN)],
+                                            temp, self.compiler_env(), 240, b"doc-test result:")
+                self.assertEqual(summaries, [f"doc-test result: ok. {len(group)} passed; 0 failed; 0 ignored"])
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(check_group, (blocks[i::workers] for i in range(workers))))
 
 
 if __name__ == "__main__":
