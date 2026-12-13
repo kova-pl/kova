@@ -32,7 +32,7 @@ import host_driver_tools
 import host_platform_services
 import std.bytes.{Bytes}
 import std.collections.{Vec, HashSet, HashMap}
-import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
+import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex, sha256_hex_bytes_buf}
 import std.sys.workspace.{ManifestEntry}
 import std.json.{JsonBuilder}
 import std.text.{starts_with, ends_with, contains, replace_all, split_vec, find_byte_offset, to_lower}
@@ -378,14 +378,17 @@ fn hac_link_dependency_digest_for_stamp(fs: BuildCacheFs, path: String, stamp: I
     material.append(os)
     material.append("\n")
     hca_std_stamp(material, path, stamp)
-    let slot = hfc_blob("link-dep-digests", host_frontend_digest(material.finish()), ".ref")
+    let key = host_frontend_digest(material.finish())
+    let slot = hfc_blob("link-dep-digests", key, ".ref")
     let saved = fs.read_to_string(slot, 80) catch { "" }
-    if hac_link_dep_digest_valid(saved, os) { return Ok(saved) }
+    let check = fs.read_to_string(slot + ".check", 64) catch { "" }
+    if hac_link_dep_digest_valid(saved, os) && check == sha256_hex(key + saved) { return Ok(saved) }
     let digest = try hac_link_dependency_digest(path, stamp.size, os)
     if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("link dependency changed while fingerprinting")
     }
     fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
+    fs.write_atomic(slot + ".check", sha256_hex(key + digest)) catch { return Ok(digest) }
     fs.write_atomic(slot, digest) catch { return Ok(digest) }
     return Ok(digest)
 }
