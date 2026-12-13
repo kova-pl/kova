@@ -44,8 +44,23 @@ let h = try_with_capacity(2);
 let i = obj.try_with_capacity(2);
 '''
         result, _ = migrate(src)
-        for expected in ('foo(a, b)?', 'self.read(buf)?', 'unsafe { f() }?', '(a + b)?', '(-f())?', 'f()??', '(x as Foo)?', 'try_with_capacity(2)', 'obj.try_with_capacity(2)'):
+        for expected in ('foo(a, b)?', 'self.read(buf)?', 'unsafe { f() }?', 'a? + b', '(-f())?', '(f()?)?', '(x as Foo)?', 'try_with_capacity(2)', 'obj.try_with_capacity(2)'):
             self.assertIn(expected, result)
+
+    def test_try_unary_boundaries(self):
+        for before, after in (
+            ('if try manifest_take(r, close) { return Ok(id) }', 'if manifest_take(r, close)? { return Ok(id) }'),
+            ('while try lkp_take_form(c, "ctx") { body }', 'while lkp_take_form(c, "ctx")? { body }'),
+            ('match try f() { x => x }', 'match f()? { x => x }'),
+            ('if try fetch_package_digest(cached, true) != hash { fail() }',
+             'if fetch_package_digest(cached, true)? != hash { fail() }'),
+            ('try (a + b).read()[i].x == hash', '(a + b).read()[i].x? == hash'),
+            ('try f()?', '(f()?)?'),
+            ('try try f(try g())', '(f(g()?)?)?'),
+        ):
+            with self.subTest(before=before):
+                self.assertEqual(migrate(before)[0], after)
+                self.assertEqual(migrate(after)[0], after)
 
     def test_literals_and_comments_are_opaque(self):
         src = '''// try foo(); Vec.create(); [u8; 4]

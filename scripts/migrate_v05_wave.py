@@ -176,23 +176,35 @@ def arrays(source):
         source = replace(source, [edit])
 
 
-def expression_end(ts, match, start, source):
-    """Find a prefix-try operand at the surrounding expression boundary."""
+def expression_end(ts, match, start):
+    """Consume one unary operand and its postfix chain, never the next body."""
     j = start
-    complex_expr = False
+    while j < len(ts) and ts[j].text in ('!', '-', '~', '*', '&', 'move', 'new'):
+        j += 1
+    wrap = j != start
+    if j >= len(ts) or ts[j].text in ('try', 'if', 'match', 'while'):
+        return start, False
+    if ts[j].text == 'unsafe' and j + 1 < len(ts) and ts[j+1].text == '{':
+        j = match[j+1] + 1
+    elif ts[j].text in ('(', '[', '{'):
+        j = match[j] + 1
+    elif ts[j].kind != 'symbol':
+        j += 1
+    else:
+        return start, False
     while j < len(ts):
         t = ts[j].text
-        if j > start and '\n' in source[ts[j-1].end:ts[j].start]:
-            break
-        if t in (';', ',', ')', ']', '}', '=>', 'catch'):
-            break
-        if t in ('(', '[', '{'):
+        if t in ('(', '['):
             j = match[j] + 1
-            continue
-        if t in ('+', '-', '*', '/', '%', '==', '!=', '<', '>', '<=', '>=', '&&', '||', '&', '|', '^', 'as', '=', '+=', '-='):
-            complex_expr = True
-        j += 1
-    return j, complex_expr
+        elif t in ('.', '?.', '::', 'as') and j + 1 < len(ts):
+            wrap |= t == 'as'
+            j += 2
+        elif t == '?':
+            j += 1
+        else:
+            break
+    # Two adjacent question marks lex as the fallback operator.
+    return j, wrap or ts[j-1].text == '?'
 
 
 def tries(source):
@@ -200,12 +212,12 @@ def tries(source):
     while True:
         ts = lex(source)
         match = pairs(ts)
-        edit = None
+        edits = []
         for i in reversed(range(len(ts))):
             if ts[i].text != 'try' or i + 1 >= len(ts) or (i and ts[i-1].text in ('.', '?.')):
                 continue
-            end, complex_expr = expression_end(ts, match, i + 1, source)
-            if end == i + 1:
+            end, complex_expr = expression_end(ts, match, i + 1)
+            if end == i + 1 or (edits and ts[end-1].end > edits[-1][0]):
                 continue
             operand = source[ts[i].end:ts[end-1].end]
             # Preserve comments after try while removing whitespace only.
@@ -213,11 +225,10 @@ def tries(source):
             if stripped.startswith(('//', '/*')):
                 continue
             replacement = '(' + stripped + ')?' if complex_expr else stripped + '?'
-            edit = (ts[i].start, ts[end-1].end, replacement)
-            break
-        if not edit:
+            edits.append((ts[i].start, ts[end-1].end, replacement))
+        if not edits:
             return source
-        source = replace(source, [edit])
+        source = replace(source, edits)
 
 
 def constructors_and_bytes(source, enabled, extra):
