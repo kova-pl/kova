@@ -67,7 +67,9 @@ fn main() -> i64 {
 """)
         analysis = self.directory / "analysis.json"
         self.invoke("check", source, f"--emit-analysis={analysis}")
-        functions = json.loads(analysis.read_text())["functions"]
+        document = json.loads(analysis.read_text())
+        self.assertIs(document["has_todo"], False)
+        functions = document["functions"]
         total = next(fn for fn in functions if fn["name"] == "total")
         clauses = {entry["name"]: entry["typed_expr"] for entry in total["annotations"]}
         self.assertEqual(clauses["requires"][:2], ["bin", "&&"])

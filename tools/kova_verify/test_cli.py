@@ -46,6 +46,34 @@ class VerifierCliTests(unittest.TestCase):
             cwd=ROOT, check=True, timeout=180,
         )
 
+    def identity_receipt(self):
+        analysis = self.scratch / "identity.json"
+        receipt = self.scratch / "identity-receipt.json"
+        document = {"schema": "keel.analysis.v1", "has_todo": False, "functions": [{
+            "qualified_name": "fixture_identity", "return_type_ref": "i64",
+            "params": [{"name": "x", "type_ref": "i64"}],
+            "annotations": [{"name": "ensures", "arguments": [{"source": '"result == x"'}]}],
+            "kir_body": [["FN", "fixture_identity", "i64", "x:i64"], ["RET", ["var", "x"]]],
+        }]}
+        analysis.write_text(json.dumps(document))
+        subprocess.run([self.verifier, "verify", f"--analysis-json={analysis}", f"--emit-receipt={receipt}"],
+                       env={**os.environ, "Z3_BIN": self.z3}, check=True, timeout=60)
+        subprocess.run([self.verifier, "verify-receipt", receipt, analysis], check=True, timeout=10)
+        return analysis, receipt
+
+    def test_requires_boolean_todo_evidence(self):
+        analysis, receipt = self.identity_receipt()
+        document = json.loads(analysis.read_text())
+        for value in (None, 0, "false", [], {}, True, "missing"):
+            with self.subTest(value=value):
+                document["has_todo"] = value
+                if value == "missing":
+                    del document["has_todo"]
+                analysis.write_text(json.dumps(document))
+                for args in (["verify", f"--analysis-json={analysis}"], ["verify-receipt", receipt, analysis]):
+                    result = subprocess.run([self.verifier, *args], timeout=10)
+                    self.assertEqual(result.returncode, 1)
+
     def test_kernel_check_is_unsupported(self):
         for args in (["--kernel-check"], ["verify", "--solver-proof", "--kernel-check"],
                      ["verify-receipt", "receipt", "analysis", "--kernel-check"]):
