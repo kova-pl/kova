@@ -410,3 +410,9 @@ fn consume[T](move x: T) { drop(1); drop[i64](2); drop(move x) }
 @no_alloc
 fn unused[T](move x: Ticket) { drop(move x) }
 """, "E0219")
+        self.reject(prefix + alloc + """
+@no_alloc
+fn make() -> Ticket { return Ticket { id: 1 } }
+@no_alloc
+fn unused[T]() { drop(make()) }
+""", "E0219")
