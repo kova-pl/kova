@@ -688,14 +688,19 @@ fn lkpp_signature_base(module: LkpModule) -> i64 {
     return LKP_PIR_TYPE_BASE + module.types.len()
 }
 
-fn lkpp_identity_prefix(module: LkpModule, pools: PirPools) -> Result[void, PirError] {
+fn lkpp_identity_prefix(module: LkpModule, pools: PirPools, mode: PirBuildMode) -> Result[void, PirError] {
     let profile = ["lkp.intrinsic", "lkp.index", "lkp.word", "lkp.string", "lkp.abi",
         "lkp.block-ref", "lkp.binding", "lkp.numeric-word", "lkp.expr-ref"]
-    // The ABI identity has no instruction users and stays out of body hashes.
+    // Keep the ABI slot so type and signature IDs stay stable. Only backend
+    // projection needs its digest. No instruction references this operand.
     for i in 0..profile.len() {
         let start = pools.content.len()
         try lkpp_append_text(pools.content, profile[i])
-        if i == LKP_PIR_ABI { try lkpp_identity_digest(pools.content, try lkpp_abi_graph(module)) }
+        if i == LKP_PIR_ABI {
+            if let PirBuildMode.Publishable = mode {
+                try lkpp_identity_digest(pools.content, try lkpp_abi_graph(module))
+            }
+        }
         let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
     }
     for i in 0..module.types.len() {
@@ -718,7 +723,7 @@ pub fn lkp_pir_check_abi(module: LkpModule, pools: PirReadPools) -> Result[void,
     let expected = try PirModule.create()
     defer expected.destroy()
     let identities = expected.pools()
-    try lkpp_identity_prefix(module, identities)
+    try lkpp_identity_prefix(module, identities, PirBuildMode.Publishable)
     for i in 0..count {
         let want = identities.operands.index_get(i)
         let have = pools.operands.index_get(i)
@@ -753,8 +758,8 @@ pub fn lkp_pir_check_abi(module: LkpModule, pools: PirReadPools) -> Result[void,
     return Ok(void)
 }
 
-fn lkpp_prepare(builder: LkpPirBuilder) -> Result[void, PirError] {
-    try lkpp_identity_prefix(builder.module, builder.pools)
+fn lkpp_prepare(builder: LkpPirBuilder, mode: PirBuildMode) -> Result[void, PirError] {
+    try lkpp_identity_prefix(builder.module, builder.pools, mode)
     let signature_base = lkpp_signature_base(builder.module)
     for i in 0..builder.module.functions.len() {
         let f = builder.module.functions.index_get(i)
@@ -780,7 +785,7 @@ fn lkpp_free_builder(builder: LkpPirBuilder) {
 }
 
 fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] {
-    try lkpp_prepare(builder)
+    try lkpp_prepare(builder, PirBuildMode.Publishable)
     let worklist = hir_monomorphization_worklist(builder.module)
     defer worklist.destroy()
     for f in worklist {
@@ -965,7 +970,7 @@ fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: HashSet[String]
 // Body-derived types must have final IDs before the ABI prefix is written.
 // Discover them in the same window used for lowering, then reopen only
 // suspending bodies after the call graph's effects reach a fixed point.
-fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String) -> Result[void, String] {
+fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode) -> Result[void, String] {
     let declarations = source.declarations()
     if declarations.version != 2 { return Err("PIR requires KIR version 2") }
     try source.visit(None, |_, _, arena| {
@@ -974,7 +979,7 @@ fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String) -> Re
     })
     let builder = lkpp_builder(pir, declarations, input)
     defer lkpp_free_builder(builder)
-    lkpp_prepare(builder) catch { return Err("PIR declaration lowering failed") }
+    lkpp_prepare(builder, mode) catch { return Err("PIR declaration lowering failed") }
     try source.visit(None, |module, fnc, arena| {
         let mut local = builder
         local.module = module
@@ -1050,7 +1055,7 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
                                      additional: Vec[PirEffectContract], reads: Option[Vec[KpirDeclarationRead]],
                                      mode: PirBuildMode) -> Result[(PirModule, PirVerification), String] {
     let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
-    lkpp_lower_source(source, pir, input) catch error {
+    lkpp_lower_source(source, pir, input, mode) catch error {
         pir.destroy()
         return Err(error)
     }

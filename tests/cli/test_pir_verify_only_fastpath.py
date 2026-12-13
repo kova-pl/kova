@@ -71,6 +71,11 @@ fn main() -> i64 {
         let (published, verification) = try lkp_pir_build_source(bodies, "publish.kova", views, contracts, None)
         defer published.destroy()
         match verification { PirVerification.Published => {}, _ => { return Ok(8) }, }
+        // The ABI profile slot retains its name but omits the 32-byte graph digest.
+        let check_abi = verified.read_pools().operands.index_get(4)
+        let publish_abi = published.read_pools().operands.index_get(4)
+        if check_abi.hi != 7 || publish_abi.hi != check_abi.hi + 32 { return Ok(16) }
+        if verified.read_pools().content.len() + 32 != published.read_pools().content.len() { return Ok(17) }
         let encoded = kpir_encode(published) catch { return Ok(9) }
         defer encoded.destroy()
         let decoded = kpir_decode(encoded) catch { return Ok(10) }
