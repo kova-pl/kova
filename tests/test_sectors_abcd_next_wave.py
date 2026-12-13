@@ -3,7 +3,7 @@
   - Sector A (KOV-1228, KOV-1227): bind[T] .sema.json VOM facts, LSP ref & fail-closed mut/move/dyn guards
   - Sector B (KOV-405, KOV-403, KOV-1274, KOV-406): FrozenVersionSlot, Bytes<->SharedBuffer bridge, PageLease & SuspendFrameCancelLedger
   - Sector C (KOV-1194, KOV-1195): MVS borrow LLVM noalias/readonly/nocapture attrs & runtime/*.kova ThinLTO inline hinges
-  - Sector D (KOV-48): Self-expiring `@expect(rule, reason = ...)` & W0112 unfulfilled_expect lint
+  - Sector D (KOV-48): Self-expiring `@expect(rule, reason = ...)` & W0116 unfulfilled_expect lint
 """
 
 from __future__ import annotations
@@ -55,17 +55,18 @@ class TestSectorsAbcdNextWave(unittest.TestCase):
         self.assertIn("@inline(always)", sync_abi)
         self.assertIn("@inline(always)", sched_abi)
 
-    def test_sector_d_kov_48_self_expiring_expect_and_w0112_unfulfilled_lint(self) -> None:
+    def test_sector_d_kov_48_self_expiring_expect_and_w0116_unfulfilled_lint(self) -> None:
         kinds = (ROOT / "compiler/kinds.kova").read_text()
         annotations = (ROOT / "compiler/annotations.kova").read_text()
         ann_eff = (ROOT / "compiler/annotation_effects.kova").read_text()
-        sema_json = (ROOT / "compiler/sema_json.kova").read_text()
+        hir = (ROOT / "compiler/lint/hir_pass.kova").read_text()
+        registry = (ROOT / "compiler/lint/registry.kova").read_text()
 
         self.assertIn("const POLICY_EXPECT: i64 = 4", kinds)
         self.assertIn('"expect"', annotations)
         self.assertIn("fn fulfill_active_expect(", ann_eff)
-        self.assertIn("fn lint_unfulfilled_expects(", sema_json)
-        self.assertIn("W0112", sema_json)
+        self.assertIn("fn lint_unfulfilled_expects(", hir)
+        self.assertIn('code: "W0116", slug: "unfulfilled_expect"', registry)
 
 
 if __name__ == "__main__":
