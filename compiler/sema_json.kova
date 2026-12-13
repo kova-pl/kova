@@ -210,14 +210,21 @@ fn snapshot_module_doc(record: i64) -> String {
     return bmeta_join(comments, "\n")
 }
 
+fn agent_trace_enabled() -> bool {
+    return str_eq(unsafe { keel_env_get(AGENT_TRACE_ENV) }, "1")
+}
+
 fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
-    let output: i64 = svec_new()
-    append_snapshot_diagnostics(st, legacy, output)
+    return snapshot_diagnostics_with_trace(st, legacy, agent_trace_enabled())
+}
+
+fn snapshot_diagnostics_with_trace(st: CompilerState, legacy: bool, include_trace: bool) -> String {
+    let output = svec_new()
+    append_snapshot_diagnostics(st, legacy, output, include_trace)
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn append_snapshot_diagnostics(st: CompilerState, legacy: bool, output: i64) {
-    let include_trace = str_eq(unsafe { keel_env_get(AGENT_TRACE_ENV) }, "1")
+fn append_snapshot_diagnostics(st: CompilerState, legacy: bool, output: i64, include_trace: bool) {
     for i in 0..(ivec_len(st.diagnostic_spans) / 3) {
         let _diag = svec_push(output, snapshot_diagnostic_json(snapshot_diagnostic(st, i, include_trace), legacy))
     }
@@ -242,12 +249,19 @@ fn snapshot_diagnostic(st: CompilerState, index: i64, include_trace: bool) -> Sn
     let line = ivec_get(st.diagnostic_spans, span)
     let col = ivec_get(st.diagnostic_spans, span + 1)
     let record = snapshot_record(st, file)
+    let code = svec_get(st.diagnostic_strings, text + 1)
+    let trace = st.diagnostic_traces.get(span)
+    let mut message = svec_get(st.diagnostic_strings, text + 2)
+    // Plain JSON historically included HIR context inline. E0975 already carries its chain.
+    if !include_trace && code != "E0975" {
+        if let Some(note) = trace { message = message + " (" + note + ")" }
+    }
     return SnapshotDiagnostic {
-        file: file, code: svec_get(st.diagnostic_strings, text + 1),
-        message: svec_get(st.diagnostic_strings, text + 2), severity: svec_get(st.diagnostic_strings, text + 3),
+        file: file, code: code,
+        message: message, severity: svec_get(st.diagnostic_strings, text + 3),
         line: line, col: col, length: ivec_get(st.diagnostic_spans, span + 2),
         offset: ivec_get(ivec_get(record, 2), line - 1) + col - 1,
-        trace: if include_trace { st.diagnostic_traces.get(span) } else { None },
+        trace: if include_trace { trace } else { None },
     }
 }
 
@@ -278,7 +292,7 @@ fn check_diagnostic_snapshot(st: CompilerState, path: String, verify: bool) -> C
     let before_verification = ivec_len(st.diagnostic_spans) / 3
     hir_modal_check_trap_decisions(st)
     lint_unfulfilled_expects(st)
-    let include_trace = str_eq(unsafe { keel_env_get(AGENT_TRACE_ENV) }, "1")
+    let include_trace = agent_trace_enabled()
     let diagnostics = Vec[SnapshotDiagnostic].new()
     for i in 0..(ivec_len(st.diagnostic_spans) / 3) {
         diagnostics.push(snapshot_diagnostic(st, i, include_trace))
@@ -929,14 +943,15 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
     }
 }
 
-fn semantic_check_snapshot(st: CompilerState, include_lints: bool) -> String {
+fn semantic_check_snapshot(st: CompilerState, include_lints: bool, human: bool) -> String {
     hir_modal_check_trap_decisions(st)
     let lints = if include_lints { snapshot_lints(st) } else { "[]" }
     lint_unfulfilled_expects(st)
     return "{\"schema_version\":" + i64_text(read_state_cell(st.snapshot_schema)) +
         ",\"check_only\":true,\"files\":" + snapshot_files_json(st, false) +
         ",\"symbols\":[],\"obs_anchors\":[],\"sensitive_types\":[],\"evacuate_sites\":[],\"bind_projections\":[" + bmeta_join(st.bind_sites, ",") + "],\"references\":[]" +
-        ",\"diagnostics\":" + snapshot_diagnostics(st, false) +
+        ",\"diagnostics\":" + snapshot_diagnostics_with_trace(st, false,
+            human || agent_trace_enabled()) +
         ",\"lints\":" + lints + "}"
 }
 

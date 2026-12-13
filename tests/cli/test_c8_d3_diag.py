@@ -29,11 +29,11 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
 """)
     cases = [
         ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.kova",
-         ("Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
+         ("Store or return", "Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
         ("E0712", tail, ("Span", "ValidatedFrame")),
         ("E0712", parameter, ("Span", "ValidatedFrame")),
         ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.kova",
-         ("borrow", "view", "mutating", "evacuating")),
+         ("struct or enum", "Vec", "Bytes", "String", "[T; N]", "borrow", "view", "mutating", "evacuating")),
         ("E0920", CONFORMANCE / "v05_neg_view_struct_retired_e0936.kova",
          ("immutable value binding",)),
     ]
