@@ -174,21 +174,21 @@ impl HttpRouter {
     // Copy the route table. Its strings and captures must outlive the router.
     // Equally specific routes are tried in registration order.
     pub fn from_routes(routes: []HttpRoute) -> HttpRouter {
-        let owned = Deque[HttpRoute].with_capacity(routes.len())
+        let mut owned = Deque[HttpRoute].with_capacity(routes.len())
         for route in routes { owned.push_back(route) }
-        return HttpRouter { routes: owned }
+        return HttpRouter { routes: move owned }
     }
 
     pub fn create(routes: []HttpRoute) -> HttpRouter { return HttpRouter.from_routes(routes) }
 
     pub fn new() -> HttpRouter {
-        return HttpRouter { routes: Deque[HttpRoute].create() }
+        return HttpRouter { routes: Deque[HttpRoute].new() }
     }
 
     // Routes registered this way use their one-based position as their ID.
     pub fn route(mut self, method: String, pattern: String, handler: HttpHandler) -> void {
-        let routes = self.routes
-        routes.push_back(HttpRoute { method: method, pattern: pattern, id: routes.len() + 1, handler: Some(handler) })
+        let id = self.routes.len() + 1
+        self.routes.push_back(HttpRoute { method: method, pattern: pattern, id: id, handler: Some(handler) })
     }
 
     pub fn get(mut self, pattern: String, handler: HttpHandler) -> void {
@@ -218,23 +218,27 @@ impl HttpRouter {
         }
         let mut handler: Option[HttpHandler] = None
         let mut best = -1
-        for route in self.routes {
+        let mut index = 0
+        while index < self.routes.len() {
+            let route = self.routes.iter_get(index)
             let score = http_route_score(route.pattern, path)
-            if score < 0 { continue }
-            if matched.status == 404 { matched.status = 405 }
-            let bit = http_method_bit(route.method)
-            if bit != 0 {
-                matched.methods = matched.methods | bit
-            } else {
-                matched.extra_allow = http_allow_add(matched.extra_allow, route.method)
+            if score >= 0 {
+                if matched.status == 404 { matched.status = 405 }
+                let bit = http_method_bit(route.method)
+                if bit != 0 {
+                    matched.methods = matched.methods | bit
+                } else {
+                    matched.extra_allow = http_allow_add(matched.extra_allow, route.method)
+                }
+                if route.method == method && score > best {
+                    best = score
+                    matched.status = 200
+                    matched.route_id = route.id
+                    matched.params = RouteParams { pattern: route.pattern, path: path }
+                    handler = route.handler
+                }
             }
-            if route.method == method && score > best {
-                best = score
-                matched.status = 200
-                matched.route_id = route.id
-                matched.params = RouteParams { pattern: route.pattern, path: path }
-                handler = route.handler
-            }
+            index += 1
         }
         return RouteSelection { matched: matched, handler: handler }
     }
@@ -261,7 +265,7 @@ impl HttpRouter {
         return RoutedResponse { response: move response, allow: "" }
     }
 
-    fn dispatch_with_fallback(self, move request: HttpRequest, chain: MiddlewareChain, fallback: RouteInvoker) -> RoutedResponse {
+    fn dispatch_with_fallback(self, move request: HttpRequest, mut chain: MiddlewareChain, fallback: RouteInvoker) -> RoutedResponse {
         let selection = self.select(request.method, request.path)
         let invoker = match selection.handler {
             Some(handler) => RouteInvoker.Closure(handler),
@@ -270,16 +274,16 @@ impl HttpRouter {
         return chain.run_invoke(move request, selection.matched, invoker)
     }
 
-    pub fn handle_with_middleware(self, move request: HttpRequest, chain: MiddlewareChain) -> RoutedResponse {
-        return self.dispatch_with_fallback(move request, chain, RouteInvoker.None)
+    pub fn handle_with_middleware(self, move request: HttpRequest, mut chain: MiddlewareChain) -> RoutedResponse {
+        return self.dispatch_with_fallback(move request, mut chain, RouteInvoker.None)
     }
 
-    pub fn dispatch(self, move request: HttpRequest, chain: MiddlewareChain, handler: HttpRouteHandler) -> RoutedResponse {
-        return self.dispatch_with_fallback(move request, chain, RouteInvoker.Handler(handler))
+    pub fn dispatch(self, move request: HttpRequest, mut chain: MiddlewareChain, handler: HttpRouteHandler) -> RoutedResponse {
+        return self.dispatch_with_fallback(move request, mut chain, RouteInvoker.Handler(handler))
     }
 
-    pub fn destroy(self) -> void {
-        self.routes.destroy()
+    pub fn destroy(move self) -> void {
+        (move self.routes).destroy()
     }
 }
 
@@ -334,15 +338,15 @@ impl MiddlewareChain {
     // After hooks unwind in reverse order, including after early replies.
     pub fn create(hooks: []HttpMiddleware, recover: HttpRecover) -> MiddlewareChain {
         if hooks.len() == 0 { return MiddlewareChain { hooks: None, recover: recover } }
-        let owned = Deque[HttpMiddleware].create()
+        let mut owned = Deque[HttpMiddleware].new()
         for hook in hooks {
             owned.push_back(hook)
         }
         return MiddlewareChain { hooks: Some(owned), recover: recover }
     }
 
-    pub fn destroy(self) -> void {
-        if let Some(hooks) = self.hooks { hooks.destroy() }
+    pub fn destroy(move self) -> void {
+        if let Some(move hooks) = self.hooks { hooks.destroy() }
     }
 
     fn run_invoke(self, move request: HttpRequest, route: RouteMatch, invoker: RouteInvoker) -> RoutedResponse {
