@@ -26,10 +26,10 @@ import x.schema.json2020.{SchemaRegistry, validate}
 
 fn validate_order(schema: String, instance: String) -> bool {
     let mut registry = SchemaRegistry.create()
-    defer registry.destroy()
+    defer registry.drop()
     let uri = try registry.add(schema)
     let report = try registry.validate(uri, instance)
-    defer report.destroy()
+    defer report.drop()
     return report.is_valid()
 }
 ```
@@ -76,5 +76,5 @@ long-coefficient `multipleOf` arithmetic. Exhausting the budget returns
 pair without instance progress returns `SchemaError.CycleDetected`. Recursive
 schemas that descend into child instances remain valid.
 
-All containers and reports have explicit `destroy()` methods. Destroy copied
-container aliases once, after their last use.
+Schema registries and validation reports release their storage on scope exit.
+Use `.drop()` to release an owner early.
