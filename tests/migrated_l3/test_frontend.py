@@ -603,7 +603,7 @@ fn receive(channel: i64) -> i64 {
     def test_retired_templates(self) -> None:
         for tag, replacement in (
             ("sql", "parameterized query APIs"),
-            ("cmd", "`std.process.Command`"),
+            ("cmd", "`std.process.Cmd`"),
             ("log", '`std.obs.logging` or `f"..."`'),
         ):
             with self.subTest(tag=tag):
