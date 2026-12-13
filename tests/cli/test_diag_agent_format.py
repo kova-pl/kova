@@ -42,10 +42,19 @@ class Compiler:
         return json.loads(result.stdout)["diagnostics"]
 
 
+def strict_json(text):
+    def unique(pairs):
+        result = dict(pairs)
+        assert len(result) == len(pairs), pairs
+        return result
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
 def ndjson(result):
     assert not result.stderr, result.stderr
     assert 0 < len(result.stdout) <= 1024 and result.stdout.endswith(b"\n"), result.stdout
-    *records, summary = map(json.loads, result.stdout.decode("utf-8").split("\n")[:-1])
+    *records, summary = map(strict_json, result.stdout.decode("utf-8").split("\n")[:-1])
     assert summary["schema"] == "kova.agent/1" and summary["shown"] == len(records), summary
     assert "suppressed" in summary and "derived_count" not in summary, summary
     assert ("next_page" in summary) == (summary["suppressed"] > 0), summary
@@ -102,20 +111,35 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     assert all("trace" not in d for d in guard), guard
 
     for sources in ((guard_source,), (guard_source, source)):
-        traces = json.loads(kova.run(
+        result = kova.run(
             "check", "--format=agent", "--explain-trace=E0975", *sources, status=1,
-        ).stdout)
+        )
+        assert len(result.stdout) <= 1024
+        traces = strict_json(result.stdout)
+        assert traces["truncated"] is True, traces
         assert traces["schema"] == "kova.agent-trace/1" and traces["code"] == "E0975", traces
         assert traces["traces"] and all(
             entry["trace"] == "async_rpc_fetch" and guard_source.name + ":" in entry["loc"]
             for entry in traces["traces"]
         ), traces
     assert kova.diagnostics(guard_source) == guard
+    records, _ = ndjson(kova.run("check", "--format=agent", guard_source, status=1))
+    assert any(r.get("callee") == "async_rpc_fetch" for r in records), records
+
+    # Multi-target check supplies a placeholder hint in the original record.
+    clean = kova.source("clean_hint.kova", "fn clean() {}")
+    expanded, _ = ndjson(kova.run(
+        "check", "--format=agent", "--diagnostic-page=1",
+        borrowed, clean, status=1,
+    ))
+    assert expanded[0]["code"] == "E0712" and expanded[0]["hint"], expanded
 
 
 def read_pages(kova, originals, *sources):
     recovered = []
-    page = 1
+    _, preview = ndjson(kova.run("check", "--format=agent", *sources, status=1))
+    page = preview.get("next_page", 1)
+    assert page == 1
     fragments = []
     for _ in range(256):
         result = kova.run("check", "--format=agent", f"--diagnostic-page={page}", *sources, status=1)
@@ -128,7 +152,7 @@ def read_pages(kova, originals, *sources):
                 fragments.append(record["fragment"])
                 if not record["last"]:
                     continue
-                record = json.loads("".join(fragments))
+                record = strict_json("".join(fragments))
                 fragments.clear()
             assert not fragments
             assert record.pop("loc") == f"{record['file']}:{record['line']}:{record['col']}", record
@@ -157,7 +181,7 @@ def test_capping_and_pages(kova):
     records, summary = ndjson(result)
     assert summary == {
         "schema": "kova.agent/1", "ok": False, "total_errors": 40,
-        "shown": 2, "suppressed": 38, "next_page": 2,
+        "shown": 2, "suppressed": 38, "next_page": 1,
     }, summary
     assert records[0]["code"] == records[1]["code"] == "E0201", records
     assert records[0]["suppressed"] == 38 and records[0]["more_lines"] == list(range(3, 11)), records
@@ -225,7 +249,7 @@ fn old() -> i64 {{ return 1 }}
 fn call() -> i64 {{ return old() }}
 ''')
     records, summary = ndjson(kova.run("check", "--format=agent", warning))
-    assert summary["total_errors"] == 0 and len(records) == 1, (records, summary)
+    assert summary["ok"] is True and summary["total_errors"] == 0 and len(records) == 1, (records, summary)
     assert records[0]["sev"] == "warn" and records[0]["msg"].endswith("…"), records
     assert len(records[0]["msg"].encode()) <= 96, records
     records, _ = ndjson(kova.run("check", "--format=agent", warning, inputs[0], status=1))
