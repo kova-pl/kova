@@ -569,6 +569,16 @@ fn bmeta_embedded_layout_digest(st: CompilerState, types: i64) -> String {
     return bmeta_fingerprint(bmeta_join(out, ""))
 }
 
+fn bmeta_generic_drop_owner(st: CompilerState, pos: i64) -> bool {
+    for i in 0..ivec_len(st.trait_implementations) {
+        let entry = ivec_get(st.trait_implementations, i)
+        if ivec_get(entry, 5) == 0 || ivec_get(entry, 1) != builtin_drop_trait(st) { continue }
+        let receiver = ivec_get(entry, 2)
+        if is_struct_type(st, receiver) && ivec_get(aggregate_entry(st, receiver), 0) == pos { return true }
+    }
+    return false
+}
+
 fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) -> String {
     let flags = ivec_get(entry, 7)
     let names = ivec_get(entry, 2)
@@ -582,6 +592,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) 
     let layout = svec_new()
     let pos = ivec_get(entry, 0)
     let qualified = qualified_package(st, token_package(st, pos))
+    let drop_layout = parameters != 0 && bmeta_generic_drop_owner(st, pos)
     let mut has_private = false
     let mut i = 0
     while i < svec_len(names) {
@@ -589,8 +600,10 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) 
         let _type = svec_push(field_types, field_type)
         let public = has_decl_flag(ivec_get(field_flags, i), 16)
         let info = ivec_get(field_infos, i)
-        if qualified {
-            let field = if public { ",\"name\":" + bmeta_quote(svec_get(names, i)) } else { "" }
+        if qualified || drop_layout {
+            let field = if public { ",\"name\":" + bmeta_quote(svec_get(names, i)) }
+                else if drop_layout { ",\"private_name\":" + bmeta_quote(svec_get(names, i)) }
+                else { "" }
             let alignment = annotation_named(st, ivec_get(info, 0), "align")
             let align = if alignment == 0 { "" }
                 else { ",\"align\":" + token_text(st, ivec_get(alignment, 1)) }
@@ -618,7 +631,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) 
         ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
         ",\"has_private_fields\":" + bmeta_bool(has_private)
     let public_fields = ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]"
-    let full_layout = if qualified && !bmeta_has_target_layout(st, entry) { ",\"layout\":[" + bmeta_join(layout, ",") + "]" } else { "" }
+    let full_layout = if drop_layout || (qualified && !bmeta_has_target_layout(st, entry)) { ",\"layout\":[" + bmeta_join(layout, ",") + "]" } else { "" }
     let seal = if qualified && struct_has_invariant(st, pos) { ",\"invariant_sealed\":true" } else { "" }
     let annotations = bmeta_layout_annotations(st, entry) +
         bmeta_policy(st, ivec_get(entry, 0) - 1) + bmeta_internal(flags)

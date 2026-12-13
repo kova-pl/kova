@@ -337,3 +337,27 @@ fn main() { assert(attempt(false).is_ok()); assert(attempt(true).is_err()) }
         self.ok(["check", self.source("transfer.kova",
             TICKET.replace('println(f"{self.id}")', "release(move self)") +
             'fn release(move x: Ticket) { println(f"{x.id}") }')])
+
+    def metadata_client(self, declarations, client, expected):
+        provider = self.source("provider.kova", "package provider\n" + declarations)
+        consumer = self.source("client.kova", "package client\n" + client)
+        metadata = self.bmeta(provider)
+        obj = self.work / "provider.o"
+        self.ok(["build", provider, "--emit-obj", "-o", obj])
+        provider.unlink()
+        self.source("provider.bmeta", json.dumps(metadata))
+        exe = self.work / ("client" + SUFFIX)
+        self.ok(["build", consumer, f"--link-lib={obj}", "-o", exe])
+        self.assertEqual(subprocess.check_output([exe], text=True, timeout=120), expected)
+
+    def test_generic_private_field_metadata(self):
+        self.metadata_client("""
+@unique
+pub struct Box[T] { secret: T }
+impl[T] Drop for Box[T] { fn drop(move self) { println(f"{self.secret}") } }
+pub fn make() -> Box[i64] { return Box[i64] { secret: 42 } }
+""", "import provider.{make}\nfn main() { let b = make() }", "42\n")
+        self.reject("""package client
+import provider.{make}
+fn main() { let b = make(); println(f"{b.secret}") }
+""", "E0212")
