@@ -66,6 +66,11 @@ class DiagnosticRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "retired W0112"):
             audit(root)
 
+    def test_reason_identities_are_stable_and_unique_per_code(self):
+        for reason in ("generic_arity", "renamed", ""):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "E0202 invalid"):
+                audit(self.fixture(self.source.replace('return "unknown_type"', f'return "{reason}"')))
+
     def test_card_budget_counts_utf8_bytes(self):
         for value, message in (("", "incomplete card"), ("界" * 84, "card uses")):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):

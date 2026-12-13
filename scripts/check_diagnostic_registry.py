@@ -66,10 +66,53 @@ def parse_registry(source, *, policy_names=None):
     return rules
 
 
+# Published wire values, scoped to their root. Require explicit review for changes.
+REASONS = {
+    "E0202": set((
+        "type_mismatch unknown_type generic_arity receiver_mismatch array_length recursive_value "
+        "recursive_specialization inference unknown_trait call_arity index_bounds missing_field "
+        "invalid_field callback_mutability invalid_void invalid_operand invalid_cast tuple_shape "
+        "literal_range invalid_type "
+    ).split()),
+    "E0712": set((
+        "borrow_return borrow_store borrow_escape owner_mutation borrow_conflict unnamed_owner "
+        "view_capture view_channel view_erasure view_return view_storage invalid_borrow "
+    ).split()),
+    "E0813": set((
+        "storage_quota depth_limit index_bounds division_by_zero overflow unroll_limit "
+        "invalid_range meta_context invalid_literal allocation_failure invalid_comptime "
+    ).split()),
+    "E0815": set((
+        "discriminant_range invalid_representation layout_unavailable unknown_config "
+        "unknown_builder_method unknown_member invalid_annotation generic_arity non_concrete_type "
+        "type_kind invalid_metadata "
+    ).split()),
+    "E1905": set((
+        "test_removed test_downgraded coverage_narrowed contract_removed requires_strengthened "
+        "escape_hatch_increase annotation_regression "
+    ).split()),
+}
+
+
+def audit_reasons(source, rules):
+    classifier = source.partition("pub fn diagnostic_reason(")[2].partition("\n}")[0]
+    seen = set()
+    for code, body in re.findall(r'    if code == "(\w+)" \{(.*?)\n    \}', classifier, re.S):
+        values = re.findall(r'return "([^"]*)"', body)
+        if (code in seen or rules.get(code, {}).get("status") != "active"
+                or len(values) != len(set(values)) or set(values) != REASONS.get(code)
+                or not re.search(r'\n        return "[a-z_]+"$', body)):
+            raise ValueError(f"{code} invalid or duplicate diagnostic reasons")
+        seen.add(code)
+    if seen != REASONS.keys():
+        raise ValueError("missing diagnostic reason classifier")
+
+
 def audit(root=ROOT):
     registry = (root / REGISTRY).read_text(encoding="utf-8")
     policy_names = set()
     rules = parse_registry(registry, policy_names=policy_names)
+    audit_reasons(registry, rules)
     errors = []
     for code in sorted(TOMBSTONES):
         if rules.get(code, {}).get("status") != "retired":
