@@ -164,6 +164,20 @@ def check_ratchet(compiler, directory, environment):
     explicit = ("--base-ref", base)
     check(*explicit)
 
+    pattern = directory / "pattern.kova"
+    pattern.write_text("fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
+    for flag in ("--json", "--format=agent"):
+        result = run((compiler, "check", pattern, "--ci-governance", flag, *explicit),
+                     directory, environment, expected=1)
+        if flag == "--json":
+            records = json.loads(result.stdout)["findings"]
+        else:
+            assert len(result.stdout.encode()) <= 1024
+            *records, summary = map(json.loads, result.stdout.splitlines())
+        assert any(r["code"] == "E0844" and r.get("origin_code") == "E0202"
+                   and r.get("reason") == "literal_range" for r in records), records
+    pattern.unlink()
+
     variants.write_text(linux + requires + ensures + identity + other)
     check(*explicit, expected="@requires on fn identity")
     agent = run((compiler, "check", "--ci-governance", "--format=agent", *explicit),
