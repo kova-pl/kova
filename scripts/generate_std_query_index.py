@@ -286,6 +286,9 @@ def scan_std(root, experimental_modules=None):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     sources, modules = {}, {}
     forbidden = defaultdict(set)
+    for symbol in policy.get("query_excluded_symbols", []):
+        package, name = symbol.rsplit(".", 1)
+        forbidden[package].add(name)
     restricted = {}
     experimental_packages = set()
     for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
@@ -616,7 +619,7 @@ def recipe_index(root, rows, sdk):
     for alias, symbol in ALIASES.items():
         aliases[symbol].append(alias)
     symbols = {r["symbol"]: r for key, group in rows.items() if key.startswith("t:") or key.startswith("d:")
-               for r in group if r["symbol"] != "std.obs.Counter"}
+               for r in group}
     for name, row in sorted(symbols.items(), key=lambda pair: rank(pair[1])):
         short = name.rsplit(".", 1)[1]
         documents.append((name.lower(), 0, (short + " " + short.lower(), " ".join(aliases[name]), row["module"])))

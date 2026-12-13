@@ -194,6 +194,8 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         self.assertIn("w:重试", index["directory"])
         self.assertIn("w:backoff", index["directory"])
         self.assertNotIn(b"std.obs.counter:", data)
+        self.assertNotIn(b"std.obs.Counter", symbols)
+        self.assertNotIn(b"e:std.obs.counter", symbols)
         self.assertIn(len(index["records"]), range(12, 19))
 
     def test_directory_keys_and_same_version_fingerprint(self):
@@ -501,6 +503,10 @@ class KovaQueryTests(unittest.TestCase):
         for args in (("--how",), ("--recipe",), ("Vec", "--format=code"),
                      ("--recipe", "io.write_all", "--format=code", "--json")):
             self.run_query(*args, status=2)
+
+    def test_excluded_experimental_type(self):
+        for symbol in ("std.obs.Counter", "std.obs.Counter.inc", "Counter.create"):
+            self.assertEqual(self.query_json(symbol)["results"], [])
 
     def test_impl_and_redirects(self):
         first, = self.query_json("--impl", "Fs", "--limit=1")["results"]
