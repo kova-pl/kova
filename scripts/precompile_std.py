@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -121,12 +122,128 @@ def valid_hex(value, width):
     return isinstance(value, str) and len(value) == width and bool(re.fullmatch("[0-9a-f]+", value))
 
 
+# Adapted from tests/cli/test_kpir_binary_protocol.py so offline SDK builds
+# can verify BLAKE3-256 without an external command or Python extension.
+MASK32 = 0xFFFFFFFF
+IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+      0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+PERMUTATION = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+LANES = ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+         (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))
+BLOCK = struct.Struct("<16I")
+
+
+def ror32(word, shift):
+    return (word >> shift) | ((word << (32 - shift)) & MASK32)
+
+
+def blake3_compress(cv, block, counter, size, flags):
+    state = [*cv, *IV[:4], counter & MASK32, counter >> 32, size, flags]
+    message = BLOCK.unpack(block.ljust(BLOCK.size, b"\0"))
+    for _ in range(7):
+        for i, (a, b, c, d) in enumerate(LANES):
+            for word, first, second in ((message[2 * i], 16, 12), (message[2 * i + 1], 8, 7)):
+                state[a] = (state[a] + state[b] + word) & MASK32
+                state[d] = ror32(state[d] ^ state[a], first)
+                state[c] = (state[c] + state[d]) & MASK32
+                state[b] = ror32(state[b] ^ state[c], second)
+        message = tuple(message[i] for i in PERMUTATION)
+    return tuple(a ^ b for a, b in zip(state[:8], state[8:]))
+
+
+def blake3_node(data, chunk):
+    if len(data) > 1024:
+        # Split at the largest power-of-two chunk count with a right subtree.
+        left = 1024 << (((len(data) - 1) // 1024).bit_length() - 1)
+        children = (blake3_compress(*blake3_node(data[:left], chunk)) +
+                    blake3_compress(*blake3_node(data[left:], chunk + left // 1024)))
+        return IV, BLOCK.pack(*children), 0, BLOCK.size, 4  # PARENT
+
+    cv = IV
+    last = max(0, (len(data) - 1) // BLOCK.size)
+    for i in range(last):
+        block = data[i * BLOCK.size:(i + 1) * BLOCK.size]
+        cv = blake3_compress(cv, block, chunk, BLOCK.size, int(i == 0))  # CHUNK_START
+    block = data[last * BLOCK.size:]
+    return cv, block, chunk, len(block), 2 | int(last == 0)  # CHUNK_END
+
+
+def blake3_256(data):
+    cv, block, counter, size, flags = blake3_node(data, 0)
+    return struct.pack("<8I", *blake3_compress(cv, block, counter, size, flags | 8))  # ROOT
+
+
+FACT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def declaration_key(record, kind):
+    # Mirror bmeta_fact_decl_key in compiler/hir_facts/fact_wire.kova.
+    name = record.get("name")
+    trait = record.get("trait", "")
+    if not isinstance(name, str) or not isinstance(trait, str):
+        raise ValueError("invalid fact declaration name")
+    logical = []
+    depth = 0
+    for char in name + ("." + trait if trait else ""):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        elif not depth:
+            logical.append(char)
+    symbol = "".join(logical)
+    if depth or not FACT_NAME.fullmatch(symbol):
+        return None
+    # The signature hashes a list of key:value fragments, without object braces.
+    fields = [canonical_json(key) + ":" + canonical_json(record[key]) for key in sorted(record)
+              if key != "comptime_body" and (key != "param_names" or "effects_of" in record)]
+    signature = blake3_256(("[" + ",".join(fields) + "]").encode()).hex()
+    return kind, symbol, signature
+
+
+def valid_fact_section(summary, facts):
+    owner = summary.get("package")
+    if not isinstance(owner, str) or not FACT_NAME.fullmatch(owner):
+        return False
+    exports = {}
+    for field in ("fns", "methods", "structs", "enums"):
+        records = summary.get(field, [])
+        if not isinstance(records, list):
+            return False
+        kind = "fn" if field in ("fns", "methods") else "type"
+        for record in records:
+            if not isinstance(record, dict):
+                return False
+            key = declaration_key(record, kind)
+            if key is None:
+                continue
+            params = record.get("params", [])
+            if key in exports or not isinstance(params, list):
+                return False
+            exports[key] = 1 + len(params) if kind == "fn" else 1
+    _, target, digest, rows = facts
+    previous = None
+    for row in rows:
+        if not valid_fact_row(row):
+            return False
+        key = tuple(row[:3])
+        if exports.get(key) != len(row[3]) or (previous is not None and key <= previous):
+            return False
+        previous = key
+    payload = f"kova.semantic-facts.v3\n{owner}\n{target}\n{canonical_json(rows)}"
+    return blake3_256(payload.encode()).hex() == digest
+
+
 def valid_fact_row(row):
     # Wire v3 stores one value vector per result/parameter plus function effects.
     if not isinstance(row, list) or len(row) != 5:
         return False
     kind, symbol, signature, values, effects = row
-    if (kind not in ("fn", "type") or not isinstance(symbol, str) or not symbol
+    if (kind not in ("fn", "type") or not isinstance(symbol, str) or not FACT_NAME.fullmatch(symbol)
             or not valid_hex(signature, 64) or not isinstance(values, list) or not values
             or (kind == "type" and len(values) != 1)):
         return False
@@ -139,8 +256,22 @@ def valid_fact_row(row):
 
     value_types = (int, int, int, int, int, int, int, int, bool, int, bool, int)
     effect_types = (int, int, bool, int, bool, int, bool, bool, bool)
-    return (all(vector(value, value_types, (0, 1, 2, 3, 4, 9)) for value in values)
-            and vector(effects, effect_types))
+    if not vector(effects, effect_types) or (effects[5] is not None and effects[5] > 7):
+        return False
+    for index, value in enumerate(values):
+        if not vector(value, value_types, (0, 1, 2, 3, 4, 9)):
+            return False
+        known, flags, storage, access, keepalive, extent, size, align, _, witnesses, frozen, prefix = value
+        if (known > 127 or flags & ~known or storage > 6 or access > 4 or keepalive > 5
+                or witnesses > 15 or bool(witnesses & 8) != (frozen is True)
+                or (frozen and (keepalive != 4 or access != 4))):
+            return False
+        if (size is None) != (align is None) or (align is not None and (not align or align & (align - 1))):
+            return False
+        # Slot zero is the result. Only a parameter can own an interval.
+        if extent is not None and (not 1 <= index <= 2**32 or not extent or prefix != extent):
+            return False
+    return True
 
 
 def validate_metadata(document, name):
@@ -166,7 +297,7 @@ def validate_metadata(document, name):
                            ("l1_public_contract", "l2_private_impl_summary", "l3_entry_abi"))
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_ .-]*", facts[1])
                 or not valid_hex(facts[2], 64) or not isinstance(facts[3], list)
-                or not all(valid_fact_row(row) for row in facts[3])):
+                or not valid_fact_section(summary, facts)):
             raise ValueError(f"invalid v3 metadata emitted for {name}")
     return summary
 

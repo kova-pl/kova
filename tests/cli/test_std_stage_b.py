@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from test_diag_agent_format import Compiler
+from test_kpir_binary_protocol import blake3_256
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,12 +48,19 @@ def native_sdk_target():
 
 
 class StageBSdkTests(unittest.TestCase):
-    def test_metadata_versions_and_invalid_v3_sections(self):
+    def metadata(self, rows, **declarations):
         layers = dict(abi="l3_abi_v3", l3_anchored_to_l1=True, l1_public_contract="a"*16,
                       l2_private_impl_summary="b"*16, l3_entry_abi="c"*16)
-        facts = [3, "wasm32-unknown-unknown 4 little", "d"*64, []]
-        doc = dict(version=3, fingerprint="e"*16, semantic_fingerprint="e"*16,
-                   summary=dict(bmeta_layers=layers, semantic_facts=facts))
+        target = "wasm32-unknown-unknown 4 little"
+        payload = "kova.semantic-facts.v3\nstd.sdk_generic\n" + target + "\n" + json.dumps(rows, separators=(",", ":"))
+        facts = [3, target, blake3_256(payload.encode()).hex(), rows]
+        return dict(version=3, fingerprint="e"*16, semantic_fingerprint="e"*16,
+                    summary=dict(package="std.sdk_generic", bmeta_layers=layers,
+                                 semantic_facts=facts, **declarations))
+
+    def test_metadata_versions_and_invalid_v3_sections(self):
+        doc = self.metadata([])
+        facts = doc["summary"]["semantic_facts"]
         validate_metadata(doc, "std.sdk_generic")
         for bad in ([], [2, *facts[1:]], [3.0, *facts[1:]], [3, "", *facts[2:]],
                     [*facts[:2], "bad", []], [*facts[:3], {}], [*facts[:3], [[]]]):
@@ -65,6 +73,43 @@ class StageBSdkTests(unittest.TestCase):
         validate_metadata(dict(version=1, fingerprint="legacy", summary={}), "std.sdk_generic")
         validate_metadata(dict(version=2, fingerprint="legacy", summary=dict(
             semantic_facts=[2, *facts[1:]])), "std.sdk_generic")
+
+    def test_v3_fact_invariants(self):
+        fn = dict(params=["T"], name="Box[T].read", trait="Read[Vec[T]]", param_names=["x"], comptime_body="...")
+        signature = blake3_256(b'["name":"Box[T].read","params":["T"],"trait":"Read[Vec[T]]"]').hex()
+        result = [0, 0, 0, 0, 0, None, None, None, None, 0, None, None]
+        param = [127, 3, 6, 4, 4, 8, 8, 8, True, 15, True, 8]
+        effects = [None, None, False, 0, True, 7, True, False, False]
+        row = ["fn", "Box.read.Read", signature, [result, param], effects]
+        nominal = ["type", "Box", blake3_256(b'["name":"Box"]').hex(), [result], effects]
+
+        def check(rows, **changes):
+            declarations = dict(methods=[fn], structs=[dict(name="Box")])
+            # Rehash malformed rows so a digest mismatch cannot mask a decoder bug.
+            doc = self.metadata(rows, **(declarations | changes))
+            validate_metadata(doc, "std.sdk_generic")
+
+        check([row, nominal])
+        for index, bad in ((0, 128), (0, 1), (1, 128), (2, 7), (3, 5), (4, 6), (5, 0),
+                           (6, None), (7, None), (7, 0), (7, 3), (9, 16), (9, 7),
+                           (10, False), (3, 1), (4, 3), (11, 7), (11, None)):
+            value = param.copy()
+            value[index] = bad
+            with self.subTest(field=index, bad=bad), self.assertRaises(ValueError):
+                check([[*row[:3], [result, value], effects]])
+        for rows in ([row, row], [nominal, row], [[*row[:3], [result], effects]],
+                     [[*row[:3], [param, param], effects]], [[*row[:2], "f"*64, *row[3:]]],
+                     [["fn", "missing", *row[2:]]], [[*row[:4], [*effects[:5], 8, *effects[6:]]]]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                check(rows)
+        with self.assertRaises(ValueError):
+            check([row], methods=[fn, fn])
+        with self.assertRaises(ValueError):
+            check([row], methods=[dict(fn, effects_of=["x"])])
+        doc = self.metadata([row], methods=[fn])
+        doc["summary"]["semantic_facts"][2] = "d"*64
+        with self.assertRaises(ValueError):
+            validate_metadata(doc, "std.sdk_generic")
 
     def test_unused_battery_does_not_change_binary(self):
         for target in ("native", "wasm32-unknown-unknown"):
