@@ -142,6 +142,11 @@ class ProgressiveLintTests(CliTest):
             @expect(must_use, reason: "exercise unfulfilled expectations")
             fn main() -> i64 { return 0 }
         """)
+        card = json.loads(self.invoke("explain", "E0809"))
+        self.assertIn("Preview", card["invariant"])
+        self.assertIn("@deny", card["invariant"])
+        self.assertIn("experimental", card["wrong"])
+        self.assertIn("fix the lint", card["right"])
         raw = self.invoke("check", "--emit-sema-json", path, status=1)
         diagnostics = json.loads(raw)["diagnostics"]
         self.assertTrue(any(d["code"] == "E0809" and "unfulfilled" in d["message"] for d in diagnostics))
