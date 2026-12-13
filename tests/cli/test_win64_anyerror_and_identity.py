@@ -50,6 +50,100 @@ fn main() -> void {
 
 @unittest.skipUnless(os.name == "nt", "requires the Windows image provider")
 class WindowsIdentityTests(unittest.TestCase):
+    def compiler_env(self):
+        env = dict(
+            os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
+            KOVA_STD_DIR=str(ROOT / "std"), KEEL_CACHE_ACCEL="1",
+            KOVA_CACHE_TRACE="1", KEEL_CGU_CACHE="1", KEEL_NO_CACHE="0", KEEL_NOOP_FASTPATH="0",
+            PATH=str(KOVA.parent) + os.pathsep + os.environ["PATH"],
+        )
+        response = KOVA.with_name("keel_backend_libs.rsp")
+        if response.exists():
+            env["KEEL_BACKEND_RSP"] = str(response)
+        return env
+
+    def run_with_image_swap(self, *, junction=False, overlay=False):
+        import _winapi
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original"
+            other = root / "other"
+            original.mkdir()
+            other.mkdir()
+            running = original / "kova.exe"
+            replacement = other / "kova.exe"
+            shutil.copy2(KOVA, running)
+            shutil.copy2(KOVA, replacement)
+            with running.open("rb") as image:
+                expected = hashlib.file_digest(image, "sha256").hexdigest()
+
+            link = root / "current"
+
+            def point_at(target):
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", link, target],
+                               check=True, capture_output=True, timeout=30)
+
+            if overlay:
+                # Identical mapped bytes, different digest.
+                with replacement.open("ab") as image:
+                    image.write(b"replacement")
+            else:
+                # Same pathname and size. Change just the COFF TimeDateStamp.
+                with replacement.open("r+b") as image:
+                    image.seek(0x3c)
+                    timestamp = int.from_bytes(image.read(4), "little") + 8
+                    image.seek(timestamp)
+                    value = image.read(1)[0]
+                    image.seek(timestamp)
+                    image.write(bytes([value ^ 1]))
+            if junction:
+                point_at(original)
+            compiler = link / "kova.exe" if junction else running
+
+            cache = root / "cache"
+            (root / "hello.kova").write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
+            command = subprocess.list2cmdline([str(compiler), "build", "hello.kova", "-O0",
+                                               "-o", "hello.exe", f"--global-cache-dir={cache}"])
+            # CREATE_SUSPENDED maps A before any compiler code can look it up.
+            process, thread, _, _ = _winapi.CreateProcess(
+                str(compiler), command, None, None, False, 0x4, self.compiler_env(),
+                str(root), subprocess.STARTUPINFO())
+            try:
+                if junction:
+                    link.rmdir()
+                    point_at(other)
+                else:
+                    running.rename(original / "old.exe")
+                    replacement.rename(running)
+                resume = ctypes.WinDLL("kernel32", use_last_error=True).ResumeThread
+                resume.argtypes = [ctypes.c_void_p]
+                resume.restype = ctypes.c_uint32
+                self.assertEqual(resume(thread), 1)
+                self.assertEqual(_winapi.WaitForSingleObject(process, 240000), _winapi.WAIT_OBJECT_0)
+                self.assertEqual(_winapi.GetExitCodeProcess(process), 0)
+            finally:
+                if _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT:
+                    _winapi.TerminateProcess(process, 1)
+                    _winapi.WaitForSingleObject(process, 10000)
+                _winapi.CloseHandle(thread)
+                _winapi.CloseHandle(process)
+            self.assertTrue((root / "hello.exe").is_file())
+            # An unverifiable compiler must bypass the cache. If the provider
+            # located the original image, only its digest may be published.
+            for ref in cache.glob("compiler-digests/*/*.ref"):
+                self.assertEqual(ref.read_text("ascii"), expected)
+
+    def test_redirected_junction_before_first_lookup(self):
+        self.run_with_image_swap(junction=True, overlay=True)
+
+    def test_replaced_image_before_first_lookup(self):
+        self.run_with_image_swap()
+
+    def test_replaced_overlay_before_first_lookup(self):
+        self.run_with_image_swap(overlay=True)
+
     def test_relocated_image_reuse_and_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -60,15 +154,7 @@ class WindowsIdentityTests(unittest.TestCase):
             # Change only a trailing PE overlay, keeping file size and mtime fixed.
             with compiler.open("ab") as image:
                 image.write(b"A")
-            env = dict(
-                os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
-                KOVA_STD_DIR=str(ROOT / "std"), KEEL_CACHE_ACCEL="1",
-                KOVA_CACHE_TRACE="1", KEEL_CGU_CACHE="1", KEEL_NO_CACHE="0", KEEL_NOOP_FASTPATH="0",
-                PATH=str(KOVA.parent) + os.pathsep + os.environ["PATH"],
-            )
-            response = KOVA.with_name("keel_backend_libs.rsp")
-            if response.exists():
-                env["KEEL_BACKEND_RSP"] = str(response)
+            env = self.compiler_env()
 
             def build(name, command, hit=False):
                 cwd = root / name

@@ -332,7 +332,7 @@ extern "C" fn _dyld_get_image_header(index: u32) -> *const u8
 extern "C" fn proc_pidinfo(process: i32, flavor: i32, argument: u64, buffer: *mut u8, size: i32) -> i32
 
 @cfg(target_os: "macos")
-fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
+fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
     // _NSGetExecutablePath supplies a candidate pathname. Authenticate the
     // opened file against the vnode backing the main Mach-O header mapping.
     let header = unsafe { builtin.lossy_to[i64](builtin.addr(_dyld_get_image_header(0))) }
@@ -356,13 +356,100 @@ fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
 }
 
 @cfg(target_os: "linux")
-fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] { return Ok(void) }
+fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] { return Ok(void) }
 
 @cfg(target_os: "windows")
-fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
-    let path = try hfc_compiler_path()
-    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+extern "C" fn GetCurrentProcess() -> i64
+@cfg(target_os: "windows")
+extern "C" fn GetProcessTimes(process: i64, created: i64, exited: i64, kernel: i64, user: i64) -> i32
+@cfg(target_os: "windows")
+extern "C" fn QueryFullProcessImageNameW(process: i64, flags: u32, name: i64, count: i64) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GetFinalPathNameByHandleW(file: i64, name: i64, capacity: u32, flags: u32) -> u32
+@cfg(target_os: "windows")
+extern "C" fn GetModuleHandleW(name: i64) -> i64
+@cfg(target_os: "windows")
+extern "C" fn ReadProcessMemory(process: i64, source: i64, dest: i64, size: usize, count: i64) -> i32
+
+@cfg(target_os: "windows")
+fn hfc_same_bytes(left: i64, right: i64, size: i64) -> bool {
+    for i in 0..size {
+        if unsafe { ptr_load[u8](left, i) != ptr_load[u8](right, i) } { return false }
+    }
+    return true
+}
+
+@cfg(target_os: "windows")
+fn hfc_verify_image_path(process: i64, file: i64) -> Result[void, String] {
+    // Compare native names directly (PROCESS_NAME_NATIVE and VOLUME_NAME_NT).
+    // Reopening the module pathname would follow a redirected junction twice.
+    let storage = Bytes.with_capacity(2 * 65536 + 4) catch { return Err("cannot allocate image paths") }
+    defer storage.destroy()
+    let image = hfc_bytes_address(storage)
+    let opened = image + 65536
+    let count = opened + 65536
+    unsafe { ptr_store[u32](count, 0, 32768) }
+    if unsafe { QueryFullProcessImageNameW(process, 1, image, count) } == 0 {
+        return Err("cannot query process image path")
+    }
+    let length = unsafe { GetFinalPathNameByHandleW(file, opened, 32768, 2) }
+    if length == 0 || length >= 32768 || length != unsafe { ptr_load[u32](count, 0) } ||
+        !hfc_same_bytes(image, opened, builtin.to[i64](length) * 2) {
         return Err("compiler path refers to a different image")
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "windows")
+fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
+    let process = unsafe { GetCurrentProcess() }
+    try hfc_verify_image_path(process, unsafe { _get_osfhandle(fd) })
+    // Bound all offsets before accessing the PE32+ fields. ReadProcessMemory
+    // fails on inaccessible pages instead of dereferencing an unchecked RVA.
+    let base = unsafe { GetModuleHandleW(0) }
+    let prefix = Bytes.with_capacity(4096) catch { return Err("cannot allocate PE prefix") }
+    defer prefix.destroy()
+    let dos = hfc_bytes_address(prefix)
+    if base == 0 || unsafe { ReadProcessMemory(process, base, dos, 4096, 0) } == 0 ||
+        unsafe { ptr_load[u16](dos, 0) } != 0x5a4d {
+        return Err("cannot read running compiler DOS header")
+    }
+    let offset = unsafe { builtin.to[i64](ptr_load[u32](dos, 15)) }
+    if offset < 64 || offset > 4096 - 24 - 112 || offset % 4 != 0 {
+        return Err("invalid compiler PE offset")
+    }
+    let nt = dos + offset
+    let sections = unsafe { builtin.to[i64](ptr_load[u16](nt, 3)) }
+    let optional = unsafe { builtin.to[i64](ptr_load[u16](nt, 10)) }
+    if unsafe { ptr_load[u32](nt, 0) } != 0x4550 || sections == 0 || sections > 96 ||
+        optional < 112 || unsafe { ptr_load[u16](nt, 12) } != 0x20b {
+        return Err("invalid compiler PE header")
+    }
+    let entry = unsafe { builtin.to[i64](ptr_load[u32](nt, 10)) }
+    let size = unsafe { builtin.to[i64](ptr_load[u32](nt, 20)) }
+    let headers = unsafe { builtin.to[i64](ptr_load[u32](nt, 21)) }
+    if headers < offset + 24 + optional + sections * 40 || headers > 1048576 ||
+        headers > stamp.size || entry < headers || entry >= size {
+        return Err("invalid compiler PE image bounds")
+    }
+    // Include the DOS stub, timestamp, optional header (including CheckSum),
+    // section table and padding. Reject any loader edits as unverifiable.
+    let bytes = Bytes.with_capacity(headers * 2) catch { return Err("cannot allocate PE headers") }
+    defer bytes.destroy()
+    let disk = hfc_bytes_address(bytes)
+    let mapped = disk + headers
+    let count = builtin.lossy_to[usize](headers)
+    if unsafe { ReadProcessMemory(process, base, mapped, count, 0) } == 0 ||
+        builtin.to[i64](unsafe { pread(fd, bytes.as_mut_ptr(), count, 0) }) != headers ||
+        !hfc_same_bytes(mapped, disk, headers) {
+        return Err("compiler headers differ from running image")
+    }
+    // A rename over the same name can even preserve the mapped bytes
+    // (different PE overlay). Windows stamps retain raw FILETIME ticks.
+    // Reuse the prefix buffer for the four FILETIME outputs.
+    if unsafe { GetProcessTimes(process, dos, dos + 8, dos + 16, dos + 24) } == 0 ||
+        stamp.ctime_ns > unsafe { ptr_load[i64](dos, 0) } {
+        return Err("cannot verify compiler predates process")
     }
     return Ok(void)
 }
