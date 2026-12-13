@@ -373,6 +373,18 @@ fn main() -> i64 {{
         self.assertTrue(any(item["symbol"] == "independent_reads" for item in items))
         self.assertTrue(all(not item["denied"] for item in items))
 
+    def test_agent_separates_compile_errors_and_lint_warnings(self):
+        broken = self.source("broken.kova", "fn broken() -> i64 { return missing }\n")
+        valid = self.source("valid.kova", "fn main() -> i64 { let unused = 1; return 0 }\n")
+        output = self.invoke("lint", "--format=agent", "--no-baseline", broken, valid, status=1)
+        report = json.loads(output)
+        self.assertLessEqual(len(output.encode()), 1024)
+        self.assertFalse(report["more"])
+        self.assertEqual([item["code"] for item in report["errors"]], ["E0201"])
+        self.assertEqual(report["errors"][0]["severity"], "error")
+        self.assertIn("W0102", [item["code"] for item in report["warnings"]])
+        self.assertTrue(all("id" in item for item in report["warnings"]))
+
     def test_agent_output_is_paged_by_bytes(self):
         path = self.source("many.kova", "fn main() -> i64 {\n" + "".join(
             f"    let unused_{i:02} = {i}\n" for i in range(32)) + "    return 0\n}\n")
@@ -383,6 +395,7 @@ fn main() -> i64 {{
             self.assertLessEqual(len(output.encode()), 1024)
             result = json.loads(output)
             self.assertEqual(result["page"], page)
+            self.assertEqual(result["errors"], [])
             findings.extend(result["warnings"])
             if not result["more"]:
                 break
