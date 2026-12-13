@@ -297,6 +297,9 @@ def check_ratchet(compiler, directory, environment):
                    dict(environment, CI="false"), expected=1)
     assert any(f["code"] == "E0891" and "legacy expr" in f["message"]
                for f in json.loads(governed.stdout)["findings"]), governed.stdout
+    card = json.loads(run((compiler, "explain", "E0891"), directory, environment, expected=0).stdout)
+    assert "legacy expr:" in card["wrong"] and "typed contract" in card["right"], card
+    assert "Metadata dependencies" in card["invariant"] and "rebuild" in card["right"], card
     graduated = BASE.replace(', todo: "pending implementation"', "").replace("assert(false)", "assert(true)")
     source.write_text(graduated + '\n@test(todo: "new contract")\nfn new_tracked_case() { assert(false) }\n')
     new_test = directory / "new_test.kova"
