@@ -8,13 +8,17 @@ The compiler's usual stdlib and native runtime lookup must work in the fixture.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -113,9 +117,55 @@ def exercise(compiler: Path, root: Path) -> None:
     def program(expected: str) -> None:
         assert checked_run([output]).stdout.strip() == expected
 
+    # Force the >= start branch independently of process startup latency.
+    # Leave main.kova old enough for both mtime and ctime to be non-racy.
+    future = time.time_ns() + 60_000_000_000
+    os.utime(source, ns=(source.stat().st_atime_ns, future))
+    os.utime(manifest, ns=(manifest.stat().st_atime_ns, future))
+    memos = workspace / ".kova-cache" / "noop-builds-v2"
+
+    # mod.kova is captured before project resolution. Change one byte after
+    # leaf discovery, while the cold build still has std and linking ahead.
+    args = [compiler, "build", ".", "-o", output, "-O0", "--timings", "--format=json"]
+    version_byte = manifest.read_bytes().index(b"0.1.0") + 4
+    with subprocess.Popen(args, cwd=workspace, env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        watchdog = threading.Timer(240, proc.kill)
+        watchdog.start()
+        try:
+            messages = []
+            for line in proc.stderr:
+                messages.append(line)
+                if "captured racy no-op input " in line and line.rstrip().endswith("/leaf.kova"):
+                    with manifest.open("r+b") as handle:
+                        handle.seek(version_byte)
+                        handle.write(b"1")
+                    os.utime(manifest, ns=(manifest.stat().st_atime_ns, future))
+            stdout = proc.stdout.read()
+            assert proc.wait() == 0, (stdout, messages)
+        finally:
+            watchdog.cancel()
+    assert any("racy input changed during build " in line and line.rstrip().endswith("/mod.kova")
+               for line in messages), messages
+    assert not list(memos.glob("??/*")), "mutated input seeded a no-op manifest"
+    manifest.write_text(MANIFEST, encoding="utf-8")
+    time.sleep(0.05)
+    os.utime(source, ns=(source.stat().st_atime_ns, time.time_ns() + 60_000_000_000))
+
     miss(build())
+    memo, = memos.glob("??/*")
+    rows = [line.split("\t") for line in memo.read_text(encoding="utf-8").splitlines()[4:]]
+    leaf_row, = [row for row in rows if row[1] == "rsrc/leaf/leaf.kova"]
+    main_row, = [row for row in rows if row[1] == "rsrc/main.kova"]
+    assert leaf_row[0] == "R" and int(leaf_row[4]) == source.stat().st_size, leaf_row
+    assert leaf_row[7] == hashlib.sha256(source.read_bytes()).hexdigest(), leaf_row
+    assert main_row[0] == "F", main_row
     before = snapshot(root)
     hit(build())
+    verified = [line for line in last_stderr.splitlines() if "verifying no-op SHA-256 " in line]
+    assert any(line.endswith("/src/leaf/leaf.kova") for line in verified), verified
+    if int(main_row[6]) != 0:  # Portable stamps always require byte verification.
+        assert not any(line.endswith("/src/main.kova") for line in verified), verified
     assert snapshot(root) == before, "intact hit rewrote cache or output files"
     program("one")
 
@@ -133,19 +183,38 @@ def exercise(compiler: Path, root: Path) -> None:
         assert debug_object.is_file()
         hit(build())
 
-    # Size alone must never qualify a source for a hit.
+    # POSIX utime cannot restore ctime. First simulate an exact stamp
+    # collision by changing only the expected digest and resealing the memo.
+    blake3 = runpy.run_path(str(REPO / "tests/cli/test_kpir_binary_protocol.py"))["blake3_256"]
+    checksum, body = memo.read_bytes().split(b"\n", 1)
+    assert blake3(body).hex().encode() == checksum
+    changed = source.read_bytes().replace(b'"one"', b'"onE"')
+    row = "\t".join(leaf_row).encode()
+    assert body.count(row) == 1
+    body = body.replace(row, row[:-64] + hashlib.sha256(changed).hexdigest().encode())
+    memo.write_bytes(blake3(body).hex().encode() + b"\n" + body)
+    miss(build())
+    hit(build())
+
+    # A real same-length edit with restored timestamps must also recompile.
     stat = source.stat()
-    source.write_bytes(source.read_bytes().replace(b'"one"', b'"onE"'))
+    source.write_bytes(changed)
     assert source.stat().st_size == stat.st_size
-    if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
-        # Check change time by restoring the recorded modification time.
-        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    restored = source.stat()
+    assert (restored.st_atime_ns, restored.st_mtime_ns) == (stat.st_atime_ns, stat.st_mtime_ns)
     miss(build())
     program("onE")
     hit(build())
 
-    stat = source.stat()
-    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1_000_000_000))
+    # Changed stamps immediately invalidate racy rows, even for a touch.
+    # Republish with an old stamp and retain ordinary touch reuse.
+    old = time.time_ns() - 5_000_000_000
+    os.utime(source, ns=(stat.st_atime_ns, old))
+    time.sleep(0.05)
+    miss(build())
+    hit(build())
+    os.utime(source, ns=(stat.st_atime_ns, old - 1_000_000_000))
     hit(build())
 
     extra = leaf / "extra.kova"
