@@ -1598,7 +1598,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands,
         effect_parameter_index(st, id), sent)
     if id >= 0 {
-        let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(ivec_get(st.fn_flags, id)), operands)
+        let effects = resolved_scoped_call_effects(st, pos, id, declared_effect_mask(ivec_get(st.fn_flags, id)), operands)
         check_scoped_suspend(st, pos, name, effects, sent >= 0)
         check_lazy_call_effects(st, pos, id, name, effects, -1)
     }
@@ -1729,7 +1729,7 @@ const SCOPED_MUT_BODY_FLAG: i64 = 2147483648
 
 // Dependent calls are checked only after their selected callbacks have been
 // validated. Their declaration alone does not describe this call's suspension.
-fn resolved_scoped_call_effects(st: CompilerState, id: i64, effects: i64, operands: i64) -> i64 {
+fn resolved_scoped_call_effects(st: CompilerState, pos: i64, id: i64, effects: i64, operands: i64) -> i64 {
     let mask = effect_parameter_index(st, id)
     if !has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) || mask == 0 { return effects }
     let types = ivec_get(operands, 2)
@@ -1742,6 +1742,18 @@ fn resolved_scoped_call_effects(st: CompilerState, id: i64, effects: i64, operan
         if !callable_type(st, ty) { return effects & ~1 }
         let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
         resolved = resolved & conditional_callback_effects(st, svec_get(values, index), function_effects(st, signature))
+    }
+    // A safe callback alone cannot prove that the wrapper never suspends.
+    // For source wrappers, check their independent effects after inference.
+    if resolved != 0 && (effects & 1) == 0 {
+        let decl = ivec_get(st.fn_positions, id)
+        if decl < 0 || metadata_declaration(st, decl) || is_extern_c(ivec_get(st.fn_flags, id)) { return effects }
+        if read_state_cell(st.suppress_diagnostics) == 0 && scoped_lease_active(st) {
+            let edge = BodyEffectEdge { target: function_effect_node(st, id), mask: BODY_EFFECT_SUSPEND,
+                pos: pos, name: token_text(st, decl) }
+            st.effect_checks.push(BodyEffectCheck { edge: edge, required: BODY_EFFECT_SUSPEND,
+                template: false, callback: false, scoped: true })
+        }
     }
     return (effects & ~1) | resolved
 }
@@ -2357,7 +2369,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         args = emit_arguments(st, operands)
     }
     if place_call { ivec_set(ivec_get(operands, 3), 0, 0) }
-    let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(flags), operands)
+    let effects = resolved_scoped_call_effects(st, pos, id, declared_effect_mask(flags), operands)
     check_scoped_suspend(st, pos, name, effects, sent >= 0)
     if !through_bound {
         check_lazy_call_effects(st, pos, id, name, effects, owner)
@@ -3015,7 +3027,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if id >= 0 {
         lint_record_blocking(st, pos, id)
         if instance { lint_legacy_close(st, pos, owner, id, receiver) }
-        let effects = resolved_scoped_call_effects(st, id, call_effects, operands)
+        let effects = resolved_scoped_call_effects(st, pos, id, call_effects, operands)
         check_scoped_suspend(st, pos, name, effects, sent >= 0)
         check_lazy_call_effects(st, pos, id, name, effects, owner)
     }
@@ -3270,15 +3282,20 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
         let value = svec_get(ivec_get(operands, 0), index)
         let effects = conditional_callback_effects(st, value, function_effects(st, signature))
         note_indirect_io(st, pos, "callback", value, effects)
+        if forwarded_effect_parameter(st, value) { return }
+        let target = effect_callable(st, value)
+        let missing = BODY_GUARANTEES & ~effects
+        if target < 0 || (target > 0 && infer_private_effects(st, pos, target - 1)) {
+            let node = if target < 0 { -target } else { function_effect_node(st, target - 1) }
+            write_state_cell(st.checking_effect_argument, 1)
+            body_effect_dependency(st, pos, "callback", node, missing)
+            write_state_cell(st.checking_effect_argument, previous)
+            if read_state_cell(st.guard_depth) == 0 { return }
+        } else {
+            note_body_effect(st, pos, "callback", missing)
+        }
         if !effect_superset(effects, required) {
-            let target = effect_callable(st, value)
-            if target > 0 && infer_private_effects(st, pos, target - 1) && read_state_cell(st.guard_depth) == 0 {
-                write_state_cell(st.checking_effect_argument, 1)
-                body_effect_dependency(st, pos, "callback", function_effect_node(st, target - 1), required)
-                write_state_cell(st.checking_effect_argument, previous)
-            } else {
-                report_error_at(st, pos, "E0914", "callback argument violates the enclosing function's effects")
-            }
+            report_error_at(st, pos, "E0914", "callback argument violates the enclosing function's effects")
         }
     }
 }
