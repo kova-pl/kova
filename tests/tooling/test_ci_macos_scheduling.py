@@ -270,6 +270,18 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertLess(names.index("Configure and build"), names.index(smoke["name"]))
         self.assertEqual(names.count(smoke["name"]), 1)
 
+    def test_macos_tests_check_direct_needs_despite_skipped_admission(self):
+        job = self.jobs["macos-arm64-tests"]
+        self.assertEqual(job["needs"], ["ci-escalation", "macos-arm64-build"])
+        self.assertEqual(
+            job["if"],
+            "always() && !cancelled() && "
+            "needs.ci-escalation.result == 'success' && "
+            "needs.macos-arm64-build.result == 'success' && "
+            "inputs.warm_only != true && "
+            "needs.ci-escalation.outputs.run_macos == 'true'",
+        )
+
     def test_macos_runner_allocation_is_one_build_plus_three_shards(self):
         runners = {name for name, job in self.jobs.items() if job.get("runs-on") == "macos-15"}
         self.assertEqual(runners, {"macos-arm64-build", "macos-arm64-tests"})

@@ -99,7 +99,12 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(build["if"], build_guard)
                 for followup in followups:
                     job = jobs[f"{platform}-{followup}"]
-                    self.assertEqual(job["if"], f"{REGULAR_CI} && {selected}")
+                    guard = f"{REGULAR_CI} && {selected}"
+                    if platform == "macos-arm64":
+                        guard = ("always() && !cancelled() && "
+                                 "needs.ci-escalation.result == 'success' && "
+                                 f"needs.{build_name}.result == 'success' && {guard}")
+                    self.assertEqual(job["if"], guard)
                     self.assertEqual(job["needs"], ["ci-escalation", build_name])
                 self.assertEqual(jobs[platform]["if"], f"always() && {REGULAR_CI}")
 
