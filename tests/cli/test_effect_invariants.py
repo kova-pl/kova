@@ -149,6 +149,32 @@ def test_pure_main_rejects_io(kova, visibility):
     assert codes and codes <= {"E0238", "E0209"}
 
 
+@pytest.mark.parametrize("call", ["main()", "let cb = main; cb()"])
+def test_public_main_effects_reach_callers(kova, call):
+    check(kova, f"""pub fn caller() {{ {call} }}
+pub fn main() {{ println("ok") }}
+""", "E0238")
+    source = kova.source("probe.kova", f"""@pure
+fn caller() {{ {call} }}
+pub fn main() {{ println("ok") }}
+""")
+    codes = {d["code"] for d in kova.diagnostics(source)}
+    assert codes and codes <= {"E0238", "E0209"}
+
+
+@pytest.mark.parametrize("call", ["main()", "let cb = main; cb()"])
+@pytest.mark.parametrize("effect,body,error", [
+    ("no_alloc", 'let n = 1; let text = f"{n}"', "E0219"),
+    ("no_suspend", "let n = select { tick_ns(0) => 0 }", "E0220"),
+])
+def test_public_main_body_guarantees(kova, call, effect, body, error):
+    for statement, expected in [("", None), (body, error)]:
+        check(kova, f"""@{effect}
+fn caller() {{ {call} }}
+pub fn main() {{ {statement} }}
+""", expected)
+
+
 @pytest.mark.parametrize("prefix,contract,error", [
     ("", "", "E0238"), ("@io\n", "", None), ("", "@pure ", None),
 ])
