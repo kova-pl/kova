@@ -284,14 +284,18 @@ pub fn main() -> i64 {{
         (self.directory / "mod.kova").write_text('Mod {name: "broken"}\n', encoding="utf-8")
         src = self.directory / "src"
         src.mkdir()
-        for name in ("a", "b"):
-            (src / f"{name}.kova").write_text(
-                f"package broken\npub fn {name}() -> i64 {{ return missing_{name} }}\n",
-                encoding="utf-8")
-        result, _ = self.invoke("lint", "--format=json", "--no-baseline", src, trace=True)
+        invalid = src / "a.kova"
+        valid = src / "b.kova"
+        invalid.write_text("package broken\npub fn a() -> i64 { return missing_a }\n", encoding="utf-8")
+        valid.write_text("package broken\npub fn b(cond: bool) {\n    if cond {}\n}\n", encoding="utf-8")
+        result, _ = self.invoke("lint", "--format=json", "--no-baseline", "--ai-hints",
+                                invalid, valid, trace=True)
         self.assert_exit(result, 1)
         report = json.loads(result.stdout)
-        self.assertTrue(report["errors"])
+        self.assertEqual(report["checked"], 2)
+        self.assertEqual({error["file"] for error in report["errors"]}, {str(invalid)})
+        self.assertEqual([(w["file"], w["code"], w["line"], w["col"]) for w in report["warnings"]
+                          if w["code"] == "W1105"], [(str(valid), "W1105", 3, 5)])
         phases = [m[1] for m in TRACE_LINE.finditer(result.stderr)]
         self.assertEqual(phases.count("lint_package_analysis"), 2)
 
