@@ -58,20 +58,34 @@ class StageBSdkTests(unittest.TestCase):
                     summary=dict(package="std.sdk_generic", bmeta_layers=layers,
                                  semantic_facts=facts, **declarations))
 
+    def validate_document(self, doc, name):
+        return validate_metadata(json.dumps(doc, separators=(",", ":")), name)
+
+    def test_v3_digest_uses_raw_rows(self):
+        doc = self.metadata([])
+        _, target, digest, _ = doc["summary"]["semantic_facts"]
+        header = json.dumps(doc).replace("[]", "[  ]")
+        with self.assertRaisesRegex(ValueError, "invalid v3 metadata"):
+            validate_metadata(header, "std.sdk_generic")
+
+        payload = f"kova.semantic-facts.v3\nstd.sdk_generic\n{target}\n[  ]"
+        corrected = header.replace(digest, blake3_256(payload.encode()).hex())
+        self.assertEqual(validate_metadata(corrected, "std.sdk_generic")["semantic_facts"][3], [])
+
     def test_metadata_versions_and_invalid_v3_sections(self):
         doc = self.metadata([])
         facts = doc["summary"]["semantic_facts"]
-        validate_metadata(doc, "std.sdk_generic")
+        self.validate_document(doc, "std.sdk_generic")
         for bad in ([], [2, *facts[1:]], [3.0, *facts[1:]], [3, "", *facts[2:]],
                     [*facts[:2], "bad", []], [*facts[:3], {}], [*facts[:3], [[]]]):
             with self.subTest(facts=bad), self.assertRaises(ValueError):
-                validate_metadata(dict(doc, summary=dict(doc["summary"], semantic_facts=bad)), "std.sdk_generic")
+                self.validate_document(dict(doc, summary=dict(doc["summary"], semantic_facts=bad)), "std.sdk_generic")
         for bad in (dict(version=True), dict(version=4), dict(semantic_fingerprint=""),
                     dict(summary=dict(semantic_facts=facts))):
             with self.subTest(fields=bad), self.assertRaises(ValueError):
-                validate_metadata({**doc, **bad}, "std.sdk_generic")
-        validate_metadata(dict(version=1, fingerprint="legacy", summary={}), "std.sdk_generic")
-        validate_metadata(dict(version=2, fingerprint="legacy", summary=dict(
+                self.validate_document({**doc, **bad}, "std.sdk_generic")
+        self.validate_document(dict(version=1, fingerprint="legacy", summary={}), "std.sdk_generic")
+        self.validate_document(dict(version=2, fingerprint="legacy", summary=dict(
             semantic_facts=[2, *facts[1:]])), "std.sdk_generic")
 
     def test_v3_fact_invariants(self):
@@ -87,7 +101,7 @@ class StageBSdkTests(unittest.TestCase):
             declarations = dict(methods=[fn], structs=[dict(name="Box")])
             # Rehash malformed rows so a digest mismatch cannot mask a decoder bug.
             doc = self.metadata(rows, **(declarations | changes))
-            validate_metadata(doc, "std.sdk_generic")
+            self.validate_document(doc, "std.sdk_generic")
 
         check([row, nominal])
         for index, bad in ((0, 128), (0, 1), (1, 128), (2, 7), (3, 5), (4, 6), (5, 0),
@@ -109,7 +123,7 @@ class StageBSdkTests(unittest.TestCase):
         doc = self.metadata([row], methods=[fn])
         doc["summary"]["semantic_facts"][2] = "d"*64
         with self.assertRaises(ValueError):
-            validate_metadata(doc, "std.sdk_generic")
+            self.validate_document(doc, "std.sdk_generic")
 
     def test_unused_battery_does_not_change_binary(self):
         for target in ("native", "wasm32-unknown-unknown"):
@@ -172,7 +186,7 @@ class StageBSdkTests(unittest.TestCase):
                 assert records["abi"] == SDK_ABI
                 assert {"std.http", "std.crypto", "std.compress"} <= records["packages"].keys()
                 for name, row in records["packages"].items():
-                    metadata = json.load(package.extractfile(f"{generation}/{row['bmeta']}"))
+                    metadata = package.extractfile(f"{generation}/{row['bmeta']}").read().decode("utf-8")
                     validate_metadata(metadata, name)
                     archive_bytes = package.extractfile(f"{generation}/{row['archive']}").read()
                     assert archive_bytes.startswith(b"!<arch>\n"), name

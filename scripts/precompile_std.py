@@ -115,7 +115,7 @@ def metadata_inputs(metadata, source, root):
         if not path.is_relative_to(root) or not path.is_file():
             raise ValueError(f"source outside SDK distribution for {source}: {path}")
         inputs[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return json.loads(header), inputs
+    return header.decode("utf-8"), inputs
 
 
 def valid_hex(value, width):
@@ -205,7 +205,34 @@ def declaration_key(record, kind):
     return kind, symbol, signature
 
 
-def valid_fact_section(summary, facts):
+def raw_fact_rows(header):
+    """Locate summary.semantic_facts[3] in an already validated JSON header."""
+    decoder = json.JSONDecoder()
+    separators = re.compile(r"[\s,:]*")
+
+    def member(start, field):
+        pos = separators.match(header, start + 1).end()
+        found = None
+        while header[pos] != "}":
+            key, end = decoder.raw_decode(header, pos)
+            pos = separators.match(header, end).end()
+            if key == field:
+                found = pos  # Match json.loads' last-key-wins behavior.
+            _, end = decoder.raw_decode(header, pos)
+            pos = separators.match(header, end).end()
+        return found
+
+    summary = member(separators.match(header).end(), "summary")
+    facts = member(summary, "semantic_facts")
+    pos = separators.match(header, facts + 1).end()
+    for _ in range(3):
+        _, end = decoder.raw_decode(header, pos)
+        pos = separators.match(header, end).end()
+    _, end = decoder.raw_decode(header, pos)
+    return header[pos:end]
+
+
+def valid_fact_section(summary, facts, header):
     owner = summary.get("package")
     if not isinstance(owner, str) or not FACT_NAME.fullmatch(owner):
         return False
@@ -234,7 +261,7 @@ def valid_fact_section(summary, facts):
         if exports.get(key) != len(row[3]) or (previous is not None and key <= previous):
             return False
         previous = key
-    payload = f"kova.semantic-facts.v3\n{owner}\n{target}\n{canonical_json(rows)}"
+    payload = f"kova.semantic-facts.v3\n{owner}\n{target}\n{raw_fact_rows(header)}"
     return blake3_256(payload.encode()).hex() == digest
 
 
@@ -274,7 +301,8 @@ def valid_fact_row(row):
     return True
 
 
-def validate_metadata(document, name):
+def validate_metadata(header, name):
+    document = json.loads(header)
     if not isinstance(document, dict):
         raise ValueError(f"invalid metadata emitted for {name}")
     version = document.get("version")
@@ -297,7 +325,7 @@ def validate_metadata(document, name):
                            ("l1_public_contract", "l2_private_impl_summary", "l3_entry_abi"))
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_ .-]*", facts[1])
                 or not valid_hex(facts[2], 64) or not isinstance(facts[3], list)
-                or not valid_fact_section(summary, facts)):
+                or not valid_fact_section(summary, facts, header)):
             raise ValueError(f"invalid v3 metadata emitted for {name}")
     return summary
 
@@ -327,8 +355,8 @@ def precompile(args, root, staging):
         source = root / relative
         options = [source, f"--target={args.target}", "--opt=0", "--backend=llvm"]
         invoke([args.kova, "check", *options, "--emit-sema-json", "--emit-bmeta"], root, env, log, metadata)
-        document, inputs = metadata_inputs(metadata, source, root)
-        summary = validate_metadata(document, name)
+        header, inputs = metadata_inputs(metadata, source, root)
+        summary = validate_metadata(header, name)
         invoke([args.kova, "check", *options, "--emit-llvm"], root, env, log, ir)
         isolated, exports = archive_ir(ir.read_text(encoding="utf-8"), summary)
         ir.write_text(isolated, encoding="utf-8", newline="\n")
