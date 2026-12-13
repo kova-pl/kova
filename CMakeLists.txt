@@ -3042,6 +3042,8 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
+set_property(TEST kova_tls_sanitizers_freestanding_kov1433 APPEND PROPERTY ENVIRONMENT
+    "KOVA_TEST_RUNTIME=$<TARGET_FILE:keel_rt>" "KOVA_TEST_CRT=${_keel_msvc_runtime}")
 set_tests_properties(kova_progressive_lint_phase2_cfg kova_llvm_zero_ll_bootstrap
     PROPERTIES TIMEOUT 1200)
 
