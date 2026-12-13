@@ -163,7 +163,7 @@ class StdlibPre10HygieneTests(unittest.TestCase):
         cls.l0_sources = {
             path: (package, exports)
             for path, (package, exports, _) in scan_std(ROOT)[0].items()
-            if policy["packages"][".".join(path.parts[:2])]["tier"] == "core"
+            if policy["packages"][".".join(path.parts[:2])]["tier"] == "TIER1_FREEZE"
         }
 
     def test_l0_symbol_budget(self):
