@@ -2276,6 +2276,37 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     return call
 }
 
+// Inference has already captured and moved implicit arguments. For an
+// explicit type argument collect the operand here, using the same move bit.
+// Lower in the caller so the cleanup edges retain the caller's effect scope.
+fn lower_prelude_drop(st: CompilerState, pos: i64, template: i64, types: i64, explicit: i64,
+                      operands: i64, positions: i64) -> String {
+    let ty = ivec_get(types, 0)
+    if explicit != 0 {
+        let moves = ivec_get(ivec_get(template, 3), 11)
+        let _count = collect_arguments(st, "drop", types, moves, operands, false)
+    }
+    let argc = ivec_len(ivec_get(operands, 2))
+    check_call_arity(st, pos, "drop", 1, argc)
+    if argc != 1 || ty < 0 || ty == TY_VOID {
+        if argc == 1 { report_error_at(st, pos, "E0202", "drop requires a value of type T") }
+        set_last_ty(st, TY_ERROR)
+        return "(void)"
+    }
+    if explicit == 0 { coerce_operand(st, operands, 0, ivec_get(positions, 0), ty, "drop") }
+    set_last_ty(st, TY_VOID)
+    if linear_obligation(st, ty) == 1 {
+        report_error_at(st, pos, "E0709", "consume an `@must_use` owner explicitly")
+        return "(void)"
+    }
+    if ivec_get(ivec_get(operands, 3), 0) != 0 {
+        report_error_at(st, pos, "E0713", "cannot drop a borrowed value")
+        return "(void)"
+    }
+    emit_operand_preludes(st, operands, -1)
+    return drop_in_place(st, pos, ty, svec_get(ivec_get(operands, 0), 0))
+}
+
 fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i64, explicit: i64,
                           owner: i64, operands: i64, through_bound: bool) -> String {
     let mut noun: String = "function"
@@ -2330,6 +2361,9 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
             ivec_set(type_args, impl_count + i, ivec_get(explicit, i))
             i += 1
         }
+    }
+    if template == read_state_cell(st.drop_template) {
+        return lower_prelude_drop(st, pos, template, type_args, explicit, operands, positions)
     }
     let id: i64 = specialize_function(st, pos, name, template, type_args, owner)
     if id < 0 {
