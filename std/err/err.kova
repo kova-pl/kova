@@ -38,8 +38,6 @@ extern "C" fn keel_cold_err_format_chain(handle: i64) -> String
 extern "C" fn keel_cold_err_free(handle: i64) -> void
 extern "C" fn keel_cold_err_live_count() -> i64
 
-struct ColdErrorTag {}
-
 // Frame text borrows storage from the owning AnyError.
 pub struct ErrorFrame {
     pub code: String,
@@ -78,7 +76,7 @@ impl ErrorFrames {
 // __adopt_raw returns this single handle through an extern "C" callback.
 @repr(c)
 pub struct AnyError {
-    handle: OpaqueHandle[ColdErrorTag],
+    word: i64,
 }
 
 struct PendingColdCauses {
@@ -120,7 +118,7 @@ impl AnyError {
 
     // Stage-1 appends a numeric source site to direct calls.
     fn __coded_at(code: String, message: String, site_id: u32) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message, site_id) }) }
+        return AnyError { word: unsafe { keel_cold_err_new(code, message, site_id) } }
     }
 
     pub fn context(self, message: String) -> AnyError {
@@ -136,7 +134,7 @@ impl AnyError {
     }
 
     fn __context_coded_at(self, code: String, message: String, site_id: u32) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_context(self.handle.raw(), code, message, site_id) }) }
+        return AnyError { word: unsafe { keel_cold_err_context(self.word, code, message, site_id) } }
     }
 
     fn __msg_at(message: String, site_id: u32) -> AnyError {
@@ -161,7 +159,7 @@ impl AnyError {
         }
         defer __free_state(address)
         for i in 0..count {
-            unsafe { ptr_store[i64](address, i, children[i].handle.raw()) }
+            unsafe { ptr_store[i64](address, i, children[i].word) }
         }
         let handle = unsafe {
             let handles = ptr.from_addr[*const i64](builtin.lossy_to[usize](address))
@@ -169,7 +167,7 @@ impl AnyError {
         }
         assert_msg(handle != 0, "cold error aggregation failed")
         transferred = true
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(handle) }
+        return AnyError { word: handle }
     }
 
     // The value is deliberately never passed to the runtime.
@@ -182,55 +180,55 @@ impl AnyError {
     }
 
     fn __with_field(self, key: String, val: String, opaque: bool) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_with_field(self.handle.raw(), key, val, opaque) }) }
+        return AnyError { word: unsafe { keel_cold_err_with_field(self.word, key, val, opaque) } }
     }
 
     fn __shares_packet(self, other: AnyError) -> bool {
-        return unsafe { keel_cold_err_same_packet(self.handle.raw(), other.handle.raw()) }
+        return unsafe { keel_cold_err_same_packet(self.word, other.word) }
     }
 
     fn __pin_packet(self) -> bool {
-        return unsafe { keel_cold_err_pin_packet(self.handle.raw()) }
+        return unsafe { keel_cold_err_pin_packet(self.word) }
     }
 
     fn __unpin_packet(self) -> void {
-        unsafe { keel_cold_err_unpin_packet(self.handle.raw()) }
+        unsafe { keel_cold_err_unpin_packet(self.word) }
     }
 
     @internal
     pub fn __unpin_and_destroy(move self) -> void {
-        let handle = self.handle.raw()
+        let handle = self.word
         unsafe { keel_cold_err_unpin_packet(handle) }
         unsafe { keel_cold_err_free(handle) }
     }
 
-    pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.handle.raw()) } }
-    pub fn message(self) -> String { return unsafe { keel_cold_err_message(self.handle.raw()) } }
-    pub fn root_message(self) -> String { return unsafe { keel_cold_err_root_message(self.handle.raw()) } }
-    pub fn root_code(self) -> String { return unsafe { keel_cold_err_root_code(self.handle.raw()) } }
-    pub fn depth(self) -> i64 { return unsafe { keel_cold_err_depth(self.handle.raw()) } }
+    pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.word) } }
+    pub fn message(self) -> String { return unsafe { keel_cold_err_message(self.word) } }
+    pub fn root_message(self) -> String { return unsafe { keel_cold_err_root_message(self.word) } }
+    pub fn root_code(self) -> String { return unsafe { keel_cold_err_root_code(self.word) } }
+    pub fn depth(self) -> i64 { return unsafe { keel_cold_err_depth(self.word) } }
     pub fn cause_count(self) -> i64 {
-        return unsafe { keel_cold_err_cause_count(self.handle.raw()) }
+        return unsafe { keel_cold_err_cause_count(self.word) }
     }
 
     // Runtime bridges transfer ownership of the cold packet.
     @internal
-    pub fn __take_raw(move self) -> i64 { return self.handle.raw() }
+    pub fn __take_raw(move self) -> i64 { return self.word }
 
     // Calling this bridge requires unsafe. The handle must own a live packet.
     @internal
     pub fn __adopt_raw() -> extern "C" fn(i64) -> AnyError {
         let adopt: extern "C" fn(i64) -> AnyError = |handle: i64| {
-            return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(handle) }
+            return AnyError { word: handle }
         }
         return adopt
     }
 
     pub fn has_code(self, code: String) -> bool {
-        return unsafe { keel_cold_err_has_code(self.handle.raw(), code) }
+        return unsafe { keel_cold_err_has_code(self.word, code) }
     }
     pub fn frames(self) -> ErrorFrames {
-        let owner = self.handle.raw()
+        let owner = self.word
         return ErrorFrames { owner: owner, cursor: unsafe { keel_cold_err_first_frame(owner) }, depth: 0 }
     }
     pub fn find_code(self, code: String) -> Option[ErrorFrame] {
@@ -244,12 +242,12 @@ impl AnyError {
         return None
     }
     pub fn format_json(self) -> String {
-        return unsafe { keel_cold_err_format_json(self.handle.raw()) }
+        return unsafe { keel_cold_err_format_json(self.word) }
     }
     pub fn format_chain(self) -> String {
-        return unsafe { keel_cold_err_format_chain(self.handle.raw()) }
+        return unsafe { keel_cold_err_format_chain(self.word) }
     }
-    pub fn destroy(move self) -> void { unsafe { keel_cold_err_free(self.handle.raw()) } }
+    pub fn destroy(move self) -> void { unsafe { keel_cold_err_free(self.word) } }
     pub fn live_count() -> i64 { return unsafe { keel_cold_err_live_count() } }
 }
 
