@@ -526,6 +526,11 @@ KEEL_WASM_ABI int64_t keel_buf_data_address(int64_t h) {
     return b ? (int64_t)(uintptr_t)b->data : 0;
 }
 
+KEEL_WASM_ABI int64_t keel_buf_capacity(int64_t h) {
+    const keel_c_strbuf_t* b = (const keel_c_strbuf_t*)(intptr_t)h;
+    return b && b->cap ? (int64_t)(b->cap - 1) : 0;
+}
+
 KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return;

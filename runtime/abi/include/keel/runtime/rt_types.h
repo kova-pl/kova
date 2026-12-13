@@ -165,6 +165,7 @@ int64_t keel_buf_data_address(int64_t h);
  * Free with the same prefix size. */
 int64_t keel_buf_new_with_prefix(int64_t bytes);
 void keel_buf_free_with_prefix(int64_t h, int64_t bytes);
+int64_t keel_buf_capacity(int64_t h);
 void keel_buf_reset(int64_t h);
 /* Consume validated UTF-8 bytes and store the String value in buffer storage.
  * The returned address is valid until the next write or free. */
