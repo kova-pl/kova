@@ -57,7 +57,14 @@ def harness(compiler, work, opt):
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
     run(*launch, staged_compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
-    run(exe, HERE)
+    # The verifier and fixture mutations match LF-delimited labels literally.
+    # Read in universal newline mode even on CRLF checkouts.
+    fixtures = work / "fixtures"
+    fixtures.mkdir()
+    for pattern in ("*.ll", "*.kir"):
+        for path in HERE.glob(pattern):
+            (fixtures / path.name).write_bytes(path.read_text(encoding="utf-8").encode("utf-8"))
+    run(exe, fixtures)
 
 
 def noop_verifier_gate(compiler, work, env, opt):
