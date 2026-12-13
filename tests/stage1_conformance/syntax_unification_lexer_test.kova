@@ -15,6 +15,11 @@ fn lexer_fixture(src: String) -> CompilerState {
     return st
 }
 
+fn require_migration(st: CompilerState) {
+    assert_eq(error_count(st), 1)
+    assert_eq(svec_get(st.diagnostic_strings, 1), "E0920")
+}
+
 fn require_token(st: CompilerState, pos: i64, kind: i64, text: String, offset: i64) {
     assert_eq(ivec_get(st.tok_kinds, pos), kind)
     assert_eq(svec_get(st.tok_texts, pos), text)
@@ -24,7 +29,7 @@ fn require_token(st: CompilerState, pos: i64, kind: i64, text: String, offset: i
 
 fn test_question_operators() {
     let st = lexer_fixture("a?.b??c? ++ + ? . ? ? ??? ?.?")
-    assert_eq(error_count(st), 0)
+    require_migration(st) // ++
     assert_eq(ivec_len(st.tok_kinds), 17)
     require_token(st, 0, TOK_IDENT, "a", 0)
     require_token(st, 1, TOK_QUESTION_DOT, "?.", 1)
@@ -154,7 +159,7 @@ fn require_keyword(word: String, kind: i64) {
     let contextual = kind == TOK_KW_FROZEN
     assert_eq(fmt_keyword_kind(word), if contextual { TOK_IDENT } else { kind })
     let st = lexer_fixture(word + " " + word + "x")
-    assert_eq(error_count(st), 0)
+    if kind == TOK_KW_ORELSE { require_migration(st) } else { assert_eq(error_count(st), 0) }
     assert_eq(ivec_len(st.tok_kinds), 3)
     let parser_kind = if kind == TOK_KW_ORELSE { TOK_ORELSE }
         else if kind == TOK_KW_CATCH { TOK_CATCH } else { TOK_IDENT }
@@ -205,18 +210,18 @@ fn test_keyword_inventory() {
     require_keyword("dyn", TOK_KW_DYN)
     require_keyword("own", TOK_KW_OWN)
     require_keyword("as", TOK_KW_AS)
-    require_keyword("test", TOK_KW_TEST)
+    require_keyword("test", TOK_IDENT)
     require_keyword("extern", TOK_KW_EXTERN)
     require_keyword("unsafe", TOK_KW_UNSAFE)
-    require_keyword("fuzz", TOK_KW_FUZZ)
-    require_keyword("bench", TOK_KW_BENCH)
+    require_keyword("fuzz", TOK_IDENT)
+    require_keyword("bench", TOK_IDENT)
     assert_eq(keyword_kind("_"), TOK_UNDERSCORE)
     assert_eq(keyword_kind("Package"), TOK_IDENT)
     assert_eq(keyword_kind("lazy"), TOK_IDENT)
     assert_eq(fmt_contextual_keyword("frozen", TOK_KW_REF), TOK_KW_FROZEN)
     assert_eq(fmt_contextual_keyword("frozen", TOK_IDENT), TOK_IDENT)
     let lazy = lexer_fixture("lazy import lib lazy imported")
-    assert_eq(ivec_len(lazy.lazy_import_positions), 1)
+    require_migration(lazy)
     require_token(lazy, 0, TOK_IDENT, "import", 5)
     require_token(lazy, 2, TOK_IDENT, "lazy", 16)
 }
@@ -236,13 +241,14 @@ fn test_template_tags() {
     for word in ["sql", "cmd", "log"] {
         assert(!template_tag(word))
         assert(!fmt_template_tag(word))
-        let retired = lexer_fixture(word + "\"text\"")
-        assert_eq(error_count(retired), 1)
+        require_migration(lexer_fixture(word + "\"\""))
+        require_migration(lexer_fixture(word + "\"text\""))
     }
     for word in ["f", "sql", "cmd", "log"] {
         assert(!template_tag(word + "x"))
         assert(!fmt_template_tag(word + "x"))
         let plain = lexer_fixture(word + " \"text\" " + word + "x\"text\"")
+        assert_eq(error_count(plain), 0)
         assert_eq(ivec_len(plain.tok_kinds), 5)
         assert_eq(ivec_get(plain.tok_kinds, 0), TOK_IDENT)
         assert_eq(ivec_get(plain.tok_kinds, 2), TOK_IDENT)
@@ -254,7 +260,7 @@ fn test_template_tags() {
 fn test_operator_classification() {
     let src = "-> => ++ += -= *= /= %= &= |= ^= <<= >>= << >> == != <= >= && || + - * / % & | ^ < > = ! ~ ??"
     let st = lexer_fixture(src)
-    assert_eq(error_count(st), 0)
+    require_migration(st) // ++
     let mut i = 0
     while i < ivec_len(st.tok_kinds) - 1 {
         assert(fmt_is_operator(ivec_get(st.tok_kinds, i)))
