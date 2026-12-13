@@ -47,7 +47,7 @@ class VerifierCliTests(unittest.TestCase):
             cwd=ROOT, check=True, timeout=180,
         )
 
-    def identity_receipt(self):
+    def identity_receipt(self, *, two_goals=False):
         analysis = self.scratch / "identity.json"
         receipt = self.scratch / "identity-receipt.json"
         document = {"schema": "keel.analysis.v1", "has_todo": False, "functions": [{
@@ -56,11 +56,28 @@ class VerifierCliTests(unittest.TestCase):
             "annotations": [{"name": "ensures", "arguments": [{"source": '"result == x"'}]}],
             "kir_body": [["FN", "fixture_identity", "i64", "x:i64"], ["RET", ["var", "x"]]],
         }]}
+        if two_goals:
+            document["functions"][0]["annotations"].append(
+                {"name": "ensures", "arguments": [{"source": '"result >= x"'}]})
         analysis.write_text(json.dumps(document))
         subprocess.run([self.verifier, "verify", f"--analysis-json={analysis}", f"--emit-receipt={receipt}"],
                        env={**os.environ, "Z3_BIN": self.z3}, check=True, timeout=60)
         subprocess.run([self.verifier, "verify-receipt", receipt, analysis], check=True, timeout=10)
         return analysis, receipt
+
+    def test_discharge_set_is_exact_and_order_independent(self):
+        analysis, receipt = self.identity_receipt(two_goals=True)
+        original = json.loads(receipt.read_text())
+        report, = original["functions"]
+        first, second = report["discharges"]
+        self.assertNotEqual(first["vc_id"], second["vc_id"])
+        for rows, status in (([second, first], 0), ([first, first], 1), ([second], 1),
+                             ([first, dict(second, verdict="UNKNOWN")], 1)):
+            with self.subTest(rows=rows):
+                report["discharges"] = rows
+                receipt.write_text(json.dumps(original))
+                result = subprocess.run([self.verifier, "verify-receipt", receipt, analysis], timeout=10)
+                self.assertEqual(result.returncode, status)
 
     def test_rejects_incomplete_or_invalid_discharges(self):
         analysis, receipt = self.identity_receipt()
