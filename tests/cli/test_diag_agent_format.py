@@ -333,6 +333,23 @@ def test_watch_and_driver_failures(kova):
     assert not result.stderr and trace["traces"] == [] and "unsupported target" in trace["error"], trace
 
 
+def test_hir_notes(kova):
+    source = kova.source("field.kova", "struct UserLayout { borrowed: ref i64 }\n")
+    clean = kova.source("other.kova", "fn other() {}\n")
+    for inputs in ((source,), (source, clean)):
+        result = kova.run("check", *inputs, status=1)
+        assert any(b"E0901" in line and b"(note: UserLayout.borrowed)" in line
+                   for line in (result.stdout + result.stderr).splitlines()), result
+        records, _ = ndjson(kova.run("check", "--format=agent", *inputs, status=1))
+        field = next(r for r in records if r["code"] == "E0901")
+        assert field["note"] == "UserLayout.borrowed" and "callee" not in field, field
+    name = "Long" + "a" * 120
+    source = kova.source("long_field.kova", f"struct {name} {{ borrowed: ref i64 }}\n")
+    records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+    note = next(r["note"] for r in records if r["code"] == "E0901")
+    assert note.endswith("…") and len(note.encode()) <= 96
+
+
 def test_explain_and_trace(kova):
     for code in RULES:
         result = kova.run("explain", "--diagnostic", code)
@@ -354,7 +371,14 @@ def test_explain_and_trace(kova):
             {"symbol": "E0707", "coro_frame_bytes": 32},
         ],
     }))
-    for args in (("frame", metadata), ("E0707",)):
+    assert b"explain [--diagnostic] <CODE>" in kova.run("--help").stdout
+    assert b"explain [--diagnostic] <CODE>" in kova.run("explain", "--help").stdout
+    for code in ("E0707", "W0116", "CLI1234"):
+        status = 0 if code == "E0707" else 1
+        assert kova.run("explain", code, status=status).stdout == kova.run(
+            "explain", "--diagnostic", code, status=status,
+        ).stdout
+    for args in (("frame",), ("E0707", metadata)):
         positional = json.loads(kova.run("explain", *args).stdout)
         assert positional["schema"] == "kova.explain.v1" and positional["symbol"] == args[0], positional
 
@@ -388,5 +412,6 @@ if __name__ == "__main__":
         test_legacy_json_bytes(kova)
         test_entry_points(kova)
         test_watch_and_driver_failures(kova)
+        test_hir_notes(kova)
         test_explain_and_trace(kova)
     print("Agent diagnostic CLI regression tests passed")

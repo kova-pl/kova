@@ -599,6 +599,24 @@ fn main() -> i64 {
         self.write("my-project/tests/extra_test.kova", '@test("extra")\nfn extra() -> void { missing() }\n')
         self.assertIn("extra_test.kova", self.invoke("test", cwd=project / "src", status=None).stderr)
 
+    def test_lsp_hir_note(self):
+        path = self.root / "field.kova"
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                "uri": path.as_uri(), "version": 1, "languageId": "kova",
+                "text": "struct UserLayout { borrowed: ref i64 }\n",
+            }})
+            + lsp_frame("shutdown", request_id=2)
+            + lsp_frame("exit")
+        )
+        _, opened, _ = lsp_responses(self.invoke("lsp", input=session).stdout)
+        diagnostics = opened["params"]["diagnostics"]
+        message = next(d["message"] for d in diagnostics if d["code"] == "E0901")
+        self.assertIn("(note: UserLayout.borrowed)", message)
+        self.assertNotIn("\n", message)
+
     def test_lsp_overlay(self):
         path = self.root / "unsaved file.kova"
         document = {"uri": path.as_uri()}

@@ -63,6 +63,22 @@ class VerifierCliTests(unittest.TestCase):
         self.assertGreater(report["total_vcs"], 0, report)
         return report
 
+    def test_usage_errors_go_to_stderr(self):
+        for args, expected in [
+            (["verify"], "requires at least one"),
+            (["--typo"], "unknown option"),
+            (["verify", "source.kova", "--typo"], "unknown option"),
+            (["verify", "--analysis-json=missing.json", "--typo"], "unknown option"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run([self.verifier, *args], capture_output=True, text=True, timeout=90)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("error:", result.stderr)
+                self.assertIn(expected, result.stderr)
+                if "--typo" in args:
+                    self.assertIn("--typo", result.stderr)
+
     def test_incomplete_helper_prevents_proof(self):
         self.assert_incomplete('fn helper() -> i64 { std.todo("pending") }', "helper()")
 
