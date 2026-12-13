@@ -62,7 +62,42 @@ class WindowsIdentityTests(unittest.TestCase):
             env["KEEL_BACKEND_RSP"] = str(response)
         return env
 
-    def run_with_image_swap(self, *, junction=False, overlay=False):
+    @staticmethod
+    def file_times(path, restore=None):
+        import _winapi
+        import ctypes
+
+        class FileBasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("CreationTime", ctypes.c_int64),
+                ("LastAccessTime", ctypes.c_int64),
+                ("LastWriteTime", ctypes.c_int64),
+                ("ChangeTime", ctypes.c_int64),
+                ("FileAttributes", ctypes.c_uint32),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if restore is None:
+            info = FileBasicInfo()
+            operation = kernel.GetFileInformationByHandleEx
+            access = 0x80  # FILE_READ_ATTRIBUTES
+        else:
+            operation = kernel.SetFileInformationByHandle
+            access = 0x100  # FILE_WRITE_ATTRIBUTES
+            # Leave FileAttributes zero so only the four timestamps change.
+            info = FileBasicInfo(*restore)
+        operation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(FileBasicInfo),
+                              ctypes.c_uint32]
+        operation.restype = ctypes.c_int
+        handle = _winapi.CreateFile(str(path), access, 7, 0, 3, 0, 0)
+        try:
+            if not operation(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return info.CreationTime, info.LastAccessTime, info.LastWriteTime, info.ChangeTime
+        finally:
+            _winapi.CloseHandle(handle)
+
+    def run_with_image_swap(self, *, junction=False, overlay=False, swap=True):
         import _winapi
         import ctypes
 
@@ -106,6 +141,7 @@ class WindowsIdentityTests(unittest.TestCase):
             (root / "hello.kova").write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
             command = subprocess.list2cmdline([str(compiler), "build", "hello.kova", "-O0",
                                                "-o", "hello.exe", f"--global-cache-dir={cache}"])
+            original_times = self.file_times(running) if overlay and not junction else None
             # CREATE_SUSPENDED maps A before any compiler code can look it up.
             process, thread, _, _ = _winapi.CreateProcess(
                 str(compiler), command, None, None, False, 0x4, self.compiler_env(),
@@ -114,9 +150,14 @@ class WindowsIdentityTests(unittest.TestCase):
                 if junction:
                     link.rmdir()
                     point_at(other)
-                else:
+                elif swap:
                     running.rename(original / "old.exe")
                     replacement.rename(running)
+                    if original_times is not None:
+                        # Rename updates ChangeTime. Restore it last and verify
+                        # on a fresh handle before the process can observe it.
+                        self.file_times(running, restore=original_times)
+                        self.assertEqual(self.file_times(running), original_times)
                 resume = ctypes.WinDLL("kernel32", use_last_error=True).ResumeThread
                 resume.argtypes = [ctypes.c_void_p]
                 resume.restype = ctypes.c_uint32
@@ -132,8 +173,10 @@ class WindowsIdentityTests(unittest.TestCase):
             self.assertTrue((root / "hello.exe").is_file())
             # An unverifiable compiler must bypass the cache. If the provider
             # located the original image, only its digest may be published.
-            for ref in cache.glob("compiler-digests/*/*.ref"):
-                self.assertEqual(ref.read_text("ascii"), expected)
+            refs = list(cache.glob("compiler-digests/*/*.ref"))
+            if swap and not refs:
+                return
+            self.assertEqual([ref.read_text("ascii") for ref in refs], [expected])
 
     def test_redirected_junction_before_first_lookup(self):
         self.run_with_image_swap(junction=True, overlay=True)
@@ -142,6 +185,8 @@ class WindowsIdentityTests(unittest.TestCase):
         self.run_with_image_swap()
 
     def test_replaced_overlay_before_first_lookup(self):
+        # The same suspended launch must publish the digest without a swap.
+        self.run_with_image_swap(overlay=True, swap=False)
         self.run_with_image_swap(overlay=True)
 
     def test_relocated_image_reuse_and_replacement(self):
