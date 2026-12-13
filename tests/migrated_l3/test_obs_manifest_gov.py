@@ -678,83 +678,56 @@ def check_manifest_cli(compiler, work):
     assert fallback["coro_frame_bytes"] is None, fallback
     assert fallback["coro_frame_includes_header_align"] is None, fallback
 
-    def lock(limit):
-        write(work / "keel.perf-lock.json", json.dumps({
-            "schema": "keel.perf-lock.v1",
-            "forbid_effects": [],
-            "frame_budgets": [{
-                "symbol": "coro_stackless_demo.spill_child",
-                "opt_mode": "-O3",
-                "require_zero_stackful_fallbacks": True,
-                "target": observed["target"],
-                "max_coro_frame_bytes": limit,
-            }],
-        }))
+    # Each --verify-perf-lock rebuilds the same -O3 coroutine fixture.
+    # Batch distinct (symbol, target, opt, specialization) keys, keeping
+    # conflicting expectations for the same key in separate builds.
+    symbol = "coro_stackless_demo.spill_child"
+    fallback_symbol = fallback["symbol"]
+    size = frame["coro_frame_bytes"]
 
-    def build_verify():
-        return run(
-            [compiler, "build", "observed.kova", "-O3", "--verify-perf-lock",
-             "-o", "observed"], cwd=work)
-
-    lock(frame["coro_frame_bytes"])
-    assert build_verify().returncode == 0
-    lock(frame["coro_frame_bytes"] - 1)
-    rejected = build_verify()
-    assert rejected.returncode == 1, transcript(rejected)
-    assert "perf-lock: coro_stackless_demo.spill_child: exceeded" in rejected.stderr, transcript(rejected)
-    assert f"({frame['coro_frame_bytes']} B)" in rejected.stderr, transcript(rejected)
-
-    def lock_frame(**overrides):
-        rule = {
-            "symbol": "coro_stackless_demo.spill_child",
+    def rule(**overrides):
+        return {
+            "symbol": symbol,
             "opt_mode": "-O3",
             "require_zero_stackful_fallbacks": True,
             "target": observed["target"],
-            "max_coro_frame_bytes": frame["coro_frame_bytes"],
+            "max_coro_frame_bytes": size,
+            **overrides,
         }
-        rule.update(overrides)
+
+    def verify(rules, expected):
         write(work / "keel.perf-lock.json", json.dumps({
             "schema": "keel.perf-lock.v1",
             "forbid_effects": [],
-            "frame_budgets": [rule],
+            "frame_budgets": rules,
         }))
+        result = run(
+            [compiler, "build", "observed.kova", "-O3", "--verify-perf-lock",
+             "-o", "observed"], cwd=work)
+        assert result.returncode == int(bool(expected)), transcript(result)
+        messages = [line for line in result.stderr.splitlines() if line.startswith("perf-lock:")]
+        assert messages == expected, transcript(result)
 
-    def check_frame_failure(**overrides):
-        lock_frame(**overrides)
-        result = build_verify()
-        assert result.returncode == 1, transcript(result)
-        messages = [
-            line for line in result.stderr.splitlines()
-            if line.startswith("perf-lock:")
-        ]
-        assert len(messages) == 1, transcript(result)
-        return messages[0]
-
-    assert check_frame_failure(
-        coro_frame_includes_header_align=False) == (
-            "perf-lock: coro_stackless_demo.spill_child: missing_mapping "
-            f"({frame['coro_frame_bytes']} B)"), transcript(rejected)
-    assert check_frame_failure(
-        generic_specialization="spill_child[Bytes]") == (
-            "perf-lock: coro_stackless_demo.spill_child: missing_mapping"), transcript(rejected)
-    assert check_frame_failure(symbol="coro_stackless_demo.not_emitted") == (
-        "perf-lock: coro_stackless_demo.not_emitted: missing_mapping"), transcript(rejected)
-    lock_frame(opt_mode="-O2")
-    assert build_verify().returncode == 0
-    lock_frame(target="aarch64-linux-gnu")
-    assert build_verify().returncode == 0
-
-    fallback_symbol = fallback["symbol"]
-    lock_frame(symbol=fallback_symbol, max_coro_frame_bytes=0)
-    rejected_fallback = build_verify()
-    assert rejected_fallback.returncode == 1, transcript(rejected_fallback)
-    assert rejected_fallback.stderr.splitlines() == [
-        f"perf-lock: {fallback_symbol}: fallback"], transcript(rejected_fallback)
-    lock_frame(symbol=fallback_symbol, max_coro_frame_bytes=0,
-               require_zero_stackful_fallbacks=False)
-    assert build_verify().returncode == 0
-    lock_frame()
-    assert build_verify().returncode == 0
+    verify([
+        rule(),
+        rule(opt_mode="-O2", max_coro_frame_bytes=0),
+        rule(target="wasm32-unknown-unknown", max_coro_frame_bytes=0),
+        rule(symbol=fallback_symbol, max_coro_frame_bytes=0, require_zero_stackful_fallbacks=False),
+    ], [])
+    verify([
+        rule(max_coro_frame_bytes=size - 1),
+        rule(generic_specialization="spill_child[Bytes]"),
+        rule(symbol="coro_stackless_demo.not_emitted"),
+        rule(symbol=fallback_symbol, max_coro_frame_bytes=0),
+    ], [
+        f"perf-lock: {symbol}: exceeded ({size} B)",
+        f"perf-lock: {symbol}: missing_mapping",
+        "perf-lock: coro_stackless_demo.not_emitted: missing_mapping",
+        f"perf-lock: {fallback_symbol}: fallback",
+    ])
+    verify([rule(coro_frame_includes_header_align=False)], [
+        f"perf-lock: {symbol}: missing_mapping ({size} B)",
+    ])
 
     generic_source = (work / "observed.kova").read_text()
     declaration = "fn spill_child("
