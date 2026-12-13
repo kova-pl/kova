@@ -183,7 +183,9 @@ fn extern_abi(st: CompilerState) -> i64 {
 }
 
 fn qualified_package(st: CompilerState, module: i64) -> bool {
-    return module >= 0 && ivec_get(st.qualified_packages, 1) != 0 && sym_index_find(st.qualified_packages, svec_get(st.module_packages, module)) >= 0
+    return module >= 0 && (module == read_state_cell(st.drop_module) ||
+        (ivec_get(st.qualified_packages, 1) != 0 &&
+            sym_index_find(st.qualified_packages, svec_get(st.module_packages, module)) >= 0))
 }
 
 fn package_symbol(owner: String, name: String) -> String {
@@ -328,10 +330,20 @@ fn primary_import_variant(st: CompilerState, module: i64, name: String) -> i64 {
     return -1
 }
 
+fn prelude_name(st: CompilerState, name: String, type_only: bool) -> String {
+    if name == "Drop" && builtin_drop_trait(st) >= 0 ||
+        (!type_only && name == "drop" && read_state_cell(st.drop_template) != 0) {
+        return package_symbol("std.prelude", name)
+    }
+    return name
+}
+
 fn local_package_name(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
     let owner = package_name(st, pos)
     let canonical = package_member_name(st, owner, name, type_only)
     if package_member_position(st, canonical, type_only) >= 0 { return canonical }
+    let fallback = prelude_name(st, name, type_only)
+    if fallback != name { return fallback }
     if package_member_position(st, name, type_only) >= 0 {
         report_error_at(st, pos, "E0152", "`" + name + "` requires a file-local package qualifier")
         return canonical
@@ -375,7 +387,10 @@ fn resolve_metadata_value_name(st: CompilerState, pos: i64, name: String) -> Str
 }
 
 fn resolve_package_type_name(st: CompilerState, pos: i64, name: String) -> String {
-    if !qualified_package(st, token_package(st, pos)) { return name }
+    if !qualified_package(st, token_package(st, pos)) {
+        if name == "Drop" && package_type_position(st, name) < 0 { return prelude_name(st, name, true) }
+        return name
+    }
     if metadata_declaration(st, pos) && peek_kind(st) == TOK_DOT {
         let mut owner = name
         let mut member = name
