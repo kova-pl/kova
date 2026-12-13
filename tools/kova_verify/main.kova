@@ -1,14 +1,17 @@
 //! Native `kova-verify` / `kova verify` CLI Executable (100% Pure Kova, Zero Python).
 //!
 //! Usage:
-//!   kova verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]
-//!   kova-verify verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]
+//!   kova verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof] [--format=agent] [--diagnostic-page=N]
+//!   kova-verify verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof] [--format=agent] [--diagnostic-page=N]
 //!   kova-verify verify-receipt <receipt.json> <analysis.json>
 //!   kova-verify diagnose <receipt.json> --failed-check=<tag>
 
 package kova_verify
 
 import json_ast.{str_has_prefix, str_sub}
+import stage1.driver_diag_agent.{agent_report}
+import std.json.{JsonBuilder}
+import std.text.{parse_i64, trim}
 import std.mem.{ArenaMgr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -16,7 +19,7 @@ import std.fs.{path_join}
 import std.io.{eprintln}
 import std.process.{current_args, current_pid, exit}
 import verifier_driver.{
-    default_kova_bin, default_tmp_dir, default_z3_bin,
+    UnitVerifySummary, default_kova_bin, default_tmp_dir, default_z3_bin,
     diagnose_incident_from_receipt, fs_read_any, fs_remove_any, fs_write_any,
     render_receipt_json, run_kova_emit_analysis, verify_analysis_json_str_opts,
     verify_receipt_matches_analysis,
@@ -24,8 +27,8 @@ import verifier_driver.{
 
 fn print_usage() -> void {
     println("kova-verify (pure-Kova annotation-driven formal verifier)")
-    println("  kova verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]")
-    println("  kova-verify verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof]")
+    println("  kova verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof] [--format=agent] [--diagnostic-page=N]")
+    println("  kova-verify verify <file.kova ...> [--analysis-json=<path>] [--emit-receipt=<path>] [--filter=<substr>] [--solver-proof] [--format=agent] [--diagnostic-page=N]")
     println("  kova-verify verify-receipt <receipt.json> <analysis.json>")
     println("  kova-verify diagnose <receipt.json> --failed-check=<tag>")
 }
@@ -36,6 +39,52 @@ fn main() -> void {
     with (mem: arena) { run_cli() }
 }
 
+fn verify_diagnostic(mut json: JsonBuilder, file: String, line: i64, reason: String, message: String, warning: bool) {
+    json.begin_object()
+    json.field_str("code", if str_has_prefix(message, "E0242:") { "E0242" } else { "E0000" })
+    json.field_str("reason", reason)
+    json.field_str("severity", if warning { "warning" } else { "error" })
+    json.field_str("file", if file == "" { "<verify>" } else { file })
+    json.field_i64("line", line)
+    json.field_i64("col", 1)
+    json.field_str("message", message)
+    json.end_object()
+}
+
+fn verify_error(agent: bool, message: String) {
+    if !agent { eprintln("error: " + message); return }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.begin_field_array("diagnostics")
+    verify_diagnostic(mut json, "<cli>", 1, "verify", message, false)
+    json.end_array()
+    json.end_object()
+    println(trim(agent_report(json.finish(), false, 0)))
+}
+
+fn verify_agent(mut summary: UnitVerifySummary, page: i64) {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.begin_field_array("diagnostics")
+    let mut errors = 0
+    let rows = summary.reports.as_slice()
+    for row in rows {
+        if row.verdict == "PROVED" { continue }
+        let trusted = row.verdict == "TRUSTED_ASSUMPTION"
+        if !trusted { errors += 1 }
+        verify_diagnostic(mut json, row.file_path, row.line, row.verdict,
+            row.qualified_name + ": " + row.verdict + " " + row.failure_detail, trusted)
+    }
+    if !summary.all_passed && errors == 0 {
+        verify_diagnostic(mut json, "<verify>", 1, "no_proof", "No selected contract was proved", false)
+    }
+    json.end_array()
+    json.end_object()
+    println(trim(agent_report(json.finish(), summary.all_passed, page)))
+}
+
 fn run_cli() -> void {
     let argv = current_args()
     if argv.len() < 2 {
@@ -43,9 +92,13 @@ fn run_cli() -> void {
         exit(2)
         return
     }
+    let mut agent = false
+    for index in 1..argv.len() {
+        if argv.index_get(index) == "--format=agent" { agent = true }
+    }
     for index in 1..argv.len() {
         if argv.index_get(index) == "--kernel-check" {
-            eprintln("error: --kernel-check is not yet implemented; use --solver-proof for solver transcript verification")
+            verify_error(agent, "--kernel-check is not yet implemented; use --solver-proof for solver transcript verification")
             exit(2)
             return
         }
@@ -68,6 +121,7 @@ fn run_cli() -> void {
         let mut emit_receipt = ""
         let mut filter = ""
         let mut solver_proof = false
+        let mut page = 0
         let mut i = arg_start
         while i < argv.len() {
             let a = argv.index_get(i)
@@ -79,8 +133,17 @@ fn run_cli() -> void {
                 filter = str_sub(a, 9, a.len())
             } else if a == "--solver-proof" {
                 solver_proof = true
+            } else if a == "--format=agent" {
+                agent = true
+            } else if agent && str_has_prefix(a, "--diagnostic-page=") {
+                page = parse_i64(str_sub(a, 18, a.len())) ?? 0
+                if page < 1 {
+                    verify_error(agent, "diagnostic page must be a positive integer")
+                    exit(2)
+                    return
+                }
             } else if str_has_prefix(a, "--") {
-                eprintln("error: unknown option for kova verify: " + a)
+                verify_error(agent, "unknown option for kova verify: " + a)
                 exit(2)
                 return
             } else {
@@ -93,7 +156,7 @@ fn run_cli() -> void {
         let mut cleanup_analysis = false
         if analysis_path == "" {
             if targets.len() == 0 {
-                eprintln("error: `kova verify` requires at least one .keel/.kova file or --analysis-json=<path>")
+                verify_error(agent, "`kova verify` requires at least one .keel/.kova file or --analysis-json=<path>")
                 exit(2)
                 return
             }
@@ -101,14 +164,14 @@ fn run_cli() -> void {
             cleanup_analysis = true
             let kova_bin = default_kova_bin()
             if let Err(e) = run_kova_emit_analysis(kova_bin, targets.as_slice(), analysis_path) {
-                eprintln("error: " + e)
+                verify_error(agent, e)
                 exit(1)
                 return
             }
         }
         let analysis_txt = fs_read_any(analysis_path) catch {
             if cleanup_analysis { fs_remove_any(analysis_path) }
-            eprintln("error: failed to read analysis JSON at " + analysis_path)
+            verify_error(agent, "failed to read analysis JSON at " + analysis_path)
             exit(1)
             return
         }
@@ -117,56 +180,27 @@ fn run_cli() -> void {
         }
 
         let mut summary = verify_analysis_json_str_opts(analysis_txt, filter, default_z3_bin(), tmp_dir, solver_proof) catch reason {
-            eprintln("error: failed to parse or verify analysis JSON: " + reason)
+            verify_error(agent, if agent { reason } else { "failed to parse or verify analysis JSON: " + reason })
             exit(1)
             return
         }
 
-        println("[kova-verify] build_identity=" + summary.identity.identity_fingerprint +
-            " target=" + summary.identity.target_triple +
-            " compiler=" + summary.identity.compiler_version)
-        let mut ri = 0
-        while ri < summary.reports.len() {
-            let rows = summary.reports.as_slice()
-            let proof_tag = if rows[ri].solver_proof_parsed { " solver_proof_parsed=" + fmt_i64(rows[ri].proof_cert_steps) + "steps" } else { "" }
-            println("  [" + rows[ri].verdict + "|" + rows[ri].evidence_tier + "|" + rows[ri].smt_logic + proof_tag + "] " + rows[ri].qualified_name +
-                " (" + fmt_i64(rows[ri].discharged_vcs) + "/" + fmt_i64(rows[ri].total_vcs) + " VCs)")
-            if rows[ri].failure_detail.len() > 0 {
-                println("    reason: " + rows[ri].failure_detail)
-            }
-            if rows[ri].counterexample_model.len() > 0 {
-                println("    counterexample:\n" + rows[ri].counterexample_model)
-            }
-            ri += 1
-        }
-        println("[kova-verify] summary: functions=" + fmt_i64(summary.total_functions) +
-            " discovered=" + fmt_i64(summary.discovered_functions) +
-            " excluded=" + fmt_i64(summary.excluded_functions) +
-            " proved=" + fmt_i64(summary.proved_functions) +
-            " body_contract=" + fmt_i64(summary.body_contract_proven_functions) +
-            " refinement=" + fmt_i64(summary.refinement_proven_functions) +
-            " model=" + fmt_i64(summary.model_proven_functions) +
-            " kernel_checked=" + fmt_i64(summary.kernel_checked_functions) +
-            " solver_proof_parsed=" + fmt_i64(summary.solver_proof_parsed_functions) +
-            " trusted=" + fmt_i64(summary.trusted_functions) +
-            " refuted=" + fmt_i64(summary.refuted_functions) +
-            " unknown=" + fmt_i64(summary.unknown_functions) +
-            " vcs=" + fmt_i64(summary.discharged_vcs) + "/" + fmt_i64(summary.total_vcs) +
-            " all_passed=" + (if summary.all_passed { "true" } else { "false" }))
+        if !agent { verify_text(mut summary) }
 
         if emit_receipt.len() > 0 {
             let rec_txt = render_receipt_json(mut summary) catch reason {
-                eprintln("error: " + reason)
+                verify_error(agent, reason)
                 exit(1)
                 return
             }
             if let Err(we) = fs_write_any(emit_receipt, rec_txt) {
-                eprintln("error: " + we)
+                verify_error(agent, we)
                 exit(1)
                 return
             }
-            println("[kova-verify] receipt written: " + emit_receipt)
+            if !agent { println("[kova-verify] receipt written: " + emit_receipt) }
         }
+        if agent { verify_agent(mut summary, page) }
         if !summary.all_passed {
             exit(1)
         }
@@ -232,4 +266,38 @@ fn run_cli() -> void {
 
     print_usage()
     exit(2)
+}
+
+fn verify_text(mut summary: UnitVerifySummary) {
+    println("[kova-verify] build_identity=" + summary.identity.identity_fingerprint +
+        " target=" + summary.identity.target_triple +
+        " compiler=" + summary.identity.compiler_version)
+    let mut ri = 0
+    while ri < summary.reports.len() {
+        let rows = summary.reports.as_slice()
+        let proof_tag = if rows[ri].solver_proof_parsed { " solver_proof_parsed=" + fmt_i64(rows[ri].proof_cert_steps) + "steps" } else { "" }
+        println("  [" + rows[ri].verdict + "|" + rows[ri].evidence_tier + "|" + rows[ri].smt_logic + proof_tag + "] " + rows[ri].qualified_name +
+            " (" + fmt_i64(rows[ri].discharged_vcs) + "/" + fmt_i64(rows[ri].total_vcs) + " VCs)")
+        if rows[ri].failure_detail.len() > 0 {
+            println("    reason: " + rows[ri].failure_detail)
+        }
+        if rows[ri].counterexample_model.len() > 0 {
+            println("    counterexample:\n" + rows[ri].counterexample_model)
+        }
+        ri += 1
+    }
+    println("[kova-verify] summary: functions=" + fmt_i64(summary.total_functions) +
+        " discovered=" + fmt_i64(summary.discovered_functions) +
+        " excluded=" + fmt_i64(summary.excluded_functions) +
+        " proved=" + fmt_i64(summary.proved_functions) +
+        " body_contract=" + fmt_i64(summary.body_contract_proven_functions) +
+        " refinement=" + fmt_i64(summary.refinement_proven_functions) +
+        " model=" + fmt_i64(summary.model_proven_functions) +
+        " kernel_checked=" + fmt_i64(summary.kernel_checked_functions) +
+        " solver_proof_parsed=" + fmt_i64(summary.solver_proof_parsed_functions) +
+        " trusted=" + fmt_i64(summary.trusted_functions) +
+        " refuted=" + fmt_i64(summary.refuted_functions) +
+        " unknown=" + fmt_i64(summary.unknown_functions) +
+        " vcs=" + fmt_i64(summary.discharged_vcs) + "/" + fmt_i64(summary.total_vcs) +
+        " all_passed=" + (if summary.all_passed { "true" } else { "false" }))
 }

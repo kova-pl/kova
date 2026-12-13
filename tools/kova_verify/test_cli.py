@@ -15,6 +15,7 @@ CONTRACT = """\
 package verify_smoke
 
 @pure
+@no_suspend
 fn in_range(x: i64) -> bool { return x >= 0 && x < 100 }
 
 @requires(in_range(x))
@@ -64,6 +65,27 @@ class VerifierCliTests(unittest.TestCase):
                        env={**os.environ, "Z3_BIN": self.z3}, check=True, timeout=60)
         subprocess.run([self.verifier, "verify-receipt", receipt, analysis], check=True, timeout=10)
         return analysis, receipt
+
+    def test_agent_output(self):
+        analysis, _ = self.identity_receipt()
+        for flag, status in [("", 0), ("--filter=no_match", 1), ("--invalid", 2)]:
+            with self.subTest(flag=flag):
+                args = [self.verifier, "verify", f"--analysis-json={analysis}", "--format=agent"]
+                result = subprocess.run(args + ([flag] if flag else []), capture_output=True,
+                                        env={**os.environ, "Z3_BIN": self.z3}, timeout=60)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertFalse(result.stderr)
+                self.assertLessEqual(len(result.stdout), 1024)
+                *rows, summary = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(summary["schema"], "kova.agent/1")
+                self.assertEqual(summary["success"], status == 0)
+                self.assertEqual(summary["clean"], status == 0)
+                self.assertTrue(summary["complete"])
+                self.assertEqual(summary["warning_count"], 0)
+                self.assertEqual(summary["total_errors"], int(status != 0))
+                self.assertEqual(len(rows), summary["total_errors"])
+                for row in rows:
+                    self.assertTrue(row["code"] and row["loc"] and row["msg"])
 
     def test_discharge_set_is_exact_and_order_independent(self):
         analysis, receipt = self.identity_receipt(two_goals=True)
@@ -160,6 +182,7 @@ class VerifierCliTests(unittest.TestCase):
             capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertTrue(receipt.is_file(), result.stdout + result.stderr)
         report, = json.loads(receipt.read_text(encoding="utf-8"))["functions"]
         self.assertTrue(report["qualified_name"].endswith(f".{function}"), report)
         self.assertEqual(report["verdict"], verdict, report)
@@ -286,6 +309,7 @@ pub fn target() -> i64 {{ return callee({argument}) }}
 package verify_smoke
 
 @pure
+@no_suspend
 fn unsupported(x: i64) -> bool {{
     if x == 0 {{ return false }}
     return true
