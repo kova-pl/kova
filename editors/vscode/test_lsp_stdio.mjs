@@ -73,10 +73,11 @@ pub fn main() -> i64 {
     let part = text[0..2]
     let offset = sizeof[Point]() as i64
     let bump = move |v: i64| -> i64 { v + 1 }
-    let counts = HashMap[String, i64].create()
+    let mut counts = HashMap[String, i64].create()
     defer counts.destroy()
     let _inserted = counts.insert("a", 1)
-    for entry in counts {
+    for index in 0..counts.iter_len() {
+        let entry = counts.iter_get(index)
         assert(entry.key != "")
         assert_msg(entry.value > 0, "positive")
     }
