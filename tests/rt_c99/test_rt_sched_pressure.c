@@ -473,6 +473,35 @@ static void test_local_cleanup_priority(void) {
     keel_local_sched_destroy(p.local);
 }
 
+static void cleanup_wait_for_normal(void* arg) {
+    local_pressure_t* p = arg;
+    CHECK(!p->completed);
+    while (!p->completed) {
+        CHECK(++p->turns <= 8);
+        keel_coro_yield();
+    }
+    CHECK(keel_local_sched_stats(p->local).completed_total == 1);
+}
+
+static void finish_for_cleanup(void* arg) {
+    local_pressure_t* p = arg;
+    keel_local_sched_run_cleanup(p->local, KEEL_CLEANUP_RESOURCE_RELEASE, cleanup_wait_for_normal, p);
+    CHECK(keel_local_sched_stats(p->local).active_tasks == 2);
+    keel_coro_yield();
+    CHECK(p->turns > 0);
+    ++p->completed;
+}
+
+static void test_local_cleanup_dependency(bool freeze) {
+    local_pressure_t p = {.local = keel_local_sched_create(1)};
+    CHECK(p.local);
+    keel_local_sched_set_freeze(p.local, freeze);
+    CHECK(keel_local_sched_spawn(p.local, finish_for_cleanup, &p) == KEEL_SPAWN_OK);
+    CHECK(keel_local_sched_wait_idle(p.local, 0));
+    CHECK(p.completed == 1 && keel_local_sched_stats(p.local).completed_total == 2);
+    keel_local_sched_destroy(p.local);
+}
+
 static void test_local_permit_drain(void) {
     keel_local_sched_t* local = keel_local_sched_create(1);
     CHECK(local);
@@ -494,6 +523,8 @@ int main(void) {
     test_parked_sibling_pin(true);
     test_parked_sibling_pin(false);
     test_local_cleanup_priority();
+    test_local_cleanup_dependency(false);
+    test_local_cleanup_dependency(true);
     test_frozen_fifo(true);
     test_frozen_fifo(false);
     test_budget_select_drain(NEW_RECEIVER, false);

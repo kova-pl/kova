@@ -108,9 +108,7 @@ typedef struct {
     keel_exec_cache_t fibers;
     /* Tier 3: tasks bound to this worker thaw here, never on a thief. */
     ready_queue_t frozen_ready;
-    /* Frozen siblings that cannot thaw until the home stack is released by a
-     * pinned owner. Never polled directly, so an unavailable stack cannot
-     * turn the worker into a spin loop. */
+    /* Only a stack release requeues waiters, so an unavailable stack cannot spin. */
     ready_queue_t waiting;
     kova_home_stack_t home_stack;
     keel_ws_worker_stats_t stats;
@@ -130,8 +128,7 @@ struct ready_sched {
     ready_task_t *active, *free_tasks;
     size_t cached_tasks;
     kova_sched_park_t park;
-    /* Wakes admit themselves here before publishing. Destroy waits for both
-     * active tasks and this tail so no callback can touch freed state. */
+    /* Destroy waits for active tasks and the tail of each wake callback. */
     _Atomic size_t in_flight_wakes;
     atomic_size_t deadline_count;
     ready_queue_t injection, cleanup;
@@ -150,6 +147,7 @@ struct ready_sched {
     size_t num_workers, started;
     bool startup_failed, stopped;
     bool freeze_enabled, local_budget_turn;
+    uint8_t local_cleanup_streak;
 };
 
 struct keel_ws_sched { ready_sched_t ready; };
@@ -961,9 +959,7 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
         ready_push(queue, task, false);
     } else {
         ws_worker_t* worker = current_worker;
-        /* Re-publishing the task that just yielded must remain on the steal
-         * side, or it can never migrate. A task waking a different carrier
-         * gets the direct handoff. */
+        /* Keep self-yields stealable. Other wakes get the direct handoff. */
         if (worker && worker->sched == sched && obs_task != task) {
             ready_task_t* prev = atomic_exchange_explicit(&worker->run_next, task,
                                                           memory_order_acq_rel);
@@ -1573,10 +1569,8 @@ bool keel_sim_chaos_attach(keel_local_sched_t* manager, keel_sim_chaos_t* chaos)
     return idle;
 }
 
-static ready_task_t* local_take(ready_sched_t* sched) {
-    ready_task_t* task = ready_pop(&sched->cleanup, true);
-    if (task) return task;
-    if (sched->local_budget_turn) task = ready_pop(&sched->injection, true);
+static ready_task_t* local_take_normal(ready_sched_t* sched) {
+    ready_task_t* task = sched->local_budget_turn ? ready_pop(&sched->injection, true) : NULL;
     sched->local_budget_turn = false;
     if (!task) task = ready_pop(&sched->local_frozen, true);
     if (task) return task;
@@ -1587,6 +1581,19 @@ static ready_task_t* local_take(ready_sched_t* sched) {
     task = ready_pop(&sched->injection, !jitter);
     if (task && jitter) keel_sim_chaos_trace(chaos, KEEL_CHAOS_QUEUE_JITTER, task->sim_id, 0);
     return task;
+}
+
+static ready_task_t* local_take(ready_sched_t* sched) {
+    /* Yielding cleanup can depend on a runnable peer in either normal queue. */
+    if (sched->local_cleanup_streak == 8) {
+        sched->local_cleanup_streak = 0;
+        ready_task_t* task = local_take_normal(sched);
+        if (task) return task;
+    }
+    ready_task_t* task = ready_pop(&sched->cleanup, true);
+    if (task) ++sched->local_cleanup_streak;
+    else sched->local_cleanup_streak = 0;
+    return task ? task : local_take_normal(sched);
 }
 
 bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_ns) {
