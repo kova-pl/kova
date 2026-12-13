@@ -27,6 +27,7 @@ extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 
 const SNAPSHOT_FORMAT: String = "keel-snapshot v1"
 const SNAPSHOT_MAX_BYTES: i64 = 16777216
+const REDACTION_ALLOC_ERROR: String = "cannot allocate JSON redaction rules"
 const JSON_MAX_DEPTH: i64 = 64
 
 pub type RedactFn = @no_suspend fn(String) -> String
@@ -90,6 +91,8 @@ pub struct JsonRedactionRule {
 pub struct JsonRedactions {
     rules: Vec[JsonRedactionRule],
     unordered_paths: Vec[String],
+    // Keep builders chainable, but never render with a partial rule set.
+    allocation_failed: bool,
 }
 
 impl JsonRedactions {
@@ -97,6 +100,7 @@ impl JsonRedactions {
         return JsonRedactions {
             rules: Vec[JsonRedactionRule].new(),
             unordered_paths: Vec[String].new(),
+            allocation_failed: false,
         }
     }
 
@@ -113,49 +117,47 @@ impl JsonRedactions {
         return redactions
     }
 
-    pub fn add_path(move self, path: String, marker: String) -> JsonRedactions {
+    fn add_rule(move self, rule: JsonRedactionRule) -> JsonRedactions {
         let mut result = move self
-        result.rules.push(JsonRedactionRule {
+        result.rules.try_push(rule) catch { result.allocation_failed = true }
+        return result
+    }
+
+    pub fn add_path(move self, path: String, marker: String) -> JsonRedactions {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Path,
             pattern: path,
             action: JsonRedactionAction.Marker(marker),
         })
-        return result
     }
 
     pub fn add_field(move self, pattern: String, marker: String) -> JsonRedactions {
-        let mut result = move self
-        result.rules.push(JsonRedactionRule {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Field,
             pattern: pattern,
             action: JsonRedactionAction.Marker(marker),
         })
-        return result
     }
 
     pub fn add_path_callback(move self, path: String, callback: RedactFn) -> JsonRedactions {
-        let mut result = move self
-        result.rules.push(JsonRedactionRule {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Path,
             pattern: path,
             action: JsonRedactionAction.Callback(callback),
         })
-        return result
     }
 
     pub fn add_field_callback(move self, pattern: String, callback: RedactFn) -> JsonRedactions {
-        let mut result = move self
-        result.rules.push(JsonRedactionRule {
+        return self.add_rule(JsonRedactionRule {
             target: JsonRedactionTarget.Field,
             pattern: pattern,
             action: JsonRedactionAction.Callback(callback),
         })
-        return result
     }
 
     pub fn add_unordered_path(move self, path: String) -> JsonRedactions {
         let mut result = move self
-        result.unordered_paths.push(path)
+        result.unordered_paths.try_push(path) catch { result.allocation_failed = true }
         return result
     }
 
@@ -163,7 +165,7 @@ impl JsonRedactions {
     pub fn unordered_count(self) -> i64 { return self.unordered_paths.len() }
 
     pub fn destroy(move self) -> void {
-        let JsonRedactions { rules: move rules, unordered_paths: move unordered_paths } = move self
+        let JsonRedactions { rules: move rules, unordered_paths: move unordered_paths, .. } = move self
         rules.destroy()
         unordered_paths.destroy()
     }
@@ -1181,6 +1183,7 @@ fn sort_json_entries(mut entries: Vec[JsonEntry]) -> void {
 }
 
 pub fn canonicalize_json(actual: String, mut redactions: JsonRedactions) -> Result[String, String] {
+    if redactions.allocation_failed { return Err(REDACTION_ALLOC_ERROR) }
     let text = canonicalize_with_rules("", actual, redactions.rules.as_slice(), redactions.unordered_paths.as_slice()) catch error {
         return Err(error.message)
     }
@@ -1491,6 +1494,9 @@ pub fn expect_json_snapshot_with_options(
     actual: String,
     mut options: SnapshotOptions,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
+    if options.redactions.allocation_failed {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", REDACTION_ALLOC_ERROR))
+    }
     return run_snapshot(
         name, actual, options.settings(), "json",
         options.redactions.rules.as_slice(), options.redactions.unordered_paths.as_slice(),
@@ -1503,6 +1509,9 @@ pub fn expect_json_snapshot_redacted(
     actual: String,
     mut redactions: JsonRedactions,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
+    if redactions.allocation_failed {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", REDACTION_ALLOC_ERROR))
+    }
     let options = snapshot_options()
     defer options.destroy()
     return run_snapshot(
