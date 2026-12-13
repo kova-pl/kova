@@ -1,12 +1,14 @@
 package kova_verify
 
+import std.bytes.{Bytes}
+import std.mem.{QuotaArenaMgr}
 import std.fmt.{fmt_i64}
 import std.fs.{path_join}
 import std.process.{Cmd, current_pid}
 import json_ast.{j_at, j_get, j_get_bool, j_get_int, j_get_str, json_parse_doc}
 import proof_kernel.{parse_z3_proof_transcript}
 import verifier_driver.{
-    default_tmp_dir, default_z3_bin, fs_remove_any, fs_write_any, render_receipt_json, verify_analysis_json_str,
+    write_receipt, default_tmp_dir, default_z3_bin, fs_remove_any, fs_write_any, render_receipt_json, verify_analysis_json_str,
     verify_analysis_json_str_opts, verify_receipt_matches_analysis,
 }
 
@@ -20,7 +22,7 @@ fn e2e_zero_proved_denominators() -> void {
         return
     }
     assert_msg(!summary.all_passed, "all-trusted verification has zero proofs")
-    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+    let receipt = json_parse_doc((render_receipt_json(mut summary) catch { assert_msg(false, "receipt encoding failed"); return })) catch {
         assert_msg(false, "receipt JSON could not be parsed")
         return
     }
@@ -36,7 +38,7 @@ fn e2e_zero_proved_denominators() -> void {
 
     // Older verifiers could set all_passed for a trusted-only run.
     summary.all_passed = true
-    let accepted = verify_receipt_matches_analysis(render_receipt_json(summary), ana) catch { true }
+    let accepted = verify_receipt_matches_analysis((render_receipt_json(mut summary) catch { assert_msg(false, "receipt encoding failed"); return }), ana) catch { true }
     assert_msg(!accepted, "receipt validation must reject a passing claim with zero proofs")
 
     let none = verify_analysis_json_str(ana, "matches_no_functions", default_z3_bin(), default_tmp_dir()) catch {
@@ -56,21 +58,39 @@ fn identity_analysis() -> String {
         "\"kir_body\":[[\"FN\",\"fixture_identity\",\"i64\",\"x:i64\"],[\"RET\",[\"var\",\"x\"]]]}]}"
 }
 
+@test("receipt serialization propagates buffer exhaustion")
+fn receipt_encoding_failure() {
+    let mut summary = verify_analysis_json_str(identity_analysis(), "", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "fixture verification failed")
+        return
+    }
+    let quota = QuotaArenaMgr.new(256)
+    defer { unsafe { quota.destroy() } }
+    let mut buf = Bytes.new_in(quota)
+    defer buf.destroy()
+    if let Ok(_) = write_receipt(mut buf, mut summary) {
+        assert_msg(false, "a partial receipt must not be published")
+    }
+    let encoded: Result[String, String] = render_receipt_json(mut summary)
+    let text = encoded catch { assert_msg(false, "normal encoding failed"); return }
+    assert(text.len() > buf.len())
+}
+
 @test("parsed solver proof evidence leaves kernel_checked false")
 fn e2e_solver_transcript_evidence() -> void {
-    let summary = verify_analysis_json_str_opts(identity_analysis(), "fixture_identity", default_z3_bin(), default_tmp_dir(), true) catch {
+    let mut summary = verify_analysis_json_str_opts(identity_analysis(), "fixture_identity", default_z3_bin(), default_tmp_dir(), true) catch {
         assert_msg(false, "solver proof fixture verification failed")
         return
     }
     assert_msg(summary.all_passed, "Z3 should discharge the identity contract")
     let incomplete = "{\"has_todo\":true,\"schema\":\"keel.analysis.v1\",\"functions\":[]}"
-    let reused = verify_receipt_matches_analysis(render_receipt_json(summary), incomplete) catch { true }
+    let reused = verify_receipt_matches_analysis((render_receipt_json(mut summary) catch { assert_msg(false, "receipt encoding failed"); return }), incomplete) catch { true }
     assert_msg(!reused, "std.todo must invalidate even an otherwise matching proof receipt")
     assert_eq(summary.total_vcs, 1)
     assert_eq(summary.discharged_vcs, 1)
     assert_eq(summary.solver_proof_parsed_functions, 1)
     assert_eq(summary.kernel_checked_functions, 0)
-    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+    let receipt = json_parse_doc((render_receipt_json(mut summary) catch { assert_msg(false, "receipt encoding failed"); return })) catch {
         assert_msg(false, "receipt JSON could not be parsed")
         return
     }
@@ -100,7 +120,7 @@ fn e2e_unknown_precondition_feasibility() -> void {
         return
     }
 
-    let summary = verify_analysis_json_str(identity_analysis(), "", solver, tmp) catch {
+    let mut summary = verify_analysis_json_str(identity_analysis(), "", solver, tmp) catch {
         assert_msg(false, "inconclusive feasibility fixture verification failed")
         return
     }
@@ -109,7 +129,7 @@ fn e2e_unknown_precondition_feasibility() -> void {
     assert_eq(summary.refuted_functions, 0)
     assert_eq(summary.proved_functions, 0)
     assert_eq(summary.discharged_vcs, 0)
-    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+    let receipt = json_parse_doc((render_receipt_json(mut summary) catch { assert_msg(false, "receipt encoding failed"); return })) catch {
         assert_msg(false, "receipt JSON could not be parsed")
         return
     }

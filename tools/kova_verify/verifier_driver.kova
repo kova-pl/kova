@@ -3,7 +3,7 @@
 
 package kova_verify
 
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs, path_basename, path_dirname, path_join}
@@ -11,7 +11,7 @@ import std.process.{Cmd, current_pid, env_or}
 import json_ast.{
     JsonArena, J_BOOL, j_kind, fnv1a_64_hex,
     j_at, j_get, j_get_bool, j_get_int, j_get_str, j_len, j_str,
-    json_escape, json_parse_doc,
+    json_parse_doc,
     str_byte, str_contains, str_has_prefix, str_sub, str_trim,
 }
 import kir_vc_engine.{
@@ -916,91 +916,242 @@ pub fn verify_analysis_json_str_opts(
     })
 }
 
-fn json_str_array(items: Vec[String]) -> String {
-    let mut out = "["
-    let mut i = 0
-    while i < items.len() {
-        if i > 0 { out = out + ", " }
-        out = out + json_escape(items.index_get(i))
-        i += 1
+fn receipt_string(mut buf: Bytes, value: String) -> Result[void, BytesErr] {
+    let hex = "0123456789abcdef"
+    try buf.append_str("\"")
+    for i in 0..value.len() {
+        let b = str_byte(value, i)
+        if b < 32 {
+            try buf.append_str("\\u00")
+            try buf.push_byte(hex[b / 16])
+            try buf.push_byte(hex[b % 16])
+        } else {
+            if b == 34 || b == 92 { try buf.append_str("\\") }
+            try buf.push_byte(value[i])
+        }
     }
-    return out + "]"
+    return buf.append_str("\"")
 }
 
-pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
-    let buf = Bytes.with_capacity(16384) catch { return "{}" }
+// Write decimal digits directly so every byte, including i64.MIN, is checked.
+fn receipt_integer(mut buf: Bytes, value: i64) -> Result[void, BytesErr] {
+    if value < 0 { try buf.append_str("-") }
+    let digits = "0123456789"
+    let mut n = if value > 0 { -value } else { value }
+    let mut divisor: i64 = 1
+    while n / divisor <= -10 { divisor *= 10 }
+    while divisor > 0 {
+        try buf.push_byte(digits[-(n / divisor)])
+        n = n % divisor
+        divisor = divisor / 10
+    }
+    return Ok(void)
+}
+
+@io
+pub fn write_receipt(mut buf: Bytes, mut summary: UnitVerifySummary) -> Result[void, BytesErr] {
     let id = summary.identity
-    buf.append_str("{\n") catch {}
-    buf.append_str("  \"schema\": \"kova.fv.receipt.v3\",\n") catch {}
-    buf.append_str("  \"col02_contract_schema\": \"kova.collections.contract.v1\",\n") catch {}
-    buf.append_str("  \"engine\": \"kova-verify-native\",\n") catch {}
-    buf.append_str("  \"python_used\": false,\n") catch {}
-    buf.append_str("  \"unknown_semantics\": \"fail_closed_unknown_neq_no\",\n") catch {}
-    buf.append_str("  \"all_passed\": " + (if summary.all_passed { "true" } else { "false" }) + ",\n") catch {}
-    buf.append_str("  \"build_identity\": {\n") catch {}
-    buf.append_str("    \"analysis_schema\": " + json_escape(id.schema) + ",\n") catch {}
-    buf.append_str("    \"compiler_version\": " + json_escape(id.compiler_version) + ",\n") catch {}
-    buf.append_str("    \"target_triple\": " + json_escape(id.target_triple) + ",\n") catch {}
-    buf.append_str("    \"pointer_bytes\": " + fmt_i64(id.pointer_bytes) + ",\n") catch {}
-    buf.append_str("    \"byte_order\": " + json_escape(id.byte_order) + ",\n") catch {}
-    buf.append_str("    \"source_tree_digest\": " + json_escape(id.source_tree_digest) + ",\n") catch {}
-    buf.append_str("    \"package_bmeta_digest\": " + json_escape(id.package_bmeta_digest) + ",\n") catch {}
-    buf.append_str("    \"identity_fingerprint\": " + json_escape(id.identity_fingerprint) + "\n") catch {}
-    buf.append_str("  },\n") catch {}
-    buf.append_str("  \"summary\": {\n") catch {}
-    buf.append_str("    \"discovered_functions\": " + fmt_i64(summary.discovered_functions) + ",\n") catch {}
-    buf.append_str("    \"total_functions\": " + fmt_i64(summary.total_functions) + ",\n") catch {}
-    buf.append_str("    \"excluded_functions\": " + fmt_i64(summary.excluded_functions) + ",\n") catch {}
-    buf.append_str("    \"proved_functions\": " + fmt_i64(summary.proved_functions) + ",\n") catch {}
-    buf.append_str("    \"body_contract_proven_functions\": " + fmt_i64(summary.body_contract_proven_functions) + ",\n") catch {}
-    buf.append_str("    \"refinement_proven_functions\": " + fmt_i64(summary.refinement_proven_functions) + ",\n") catch {}
-    buf.append_str("    \"model_proven_functions\": " + fmt_i64(summary.model_proven_functions) + ",\n") catch {}
-    buf.append_str("    \"kernel_checked_functions\": " + fmt_i64(summary.kernel_checked_functions) + ",\n") catch {}
-    buf.append_str("    \"solver_proof_parsed_functions\": " + fmt_i64(summary.solver_proof_parsed_functions) + ",\n") catch {}
-    buf.append_str("    \"trusted_functions\": " + fmt_i64(summary.trusted_functions) + ",\n") catch {}
-    buf.append_str("    \"refuted_functions\": " + fmt_i64(summary.refuted_functions) + ",\n") catch {}
-    buf.append_str("    \"unknown_functions\": " + fmt_i64(summary.unknown_functions) + ",\n") catch {}
-    buf.append_str("    \"total_vcs\": " + fmt_i64(summary.total_vcs) + ",\n") catch {}
-    buf.append_str("    \"discharged_vcs\": " + fmt_i64(summary.discharged_vcs) + "\n") catch {}
-    buf.append_str("  },\n") catch {}
-    buf.append_str("  \"functions\": [\n") catch {}
+    try buf.append_str("{\n")
+    try buf.append_str("  \"schema\": \"kova.fv.receipt.v3\",\n")
+    try buf.append_str("  \"col02_contract_schema\": \"kova.collections.contract.v1\",\n")
+    try buf.append_str("  \"engine\": \"kova-verify-native\",\n")
+    try buf.append_str("  \"python_used\": false,\n")
+    try buf.append_str("  \"unknown_semantics\": \"fail_closed_unknown_neq_no\",\n")
+    try buf.append_str("  \"all_passed\": ")
+    try buf.append_str((if summary.all_passed { "true" } else { "false" }))
+    try buf.append_str(",\n")
+    try buf.append_str("  \"build_identity\": {\n")
+    try buf.append_str("    \"analysis_schema\": ")
+    try receipt_string(mut buf, id.schema)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"compiler_version\": ")
+    try receipt_string(mut buf, id.compiler_version)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"target_triple\": ")
+    try receipt_string(mut buf, id.target_triple)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"pointer_bytes\": ")
+    try receipt_integer(mut buf, id.pointer_bytes)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"byte_order\": ")
+    try receipt_string(mut buf, id.byte_order)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"source_tree_digest\": ")
+    try receipt_string(mut buf, id.source_tree_digest)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"package_bmeta_digest\": ")
+    try receipt_string(mut buf, id.package_bmeta_digest)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"identity_fingerprint\": ")
+    try receipt_string(mut buf, id.identity_fingerprint)
+    try buf.append_str("\n")
+    try buf.append_str("  },\n")
+    try buf.append_str("  \"summary\": {\n")
+    try buf.append_str("    \"discovered_functions\": ")
+    try receipt_integer(mut buf, summary.discovered_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"total_functions\": ")
+    try receipt_integer(mut buf, summary.total_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"excluded_functions\": ")
+    try receipt_integer(mut buf, summary.excluded_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"proved_functions\": ")
+    try receipt_integer(mut buf, summary.proved_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"body_contract_proven_functions\": ")
+    try receipt_integer(mut buf, summary.body_contract_proven_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"refinement_proven_functions\": ")
+    try receipt_integer(mut buf, summary.refinement_proven_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"model_proven_functions\": ")
+    try receipt_integer(mut buf, summary.model_proven_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"kernel_checked_functions\": ")
+    try receipt_integer(mut buf, summary.kernel_checked_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"solver_proof_parsed_functions\": ")
+    try receipt_integer(mut buf, summary.solver_proof_parsed_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"trusted_functions\": ")
+    try receipt_integer(mut buf, summary.trusted_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"refuted_functions\": ")
+    try receipt_integer(mut buf, summary.refuted_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"unknown_functions\": ")
+    try receipt_integer(mut buf, summary.unknown_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"total_vcs\": ")
+    try receipt_integer(mut buf, summary.total_vcs)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"discharged_vcs\": ")
+    try receipt_integer(mut buf, summary.discharged_vcs)
+    try buf.append_str("\n")
+    try buf.append_str("  },\n")
+    try buf.append_str("  \"functions\": [\n")
     let mut i = 0
     while i < summary.reports.len() {
-        let r = summary.reports.index_get(i)
+        let rows = summary.reports.as_slice()
         let comma = if i + 1 < summary.reports.len() { "," } else { "" }
-        buf.append_str("    {\n") catch {}
-        buf.append_str("      \"qualified_name\": " + json_escape(r.qualified_name) + ",\n") catch {}
-        buf.append_str("      \"file\": " + json_escape(r.file_path) + ",\n") catch {}
-        buf.append_str("      \"line\": " + fmt_i64(r.line) + ",\n") catch {}
-        buf.append_str("      \"verdict\": " + json_escape(r.verdict) + ",\n") catch {}
-        buf.append_str("      \"evidence_tier\": " + json_escape(r.evidence_tier) + ",\n") catch {}
-        buf.append_str("      \"kernel_checked\": " + (if r.kernel_checked { "true" } else { "false" }) + ",\n") catch {}
-        buf.append_str("      \"solver_proof_parsed\": " + (if r.solver_proof_parsed { "true" } else { "false" }) + ",\n") catch {}
-        buf.append_str("      \"proof_cert_steps\": " + fmt_i64(r.proof_cert_steps) + ",\n") catch {}
-        buf.append_str("      \"proof_cert_digest\": " + json_escape(r.proof_cert_digest) + ",\n") catch {}
-        buf.append_str("      \"smt_logic\": " + json_escape(r.smt_logic) + ",\n") catch {}
-        buf.append_str("      \"total_vcs\": " + fmt_i64(r.total_vcs) + ",\n") catch {}
-        buf.append_str("      \"discharged_vcs\": " + fmt_i64(r.discharged_vcs) + ",\n") catch {}
-        buf.append_str("      \"failure_detail\": " + json_escape(r.failure_detail) + ",\n") catch {}
-        buf.append_str("      \"counterexample_model\": " + json_escape(r.counterexample_model) + ",\n") catch {}
-        buf.append_str("      \"pre\": " + json_str_array(r.pre_clauses) + ",\n") catch {}
-        buf.append_str("      \"post\": " + json_str_array(r.post_clauses) + ",\n") catch {}
-        buf.append_str("      \"effect\": {\"no_alloc\": " + (if r.no_alloc_effect { "true" } else { "false" }) + ", \"observed_allocs\": " + fmt_i64(r.observed_allocs) + "},\n") catch {}
-        buf.append_str("      \"cost\": {\"complexity_steps\": " + json_escape(r.complexity_steps) + ", \"max_allocs\": " + fmt_i64(r.max_allocs) + "},\n") catch {}
-        buf.append_str("      \"tcb_assumptions\": " + json_str_array(r.tcb_assumptions) + ",\n") catch {}
-        buf.append_str("      \"proven_facts\": " + json_str_array(r.proven_facts) + ",\n") catch {}
-        buf.append_str("      \"assumptions\": " + json_str_array(r.assumptions) + ",\n") catch {}
-        buf.append_str("      \"residual_obligations\": " + json_str_array(r.residual_obligations) + "\n") catch {}
-        buf.append_str("    }" + comma + "\n") catch {}
+        try buf.append_str("    {\n")
+        try buf.append_str("      \"qualified_name\": ")
+        try receipt_string(mut buf, rows[i].qualified_name)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"file\": ")
+        try receipt_string(mut buf, rows[i].file_path)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"line\": ")
+        try receipt_integer(mut buf, rows[i].line)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"verdict\": ")
+        try receipt_string(mut buf, rows[i].verdict)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"evidence_tier\": ")
+        try receipt_string(mut buf, rows[i].evidence_tier)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"kernel_checked\": ")
+        try buf.append_str((if rows[i].kernel_checked { "true" } else { "false" }))
+        try buf.append_str(",\n")
+        try buf.append_str("      \"solver_proof_parsed\": ")
+        try buf.append_str((if rows[i].solver_proof_parsed { "true" } else { "false" }))
+        try buf.append_str(",\n")
+        try buf.append_str("      \"proof_cert_steps\": ")
+        try receipt_integer(mut buf, rows[i].proof_cert_steps)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"proof_cert_digest\": ")
+        try receipt_string(mut buf, rows[i].proof_cert_digest)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"smt_logic\": ")
+        try receipt_string(mut buf, rows[i].smt_logic)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"total_vcs\": ")
+        try receipt_integer(mut buf, rows[i].total_vcs)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"discharged_vcs\": ")
+        try receipt_integer(mut buf, rows[i].discharged_vcs)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"failure_detail\": ")
+        try receipt_string(mut buf, rows[i].failure_detail)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"counterexample_model\": ")
+        try receipt_string(mut buf, rows[i].counterexample_model)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"pre\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].pre_clauses.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].pre_clauses.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"post\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].post_clauses.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].post_clauses.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"effect\": {\"no_alloc\": ")
+        try buf.append_str((if rows[i].no_alloc_effect { "true" } else { "false" }))
+        try buf.append_str(", \"observed_allocs\": ")
+        try receipt_integer(mut buf, rows[i].observed_allocs)
+        try buf.append_str("},\n")
+        try buf.append_str("      \"cost\": {\"complexity_steps\": ")
+        try receipt_string(mut buf, rows[i].complexity_steps)
+        try buf.append_str(", \"max_allocs\": ")
+        try receipt_integer(mut buf, rows[i].max_allocs)
+        try buf.append_str("},\n")
+        try buf.append_str("      \"tcb_assumptions\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].tcb_assumptions.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].tcb_assumptions.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"proven_facts\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].proven_facts.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].proven_facts.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"assumptions\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].assumptions.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].assumptions.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"residual_obligations\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].residual_obligations.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].residual_obligations.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str("\n")
+        try buf.append_str("    }")
+        try buf.append_str(comma)
+        try buf.append_str("\n")
         i += 1
     }
-    buf.append_str("  ]\n}\n") catch {}
-    let out = buf.to_str() catch {
-        buf.destroy()
-        return "{}"
-    }
-    buf.destroy()
-    return out
+    try buf.append_str("  ]\n}\n")
+    return Ok(void)
+}
+
+@io
+pub fn render_receipt_json(mut summary: UnitVerifySummary) -> Result[String, String] {
+    let mut buf = Bytes.new()
+    defer buf.destroy()
+    write_receipt(mut buf, mut summary) catch { return Err("failed to encode receipt JSON") }
+    let text = buf.to_str() catch { return Err("failed to finish receipt JSON") }
+    return Ok(text)
 }
 
 pub fn verify_receipt_matches_analysis(receipt_json: String, analysis_json: String) -> Result[bool, String] {
