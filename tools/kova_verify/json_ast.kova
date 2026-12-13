@@ -4,6 +4,7 @@
 package kova_verify
 
 import std.bytes.{Bytes}
+import std.json.{JsonCursor}
 import scratch_list.{ScratchList}
 import std.fmt.{fmt_i64}
 
@@ -229,53 +230,23 @@ fn j_skip_ws(src: String, pos: i64) -> i64 {
 }
 
 fn j_parse_str_raw(src: String, cur: ScratchList[i64]) -> Result[String, String] {
-    let mut p = cur.index_get(0)
-    if p >= src.len() || str_byte(src, p) != 34 {
-        return Err("expected '\"'")
-    }
-    p += 1
-    let mut buf = Bytes.try_with_capacity(32) catch { return Err("oom") }
+    let start = cur.index_get(0)
+    if start >= src.len() || str_byte(src, start) != 34 { return Err("expected JSON string") }
+    // Locate the closing quote, then let the standard decoder validate all
+    // escapes. Keys must be compared after decoding, including Unicode escapes.
+    let mut p = start + 1
     while p < src.len() {
         let b = str_byte(src, p)
         if b == 34 {
+            let token = str_sub(src, start, p + 1)
+            if token.len() != p + 1 - start { return Err("incomplete JSON string") }
+            let decoded = JsonCursor.create(token).read_string() catch { return Err("invalid JSON string") }
             let _ok = cur.set(0, p + 1)
-            let out = buf.to_str() catch {
-                buf.destroy()
-                return Err("utf8")
-            }
-            buf.destroy()
-            return Ok(out)
+            return Ok(decoded)
         }
-        if b == 92 {
-            p += 1
-            if p >= src.len() {
-                buf.destroy()
-                return Err("unterminated escape")
-            }
-            let esc = str_byte(src, p)
-            if esc == 34 || esc == 92 || esc == 47 {
-                buf.push_byte(builtin.truncate[u8](esc)) catch {}
-            } else if esc == 110 {
-                buf.push_byte(builtin.truncate[u8](10)) catch {}
-            } else if esc == 114 {
-                buf.push_byte(builtin.truncate[u8](13)) catch {}
-            } else if esc == 116 {
-                buf.push_byte(builtin.truncate[u8](9)) catch {}
-            } else if esc == 117 {
-                if p + 4 < src.len() {
-                    p += 4
-                    buf.push_byte(builtin.truncate[u8](63)) catch {}
-                }
-            } else {
-                buf.push_byte(builtin.truncate[u8](esc)) catch {}
-            }
-            p += 1
-        } else {
-            buf.push_byte(src[p]) catch {}
-            p += 1
-        }
+        if b == 92 { p += 1 }
+        p += 1
     }
-    buf.destroy()
     return Err("unterminated string")
 }
 

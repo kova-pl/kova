@@ -125,6 +125,21 @@ class VerifierCliTests(unittest.TestCase):
                     result = subprocess.run([self.verifier, *args], timeout=10)
                     self.assertEqual(result.returncode, 1)
 
+    def test_escaped_evidence_fields(self):
+        analysis, receipt = self.identity_receipt()
+        source = analysis.read_text()
+        for spelling, status in ((r'"has_\u0074odo": false', 0),
+                                 (r'"has_todo": false, "has_\u0074odo": true', 1),
+                                 (r'"\has_todo": false', 1)):
+            analysis.write_text(source.replace('"has_todo": false', spelling))
+            for args in (["verify", f"--analysis-json={analysis}"], ["verify-receipt", receipt, analysis]):
+                result = subprocess.run([self.verifier, *args], env={**os.environ, "Z3_BIN": self.z3}, timeout=60)
+                self.assertEqual(result.returncode, status)
+        analysis.write_text(source)
+        receipt.write_text(receipt.read_text().replace('"PROVED"', r'"\PROVED"'))
+        result = subprocess.run([self.verifier, "verify-receipt", receipt, analysis], timeout=10)
+        self.assertEqual(result.returncode, 1)
+
     def test_kernel_check_is_unsupported(self):
         for args in (["--kernel-check"], ["verify", "--solver-proof", "--kernel-check"],
                      ["verify-receipt", "receipt", "analysis", "--kernel-check"]):
