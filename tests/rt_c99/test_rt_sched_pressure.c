@@ -370,6 +370,43 @@ static void test_drain(void) {
     keel_ws_sched_destroy(ws);
 }
 
+typedef struct {
+    keel_local_sched_t* local;
+    unsigned turns, completed;
+} local_pressure_t;
+
+static void reserved_cleanup(void* arg) {
+    local_pressure_t* p = arg;
+    CHECK(p->turns == 1);
+    keel_coro_yield();
+    CHECK(p->turns == 1);
+    ++p->completed;
+}
+
+static void local_yielder(void* arg) {
+    local_pressure_t* p = arg;
+    CHECK(keel_local_sched_spawn(p->local, local_yielder, p) == KEEL_SPAWN_OVERLOADED);
+    keel_local_sched_run_cleanup(p->local, KEEL_CLEANUP_RESOURCE_RELEASE, reserved_cleanup, p);
+    CHECK(!p->completed && keel_local_sched_stats(p->local).active_tasks == 2);
+    while (!p->completed) {
+        CHECK(++p->turns <= 16);
+        keel_coro_yield();
+    }
+}
+
+static void test_local_cleanup_priority(void) {
+    if (!KEEL_CORO_FREEZE_SUPPORTED) return;
+    local_pressure_t p = {.local = keel_local_sched_create(1)};
+    CHECK(p.local);
+    keel_local_sched_set_freeze(p.local, true);
+    CHECK(keel_local_sched_spawn(p.local, local_yielder, &p) == KEEL_SPAWN_OK);
+    CHECK(keel_local_sched_wait_idle(p.local, 0));
+    CHECK(p.turns == 1 && p.completed == 1);
+    CHECK(keel_local_sched_stats(p.local).completed_total == 2);
+    CHECK(keel_local_sched_stack_stats(p.local).thaw_count == 1);
+    keel_local_sched_destroy(p.local);
+}
+
 static void test_local_permit_drain(void) {
     keel_local_sched_t* local = keel_local_sched_create(1);
     CHECK(local);
@@ -388,6 +425,7 @@ static void test_local_permit_drain(void) {
 }
 
 int main(void) {
+    test_local_cleanup_priority();
     test_frozen_fifo(true);
     test_frozen_fifo(false);
     test_budget_select_drain(false);

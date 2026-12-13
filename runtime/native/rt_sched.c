@@ -952,7 +952,7 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     keel_os_mutex_unlock(&obs->gate);
     if (task->sim_id) keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_READY, task->sim_id, 0);
     void* home = keel_exec_home(rec);
-    if (sched->num_workers && task->admission_lane) {
+    if (task->admission_lane) {
         ready_push(&sched->cleanup, task, false);
         publish_work_fast(sched, false);
     } else if (home) {
@@ -1064,7 +1064,7 @@ static void ready_sched_commit_locked(ready_task_t* task) {
         ++sched->chaos->leaked_tasks;
         keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_SPAWN, task->sim_id, 0);
     }
-    if (sched->num_workers && task->admission_lane) ready_push(&sched->cleanup, task, false);
+    if (task->admission_lane) ready_push(&sched->cleanup, task, false);
     else queue_task(sched, task, false);
     publish_work_fast(sched, false);
 }
@@ -1078,7 +1078,7 @@ static keel_spawn_err_t ready_sched_spawn(keel_ws_sched_t* ws, keel_local_sched_
     if (current_worker && current_worker->sched == sched) cache = &current_worker->fibers;
     if (local && keel_os_thread_is_current(local->owner)) cache = &sched->local_fibers;
     keel_os_mutex_lock(&sched->admission.gate);
-    /* Reserve a private stack up front for permits and migratable cleanup. */
+    /* Permits and cleanup tasks always reserve a private stack. */
     bool deferred = sched->freeze_enabled && !lane && !reservation;
     ready_task_t* task;
     keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, cache, lane, deferred, &task);
@@ -1537,18 +1537,17 @@ bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_wo
 keel_local_sched_t* keel_local_sched_create(size_t max_tasks) {
     keel_local_sched_t* sched = calloc(1, sizeof(*sched));
     if (!sched) return NULL;
-    if (!ready_sched_init(&sched->ready, max_tasks)) {
-        free(sched);
-        return NULL;
-    }
+    if (!ready_sched_init(&sched->ready, max_tasks)) goto fail;
     if (!obs_init(&sched->obs, &sched->ready, 0)) {
         ready_sched_destroy(&sched->ready);
-        free(sched);
-        return NULL;
+        goto fail;
     }
     sched->ready.local_obs = &sched->obs;
     sched->owner = keel_os_thread_id();
     return sched;
+fail:
+    free(sched);
+    return NULL;
 }
 
 keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
@@ -1577,7 +1576,9 @@ bool keel_sim_chaos_attach(keel_local_sched_t* manager, keel_sim_chaos_t* chaos)
 }
 
 static ready_task_t* local_take(ready_sched_t* sched) {
-    ready_task_t* task = sched->local_budget_turn ? ready_pop(&sched->injection, true) : NULL;
+    ready_task_t* task = ready_pop(&sched->cleanup, true);
+    if (task) return task;
+    if (sched->local_budget_turn) task = ready_pop(&sched->injection, true);
     sched->local_budget_turn = false;
     if (!task) task = ready_pop(&sched->local_frozen, true);
     if (task) return task;
