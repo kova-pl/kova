@@ -1,12 +1,12 @@
 package tests.conformance.obs_causal_task_slot_p0
 
-import rt.obs.task_context.{
+import core.obs.task_context.{
     bind_retry_budget, clear_retry_budget, current_task_envelope, debit_retry_budget, set_current_task_trace,
 }
 import x.cache.{CacheWordStorage}
 import x.resilience.{
-    CAUSE_CIRCUIT_OPEN, CAUSE_CIRCUIT_TRIPPED, CircuitBreaker, CircuitState, RetryPolicy,
-    current_failure_cause, current_failure_related_occurrence_id, record_failure_cause, retry_sync, retry_with_budget,
+    CAUSE_CIRCUIT_OPEN, CAUSE_CIRCUIT_TRIPPED, CircuitBreaker, CircuitState,
+    current_failure_cause, current_failure_related_occurrence_id, record_failure_cause, retry_immediate, retry_with_budget,
 }
 import std.sync.{Channel, Completion}
 import std.task.{TaskMgr, monotonic_now_ns}
@@ -53,7 +53,7 @@ fn test_independent_error_origins() {
 
 @test("a new Err on retry keeps the first occurrence as its root")
 fn test_retry_error_origins() {
-    let result = retry_sync[i64, i64](RetryPolicy.create(2, 0, 0), |attempt| {
+    let result = retry_immediate[i64, i64](2, |attempt| {
         return propagate_independent_error(attempt == 0)
     })
     let Err(error) = result else { assert(false); return }
@@ -441,6 +441,7 @@ fn test_uninstrumented_probe() {
     assert(breaker.trip_cause().cause_tag == CAUSE_CIRCUIT_TRIPPED)
 }
 
+@no_suspend
 fn fail_attempt(attempt: i64) -> Result[i64, i64] {
     let previous = current_failure_cause().occurrence_id
     let cause = record_failure_cause(builtin.lossy_to[u32](501 + attempt), 51)
@@ -461,7 +462,7 @@ fn test_retry_budget() {
     assert(bind_retry_budget(1))
     defer clear_retry_budget()
     assert(manager.spawn(|| {
-        let result = retry_with_budget[i64, i64](RetryPolicy.create(5, 0, 0), fail_attempt)
+        let result = retry_with_budget[i64, i64](5, fail_attempt)
         let Err(last) = result else { assert(false); return }
         assert(last == 1)
         let failure = current_failure_cause()
@@ -469,7 +470,7 @@ fn test_retry_budget() {
         assert(failure.root_occurrence_id < failure.occurrence_id && failure.root_occurrence_id != 0)
         assert(!debit_retry_budget())
 
-        let Err(first) = retry_sync[i64, i64](RetryPolicy.create(5, 0, 0), fail_attempt) else {
+        let Err(first) = retry_immediate[i64, i64](5, fail_attempt) else {
             assert(false)
             return
         }
@@ -489,7 +490,7 @@ fn retry_circuit_rejection() -> u64 {
     assert(bind_retry_budget(1))
     defer clear_retry_budget()
 
-    let result = retry_with_budget[i64, i64](RetryPolicy.create(2, 0, 0), |attempt| {
+    let result = retry_with_budget[i64, i64](2, |attempt| {
         if attempt == 0 {
             let root = record_failure_cause(702, 72)
             first.store(0, builtin.bitcast[i64](root.occurrence_id))

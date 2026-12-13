@@ -1,0 +1,66 @@
+package tests.std_units.core
+
+import x.resilience.{RetryPolicy, retry_immediate, retry_backoff_with_sleep}
+import x.cache.{CacheWordStorage}
+import std.task.{TaskMgr, cancel_current, monotonic_now_ns}
+
+@no_suspend
+fn fail(attempt: i64) -> Result[i64, i64] { return Err(attempt) }
+
+@no_suspend
+fn immediate(count: i64) -> Result[i64, i64] {
+    return retry_immediate[i64, i64](count, fail)
+}
+
+@test("immediate retries count attempts and always run once")
+fn immediate_count() {
+    let Err(last) = immediate(3) else { assert(false); return }
+    let Err(first) = immediate(0) else { assert(false); return }
+    assert(last == 2 && first == 0)
+}
+
+@test("backoff sleeps only between attempts and caps the delay")
+fn delays() {
+    let calls = CacheWordStorage.create(1)
+    defer calls.destroy()
+    let result = retry_backoff_with_sleep[i64, i64](RetryPolicy.create(5, 2, 5), |attempt| {
+        assert(calls.load(0) == attempt)
+        if attempt == 3 { return Ok(attempt) }
+        return Err(attempt)
+    }, |ms| {
+        let n = calls.load(0)
+        assert(ms == (if n == 0 { 2 } else if n == 1 { 4 } else { 5 }))
+        calls.store(0, n + 1)
+    })
+    assert(result.is_ok() && calls.load(0) == 3)
+}
+
+@test("cancellation during sleep stops the next attempt")
+fn cancel_during_sleep() {
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    assert(manager.spawn(|| {
+        let result = retry_backoff_with_sleep[i64, i64](RetryPolicy.create(3, 1, 2), fail, |ms| {
+            assert(ms == 1)
+            cancel_current()
+        })
+        let Err(last) = result else { assert(false); return }
+        assert(last == 0)
+    }).is_ok())
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+}
+
+@test("cancellation by the operation skips sleep")
+fn cancel_before_sleep() {
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    assert(manager.spawn(|| {
+        let result = retry_backoff_with_sleep[i64, i64](RetryPolicy.create(3, 1, 2), |attempt| {
+            cancel_current()
+            return Err(attempt)
+        }, |ms| { assert(false) })
+        let Err(last) = result else { assert(false); return }
+        assert(last == 0)
+    }).is_ok())
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+}

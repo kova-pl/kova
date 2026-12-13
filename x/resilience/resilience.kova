@@ -5,7 +5,7 @@ package x.resilience
 import std.contracts.math.{requires, ensures, loop_invariant, decreases, proves, complexity}
 
 import x.cache
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 import core.obs.task_context.{current_task_envelope, debit_retry_budget}
 
 // Stable SiteIDs for failures produced by the resilience library.
@@ -54,12 +54,15 @@ extern "C" fn keel_task_causal_task_id() -> u64
 @no_suspend
 extern "C" fn keel_task_causal_occurrence_id() -> u64
 
+@no_suspend
 fn no_failure_cause() -> FailureCause {
     return FailureCause {
         occurrence_id: 0, root_occurrence_id: 0, cause_tag: 0, site_id: 0,
     }
 }
 
+@no_suspend
+@io
 pub fn current_failure_cause() -> FailureCause {
     let cause = unsafe { keel_task_causal_current() }
     if builtin.addr(cause) == 0 { return no_failure_cause() }
@@ -67,11 +70,14 @@ pub fn current_failure_cause() -> FailureCause {
 }
 
 /// The direct circuit trip link for the latest failure, or zero.
+@io
 pub fn current_failure_related_occurrence_id() -> u64 {
     return unsafe { keel_task_causal_related_occurrence() }
 }
 
 /// Start a new occurrence for a failure with an explicit site and label.
+@no_suspend
+@io
 pub fn record_failure_cause(site_id: u32, cause_tag: u64) -> FailureCause {
     let _ = unsafe { keel_task_causal_fail(site_id, cause_tag, 0) }
     return current_failure_cause()
@@ -86,6 +92,7 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
+    @io
     pub fn create(cap: i64, refill_per_sec: i64) -> TokenBucket {
         let capacity = if cap > 0 { cap } else { 0 }
         let rate = if refill_per_sec > 0 { refill_per_sec } else { 0 }
@@ -118,10 +125,12 @@ impl TokenBucket {
         return admitted
     }
 
+    @io
     pub fn allow_now(self) -> bool {
         return self.allow(monotonic_now_ns())
     }
 
+    @io
     pub fn destroy(self) -> void { self.words.destroy() }
 }
 
@@ -142,6 +151,7 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
+    @io
     pub fn create(failure_threshold: i64, open_duration_ns: i64) -> CircuitBreaker {
         return CircuitBreaker {
             failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
@@ -159,6 +169,7 @@ impl CircuitBreaker {
         }
     }
 
+    @io
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
         if state == CircuitState.Closed {
@@ -212,6 +223,7 @@ impl CircuitBreaker {
         if index >= 0 { self.remove_admission(index) }
     }
 
+    @io
     pub fn record_success(self) -> void {
         self.release_admission()
         let state = self.state()
@@ -237,6 +249,7 @@ impl CircuitBreaker {
     }
 
     /// Use a failure observed by the admitting task after admission, or record a new trip cause.
+    @io
     pub fn record_failure(self, now_ns: i64) -> void {
         let index = self.admission_index(builtin.bitcast[i64](unsafe { keel_task_causal_task_id() }))
         let watermark = if index >= 0 { builtin.bitcast[u64](self.words.load(9 + index * 2)) } else { 0 }
@@ -251,6 +264,7 @@ impl CircuitBreaker {
     }
 
     /// Use the admitted operation's captured cause even if other errors intervened.
+    @io
     pub fn record_failure_with_cause(self, now_ns: i64, cause: FailureCause) -> void {
         self.release_admission()
         self.finish_failure(now_ns, cause)
@@ -277,14 +291,17 @@ impl CircuitBreaker {
         self.words.store(0, 1)
     }
 
+    @io
     pub fn allow_now(self) -> bool {
         return self.allow(monotonic_now_ns())
     }
 
+    @io
     pub fn record_failure_now(self) -> void {
         self.record_failure(monotonic_now_ns())
     }
 
+    @io
     pub fn destroy(self) -> void {
         self.words.destroy()
     }
@@ -358,39 +375,81 @@ impl RetryPolicy {
     }
 }
 
-// Attempts are zero-based. A non-positive max_attempts still runs once.
-pub fn retry_sync[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
-    return retry_attempts[T, E](policy, op, false)
-}
-
-/// Run the first attempt freely and require a shared budget debit for each retry.
-pub fn retry_with_budget[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
-    return retry_attempts[T, E](policy, op, true)
-}
-
-fn retry_attempts[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E], require_budget: bool) -> Result[T, E] {
-    let limit = if policy.max_attempts > 0 { policy.max_attempts } else { 1 }
+/// Zero-based attempts with no delay. Even a non-positive count runs once.
+@no_suspend
+@io
+pub fn retry_immediate[T, E](max_attempts: i64, op: @no_suspend fn(i64) -> Result[T, E]) -> Result[T, E] {
     let enclosing_root = unsafe { keel_task_causal_retry_enter() }
     let mut attempt = 0
     let mut root: u64 = 0
     while true {
         let result = op(attempt)
-        match result {
-            Ok(_) => {
-                unsafe { keel_task_causal_retry_leave(enclosing_root, true) }
-                return result
-            },
-            Err(_) => {
-                let observed_root = unsafe { keel_task_causal_ensure_failure(RETRY_FAILURE_SITE, CAUSE_ATTEMPT_FAILED) }
-                if root == 0 { root = observed_root }
-                attempt += 1
-                if attempt >= limit ||
-                   ((require_budget || current_task_envelope().retry_budget_ptr != 0) && !debit_retry_budget()) {
-                    unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
-                    return result
-                }
-                unsafe { keel_task_causal_prepare(root) }
-            },
+        if result.is_ok() {
+            unsafe { keel_task_causal_retry_leave(enclosing_root, true) }
+            return result
         }
+        root = retry_root(root)
+        attempt += 1
+        if attempt >= max_attempts || !retry_allowed(false) {
+            unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
+            return result
+        }
+        unsafe { keel_task_causal_prepare(root) }
+    }
+}
+
+@no_suspend
+fn retry_root(root: u64) -> u64 {
+    let observed = unsafe { keel_task_causal_ensure_failure(RETRY_FAILURE_SITE, CAUSE_ATTEMPT_FAILED) }
+    return if root == 0 { observed } else { root }
+}
+
+@no_suspend
+fn retry_allowed(require_budget: bool) -> bool {
+    if require_budget || current_task_envelope().retry_budget_ptr != 0 { return debit_retry_budget() }
+    return true
+}
+
+/// Run the first attempt freely and require a shared budget debit for each retry.
+@io
+pub fn retry_with_budget[T, E](max_attempts: i64, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
+    return retry_attempts[T, E](max_attempts, op, true, |attempt| {})
+}
+
+/// Sleep between failed attempts using capped exponential delays in milliseconds.
+/// Cancellation before or during sleep returns the last operation error.
+@io
+pub fn retry_backoff_with_sleep[T, E](
+    policy: RetryPolicy, op: fn(i64) -> Result[T, E], sleep_ms: fn(i64) -> void,
+) -> Result[T, E] {
+    return retry_attempts[T, E](policy.max_attempts, op, false, |attempt| {
+        sleep_ms(policy.delay_for_attempt(attempt))
+    })
+}
+
+fn retry_attempts[T, E](
+    max_attempts: i64, op: fn(i64) -> Result[T, E], require_budget: bool, wait: fn(i64) -> void,
+) -> Result[T, E] {
+    let enclosing_root = unsafe { keel_task_causal_retry_enter() }
+    let mut attempt = 0
+    let mut root: u64 = 0
+    while true {
+        let result = op(attempt)
+        if result.is_ok() {
+            unsafe { keel_task_causal_retry_leave(enclosing_root, true) }
+            return result
+        }
+        root = retry_root(root)
+        attempt += 1
+        if attempt >= max_attempts || is_canceled() || !retry_allowed(require_budget) {
+            unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
+            return result
+        }
+        wait(attempt - 1)
+        if is_canceled() {
+            unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
+            return result
+        }
+        unsafe { keel_task_causal_prepare(root) }
     }
 }
