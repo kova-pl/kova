@@ -372,3 +372,21 @@ fn dispose[T](move value: T, id: i64) { drop(move value); release(id) }
 impl[T] Drop for Box[T] { fn drop(move self) { dispose[T](move self.secret, self.id) } }
 pub fn make() -> Box[i64] { return Box[i64] { secret: 7, id: 42 } }
 """, "import provider.{make}\nfn main() { let b = make() }", "42\n")
+
+    def test_inferred_metadata_guarantees(self):
+        provider = """
+@unique
+pub struct Token { pub id: i64 }
+impl Drop for Token { fn drop(move self) {} }
+"""
+        client = """
+import provider.{Token}
+@pure
+@no_alloc
+@no_suspend
+fn consume(move x: Token) { drop(move x) }
+fn main() { consume(Token { id: 1 }) }
+"""
+        self.source("provider.kova", "package provider\n" + provider)
+        self.ok(["check", self.source("client.kova", "package client\n" + client)])
+        self.metadata_client(provider, client, "")
