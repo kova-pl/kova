@@ -292,3 +292,20 @@ fn main() {
         exe = self.work / ("client" + SUFFIX)
         self.ok(["build", consumer, f"--link-lib={obj}", "-o", exe])
         self.assertEqual(subprocess.check_output([exe], text=True, timeout=120), expected)
+
+    def test_partial_move_boundaries(self):
+        owner = TICKET + """
+@unique
+struct Owner { inner: Ticket }
+impl Drop for Owner { fn drop(move self) { drop(move self.inner) } }
+struct Pair { first: Owner, second: Ticket }
+"""
+        for fixture in (owner, owner.replace("Drop for Owner { fn drop", "Owner { fn destroy")):
+            self.reject(fixture + "fn f(move x: Owner) { let t = move x.inner }", "E0713")
+            self.reject(fixture + "fn f(move p: Pair) { p.first.inner.drop() }", "E0713")
+            self.output(fixture + """
+fn main() {
+    let p = Pair { first: Owner { inner: Ticket { id: 1 } }, second: Ticket { id: 2 } }
+    let x = move p.first
+}
+""", "1\n2\n")
