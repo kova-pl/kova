@@ -187,7 +187,7 @@ bool keel_coro_park_interruptible(keel_carrier_waker_t waker, uint64_t deadline_
 typedef struct {
     uint64_t total_allocated;   /* Cumulative mappings or Fiber handles created. */
     uint64_t pool_reused;
-    size_t live_stacks;        /* Checked out by active tasks, including parked tasks. */
+    size_t live_stacks;        /* Leased stacks, excluding private ranges held by frozen images. */
     size_t cached_stacks;
     /* Tier 2 below-SP physical-page reclaim. */
     uint64_t reclaimed_pages;
@@ -215,6 +215,7 @@ enum {
     KEEL_OBS_WAIT_LOCK = 3,
     KEEL_OBS_WAIT_IO = 4,
     KEEL_OBS_WAIT_TASK = 5,
+    KEEL_OBS_WAIT_CHANNEL = 6,
 };
 
 typedef struct keel_sched_obs_worker keel_sched_obs_worker_t;
@@ -273,7 +274,29 @@ typedef struct {
     bool sleeping;
 } keel_ws_worker_stats_t;
 
-/* Zero max_tasks means unlimited. Zero num_workers selects the host default
+/* Per-worker gauges sampled once per shard. Runnable includes queued and
+ * executing tasks. Steals, worker parks and rejected submissions are totals. */
+typedef struct {
+    alignas(64) uint64_t active_tasks;
+    uint64_t runqueue_depth, steals, parks;
+    uint64_t io_waiters, channel_waiters, overload_rejections;
+    uint32_t cleanup_in_use, runnable_ppm;
+} RuntimePressureVector;
+bool keel_ws_sched_pressure(keel_ws_sched_t*, RuntimePressureVector* out);
+
+/* Drain closes admission permanently. On a live scheduler the snapshot copies
+ * up to cap active task IDs (including reserved permits). NULL skips the copy. */
+typedef enum { KEEL_SCHED_RUNNING, KEEL_SCHED_DRAINING, KEEL_SCHED_QUIESCENT } keel_sched_state_t;
+typedef struct { keel_sched_state_t state; size_t active_tasks, in_flight_wakes; } keel_quiescence_t;
+void keel_ws_sched_begin_drain(keel_ws_sched_t*);
+void keel_local_sched_begin_drain(keel_local_sched_t*);
+keel_quiescence_t keel_ws_sched_why_not_quiescent(keel_ws_sched_t*, uint64_t* ids, size_t cap);
+keel_quiescence_t keel_local_sched_why_not_quiescent(keel_local_sched_t*, uint64_t* ids, size_t cap);
+
+/* Normal tasks (including reservations and parked tasks) use max_tasks.
+ * Zero selects this bounded default. Each cleanup class has its own slot. */
+#define KEEL_SCHED_DEFAULT_MAX_TASKS 65536u
+/* Zero num_workers selects the host default
  * (at least two). Waits use an absolute monotonic deadline, or zero to wait
  * indefinitely. Active tasks include parked tasks. A worker cannot wait for
  * its own manager to drain. Destruction closes admission and drains; owners
@@ -288,10 +311,9 @@ keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched);
 keel_coro_slab_stats_t keel_ws_sched_slab_stats(keel_ws_sched_t* sched);
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
-/* Tier 3 opt-in: a worker lazily reserves one fixed-VA execution stack and
- * freezes parked tasks' live slices into heap buffers so the stack can serve
- * the next task. The default is off, and the feature is disabled on fibers
- * and sanitizer builds. */
+/* Tier 3 opt-in: frozen images retain their stack addresses until thaw.
+ * New peers use private stacks while the worker's home stack is reserved.
+ * Disabled by default and unavailable on fibers and sanitizer builds. */
 void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled);
 /* Drop cached stack mappings and their physical pages. Returns the number of
  * cached stacks that were reclaimed. */

@@ -825,26 +825,34 @@ size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool) {
     return reclaimed;
 }
 
-void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes) {
-    if (!pool) return;
+void kova_stack_note_freeze(keel_stack_pool_t* pool, size_t bytes, bool private_stack) {
     keel_os_mutex_lock(&pool->gate);
-    ++pool->quota.stats.freeze_count;
-    ++pool->quota.stats.frozen_live;
-    pool->quota.stats.frozen_bytes_live += bytes;
-    if (pool->quota.stats.frozen_bytes_live > pool->quota.stats.frozen_bytes_peak) {
-        pool->quota.stats.frozen_bytes_peak = pool->quota.stats.frozen_bytes_live;
-    }
+    keel_stack_stats_t* stats = &pool->quota.stats;
+    /* A discarded private mapping is reserved by the image until thaw.
+     * The worker's shared stack remains checked out by the scheduler. */
+    if (private_stack) --stats->live_stacks;
+    ++stats->freeze_count;
+    ++stats->frozen_live;
+    stats->frozen_bytes_live += bytes;
+    if (stats->frozen_bytes_live > stats->frozen_bytes_peak) stats->frozen_bytes_peak = stats->frozen_bytes_live;
     keel_os_mutex_unlock(&pool->gate);
 }
 
-void keel_stack_pool_note_thaw(keel_stack_pool_t* pool, size_t bytes) {
-    if (!pool) return;
+void kova_stack_note_thaw(keel_stack_pool_t* pool, size_t bytes, bool private_stack) {
     keel_os_mutex_lock(&pool->gate);
-    ++pool->quota.stats.thaw_count;
-    if (pool->quota.stats.frozen_live) --pool->quota.stats.frozen_live;
-    pool->quota.stats.frozen_bytes_live =
-        pool->quota.stats.frozen_bytes_live > bytes ? pool->quota.stats.frozen_bytes_live - bytes : 0;
+    keel_stack_stats_t* stats = &pool->quota.stats;
+    if (private_stack) ++stats->live_stacks;
+    ++stats->thaw_count;
+    if (stats->frozen_live) --stats->frozen_live;
+    stats->frozen_bytes_live = stats->frozen_bytes_live > bytes ? stats->frozen_bytes_live - bytes : 0;
     keel_os_mutex_unlock(&pool->gate);
+}
+
+void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes) {
+    if (pool) kova_stack_note_freeze(pool, bytes, false);
+}
+void keel_stack_pool_note_thaw(keel_stack_pool_t* pool, size_t bytes) {
+    if (pool) kova_stack_note_thaw(pool, bytes, false);
 }
 
 void keel_stack_pool_note_pin_promotion(keel_stack_pool_t* pool) {

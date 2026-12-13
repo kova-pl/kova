@@ -547,6 +547,7 @@ typedef struct {
      * outside the carrier gate. */
     void (*deadline_add)(void* owner, keel_wake_target_t* target, uint64_t deadline_ns);
     void (*deadline_remove)(void* owner, keel_wake_target_t* target);
+    void (*parked)(void* owner); /* Before releasing the carrier gate to wakers. */
 } keel_exec_scheduler_ops_t;
 
 /* Coalesce ready work from a batch of native reactor notifications. End the
@@ -565,6 +566,7 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache);
 size_t keel_exec_cache_clear(keel_exec_cache_t* cache);
 /* Spawn path for freeze mode: no stack is acquired until the first dispatch. */
 keel_exec_rec_t* keel_exec_create_deferred(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
+uint64_t keel_exec_owner_id(keel_exec_rec_t* rec);
 void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops);
 /* Tier 3 bindings. `home` is the owning worker or local scheduler; the flag
  * distinguishes a worker home from the local scheduler home. */

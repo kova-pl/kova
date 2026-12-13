@@ -40,7 +40,7 @@ keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* manager) {
 
 void kova_legacy_drain_on_stack(keel_task_mgr_t* manager, void* parent) {
     static const keel_exec_scheduler_ops_t ops = {
-        kova_legacy_drain_ready, kova_legacy_drain_deadline_add, kova_legacy_drain_deadline_remove,
+        kova_legacy_drain_ready, kova_legacy_drain_deadline_add, kova_legacy_drain_deadline_remove, NULL,
     };
     keel_os_mutex_t gate;
     keel_os_cond_t changed;

@@ -5,7 +5,7 @@ package rt.sync.io_reactor
 import rt.mem.allocation.{calloc, free}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_cond_create,
     keel_os_mutex_lock, keel_os_mutex_unlock}
-import rt.io.watch.{put,
+import rt.io.watch.{put, park_io,
     REACTOR_WAIT_CALLBACK, REACTOR_WAIT_CONTEXT, REACTOR_WAIT_SHARD,
     REACTOR_WAIT_TIMER, REACTOR_WAIT_WAKER, SHARD_CANCELED,
     SHARD_CLOSE_DONE, SHARD_DRAIN, SHARD_DRIVER_ALIVE,
@@ -26,6 +26,8 @@ import rt.io.watch.{put,
     keel_waker_release, keel_waker_wake, kova_pal_socket_close,
 }
 import rt.io.poll.{kova_pal_poll_kind, kova_pal_poll_open, kova_pal_poll_close, poll_storage, poll_turn}
+
+extern "C" fn kova_sched_consume_op()
 
 @repr(.c)
 struct Reactor { count: usize }
@@ -294,7 +296,9 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
         keel_os_mutex_unlock(gate)
         wake_waiters(*batch)
         let subscription = if pending && cancel != 0 { keel_cancel_subscribe(cancel, cancel_wait, builtin.addr(wait)) } else { 0 }
-        let _ = keel_coro_park_with_waker(waker, 0)
+        // Timer-only sleeps carry no downstream I/O pressure.
+        if events != 0 { let _ = park_io(builtin.addr(wait), waker, 0) }
+        else { let _ = keel_coro_park_with_waker(waker, 0) }
         keel_coro_disarm_waker(waker)
         keel_waker_release(waker)
         keel_cancel_unsubscribe(subscription)
@@ -331,6 +335,7 @@ fn wait_on(shard: *mut Shard, fd: i64, events: u32, cancel: usize, until: u64) -
 }
 
 pub fn reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64) -> i32 {
+    unsafe { kova_sched_consume_op() }
     if reactor == 0 || events == 0 || (events & ~3) != 0 { return IO_OTHER }
     if !valid_fd(reactor, fd) { return IO_CLOSED }
     return wait_on(shard_for(reactor, fd), fd, events, cancel, deadline)
@@ -342,6 +347,7 @@ fn relative_deadline(ns: u64) -> u64 {
 }
 
 pub fn reactor_sleep(reactor: usize, ns: u64, cancel: usize) -> i32 {
+    unsafe { kova_sched_consume_op() }
     if reactor == 0 { return IO_OTHER }
     let deadline = relative_deadline(ns)
     return wait_on(shard_at(reactor, 0), -1, 0, cancel, if deadline != 0 { deadline } else { 1 })
