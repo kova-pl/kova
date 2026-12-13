@@ -5,7 +5,9 @@
 
 package x.archive.tar
 
-import std.bytes.{Bytes}
+import format
+
+import std.bytes.{Bytes, BytesErr}
 import std.fmt.{fmt_i64}
 import std.text
 
@@ -49,40 +51,40 @@ pub fn pax_has_values(values: PaxValues) -> bool {
     values.has_mtime || values.mtime_deleted
 }
 
-fn pax_byte(payload: Bytes, offset: i64) -> i64 {
+fn pax_byte(mut payload: Bytes, offset: i64) -> i64 {
     return match payload.at(offset) {
         Some(value) => builtin.to[i64](value),
         None => -1,
     }
 }
 
-fn pax_text(payload: Bytes, start: i64, end: i64) -> Result[String, TarErr] {
+fn pax_text(mut payload: Bytes, start: i64, end: i64) -> Result[String, TarErr] {
     if end < start {
         return Err(TarErr.InvalidPax)
     }
     if start == end {
         return Ok("")
     }
-    let output = Bytes.with_capacity(end - start) catch { return Err(TarErr.OutOfMemory) }
+    let mut output = Bytes.try_with_capacity(end - start) catch { return Err(TarErr.OutOfMemory) }
+    defer output.destroy()
     output.set_len(end - start)
     let mut index = start
     while index < end {
-        let octet = pax_byte(payload, index)
+        let octet = pax_byte(mut payload, index)
         if octet == 0 {
-            output.destroy()
             return Err(TarErr.InvalidPax)
         }
         output.set(index - start, builtin.truncate[u8](octet)) catch {
-            output.destroy()
             return Err(TarErr.OutOfMemory)
         }
         index += 1
     }
-    let decoded = output.to_str() catch {
-        output.destroy()
+    let decoded = output.to_str() catch error {
+        if error == BytesErr.OutOfMemory {
+            return Err(TarErr.OutOfMemory)
+        }
         return Err(TarErr.InvalidPax)
     }
-    output.destroy()
     return Ok(decoded)
 }
 
@@ -203,7 +205,7 @@ fn pax_apply(values: PaxValues, key: String, value: String) -> Result[PaxValues,
             output.size = 0
             output.size_deleted = true
         } else {
-            output.size = try pax_decimal(value)
+            output.size = pax_decimal(value)?
             output.has_size = true
             output.size_deleted = false
         }
@@ -214,7 +216,7 @@ fn pax_apply(values: PaxValues, key: String, value: String) -> Result[PaxValues,
             output.mtime_nsec = 0
             output.mtime_deleted = true
         } else {
-            let stamped = try pax_mtime(value)
+            let stamped = pax_mtime(value)?
             output.mtime = stamped.0
             output.mtime_nsec = stamped.1
             output.has_mtime = true
@@ -239,12 +241,12 @@ pub fn pax_validate_global_value(key: String, value: String) -> Result[void, Tar
             return Err(TarErr.InvalidPath)
         }
     } else if key == "size" {
-        let size = try pax_decimal(value)
+        let size = pax_decimal(value)?
         if size < 0 {
             return Err(TarErr.InvalidPax)
         }
     } else if key == "mtime" {
-        let stamped = try pax_mtime(value)
+        let stamped = pax_mtime(value)?
         if stamped.1 < 0 || stamped.1 >= 1000000000 {
             return Err(TarErr.InvalidPax)
         }
@@ -252,7 +254,8 @@ pub fn pax_validate_global_value(key: String, value: String) -> Result[void, Tar
     return Ok(void)
 }
 
-pub fn pax_parse(payload: Bytes) -> Result[PaxValues, TarErr] {
+@io
+pub fn pax_parse(mut payload: Bytes) -> Result[PaxValues, TarErr] {
     let size = payload.len()
     let mut values = pax_values()
     let mut offset = 0
@@ -260,8 +263,8 @@ pub fn pax_parse(payload: Bytes) -> Result[PaxValues, TarErr] {
         let record_start = offset
         let mut cursor = offset
         let mut declared = 0
-        while cursor < size && pax_byte(payload, cursor) != 32 {
-            let octet = pax_byte(payload, cursor)
+        while cursor < size && pax_byte(mut payload, cursor) != 32 {
+            let octet = pax_byte(mut payload, cursor)
             if octet < 48 || octet > 57 {
                 return Err(TarErr.InvalidPax)
             }
@@ -278,13 +281,13 @@ pub fn pax_parse(payload: Bytes) -> Result[PaxValues, TarErr] {
             return Err(TarErr.InvalidPax)
         }
         let record_end = record_start + declared
-        if pax_byte(payload, record_end - 1) != 10 {
+        if pax_byte(mut payload, record_end - 1) != 10 {
             return Err(TarErr.InvalidPax)
         }
         let key_start = cursor + 1
         let mut equals = key_start
-        while equals < record_end - 1 && pax_byte(payload, equals) != 61 {
-            let octet = pax_byte(payload, equals)
+        while equals < record_end - 1 && pax_byte(mut payload, equals) != 61 {
+            let octet = pax_byte(mut payload, equals)
             if octet < 33 || octet > 126 {
                 return Err(TarErr.InvalidPax)
             }
@@ -293,10 +296,10 @@ pub fn pax_parse(payload: Bytes) -> Result[PaxValues, TarErr] {
         if equals == key_start || equals >= record_end - 1 {
             return Err(TarErr.InvalidPax)
         }
-        let key = try pax_text(payload, key_start, equals)
+        let key = pax_text(mut payload, key_start, equals)?
         if pax_known_key(key) {
-            let value = try pax_text(payload, equals + 1, record_end - 1)
-            values = try pax_apply(values, key, value)
+            let value = pax_text(mut payload, equals + 1, record_end - 1)?
+            values = pax_apply(values, key, value)?
         }
         offset = record_end
     }

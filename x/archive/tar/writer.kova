@@ -2,6 +2,10 @@
 
 package x.archive.tar
 
+import format
+import entry
+import pax
+
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.text
@@ -13,12 +17,12 @@ pub struct TarWriter {
     global_link_path: String,
 }
 
-fn writer_append(output: Bytes, data: Bytes) -> Result[void, TarErr] {
+fn writer_append(mut output: Bytes, data: []u8) -> Result[void, TarErr] {
     output.append_bytes(data) catch { return Err(TarErr.OutOfMemory) }
     return Ok(void)
 }
 
-fn writer_zeroes(output: Bytes, count: i64) -> Result[void, TarErr] {
+fn writer_zeroes(mut output: Bytes, count: i64) -> Result[void, TarErr] {
     let mut index = 0
     while index < count {
         output.push_byte(0) catch { return Err(TarErr.OutOfMemory) }
@@ -27,8 +31,8 @@ fn writer_zeroes(output: Bytes, count: i64) -> Result[void, TarErr] {
     return Ok(void)
 }
 
-fn writer_padding(output: Bytes, size: i64) -> Result[void, TarErr] {
-    return writer_zeroes(output, (TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
+fn writer_padding(mut output: Bytes, size: i64) -> Result[void, TarErr] {
+    return writer_zeroes(mut output, (TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
 }
 
 fn writer_decimal(value: i64, width: i64) -> String {
@@ -59,23 +63,29 @@ fn writer_link_pax_needed(link_path: String) -> bool {
 }
 
 impl TarWriter {
-    pub fn create() -> Result[TarWriter, TarErr] {
-        let output = Bytes.with_capacity(0) catch { return Err(TarErr.OutOfMemory) }
+    @io
+    pub fn new() -> Result[TarWriter, TarErr] {
+        let output = Bytes.try_with_capacity(0) catch { return Err(TarErr.OutOfMemory) }
         return Ok(TarWriter {
-            output: output,
+            output: move output,
             finished: false,
             global_path: "",
             global_link_path: "",
         })
     }
 
-    fn append_header(self, header: TarHeader) -> Result[void, TarErr] {
-        let block = try tar_encode_header(header)
-        defer block.destroy()
-        return writer_append(self.output, block)
+    @io
+    pub fn create() -> Result[TarWriter, TarErr] {
+        return TarWriter.new()
     }
 
-    fn append_pax(self, kind: TarType, records: String) -> Result[void, TarErr] {
+    fn append_header(mut self, header: TarHeader) -> Result[void, TarErr] {
+        let block = tar_encode_header(header)?
+        defer block.destroy()
+        return writer_append(mut self.output, block.as_slice())
+    }
+
+    fn append_pax(mut self, kind: TarType, records: String) -> Result[void, TarErr] {
         let payload = Bytes.from_str(records) catch { return Err(TarErr.OutOfMemory) }
         defer payload.destroy()
         let name = if kind == TarType.PaxGlobal {
@@ -83,7 +93,7 @@ impl TarWriter {
         } else {
             "PaxHeaders/entry"
         }
-        try self.append_header(TarHeader {
+        self.append_header(TarHeader {
             path: name,
             link_path: "",
             kind: kind,
@@ -92,11 +102,12 @@ impl TarWriter {
             uid: 0,
             gid: 0,
             mtime: 0,
-        })
-        try writer_append(self.output, payload)
-        return writer_padding(self.output, payload.len())
+        })?
+        writer_append(mut self.output, payload.as_slice())?
+        return writer_padding(mut self.output, payload.len())
     }
 
+    @io
     pub fn add_global(mut self, key: String, value: String) -> Result[void, TarErr] {
         if self.finished {
             return Err(TarErr.InvalidHeader)
@@ -104,8 +115,8 @@ impl TarWriter {
         if key == "size" {
             return Err(TarErr.InvalidPax)
         }
-        try pax_validate_global_value(key, value)
-        let record = try pax_record(key, value)
+        pax_validate_global_value(key, value)?
+        let record = pax_record(key, value)?
         let checkpoint = self.output.len()
         self.append_pax(TarType.PaxGlobal, record) catch error {
             self.output.set_len(checkpoint)
@@ -119,7 +130,7 @@ impl TarWriter {
         return Ok(void)
     }
 
-    fn entry_size(entry: TarEntry) -> Result[i64, TarErr] {
+    fn entry_size(mut entry: TarEntry) -> Result[i64, TarErr] {
         if entry.kind == TarType.PaxExtended || entry.kind == TarType.PaxGlobal {
             return Err(TarErr.InvalidTypeFlag)
         }
@@ -134,15 +145,15 @@ impl TarWriter {
         return Ok(actual)
     }
 
-    fn write_entry(mut self, entry: TarEntry) -> Result[void, TarErr] {
+    fn write_entry(mut self, mut entry: TarEntry) -> Result[void, TarErr] {
         if entry.mtime_nsec < 0 || entry.mtime_nsec >= 1000000000 {
             return Err(TarErr.InvalidSize)
         }
         if !tar_entry_paths_valid(entry.path, entry.link_path, entry.kind) {
             return Err(TarErr.InvalidPath)
         }
-        let size = try TarWriter.entry_size(entry)
-        let path_parts = try tar_ustar_path_parts(entry.path)
+        let size = TarWriter.entry_size(mut entry)?
+        let path_parts = tar_ustar_path_parts(entry.path)?
         let path_pax = match path_parts {
             Some(_) => false,
             None => true,
@@ -165,19 +176,19 @@ impl TarWriter {
         let mut records = ""
         if needs_pax {
             if path_pax {
-                records = records + try pax_record("path", entry.path)
+                records = records + pax_record("path", entry.path)?
             }
             if link_pax {
-                records = records + try pax_record("linkpath", entry.link_path)
+                records = records + pax_record("linkpath", entry.link_path)?
             }
             if size_pax {
-                records = records + try pax_record("size", fmt_i64(size))
+                records = records + pax_record("size", fmt_i64(size))?
             }
             if mtime_pax {
-                records = records + try pax_record(
+                records = records + pax_record(
                     "mtime",
                     writer_mtime(entry.mtime, entry.mtime_nsec),
-                )
+                )?
             }
         }
 
@@ -189,7 +200,7 @@ impl TarWriter {
         } else {
             0
         }
-        let block = try tar_encode_header(TarHeader {
+        let block = tar_encode_header(TarHeader {
             path: header_path,
             link_path: header_link,
             kind: entry.kind,
@@ -198,22 +209,22 @@ impl TarWriter {
             uid: entry.uid,
             gid: entry.gid,
             mtime: header_mtime,
-        })
+        })?
         defer block.destroy()
         if needs_pax {
-            try self.append_pax(TarType.PaxExtended, records)
+            self.append_pax(TarType.PaxExtended, records)?
         }
-        try writer_append(self.output, block)
-        try writer_append(self.output, entry.data)
-        return writer_padding(self.output, size)
+        writer_append(mut self.output, block.as_slice())?
+        writer_append(mut self.output, entry.data.as_slice())?
+        return writer_padding(mut self.output, size)
     }
 
-    fn add_entry(mut self, entry: TarEntry) -> Result[void, TarErr] {
+    fn add_entry(mut self, mut entry: TarEntry) -> Result[void, TarErr] {
         if self.finished {
             return Err(TarErr.InvalidHeader)
         }
         let checkpoint = self.output.len()
-        match self.write_entry(entry) {
+        match self.write_entry(mut entry) {
             Ok(_) => { return Ok(void) },
             Err(error) => {
                 self.output.set_len(checkpoint)
@@ -222,23 +233,30 @@ impl TarWriter {
         }
     }
 
-    pub fn add(mut self, entry: TarEntry) -> Result[void, TarErr] {
-        return self.add_entry(entry)
+    @io
+    pub fn add(mut self, mut entry: TarEntry) -> Result[void, TarErr] {
+        return self.add_entry(mut entry)
     }
 
+    @io
     pub fn finish(mut self) -> Result[Bytes, TarErr] {
         if self.finished {
             return Err(TarErr.InvalidHeader)
         }
-        try writer_zeroes(self.output, TAR_END_BYTES)
-        self.finished = true
-        let archive = self.output.slice(0, self.output.len()) catch {
+        let checkpoint = self.output.len()
+        writer_zeroes(mut self.output, TAR_END_BYTES) catch error {
+            self.output.set_len(checkpoint)
+            return Err(error)
+        }
+        let archive = self.output.slice_copy(0, self.output.len()) catch {
+            self.output.set_len(checkpoint)
             return Err(TarErr.OutOfMemory)
         }
+        self.finished = true
         return Ok(archive)
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.output.destroy()
     }
 }
