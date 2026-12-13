@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -14,6 +13,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).absolute()
 TRACE_PREFIX = "kova stage memory"
 TRACE_LINE = re.compile(
@@ -133,10 +135,9 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
     def test_materialized_kir_retains_shared_body_digest(self):
         # This fixture uses the bundled-only inlining annotation.
         sdk = self.directory / "sdk"
-        for directory in ("bin", "std", "core"):
+        for directory in ("std", "core"):
             (sdk / directory).mkdir(parents=True)
-        compiler = sdk / "bin" / COMPILER.name
-        shutil.copy2(COMPILER, compiler)
+        compiler = stage_distribution_compiler(COMPILER, sdk)
         source = sdk / "core" / "digest.kova"
         source.write_text("""package memory_lint.digest
 

@@ -12,7 +12,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from migrated_l3.compiler_sidecar import stage_distribution_compiler
+from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
 
 FIXTURES = ROOT / "tests" / "conformance"
 
@@ -52,6 +52,7 @@ def harness(compiler, work, opt):
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
     run(*launch, staged_compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
+    stage_shared_bridge(staged_compiler, exe)
     # The verifier and fixture mutations match LF-delimited labels literally.
     # Read in universal newline mode even on CRLF checkouts.
     fixtures = work / "fixtures"
