@@ -15,6 +15,13 @@ impl Drop for Ticket {
 """
 
 
+MANUAL = """
+@unique
+struct Manual { count: i64 }
+impl Manual { fn destroy(move self) { println(f"{self.count}") } }
+"""
+
+
 class TraitDropTests(Case):
     def output(self, source, expected):
         run, _ = self.build_and_run(self.source("drops.kova", source))
@@ -128,6 +135,12 @@ fn main() {
     explicit.destroy()
 }
 """, "manual\n2\n6\n1\n")
+
+    def test_manual_discard(self):
+        for body in ("let _ = Manual { count: 1 }",
+                     "let m = Manual { count: 1 }; let _ = m"):
+            with self.subTest(body=body):
+                self.reject(MANUAL + "fn main() { " + body + " }", "E0709")
 
     def test_unique_destroy_requires_explicit_consumption(self):
         manual = """
