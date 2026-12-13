@@ -518,6 +518,20 @@ int main(void) {
 }
 """, "ThreadSanitizer: data race")
 
+    def stage_asan_runtime(self, clang, target):
+        # MSVC links an import library. The loader needs its matching DLL
+        # beside the fault executable, even when clang itself is on PATH.
+        runtime = Path(self.run_command(clang, "-print-runtime-dir")[0].strip())
+        arch = target.split("-")[0]
+        names = (f"clang_rt.asan_dynamic-{arch}.dll", "clang_rt.asan_dynamic.dll")
+        for directory in (runtime, Path(shutil.which(clang)).parent):
+            for name in names:
+                dll = directory / name
+                if dll.is_file():
+                    shutil.copy2(dll, self.work / name)
+                    return dll
+        self.fail(f"missing ASan DLL for {target} in {runtime} or beside {clang}")
+
     def sanitizer_fault(self, sanitizer, harness, report):
         clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
         source = self.source("""
@@ -530,10 +544,11 @@ fn store(data: *mut i64, index: i64, value: i64) {
         driver = self.source(harness, "driver.c")
         target = self.run_command(clang, "-dumpmachine")[0].strip()
         msvc = "-windows-msvc" in target
+        runtime = self.stage_asan_runtime(clang, target) if msvc and sanitizer == "address" else None
         for opt in ("-O0", "-O2"):
             with self.subTest(sanitizer=sanitizer, opt=opt):
                 obj = self.work / "probe.o"
-                executable = self.work / "fault"
+                executable = self.work / ("fault.exe" if os.name == "nt" else "fault")
                 self.run_command(
                     self.compiler, "build", source, "--emit-obj", "--export-only",
                     f"--sanitize={sanitizer}", opt, "-o", obj,
@@ -545,11 +560,17 @@ fn store(data: *mut i64, index: i64, value: i64) {
                     self.assertIn(target.split("-msvc")[0] + "-msvc", stderr)
                     continue
                 self.run_command(
-                    clang, f"-fsanitize={sanitizer}", "-pthread", driver, obj, "-o", executable,
+                    clang, f"-fsanitize={sanitizer}", "-fms-runtime-lib=dll" if msvc else "-pthread",
+                    driver, obj, "-o", executable,
                 )
                 env = {**os.environ, "ASAN_OPTIONS": "halt_on_error=1", "TSAN_OPTIONS": "halt_on_error=1"}
-                _, stderr = self.run_command(executable, status=None, env=env)
-                self.assertIn(report, stderr)
+                result = subprocess.run(executable, cwd=self.work, env=env, capture_output=True, timeout=120)
+                stderr = result.stderr.decode(errors="replace")
+                details = (f"{target} runtime={runtime} exit={result.returncode} "
+                           f"(0x{result.returncode & 0xffffffff:08x}) stdout={result.stdout[-1024:]!r} "
+                           f"stderr={stderr[-4096:]}")
+                self.assertNotEqual(result.returncode, 0, details)
+                self.assertIn(report, stderr, details)
 
 
 if __name__ == "__main__":
