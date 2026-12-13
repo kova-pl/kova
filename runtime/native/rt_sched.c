@@ -7,15 +7,14 @@
 #include "rt_sched_home.h"
 #include "rt_sched_park.h"
 #include "rt_stackless_internal.h"
+#include "task_envelope.h"
 
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(_WIN32)
-#include <malloc.h>
-#else
+#if !defined(_WIN32)
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -25,8 +24,7 @@
 typedef struct ready_sched ready_sched_t;
 typedef struct obs_slot obs_slot_t;
 typedef struct ready_task {
-    struct ready_task* prev;
-    struct ready_task* next;
+    struct ready_task *prev, *next;
     ready_sched_t* sched;
     keel_exec_rec_t* rec;
     uint64_t sim_id;
@@ -42,9 +40,7 @@ enum { READY_TASK_CACHE_CAPACITY = 64 };
 struct obs_slot {
     ready_task_t* task;
     obs_slot_t* next_free;
-    uint64_t id;
-    uint64_t birth;
-    uint64_t dispatch;
+    uint64_t id, birth, dispatch;
     uint32_t generation;
     uint16_t phase;
 };
@@ -60,8 +56,7 @@ struct keel_sched_obs_worker {
     /* Protects live records, slot reuse and the registry links. A scan uses
      * trylock so a suspended publisher cannot hold up a scheduler boundary. */
     keel_os_mutex_t gate;
-    obs_slots_t* first;
-    obs_slots_t* last;
+    obs_slots_t *first, *last;
     obs_slot_t* free;
     uint64_t births;
     size_t slots;
@@ -70,8 +65,7 @@ struct keel_sched_obs_worker {
     uint32_t scan_epoch;
     uint64_t scan_request_tag;
     obs_slots_t* scan_block;
-    size_t scan_pos;
-    size_t scan_end;
+    size_t scan_pos, scan_end;
     uint64_t scan_birth;
     bool scan_complete;
     _Atomic uint64_t running_since_mono_ns;
@@ -91,8 +85,7 @@ _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52, "KeelObsWire
 typedef struct {
     keel_os_mutex_t gate;
     atomic_bool has_tasks;
-    ready_task_t* head;
-    ready_task_t* tail;
+    ready_task_t *head, *tail;
 } ready_queue_t;
 
 typedef struct {
@@ -104,19 +97,11 @@ typedef struct {
     bool closing;
 } admission_t;
 
-#if defined(_MSC_VER) && !defined(__clang__)
-typedef __declspec(align(64)) struct {
-#else
 typedef struct {
-#endif
     ready_sched_t* sched;
     size_t index;
     keel_os_thread_t thread;
-#if defined(_MSC_VER) && !defined(__clang__)
-    __declspec(align(64)) kova_sched_deque_t deque;
-#else
-    _Alignas(64) kova_sched_deque_t deque;
-#endif
+    _Alignas(KEEL_TASK_ENVELOPE_BYTES) kova_sched_deque_t deque;
     ready_queue_t resumed;
     keel_exec_cache_t fibers;
     /* Tier 3: tasks bound to this worker thaw here, never on a thief. */
@@ -134,31 +119,8 @@ typedef struct {
     uint32_t pops, run_next_streak;
     bool budget_turn;
     keel_sched_obs_worker_t obs;
-#if defined(_MSC_VER) && !defined(__clang__)
 } ws_worker_t;
-#else
-} __attribute__((aligned(64))) ws_worker_t;
-#endif
-
-static ws_worker_t* allocate_workers(size_t count) {
-    if (count > SIZE_MAX / sizeof(ws_worker_t)) return NULL;
-    const size_t bytes = count * sizeof(ws_worker_t);
-#if defined(_WIN32)
-    ws_worker_t* workers = _aligned_malloc(bytes, _Alignof(ws_worker_t));
-#else
-    ws_worker_t* workers = aligned_alloc(_Alignof(ws_worker_t), bytes);
-#endif
-    if (workers) memset(workers, 0, bytes);
-    return workers;
-}
-
-static void free_workers(ws_worker_t* workers) {
-#if defined(_WIN32)
-    _aligned_free(workers);
-#else
-    free(workers);
-#endif
-}
+_Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
 
 struct ready_sched {
     admission_t admission;
@@ -171,8 +133,7 @@ struct ready_sched {
     _Atomic size_t in_flight_wakes;
     atomic_size_t deadline_count;
     ready_queue_t injection, cleanup;
-    ready_queue_t local_frozen;
-    ready_queue_t local_waiting;
+    ready_queue_t local_frozen, local_waiting;
     keel_deadline_queue_t deadlines;
     keel_stack_pool_t stacks;
     keel_exec_cache_t local_fibers;
@@ -184,10 +145,8 @@ struct ready_sched {
     _Atomic uint64_t obs_request_tag;
     uint64_t obs_wait_key[2];
     bool obs_wait_key_ready;
-    size_t num_workers;
-    size_t started;
-    bool startup_failed;
-    bool stopped;
+    size_t num_workers, started;
+    bool startup_failed, stopped;
     bool freeze_enabled, local_budget_turn;
 };
 
@@ -214,8 +173,7 @@ static keel_cleanup_reserve_t foreign_cleanup_slots = {.lanes = {
  * Each queued task holds one in-flight publication reference to its scheduler. */
 static KEEL_THREAD_LOCAL struct {
     ready_sched_t* sched;
-    ready_task_t* head;
-    ready_task_t* tail;
+    ready_task_t *head, *tail;
     size_t count;
     unsigned depth;
 } wake_batch;
@@ -686,10 +644,10 @@ static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
 
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!kova_sched_admission_init(&sched->admission, max_tasks)) return false;
-    if (!ready_queue_init(&sched->injection)) goto fail_admission;
-    if (!ready_queue_init(&sched->cleanup)) goto fail_injection;
-    if (!ready_queue_init(&sched->local_frozen)) goto fail_cleanup;
-    if (!ready_queue_init(&sched->local_waiting)) goto fail_local_frozen;
+    ready_queue_t* queues[] = {&sched->injection, &sched->cleanup, &sched->local_frozen, &sched->local_waiting};
+    size_t initialized = 0;
+    for (; initialized < sizeof(queues) / sizeof(*queues); ++initialized)
+        if (!ready_queue_init(queues[initialized])) goto fail;
     atomic_init(&sched->park.epoch, 0);
     atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
@@ -709,10 +667,10 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
         unsigned long long parsed = strtoull(env_watermark, &end, 10);
         if (!errno && !*end && parsed < SIZE_MAX) watermark = (size_t)parsed;
     }
-    if (!keel_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_local_waiting;
+    if (!keel_stack_pool_init(&sched->stacks, 64, watermark)) goto fail;
     if (!keel_exec_cache_init(&sched->local_fibers)) {
         keel_stack_pool_destroy(&sched->stacks);
-        goto fail_local_waiting;
+        goto fail;
     }
     /* Slab slots share a mapping and are reclaimed together when idle.
      * Freeze needs its own fixed-VA guarded stack. With regular stacks,
@@ -728,15 +686,8 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     ready_sched_configure_freeze(sched, env_freeze && strcmp(env_freeze, "1") == 0);
     return true;
 
-fail_local_waiting:
-    keel_os_mutex_destroy(&sched->local_waiting.gate);
-fail_local_frozen:
-    keel_os_mutex_destroy(&sched->local_frozen.gate);
-fail_cleanup:
-    keel_os_mutex_destroy(&sched->cleanup.gate);
-fail_injection:
-    keel_os_mutex_destroy(&sched->injection.gate);
-fail_admission:
+fail:
+    while (initialized) keel_os_mutex_destroy(&queues[--initialized]->gate);
     kova_sched_admission_destroy(&sched->admission);
     return false;
 }
@@ -759,10 +710,7 @@ static void ready_sched_destroy(ready_sched_t* sched) {
         sched->free_tasks = task->next;
         free(task);
     }
-    if (sched->local_home_stack.stack) {
-        keel_stack_release(&sched->stacks, sched->local_home_stack.stack);
-        sched->local_home_stack.stack = NULL;
-    }
+    if (sched->local_home_stack.stack) keel_stack_release(&sched->stacks, sched->local_home_stack.stack);
     keel_exec_cache_clear(&sched->local_fibers);
     keel_exec_cache_destroy(&sched->local_fibers);
     keel_stack_pool_destroy(&sched->stacks);
@@ -1427,7 +1375,7 @@ static void workers_destroy(ready_sched_t* sched, size_t count) {
         keel_os_mutex_destroy(&worker->frozen_ready.gate);
         keel_os_mutex_destroy(&worker->waiting.gate);
     }
-    free_workers(sched->workers);
+    keel_task_aligned_free(sched->workers);
 }
 
 keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
@@ -1439,14 +1387,12 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
         return NULL;
     }
     sched->num_workers = num_workers ? num_workers : default_workers();
-    if (sched->num_workers > UINT32_MAX) {
-        ready_sched_destroy(sched);
-        free(manager);
-        return NULL;
-    }
-    sched->workers = allocate_workers(sched->num_workers);
     size_t initialized = 0, started = 0;
+    if (sched->num_workers > UINT32_MAX || sched->num_workers > SIZE_MAX / sizeof(ws_worker_t)) goto fail;
+    size_t bytes = sched->num_workers * sizeof(ws_worker_t);
+    sched->workers = keel_task_aligned_alloc(bytes);
     if (!sched->workers) goto fail;
+    memset(sched->workers, 0, bytes);
     for (; initialized < sched->num_workers; ++initialized) {
         if (!worker_init(&sched->workers[initialized], sched, initialized, max_tasks)) goto fail;
     }
