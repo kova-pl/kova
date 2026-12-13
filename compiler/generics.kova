@@ -449,6 +449,16 @@ fn generic_local_callable(st: CompilerState, locals: Vec[GenericBodyBinding], so
     return GenericCallable.Function(id)
 }
 
+fn generic_binding_callable(st: CompilerState, locals: Vec[GenericBodyBinding], source: i64, end: i64,
+                            mutable: bool, declared: i64) -> GenericCallable {
+    // Only immutable aliases can retain a callee or a forwarded parameter.
+    let initial = if mutable { GenericCallable.Unknown } else { generic_local_callable(st, locals, source, end) }
+    if let GenericCallable.Function(id) = initial { return initial }
+    if let GenericCallable.Parameter(binding) = initial { return initial }
+    let guarantees = generic_callback_guarantees(st, declared)
+    return if guarantees != 0 { GenericCallable.Contract(guarantees) } else { initial }
+}
+
 fn note_generic_binding_call(st: CompilerState, signature: i64, callable: GenericCallable, pos: i64) {
     let name = token_text(st, pos)
     match callable {
@@ -642,12 +652,9 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 let conditional = head == "if" || head == "while"
                 let (initializer, activation) = if conditional { (-1, parameter_binding_body(st, signature, locals, binding, end)) }
                     else { parameter_local_initializer(st, signature, locals, binding, end) }
-                // Reassignment invalidates identity but preserves the declared contract.
-                let guarantees = if separator == TOK_COLON { generic_callback_guarantees(st, type_pos) } else { 0 }
                 let callable = if read_state_cell(st.effect_scope) == 0 { GenericCallable.Unknown }
-                    else if guarantees != 0 { GenericCallable.Contract(guarantees) }
-                    else if mutable { GenericCallable.Unknown }
-                    else { generic_local_callable(st, locals, initializer, activation) }
+                    else { generic_binding_callable(st, locals, initializer, activation, mutable,
+                        if separator == TOK_COLON { type_pos } else { -1 }) }
                 let _start = ivec_push(local_starts, activation)
                 pending_locals.push(GenericBodyBinding { pos: binding, type_pos: type_pos, callable: callable,
                     depth: if conditional { depth + 1 } else { depth } })

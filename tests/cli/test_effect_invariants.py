@@ -197,12 +197,15 @@ pub fn store(cb: fn() -> i64) -> Job {{ return Job.Run({payload}) }}
 @pytest.mark.parametrize("guaranteed", [False, True])
 def test_generic_callback_contract(kova, effect, code, guaranteed):
     promise = f"@{effect} " if guaranteed else ""
-    check(kova, f"""struct Holder[T] {{ action: {promise}fn(T) -> i64 }}
-@{effect}
-fn local[T](n: T, first: @{effect} fn(T) -> i64) -> i64 {{
+    check(kova, f"""@{effect}
+fn local[T](n: T, first:
+    @{effect}
+    fn(T) -> i64) -> i64 {{
     let mut cb: {promise}fn(T) -> i64 = first
     return cb(n)
 }}
+""", None if guaranteed else code)
+    check(kova, f"""struct Holder[T] {{ action: {promise}fn(T) -> i64 }}
 @{effect}
 fn field[T](n: T, h: Holder[T]) -> i64 {{ return h.action(n) }}
 """, None if guaranteed else code)
@@ -236,3 +239,20 @@ fn make() -> Item {{
     return {result}
 }}
 """, error)
+
+
+@pytest.mark.parametrize("promise", ["", "@no_suspend ", "@no_alloc "])
+def test_generic_immutable_callback_identity(kova, promise):
+    check(kova, f"""@no_alloc @no_suspend
+fn safe() -> i64 {{ return 1 }}
+@no_alloc @no_suspend
+fn known[T](n: T) -> i64 {{
+    let cb: {promise}fn() -> i64 = safe
+    return cb()
+}}
+@no_alloc @no_suspend
+fn forwarded[T](n: T, action: @no_alloc @no_suspend fn() -> i64) -> i64 {{
+    let cb: {promise}fn() -> i64 = action
+    return cb()
+}}
+""")
