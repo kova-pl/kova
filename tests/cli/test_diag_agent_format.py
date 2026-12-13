@@ -87,7 +87,10 @@ fn leak() -> View {
     return wrap(items[..])
 }
 """)
-    assert [d["code"] for d in kova.diagnostics(borrowed)] == ["E0712", "E0712"]
+    # wrap may return a view of its caller's input. Only leak returns a
+    # view of a local array, via the call on line 6.
+    errors = kova.diagnostics(borrowed)
+    assert [(d["code"], d["line"]) for d in errors] == [("E0712", 6)], errors
 
     source = kova.source("optional_move.kova", """
 @unique
