@@ -679,8 +679,8 @@ def check_manifest_cli(compiler, work):
     assert fallback["coro_frame_includes_header_align"] is None, fallback
 
     # Each --verify-perf-lock rebuilds the same -O3 coroutine fixture.
-    # Batch distinct (symbol, target, opt, specialization) keys, keeping
-    # conflicting expectations for the same key in separate builds.
+    # Batch passing rules, but verify each rejecting rule independently so
+    # one failure cannot mask another rule returning a successful exit status.
     symbol = "coro_stackless_demo.spill_child"
     fallback_symbol = fallback["symbol"]
     size = frame["coro_frame_bytes"]
@@ -705,8 +705,7 @@ def check_manifest_cli(compiler, work):
             [compiler, "build", "observed.kova", "-O3", "--verify-perf-lock",
              "-o", "observed"], cwd=work)
         assert result.returncode == int(bool(expected)), transcript(result)
-        messages = [line for line in result.stderr.splitlines() if line.startswith("perf-lock:")]
-        assert messages == expected, transcript(result)
+        assert result.stderr.splitlines() == expected, transcript(result)
 
     verify([
         rule(),
@@ -714,17 +713,14 @@ def check_manifest_cli(compiler, work):
         rule(target="wasm32-unknown-unknown", max_coro_frame_bytes=0),
         rule(symbol=fallback_symbol, max_coro_frame_bytes=0, require_zero_stackful_fallbacks=False),
     ], [])
-    verify([
-        rule(max_coro_frame_bytes=size - 1),
-        rule(generic_specialization="spill_child[Bytes]"),
-        rule(symbol="coro_stackless_demo.not_emitted"),
-        rule(symbol=fallback_symbol, max_coro_frame_bytes=0),
-    ], [
-        f"perf-lock: {symbol}: exceeded ({size} B)",
-        f"perf-lock: {symbol}: missing_mapping",
-        "perf-lock: coro_stackless_demo.not_emitted: missing_mapping",
-        f"perf-lock: {fallback_symbol}: fallback",
-    ])
+    verify([rule(max_coro_frame_bytes=size - 1)], [
+        f"perf-lock: {symbol}: exceeded ({size} B)"])
+    verify([rule(generic_specialization="spill_child[Bytes]")], [
+        f"perf-lock: {symbol}: missing_mapping"])
+    verify([rule(symbol="coro_stackless_demo.not_emitted")], [
+        "perf-lock: coro_stackless_demo.not_emitted: missing_mapping"])
+    verify([rule(symbol=fallback_symbol, max_coro_frame_bytes=0)], [
+        f"perf-lock: {fallback_symbol}: fallback"])
     verify([rule(coro_frame_includes_header_align=False)], [
         f"perf-lock: {symbol}: missing_mapping ({size} B)",
     ])
