@@ -1,5 +1,5 @@
-//! KOV-1325 (S2-3): Kova RaftKV Deterministic Chaos Simulation (`keel_sim_chaos_t` FNV-1a transcript)
-//! & `@invariant` State-Machine Sentinel hunting WAL CrashLoop and late-I/O completion races.
+//! Stage 0 regression for one scripted WAL completion order.
+//! This fixture does not establish Raft correctness or explore other schedules.
 
 package examples.raftkv_ref
 
@@ -25,9 +25,9 @@ impl SimChaosTranscript {
     pub fn trace_event(mut self, event: u64, subject: u64, detail: u64) -> SimChaosTranscript {
         // Deterministic FNV-1a mix matching `keel_sim_chaos_trace` in `runtime/native/rt_debug.c`.
         let prime: u64 = 1099511628211
-        let h1 = (self.transcript_hash ^ event) * prime
-        let h2 = (h1 ^ subject) * prime
-        let h3 = (h2 ^ detail) * prime
+        let h1 = (self.transcript_hash ^ event).wrapping_mul(prime)
+        let h2 = (h1 ^ subject).wrapping_mul(prime)
+        let h3 = (h2 ^ detail).wrapping_mul(prime)
         self.transcript_hash = h3
         self.step_count += 1
         return self
@@ -45,14 +45,14 @@ struct RaftWalState {
 @no_alloc
 @no_suspend
 fn check_raft_invariant(mut st: RaftWalState) -> RaftWalState {
-    // Production lightweight @invariant sentinel: committed_index must never exceed persisted_index.
+    // committed_index must never exceed persisted_index.
     if st.committed_index > st.persisted_index {
         st.invariant_violations += 1
     }
     return st
 }
 
-fn run_raftkv_deterministic_run(seed: u64) -> (u64, i64) {
+fn run_raftkv_deterministic_run(seed: u64) -> (u64, i64, i64) {
     let mut chaos = SimChaosTranscript.create(seed)
     let mut st = RaftWalState {
         term: 1,
@@ -73,20 +73,26 @@ fn run_raftkv_deterministic_run(seed: u64) -> (u64, i64) {
     chaos = chaos.trace_event(2, st.term, st.active_io_gen)
     let late_io_gen: u64 = 1
     if late_io_gen == st.active_io_gen {
-        // Must NOT execute: stale I/O from gen 1 is quarantined by WaitIdentity
+        // A stale completion must never reach this write.
         st.committed_index = 99
     }
+    // Record the violation before the fresh write can mask it.
+    st = check_raft_invariant(st)
     st.persisted_index = 2
     st.committed_index = 2
     chaos = chaos.trace_event(3, st.committed_index, st.persisted_index)
     st = check_raft_invariant(st)
-    return (chaos.transcript_hash, st.invariant_violations + builtin.lossy_to[i64](st.committed_index))
+    return (chaos.transcript_hash, st.invariant_violations, builtin.lossy_to[i64](st.committed_index))
 }
 
 fn main() -> i64 {
-    let (hash_a, score_a) = run_raftkv_deterministic_run(20261208)
-    let (hash_b, score_b) = run_raftkv_deterministic_run(20261208)
-    let deterministic_replay_ok: i64 = if hash_a == hash_b && score_a == score_b { 100 } else { 0 }
-    print_i64(deterministic_replay_ok + score_a)
+    let (hash_a, violations_a, index_a) = run_raftkv_deterministic_run(20261208)
+    let (hash_b, violations_b, index_b) = run_raftkv_deterministic_run(20261208)
+    if violations_a != 0 || violations_b != 0 {
+        println("WAL invariant violated before recovery")
+        return 1
+    }
+    let deterministic_replay_ok: i64 = if hash_a == hash_b && index_a == index_b { 100 } else { 0 }
+    print_i64(deterministic_replay_ok + index_a)
     return 0
 }

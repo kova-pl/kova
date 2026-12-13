@@ -133,6 +133,13 @@ def check_ratchet(compiler, directory, environment):
         else:
             assert report["findings"] == [], report
 
+    environment["CI"] = "true"
+    evidence = directory / "evidence.json"
+    evidence.write_text('{"diff":"not a Git baseline"}')
+    missing = run((compiler, "check", "--ci", f"--governance-evidence={evidence}"),
+                  directory, environment, expected=2)
+    assert "Git worktree" in missing.stderr, missing
+    evidence.unlink()
     git("init", "-q")
     git("config", "user.name", "Ratchet Test")
     git("config", "user.email", "ratchet@example.invalid")
@@ -184,7 +191,7 @@ def check_ratchet(compiler, directory, environment):
     moved.write_text("package ratchet_fixture\n@requires(x > 0)\n" + declaration)
     check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
     moved.write_text(moved.read_text() + "\n// @governance-ack: reviewed destination\n")
-    check(*explicit)
+    check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
     moved.unlink()
     source.write_text(BASE)
 
@@ -241,6 +248,7 @@ def check_ratchet(compiler, directory, environment):
                 directory, environment, expected=0).stdout
     deletion_ack = {
         "ack_id": "approved-deletion",
+        "baseline_sha": base,
         "author": "A. Reviewer",
         "reason": "Reviewed the tracked deletion",
         "scope": contract_only.name,
@@ -248,8 +256,11 @@ def check_ratchet(compiler, directory, environment):
         "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
     }
     acks = directory / "acks.json"
-    acks.write_text(json.dumps([deletion_ack]))
     environment["KEEL_CI_GOVERNANCE_ACKS"] = str(acks)
+    for invalid in ("", "0" * 40):
+        acks.write_text(json.dumps([{**deletion_ack, "baseline_sha": invalid}]))
+        check(*explicit, expected="@ensures on fn nonnegative")
+    acks.write_text(json.dumps([deletion_ack]))
     check(*explicit)
     contract_only.write_text("fn nonnegative() -> i64 { return -1 }\n" + extra_unsafe)
     check(*explicit, expected="@ensures on fn nonnegative")
@@ -271,8 +282,18 @@ def check_ratchet(compiler, directory, environment):
     check(*explicit)
     legacy.write_text("fn original_escape() { unsafe {} }\n")
 
-    source.write_text(removed + "\n// @governance-ack: A. Reviewer approved the removal\n")
-    check(*explicit)
+    for change, expected in ((removed, "deleted_case"), (degraded, "downgraded green"),
+                             (BASE.replace(" && result <= 10", ""), "@ensures"),
+                             (BASE + extra_unsafe, "net increase in unsafe")):
+        source.write_text(change + "\n// @governance-ack: self-approved\n")
+        check(*explicit, expected=expected)
+
+    source.write_text('@ensures(expr: "unknown()")\nfn legacy_expr() -> bool { return true }\n')
+    strict = run((compiler, "check", source), directory, environment, expected=1)
+    assert "E0891" in strict.stdout + strict.stderr and "legacy expr" in strict.stdout + strict.stderr
+    governed = run((compiler, "check", "--ci", "--json", *explicit), directory,
+                   dict(environment, CI="false"), expected=1)
+    assert any(f["code"] == "E0891" for f in json.loads(governed.stdout)["findings"])
     graduated = BASE.replace(', todo: "pending implementation"', "").replace("assert(false)", "assert(true)")
     source.write_text(graduated + '\n@test(todo: "new contract")\nfn new_tracked_case() { assert(false) }\n')
     new_test = directory / "new_test.kova"

@@ -1,5 +1,6 @@
 """Build and test keel-verify with python3 tools/kova_verify/test_cli.py path/to/kova."""
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -46,8 +47,110 @@ class VerifierCliTests(unittest.TestCase):
             cwd=ROOT, check=True, timeout=180,
         )
 
-    def verify(self, source_text, *, status, verdict, function):
-        source = self.scratch / "source.kova"
+    def identity_receipt(self, *, two_goals=False):
+        analysis = self.scratch / "identity.json"
+        receipt = self.scratch / "identity-receipt.json"
+        document = {"schema": "keel.analysis.v1", "has_todo": False, "functions": [{
+            "qualified_name": "fixture_identity", "return_type_ref": "i64",
+            "params": [{"name": "x", "type_ref": "i64"}],
+            "annotations": [{"name": "ensures", "arguments": [{"source": '"result == x"'}]}],
+            "kir_body": [["FN", "fixture_identity", "i64", "x:i64"], ["RET", ["var", "x"]]],
+        }]}
+        if two_goals:
+            document["functions"][0]["annotations"].append(
+                {"name": "ensures", "arguments": [{"source": '"result >= x"'}]})
+        analysis.write_text(json.dumps(document))
+        subprocess.run([self.verifier, "verify", f"--analysis-json={analysis}", f"--emit-receipt={receipt}"],
+                       env={**os.environ, "Z3_BIN": self.z3}, check=True, timeout=60)
+        subprocess.run([self.verifier, "verify-receipt", receipt, analysis], check=True, timeout=10)
+        return analysis, receipt
+
+    def test_discharge_set_is_exact_and_order_independent(self):
+        analysis, receipt = self.identity_receipt(two_goals=True)
+        original = json.loads(receipt.read_text())
+        report, = original["functions"]
+        first, second = report["discharges"]
+        self.assertNotEqual(first["vc_id"], second["vc_id"])
+        for rows, status in (([second, first], 0), ([first, first], 1), ([second], 1),
+                             ([first, dict(second, verdict="UNKNOWN")], 1)):
+            with self.subTest(rows=rows):
+                report["discharges"] = rows
+                receipt.write_text(json.dumps(original))
+                result = subprocess.run([self.verifier, "verify-receipt", receipt, analysis], timeout=10)
+                self.assertEqual(result.returncode, status)
+
+    def test_rejects_incomplete_or_invalid_discharges(self):
+        analysis, receipt = self.identity_receipt()
+        original = json.loads(receipt.read_text())
+        report, = original["functions"]
+        discharge, = report["discharges"]
+        self.assertTrue(discharge["vc_id"])
+        self.assertEqual(discharge["verdict"], "PROVED")
+
+        def reject(changed):
+            receipt.write_text(json.dumps(changed))
+            result = subprocess.run([self.verifier, "verify-receipt", receipt, analysis], timeout=10)
+            self.assertEqual(result.returncode, 1, changed)
+
+        reject(dict(original, functions=[]))
+        reject(dict(original, functions=[report, report]))
+        for rows in ([], [discharge, discharge], [{}], [{"verdict": "PROVED"}],
+                     [dict(discharge, vc_id="other")], [{"vc_id": discharge["vc_id"]}]):
+            reject(dict(original, functions=[dict(report, discharges=rows)]))
+        for verdict in ("UNKNOWN", "SKIPPED", "FAILED", None):
+            reject(dict(original, functions=[dict(report, verdict=verdict)]))
+            reject(dict(original, functions=[dict(report, discharges=[dict(discharge, verdict=verdict)])]))
+        for field in ("discharges", "verdict", "total_vcs", "discharged_vcs"):
+            changed = copy.deepcopy(original)
+            del changed["functions"][0][field]
+            reject(changed)
+        reject(dict(original, summary=dict(original["summary"], discharged_vcs=2)))
+
+        # Keep all identity metadata and counts but change the actual goal.
+        document = json.loads(analysis.read_text())
+        document["functions"][0]["annotations"][0]["arguments"][0]["source"] = '"result != x"'
+        analysis.write_text(json.dumps(document))
+        reject(original)
+
+    def test_requires_boolean_todo_evidence(self):
+        analysis, receipt = self.identity_receipt()
+        document = json.loads(analysis.read_text())
+        for value in (None, 0, "false", [], {}, True, "missing"):
+            with self.subTest(value=value):
+                document["has_todo"] = value
+                if value == "missing":
+                    del document["has_todo"]
+                analysis.write_text(json.dumps(document))
+                for args in (["verify", f"--analysis-json={analysis}"], ["verify-receipt", receipt, analysis]):
+                    result = subprocess.run([self.verifier, *args], timeout=10)
+                    self.assertEqual(result.returncode, 1)
+
+    def test_escaped_evidence_fields(self):
+        analysis, receipt = self.identity_receipt()
+        source = analysis.read_text()
+        for spelling, status in ((r'"has_\u0074odo": false', 0),
+                                 (r'"has_todo": false, "has_\u0074odo": true', 1),
+                                 (r'"\has_todo": false', 1)):
+            analysis.write_text(source.replace('"has_todo": false', spelling))
+            for args in (["verify", f"--analysis-json={analysis}"], ["verify-receipt", receipt, analysis]):
+                result = subprocess.run([self.verifier, *args], env={**os.environ, "Z3_BIN": self.z3}, timeout=60)
+                self.assertEqual(result.returncode, status)
+        analysis.write_text(source)
+        receipt.write_text(receipt.read_text().replace('"PROVED"', r'"\PROVED"'))
+        result = subprocess.run([self.verifier, "verify-receipt", receipt, analysis], timeout=10)
+        self.assertEqual(result.returncode, 1)
+
+    def test_kernel_check_is_unsupported(self):
+        for args in (["--kernel-check"], ["verify", "--solver-proof", "--kernel-check"],
+                     ["verify-receipt", "receipt", "analysis", "--kernel-check"]):
+            result = subprocess.run([self.verifier, *args], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("--kernel-check is not yet implemented; use --solver-proof", result.stderr)
+
+    def verify(self, source_text, *, status, verdict, function, directory="."):
+        source = self.scratch / directory / "source.kova"
+        source.parent.mkdir(exist_ok=True)
         receipt = self.scratch / "receipt.json"
         receipt.unlink(missing_ok=True)
         source.write_text(source_text, encoding="utf-8")
@@ -78,6 +181,13 @@ class VerifierCliTests(unittest.TestCase):
                 self.assertIn(expected, result.stderr)
                 if "--typo" in args:
                     self.assertIn("--typo", result.stderr)
+
+    def test_moving_body_does_not_prove_refinement(self):
+        for directory, tier in (("contracts", "ModelProven"), ("src", "BodyContractProven")):
+            with self.subTest(directory=directory):
+                report = self.verify(CONTRACT.replace("BODY", "cursor + 1"), status=0,
+                                     verdict="PROVED", function="increment", directory=directory)
+                self.assertEqual(report["evidence_tier"], tier)
 
     def test_incomplete_helper_prevents_proof(self):
         self.assert_incomplete('fn helper() -> i64 { std.todo("pending") }', "helper()")

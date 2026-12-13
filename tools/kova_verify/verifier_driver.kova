@@ -3,15 +3,18 @@
 
 package kova_verify
 
-import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.bytes.{Bytes, BytesErr}
+import scratch_list.{ScratchList}
+import std.collections.{Vec, HashSet}
+import std.crypto.sha256.{sha256_hex}
+import stage1.fv_receipt_checker.{FvDischarge, fv_accept_discharges}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs, path_basename, path_dirname, path_join}
 import std.process.{Cmd, current_pid, env_or}
 import json_ast.{
-    JsonArena, fnv1a_64_hex,
+    JsonArena, J_ARR, J_BOOL, J_INT, J_STR, j_kind, fnv1a_64_hex,
     j_at, j_get, j_get_bool, j_get_int, j_get_str, j_len, j_str,
-    json_escape, json_parse_doc,
+    json_parse_doc,
     str_byte, str_contains, str_has_prefix, str_sub, str_trim,
 }
 import kir_vc_engine.{
@@ -34,6 +37,8 @@ pub struct BuildIdentity {
 
 pub struct FnVerifyReport {
     pub qualified_name: String,
+    pub link_name: String,
+    pub discharges: Vec[FvDischarge],
     pub file_path: String,
     pub line: i64,
     pub verdict: String,
@@ -67,6 +72,7 @@ pub struct UnitVerifySummary {
     pub total_functions: i64,
     pub excluded_functions: i64,
     pub proved_functions: i64,
+    pub body_contract_proven_functions: i64,
     pub refinement_proven_functions: i64,
     pub model_proven_functions: i64,
     pub kernel_checked_functions: i64,
@@ -130,7 +136,7 @@ pub fn fs_remove_any(path: String) -> void {
 }
 
 fn split_lines_nonempty(s: String) -> Vec[String] {
-    let lines = Vec[String].create()
+    let mut lines = Vec[String].new()
     let mut start = 0
     let mut i = 0
     while i <= s.len() {
@@ -146,6 +152,7 @@ fn split_lines_nonempty(s: String) -> Vec[String] {
     return lines
 }
 
+@io
 pub fn compute_build_identity(a: JsonArena) -> BuildIdentity {
     let schema = j_get_str(a, a.root, "schema")
     let cver = j_get_str(a, a.root, "compiler_version")
@@ -187,12 +194,12 @@ pub fn compute_build_identity(a: JsonArena) -> BuildIdentity {
 }
 
 @io
-pub fn run_kova_emit_analysis(kova_bin: String, target_files: Vec[String], out_json_path: String) -> Result[void, String] {
+pub fn run_kova_emit_analysis(kova_bin: String, target_files: []String, out_json_path: String) -> Result[void, String] {
     let mut cmd = Cmd.new(kova_bin) catch { return Err("failed to create Cmd for " + kova_bin) }
     cmd = cmd.arg("check").arg("--emit-analysis=" + out_json_path).timeout_ms(60000).max_output_bytes(33554432)
     let mut i = 0
     while i < target_files.len() {
-        cmd = cmd.arg(target_files.index_get(i))
+        cmd = cmd.arg(target_files[i])
         i += 1
     }
     let out = cmd.output() catch {
@@ -219,9 +226,9 @@ fn select_smt_logic(bundle: VcBundle) -> String {
 }
 
 fn render_batch_smt2(bundle: VcBundle) -> String {
-    let buf = Bytes.with_capacity(8192) catch { return "" }
+    let mut buf = Bytes.try_with_capacity(8192) catch { return "" }
     let logic = select_smt_logic(bundle)
-    let hdr_buf = Bytes.with_capacity(2048) catch {
+    let mut hdr_buf = Bytes.try_with_capacity(2048) catch {
         buf.destroy()
         return ""
     }
@@ -260,7 +267,7 @@ fn render_batch_smt2(bundle: VcBundle) -> String {
 }
 
 fn render_fallback_aufbv_check_smt2(bundle: VcBundle, ob_index: i64, with_proof: bool) -> String {
-    let buf = Bytes.with_capacity(2048) catch { return "" }
+    let mut buf = Bytes.try_with_capacity(2048) catch { return "" }
     if with_proof {
         buf.append_str("(set-option :produce-proofs true)\n") catch {}
     }
@@ -291,7 +298,7 @@ fn render_fallback_aufbv_check_smt2(bundle: VcBundle, ob_index: i64, with_proof:
 }
 
 fn render_counterexample_smt2(bundle: VcBundle, ob_index: i64) -> String {
-    let buf = Bytes.with_capacity(2048) catch { return "" }
+    let mut buf = Bytes.try_with_capacity(2048) catch { return "" }
     let logic = select_smt_logic(bundle)
     buf.append_str("(set-option :produce-models true)\n" + logic) catch {}
     let mut di = 0
@@ -316,9 +323,9 @@ fn render_counterexample_smt2(bundle: VcBundle, ob_index: i64) -> String {
 }
 
 fn render_batch_proof_cert_smt2(bundle: VcBundle) -> String {
-    let buf = Bytes.with_capacity(8192) catch { return "" }
+    let mut buf = Bytes.try_with_capacity(8192) catch { return "" }
     let logic = select_smt_logic(bundle)
-    let hdr_buf = Bytes.with_capacity(2048) catch {
+    let mut hdr_buf = Bytes.try_with_capacity(2048) catch {
         buf.destroy()
         return ""
     }
@@ -358,7 +365,7 @@ fn render_batch_proof_cert_smt2(bundle: VcBundle) -> String {
 }
 
 fn split_proof_segments(raw: String, sep: String) -> Vec[String] {
-    let segs = Vec[String].create()
+    let mut segs = Vec[String].new()
     let mut start: i64 = 0
     let mut i: i64 = 0
     while i + sep.len() <= raw.len() {
@@ -383,7 +390,7 @@ fn split_proof_segments(raw: String, sep: String) -> Vec[String] {
 }
 
 fn render_proof_cert_smt2(bundle: VcBundle, ob_index: i64) -> String {
-    let buf = Bytes.with_capacity(4096) catch { return "" }
+    let mut buf = Bytes.try_with_capacity(4096) catch { return "" }
     let logic = select_smt_logic(bundle)
     buf.append_str("(set-option :produce-proofs true)\n" + logic) catch {}
     let mut di = 0
@@ -425,7 +432,7 @@ fn invoke_z3_on_script(z3_bin: String, tmp_dir: String, script: String, tag_id: 
 }
 
 fn build_tcb_list(bundle: VcBundle) -> Vec[String] {
-    let tcb = Vec[String].create()
+    let mut tcb = Vec[String].new()
     tcb.push("compiler:kova_kir_emit_analysis_v1")
     tcb.push("solver:z3_smt2_" + select_smt_logic_name(bundle))
     if bundle.uses_heap_arrays {
@@ -447,19 +454,40 @@ fn classify_proved_tier(bundle: VcBundle) -> String {
     if str_contains(bundle.file_path, "std/contracts/") || str_contains(bundle.file_path, "contracts/") {
         return "ModelProven"
     }
-    return "RefinementProven"
+    // Local VCs supply neither an abstraction map nor a step-simulation proof.
+    return "BodyContractProven"
 }
 
-fn contract_sources(clauses: Vec[ContractClause]) -> Vec[String] {
-    let sources = Vec[String].create()
+fn contract_sources(clauses: ScratchList[ContractClause]) -> Vec[String] {
+    let mut sources = Vec[String].new()
     for clause in clauses { sources.push(clause.source) }
     return sources
 }
 
+// Hash length-delimited inputs so delimiters in names and formulas cannot
+// alias. The ordinal distinguishes repeated identical obligations.
+fn vc_part(text: String) -> String {
+    return fmt_i64(text.len()) + ":" + text
+}
+
+fn vc_context(bundle: VcBundle) -> String {
+    let mut premises = vc_part(bundle.fn_qualified_name) + vc_part(bundle.fn_link_name) + vc_part(bundle.pre_conj)
+    for i in 0..bundle.smt_decls.len() { premises = premises + "D" + vc_part(bundle.smt_decls.index_get(i)) }
+    for i in 0..bundle.smt_assumptions.len() { premises = premises + "A" + vc_part(bundle.smt_assumptions.index_get(i)) }
+    return sha256_hex(premises)
+}
+
+fn vc_id(bundle: VcBundle, premises: String, index: i64) -> String {
+    let ob = bundle.obligations.index_get(index)
+    return sha256_hex(premises + vc_part(fmt_i64(index)) + vc_part(ob.kind) + vc_part(ob.label) +
+        vc_part(ob.assertion_negated) + vc_part(ob.fallback_negated))
+}
+
 fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_id: i64, solver_proof: bool) -> FnVerifyReport {
-    let proven = Vec[String].create()
-    let assumes = Vec[String].create()
-    let residual = Vec[String].create()
+    let mut discharges = Vec[FvDischarge].new()
+    let mut proven = Vec[String].new()
+    let mut assumes = Vec[String].new()
+    let mut residual = Vec[String].new()
     let tcb = build_tcb_list(bundle)
     let logic_name = select_smt_logic_name(bundle)
     let pre_c = contract_sources(bundle.contracts.requires_exprs)
@@ -490,6 +518,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         assumes.push("@trusted(" + bundle.fn_qualified_name + "): " + bundle.contracts.trusted_reason)
         return FnVerifyReport {
             qualified_name: bundle.fn_qualified_name,
+            link_name: bundle.fn_link_name,
+            discharges: move discharges,
             file_path: bundle.file_path,
             line: bundle.line,
             verdict: "TRUSTED_ASSUMPTION",
@@ -503,12 +533,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             discharged_vcs: 0,
             failure_detail: "",
             counterexample_model: "",
-            pre_clauses: pre_c,
-            post_clauses: post_c,
-            proven_facts: Vec[String].create(),
-            assumptions: assumes,
-            residual_obligations: residual,
-            tcb_assumptions: tcb,
+            pre_clauses: move pre_c,
+            post_clauses: move post_c,
+            proven_facts: Vec[String].new(),
+            assumptions: move assumes,
+            residual_obligations: move residual,
+            tcb_assumptions: move tcb,
             complexity_steps: bundle.contracts.complexity_steps,
             max_allocs: bundle.contracts.max_allocs,
             observed_allocs: bundle.alloc_calls_count,
@@ -522,6 +552,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         if bundle.alloc_calls_count > bundle.contracts.max_allocs {
             return FnVerifyReport {
                 qualified_name: bundle.fn_qualified_name,
+                link_name: bundle.fn_link_name,
+                discharges: move discharges,
                 file_path: bundle.file_path,
                 line: bundle.line,
                 verdict: "COMPLEXITY_VIOLATION",
@@ -535,12 +567,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 discharged_vcs: 0,
                 failure_detail: "allocation budget exceeded: observed " + fmt_i64(bundle.alloc_calls_count) + " > max_allocs " + fmt_i64(bundle.contracts.max_allocs),
                 counterexample_model: "",
-                pre_clauses: pre_c,
-                post_clauses: post_c,
-                proven_facts: Vec[String].create(),
-                assumptions: assumes,
-                residual_obligations: residual,
-                tcb_assumptions: tcb,
+                pre_clauses: move pre_c,
+                post_clauses: move post_c,
+                proven_facts: Vec[String].new(),
+                assumptions: move assumes,
+                residual_obligations: move residual,
+                tcb_assumptions: move tcb,
                 complexity_steps: bundle.contracts.complexity_steps,
                 max_allocs: bundle.contracts.max_allocs,
                 observed_allocs: bundle.alloc_calls_count,
@@ -553,6 +585,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
     let raw_out = invoke_z3_on_script(z3_bin, tmp_dir, script, seq_id * 100) catch {
         return FnVerifyReport {
             qualified_name: bundle.fn_qualified_name,
+            link_name: bundle.fn_link_name,
+            discharges: move discharges,
             file_path: bundle.file_path,
             line: bundle.line,
             verdict: "SOLVER_ERROR",
@@ -566,12 +600,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             discharged_vcs: 0,
             failure_detail: "failed to execute Z3 solver",
             counterexample_model: "",
-            pre_clauses: pre_c,
-            post_clauses: post_c,
-            proven_facts: Vec[String].create(),
-            assumptions: assumes,
-            residual_obligations: residual,
-            tcb_assumptions: tcb,
+            pre_clauses: move pre_c,
+            post_clauses: move post_c,
+            proven_facts: Vec[String].new(),
+            assumptions: move assumes,
+            residual_obligations: move residual,
+            tcb_assumptions: move tcb,
             complexity_steps: bundle.contracts.complexity_steps,
             max_allocs: bundle.contracts.max_allocs,
             observed_allocs: bundle.alloc_calls_count,
@@ -585,6 +619,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         let vacuous = feasibility == "unsat"
         return FnVerifyReport {
             qualified_name: bundle.fn_qualified_name,
+            link_name: bundle.fn_link_name,
+            discharges: move discharges,
             file_path: bundle.file_path,
             line: bundle.line,
             verdict: if vacuous { "VACUOUS_PRECONDITION" } else { "UNKNOWN" },
@@ -602,12 +638,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 "precondition feasibility returned inconclusive solver response: " + feasibility
             },
             counterexample_model: "",
-            pre_clauses: pre_c,
-            post_clauses: post_c,
-            proven_facts: Vec[String].create(),
-            assumptions: assumes,
-            residual_obligations: residual,
-            tcb_assumptions: tcb,
+            pre_clauses: move pre_c,
+            post_clauses: move post_c,
+            proven_facts: Vec[String].new(),
+            assumptions: move assumes,
+            residual_obligations: move residual,
+            tcb_assumptions: move tcb,
             complexity_steps: bundle.contracts.complexity_steps,
             max_allocs: bundle.contracts.max_allocs,
             observed_allocs: bundle.alloc_calls_count,
@@ -615,6 +651,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         }
     }
 
+    let premises = vc_context(bundle)
     let mut discharged: i64 = 0
     let mut idx = 0
     while idx < bundle.obligations.len() {
@@ -630,10 +667,13 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             }
         }
         if eff_vline == "unsat" {
+            discharges.push(FvDischarge { vc_id: vc_id(bundle, premises, idx), verdict: "PROVED" })
             discharged += 1
         } else if eff_vline == "unknown" || eff_vline == "timeout" {
             return FnVerifyReport {
                 qualified_name: bundle.fn_qualified_name,
+                link_name: bundle.fn_link_name,
+                discharges: move discharges,
                 file_path: bundle.file_path,
                 line: bundle.line,
                 verdict: "UNKNOWN",
@@ -647,12 +687,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 discharged_vcs: discharged,
                 failure_detail: ob.kind + " returned solver unknown: " + ob.label,
                 counterexample_model: "",
-                pre_clauses: pre_c,
-                post_clauses: post_c,
-                proven_facts: Vec[String].create(),
-                assumptions: assumes,
-                residual_obligations: residual,
-                tcb_assumptions: tcb,
+                pre_clauses: move pre_c,
+                post_clauses: move post_c,
+                proven_facts: Vec[String].new(),
+                assumptions: move assumes,
+                residual_obligations: move residual,
+                tcb_assumptions: move tcb,
                 complexity_steps: bundle.contracts.complexity_steps,
                 max_allocs: bundle.contracts.max_allocs,
                 observed_allocs: bundle.alloc_calls_count,
@@ -663,6 +703,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             let cex_out = invoke_z3_on_script(z3_bin, tmp_dir, cex_script, seq_id * 100 + 1) catch { vline }
             return FnVerifyReport {
                 qualified_name: bundle.fn_qualified_name,
+                link_name: bundle.fn_link_name,
+                discharges: move discharges,
                 file_path: bundle.file_path,
                 line: bundle.line,
                 verdict: "REFUTED",
@@ -676,12 +718,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 discharged_vcs: discharged,
                 failure_detail: ob.kind + " failed: " + ob.label,
                 counterexample_model: str_trim(cex_out),
-                pre_clauses: pre_c,
-                post_clauses: post_c,
-                proven_facts: Vec[String].create(),
-                assumptions: assumes,
-                residual_obligations: residual,
-                tcb_assumptions: tcb,
+                pre_clauses: move pre_c,
+                post_clauses: move post_c,
+                proven_facts: Vec[String].new(),
+                assumptions: move assumes,
+                residual_obligations: move residual,
+                tcb_assumptions: move tcb,
                 complexity_steps: bundle.contracts.complexity_steps,
                 max_allocs: bundle.contracts.max_allocs,
                 observed_allocs: bundle.alloc_calls_count,
@@ -714,6 +756,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             if !pres.parsed {
                 return FnVerifyReport {
                     qualified_name: bundle.fn_qualified_name,
+                    link_name: bundle.fn_link_name,
+                    discharges: move discharges,
                     file_path: bundle.file_path,
                     line: bundle.line,
                     verdict: "SOLVER_PROOF_PARSE_FAILED",
@@ -727,12 +771,12 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                     discharged_vcs: discharged,
                     failure_detail: "could not parse solver proof transcript for " + ob.label + ": " + pres.reason,
                     counterexample_model: "",
-                    pre_clauses: pre_c,
-                    post_clauses: post_c,
-                    proven_facts: Vec[String].create(),
-                    assumptions: assumes,
-                    residual_obligations: residual,
-                    tcb_assumptions: tcb,
+                    pre_clauses: move pre_c,
+                    post_clauses: move post_c,
+                    proven_facts: Vec[String].new(),
+                    assumptions: move assumes,
+                    residual_obligations: move residual,
+                    tcb_assumptions: move tcb,
                     complexity_steps: bundle.contracts.complexity_steps,
                     max_allocs: bundle.contracts.max_allocs,
                     observed_allocs: bundle.alloc_calls_count,
@@ -750,6 +794,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
     let proved = discharged > 0 || checks_alloc_budget
     return FnVerifyReport {
         qualified_name: bundle.fn_qualified_name,
+        link_name: bundle.fn_link_name,
+        discharges: move discharges,
         file_path: bundle.file_path,
         line: bundle.line,
         verdict: if proved { "PROVED" } else { "NO_PROOF_OBLIGATIONS" },
@@ -763,17 +809,24 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         discharged_vcs: discharged,
         failure_detail: if proved { "" } else { "no proof obligations or checked allocation budget" },
         counterexample_model: "",
-        pre_clauses: pre_c,
-        post_clauses: post_c,
-        proven_facts: if discharged > 0 { proven } else { Vec[String].create() },
-        assumptions: assumes,
-        residual_obligations: residual,
-        tcb_assumptions: tcb,
+        pre_clauses: move pre_c,
+        post_clauses: move post_c,
+        proven_facts: if discharged > 0 { move proven } else { Vec[String].new() },
+        assumptions: move assumes,
+        residual_obligations: move residual,
+        tcb_assumptions: move tcb,
         complexity_steps: bundle.contracts.complexity_steps,
         max_allocs: bundle.contracts.max_allocs,
         observed_allocs: bundle.alloc_calls_count,
         no_alloc_effect: bundle.fn_no_alloc_effect,
     }
+}
+
+fn analysis_has_todo(a: JsonArena) -> Result[bool, String] {
+    if j_kind(a, j_get(a, a.root, "has_todo")) != J_BOOL {
+        return Err("analysis requires explicit boolean has_todo")
+    }
+    return Ok(j_get_bool(a, a.root, "has_todo"))
 }
 
 @io
@@ -797,7 +850,7 @@ pub fn verify_analysis_json_str_opts(
     let arena = try json_parse_doc(analysis_json)
     // Check the whole unit before filtering. A selected contract may call
     // an incomplete helper with no contract of its own.
-    if j_get_bool(arena, arena.root, "has_todo") {
+    if try analysis_has_todo(arena) {
         return Err("E1906: incomplete implementation: std.todo prevents a PROVED verdict")
     }
     let id = compute_build_identity(arena)
@@ -807,10 +860,10 @@ pub fn verify_analysis_json_str_opts(
 
     let fns = j_get(arena, arena.root, "functions")
     let discovered_fns = j_len(arena, fns)
-    let reports = Vec[FnVerifyReport].create()
+    let mut reports = Vec[FnVerifyReport].new()
     let mut total_fns: i64 = 0
     let mut proved_fns: i64 = 0
-    let mut ref_fns: i64 = 0
+    let mut body_fns: i64 = 0
     let mut mod_fns: i64 = 0
     let mut kc_fns: i64 = 0
     let mut parsed_fns: i64 = 0
@@ -837,7 +890,7 @@ pub fn verify_analysis_json_str_opts(
                             dis_vcs += rep.discharged_vcs
                             if rep.verdict == "PROVED" {
                                 proved_fns += 1
-                                if rep.evidence_tier == "RefinementProven" { ref_fns += 1 }
+                                if rep.evidence_tier == "BodyContractProven" { body_fns += 1 }
                                 if rep.evidence_tier == "ModelProven" { mod_fns += 1 }
                                 if rep.kernel_checked { kc_fns += 1 }
                                 if rep.solver_proof_parsed { parsed_fns += 1 }
@@ -848,12 +901,14 @@ pub fn verify_analysis_json_str_opts(
                             } else {
                                 refuted_fns += 1
                             }
-                            reports.push(rep)
+                            reports.push(move rep)
                         }
                         Err(compile_err) => {
                             refuted_fns += 1
                             reports.push(FnVerifyReport {
                                 qualified_name: qname,
+                                link_name: j_get_str(arena, fn_node, "link_name"),
+                                discharges: Vec[FvDischarge].new(),
                                 file_path: j_get_str(arena, fn_node, "file"),
                                 line: 0,
                                 verdict: "CONTRACT_COMPILE_ERROR",
@@ -867,12 +922,12 @@ pub fn verify_analysis_json_str_opts(
                                 discharged_vcs: 0,
                                 failure_detail: compile_err,
                                 counterexample_model: "",
-                                pre_clauses: Vec[String].create(),
-                                post_clauses: Vec[String].create(),
-                                proven_facts: Vec[String].create(),
-                                assumptions: Vec[String].create(),
-                                residual_obligations: Vec[String].create(),
-                                tcb_assumptions: Vec[String].create(),
+                                pre_clauses: Vec[String].new(),
+                                post_clauses: Vec[String].new(),
+                                proven_facts: Vec[String].new(),
+                                assumptions: Vec[String].new(),
+                                residual_obligations: Vec[String].new(),
+                                tcb_assumptions: Vec[String].new(),
                                 complexity_steps: "",
                                 max_allocs: -1,
                                 observed_allocs: 0,
@@ -892,7 +947,8 @@ pub fn verify_analysis_json_str_opts(
         total_functions: total_fns,
         excluded_functions: discovered_fns - total_fns,
         proved_functions: proved_fns,
-        refinement_proven_functions: ref_fns,
+        body_contract_proven_functions: body_fns,
+        refinement_proven_functions: 0,
         model_proven_functions: mod_fns,
         kernel_checked_functions: kc_fns,
         solver_proof_parsed_functions: parsed_fns,
@@ -901,127 +957,362 @@ pub fn verify_analysis_json_str_opts(
         unknown_functions: unknown_fns,
         total_vcs: total_vcs,
         discharged_vcs: dis_vcs,
-        reports: reports,
+        reports: move reports,
         all_passed: proved_fns > 0 && refuted_fns == 0 && unknown_fns == 0,
     })
 }
 
-fn json_str_array(items: Vec[String]) -> String {
-    let mut out = "["
-    let mut i = 0
-    while i < items.len() {
-        if i > 0 { out = out + ", " }
-        out = out + json_escape(items.index_get(i))
-        i += 1
+fn receipt_string(mut buf: Bytes, value: String) -> Result[void, BytesErr] {
+    let hex = "0123456789abcdef"
+    try buf.append_str("\"")
+    for i in 0..value.len() {
+        let b = str_byte(value, i)
+        if b < 32 {
+            try buf.append_str("\\u00")
+            try buf.push_byte(hex[b / 16])
+            try buf.push_byte(hex[b % 16])
+        } else {
+            if b == 34 || b == 92 { try buf.append_str("\\") }
+            try buf.push_byte(value[i])
+        }
     }
-    return out + "]"
+    return buf.append_str("\"")
 }
 
-pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
-    let buf = Bytes.with_capacity(16384) catch { return "{}" }
+// Write decimal digits directly so every byte, including i64.MIN, is checked.
+fn receipt_integer(mut buf: Bytes, value: i64) -> Result[void, BytesErr] {
+    if value < 0 { try buf.append_str("-") }
+    let digits = "0123456789"
+    let mut n = if value > 0 { -value } else { value }
+    let mut divisor: i64 = 1
+    while n / divisor <= -10 { divisor *= 10 }
+    while divisor > 0 {
+        try buf.push_byte(digits[-(n / divisor)])
+        n = n % divisor
+        divisor = divisor / 10
+    }
+    return Ok(void)
+}
+
+@io
+pub fn write_receipt(mut buf: Bytes, mut summary: UnitVerifySummary) -> Result[void, BytesErr] {
     let id = summary.identity
-    buf.append_str("{\n") catch {}
-    buf.append_str("  \"schema\": \"kova.fv.receipt.v3\",\n") catch {}
-    buf.append_str("  \"col02_contract_schema\": \"kova.collections.contract.v1\",\n") catch {}
-    buf.append_str("  \"engine\": \"kova-verify-native\",\n") catch {}
-    buf.append_str("  \"python_used\": false,\n") catch {}
-    buf.append_str("  \"unknown_semantics\": \"fail_closed_unknown_neq_no\",\n") catch {}
-    buf.append_str("  \"all_passed\": " + (if summary.all_passed { "true" } else { "false" }) + ",\n") catch {}
-    buf.append_str("  \"build_identity\": {\n") catch {}
-    buf.append_str("    \"analysis_schema\": " + json_escape(id.schema) + ",\n") catch {}
-    buf.append_str("    \"compiler_version\": " + json_escape(id.compiler_version) + ",\n") catch {}
-    buf.append_str("    \"target_triple\": " + json_escape(id.target_triple) + ",\n") catch {}
-    buf.append_str("    \"pointer_bytes\": " + fmt_i64(id.pointer_bytes) + ",\n") catch {}
-    buf.append_str("    \"byte_order\": " + json_escape(id.byte_order) + ",\n") catch {}
-    buf.append_str("    \"source_tree_digest\": " + json_escape(id.source_tree_digest) + ",\n") catch {}
-    buf.append_str("    \"package_bmeta_digest\": " + json_escape(id.package_bmeta_digest) + ",\n") catch {}
-    buf.append_str("    \"identity_fingerprint\": " + json_escape(id.identity_fingerprint) + "\n") catch {}
-    buf.append_str("  },\n") catch {}
-    buf.append_str("  \"summary\": {\n") catch {}
-    buf.append_str("    \"discovered_functions\": " + fmt_i64(summary.discovered_functions) + ",\n") catch {}
-    buf.append_str("    \"total_functions\": " + fmt_i64(summary.total_functions) + ",\n") catch {}
-    buf.append_str("    \"excluded_functions\": " + fmt_i64(summary.excluded_functions) + ",\n") catch {}
-    buf.append_str("    \"proved_functions\": " + fmt_i64(summary.proved_functions) + ",\n") catch {}
-    buf.append_str("    \"refinement_proven_functions\": " + fmt_i64(summary.refinement_proven_functions) + ",\n") catch {}
-    buf.append_str("    \"model_proven_functions\": " + fmt_i64(summary.model_proven_functions) + ",\n") catch {}
-    buf.append_str("    \"kernel_checked_functions\": " + fmt_i64(summary.kernel_checked_functions) + ",\n") catch {}
-    buf.append_str("    \"solver_proof_parsed_functions\": " + fmt_i64(summary.solver_proof_parsed_functions) + ",\n") catch {}
-    buf.append_str("    \"trusted_functions\": " + fmt_i64(summary.trusted_functions) + ",\n") catch {}
-    buf.append_str("    \"refuted_functions\": " + fmt_i64(summary.refuted_functions) + ",\n") catch {}
-    buf.append_str("    \"unknown_functions\": " + fmt_i64(summary.unknown_functions) + ",\n") catch {}
-    buf.append_str("    \"total_vcs\": " + fmt_i64(summary.total_vcs) + ",\n") catch {}
-    buf.append_str("    \"discharged_vcs\": " + fmt_i64(summary.discharged_vcs) + "\n") catch {}
-    buf.append_str("  },\n") catch {}
-    buf.append_str("  \"functions\": [\n") catch {}
+    try buf.append_str("{\n")
+    try buf.append_str("  \"schema\": \"kova.fv.receipt.v3\",\n")
+    try buf.append_str("  \"col02_contract_schema\": \"kova.collections.contract.v1\",\n")
+    try buf.append_str("  \"engine\": \"kova-verify-native\",\n")
+    try buf.append_str("  \"python_used\": false,\n")
+    try buf.append_str("  \"unknown_semantics\": \"fail_closed_unknown_neq_no\",\n")
+    try buf.append_str("  \"all_passed\": ")
+    try buf.append_str((if summary.all_passed { "true" } else { "false" }))
+    try buf.append_str(",\n")
+    try buf.append_str("  \"build_identity\": {\n")
+    try buf.append_str("    \"analysis_schema\": ")
+    try receipt_string(mut buf, id.schema)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"compiler_version\": ")
+    try receipt_string(mut buf, id.compiler_version)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"target_triple\": ")
+    try receipt_string(mut buf, id.target_triple)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"pointer_bytes\": ")
+    try receipt_integer(mut buf, id.pointer_bytes)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"byte_order\": ")
+    try receipt_string(mut buf, id.byte_order)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"source_tree_digest\": ")
+    try receipt_string(mut buf, id.source_tree_digest)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"package_bmeta_digest\": ")
+    try receipt_string(mut buf, id.package_bmeta_digest)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"identity_fingerprint\": ")
+    try receipt_string(mut buf, id.identity_fingerprint)
+    try buf.append_str("\n")
+    try buf.append_str("  },\n")
+    try buf.append_str("  \"summary\": {\n")
+    try buf.append_str("    \"discovered_functions\": ")
+    try receipt_integer(mut buf, summary.discovered_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"total_functions\": ")
+    try receipt_integer(mut buf, summary.total_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"excluded_functions\": ")
+    try receipt_integer(mut buf, summary.excluded_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"proved_functions\": ")
+    try receipt_integer(mut buf, summary.proved_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"body_contract_proven_functions\": ")
+    try receipt_integer(mut buf, summary.body_contract_proven_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"refinement_proven_functions\": ")
+    try receipt_integer(mut buf, summary.refinement_proven_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"model_proven_functions\": ")
+    try receipt_integer(mut buf, summary.model_proven_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"kernel_checked_functions\": ")
+    try receipt_integer(mut buf, summary.kernel_checked_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"solver_proof_parsed_functions\": ")
+    try receipt_integer(mut buf, summary.solver_proof_parsed_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"trusted_functions\": ")
+    try receipt_integer(mut buf, summary.trusted_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"refuted_functions\": ")
+    try receipt_integer(mut buf, summary.refuted_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"unknown_functions\": ")
+    try receipt_integer(mut buf, summary.unknown_functions)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"total_vcs\": ")
+    try receipt_integer(mut buf, summary.total_vcs)
+    try buf.append_str(",\n")
+    try buf.append_str("    \"discharged_vcs\": ")
+    try receipt_integer(mut buf, summary.discharged_vcs)
+    try buf.append_str("\n")
+    try buf.append_str("  },\n")
+    try buf.append_str("  \"functions\": [\n")
     let mut i = 0
     while i < summary.reports.len() {
-        let r = summary.reports.index_get(i)
+        let rows = summary.reports.as_slice()
         let comma = if i + 1 < summary.reports.len() { "," } else { "" }
-        buf.append_str("    {\n") catch {}
-        buf.append_str("      \"qualified_name\": " + json_escape(r.qualified_name) + ",\n") catch {}
-        buf.append_str("      \"file\": " + json_escape(r.file_path) + ",\n") catch {}
-        buf.append_str("      \"line\": " + fmt_i64(r.line) + ",\n") catch {}
-        buf.append_str("      \"verdict\": " + json_escape(r.verdict) + ",\n") catch {}
-        buf.append_str("      \"evidence_tier\": " + json_escape(r.evidence_tier) + ",\n") catch {}
-        buf.append_str("      \"kernel_checked\": " + (if r.kernel_checked { "true" } else { "false" }) + ",\n") catch {}
-        buf.append_str("      \"solver_proof_parsed\": " + (if r.solver_proof_parsed { "true" } else { "false" }) + ",\n") catch {}
-        buf.append_str("      \"proof_cert_steps\": " + fmt_i64(r.proof_cert_steps) + ",\n") catch {}
-        buf.append_str("      \"proof_cert_digest\": " + json_escape(r.proof_cert_digest) + ",\n") catch {}
-        buf.append_str("      \"smt_logic\": " + json_escape(r.smt_logic) + ",\n") catch {}
-        buf.append_str("      \"total_vcs\": " + fmt_i64(r.total_vcs) + ",\n") catch {}
-        buf.append_str("      \"discharged_vcs\": " + fmt_i64(r.discharged_vcs) + ",\n") catch {}
-        buf.append_str("      \"failure_detail\": " + json_escape(r.failure_detail) + ",\n") catch {}
-        buf.append_str("      \"counterexample_model\": " + json_escape(r.counterexample_model) + ",\n") catch {}
-        buf.append_str("      \"pre\": " + json_str_array(r.pre_clauses) + ",\n") catch {}
-        buf.append_str("      \"post\": " + json_str_array(r.post_clauses) + ",\n") catch {}
-        buf.append_str("      \"effect\": {\"no_alloc\": " + (if r.no_alloc_effect { "true" } else { "false" }) + ", \"observed_allocs\": " + fmt_i64(r.observed_allocs) + "},\n") catch {}
-        buf.append_str("      \"cost\": {\"complexity_steps\": " + json_escape(r.complexity_steps) + ", \"max_allocs\": " + fmt_i64(r.max_allocs) + "},\n") catch {}
-        buf.append_str("      \"tcb_assumptions\": " + json_str_array(r.tcb_assumptions) + ",\n") catch {}
-        buf.append_str("      \"proven_facts\": " + json_str_array(r.proven_facts) + ",\n") catch {}
-        buf.append_str("      \"assumptions\": " + json_str_array(r.assumptions) + ",\n") catch {}
-        buf.append_str("      \"residual_obligations\": " + json_str_array(r.residual_obligations) + "\n") catch {}
-        buf.append_str("    }" + comma + "\n") catch {}
+        try buf.append_str("    {\n")
+        try buf.append_str("      \"qualified_name\": ")
+        try receipt_string(mut buf, rows[i].qualified_name)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"link_name\": ")
+        try receipt_string(mut buf, rows[i].link_name)
+        try buf.append_str(",\n      \"discharges\": [")
+        for j in 0..rows[i].discharges.len() {
+            if j > 0 { try buf.append_str(", ") }
+            let row = rows[i].discharges.index_get(j)
+            try buf.append_str("{\"vc_id\": ")
+            try receipt_string(mut buf, row.vc_id)
+            try buf.append_str(", \"verdict\": ")
+            try receipt_string(mut buf, row.verdict)
+            try buf.append_str("}")
+        }
+        try buf.append_str("],\n")
+        try buf.append_str("      \"file\": ")
+        try receipt_string(mut buf, rows[i].file_path)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"line\": ")
+        try receipt_integer(mut buf, rows[i].line)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"verdict\": ")
+        try receipt_string(mut buf, rows[i].verdict)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"evidence_tier\": ")
+        try receipt_string(mut buf, rows[i].evidence_tier)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"kernel_checked\": ")
+        try buf.append_str((if rows[i].kernel_checked { "true" } else { "false" }))
+        try buf.append_str(",\n")
+        try buf.append_str("      \"solver_proof_parsed\": ")
+        try buf.append_str((if rows[i].solver_proof_parsed { "true" } else { "false" }))
+        try buf.append_str(",\n")
+        try buf.append_str("      \"proof_cert_steps\": ")
+        try receipt_integer(mut buf, rows[i].proof_cert_steps)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"proof_cert_digest\": ")
+        try receipt_string(mut buf, rows[i].proof_cert_digest)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"smt_logic\": ")
+        try receipt_string(mut buf, rows[i].smt_logic)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"total_vcs\": ")
+        try receipt_integer(mut buf, rows[i].total_vcs)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"discharged_vcs\": ")
+        try receipt_integer(mut buf, rows[i].discharged_vcs)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"failure_detail\": ")
+        try receipt_string(mut buf, rows[i].failure_detail)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"counterexample_model\": ")
+        try receipt_string(mut buf, rows[i].counterexample_model)
+        try buf.append_str(",\n")
+        try buf.append_str("      \"pre\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].pre_clauses.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].pre_clauses.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"post\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].post_clauses.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].post_clauses.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"effect\": {\"no_alloc\": ")
+        try buf.append_str((if rows[i].no_alloc_effect { "true" } else { "false" }))
+        try buf.append_str(", \"observed_allocs\": ")
+        try receipt_integer(mut buf, rows[i].observed_allocs)
+        try buf.append_str("},\n")
+        try buf.append_str("      \"cost\": {\"complexity_steps\": ")
+        try receipt_string(mut buf, rows[i].complexity_steps)
+        try buf.append_str(", \"max_allocs\": ")
+        try receipt_integer(mut buf, rows[i].max_allocs)
+        try buf.append_str("},\n")
+        try buf.append_str("      \"tcb_assumptions\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].tcb_assumptions.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].tcb_assumptions.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"proven_facts\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].proven_facts.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].proven_facts.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"assumptions\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].assumptions.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].assumptions.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str(",\n")
+        try buf.append_str("      \"residual_obligations\": ")
+        try buf.append_str("[")
+        for j in 0..rows[i].residual_obligations.len() {
+            if j > 0 { try buf.append_str(", ") }
+            try receipt_string(mut buf, rows[i].residual_obligations.index_get(j))
+        }
+        try buf.append_str("]")
+        try buf.append_str("\n")
+        try buf.append_str("    }")
+        try buf.append_str(comma)
+        try buf.append_str("\n")
         i += 1
     }
-    buf.append_str("  ]\n}\n") catch {}
-    let out = buf.to_str() catch {
-        buf.destroy()
-        return "{}"
-    }
-    buf.destroy()
-    return out
+    try buf.append_str("  ]\n}\n")
+    return Ok(void)
 }
 
+@io
+pub fn render_receipt_json(mut summary: UnitVerifySummary) -> Result[String, String] {
+    let mut buf = Bytes.new()
+    defer buf.destroy()
+    write_receipt(mut buf, mut summary) catch { return Err("failed to encode receipt JSON") }
+    let text = buf.to_str() catch { return Err("failed to finish receipt JSON") }
+    return Ok(text)
+}
+
+fn receipt_text(doc: JsonArena, node: i64, key: String, expected: String) -> bool {
+    let value = j_get(doc, node, key)
+    return j_kind(doc, value) == J_STR && j_str(doc, value) == expected
+}
+
+fn receipt_count(doc: JsonArena, node: i64, key: String, expected: i64) -> bool {
+    let value = j_get(doc, node, key)
+    // The JSON arena retains number spelling, including fractions and exponents.
+    return j_kind(doc, value) == J_INT && j_str(doc, value) == fmt_i64(expected)
+}
+
+fn receipt_bundle_matches(rec: JsonArena, report: i64, bundle: VcBundle) -> bool {
+    let n = bundle.obligations.len()
+    let rows = j_get(rec, report, "discharges")
+    if bundle.contracts.is_trusted || !receipt_text(rec, report, "verdict", "PROVED") ||
+        !receipt_text(rec, report, "failure_detail", "") ||
+        j_kind(rec, j_get(rec, report, "kernel_checked")) != J_BOOL || j_get_bool(rec, report, "kernel_checked") ||
+        !receipt_count(rec, report, "total_vcs", n) || !receipt_count(rec, report, "discharged_vcs", n) ||
+        j_kind(rec, rows) != J_ARR || j_len(rec, rows) != n { return false }
+
+    let budget = bundle.has_real_kir_body && bundle.contracts.has_complexity && bundle.contracts.max_allocs >= 0
+    if budget && bundle.alloc_calls_count > bundle.contracts.max_allocs { return false }
+    if n == 0 { return budget && receipt_text(rec, report, "evidence_tier", "StaticallyChecked") }
+    if !receipt_text(rec, report, "evidence_tier", classify_proved_tier(bundle)) { return false }
+
+    let mut required = Vec[String].new()
+    let mut discharged = Vec[FvDischarge].new()
+    let premises = vc_context(bundle)
+    for i in 0..n {
+        required.push(vc_id(bundle, premises, i))
+        let row = j_at(rec, rows, i)
+        if j_kind(rec, j_get(rec, row, "vc_id")) != J_STR ||
+            j_kind(rec, j_get(rec, row, "verdict")) != J_STR { return false }
+        discharged.push(FvDischarge { vc_id: j_get_str(rec, row, "vc_id"), verdict: j_get_str(rec, row, "verdict") })
+    }
+    return fv_accept_discharges(required.as_slice(), discharged.as_slice())
+}
+
+@io
 pub fn verify_receipt_matches_analysis(receipt_json: String, analysis_json: String) -> Result[bool, String] {
     let rec = try json_parse_doc(receipt_json)
     let ana = try json_parse_doc(analysis_json)
-    let sch = j_get_str(rec, rec.root, "schema")
-    if sch != "kova.fv.receipt.v2" && sch != "kova.fv.receipt.v3" {
-        return Ok(false)
+    if try analysis_has_todo(ana) { return Ok(false) }
+    if !receipt_text(rec, rec.root, "schema", "kova.fv.receipt.v3") ||
+        j_kind(rec, j_get(rec, rec.root, "all_passed")) != J_BOOL ||
+        !j_get_bool(rec, rec.root, "all_passed") { return Ok(false) }
+    let live = compute_build_identity(ana)
+    let id = j_get(rec, rec.root, "build_identity")
+    if live.schema != "keel.analysis.v1" || !receipt_text(rec, id, "analysis_schema", live.schema) ||
+        !receipt_text(rec, id, "compiler_version", live.compiler_version) ||
+        !receipt_text(rec, id, "target_triple", live.target_triple) ||
+        !receipt_count(rec, id, "pointer_bytes", live.pointer_bytes) ||
+        !receipt_text(rec, id, "byte_order", live.byte_order) ||
+        !receipt_text(rec, id, "source_tree_digest", live.source_tree_digest) ||
+        !receipt_text(rec, id, "package_bmeta_digest", live.package_bmeta_digest) ||
+        !receipt_text(rec, id, "identity_fingerprint", live.identity_fingerprint) { return Ok(false) }
+
+    // Rebuild the full contract selection without trusting a receipt-side filter.
+    let fns = j_get(ana, ana.root, "functions")
+    let reports = j_get(rec, rec.root, "functions")
+    if j_kind(ana, fns) != J_ARR || j_kind(rec, reports) != J_ARR { return Ok(false) }
+    let mut used = HashSet[i64].new()
+    defer used.destroy()
+    let mut total = 0
+    for i in 0..j_len(ana, fns) {
+        let node = j_at(ana, fns, i)
+        if j_get_bool(ana, node, "is_generic") { continue }
+        let contracts = extract_fn_contracts(ana, node)
+        if !contracts.has_contracts { continue }
+        let bundle = build_function_vc_bundle(ana, node) catch { return Ok(false) }
+        let mut found = -1
+        for j in 0..j_len(rec, reports) {
+            let report = j_at(rec, reports, j)
+            if receipt_text(rec, report, "qualified_name", bundle.fn_qualified_name) &&
+                receipt_text(rec, report, "link_name", bundle.fn_link_name) {
+                if found >= 0 { return Ok(false) }
+                found = report
+            }
+        }
+        if found < 0 || !used.insert(found) || !receipt_bundle_matches(rec, found, bundle) { return Ok(false) }
+        total += bundle.obligations.len()
     }
+    let n = used.len()
     let counts = j_get(rec, rec.root, "summary")
-    if !j_get_bool(rec, rec.root, "all_passed") || j_get_int(rec, counts, "proved_functions") <= 0 {
-        return Ok(false)
-    }
-    if j_get_bool(ana, ana.root, "has_todo") { return Ok(false) }
-    let live_id = compute_build_identity(ana)
-    let rec_id = j_get(rec, rec.root, "build_identity")
-    let matches =
-        j_get_str(rec, rec_id, "compiler_version") == live_id.compiler_version &&
-        j_get_str(rec, rec_id, "target_triple") == live_id.target_triple &&
-        j_get_int(rec, rec_id, "pointer_bytes") == live_id.pointer_bytes &&
-        j_get_str(rec, rec_id, "byte_order") == live_id.byte_order &&
-        j_get_str(rec, rec_id, "source_tree_digest") == live_id.source_tree_digest &&
-        j_get_str(rec, rec_id, "identity_fingerprint") == live_id.identity_fingerprint
-    return Ok(matches)
+    return Ok(total > 0 && n == j_len(rec, reports) &&
+        receipt_count(rec, counts, "discovered_functions", j_len(ana, fns)) &&
+        receipt_count(rec, counts, "excluded_functions", j_len(ana, fns) - n) &&
+        receipt_count(rec, counts, "total_functions", n) && receipt_count(rec, counts, "proved_functions", n) &&
+        receipt_count(rec, counts, "trusted_functions", 0) && receipt_count(rec, counts, "unknown_functions", 0) &&
+        receipt_count(rec, counts, "refuted_functions", 0) && receipt_count(rec, counts, "kernel_checked_functions", 0) &&
+        receipt_count(rec, counts, "total_vcs", total) && receipt_count(rec, counts, "discharged_vcs", total))
 }
 
+@io
 pub fn diagnose_incident_from_receipt(receipt_json: String, failed_check: String) -> Result[IncidentDiagnosis, String] {
     let rec = try json_parse_doc(receipt_json)
     let fns = j_get(rec, rec.root, "functions")
-    let proven = Vec[String].create()
-    let assumes = Vec[String].create()
-    let residual = Vec[String].create()
+    let mut proven = Vec[String].new()
+    let mut assumes = Vec[String].new()
+    let mut residual = Vec[String].new()
     let mut contradiction = false
 
     let mut i = 0
@@ -1031,10 +1322,10 @@ pub fn diagnose_incident_from_receipt(receipt_json: String, failed_check: String
         let mut j = 0
         while j < j_len(rec, pf) {
             let fact = j_str(rec, j_at(rec, pf, j))
-            proven.push(fact)
             if failed_check.len() > 0 && str_contains(fact, failed_check) {
                 contradiction = true
             }
+            proven.push(fact)
             j += 1
         }
         let af = j_get(rec, f, "assumptions")
@@ -1063,9 +1354,9 @@ pub fn diagnose_incident_from_receipt(receipt_json: String, failed_check: String
         failed_check: failed_check,
         severity: sev,
         contradiction_detected: contradiction,
-        pruned_proven_facts: proven,
-        active_assumptions: assumes,
-        residual_obligations: residual,
+        pruned_proven_facts: move proven,
+        active_assumptions: move assumes,
+        residual_obligations: move residual,
         summary: msg,
     })
 }

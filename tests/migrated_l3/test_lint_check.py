@@ -726,6 +726,18 @@ fn current(xs: [i64; 2], v: Result[i64, String]) -> Result[i64, String] {
         self.assertEqual(attribution['status'], 'partial')
         self.assertTrue(attribution['profile']['coverage']['missing'][0].startswith('profile report unavailable:'))
 
+    def test_inspect_ai_context_unavailable_body(self):
+        source = self.write('broken.kova', 'package broken\npub fn broken() -> i64 { return missing() }\n')
+        result = self.run_ai_context(source, '--format=json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertIs(document['body_facts_available'], False)
+        for field in ('inferred_effects', 'call_graph', 'context_uses', 'mgr_graph'):
+            self.assertEqual(document[field], ['UNKNOWN'])
+        symbol = find_named(document, 'symbols', 'broken')
+        for field in ('allocation_sites', 'calls', 'callers', 'context_slots_touched'):
+            self.assertEqual(symbol[field], ['UNKNOWN'])
+
     def test_inspect_ai_context_json(self):
         """C++ 1073-1169: ai-context JSON, symbol filtering, human output, and acking."""
         self.write('mod.kova', 'Mod {name: "demo"}\n')

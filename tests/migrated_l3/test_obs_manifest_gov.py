@@ -95,8 +95,18 @@ def finding_counts(document):
     return counts
 
 
+def governance_root(work):
+    if (work / ".git").exists():
+        return
+    checked(["git", "init", "-q"], cwd=work)
+    for message in ("baseline", "review"):
+        checked(["git", "-c", "user.name=Governance Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--no-gpg-sign", "--allow-empty", "-qm", message], cwd=work)
+
+
 def governance_cli(compiler, work, evidence, *, acks=None, extra=(), status=1):
     write(work / "evidence.json", json.dumps(evidence))
+    governance_root(work)
     env = fixture_environment(work)
     if acks is not None:
         write(work / "acks.json", json.dumps(acks))
@@ -227,8 +237,9 @@ def governance_evidence():
     }
 
 
-def governance_acks(evidence, expires):
+def governance_acks(evidence, expires, baseline):
     return [{
+        "baseline_sha": baseline,
         "ack_id": f"review-{index}",
         "author": "Human reviewer",
         "reason": "Reviewed regression",
@@ -774,6 +785,7 @@ def check_manifest_cli(compiler, work):
     assert specialization["symbol"] == "coro_stackless_demo.spill_child", specialization
     assert specialization["coro_frame_bytes"] > 1024, specialization
 
+    governance_root(work)
     governance = run(
         [compiler, "check", "--ci-governance", "--ack-all", "--json"], cwd=work,
         env=fixture_environment(work))
@@ -820,7 +832,17 @@ def check_governance_codes(compiler, work):
     assert e1904[0]["scope"] == "app.bmeta:app::hot", document
     assert e1904[0]["message"] == "public contract lost @no_alloc @no_suspend @pure", e1904[0]
 
-    acks = governance_acks(evidence, FUTURE_EPOCH)
+    baseline = checked(["git", "rev-parse", "HEAD~1"], cwd=work).stdout.strip()
+    acks = governance_acks(evidence, FUTURE_EPOCH, baseline)
+    for invalid in ("", "0" * 40, None):
+        stale = [dict(ack, baseline_sha=invalid) for ack in acks]
+        if invalid is None:
+            for ack in stale:
+                del ack["baseline_sha"]
+        rejected, _ = governance_cli(compiler, work, evidence, acks=stale)
+        counts = finding_counts(rejected)
+        assert counts["E1901"] == 3 and counts["E1904"] == 1, rejected
+
     document, _ = governance_cli(compiler, work, evidence, acks=acks)
     assert finding_counts(document) == {
         "E1901": 0, "E1902": 3, "E1903": 1, "E1904": 0,

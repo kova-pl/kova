@@ -11,7 +11,7 @@ import state
 import std.collections.{HashMap, HashSet, Vec}
 import std.fmt.{Buf}
 import std.process.{Cmd}
-import std.text.{split_vec, starts_with, ends_with, trim, find_byte_offset}
+import std.text.{split_vec, ends_with, trim, find_byte_offset}
 
 struct HpsGovFinding { code: String, scope: String, message: String, }
 struct HpsGovProcess { text: String, error: String, status: i64, }
@@ -24,8 +24,12 @@ fn hps_args(values: []String) -> Vec[String] {
 
 fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, String] {
     let cmd = Cmd.new(program) catch { return Err("cannot create process for " + program) }
+    return hps_capture_cmd(cmd.args(args), program)
+}
+
+fn hps_capture_cmd(move cmd: Cmd, program: String) -> Result[HpsGovProcess, String] {
     let limit = 134217728
-    let output = cmd.args(args).max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
+    let output = cmd.max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
     defer output.destroy()
     if output.stdout_len() + output.stderr_len() >= limit { return Err("governance output limit exceeded for " + program) }
     let error = output.stderr_str() catch { "" }
@@ -106,11 +110,8 @@ struct GovernanceBase { root: String, revision: String, }
 
 fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBase, String] {
     let origin = try hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"]))
-    if origin.status != 0 {
-        if ref != "" { return Err("governance base requires a Git worktree") }
-        return Ok(GovernanceBase { root: "", revision: "" })
-    }
     let root = hps_trim_newlines(origin.text)
+    if origin.status != 0 || trim(root) == "" { return Err("governance requires a Git worktree") }
     if ref == "" {
         let main = try hps_gov_git(root, hps_args(["merge-base", "HEAD", "origin/main"]))
         if main.status == 0 { return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(main.text) }) }
@@ -137,7 +138,7 @@ struct GovSource {
     path: String,
     revision: GovRevision,
     tests: HashMap[String, Vec[GovTest]],
-    acknowledgements: HashSet[String],
+    legacy_contract: bool,
     escapes: GovEscapes,
 }
 
@@ -156,7 +157,6 @@ fn gov_revision_destroy(revision: GovRevision) {
 
 fn gov_source_destroy(source: GovSource) {
     let tests = source.tests
-    let acknowledgements = source.acknowledgements
     for entry in tests {
         let variants = entry.value
         for variant in variants {
@@ -166,7 +166,6 @@ fn gov_source_destroy(source: GovSource) {
         variants.destroy()
     }
     tests.destroy()
-    acknowledgements.destroy()
 }
 
 fn gov_token(st: CompilerState, pos: i64) -> i64 { return ivec_get(st.tok_kinds, pos) }
@@ -361,28 +360,24 @@ fn gov_collect_members(st: CompilerState, source: GovSource, owner: String, star
 
 fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
     let mut source = GovSource { path: path, revision: revision, tests: HashMap[String, Vec[GovTest]].new(),
-        acknowledgements: HashSet[String].create(), escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
+        legacy_contract: false, escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
     let st = st_new(false)
     // Revisions can contain deliberate syntax-error fixtures. The ratchet
     // needs the token stream, while ordinary `check` owns syntax diagnostics.
     write_state_cell(st.json_diagnostics, 1)
-    let comments = Vec[String].new()
-    defer comments.destroy()
-    lex_source_with_comments(st, text, path, Some(comments))
-    let marker = "@governance-ack:"
-    for comment in comments {
-        let line = trim(comment)
-        if starts_with(line, marker) {
-            let reason = trim(str_slice(line, str_len(marker), str_len(line)))
-            if reason != "" { let _added = source.acknowledgements.insert(reason) }
-        }
-    }
+    lex_source(st, text, path)
     let mut pos = 0
     while gov_token(st, pos) != TOK_EOF {
         if gov_token(st, pos) == TOK_IDENT {
             let word = token_text(st, pos)
             let annotation = gov_token(st, pos - 1) == TOK_AT && gov_token(st, pos + 1) != TOK_DOT
+            // A diff-only review may have no semantic entry point.
+            if annotation && hir_contract_annotation(word) && gov_token(st, pos + 1) == TOK_LPAREN &&
+                gov_token(st, pos + 2) == TOK_IDENT && token_text(st, pos + 2) == "expr" &&
+                gov_token(st, pos + 3) == TOK_COLON && gov_token(st, pos + 4) == TOK_STR {
+                source.legacy_contract = true
+            }
             if annotation && word == "allow" { source.escapes.allow_count += 1 }
             if word == "unsafe" && (annotation || gov_token(st, pos + 1) == TOK_LBRACE) {
                 source.escapes.unsafe_count += 1
@@ -560,7 +555,7 @@ fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void,
 
 fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bool,
     findings: Vec[HpsGovFinding]) -> Result[void, String] {
-    if base.root == "" { return Ok(void) }
+    if trim(base.root) == "" || base.revision == "" { return Err("missing governance root or baseline") }
     let files = Vec[GovFile].new()
     defer files.destroy()
     try gov_source_changes(base, files)
@@ -586,9 +581,9 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
         // The trusted acknowledgement digest covers the tracked diff. Git
         // can report both a tracked deletion and an untracked file at its path.
         all_reviewed = all_reviewed && file.in_reviewed_diff
-        let mut approved = file.in_reviewed_diff && acknowledge(file.path)
-        for reason in after.acknowledgements {
-            if !before.acknowledgements.contains(reason) { approved = true; break }
+        let approved = file.in_reviewed_diff && acknowledge(file.path)
+        if after.legacy_contract {
+            hps_gov_finding(findings, "E0891", file.path, "legacy expr: string contract requires a typed expression")
         }
         old.unsafe_count += before.escapes.unsafe_count
         old.allow_count += before.escapes.allow_count
