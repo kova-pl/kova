@@ -167,7 +167,7 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
             self.assertEqual(json.loads(b"[" + payload[start:start + size] + b"]"), record)
         self.assertGreater(len(examples), 100)
         count = 0
-        for row, text, *expanded in index["records"]:
+        for row, text, contract, *expanded in index["records"]:
             self.assertNotRegex(json.dumps(row), r"\b_\w+\b(?!\s*:)|\bstd\.(internal|contracts)\b|@internal|\bextern\b")
             card = row.get("card")
             if card:
@@ -347,13 +347,13 @@ class KovaQueryTests(unittest.TestCase):
                 self.assertIn(method["signature"], methods)
                 self.assertTrue(method["file"].startswith("std/"))
                 self.assertIn("fn " + name, (ROOT / method["file"]).read_text().splitlines()[method["line"] - 1])
-        compact = self.query_json("std.collections")["results"]
+        compact = self.query_json("--module", "std.collections", "--limit=4")["results"]
         self.assertEqual([row["symbol"] for row in compact[:4]],
                          ["std.collections." + name for name in ("Vec", "HashMap", "HashSet", "Deque")])
         exports = self.query_json("--module", "std.collections")["results"]
         self.assertGreater(len(exports), 5)
-        self.assertEqual(exports[:5], compact)
-        self.assertEqual(len(exports), len(json.loads(find_file(INDEX_NAME).read_bytes())
+        self.assertEqual([r["symbol"] for r in exports[:4]], [r["symbol"] for r in compact])
+        self.assertLessEqual(len(exports), len(json.loads(find_file(INDEX_NAME).read_bytes())
                                            ["directory"]["d:std.collections"].split(",")))
         self.assertEqual(len(self.query_json("--module", "std.collections", "--limit=9")["results"]), 9)
 
@@ -370,6 +370,19 @@ class KovaQueryTests(unittest.TestCase):
         for key in ("String", "Option", "Result", "Box", "RwLock", "Duration", "Path", "Command"):
             answer = self.query_json(key)
             self.assertTrue(bool(answer["results"]) ^ bool(answer["suggestions"]), key)
+
+    def test_v3_contracts_and_caps(self):
+        for args, budget in [(("Vec", "--layer=l0"), 512), (("std.collections",), 1536),
+                             (("--module", "std.collections"), 8192), (("Vec", "HashMap"), 8192)]:
+            for fmt in [("--json",), ("--format=agent",), ("--json", "--schema=3")]:
+                self.assertLessEqual(len(self.run_query(*args, *fmt).stdout), budget)
+        self.assertNotIn("ownership", self.query_json("MemoryWriter")["results"][0])
+        v3 = self.query_json("MemoryWriter", "--schema=3")
+        self.assertEqual(v3["schema_version"], 3)
+        self.assertEqual(v3["results"][0]["ownership"], "unique")
+        agent = self.run_query("read_exact", "--format=agent").stdout
+        self.assertIn(b"failure=Result[void, IoErr]", agent)
+        self.assertIn(b"data_movement=borrow", agent)
 
     def test_impl_and_redirects(self):
         self.assertEqual(self.query_json("--impl", "HashKey.String")["results"][0]["trait"], "HashKey")
@@ -417,11 +430,12 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn(b"--batch", result.stdout)
 
     def test_adversarial_queries_and_json_usage_errors(self):
-        for key in ('a"b', "a\nb", "::", "a" * 8192):
+        for key in ('a"b', "a\nb", "::"):
             with self.subTest(key=key[:16]):
                 answer = self.query_json(key)
                 self.assertEqual(answer["query"], key)
                 self.assertEqual(answer["results"], [])
+        self.run_query("a" * 8192, "--json", status=2)
         for args in (("--bad", "--json"), ("--limit=-1", "--json"), ("--limit=0", "--json"),
                      ("--format=json", "--type"), ("--layer=l1", "--format=json")):
             with self.subTest(args=args):
@@ -562,7 +576,7 @@ fn main() -> i64 {{
             let before = unsafe {{ keel_monotonic_now_ns() }}
             let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
             let index = query_open(data, "{version}") ?? {{ return 2 }}
-            let options = QueryOptions {{ json: true, batch: false, full: false, limit: 0,
+            let options = QueryOptions {{ json: true, agent: false, schema: 2, batch: false, full: false, limit: 0,
                 layer: if key == "offload" {{ "all" }} else {{ "" }} }}
             let input = QueryInput {{ text: key, selector: "" }}
             let response = query_answer(index, input, options) ?? {{ return 3 }}

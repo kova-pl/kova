@@ -5,9 +5,9 @@ import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
-import std.text.{byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
+import std.text.{contains, byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--batch] [--json|--format=json] [--layer=l0|all] [--full] [--limit=N]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--batch] [--json [--schema=3]|--format=json|agent] [--layer=l0|all] [--full] [--limit=N]\n"
 
 struct QueryIndex {
     data: String,
@@ -54,12 +54,12 @@ fn query_checksum(base: i64, first: i64, size: i64) -> String {
         at += 8
     }
     while at < size {
-        hash = (hash ^ builtin.to[u64](query_byte(base, at))).wrapping_mul(1099511628211)
+        hash = (hash ^ builtin.lossy_to[u64](query_byte(base, at))).wrapping_mul(1099511628211)
         at += 1
     }
     let mut result = ""
     for i in 0..16 {
-        let digit = builtin.to[i64](hash & 15)
+        let digit = builtin.lossy_to[i64](hash & 15)
         result = str_slice("0123456789abcdef", digit, digit + 1) + result
         hash = hash >> 4
     }
@@ -182,6 +182,8 @@ struct QueryInput {
 
 struct QueryOptions {
     json: bool,
+    agent: bool,
+    schema: i64,
     batch: bool,
     layer: String,
     full: bool,
@@ -332,6 +334,15 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Optio
     let second = record.next_array_elem() catch { return None }
     if !second { return None }
     let rendered = record.read_string() catch { return None }
+    let metadata = record.next_array_elem() catch { return None }
+    if !metadata { return None }
+    record.expect_array_start() catch { return None }
+    let mut contract = Vec[String].new()
+    defer contract.destroy()
+    while record.next_array_elem() catch { return None } {
+        contract.push(record.read_string() catch { return None })
+    }
+    if contract.len() != 3 { return None }
     let mut result = (row, rendered)
     if record.peek_byte() == 44 {
         if options.full || options.limit > 0 {
@@ -347,6 +358,22 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Optio
     let extra = record.next_array_elem() catch { return None }
     if extra { return None }
     record.expect_eof() catch { return None }
+    if options.schema == 3 || options.agent {
+        let (raw, text) = result
+        let mut fields = JsonBuilder.create()
+        defer fields.close()
+        fields.begin_object()
+        let mut agent = text
+        let mut i = 0
+        for label in ["ownership", "data_movement", "failure"] {
+            fields.field_str(label, contract.index_get(i))
+            agent = agent + label + "=" + contract.index_get(i) + "\n"
+            i += 1
+        }
+        fields.end_object()
+        let suffix = fields.finish()
+        return Some((str_slice(raw, 0, str_len(raw) - 1) + "," + str_slice(suffix, 1, str_len(suffix)), agent))
+    }
     return Some(result)
 }
 
@@ -365,13 +392,18 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     let mut output = ""
     builder.begin_object()
     if !options.batch {
-        builder.field_i64("schema_version", 2)
+        builder.field_i64("schema_version", options.schema)
         builder.field_str("version", index.version)
         builder.field_str("fingerprint", index.fingerprint)
     }
     builder.field_str("query", input.text)
     builder.field_str("layer", layer)
     builder.begin_field_array("results")
+    let budget = if options.full || options.layer == "all" || input.selector == "d:" {
+        8192
+    } else if layer == "l0" { 512 } else { 1536 }
+    // Reserve envelope bytes, counting worst-case JSON escapes in the query.
+    let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
     if offsets != "" {
         let spans = split_vec(offsets, ",")
         defer spans.destroy()
@@ -379,16 +411,24 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
         defer seen.destroy()
         let unlimited = input.selector == "d:" || options.full || options.layer == "all"
         let cap = if options.limit > 0 { options.limit } else if unlimited { spans.len() } else { 5 }
-        for span in spans {
-            if seen.len() >= cap { break }
-            if query_seen(seen, span) { continue }
-            seen.push(span)
-            let (row, rendered) = query_record(index, span, options) ?? { return None }
-            if options.json {
-                builder.elem_raw(row)
-            } else {
-                if output != "" { output = output + "\n" }
-                output = output + rendered
+        // Individual posting lists are ranked at generation time. Preserve
+        // stable-first order when merging exact, domain and keyword matches.
+        for pass in 0..2 {
+            if pass == 1 && options.layer != "all" { break }
+            for span in spans {
+                if seen.len() >= cap { break }
+                if query_seen(seen, span) { continue }
+                let (row, rendered) = query_record(index, span, options) ?? { return None }
+                if options.layer == "all" && (pass == 0) != contains(row, "\"stability\":\"stable\"") { continue }
+                seen.push(span)
+                used += if options.json { str_len(row) + 1 } else { str_len(rendered) + 1 }
+                if used > budget { break }
+                if options.json {
+                    builder.elem_raw(row)
+                } else {
+                    if output != "" { output = output + "\n" }
+                    output = output + rendered
+                }
             }
         }
     }
@@ -406,17 +446,23 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     }
     builder.end_array()
     builder.end_object()
-    return Some(if options.json { builder.finish() } else { output })
+    let answer = if options.json { builder.finish() } else { output }
+    if str_len(answer) + 1 > budget { return None }
+    return Some(answer)
 }
 
 fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOptions] {
-    let mut options = QueryOptions { json: false, batch: false, layer: "", full: false, limit: 0 }
+    let mut options = QueryOptions { json: false, agent: false, schema: 2, batch: false, layer: "", full: false, limit: 0 }
     let mut at = 2
     while at < argv.len() {
         let arg = argv.index_get(at)
         at += 1
         if (arg == "--json" || arg == "--format=json") && !options.json {
             options.json = true
+        } else if arg == "--format=agent" && !options.agent {
+            options.agent = true
+        } else if arg == "--schema=3" && options.schema == 2 {
+            options.schema = 3
         } else if (arg == "--layer=l0" || arg == "--layer=all") && options.layer == "" {
             options.layer = if arg == "--layer=l0" { "l0" } else { "all" }
         } else if arg == "--batch" && !options.batch {
@@ -440,7 +486,7 @@ fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOpti
             inputs.push(QueryInput { text: text, selector: selector })
         }
     }
-    if inputs.is_empty() { return None }
+    if inputs.is_empty() || (options.agent && options.json) || (options.schema == 3 && !options.json) { return None }
     if inputs.len() > 1 { options.batch = true }
     return Some(options)
 }
@@ -475,15 +521,23 @@ pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> b
     defer builder.close()
     if json && options.batch {
         builder.begin_object()
-        builder.field_i64("schema_version", 2)
+        builder.field_i64("schema_version", options.schema)
         builder.field_str("version", index.version)
         builder.field_str("fingerprint", index.fingerprint)
         builder.begin_field_array("queries")
     }
     let mut text = ""
+    let mut batch_bytes = 128
     for input in inputs {
+        if str_len(input.text) > 256 {
+            return query_error("kova query: query exceeds byte limit\n", 2, json, out, err)
+        }
         let answer = query_answer(index, input, options) ?? {
             return query_error("kova query: invalid offline index record\n", 1, json, out, err)
+        }
+        batch_bytes += str_len(answer) + 1
+        if options.batch && batch_bytes > 8192 {
+            return query_error("kova query: batch exceeds byte limit\n", 2, json, out, err)
         }
         if json && options.batch {
             builder.elem_raw(answer)

@@ -409,6 +409,8 @@ def result(module, export, members=(), example=None, preferred="", imported=None
     row = {"symbol": symbol, "kind": export.kind, "module": module, "scope": module.split(".")[0],
            "stability": "x" if module.startswith("x.") else "experimental" if export.experimental else "stable",
            "file": export.file, "line": export.line}
+    row["_ownership"] = ("unique" if export.unique else "shared_handle" if name in
+                         {"SharedBuffer", "Channel", "Mutex", "RwLock", "TaskMgr"} else "value")
     if export.kind in {"struct", "enum", "trait"}:
         row["card"], row["_members"], row["_fields"] = type_card(
             symbol, export, members, import_line, example, preferred)
@@ -469,8 +471,8 @@ def build_rows(root):
         if module not in candidates and not primitive:
             continue
         parent = declarations.get(f"{module}.{export.owner}")
-        if parent and parent[1].experimental:
-            export = replace(export, experimental=True)
+        if parent:
+            export = replace(export, experimental=export.experimental or parent[1].experimental, unique=parent[1].unique)
         row = result(module, export, imported=export.trait if primitive else export.owner)
         if export.trait and export.owner != export.trait:
             key = f"i:{module}.{export.trait}.{export.owner}".lower()
@@ -570,6 +572,15 @@ def build_rows(root):
     return rows, examples
 
 
+def contract(row):
+    signature = row.get("signature", "")
+    movement = ("move" if re.search(r"\bmove ", signature) else
+                "borrow" if "self" in signature or "[]" in signature or "mut " in signature else "copy")
+    returns = signature.rpartition(" -> ")[2] if " -> " in signature else ""
+    return [row.get("_ownership", "value"), movement,
+            returns if returns.startswith(("Result[", "Option[")) else "infallible"]
+
+
 def index_bytes(rows, version):
     # Each directory entry occupies one line. Spans address a compact JSON
     # row and rendered text, with two more arrays for expandable cards.
@@ -587,7 +598,7 @@ def index_bytes(rows, version):
         offsets = []
         for row in rows_at_key:
             public = {k: v for k, v in row.items() if not k.startswith("_")}
-            parts = [public, render(row) + "\n"]
+            parts = [public, render(row) + "\n", contract(row)]
             if "card" in row:
                 parts.extend((row["_members"], row["_fields"]))
             record = ",\t".join(map(encoded, parts)).encode()
