@@ -135,8 +135,8 @@ run_private_fixture tests/dwu/045/constructor_rollback.kova '
 run_private_fixture tests/dwu/045/wait_setup_failure.kova '
     /^package / { next }
     {
-        replaced += sub(/record[.]completion[.]wait_until[(]deadline_ns[)]/,
-                        "fail_wait_setup(record.completion, deadline_ns)")
+        replaced += sub(/record[.]completion[.]wait_until[(]explicit[)]/,
+                        "fail_wait_setup(record.completion, explicit)")
         print
     }
     END { if (replaced != 2) exit 1 }

@@ -276,6 +276,7 @@ def test_aggregate_stack_lifetimes(work, compiler):
     largest = (branches + elements) * 8
     source = [
         """
+import std.time.{Deadline}
 import std.task.{TaskMgr}
 
 extern "C" fn keel_coro_current_stack_limit() -> usize
@@ -357,7 +358,7 @@ fn main() -> void {{
         verify_loop(3)
         println("aggregate stack lifetimes PASS")
     }}) catch {{ assert(false) }}
-    assert(tasks.join(0))
+    assert(tasks.join(Deadline.none()))
 }}
 """)
     (work / "branches.kova").write_text("\n".join(source), encoding="utf-8")

@@ -273,10 +273,11 @@ class PirSccAndTooling(CompilerTest):
         self.check_failure(allocation, "E0219")
 
     def test_completion_wait_until_may_suspend(self):
-        prefix = """import std.sync.{Completion}
+        prefix = """import std.time.{Deadline}
+import std.sync.{Completion}
 
 fn wait_for_completion(ready: Completion) {
-    ready.wait_until(1_000_000) catch {}
+    ready.wait_until(Deadline.at_ns(1_000_000)) catch {}
 }
 """
         no_suspend = self.source("completion_contract.kova", prefix + """

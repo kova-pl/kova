@@ -66,7 +66,7 @@ fn main() {
         while monotonic_now_ns() < deadline {}
         assert(!unsafe { keel_task_is_canceled() })
     }) catch { assert(false) }
-    assert(local.join(0))
+    assert(local.join(Deadline.none()))
 }
 """, ["inherited cancellation cleanup", "elapsed deadline cleanup"])
 
