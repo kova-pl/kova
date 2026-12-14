@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,18 +36,11 @@ def harness(compiler, work, opt):
             launch = ("/bin/sh", "-c", 'ulimit -S -s "$1" || exit\nshift\nexec "$@"',
                       "sh", str(stack // 1024))
     sources = work / "sources"
-    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.kova")
-    env = os.environ.copy()
-    # Run the compiler from the staged distribution so that its bundled
-    # dependencies have the same annotation privileges as an installed SDK.
     compiler = Path(compiler)
-    staged_bin = sources / "bin"
-    staged_bin.mkdir()
-    staged_compiler = staged_bin / compiler.name
-    shutil.copy2(compiler, staged_compiler)
-    for library in compiler.parent.glob("*llvm_bridge*"):
-        if library.is_file():
-            shutil.copy2(library, staged_bin / library.name)
+    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py",
+        "--stage1-compiler", compiler, sources, HERE / "harness.kova")
+    env = os.environ.copy()
+    staged_compiler = sources / "bin" / compiler.name
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"))
     # Keep the low-memory defaults unless the runner supplies its own budget.
