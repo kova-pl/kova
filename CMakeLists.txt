@@ -2823,8 +2823,9 @@ if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/${_keel_stage1_entry}"
         "${_keel_rewrite_depfile}")
     set(_keel_stage2_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
-        ${_keel_stage_source_membership_args}
-        "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}")
+        ${_keel_harness_source_membership_args}
+        "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}"
+        --staged "${_keel_scalar_stage2_dir}/sources")
     set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
         ${_keel_harness_source_membership_args}
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
@@ -3124,8 +3125,14 @@ foreach(_fixture IN ITEMS
     mem_v051_support_matrix)
     get_filename_component(_name "${_fixture}" NAME)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}")
-    add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
-        "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    if(_fixture MATCHES "^(obs_capture_integration|runtime_diag/(live_provider_adapter|incident_consumer_adapter|diagnostic_playbook)|mem_v051_support_matrix)$")
+        add_test(NAME kova_${_name} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py" "${_keel_public_exe}"
+            "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    else()
+        add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
+            "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    endif()
     set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
@@ -3155,8 +3162,12 @@ foreach(_kernel IN ITEMS
     bundle_range_index
     trust_domain_kernel)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_${_kernel}")
-    add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test
-        "${_test_source}")
+    if(_kernel STREQUAL "link_action_input" OR _kernel STREQUAL "bundle_range_index")
+        add_test(NAME kova_${_kernel} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py" "${_keel_public_exe}" "${_test_source}")
+    else()
+        add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test "${_test_source}")
+    endif()
     set_tests_properties(kova_${_kernel} PROPERTIES TIMEOUT 120
         ENVIRONMENT "KEEL_NO_CACHE=1;${_keel_library_conformance_env}")
 endforeach()
@@ -3293,24 +3304,32 @@ set_tests_properties(kova_bc04_numeric_rejections PROPERTIES TIMEOUT 120
 
 # Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
+set(_keel_stage2_sources "${_keel_scalar_stage2_dir}/sources")
+set(_keel_stage2_prepare "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+    --stage1-compiler "${_keel_public_exe}" --keep-main "${_keel_stage2_sources}")
+set(_keel_stage2_env "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+    "KEEL_INSTALLED_ROOT=${_keel_stage2_sources}"
+    "KEEL_STD_DIR=${_keel_stage2_sources}/std" "KOVA_STD_DIR=${_keel_stage2_sources}/std")
+set(_keel_stage2_compile "${_keel_stage2_sources}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}"
+    build "${_keel_stage2_sources}/compiler/kova_s1.kova" --self-link --opt=0)
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_scalar_stage2}" kova-stage2 CGU_ARCHIVE LINK_RUNTIME_CORE
-        ENV
-            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
-        COMPILE "${_keel_public_exe}" build "${_keel_stage1_entry}"
-            --self-link --opt=0
-        DEPENDS ${_keel_self_hosted_compiler_deps})
+        STAGED_SOURCES "${_keel_stage2_sources}"
+        PREPARE ${_keel_stage2_prepare}
+        ENV "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_JOBS=1" ${_keel_stage2_env}
+        COMPILE ${_keel_stage2_compile}
+        DEPENDS ${_keel_self_hosted_compiler_deps} ${_keel_test_inputs})
 else()
 keel_depfile_args("${_keel_scalar_stage2}.d")
 add_custom_command(
     OUTPUT "${_keel_scalar_stage2}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
-    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
-        "${_keel_public_exe}" build "${_keel_stage1_entry}"
-        -o "${_keel_scalar_stage2}" --self-link --opt=0 ${depfile_arg}
+    COMMAND ${_keel_stage2_prepare}
+    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage2_env} ${_keel_stage2_compile}
+        -o "${_keel_scalar_stage2}" ${depfile_arg}
     ${_keel_stage2_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core ${_keel_stage2_source_deps}
+    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core ${_keel_stage2_source_deps} ${_keel_test_inputs}
         "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
     ${depfile_keyword}
     JOB_POOL keel_stage1_compile

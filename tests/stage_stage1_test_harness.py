@@ -36,6 +36,8 @@ def main():
     mode.add_argument("--stage1-compiler", type=Path)
     mode.add_argument("--checkout-imports", action="store_true",
                         help="load compiler dependencies and libraries from the trusted checkout")
+    parser.add_argument("--keep-main", action="store_true",
+                        help="retain the compiler entry point for a staged compiler build")
     parser.add_argument("root", type=Path)
     parser.add_argument("fixtures", type=Path, nargs="*")
     args = parser.parse_args()
@@ -63,6 +65,8 @@ def main():
 
     # The test entry point owns main. Keep the compiler module and its imports
     # available to the test fixtures without writing into the source tree.
+    if args.keep_main:
+        return
     compiler = sources / "kova_s1.kova"
     prefix, marker, _ = compiler.read_text(encoding="utf-8").rpartition("\nfn main() -> i64 {")
     if not marker:
