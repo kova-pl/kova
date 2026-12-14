@@ -16,7 +16,7 @@ extern "C" fn keel_buf_take_text_value(handle: i64) -> i64
 
 // The native datagram calls take a pointer and an explicit byte count. The
 // builder supplies the counted value for their existing String FFI signatures.
-fn udp_send(fd: i64, host: String, port: i64, data: []u8, loopback: bool) -> Result[i64, NetErr] {
+fn udp_send(fd: i64, host: String, port: u16, data: []u8, loopback: bool) -> Result[i64, NetErr] {
     let size = data.len()
     if size > 65535 { return Err(NetErr.FrameTooLarge) }
     let Some(arena) = ArenaMgr.try_create(4 * size + 4096) else { return Err(NetErr.OutOfMemory) }
@@ -34,9 +34,9 @@ fn udp_send(fd: i64, host: String, port: i64, data: []u8, loopback: bool) -> Res
         let payload = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
         if byte_len(payload) != size { return Err(NetErr.OutOfMemory) }
         let count = if loopback {
-            unsafe { keel_udp_send_to_loopback(fd, port, payload, size) }
+            unsafe { keel_udp_send_to_loopback(fd, builtin.to[i64](port), payload, size) }
         } else {
-            unsafe { keel_udp_send_to_addr(fd, host, port, payload, size) }
+            unsafe { keel_udp_send_to_addr(fd, host, builtin.to[i64](port), payload, size) }
         }
         if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
         return Ok(count)
@@ -48,38 +48,41 @@ fn udp_send(fd: i64, host: String, port: i64, data: []u8, loopback: bool) -> Res
 @unique
 pub struct UdpSocket {
     pub fd: i64,
-    pub port: i64,
+    pub port: u16,
 }
 
 impl UdpSocket {
-    pub fn new(host: String, port: i64) -> Result[UdpSocket, NetErr] {
+    pub fn new(host: String, port: u16) -> Result[UdpSocket, NetErr] {
         return UdpSocket.bind(host, port)
     }
 
-    pub fn bind(host: String, port: i64) -> Result[UdpSocket, NetErr] {
-        let fd = unsafe { keel_udp_bind_addr(host, port) }
+    pub fn bind(host: String, port: u16) -> Result[UdpSocket, NetErr] {
+        let fd = unsafe { keel_udp_bind_addr(host, builtin.to[i64](port)) }
         if fd < 0 { return Err(NetErr.BindFailed) }
-        let actual_port = unsafe { keel_net_local_port(fd) }
-        if actual_port <= 0 {
+        return UdpSocket.from_bound_fd(fd, unsafe { keel_net_local_port(fd) })
+    }
+
+    fn from_bound_fd(fd: i64, actual_port: i64) -> Result[UdpSocket, NetErr] {
+        if actual_port <= 0 || actual_port > 65535 {
             unsafe { keel_udp_close(fd) }
             return Err(NetErr.BindFailed)
         }
-        return Ok(UdpSocket { fd: fd, port: actual_port })
+        return Ok(UdpSocket { fd: fd, port: builtin.truncate[u16](actual_port) })
     }
 
-    pub fn send_to(self, host: String, port: i64, data: []u8) -> Result[i64, NetErr] {
+    pub fn send_to(self, host: String, port: u16, data: []u8) -> Result[i64, NetErr] {
         return udp_send(self.fd, host, port, data, false)
     }
 
-    pub fn bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
+    pub fn bind_loopback(port_hint: u16) -> Result[UdpSocket, NetErr] {
         return udp_bind_loopback(port_hint)
     }
 
-    pub fn local_port(self) -> i64 {
+    pub fn local_port(self) -> u16 {
         return self.port
     }
 
-    pub fn send_to_loopback(self, port: i64, data: []u8) -> Result[i64, NetErr] {
+    pub fn send_to_loopback(self, port: u16, data: []u8) -> Result[i64, NetErr] {
         return udp_send(self.fd, "127.0.0.1", port, data, true)
     }
 
@@ -114,17 +117,12 @@ impl Drop for UdpSocket {
     }
 }
 
-pub fn udp_bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
-    let fd = unsafe { keel_udp_bind_loopback(port_hint) }
+pub fn udp_bind_loopback(port_hint: u16) -> Result[UdpSocket, NetErr] {
+    let fd = unsafe { keel_udp_bind_loopback(builtin.to[i64](port_hint)) }
     if fd < 0 {
         return Err(NetErr.BindFailed)
     }
-    let port = unsafe { keel_udp_local_port(fd) }
-    if port <= 0 {
-        unsafe { keel_udp_close(fd) }
-        return Err(NetErr.BindFailed)
-    }
-    return Ok(UdpSocket { fd: fd, port: port })
+    return UdpSocket.from_bound_fd(fd, unsafe { keel_udp_local_port(fd) })
 }
 
 // Numeric IPv4 and IPv6 addresses in resolver order, separated by newlines.

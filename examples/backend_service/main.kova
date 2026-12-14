@@ -120,7 +120,7 @@ fn serve_orders(ready: Channel) -> Result[void, HttpErr] {
     defer svc.destroy()
     let logger = Logger.create(LogLevel.Info)
     let mut orders = Counter.create("orders_created_total") catch { return Err(HttpErr.Malformed) }
-    ready.send(server.port()) catch { return Err(HttpErr.InvalidPort) }
+    ready.send(builtin.to[i64](server.port())) catch { return Err(HttpErr.InvalidPort) }
 
     let span_name = "http.request"
     let mut served = 0
@@ -155,12 +155,14 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
         let Some(ready) = Channel.from_task_arg(arg) else { demo_check("borrow ready channel", false); return }
         serve_orders(ready) catch { demo_check("serve Order API", false) }
     } else if entry == 2 {
-        let health = HttpClient.get_loopback(arg, "/health") catch { demo_check("GET /health", false); return }
+        let Some(port) = builtin.try_to[u16](arg) else { return demo_check("valid health port", false) }
+        let health = HttpClient.get_loopback(port, "/health") catch { demo_check("GET /health", false); return }
         defer health.body.drop()
         demo_check("health response", health.status == 200 && (health.body_text() catch { "" }) == "{\"status\":\"ok\"}")
     } else if entry == 3 {
         let body = "{\"quantity\":3}"
-        let order = HttpClient.post_loopback(arg, "/orders?sig=" + order_signature(body), "application/json", body)
+        let Some(port) = builtin.try_to[u16](arg) else { return demo_check("valid order port", false) }
+        let order = HttpClient.post_loopback(port, "/orders?sig=" + order_signature(body), "application/json", body)
         catch { demo_check("POST /orders", false); return }
         defer order.body.drop()
         demo_check("created response", order.status == 201 && (order.body_text() catch { "" }) == "{\"id\":1,\"quantity\":3}")
@@ -175,16 +177,17 @@ fn main() -> i64 {
     let server = TaskMgr.isolated(1, 1)
     defer server.destroy()
     server.spawn_entry(1, ready.task_arg()) catch { demo_check("spawn server", false) }
-    let port = ready.recv() catch { demo_check("receive listener port", false); return 1 }
+    let raw_port = ready.recv() catch { demo_check("receive listener port", false); return 1 }
 
     // The health and create requests can run together. The dependent reads
     // start once the two clients have finished and the order is committed.
     let clients = TaskMgr.isolated(2, 2)
     defer clients.destroy()
-    clients.spawn_entry(2, port) catch { demo_check("spawn health client", false) }
-    clients.spawn_entry(3, port) catch { demo_check("spawn order client", false) }
+    clients.spawn_entry(2, raw_port) catch { demo_check("spawn health client", false) }
+    clients.spawn_entry(3, raw_port) catch { demo_check("spawn order client", false) }
     demo_check("concurrent clients completed", clients.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
 
+    let Some(port) = builtin.try_to[u16](raw_port) else { return 1 }
     let order = HttpClient.get_loopback(port, "/orders/1") catch { demo_check("GET /orders/1", false); return 1 }
     defer order.body.drop()
     demo_check("cached order response", order.status == 200 && (order.body_text() catch { "" }) == "{\"id\":1,\"quantity\":3}")
