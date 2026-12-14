@@ -3125,8 +3125,14 @@ foreach(_fixture IN ITEMS
     mem_v051_support_matrix)
     get_filename_component(_name "${_fixture}" NAME)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}")
-    add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
-        "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    if(_fixture MATCHES "^(obs_capture_integration|runtime_diag/(live_provider_adapter|incident_consumer_adapter|diagnostic_playbook)|mem_v051_support_matrix)$")
+        add_test(NAME kova_${_name} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py" "${_keel_public_exe}"
+            "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    else()
+        add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
+            "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    endif()
     set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
