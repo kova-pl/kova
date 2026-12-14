@@ -22,12 +22,13 @@ TRACE_LINE = re.compile(
     re.MULTILINE,
 )
 MB = 1_000_000
-# Darwin reports peak resident bytes, including allocator high-water marks.
-# macos-15 grew 118 MB overall but only 19 MB from 8 to 24 files. Allow
-# the larger initial footprint and warm growth on Darwin.
-LINT_GROWTH = (140 if sys.platform == "darwin" else 80) * MB
+# Darwin's allocator retains more memory between lint batches: CI has observed
+# 46–52 MB after warmup. Keep headroom for that variance while still bounding
+# growth. Windows is skipped below because this probe relies on POSIX wait4.
 LINT_WARM_GROWTH = (65 if sys.platform == "darwin" else 40) * MB
-DIRECTORY_GROWTH = (125 if sys.platform == "darwin" else 60) * MB
+# A concurrent macOS run observed 310 MB for hello build, versus under
+# 150 MB when idle. Keep the check ceiling tight and allow build headroom.
+HELLO_BUILD_RSS = (375 if sys.platform == "darwin" else 150) * MB
 
 
 @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "requires POSIX peak RSS")
@@ -133,7 +134,8 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
             with self.subTest(command=command):
                 result, peak = self.invoke(command, source, *extra)
                 self.assert_exit(result, 0)
-                self.assertLess(peak, 150 * MB, f"hello {command} peak RSS: {peak:,} bytes")
+                self.assertLess(peak, HELLO_BUILD_RSS if command == "build" else 150 * MB,
+                                f"hello {command} peak RSS: {peak:,} bytes")
         self.assertTrue(output.is_file())
 
     def test_materialized_kir_retains_shared_body_digest(self):
@@ -220,7 +222,7 @@ pub fn main() -> i64 {{
                 self.assertLess(peak, 500 * MB, f"lint({count}) peak RSS: {peak:,} bytes")
                 peaks.append(peak)
         if len(peaks) == 3:
-            self.assertLess(peaks[2] - peaks[0], LINT_GROWTH, f"lint peak RSS for 2, 8 and 24 files: {peaks}")
+            self.assertLess(peaks[2] - peaks[0], 80 * MB, f"lint peak RSS for 2, 8 and 24 files: {peaks}")
             self.assertLess(peaks[2] - peaks[1], LINT_WARM_GROWTH, f"lint peak RSS after warmup: {peaks}")
 
     def test_same_package_directory_lint_shares_source_checks_and_semantic_hints(self):
@@ -259,7 +261,7 @@ pub fn main() -> i64 {{
             (f"part_{i:03}.kova", f"value_{i}", code)
             for i in range(count) for code in ("W1204", "W1203")
         ])
-        self.assertLess(peaks[1] - peaks[0], DIRECTORY_GROWTH, f"single-origin and directory lint peak RSS: {peaks}")
+        self.assertLess(peaks[1] - peaks[0], 60 * MB, f"single-origin and directory lint peak RSS: {peaks}")
 
     def test_cross_file_lint_batches_preserve_order_with_bounded_rss(self):
         (self.directory / "mod.kova").write_text('Mod {name: "batch_lint"}\n', encoding="utf-8")

@@ -3037,7 +3037,6 @@ foreach(_suite IN ITEMS
     std_stage_b
     comptime_pir_vm_kov1488
     hir_facts_7d_bmeta_kov1442
-    compiler_and_lint_memory_budget
     tls_sanitizers_freestanding_kov1433
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
@@ -3051,8 +3050,36 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
-set_tests_properties(kova_progressive_lint_phase2_cfg kova_llvm_zero_ll_bootstrap
-    PROPERTIES TIMEOUT 1200)
+# Each RSS fixture has its own compiler invocation budget. Run the two most
+# expensive fixtures separately so their cumulative time cannot exhaust the
+# suite's CTest deadline.
+set(_keel_memory_test_class tests.cli.test_compiler_and_lint_memory_budget.CompilerAndLintMemoryBudgetTests)
+set(_keel_memory_environment "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli")
+add_test(NAME kova_compiler_and_lint_memory_budget
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        ${_keel_memory_test_class}.test_borrow_diagnostic_after_frontend_release
+        ${_keel_memory_test_class}.test_trace_preserves_check_diagnostics
+        ${_keel_memory_test_class}.test_hello_check_and_build_memory
+        ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
+        ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
+foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
+    add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest ${_keel_memory_test_class}.test_${_keel_memory_case})
+endforeach()
+set_tests_properties(kova_compiler_and_lint_memory_budget
+    kova_compiler_and_lint_memory_budget_compiler_check_memory_and_phase_trace
+    kova_compiler_and_lint_memory_budget_lint_peak_rss_and_retained_import_diagnostic
+    PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
+
+set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
+add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
+set_tests_properties(kova_llvm_zero_ll_stage23_bootstrap PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+    LABELS "nightly;release_bootstrap" RUN_SERIAL TRUE TIMEOUT 1800)
 
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
@@ -4166,3 +4193,15 @@ foreach(_keel_coro_verifier_case IN ITEMS harness harness_2 0 2)
     set_tests_properties(kova_coro_verifier_${_keel_coro_verifier_case} PROPERTIES TIMEOUT 660)
 endforeach()
 set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PROPERTIES TIMEOUT 1200)
+
+# Long-running suites commonly spawn compilers. Reserve at least two CTest
+# slots unless a suite already has a stronger reservation or runs serially.
+get_property(_keel_registered_tests DIRECTORY PROPERTY TESTS)
+foreach(_keel_test IN LISTS _keel_registered_tests)
+    get_property(_keel_timeout TEST "${_keel_test}" PROPERTY TIMEOUT)
+    get_property(_keel_processors TEST "${_keel_test}" PROPERTY PROCESSORS)
+    get_property(_keel_serial TEST "${_keel_test}" PROPERTY RUN_SERIAL)
+    if(_keel_timeout AND _keel_timeout GREATER_EQUAL 300 AND NOT _keel_processors AND NOT _keel_serial)
+        set_property(TEST "${_keel_test}" PROPERTY PROCESSORS 2)
+    endif()
+endforeach()
