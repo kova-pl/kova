@@ -227,7 +227,6 @@ export KEEL_SOURCE_ROOT="$ROOT_DIR" KOVA_STD_DIR="$ROOT_DIR/std" KEEL_STD_DIR="$
 cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.kova"
-source="compiler/kova_s1.kova"
 if [[ "${static_tc:-}" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
     export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
 fi
@@ -248,16 +247,24 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 '
 test "$("$BUILD_DIR/kova" run "$hello")" = "Hello, World!"
 
+# Match CMake's scalar Stage-2 build. The compiler still needs handle-backed
+# containers, with the current Stage-1 bytes ABI and runtime atomics. Keep
+# both self-builds in the same distribution so their source paths agree.
+sources="$WORK_DIR/sources"
+python3 -B "$ROOT_DIR/tests/stage_stage1_test_harness.py" \
+    --stage1-compiler "$BUILD_DIR/kova" --keep-main "$sources"
+
 # Mach-O signatures include the executable basename, and Debug maps record
 # the absolute archive path. Link both stages through the same paths and leave
 # the final archive at the linked path for the debugger.
 link_output="$WORK_DIR/kova"
 link_archive="$BUILD_DIR/stage3.a"
 build_stage() {
-    local compiler="$1" stage="$2"
+    local stage="$1"
     local report="$WORK_DIR/$stage.jsonl"
-    (cd "$ROOT_DIR" && KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
-        "$compiler" build "$source" \
+    (cd "$ROOT_DIR" && KEEL_INSTALLED_ROOT="$sources" KOVA_STD_DIR="$sources/std" KEEL_STD_DIR="$sources/std" \
+        KEEL_RT_LIB="$BUILD_DIR/libkeel_rt.a" KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+        "$sources/bin/kova" build "$sources/compiler/kova_s1.kova" \
         -o "$link_output" \
         --emit-kir="$WORK_DIR/bootstrap.kir" \
         --keep-obj="$link_archive" \
@@ -290,11 +297,13 @@ PYTHON
 }
 
 echo "[3/5] public kova (Stage-1) -> kova-stage2"
-build_stage "$BUILD_DIR/kova" stage2
+build_stage stage2
 mv -f -- "$link_archive" "$BUILD_DIR/stage2.a"
 
 echo "[4/5] kova-stage2 -> kova-stage3"
-build_stage "$BUILD_DIR/kova-stage2" stage3
+cp "$BUILD_DIR/kova-stage2" "$sources/bin/kova.next"
+mv -f -- "$sources/bin/kova.next" "$sources/bin/kova"
+build_stage stage3
 test "$("$BUILD_DIR/kova-stage3" run "$hello")" = "Hello, World!"
 
 echo "[5/5] Fixed-point SHA-256 and byte comparison"
