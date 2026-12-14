@@ -10,6 +10,7 @@
 #endif
 #include "../../runtime/native/rt_mem_internal.h"
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_internal.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -33,7 +34,6 @@ typedef struct {
 } Stack;
 
 typedef char check_chunk_birth_size[sizeof(keel_chunk_birth_t) == 16 ? 1 : -1];
-typedef char check_gc_root_depth[KEEL_MEM_GC_ROOT_DEPTH == 8 ? 1 : -1];
 
 /* Checks and their side effects stay active in release builds. */
 static void check(bool condition, const char* message) {
@@ -406,7 +406,123 @@ static void test_depot_concurrency_and_overflow(void) {
     keel_os_mutex_destroy(&depot.mutex);
 }
 
+static void test_reclaim_levels(void) {
+    check(KEEL_OBS_UNAVAILABLE == 2 &&
+              keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L1, NULL) == KEEL_OBS_UNAVAILABLE,
+          "reserved L1 is unavailable");
+    check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L0, NULL) == KEEL_OBS_OK, "clear existing caches");
+    keel_island_t* live = keel_island_create(KEEL_CHUNK_SIZE);
+    check(live != NULL, "create live island");
+    unsigned char* payload = keel_chunk_mgr_alloc(live->chunk_mgr, 64).ptr;
+    check(payload != NULL, "allocate live payload");
+    *payload = 42;
+    keel_island_t* idle = keel_island_create(KEEL_CHUNK_SIZE);
+    check(idle && keel_chunk_mgr_alloc(idle->chunk_mgr, 64).ptr, "create idle arena cache work");
+    keel_island_destroy(idle);
+    check(keel_chunk_pool_cached_count() > 0, "arena destruction populated the cache");
+    const size_t checked_out = keel_global_chunk_pool_stats().checked_out;
+    check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L0, NULL) == KEEL_OBS_OK &&
+              keel_chunk_pool_cached_count() == 0 &&
+              keel_global_chunk_pool_stats().checked_out == checked_out && *payload == 42,
+          "L0 releases idle chunks and preserves live allocations");
+    keel_island_destroy(live);
+}
+
+typedef struct {
+    keel_island_t* imported;
+    keel_island_t* owner;
+    unsigned cleanup_step;
+} CancelCase;
+
+static uint64_t island_refs(const keel_island_t* island) {
+    return atomic_load_explicit(&island->island_refs, memory_order_seq_cst);
+}
+
+static void unpin_on_cancel(void* arg, keel_cleanup_reason_t reason) {
+    CancelCase* test = arg;
+    check(reason == KEEL_CLEANUP_CANCEL && test->cleanup_step == 0 && island_refs(test->imported) == 2,
+          "unpin cleanup runs before destruction");
+    keel_island_unpin_mut(test->owner, 31);
+    ++test->cleanup_step;
+}
+
+static void destroy_owner(void* arg, keel_cleanup_reason_t reason) {
+    (void)reason;
+    keel_island_destroy(arg);
+}
+
+static void after_owner_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    CancelCase* test = arg;
+    check(reason == KEEL_CLEANUP_CANCEL && test->cleanup_step == 1 && island_refs(test->imported) == 1,
+          "island destruction releases its frozen import between the two cleanups");
+    ++test->cleanup_step;
+}
+
+static void run_cancel_case(void* arg) {
+    CancelCase* test = arg;
+    keel_cleanup_node_t after = {0}, destroy = {0}, unpin = {0};
+    keel_cleanup_node_t* mark = keel_cleanup_top();
+    keel_cleanup_push(&after, KEEL_CLEANUP_KIND_DEFER, after_owner_cleanup, test);
+    test->owner = keel_island_create(KEEL_CHUNK_SIZE);
+    check(test->owner && keel_island_import_frozen(test->owner, test->imported) == keel_island_get_root(test->imported),
+          "retain a frozen island until cancellation");
+    keel_cleanup_push(&destroy, KEEL_CLEANUP_KIND_USING, destroy_owner, test->owner);
+    keel_island_pin_mut(test->owner, 31);
+    keel_cleanup_push(&unpin, KEEL_CLEANUP_KIND_ISLAND_UNPIN, unpin_on_cancel, test);
+
+    uint64_t shield = keel_cancel_shield_enter(1000000000);
+    check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L2, NULL) == KEEL_OBS_OK &&
+              !keel_task_is_canceled() && keel_cleanup_top() == &unpin && test->cleanup_step == 0,
+          "L2 latches cancellation without modifying a pinned graph or bypassing the shield");
+    keel_cancel_shield_leave(shield);
+    check(keel_task_is_canceled() &&
+              keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L2, NULL) == KEEL_OBS_OK && keel_task_is_canceled(),
+          "L2 remains sticky after leaving the shield and on repeat requests");
+    keel_cleanup_unwind_to(mark, KEEL_CLEANUP_CANCEL);
+    check(keel_cleanup_top() == mark && keel_task_is_canceled() && test->cleanup_step == 2,
+          "owner delivers cancellation and restores the cleanup boundary");
+}
+
+static void mark_outer_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    (void)reason;
+    *(bool*)arg = true;
+}
+
+static void test_cancel_and_cleanup(void) {
+    check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L2, NULL) == KEEL_OBS_UNAVAILABLE,
+          "L2 requires a current execution");
+    keel_island_t* island = keel_island_create(KEEL_CHUNK_SIZE);
+    keel_managed_ref_t ref = keel_chunk_mgr_alloc(island->chunk_mgr, 64);
+    check(ref.ptr != NULL, "create a frozen import for cleanup tracking");
+    keel_island_set_root(island, ref.ptr);
+    check(keel_island_freeze(island) == island, "freeze the cleanup fixture");
+    CancelCase test = {island, NULL, 0};
+    keel_local_sched_t* scheduler = keel_local_sched_create(0);
+    check(scheduler && keel_local_sched_spawn(scheduler, run_cancel_case, &test) == KEEL_SPAWN_OK &&
+              keel_local_sched_wait_idle(scheduler, 0) && test.cleanup_step == 2,
+          "run shielded cancellation and cleanup on a real task carrier");
+    keel_local_sched_destroy(scheduler);
+
+    keel_cleanup_node_t* mark = keel_cleanup_top();
+    bool outer_ran = false;
+    keel_cleanup_node_t outer = {0}, destroy = {0};
+    keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_DEFER, mark_outer_cleanup, &outer_ran);
+    keel_island_t* owner = keel_island_create(KEEL_CHUNK_SIZE);
+    check(owner && keel_island_import_frozen(owner, island) == ref.ptr && island_refs(island) == 2,
+          "retain a frozen import for normal unwind");
+    keel_cleanup_push(&destroy, KEEL_CLEANUP_KIND_USING, destroy_owner, owner);
+    keel_cleanup_unwind_to(&outer, KEEL_CLEANUP_NORMAL);
+    check(keel_cleanup_top() == &outer && outer.armed && !outer_ran && island_refs(island) == 1,
+          "destruction releases the import and preserves the active unwind mark");
+    keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+    check(keel_cleanup_top() == mark && outer_ran && island_refs(island) == 1,
+          "unwind through the retained mark without destroying the island twice");
+    keel_island_release_frozen(island);
+}
+
 int main(void) {
+    test_reclaim_levels();
+    test_cancel_and_cleanup();
     test_growth_and_lifetime();
     test_allocation_start();
     test_budget();
