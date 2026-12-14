@@ -4,13 +4,18 @@ package tests.conformance.rt_mem_modal_mt_stress
 
 import std.time.{Deadline}
 import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
-import std.mem.{ByteSize, ArenaMgr, BufferBuilder, FrozenIsland, MutIsland, QuotaArenaMgr, SharedBuffer, __alloc_state, __free_state}
+import std.mem.{ByteSize, ArenaMgr, BufferBuilder, FrozenIsland, IslandManager, MutIsland, QuotaArenaMgr, SharedBuffer, __alloc_state, __free_state}
 import std.mem.frozen_version_slot.{FrozenVersionSlot, FrozenVersionSlotRef, VersionSlotValue}
 import std.task.{TaskMgr, cancel_current, is_cancelled, monotonic_now_ns, worker_index}
 
 const WORKERS: u64 = 4
 const ITERATIONS: i64 = 4000
 const TEARDOWN_RACES: i64 = 128
+
+struct NegativeIslandManager {}
+impl IslandManager for NegativeIslandManager {
+    pub fn island_budget(self) -> i64 { return -1 }
+}
 
 pub struct Snapshot {
     value: i64,
@@ -762,6 +767,11 @@ fn test_owned_islands() -> void {
 
 @test("island creation preserves caller-owned arena aliases")
 fn test_island_manager_aliases() -> void {
+    assert_msg(match MutIsland[i64].try_create_with_mgr(NegativeIslandManager {}, 42) {
+        Err(.BudgetExceeded) => true,
+        Ok(move island) => { island.drop(); false },
+        Err(_) => false,
+    }, "negative island budget must be rejected")
     for limit in [1, 65536] {
         let arena = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](limit)))
         let arena_alias = arena
