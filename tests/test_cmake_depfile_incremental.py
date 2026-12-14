@@ -370,19 +370,18 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         self.assertNotIn("${_keel_bootstrap_source_deps}", exact)
         self.assertNotIn("${_kova_rt_sources}", exact)
         self.assertIn('set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")', exact)
-        self.assertIn('${_keel_stage_source_membership_args}', exact)
         self.assertNotIn("${_keel_stage_source_membership_dep}", cmake)
 
         link_stage1 = cmake.split("function(keel_link_stage1", 1)[1].split(
             "\n    endfunction()", 1)[0]
         self.assertIn("${_keel_stage_source_membership_args}", link_stage1)
 
-        stage1_rewrite = cmake.split("set(_keel_stage1_test_rewrite COMMAND", 1)[1].split(
-            "--staged", 1)[0]
+        stage1_rewrite = exact.split("set(_keel_stage1_test_rewrite COMMAND", 1)[1].split(")", 1)[0]
         self.assertIn("${_keel_harness_source_membership_args}", stage1_rewrite)
-        stage2_rewrite = cmake.split("set(_keel_stage2_rewrite COMMAND", 1)[1].split(
-            "set(_keel_stage1_test_std_override", 1)[0]
-        self.assertIn("${_keel_stage_source_membership_args}", stage2_rewrite)
+        self.assertIn('--staged "${_keel_stage1_test_sources}"', stage1_rewrite)
+        stage2_rewrite = exact.split("set(_keel_stage2_rewrite COMMAND", 1)[1].split(")", 1)[0]
+        self.assertIn("${_keel_harness_source_membership_args}", stage2_rewrite)
+        self.assertIn('--staged "${_keel_scalar_stage2_dir}/sources"', stage2_rewrite)
         for output, sources in (("_keel_stage1_test_exe", "_keel_stage1_test_source_deps"),
                                 ("_keel_scalar_stage2", "_keel_stage2_source_deps")):
             with self.subTest(output=output):
