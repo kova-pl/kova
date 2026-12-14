@@ -1,6 +1,8 @@
 """Check the full-bootstrap gate against the active CI workflows."""
 
+import ast
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -31,6 +33,21 @@ class BootstrapGateTests(unittest.TestCase):
             self.assertEqual(len(gates), 3, workflow)
             for gate in gates:
                 self.assertIn("-L release_bootstrap --no-tests=error", gate["run"])
+
+    def test_memory_shards_cover_each_fixture_once(self):
+        tree = ast.parse((ROOT / "tests/cli/test_compiler_and_lint_memory_budget.py").read_text())
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "CompilerAndLintMemoryBudgetTests")
+        expected = {node.name for node in suite.body if isinstance(node, ast.FunctionDef)
+                    and node.name.startswith("test_")}
+        cmake = (ROOT / "CMakeLists.txt").read_text()
+        section = cmake.split("# Each RSS fixture has its own compiler invocation budget.", 1)[1]
+        section = section.split("set_tests_properties(kova_progressive_lint_phase2_cfg", 1)[0]
+        listed = re.findall(r"\$\{_keel_memory_test_class\}\.(test_\w+)", section)
+        cases, = re.findall(r"foreach\(_keel_memory_case IN ITEMS ([^)]+)\)", section)
+        listed.extend("test_" + name for name in cases.split())
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertEqual(set(listed), expected)
 
     def test_cost_balanced_shard_excludes_release_label(self):
         with tempfile.TemporaryDirectory() as tmp:
