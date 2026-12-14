@@ -620,6 +620,19 @@ test("Tier 2 WebAssembly stdlib", async t => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
       // Only frozen Stage-0 inputs retain legacy fallback and early-return syntax.
       await writeFile(join(fixtures, "pure.kova"), isStage1 ? pureFixture
+        .replace("import std.rand.{Rng}", "import std.rand.{Rng, shuffle}")
+        .replace("import std.time.{Duration, DateTime}", "import std.time.{Duration}\nimport std.time.civil.{OffsetDateTime}")
+        .replace("let items = Vec[i64].new()", "let mut items = Vec[i64].new()")
+        .replaceAll("rng.shuffle_i64(items)", "shuffle[i64](mut rng, mut items)")
+        .replace("(items.get(0) ?? 0)", "items[0]")
+        .replace("DateTime.parse_rfc3339", "OffsetDateTime.parse_rfc3339")
+        .replace('if calendar.format_rfc3339() != "2000-02-29T23:59:59.123Z" { return 12 }', `
+    let formatted = calendar.format_rfc3339() catch { return 12 }
+    let expected = "2000-02-29T23:59:59.123Z"
+    if formatted.len != expected.len() { return 12 }
+    for i in 0..formatted.len {
+        if formatted.bytes[i] != expected[i] { return 12 }
+    }`)
         : pureFixture.replace("items.get(0) ?? 0", "items.get(0) orelse 0")
           .replace("FloatMath, total_cmp_f64", "sin, sqrt, pow, total_cmp_f64")
           .replace("(81.0).sqrt()", "unsafe { sqrt(81.0) }")
