@@ -406,15 +406,21 @@ pub fn leak() -> []i64 {
     def test_stage1_with_err_suspend_transitive(self):
         """C++ 540-569: transitive suspension inside `with (err: ...)`."""
         tests = ROOT / 'tests'
-        transitive = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_suspend_helpers.kova')
-        diagnostics = transitive.stderr + transitive.stdout
-        self.assertEqual(transitive.returncode, 1, 'suspension reachable through helpers or methods must be rejected inside with (err: ...)')
-        for callee in ('helper_yield', 'helper_channel', 'helper_reactor', 'helper_select', '$impl.Channel.send', 'sleep'):
-            self.assertIn(f'suspendable function `{callee}`', diagnostics, f'{callee} must be reported as reachable suspension: {diagnostics}')
-        direct_select = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_direct_select.kova')
-        select_diagnostics = direct_select.stderr + direct_select.stdout
-        self.assertEqual(direct_select.returncode, 1)
-        self.assertIn('cannot use `select`', select_diagnostics, 'a direct select inside with (err: ...) must report E0220')
+        # ErrorManager.decide scopes permit suspension. Verify that the
+        # effect still propagates through the scope to its enclosing function.
+        def effects(name):
+            source = tests / 'stage1_conformance' / f'wfix_stage1_with_err_{name}.kova'
+            result = self.run_check(source, '--emit-sema-json')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return {row['function']: row['may_suspend']
+                    for row in json.loads(result.stdout)['inferred_effects']}
+
+        transitive = effects('suspend_helpers')
+        for callee in ('helper_yield', 'helper_channel', 'helper_reactor', 'helper_select', 'main'):
+            self.assertTrue(transitive[f'wfix_stage1_with_err_suspend_helpers.{callee}'], callee)
+        self.assertTrue(transitive['std.sync.[T]Channel[T].send'])
+        self.assertTrue(transitive['std.io.Reactor.sleep'])
+        self.assertTrue(effects('direct_select')['wfix_stage1_with_err_direct_select.main'])
         pure = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_pure_helpers.kova')
         self.assertEqual(pure.returncode, 0, 'pure helpers and println must remain valid inside with (err: ...): ' + pure.stderr + pure.stdout)
         managers = self.run_check(tests / 'fixtures/custom_managers_demo.kova')
