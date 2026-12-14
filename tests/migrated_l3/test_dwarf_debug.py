@@ -146,7 +146,13 @@ def debug_map_objects(executable, work, env):
     for line in run(["nm", "-ap", executable], work, env).stdout.decode().splitlines():
         fields = line.split(maxsplit=5)
         if len(fields) == 6 and fields[4] == "OSO":
-            objects.append(work / fields[5].rstrip())
+            name = fields[5].rstrip()
+            archive = re.fullmatch(r"(.+\.a)\(([^()]+)\)", name)
+            if archive:
+                path = work / archive[1]
+                assert path.is_file(), f"{executable} references missing archive {path}"
+            else:
+                objects.append(work / name)
     assert objects, f"{executable} lacks Mach-O N_OSO debug map entries"
     for obj in objects:
         assert obj.is_file(), f"{executable} references missing object {obj}"
