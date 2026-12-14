@@ -55,6 +55,14 @@ class PackageConformance(unittest.TestCase):
             self.assertIn(error, result.stderr)
         return result
 
+    def build_and_run(self, name, *link_args):
+        executable = self.root / (name + ".exe" if os.name == "nt" else name)
+        self.kova("build", "main.kova", *link_args, "-o", executable)
+        result = subprocess.run(
+            [executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
+        )
+        return result.stdout.strip()
+
     def test_file_local_import_and_same_package_visibility(self):
         self.source("dep.kova", "@qualified_imports\npackage dep\npub fn parse() -> i64 { return 41 }\n")
         self.source("main.kova", """\
@@ -263,12 +271,7 @@ import a
 import a_b
 fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
 """)
-        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=a_b.o", "-o", "downstream")
-        result = subprocess.run(
-            [self.root / ("downstream.exe" if os.name == "nt" else "downstream")],
-            cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
-        )
-        self.assertEqual(result.stdout.strip(), "33")
+        self.assertEqual(self.build_and_run("downstream", "--link-lib=a.o", "--link-lib=a_b.o"), "33")
 
     def test_trait_methods_and_coherence_survive_metadata(self):
         dep = self.package_artifact("dep", """\
@@ -293,10 +296,7 @@ fn main() {
     print_i64(value.measure() + value.offset())
 }
 """)
-        self.kova("build", "main.kova", "--link-lib=dep.o", "-o", "consumer")
-        executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
-        result = subprocess.run([executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True)
-        self.assertEqual(result.stdout.strip(), "42")
+        self.assertEqual(self.build_and_run("consumer", "--link-lib=dep.o"), "42")
         self.source("main.kova", prelude + "impl dep.Measure for dep.Value {}\n")
         self.kova("check", "main.kova", error="trait or nominal receiver must be defined in the current package")
 
@@ -425,12 +425,7 @@ pub fn checked(value: i64) -> T { return a.checked(value) }
 pub fn forward(value: b.T) -> b.T { return value }
 fn main() { print_i64(forward(b.checked(42)).value) }
 """)
-        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=b.o", "-o", "consumer")
-        result = subprocess.run(
-            [self.root / ("consumer.exe" if os.name == "nt" else "consumer")],
-            cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
-        )
-        self.assertEqual(result.stdout.strip(), "42")
+        self.assertEqual(self.build_and_run("consumer", "--link-lib=a.o", "--link-lib=b.o"), "42")
         for body, diagnostic in (
             ("fn main() { let x = b.T { value: 1 } }", "private field"),
             ("fn bad(x: b.T) { match x { b.T { secret, .. } => {} } }", "struct pattern field"),
