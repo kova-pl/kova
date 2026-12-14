@@ -64,7 +64,8 @@ def source_package(source):
 
 def public_sources(directory, internal):
     for path in sorted(directory.iterdir()):
-        if path == internal:
+        # Recipe snippets are standalone package main examples, not std modules.
+        if path in (internal, internal.parent / "recipes"):
             continue
         if path.is_dir():
             yield from public_sources(path, internal)
@@ -86,7 +87,12 @@ def discover_packages(source_root):
         package = source_package(source)
         if package is None or package == "std.internal" or package.startswith("std.internal."):
             raise ValueError(f"{path.relative_to(source_root)} has no recognized public package declaration")
-        exports = EXPORT.findall(source)
+        exports = []
+        for declaration in EXPORT.finditer(source):
+            attributes = re.search(r"(?m)(?:^@[^\n]*\n)+\Z", source[:declaration.start()])
+            if attributes and re.search(r"(?m)^@internal(?:\s|\(|$)", attributes.group()):
+                continue
+            exports.append(declaration.group(1))
         packages.setdefault(package, set()).update(exports)
         implementations.add(relative)
 

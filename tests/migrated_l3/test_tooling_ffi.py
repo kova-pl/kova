@@ -786,7 +786,7 @@ fn write(p: *const i64) { unsafe { *p = 1; } }
 pub struct Outer {
     inner: Inner
     lanes: [2][3]u64
-    title: String
+    title: *const u8
     ptr: *mut void
 }
 @repr(.c, align: 16)
@@ -803,7 +803,7 @@ pub fn keel_only() -> void {}
         self.check("build", "--emit-c-header", header, source)
         declarations = header.read_text(encoding="utf-8")
         for fragment in ("#pragma once", "_Alignas(16) double value", "bool enabled",
-                         "uint64_t lanes[2][3]", "const char *title", "void *ptr",
+                         "uint64_t lanes[2][3]", "const uint8_t *title", "void *ptr",
                          "int64_t read_item(int64_t value, float weight, const char *name);",
                          "void reset(Outer *ptr);"):
             self.assertIn(fragment, declarations)

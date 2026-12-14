@@ -79,7 +79,7 @@ fn main() {
 
     def test_callee_returns_cannot_escape_scratch_lifetime(self):
         cases = [
-            ("Vec[i64]", "let x = Vec[i64].new(); x.push(42); return x"),
+            ("Vec[i64]", "let mut x = Vec[i64].new(); x.push(42); return x"),
             ("String", 'return "dynamic arena-backed string: " + "abcdefghijklmnopqrstuvwxyz"'),
             ("HashMap[i64, i64]", "let x = HashMap[i64, i64].new(); let _ = x.insert(1, 42); return x"),
             ("HashSet[i64]", "let x = HashSet[i64].create(); let _ = x.insert(42); return x"),
@@ -101,7 +101,7 @@ fn leak() -> {ty} {{
 
     def test_collection_storage_in_scratch(self):
         for module, ty in [
-            ("collections", "EntityStore[i64]"),
+            ("collections.entity_store", "EntityStore[i64]"),
             ("collections.inline_vec", "SmallVec[i64, 4]"),
             ("collections.ring_buf", "RingBuf[i64]"),
             ("collections.btree", "BTreeMap[i64, i64]"),
@@ -188,7 +188,7 @@ fn leak() -> Vec[i64] {
 }
 """))
         source = self.source("""
-fn child() -> Vec[i64] { let v = Vec[i64].new(); v.push(42); return v }
+fn child() -> Vec[i64] { let mut v = Vec[i64].new(); v.push(42); return v }
 fn copy_into_caller(outer: ArenaMgr) -> Vec[i64] {
     return with (mem: outer) {
         let inner = ArenaMgr.create(ByteSize.b(65536))
@@ -308,7 +308,7 @@ fn main() -> i64 {
     def test_local_consumption_and_nominal_pod(self):
         source = self.source("""
 struct VecPod { handle: i64 }
-fn child() -> Vec[i64] { let x = Vec[i64].new(); x.push(42); return x }
+fn child() -> Vec[i64] { let mut x = Vec[i64].new(); x.push(42); return x }
 fn pod() -> VecPod { return VecPod { handle: 42 } }
 fn summary(values: Vec[i64]) -> VecPod { return VecPod { handle: values.len() } }
 fn main() -> i64 {
