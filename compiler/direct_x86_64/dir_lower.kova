@@ -1894,14 +1894,12 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
     let debug_files = dx_debug_files_new(primary_src)
     defer dx_debug_files_destroy(debug_files)
 
-    let debug_fns = Vec[DxDebugFn].new()
+    let mut debug_fns = Vec[DxDebugFn].new()
     defer {
-        let mut dfi: i64 = 0
-        while dfi < debug_fns.len() {
-            let DxDebugFn { lines: dlines, locals: dlocals, .. } = debug_fns.index_get(dfi)
-            dlines.drop()
-            dlocals.drop()
-            dfi += 1
+        while let Some(move record) = debug_fns.pop() {
+            let DxDebugFn { lines: move lines, locals: move locals, .. } = move record
+            lines.drop()
+            locals.drop()
         }
         debug_fns.drop()
     }
@@ -1966,60 +1964,82 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         }
         if fi == main_idx { main_file_idx = fn_fidx }
 
-        let stack_bytes = Vec[i64].new()
-        defer stack_bytes.drop()
-        stack_bytes.push(0)
-        let locals_map = HashMap[String, DxLocalInfo].new()
-        defer locals_map.drop()
-        let locals_list = Vec[DxLocalInfo].new()
-        let loops = Vec[DxLoopCtx].new()
-        defer loops.drop()
-        let line_rows = Vec[DxDebugLineRow].new()
         let cache = dx_cache_new()
         defer dx_cache_destroy(cache)
-
-        let mut transferred_debug = false
-        defer {
-            if !transferred_debug {
-                locals_list.drop()
-                line_rows.drop()
-            }
-        }
-
         let sub_imm_off = dx_emit_prologue(enc, abi)
         let epilogue_lbl = x64_new_label(enc)
-        let mut frame = DxFrame {
+        let frame = DxFrame {
             abi: abi,
-            stack_bytes: stack_bytes,
+            stack_bytes: Vec[i64].new(),
             sub_rsp_imm_offset: sub_imm_off,
             epilogue_label: epilogue_lbl,
             ret_type_id: f.signature.result,
             ret_sret_slot: 0,
             ret_val_slot: 0,
-            locals_map: locals_map,
-            locals_list: locals_list,
-            loops: loops,
+            locals_map: HashMap[String, DxLocalInfo].new(),
+            locals_list: Vec[DxLocalInfo].new(),
+            loops: Vec[DxLoopCtx].new(),
             extern_set: extern_set,
             externs: externs,
+        }
+
+        let mut ctx = DxLowerCtx {
+            module: module,
+            enc: enc,
+            cache: cache,
+            frame: move frame,
+            rodata: rodata,
+            fn_by_name: fn_by_name,
+            vtables_by_pair: vtables_by_pair,
+            debug_files: debug_files,
+            fn_file_idx: fn_fidx,
+            line_rows: Vec[DxDebugLineRow].new(),
+            void_type_id: void_id,
+            i64_type_id: i64_id,
+            bool_type_id: bool_id,
+            str_type_id: str_id,
+        }
+        ctx.frame.stack_bytes.push(0)
+        // The context owns the per-function buffers until fixups succeed.
+        let mut debug_size: i64 = -1
+        let mut restored_at: i64 = -1
+        defer {
+            let DxLowerCtx { frame: move finished, line_rows: move lines, .. } = move ctx
+            let DxFrame { stack_bytes: move stack, locals_map: move names,
+                          locals_list: move locals, loops: move loops, .. } = move finished
+            stack.drop()
+            names.drop()
+            loops.drop()
+            if debug_size < 0 {
+                lines.drop()
+                locals.drop()
+            } else {
+                debug_fns.push(DxDebugFn {
+                    source_name: f.signature.name, linkage_name: sym, file_idx: fn_fidx,
+                    decl_line: if f.location.line > 0 { f.location.line } else { 1 },
+                    text_offset: fn_start, text_size: debug_size, ret_type_id: f.signature.result,
+                    frame_restored_at: restored_at, lines: move lines, locals: move locals,
+                })
+            }
         }
 
         let ret_lay = try dx_type_layout(module, f.signature.result)
         let ret_abi = try dx_abi_classify_ret(abi, module, f.signature.result)
         if ret_abi.pass_mode == DX_PASS_SRET {
-            frame.ret_sret_slot = dx_alloc_slot(frame, 8, 8)
+            ctx.frame.ret_sret_slot = dx_alloc_slot(ctx.frame, 8, 8)
         }
         if ret_lay.size > 0 {
-            frame.ret_val_slot = dx_alloc_slot(frame, ret_lay.size, dx_max(8, ret_lay.align))
+            ctx.frame.ret_val_slot = dx_alloc_slot(ctx.frame, ret_lay.size, dx_max(8, ret_lay.align))
         }
 
         // Spill incoming ABI registers BEFORE zeroing `ret_val_slot` (rep stosb clobbers RCX/RDI!).
-        let incoming_stack_bytes = try dx_spill_parameters(module, enc, frame, f)
+        let incoming_stack_bytes = try dx_spill_parameters(module, enc, ctx.frame, f)
         if ret_lay.size > 0 {
-            dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
+            dx_zero_mem_cached(enc, cache, RBP, ctx.frame.ret_val_slot, ret_lay.size)
         }
 
         if f.location.line > 0 {
-            line_rows.push(DxDebugLineRow {
+            ctx.line_rows.push(DxDebugLineRow {
                 pc: x64_pos(enc),
                 file_idx: fn_fidx,
                 line: f.location.line,
@@ -2027,32 +2047,16 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             })
         }
 
-        let ctx = DxLowerCtx {
-            module: module,
-            enc: enc,
-            cache: cache,
-            frame: frame,
-            rodata: rodata,
-            fn_by_name: fn_by_name,
-            vtables_by_pair: vtables_by_pair,
-            debug_files: debug_files,
-            fn_file_idx: fn_fidx,
-            line_rows: line_rows,
-            void_type_id: void_id,
-            i64_type_id: i64_id,
-            bool_type_id: bool_id,
-            str_type_id: str_id,
-        }
         let body_res = try dx_lower_block(ctx, f.body, f.signature.result)
-        if body_res.size > 0 && frame.ret_val_slot != 0 {
-            dx_copy_mem_cached(enc, cache, RBP, frame.ret_val_slot, RBP, body_res.rbp_off, body_res.size)
+        if body_res.size > 0 && ctx.frame.ret_val_slot != 0 {
+            dx_copy_mem_cached(enc, cache, RBP, ctx.frame.ret_val_slot, RBP, body_res.rbp_off, body_res.size)
         }
-        let restored_at = try dx_emit_epilogue(module, enc, cache, frame, f)
-        let _aligned_frame = dx_patch_frame_size(enc, frame)
+        restored_at = try dx_emit_epilogue(module, enc, cache, ctx.frame, f)
+        let _aligned_frame = dx_patch_frame_size(enc, ctx.frame)
         total_cache_hits += dx_cache_hits(cache)
         let fn_size = x64_pos(enc) - fn_start
         let entry_start = if hotpatch { x64_pos(enc) } else { fn_start }
-        if hotpatch { dx_emit_hotpatch_entry(enc, frame, original, incoming_stack_bytes, f, fn_fidx, debug_fns) }
+        if hotpatch { dx_emit_hotpatch_entry(enc, ctx.frame, original, incoming_stack_bytes, f, fn_fidx, debug_fns) }
         try x64_resolve_fixups(enc)
         let entry_size = if hotpatch { x64_pos(enc) - entry_start } else { fn_size }
         definitions.push(ElfSymbol { name: sym, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
@@ -2065,19 +2069,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         }
         unwind_fns.push(CoffUnwindFn { begin_offset: fn_start, end_offset: fn_start + fn_size })
 
-        transferred_debug = true
-        debug_fns.push(DxDebugFn {
-            source_name: f.signature.name,
-            linkage_name: sym,
-            file_idx: fn_fidx,
-            decl_line: if f.location.line > 0 { f.location.line } else { 1 },
-            text_offset: fn_start,
-            text_size: fn_size,
-            ret_type_id: f.signature.result,
-            frame_restored_at: restored_at,
-            lines: line_rows,
-            locals: locals_list,
-        })
+        debug_size = fn_size
         defined_count += 1
         fi += 1
     }
