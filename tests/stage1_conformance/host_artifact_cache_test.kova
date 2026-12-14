@@ -5,12 +5,43 @@ package kova_stage1
 import kova_s1
 import build_cas
 import host_artifact_cache
+import llvm_ir_lower.{LilLinkAction}
 import std.bytes.{Bytes}
 import std.mem.{ByteSize, ArenaMgr}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf}
-import std.text.{contains}
+import std.text.{contains, to_lower}
 import std.process.{Cmd}
+
+fn hac_test_coff_seed(stack: String) -> Result[String, String] {
+    let args = Vec[String].new()
+    let objects = Vec[String].new()
+    let flags = Vec[String].new()
+    defer args.drop()
+    defer objects.drop()
+    defer flags.drop()
+    args.push("/subsystem:console")
+    args.push(stack)
+    for arg in ["/OPT:REF", "/Brepro", "/OPT:ICF", "/LIBPATH:C:/Windows SDK", "C:/rt/runtime.lib", "kernel32.lib"] {
+        args.push(arg)
+    }
+    let action = LilLinkAction {
+        target: "x86_64-pc-windows-msvc", opt_level: 2, output: "test.exe",
+        global_cache_dir: "", objects: objects, args: args, discard_object_paths: false,
+    }
+    return hac_link_seed(None, action, "windows", "compiler", objects, flags, true)
+}
+
+fn hac_test_coff_link() -> Result[void, String] {
+    let normal = try hac_test_coff_seed("/STACK:8388608")
+    let large = try hac_test_coff_seed("/STACK:33554432")
+    assert_msg(normal != large, "COFF stack reserve must affect the link key")
+    for arg in ["/STACK:", "/STACK:bad", "/DEF:exports.def", "/NATVIS:view.natvis",
+                "/OUT:other.exe", "/IMPLIB:other.lib", "/UNKNOWN:input.obj"] {
+        assert_msg(!hac_windows_link_arg(to_lower(arg)), arg)
+    }
+    return Ok(void)
+}
 
 fn hac_test_symlink(target: String, path: String) -> Result[void, String] {
     let command = Cmd.new("ln") catch { return Err("start symlink fixture") }
@@ -317,6 +348,7 @@ fn main() -> i64 {
         let scratch = hps_canonical(hcd_scratch_dir("keel-hac-test-"))
         assert_msg(scratch != "", "create private scratch")
         defer hpb_remove_scratch(scratch)
+        hac_test_coff_link() catch error { assert_msg(false, error) }
         hac_test_virtual_paths(scratch) catch error { assert_msg(false, error) }
         hac_test_unc_cache_root()
         hac_test_index(scratch) catch error { assert_msg(false, error) }
