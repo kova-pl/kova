@@ -11,35 +11,40 @@ import stage1.opt.elf64_direct_writer.{
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 
-fn functions_fixture(first_name: String, second_name: String) -> Vec[DwarfFunction] {
-    let mut lines = Vec[DwarfLine].new()
-    let mut locals = Vec[DwarfLocal].new()
-    let mut other_lines = Vec[DwarfLine].new()
-    let other_locals = Vec[DwarfLocal].new()
+fn functions_fixture(first_name: String, second_name: String, lines: Vec[DwarfLine],
+    locals: Vec[DwarfLocal], other_lines: Vec[DwarfLine], other_locals: Vec[DwarfLocal]) -> Vec[DwarfFunction] {
     lines.push(DwarfLine { pc: 4, line: 130 })
     lines.push(DwarfLine { pc: 12, line: 27 })
     locals.push(DwarfLocal { name: "local_sum", rbp_offset: -8 })
     locals.push(DwarfLocal { name: "other_slot", rbp_offset: -129 })
     other_lines.push(DwarfLine { pc: 32, line: 83 })
-    let mut functions = Vec[DwarfFunction].new()
-    functions.push(DwarfFunction { name: first_name, offset: 0, size: 23, lines: move lines, locals: move locals,
+    let functions = Vec[DwarfFunction].new()
+    functions.push(DwarfFunction { name: first_name, offset: 0, size: 23, lines: lines, locals: locals,
         frame_restored_at: Some(22) })
-    functions.push(DwarfFunction { name: second_name, offset: 32, size: 9, lines: move other_lines,
-        locals: move other_locals, frame_restored_at: Some(40) })
+    functions.push(DwarfFunction { name: second_name, offset: 32, size: 9, lines: other_lines,
+        locals: other_locals, frame_restored_at: Some(40) })
     return functions
 }
 
 fn object_fixture(first_name: String, second_name: String, source: String) -> Result[Bytes, DwarfError] {
-    let functions = functions_fixture(first_name, second_name)
+    let lines = Vec[DwarfLine].new()
+    defer lines.drop()
+    let other_lines = Vec[DwarfLine].new()
+    defer other_lines.drop()
+    let locals = Vec[DwarfLocal].new()
+    defer locals.drop()
+    let other_locals = Vec[DwarfLocal].new()
+    defer other_locals.drop()
+    let functions = functions_fixture(first_name, second_name, lines, locals, other_lines, other_locals)
     defer functions.drop()
-    let mut defs = Vec[ElfSymbol].new()
+    let defs = Vec[ElfSymbol].new()
     defer defs.drop()
     defs.push(ElfSymbol { name: first_name, section: ".text", offset: 0, size: 23, kind: ELF_FUNC })
     defs.push(ElfSymbol { name: second_name, section: ".text", offset: 32, size: 9, kind: ELF_FUNC })
-    let mut externals = Vec[String].new()
+    let externals = Vec[String].new()
     defer externals.drop()
     externals.push("probe")
-    let mut calls = Vec[ElfRelocation].new()
+    let calls = Vec[ElfRelocation].new()
     defer calls.drop()
     calls.push(ElfRelocation { offset: 13, target: "probe", kind: R_X86_64_PLT32, addend: -4 })
     let text = binary_buffer(41) catch error { return Err(DwarfError.Object(error)) }
@@ -120,7 +125,15 @@ fn dwarf_object() {
 
 @test("DWARF source lookup uses the preceding line row within a function range")
 fn dwarf_symbolize() {
-    let functions = functions_fixture("traced", "identity")
+    let lines = Vec[DwarfLine].new()
+    defer lines.drop()
+    let locals = Vec[DwarfLocal].new()
+    defer locals.drop()
+    let other_lines = Vec[DwarfLine].new()
+    defer other_lines.drop()
+    let other_locals = Vec[DwarfLocal].new()
+    defer other_locals.drop()
+    let functions = functions_fixture("traced", "identity", lines, locals, other_lines, other_locals)
     defer functions.drop()
 
     let Some(first) = symbolize_dwarf_pc("src", "math.kova", functions, 11) else { assert(false); return }
@@ -149,24 +162,25 @@ fn reject(functions: Vec[DwarfFunction], text_size: i64, expected: DwarfError) {
 
 @test("DWARF rejects overlapping function ranges and line rows outside their function")
 fn bad_dwarf_ranges() {
-    let mut functions = Vec[DwarfFunction].new()
+    let lines = Vec[DwarfLine].new()
+    defer lines.drop()
+    let locals = Vec[DwarfLocal].new()
+    defer locals.drop()
+    let functions = Vec[DwarfFunction].new()
     defer functions.drop()
-    functions.push(DwarfFunction { name: "a", offset: 0, size: 16, lines: Vec[DwarfLine].new(),
-        locals: Vec[DwarfLocal].new(),
+    functions.push(DwarfFunction { name: "a", offset: 0, size: 16, lines: lines, locals: locals,
         frame_restored_at: None })
-    functions.push(DwarfFunction { name: "b", offset: 15, size: 16, lines: Vec[DwarfLine].new(),
-        locals: Vec[DwarfLocal].new(),
+    functions.push(DwarfFunction { name: "b", offset: 15, size: 16, lines: lines, locals: locals,
         frame_restored_at: None })
     reject(functions, 32, DwarfError.InvalidFunction)
     functions.clear()
-    functions.push(DwarfFunction { name: "a", offset: 0, size: 16, lines: Vec[DwarfLine].new(),
-        locals: Vec[DwarfLocal].new(),
+    functions.push(DwarfFunction { name: "a", offset: 0, size: 16, lines: lines, locals: locals,
         frame_restored_at: None })
     reject(functions, 15, DwarfError.InvalidFunction)
-    functions.as_mut_slice()[0].lines.push(DwarfLine { pc: 16, line: 20 })
+    lines.push(DwarfLine { pc: 16, line: 20 })
     reject(functions, 16, DwarfError.InvalidLine)
-    functions.as_mut_slice()[0].lines.clear()
-    functions.as_mut_slice()[0].lines.push(DwarfLine { pc: 10, line: 20 })
-    functions.as_mut_slice()[0].lines.push(DwarfLine { pc: 9, line: 21 })
+    lines.clear()
+    lines.push(DwarfLine { pc: 10, line: 20 })
+    lines.push(DwarfLine { pc: 9, line: 21 })
     reject(functions, 16, DwarfError.InvalidLine)
 }
