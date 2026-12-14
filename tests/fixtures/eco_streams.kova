@@ -1,3 +1,4 @@
+import std.bytes.bytesize.{ByteSize}
 import std.time.{Deadline}
 import std.bytes.{Bytes, BytesErr}
 import std.mem.{QuotaArenaMgr}
@@ -38,7 +39,7 @@ pub fn test_tcp(host: String) -> Result[void, NetErr] {
     defer outgoing.drop()
     assert_eq(try client.send_bytes(mut outgoing), outgoing.len())
     let tiny = QuotaArenaMgr.new(256)
-    let failed = match server.recv_bytes_in(4096, tiny) {
+    let failed = match server.recv_bytes_in(ByteSize.b(4096), tiny) {
         Err(NetErr.OutOfMemory) => true,
         _ => false,
     }
@@ -46,7 +47,7 @@ pub fn test_tcp(host: String) -> Result[void, NetErr] {
     require(failed, "TCP must reject the allocation")
     let mut incoming = Bytes.new()
     while incoming.len() < outgoing.len() {
-        let chunk = try server.recv_bytes(outgoing.len())
+        let chunk = try server.recv_bytes(ByteSize.b(builtin.bitcast[u64](outgoing.len())))
         defer chunk.drop()
         require(!chunk.is_empty(), "TCP unexpectedly reached EOF")
         incoming.append_bytes(chunk.as_slice()) catch { return Err(NetErr.IoFailed) }
@@ -68,7 +69,7 @@ fn accept_tls(listener: TcpListener, config: TlsServerConfig) -> Result[void, Tl
         return Err(err)
     }
     defer close_tls(stream)
-    let data = try stream.recv_bytes(8)
+    let data = try stream.recv_bytes(ByteSize.b(8))
     defer data.drop()
     let expected = payload() catch { return Err(TlsErr.IoFailed) }
     defer expected.drop()
@@ -87,13 +88,19 @@ fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr]
     defer data.drop()
     assert_eq(try stream.send_bytes(mut data), data.len())
     let tiny = QuotaArenaMgr.new(256)
-    let failed = match stream.recv_bytes_in(4096, tiny) {
+    let empty = try stream.recv_bytes(ByteSize.b(0))
+    require(empty.is_empty(), "TLS zero-length receive")
+    require(match stream.recv_bytes(ByteSize.b(16777217)) {
+        Err(TlsErr.IoFailed) => true,
+        _ => false,
+    }, "TLS rejects oversized buffers")
+    let failed = match stream.recv_bytes_in(ByteSize.b(4096), tiny) {
         Err(TlsErr.OutOfMemory) => true,
         _ => false,
     }
     unsafe { tiny.destroy() }
     require(failed, "TLS must reject the allocation")
-    let echo = try stream.recv_bytes(2)
+    let echo = try stream.recv_bytes(ByteSize.b(2))
     require((echo.to_str() catch { "" }) == "ok", "TLS retry must retain pending bytes")
     println("TLS OOM retry preserved pending bytes")
     return Ok(void)

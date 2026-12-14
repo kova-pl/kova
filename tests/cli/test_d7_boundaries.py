@@ -41,8 +41,9 @@ class D7Boundaries(unittest.TestCase):
         self.reject("import std.fs.{FsError}\nfn main() { let old = FsError.Other }", "E0201")
 
     def test_bounded_read_requires_observing_the_result(self):
-        self.reject("import std.net.{TcpStream}\n"
-                    "fn read(stream: TcpStream) -> String { return stream.recv_bounded(1) }\n"
+        self.reject("import std.bytes.bytesize.{ByteSize}\n"
+                    "import std.net.{TcpStream}\n"
+                    "fn read(stream: TcpStream) -> String { return stream.recv_bounded(ByteSize.b(1)) }\n"
                     "fn main() {}", "E0202")
 
     def test_frame_requires_validation_even_for_internal_importers(self):
