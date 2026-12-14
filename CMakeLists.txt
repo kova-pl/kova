@@ -2682,6 +2682,7 @@ if(KEEL_WASM_AR AND KEEL_WASM_CLANG AND _kova_std_targets)
         PATTERN ".*.lock" EXCLUDE)
 endif()
 install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
+install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
@@ -3567,7 +3568,7 @@ Path(sys.argv[2]).write_text(
 endif()
 
 add_test(NAME kova_native_extensions
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" extensions
         "${_keel_public_exe}" native)
 set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 600)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
@@ -3577,7 +3578,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
 endif()
 if(KEEL_HAS_RUNTIME_wasm32)
     add_test(NAME kova_native_extensions_wasm
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" extensions
             "${_keel_public_exe}" wasm)
     set_tests_properties(kova_native_extensions_wasm PROPERTIES TIMEOUT 300)
 endif()
@@ -3904,8 +3905,9 @@ add_test(NAME kova_native_runtime_search
             "${_keel_public_exe}")
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    keel_add_migrated_l3_test(relocated_crypto
-        "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/std"
+    add_test(NAME kova_relocated_crypto_tests
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" crypto
+        "${_keel_public_exe}"
         "${_keel_std_crypto_ed25519}"
         "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>"
         "$<TARGET_FILE:kova_rt_core>")
