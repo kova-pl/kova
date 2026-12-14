@@ -637,6 +637,29 @@ fn main() -> i64 {
         self.assertIn("(note: UserLayout.borrowed)", message)
         self.assertNotIn("\n", message)
 
+    def test_lsp_denied_lint_and_recovery(self):
+        document = {"uri": (self.root / "denied.kova").as_uri()}
+        source = "@deny(unused_variables)\npub fn main() -> i64 { let unused = 1; return 0 }\n"
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                **document, "version": 1, "languageId": "kova", "text": source,
+            }})
+            + lsp_frame("textDocument/didChange", params={
+                "textDocument": {**document, "version": 2},
+                "contentChanges": [{"text": source.replace("return 0", "return unused")}],
+            })
+            + lsp_frame("shutdown", request_id=2)
+            + lsp_frame("exit")
+        )
+        _, opened, changed, _ = lsp_responses(self.check("lsp", input=session))
+        self.assertEqual(opened["method"], "textDocument/publishDiagnostics")
+        diagnostic, = opened["params"]["diagnostics"]
+        self.assertEqual((diagnostic["code"], diagnostic["severity"]), ("E0809", 1))
+        self.assertIn("unused", diagnostic["message"])
+        self.assertEqual(changed["params"]["diagnostics"], [])
+
     def test_lsp_overlay(self):
         path = self.root / "unsaved file.kova"
         document = {"uri": path.as_uri()}
