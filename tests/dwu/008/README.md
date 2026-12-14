@@ -21,7 +21,7 @@ This directory validates the Kova standard-library HPACK package in
   preserving the live dynamic table after staged evictions.
 
 `HpackDecoder.create` defaults to a 64 KiB decoded header-list limit per block.
-`HpackDecoder.create_with_header_list_limit` takes a custom limit in bytes.
+`HpackDecoder.create_with_header_list_limit` takes `ByteSize` values for the dynamic table and decoded header list.
 Decoded fields own their name and value `Bytes`. Use `Bytes.to_str()` when a
 caller needs UTF-8 text, and `destroy_decoded_headers` to release the list.
 `HeaderField.new` accepts text and `HeaderField.from_bytes` borrows byte buffers
@@ -37,7 +37,7 @@ tests/dwu/008/run.sh
 ```
 
 The runner builds both test binaries in a fresh temporary directory, executes
-them, and removes that directory on exit. It looks for `build/kova`, then an
+them, and runs the package-local encoder rollback test before cleanup. It looks for `build/kova`, then an
 executable `build/*/kova` in the repository, then `kova` on `PATH`. Set `KOVA`
 to override compiler discovery with a command name or a compiler path. Relative
 compiler paths are resolved from the repository root.
