@@ -362,6 +362,17 @@ class RunnerTests(Fixture):
         self.assertTrue(discover.needs_whitebox(self.root, self.root / "tests/dev_cache/test_runner.kova"))
         self.assertFalse(discover.needs_whitebox(self.root, self.root / "tests/conformance/alpha.kova"))
 
+    def test_compiler_opt_whitebox_requires_compiler_import(self):
+        for source, expected in (
+            ("import stage1.opt.target_layout.{TargetLayout}", True),
+            ("import stage1.direct_x86_64.x86_64_enc.{Encoder}", True),
+            ('import "../../compiler/opt/target_layout.kova"', True),
+            ("// import stage1.opt.target_layout.{TargetLayout}\nimport std.collections.{Vec}", False),
+        ):
+            with self.subTest(source=source):
+                suite = self.write("tests/compiler_opt/test_layout.kova", source)
+                self.assertEqual(discover.needs_whitebox(self.root, suite), expected)
+
     def test_dev_cache_suite_runs_with_sibling_modules(self):
         self.write("compiler/dev_cache/helper.kova", "package dev_cache\n")
         compiler = self.write("build/kova", f"""#!{sys.executable}
