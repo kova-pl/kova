@@ -59,7 +59,7 @@ fn order_error(status: i64, message: String) -> HttpResponse {
 }
 
 impl OrderService {
-    fn create_order(self, request: HttpRequest, id: i64, now: i64) -> HttpResponse {
+    fn create_order(self, mut request: HttpRequest, id: i64, now: i64) -> HttpResponse {
         if !self.limiter.allow(now) { return order_error(429, "rate limit exceeded") }
         let body = request.body_text() catch { return HttpResponse.bad_request("body must be valid UTF-8") }
         // The loopback client supports query parameters and a content type.
@@ -82,11 +82,12 @@ impl OrderService {
         return HttpResponse.json_with_status(201, body)
     }
 
-    fn route(self, request: HttpRequest, orders: Counter, now: i64) -> HttpResponse {
-        if request.method == "POST" && request.path == "/orders" {
-            return self.create_order(request, orders.value() + 1, now)
+    fn route(self, mut request: HttpRequest, orders: Counter, now: i64) -> HttpResponse {
+        let method = request.method_kind()
+        if method == Some(HttpMethod.Post) && request.path == "/orders" {
+            return self.create_order(mut request, orders.value() + 1, now)
         }
-        if request.method == "GET" {
+        if method == Some(HttpMethod.Get) {
             if request.path == "/health" { return HttpResponse.json("{\"status\":\"ok\"}") }
             if request.path == "/metrics" {
                 let mut response = HttpResponse.text(200, orders.render_openmetrics())
@@ -128,12 +129,12 @@ fn serve_orders(ready: Channel) -> Result[void, HttpErr] {
         defer request_mem.destroy()
         let mut created = false
         with (mem: request_mem) {
-            let conn = try server.accept_request()
+            let mut conn = try server.accept_request()
             defer conn.request.body.drop()
             let span = Span.start(span_name, "order-demo", fmt_i64(served + 1))
-            let response = svc.route(conn.request, orders, monotonic_now_ns())
+            let mut response = svc.route(mut conn.request, orders, monotonic_now_ns())
             defer response.body.drop()
-            try conn.respond(response)
+            try conn.respond(mut response)
             demo_check("request span", span.finish() >= 0)
             created = response.status == 201
         }
