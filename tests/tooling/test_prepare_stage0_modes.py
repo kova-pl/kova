@@ -38,6 +38,11 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 for path in (native / directory).rglob("*"):
                     if path.is_file():
                         self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
+            for name in ("build_fetch", "driver_doc_runner", "host_macho_hotpatch", "host_project_native_ownership"):
+                path = Path("compiler") / (name + ".kova")
+                self.assertIn(".timeout(Duration.from_ms(", (native / path).read_text())
+                self.assertIn(".timeout_ms(", (seed / path).read_text())
+                self.assertNotIn("import std.time.{Duration}", (seed / path).read_text())
             self.assertIn("defer lines.destroy()", (seed / "compiler/driver_doc_render.kova").read_text())
             self.assertIn("defer lines.drop()", (native / "compiler/driver_doc_render.kova").read_text())
 

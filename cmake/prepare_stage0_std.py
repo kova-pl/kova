@@ -60,6 +60,10 @@ def stage_std_source(source, destination):
 
 def seed_compiler_source(name, text):
     text = lower_drop_calls(text).replace("Bytes.try_with_capacity(", "Bytes.owned_with_capacity(")
+    # The portable seed's pinned Cmd still takes literal milliseconds.
+    text, lowered = re.subn(r"\.timeout\(Duration\.from_ms\(([0-9_]+)\)\)", r".timeout_ms(\1)", text)
+    if lowered and text.count("Duration") == 1:
+        text = text.replace("import std.time.{Duration}\n", "")
     # The handle-based constructors are fallible. Keep each caller's error type.
     if "Bytes.new()" in text:
         constructor = {
