@@ -72,7 +72,9 @@ def read(path: Path) -> str:
 
 class FrontendCase(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="keel-frontend-l3-")
+        temporary = tempfile.TemporaryDirectory(
+            prefix="keel-frontend-l3-", ignore_cleanup_errors=(os.name == "nt")
+        )
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.env = {

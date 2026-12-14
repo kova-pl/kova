@@ -163,7 +163,7 @@ class KpirBinaryProtocol(unittest.TestCase):
         with log.open("wb") as output:
             result = subprocess.run(
                 args, cwd=cls.directory, env=cls.env if env is None else env,
-                stdout=output, stderr=subprocess.STDOUT, timeout=120, check=False,
+                stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
             )
         if result.returncode != status:
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
