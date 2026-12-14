@@ -131,7 +131,7 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     assert any(r.get("callee") == "async_rpc_fetch" for r in records), records
 
     # Expanded records must preserve the multi-target hint exactly once.
-    clean = kova.source("clean_hint.kova", "fn clean() {}")
+    clean = kova.source("clean_hint.kova", "pub fn clean() {}")
     expanded, _ = ndjson(kova.run(
         "check", "--format=agent", "--diagnostic-page=1",
         borrowed, clean, status=1,
@@ -172,7 +172,7 @@ def read_pages(kova, originals, *sources):
 
 def test_capping_and_pages(kova):
     source = kova.source(
-        "cascade.kova", "".join(f"fn f{i}() -> i64 {{ return missing_{i} }}\n" for i in range(40)),
+        "cascade.kova", "".join(f"pub fn f{i}() -> i64 {{ return missing_{i} }}\n" for i in range(40)),
     )
     legacy = kova.run("check", "--format=json", source, status=1)
     assert legacy.stdout == kova.run("check", "--json", source, status=1).stdout
@@ -195,7 +195,7 @@ def test_capping_and_pages(kova):
     assert result.stdout == kova.run("check", "--format", "agent", source, status=1).stdout
     assert read_pages(kova, originals, source) > 1
 
-    source = kova.source("oversized.kova", f"fn long() -> i64 {{ return {'x' * 3500} }}\n")
+    source = kova.source("oversized.kova", f"pub fn long() -> i64 {{ return {'x' * 3500} }}\n")
     originals = kova.diagnostics(source)
     assert len(originals) == 1 and len(originals[0]["message"].encode()) > 1024, originals
     records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
@@ -210,7 +210,7 @@ def test_capping_and_pages(kova):
 def test_exact_deduplication(kova):
     kova.source("shared.kova", "package shared\npub fn value() -> i64 { return missing }\n")
     inputs = [
-        kova.source(f"{name}.kova", f"package {name}\nimport shared\nfn f() -> i64 {{ return shared.value() }}\n")
+        kova.source(f"{name}.kova", f"package {name}\nimport shared\npub fn f() -> i64 {{ return shared.value() }}\n")
         for name in ("alpha", "beta")
     ]
     legacy = json.loads(kova.run("check", "--format=json", *inputs, status=1).stdout)
@@ -227,7 +227,7 @@ def test_selection_and_warnings(kova):
         inputs = [
             kova.source(
                 f"{prefix}group_{group}.kova",
-                "".join(f"fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
+                "".join(f"pub fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
             )
             for group in range(4)
         ]
@@ -292,13 +292,13 @@ def test_lint_warnings(kova):
 
 def test_reason_groups(kova):
     source = kova.source("groups.kova", """
-fn a() -> i64 { return true }
-fn b() -> i64 { return true }
-fn c() -> i64 { return true }
-fn id[T](x: T) -> T { return x }
-fn d() -> i64 { return id[i64, bool](1) }
-fn e() -> i64 { return id[i64, bool](2) }
-fn f() -> i64 { return id[i64, bool](3) }
+pub fn a() -> i64 { return true }
+pub fn b() -> i64 { return true }
+pub fn c() -> i64 { return true }
+pub fn id[T](x: T) -> T { return x }
+pub fn d() -> i64 { return id[i64, bool](1) }
+pub fn e() -> i64 { return id[i64, bool](2) }
+pub fn f() -> i64 { return id[i64, bool](3) }
 """)
     full = kova.diagnostics(source)
     assert [d["reason"] for d in full] == ["type_mismatch"] * 3 + ["generic_arity"] * 3, full
@@ -353,7 +353,7 @@ fn f(x: Myoperand) { let (a, b) = x }
         (depth, "E0813", "depth_limit", None),
         (CONFORMANCE / "wb56_neg_comptime_index_bounds.kova", "E0813", "index_bounds", None),
     ]
-    clean = kova.source("clean_reasons.kova", "fn clean() {}")
+    clean = kova.source("clean_reasons.kova", "pub fn clean() {}")
     for source, code, reason, origin in cases:
         compact, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
         expanded, _ = ndjson(kova.run("check", "--format=agent", "--diagnostic-page=1", clean, source, status=1))
@@ -497,7 +497,7 @@ def test_watch_and_driver_failures(kova):
 
 def test_hir_notes(kova):
     source = kova.source("field.kova", "struct UserLayout { borrowed: ref i64 }\n")
-    clean = kova.source("other.kova", "fn other() {}\n")
+    clean = kova.source("other.kova", "pub fn other() {}\n")
     for inputs in ((source,), (source, clean)):
         result = kova.run("check", *inputs, status=1)
         assert any(b"E0901" in line and b"(note: UserLayout.borrowed)" in line

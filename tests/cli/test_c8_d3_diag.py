@@ -55,11 +55,11 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
 
 def test_reason_scoped_channels(kova):
     source = kova.source("scope.kova", """
-fn escape() -> []i64 {
-    let items: [2]i64 = [10, 20]
+pub fn escape() -> []i64 {
+    let items: [i64; 2] = [10, 20]
     return items[..]
 }
-fn invalidate() -> u8 {
+pub fn invalidate() -> u8 {
     let mut s = "abc"
     let bytes = s.as_bytes()
     s = "x"
