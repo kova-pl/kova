@@ -4,7 +4,7 @@ package std.sync
 
 import locks
 
-import std.collections.{HashMap, Deque}
+import std.collections.{HashMap, Vec}
 
 pub struct WatchUpdate[T] {
     pub value: T,
@@ -36,7 +36,7 @@ impl[T] Watch[T] {
         defer self.gate.unlock()
         self.value_cell.set(value)
         let next = self.version_cell.get() + 1
-        self.version_cell.set(next)
+        self.version_cell.set(next + 0)
         return next
     }
 
@@ -98,22 +98,22 @@ fn flight_words_per_entry() -> i64 { return 6 }
 // entries are retained until their waiters have read the result, then reused.
 pub struct SingleFlight[V] {
     gate: CoMutex,
-    entries: Deque[i64],
-    free: Deque[i64],
-    values: Deque[V],
-    value_free: Deque[i64],
-    calls: HashMap[String, i64],
+    entries: LockSlot[Vec[i64]],
+    free: LockSlot[Vec[i64]],
+    values: LockSlot[Vec[V]],
+    value_free: LockSlot[Vec[i64]],
+    calls: LockSlot[HashMap[String, i64]],
 }
 
 impl[V] SingleFlight[V] {
     pub fn new() -> SingleFlight[V] {
         return SingleFlight[V] {
             gate: CoMutex.create(),
-            entries: Deque[i64].create(),
-            free: Deque[i64].create(),
-            values: Deque[V].create(),
-            value_free: Deque[i64].create(),
-            calls: HashMap[String, i64].create(),
+            entries: LockSlot[Vec[i64]].new(Vec[i64].new()),
+            free: LockSlot[Vec[i64]].new(Vec[i64].new()),
+            values: LockSlot[Vec[V]].new(Vec[V].new()),
+            value_free: LockSlot[Vec[i64]].new(Vec[i64].new()),
+            calls: LockSlot[HashMap[String, i64]].new(HashMap[String, i64].new()),
         }
     }
 
@@ -125,27 +125,32 @@ impl[V] SingleFlight[V] {
     }
 
     fn entry_word(self, slot: i64, offset: i64) -> i64 {
-        return self.entries.iter_get(self.entry_index(slot, offset))
+        return self.entries.read[i64](|items| { return items.iter_get(self.entry_index(slot, offset)) })
     }
 
     fn set_entry_word(self, slot: i64, offset: i64, value: i64) -> void {
-        let _ = self.entries.set(self.entry_index(slot, offset), value)
+        let index = self.entry_index(slot, offset)
+        self.entries.write[void](|items| { let _ = items.set(index, value) })
     }
 
     fn alloc_entry(self) -> i64 {
-        let Some(slot) = self.free.pop_back() else {
-            let base = self.entries.len() / flight_words_per_entry()
+        let Some(slot) = self.free.write[Option[i64]](|items| { return items.pop() }) else {
+            let base = self.entries.read[i64](|items| { return items.len() }) / flight_words_per_entry()
             // Each slot can retire one entry index and at most one value
             // index. Reserve for all slots before adding another one.
-            assert(self.free.reserve(base + 1 - self.free.len()).is_ok())
-            assert(self.value_free.reserve(base + 1 - self.value_free.len()).is_ok())
-            assert(self.entries.reserve(self.entry_index(base + 1, 0) - self.entries.len()).is_ok())
-            self.entries.push_back(0)
-            self.entries.push_back(-1)
-            self.entries.push_back(0)
-            self.entries.push_back(0)
-            self.entries.push_back(0)
-            self.entries.push_back(0)
+            let capacity = builtin.lossy_to[usize](base + 1)
+            self.free.write[void](|items| { items.reserve_total(capacity) })
+            self.value_free.write[void](|items| { items.reserve_total(capacity) })
+            let words = builtin.lossy_to[usize](self.entry_index(base + 1, 0))
+            self.entries.write[void](|items| {
+                items.reserve_total(words)
+                items.push(0)
+                items.push(-1)
+                items.push(0)
+                items.push(0)
+                items.push(0)
+                items.push(0)
+            })
             return base
         }
         return slot
@@ -169,7 +174,7 @@ impl[V] SingleFlight[V] {
         }
         let value_index = self.entry_word(slot, flight_value_word())
         if value_index >= 0 {
-            self.value_free.push_back(value_index)
+            self.value_free.write[void](|items| { items.push(value_index) })
         }
         self.set_entry_word(slot, flight_signal_word(), 0)
         self.set_entry_word(slot, flight_value_word(), -1)
@@ -177,7 +182,7 @@ impl[V] SingleFlight[V] {
         self.set_entry_word(slot, flight_active_word(), 0)
         self.set_entry_word(slot, flight_done_word(), 0)
         self.set_entry_word(slot, flight_failed_word(), 0)
-        self.free.push_back(slot)
+        self.free.write[void](|items| { items.push(slot) })
     }
 
     fn signal_waiters(self, slot: i64, count: i64) -> void {
@@ -195,14 +200,14 @@ impl[V] SingleFlight[V] {
 
     fn store_value(self, slot: i64, value: V) -> void {
         let mut index = 0
-        match self.value_free.pop_back() {
+        match self.value_free.write[Option[i64]](|items| { return items.pop() }) {
             Some(reused) => {
                 index = reused
-                let _ = self.values.set(index, value)
+                self.values.write[void](|items| { let _ = items.set(reused, value) })
             },
             None => {
-                index = self.values.len()
-                self.values.push_back(value)
+                index = self.values.read[i64](|items| { return items.len() })
+                self.values.write[void](|items| { items.push(value) })
             },
         }
         self.set_entry_word(slot, flight_value_word(), index)
@@ -218,7 +223,9 @@ impl[V] SingleFlight[V] {
         }
         self.set_entry_word(slot, flight_done_word(), 1)
         self.set_entry_word(slot, flight_active_word(), 0)
-        let _ = self.calls.remove(key)
+        let mut calls = self.calls.replace(HashMap[String, i64].new())
+        let _ = calls.remove(key)
+        self.calls.set(move calls)
         let waiters = self.entry_word(slot, flight_waiters_word())
         if waiters == 0 {
             self.release_entry(slot)
@@ -235,7 +242,7 @@ impl[V] SingleFlight[V] {
         // Copy before the last waiter can recycle the index and before any
         // other caller can replace or grow the values buffer.
         let result: Option[V] = if status == 1 && !failed && value_index >= 0 {
-            Some(self.values.iter_get(value_index))
+            Some(self.values.read[V](|items| { return items.iter_get(value_index) }))
         } else { None }
 
         let waiters = self.entry_word(slot, flight_waiters_word()) - 1
@@ -261,7 +268,11 @@ impl[V] SingleFlight[V] {
         let slot = {
             self.gate.lock()
             defer self.gate.unlock()
-            match self.calls.get(key) {
+            let found = self.calls.read[Option[i64]](|calls| {
+                let Some(item) = calls.get(key) else { return None }
+                return Some(item[0])
+            })
+            match found {
                 Some(existing) => {
                     let waiters = self.entry_word(existing, flight_waiters_word()) + 1
                     self.set_entry_word(existing, flight_waiters_word(), waiters)
@@ -271,7 +282,9 @@ impl[V] SingleFlight[V] {
                 None => {
                     let new_slot = self.alloc_entry()
                     let _ = self.start_entry(new_slot)
-                    let _ = self.calls.insert(key, new_slot)
+                    let mut calls = self.calls.replace(HashMap[String, i64].new())
+                    let _ = calls.insert(key, new_slot + 0)
+                    self.calls.set(move calls)
                     leader = true
                     new_slot
                 },
@@ -305,7 +318,7 @@ impl[V] SingleFlight[V] {
     pub fn in_flight_count(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        let total = self.entries.len() / flight_words_per_entry()
+        let total = self.entries.read[i64](|items| { return items.len() }) / flight_words_per_entry()
         let mut index = 0
         let mut count = 0
         while index < total {
@@ -320,7 +333,7 @@ impl[V] SingleFlight[V] {
     pub fn waiter_count(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        let total = self.entries.len() / flight_words_per_entry()
+        let total = self.entries.read[i64](|items| { return items.len() }) / flight_words_per_entry()
         let mut index = 0
         let mut count = 0
         while index < total {
@@ -336,26 +349,21 @@ impl[V] SingleFlight[V] {
         let values = self.values
         let value_free = self.value_free
         let calls = self.calls
-        let total = entries.len() / flight_words_per_entry()
+        let total = entries.read[i64](|items| { return items.len() }) / flight_words_per_entry()
         let mut index = 0
         while index < total {
-            let base = index * flight_words_per_entry()
-            let completion = entries.iter_get(base + flight_signal_word())
-            let value_index = entries.iter_get(base + flight_value_word())
+            let completion = self.entry_word(index, flight_signal_word())
             if completion != 0 {
                 Semaphore { handle: OpaqueHandle[SemaphoreTag].from_raw(completion), owned: true }.destroy()
-            }
-            if value_index >= 0 {
-                value_free.push_back(value_index)
             }
             index += 1
         }
         let gate = self.gate
         gate.destroy()
-        entries.drop()
-        free.drop()
-        values.drop()
-        value_free.drop()
-        calls.drop()
+        entries.destroy()
+        free.destroy()
+        values.destroy()
+        value_free.destroy()
+        calls.destroy()
     }
 }

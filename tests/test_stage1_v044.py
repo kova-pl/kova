@@ -196,7 +196,7 @@ def relative_import_order(compiler, work):
         sibling.unlink()
 
 
-def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
+def compile_fail_blocks(compiler, work, fixture, cwd, *, support=(), require_main_diagnostic=False):
     for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
         name, *expected = header.split()
@@ -218,6 +218,8 @@ def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
         diagnostics = report.get("diagnostics", [])
         for target in report.get("targets", []):
             diagnostics.extend(target["diagnostics"])
+        if require_main_diagnostic:
+            diagnostics = [item for item in diagnostics if Path(item.get("file", "")).name == "main.kova"]
         codes = {item["code"] for item in diagnostics}
         assert set(expected) <= codes, (name, expected, output)
 
@@ -267,7 +269,8 @@ def main():
         elif case == "sql-compile-fail":
             demo = ROOT / "examples/sql_demo"
             support = [demo / f"{name}.kova" for name in ("engine", "file", "parser", "sql", "storage", "wal")]
-            compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.kova", ROOT, support=support)
+            compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.kova", ROOT,
+                                support=support, require_main_diagnostic=True)
         elif case == "fs-streaming-compile-fail":
             fixture = ROOT / "tests/conformance/fs_streaming_file_p0.kova"
             compile_fail_blocks(compiler, work, fixture, ROOT)
