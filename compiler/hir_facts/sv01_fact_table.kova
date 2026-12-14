@@ -1,0 +1,384 @@
+//! SV-01 Proof-Carrying Fact Table, Query Facade & Canonical Wire Serialization.
+//!
+//! Pure-Kova module (zero C/C++, zero Python) storing `FunctionContractIr`,
+//! `ProvedNoOverflowFact`, and `ProvedInBoundsFact` records indexed by stable
+//! identities, exposing fail-closed `HirProofFlags` queries and deterministic
+//! BLAKE3-authenticated canonical JSON serialization (`kova.sv01.proof_facts.v1`).
+
+package stage1.hir_facts
+
+import stage1.hir_facts.fact_contract.{
+    FactCoverageStatus, StableItemIdentity,
+}
+import stage1.hir_facts.sv01_proof_contract.{
+    FunctionContractIr, HirProofFlags, IntInterval, ProofStatus, ProvedInBoundsFact,
+    ProvedNoOverflowFact, StableProofSiteId, Sv01DiagCode,
+    PROOF_FLAG_IN_BOUNDS, PROOF_FLAG_NO_OVERFLOW, SV01_PROOF_FACT_SCHEMA_V1,
+    SV01_PROOF_WIRE_FORMAT_V1,
+    arith_op_tag, contract_clause_tag, discharge_kind_tag, int_width_tag,
+    proof_status_tag, stable_item_identity_eq, stable_proof_site_eq,
+    stable_proof_site_key, stable_proof_site_valid, validate_function_contract,
+}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+import std.json.{JsonCursor, JsonDecodeErr}
+
+/// Standalone proof-carrying HIR fact table for a compilation unit or package.
+pub struct HirProofFactTable {
+    pub schema_version: u32 = SV01_PROOF_FACT_SCHEMA_V1,
+    pub target_triple: String,
+    pub contracts: Vec[FunctionContractIr],
+    pub overflow_facts: Vec[ProvedNoOverflowFact],
+    pub bounds_facts: Vec[ProvedInBoundsFact],
+}
+
+/// Decoded and integrity-verified header of a serialized `kova.sv01.proof_facts.v1` payload.
+pub struct ProofFactTableHeader {
+    pub format: String,
+    pub schema_version: i64,
+    pub target_triple: String,
+    pub digest_hex: String,
+    pub contract_count: i64,
+    pub overflow_count: i64,
+    pub bounds_count: i64,
+}
+
+pub fn proof_fact_table_new(target_triple: String) -> HirProofFactTable {
+    return HirProofFactTable {
+        schema_version: SV01_PROOF_FACT_SCHEMA_V1,
+        target_triple: target_triple,
+        contracts: Vec[FunctionContractIr].new(),
+        overflow_facts: Vec[ProvedNoOverflowFact].new(),
+        bounds_facts: Vec[ProvedInBoundsFact].new(),
+    }
+}
+
+pub fn proof_fact_table_drop(move table: HirProofFactTable) {
+    let _consumed = move table
+}
+
+pub fn proof_fact_table_add_contract(table: HirProofFactTable, contract: FunctionContractIr) -> Sv01DiagCode {
+    let diag = validate_function_contract(contract)
+    let is_ok = match diag {
+        .Ok => true,
+        _ => false,
+    }
+    if !is_ok {
+        return diag
+    }
+    table.contracts.push(contract)
+    return Sv01DiagCode.Ok
+}
+
+pub fn proof_fact_table_add_overflow(table: HirProofFactTable, fact: ProvedNoOverflowFact) -> Sv01DiagCode {
+    if !stable_proof_site_valid(fact.site_id) {
+        return Sv01DiagCode.InvalidStableIdentity
+    }
+    table.overflow_facts.push(fact)
+    return Sv01DiagCode.Ok
+}
+
+pub fn proof_fact_table_add_bounds(table: HirProofFactTable, fact: ProvedInBoundsFact) -> Sv01DiagCode {
+    if !stable_proof_site_valid(fact.site_id) || fact.buffer_root.owner_item_key == "" {
+        return Sv01DiagCode.InvalidStableIdentity
+    }
+    table.bounds_facts.push(fact)
+    return Sv01DiagCode.Ok
+}
+
+pub fn query_function_contract(table: HirProofFactTable, item: StableItemIdentity) -> Option[FunctionContractIr] {
+    let mut i = 0
+    while i < table.contracts.len() {
+        let entry = table.contracts.index_get(i)
+        if stable_item_identity_eq(entry.item, item) {
+            return Some(entry)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn query_proved_no_overflow(table: HirProofFactTable, site_id: StableProofSiteId) -> Option[ProvedNoOverflowFact] {
+    let mut i = 0
+    while i < table.overflow_facts.len() {
+        let entry = table.overflow_facts.index_get(i)
+        if stable_proof_site_eq(entry.site_id, site_id) {
+            return Some(entry)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn query_proved_in_bounds(table: HirProofFactTable, site_id: StableProofSiteId) -> Option[ProvedInBoundsFact] {
+    let mut i = 0
+    while i < table.bounds_facts.len() {
+        let entry = table.bounds_facts.index_get(i)
+        if stable_proof_site_eq(entry.site_id, site_id) {
+            return Some(entry)
+        }
+        i += 1
+    }
+    return None
+}
+
+/// Aggregates all proof-carrying facts for a given HIR site into a compact `HirProofFlags`.
+/// Remains `UnknownConservative` whenever no sound fact covers the site.
+pub fn query_site_proof_flags(table: HirProofFactTable, site_id: StableProofSiteId) -> HirProofFlags {
+    let mut flags = HirProofFlags {}
+    let mut matched = false
+    if let Some(ov) = query_proved_no_overflow(table, site_id) {
+        matched = true
+        flags.known_mask |= PROOF_FLAG_NO_OVERFLOW
+        if ov.proved_no_overflow && ov.witness.is_sound_for_codegen {
+            flags.proved_no_overflow = true
+            flags.proved_mask |= PROOF_FLAG_NO_OVERFLOW
+        }
+    }
+    if let Some(bd) = query_proved_in_bounds(table, site_id) {
+        matched = true
+        flags.known_mask |= PROOF_FLAG_IN_BOUNDS
+        if bd.proved_in_bounds && bd.witness.is_sound_for_codegen {
+            flags.proved_in_bounds = true
+            flags.proved_mask |= PROOF_FLAG_IN_BOUNDS
+        }
+    }
+    if matched {
+        flags.coverage = FactCoverageStatus.CoveredExact
+    }
+    return flags
+}
+
+pub fn count_proved_overflow_sites(table: HirProofFactTable) -> i64 {
+    let mut total = 0
+    let mut i = 0
+    while i < table.overflow_facts.len() {
+        let f = table.overflow_facts.index_get(i)
+        if f.proved_no_overflow && f.witness.is_sound_for_codegen {
+            total += 1
+        }
+        i += 1
+    }
+    return total
+}
+
+pub fn count_proved_bounds_sites(table: HirProofFactTable) -> i64 {
+    let mut total = 0
+    let mut i = 0
+    while i < table.bounds_facts.len() {
+        let f = table.bounds_facts.index_get(i)
+        if f.proved_in_bounds && f.witness.is_sound_for_codegen {
+            total += 1
+        }
+        i += 1
+    }
+    return total
+}
+
+fn json_escape_str(s: String) -> String {
+    let mut buf = Bytes.with_capacity(s.len() + 8) catch { return "\"\"" }
+    buf.push_byte(34) catch {}
+    let mut i = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == 34 {
+            buf.push_byte(92) catch {}
+            buf.push_byte(34) catch {}
+        } else if b == 92 {
+            buf.push_byte(92) catch {}
+            buf.push_byte(92) catch {}
+        } else if b == 10 {
+            buf.push_byte(92) catch {}
+            buf.push_byte(110) catch {}
+        } else if b == 13 {
+            buf.push_byte(92) catch {}
+            buf.push_byte(114) catch {}
+        } else if b == 9 {
+            buf.push_byte(92) catch {}
+            buf.push_byte(116) catch {}
+        } else {
+            buf.push_byte(b) catch {}
+        }
+        i += 1
+    }
+    buf.push_byte(34) catch {}
+    let out = buf.to_str() catch {
+        buf.destroy()
+        return "\"\""
+    }
+    buf.destroy()
+    return out
+}
+
+fn json_bool(v: bool) -> String {
+    return if v { "true" } else { "false" }
+}
+
+fn serialize_interval(iv: IntInterval) -> String {
+    if iv.is_bottom {
+        return "{\"kind\":\"bottom\"}"
+    }
+    if iv.is_top {
+        return "{\"kind\":\"top\"}"
+    }
+    return "{\"kind\":\"range\",\"lo\":" + fmt_i64(iv.lo) + ",\"hi\":" + fmt_i64(iv.hi) + "}"
+}
+
+fn serialize_contracts_array(contracts: Vec[FunctionContractIr]) -> String {
+    let mut out = "["
+    let mut i = 0
+    while i < contracts.len() {
+        if i > 0 { out = out + "," }
+        let c = contracts.index_get(i)
+        let mut clauses_json = "["
+        let mut k = 0
+        while k < c.clauses.len() {
+            if k > 0 { clauses_json = clauses_json + "," }
+            let cl = c.clauses.index_get(k)
+            clauses_json = clauses_json +
+                "{\"id\":" + fmt_i64(builtin.to[i64](cl.clause_id)) +
+                ",\"kind\":" + json_escape_str(contract_clause_tag(cl.kind)) +
+                ",\"loop_ordinal\":" + fmt_i64(cl.loop_ordinal) +
+                ",\"status\":" + json_escape_str(proof_status_tag(cl.status)) +
+                ",\"source\":" + json_escape_str(cl.source_text) + "}"
+            k += 1
+        }
+        clauses_json = clauses_json + "]"
+        out = out +
+            "{\"package\":" + json_escape_str(c.item.package_path) +
+            ",\"name\":" + json_escape_str(c.item.canonical_name) +
+            ",\"sig\":" + json_escape_str(c.item.signature_digest_hex) +
+            ",\"trusted\":" + json_bool(c.is_trusted) +
+            ",\"clauses\":" + clauses_json + "}"
+        i += 1
+    }
+    return out + "]"
+}
+
+fn serialize_overflow_array(facts: Vec[ProvedNoOverflowFact]) -> String {
+    let mut out = "["
+    let mut i = 0
+    while i < facts.len() {
+        if i > 0 { out = out + "," }
+        let f = facts.index_get(i)
+        out = out +
+            "{\"site\":" + json_escape_str(stable_proof_site_key(f.site_id)) +
+            ",\"op\":" + json_escape_str(arith_op_tag(f.op)) +
+            ",\"width\":" + json_escape_str(int_width_tag(f.width)) +
+            ",\"lhs\":" + serialize_interval(f.lhs_interval) +
+            ",\"rhs\":" + serialize_interval(f.rhs_interval) +
+            ",\"result\":" + serialize_interval(f.result_interval) +
+            ",\"proved_no_overflow\":" + json_bool(f.proved_no_overflow) +
+            ",\"discharge\":" + json_escape_str(discharge_kind_tag(f.witness.discharge_kind)) +
+            ",\"sound_for_codegen\":" + json_bool(f.witness.is_sound_for_codegen) + "}"
+        i += 1
+    }
+    return out + "]"
+}
+
+fn serialize_bounds_array(facts: Vec[ProvedInBoundsFact]) -> String {
+    let mut out = "["
+    let mut i = 0
+    while i < facts.len() {
+        if i > 0 { out = out + "," }
+        let f = facts.index_get(i)
+        out = out +
+            "{\"site\":" + json_escape_str(stable_proof_site_key(f.site_id)) +
+            ",\"root\":" + json_escape_str(f.buffer_root.owner_item_key) +
+            ",\"index\":" + serialize_interval(f.index_interval) +
+            ",\"length\":" + serialize_interval(f.length_interval) +
+            ",\"proved_in_bounds\":" + json_bool(f.proved_in_bounds) +
+            ",\"discharge\":" + json_escape_str(discharge_kind_tag(f.witness.discharge_kind)) +
+            ",\"sound_for_codegen\":" + json_bool(f.witness.is_sound_for_codegen) + "}"
+        i += 1
+    }
+    return out + "]"
+}
+
+fn serialize_payload_body(table: HirProofFactTable) -> String {
+    return "{\"contracts\":" + serialize_contracts_array(table.contracts) +
+        ",\"overflow_facts\":" + serialize_overflow_array(table.overflow_facts) +
+        ",\"bounds_facts\":" + serialize_bounds_array(table.bounds_facts) + "}"
+}
+
+fn compute_wire_digest(schema_version: i64, target_triple: String, payload_raw: String) -> String {
+    return blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n" + fmt_i64(schema_version) + "\n" + target_triple + "\n" + payload_raw)
+}
+
+/// Computes the deterministic BLAKE3 fingerprint of a `HirProofFactTable`.
+pub fn proof_fact_table_digest(table: HirProofFactTable) -> String {
+    let payload = serialize_payload_body(table)
+    return compute_wire_digest(builtin.to[i64](table.schema_version), table.target_triple, payload)
+}
+
+/// Serializes a `HirProofFactTable` into a canonical, BLAKE3-authenticated JSON envelope.
+/// Wire layout (closed 7-element tuple):
+/// `[format, schema_version, target_triple, digest_hex, contract_count, overflow_count, bounds_count, payload_object]`
+pub fn serialize_proof_fact_table(table: HirProofFactTable) -> String {
+    let schema_i64 = builtin.to[i64](table.schema_version)
+    let payload = serialize_payload_body(table)
+    let digest = compute_wire_digest(schema_i64, table.target_triple, payload)
+    return "[" +
+        json_escape_str(SV01_PROOF_WIRE_FORMAT_V1) + "," +
+        fmt_i64(schema_i64) + "," +
+        json_escape_str(table.target_triple) + "," +
+        json_escape_str(digest) + "," +
+        fmt_i64(table.contracts.len()) + "," +
+        fmt_i64(table.overflow_facts.len()) + "," +
+        fmt_i64(table.bounds_facts.len()) + "," +
+        payload + "]"
+}
+
+@no_suspend
+fn wire_next(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    if !(try cursor.next_array_elem()) {
+        return Err(JsonDecodeErr.MissingField)
+    }
+    return Ok(void)
+}
+
+fn parse_header_inner(wire_json: String) -> Result[ProofFactTableHeader, Sv01DiagCode] {
+    let cursor = JsonCursor.create(wire_json)
+    cursor.expect_array_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let format = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let schema_version = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+    if format != SV01_PROOF_WIRE_FORMAT_V1 || schema_version != builtin.to[i64](SV01_PROOF_FACT_SCHEMA_V1) {
+        return Err(Sv01DiagCode.WireSchemaMismatch)
+    }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let target_triple = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let digest_hex = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let contract_count = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let overflow_count = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let bounds_count = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+    wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+    let payload_raw = cursor.read_raw_value() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let has_extra = cursor.next_array_elem() catch { return Err(Sv01DiagCode.WireMalformed) }
+    if has_extra { return Err(Sv01DiagCode.WireMalformed) }
+    cursor.expect_eof() catch { return Err(Sv01DiagCode.WireMalformed) }
+    if compute_wire_digest(schema_version, target_triple, payload_raw) != digest_hex {
+        return Err(Sv01DiagCode.WireDigestMismatch)
+    }
+    return Ok(ProofFactTableHeader {
+        format: format,
+        schema_version: schema_version,
+        target_triple: target_triple,
+        digest_hex: digest_hex,
+        contract_count: contract_count,
+        overflow_count: overflow_count,
+        bounds_count: bounds_count,
+    })
+}
+
+/// Parses and BLAKE3-verifies a serialized `kova.sv01.proof_facts.v1` wire payload.
+pub fn parse_proof_fact_table_header(wire_json: String) -> Result[ProofFactTableHeader, Sv01DiagCode] {
+    return parse_header_inner(wire_json)
+}
