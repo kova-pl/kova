@@ -417,9 +417,11 @@ pub fn driver_check_snapshot(snapshot: String, target: String) -> Result[DriverC
     for item in outcome.diagnostics { if item.severity == "error" { outcome.passed = false } }
     return Ok(outcome)
 }
-fn driver_check_analyze(target: String, analyze: fn(String) -> Result[String, String]) -> Result[DriverCheckOutcome, String] {
-    return driver_check_snapshot(try analyze(target), target)
+struct DriverCheckCapture {
+    snapshot: String,
+    status: i64 = 0,
 }
+
 // The analyzer supplies the existing semantic snapshot; discovery and reporting
 // neither reparse imports nor invoke another compiler. Each outcome owns its
 // vectors. Failed analysis becomes E0000 and does not skip independent targets.
@@ -427,7 +429,9 @@ pub fn driver_check_paths(inputs: Vec[String], all_targets: bool,
     analyze: fn(String) -> Result[String, String]) -> Result[DriverCheckReport, String] {
     let sources = try driver_check_sources(inputs, all_targets)
     defer driver_sources_destroy(sources)
-    return Ok(driver_check_files(sources.files, analyze))
+    return Ok(driver_check_files(sources.files, |path: String| -> Result[DriverCheckCapture, String] {
+        return Ok(DriverCheckCapture { snapshot: try analyze(path) })
+    }))
 }
 
 pub fn driver_check_sources(inputs: Vec[String], all_targets: bool) -> Result[DriverSources, String] {
@@ -437,16 +441,34 @@ pub fn driver_check_sources(inputs: Vec[String], all_targets: bool) -> Result[Dr
     return driver_discover_sources(inputs)
 }
 
-fn driver_check_files(files: Vec[String], analyze: fn(String) -> Result[String, String]) -> DriverCheckReport {
+fn driver_check_failure(target: String, message: String) -> DriverCheckOutcome {
+    let outcome = DriverCheckOutcome { target: target, passed: false,
+        diagnostics: Vec[DriverCheckDiagnostic].new(), lints: Vec[String].new() }
+    outcome.diagnostics.push(driver_check_error(target, message))
+    return outcome
+}
+
+fn driver_check_files(files: Vec[String], analyze: fn(String) -> Result[DriverCheckCapture, String]) -> DriverCheckReport {
     let mut report = DriverCheckReport { outcomes: Vec[DriverCheckOutcome].new(), status: 0 }
     for target in files {
-        let outcome = driver_check_analyze(target, analyze) catch error {
-            let failed = DriverCheckOutcome { target: target, passed: false,
-                diagnostics: Vec[DriverCheckDiagnostic].new(), lints: Vec[String].new() }
-            failed.diagnostics.push(driver_check_error(target, error)); report.outcomes.push(failed)
-            report.status = DRIVER_FAILURE; continue
+        let capture = analyze(target) catch error {
+            let failed = driver_check_failure(target, error)
+            report.outcomes.push(failed)
+            if report.status == 0 { report.status = DRIVER_FAILURE }
+            continue
         }
-        if !outcome.passed { report.status = DRIVER_FAILURE }; report.outcomes.push(outcome)
+        let mut outcome = driver_check_snapshot(capture.snapshot, target) catch error {
+            driver_check_failure(target, error)
+        }
+        if capture.status != 0 {
+            if outcome.passed {
+                outcome.diagnostics.push(driver_check_error(target, "check failed while emitting artifacts"))
+                outcome.passed = false
+            }
+            if report.status != DRIVER_USAGE { report.status = capture.status }
+        }
+        if !outcome.passed && report.status == 0 { report.status = DRIVER_FAILURE }
+        report.outcomes.push(outcome)
     }
     return report
 }
@@ -514,10 +536,10 @@ fn driver_watch_add(files: Vec[DriverWatchFile], path: String) -> bool {
     return true
 }
 
-fn driver_watch_analyze(path: String, analyze: fn(String) -> Result[String, String],
-    watched: Vec[DriverWatchFile], dependencies: Vec[DriverWatchDependency]) -> Result[String, String] {
+fn driver_watch_analyze(path: String, analyze: fn(String) -> Result[DriverCheckCapture, String],
+    watched: Vec[DriverWatchFile], dependencies: Vec[DriverWatchDependency]) -> Result[DriverCheckCapture, String] {
     let snapshot = try analyze(path)
-    let graph = driver_collect_module_graph(snapshot, host_path_dirname(path)) catch { return Ok(snapshot) }
+    let graph = driver_collect_module_graph(snapshot.snapshot, host_path_dirname(path)) catch { return Ok(snapshot) }
     defer driver_graph_destroy(graph)
     for module in graph.modules {
         driver_watch_dependency(path, module.path, watched, dependencies)
@@ -555,7 +577,7 @@ fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Vec
 }
 
 fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
-    analyze: fn(String) -> Result[String, String], out: fn(String) -> bool) -> i64 {
+    analyze: fn(String) -> Result[DriverCheckCapture, String], out: fn(String) -> bool) -> i64 {
     let watched = Vec[DriverWatchFile].new(); defer watched.destroy()
     let dependencies = Vec[DriverWatchDependency].new(); defer dependencies.destroy()
     let roots = Vec[String].new(); defer roots.destroy()

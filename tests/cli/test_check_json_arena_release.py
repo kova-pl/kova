@@ -56,6 +56,16 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
         run = self.check(name, "fn main() -> i64 { return 0 }\n", "--format=json")
         self.assert_envelope(run, name, 0, [])
 
+    def test_failed_kir_write_preserves_status_and_warning(self):
+        run = self.check("main.kova", WARNING_SOURCE, "--format=json", "--emit-kir=missing/out.kir")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertEqual((report["passed"], report["failed"]), (0, 1))
+        target, = report["targets"]
+        self.assertEqual(target["status"], "fail")
+        self.assertEqual([d["severity"] for d in target["diagnostics"]], ["warning", "error"])
+        self.assertEqual(target["diagnostics"][-1]["code"], "E0000")
+
     def test_warning_json_bytes(self):
         run = self.check("b.kova", WARNING_SOURCE, "--format=json")
         self.assert_envelope(run, "b.kova", 0, [{
