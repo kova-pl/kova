@@ -64,7 +64,8 @@ def source_package(source):
 
 def public_sources(directory, internal):
     for path in sorted(directory.iterdir()):
-        if path == internal:
+        # Recipe snippets are standalone package main examples, not std modules.
+        if path in (internal, internal.parent / "recipes"):
             continue
         if path.is_dir():
             yield from public_sources(path, internal)
