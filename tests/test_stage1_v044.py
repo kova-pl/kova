@@ -259,7 +259,8 @@ def main():
     compiler = Path(sys.argv[1]).resolve()
     build = compiler.parent
     case = sys.argv[2]
-    with TemporaryDirectory(prefix="v044-", dir=build) as directory:
+    # Windows can briefly keep the staged LLVM bridge DLL mapped after exit.
+    with TemporaryDirectory(prefix="v044-", dir=build, ignore_cleanup_errors=os.name == "nt") as directory:
         work = Path(directory)
         if case == "word-width":
             word_width(compiler, work)

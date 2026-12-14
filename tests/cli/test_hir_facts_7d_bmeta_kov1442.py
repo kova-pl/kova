@@ -257,7 +257,11 @@ fn main() -> i64 {
 }
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
-        self.assertRegex(ir, r"sret\(")
+        # lil_register_compact_results leaves internal aggregate returns intact on Windows.
+        if re.search(r'(?m)^target triple = "[^"]*-windows-', ir):
+            self.assertRegex(ir, r"(?m)^define [^\n]*%struct\.Large @keel_fn_large\(")
+        else:
+            self.assertRegex(ir, r"(?m)^define [^\n]*void @keel_fn_large\([^\n]*sret\(%struct\.Large\)")
         verified = re.search(r"^define [^\n]*@keel_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
         self.assertIsNotNone(verified, "missing verified frame reader in LLVM IR")
         loads = re.findall(r"^.*\bload i64, ptr .*align 8[^\n]*$", verified[1], re.M)
