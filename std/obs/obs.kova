@@ -7,6 +7,7 @@ import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.internal.sync.{CoMutex}
 import std.sync.{LockSlot}
+import std.mem.{__alloc_state, __free_state}
 import std.fmt
 import std.task
 import std.obs.trace.{trace_id, span_id}
@@ -142,6 +143,8 @@ fn export_field(field: TextLogField) -> ExportLogField {
 
 /// Select polling before emitting records for a custom consumer. On native
 /// targets, false returns the queue to the default stderr drain.
+pub const OBS_LOG_RING_CAPACITY: u32 = LOG_EXPORT_CAPACITY
+
 pub fn set_log_manual_polling(manual: bool) { export_log_set_manual_polling(manual) }
 
 /// Take one record. On native targets this also selects manual polling.
@@ -179,7 +182,7 @@ impl Logger {
         return Logger { minimum: self.minimum, base_fields: self.base_fields.merge(fields) }
     }
 
-    pub fn with_span(self, span: Span) -> Logger {
+    pub fn with_span(self, mut span: Span) -> Logger {
         return self.with_fields(span.log_fields())
     }
 
@@ -275,26 +278,262 @@ impl Logger {
     }
 }
 
+// Existing C runtime atomic primitives (0 new C runtime LOC).
+@no_alloc
+@no_suspend
+extern "C" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+@no_alloc
+@no_suspend
+extern "C" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+
+const OBS_MEM_RELAXED: i32 = 0
+const OBS_MEM_ACQUIRE: i32 = 1
+const OBS_MEM_RELEASE: i32 = 2
+const OBS_MEM_ACQ_REL: i32 = 3
+const OBS_METRIC_SHARDS: i64 = 16
+const OBS_CACHE_LINE_BYTES: i64 = 64
+
+@no_alloc
+@no_suspend
+fn obs_shard_index() -> i64 {
+    let envelope = current_task_envelope()
+    let raw = envelope.task_id_gen
+    if raw == 0 { return 0 }
+    let mixed = (raw ^ (raw >> 16)) * 2654435761
+    return builtin.lossy_to[i64](mixed & 15)
+}
+
+/// Structured observation event emitted through the normal library API `obs.emit(ev)`.
+pub struct ObsEvent {
+    pub name: String,
+    pub level: LogLevel,
+    pub site_id: u32,
+    pub fields: LogFields,
+}
+
+/// Result of submitting an `ObsEvent` to the bounded log export ring buffer.
+pub struct EmitReceipt {
+    pub admitted: bool,
+    pub log_seq: u64,
+    pub queue_depth: u64,
+    pub dropped_total: u64,
+}
+
+impl ObsEvent {
+    @pure
+    pub fn new(name: String) -> ObsEvent {
+        return ObsEvent { name: name, level: LogLevel.Info, site_id: 0, fields: LogFields.empty() }
+    }
+
+    @pure
+    pub fn create(level: LogLevel, name: String) -> ObsEvent {
+        return ObsEvent { name: name, level: level, site_id: 0, fields: LogFields.empty() }
+    }
+
+    @pure
+    pub fn with_level(mut self, level: LogLevel) -> ObsEvent {
+        self.level = level
+        return self
+    }
+
+    @pure
+    pub fn with_site(mut self, site_id: u32) -> ObsEvent {
+        self.site_id = site_id
+        return self
+    }
+
+    @pure
+    pub fn with_fields(mut self, fields: LogFields) -> ObsEvent {
+        self.fields = self.fields.merge(fields)
+        return self
+    }
+
+    @pure
+    pub fn str(mut self, key: String, val: String) -> ObsEvent {
+        self.fields = self.fields.str(key, val)
+        return self
+    }
+
+    @pure
+    pub fn int(mut self, key: String, val: i64) -> ObsEvent {
+        self.fields = self.fields.int(key, val)
+        return self
+    }
+
+    @pure
+    pub fn bool_val(mut self, key: String, val: bool) -> ObsEvent {
+        self.fields = self.fields.bool_val(key, val)
+        return self
+    }
+
+    pub fn with_span(mut self, mut span: Span) -> ObsEvent {
+        self.fields = self.fields.merge(span.log_fields())
+        return self
+    }
+}
+
+/// Emit a structured event into the bounded log export ring buffer (zero new `@` annotations).
+pub fn emit(ev: ObsEvent) -> EmitReceipt {
+    return emit_bounded(ev, LOG_EXPORT_CAPACITY)
+}
+
+fn export_text_to_string(text: ExportLogText) -> String {
+    let n = builtin.to[i64](text.len)
+    if n <= 0 { return "" }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < n && i < LOG_TEXT_CAPACITY {
+        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](text.bytes[i])) }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn level_from_severity(severity: u32) -> LogLevel {
+    if severity == 0 { return LogLevel.Debug }
+    if severity == 1 { return LogLevel.Info }
+    if severity == 2 { return LogLevel.Warn }
+    return LogLevel.Error
+}
+
+/// Poll one structured event from the bounded log export ring buffer.
+pub fn poll_event() -> Option[ObsEvent] {
+    let Some(record) = export_log_poll() else { return None }
+    let mut fields = LogFields.empty()
+    let mut i = 0
+    let count = builtin.to[i64](record.field_count)
+    while i < count && i < OBS_MAX_INLINE_FIELDS {
+        let field = record.fields[i]
+        let key = export_text_to_string(field.key)
+        if field.kind == 0 {
+            fields = fields.str(key, export_text_to_string(field.text))
+        } else if field.kind == 1 {
+            fields = fields.int(key, field.number)
+        } else if field.kind == 2 {
+            fields = fields.bool_val(key, field.number != 0)
+        }
+        i += 1
+    }
+    return Some(ObsEvent {
+        name: export_text_to_string(record.message),
+        level: level_from_severity(record.anchor.severity),
+        site_id: record.anchor.site_id,
+        fields: fields,
+    })
+}
+
+/// Emit a structured event into the bounded log export ring buffer with an explicit capacity cap.
+pub fn emit_bounded(ev: ObsEvent, capacity: u32) -> EmitReceipt {
+    let cap = if capacity > 0 && capacity < LOG_EXPORT_CAPACITY { capacity } else { LOG_EXPORT_CAPACITY }
+    let anchor = log_anchor_context()
+    let merged = scoped_log_fields(ev.fields, (anchor & 1) == 0, (anchor & 2) == 0)
+    let mut record = empty_export_record(builtin.lossy_to[u32](level_rank(ev.level)), ev.site_id)
+    record.message = copy_export_text(ev.name)
+    record.field_count = builtin.lossy_to[u32](merged.size)
+    let mut index = 0
+    while index < merged.size {
+        record.fields[index] = export_field(merged.entries[merged.size - index - 1])
+        index += 1
+    }
+    let receipt = export_log_submit_bounded(record, cap)
+    return EmitReceipt {
+        admitted: receipt.depth > 0,
+        log_seq: receipt.log_seq,
+        queue_depth: receipt.depth,
+        dropped_total: export_log_dropped(),
+    }
+}
+
+fn span_build_fields(name: String, trace_id: String, span_id: String, parent_span_id: String) -> LogFields {
+    let mut fields = LogFields.empty()
+        .str("trace_id", trace_id)
+        .str("span_id", span_id)
+        .str("span", name)
+    if byte_len(parent_span_id) > 0 {
+        fields = fields.str("parent_id", parent_span_id)
+    }
+    return fields
+}
+
+fn span_record_close(name: String, trace_id: String, span_id: String, parent_span_id: String,
+    elapsed_ns: i64, emit_on_close: bool, duration_histogram: Option[Histogram]) -> void {
+    if let Some(mut hist) = duration_histogram {
+        match hist.observe(elapsed_ns) { Ok(_) => {}, Err(_) => {} }
+    }
+    if emit_on_close {
+        let fields = span_build_fields(name, trace_id, span_id, parent_span_id)
+            .int("elapsed_ns", elapsed_ns)
+        let _ = emit(ObsEvent.new("span.close").with_fields(fields))
+    }
+}
+
+/// Lexically-scoped `@unique` RAII span. Leaving scope automatically closes the span,
+/// records its monotonic elapsed duration into any attached `Histogram`, and optionally
+/// emits a bounded `span.close` event via `obs.emit`.
+@unique
 pub struct Span {
     pub name: String,
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: String,
     started_ns: i64,
+    emit_on_close: bool,
+    duration_histogram: Option[Histogram],
 }
 
 impl Span {
     pub fn start(name: String, trace_id: String, span_id: String) -> Span {
         return Span {
             name: name, trace_id: trace_id, span_id: span_id, parent_span_id: "",
-            started_ns: monotonic_now_ns(),
+            started_ns: monotonic_now_ns(), emit_on_close: false, duration_histogram: None,
+        }
+    }
+
+    pub fn scoped(name: String, trace_id: String, span_id: String, histogram: Histogram) -> Span {
+        return Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: "",
+            started_ns: monotonic_now_ns(), emit_on_close: false, duration_histogram: Some(histogram),
+        }
+    }
+
+    pub fn scoped_emit(name: String, trace_id: String, span_id: String) -> Span {
+        return Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: "",
+            started_ns: monotonic_now_ns(), emit_on_close: true, duration_histogram: None,
+        }
+    }
+
+    pub fn with_histogram(move self, histogram: Histogram) -> Span {
+        let Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: parent_span_id,
+            started_ns: started_ns, emit_on_close: emit_on_close, duration_histogram: _,
+        } = move self
+        return Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: parent_span_id,
+            started_ns: started_ns, emit_on_close: emit_on_close, duration_histogram: Some(histogram),
+        }
+    }
+
+    pub fn with_emit_on_close(move self, enabled: bool) -> Span {
+        let Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: parent_span_id,
+            started_ns: started_ns, emit_on_close: _, duration_histogram: duration_histogram,
+        } = move self
+        return Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: parent_span_id,
+            started_ns: started_ns, emit_on_close: enabled, duration_histogram: duration_histogram,
         }
     }
 
     pub fn child(self, name: String, span_id: String) -> Span {
         return Span {
             name: name, trace_id: self.trace_id, span_id: span_id, parent_span_id: self.span_id,
-            started_ns: monotonic_now_ns(),
+            started_ns: monotonic_now_ns(), emit_on_close: self.emit_on_close,
+            duration_histogram: self.duration_histogram,
         }
     }
 
@@ -306,11 +545,30 @@ impl Span {
         return self.elapsed_ns()
     }
 
+    /// Explicitly consume and close the span once, suppressing duplicate work on drop.
+    pub fn close(move self) -> i64 {
+        let Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: parent_span_id,
+            started_ns: started_ns, emit_on_close: emit_on_close, duration_histogram: duration_histogram,
+        } = move self
+        let elapsed = monotonic_now_ns() - started_ns
+        span_record_close(name, trace_id, span_id, parent_span_id, elapsed, emit_on_close, duration_histogram)
+        return elapsed
+    }
+
     pub fn log_fields(self) -> LogFields {
-        return LogFields.empty()
-            .str("trace_id", self.trace_id)
-            .str("span_id", self.span_id)
-            .str("span", self.name)
+        return span_build_fields(self.name, self.trace_id, self.span_id, self.parent_span_id)
+    }
+}
+
+impl Drop for Span {
+    fn drop(move self) -> void {
+        let Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: parent_span_id,
+            started_ns: started_ns, emit_on_close: emit_on_close, duration_histogram: duration_histogram,
+        } = move self
+        let elapsed = monotonic_now_ns() - started_ns
+        span_record_close(name, trace_id, span_id, parent_span_id, elapsed, emit_on_close, duration_histogram)
     }
 }
 
@@ -365,11 +623,12 @@ fn metric_sample(name: String, value: i64) -> String {
     return name + " " + fmt_i64(value) + "\n"
 }
 
-// Standalone constructors retain the value API. Registry handles share their series.
+// Standalone constructors retain the value API. Registry handles share their
+// type-safe lock-free sharded series with zero hot-path CoMutex contention.
 pub struct Counter {
     name: String,
     total: i64,
-    series: Option[MetricSeries],
+    series: Option[CounterSeries],
 }
 
 impl Counter {
@@ -383,7 +642,7 @@ impl Counter {
 
     pub fn add(mut self, delta: i64) -> Result[Counter, ObsErr] {
         if let Some(series) = self.series {
-            series.add(delta, true)?
+            series.add(delta)?
             return Ok(self)
         }
         self.total = checked_metric_add(self.total, delta)?
@@ -395,7 +654,7 @@ impl Counter {
     }
 
     pub fn value(self) -> i64 {
-        if let Some(series) = self.series { return series.read(0) }
+        if let Some(series) = self.series { return series.read() }
         return self.total
     }
 
@@ -414,7 +673,7 @@ impl Counter {
 pub struct Gauge {
     name: String,
     current: i64,
-    series: Option[MetricSeries],
+    series: Option[GaugeSeries],
 }
 
 impl Gauge {
@@ -436,15 +695,23 @@ impl Gauge {
 
     pub fn add(mut self, delta: i64) -> Result[Gauge, ObsErr] {
         if let Some(series) = self.series {
-            series.add(delta, false)?
+            series.add(delta)?
             return Ok(self)
         }
         self.current = checked_signed_add(self.current, delta)?
         return Ok(self)
     }
 
+    pub fn inc(mut self) -> Result[Gauge, ObsErr] {
+        return self.add(1)
+    }
+
+    pub fn dec(mut self) -> Result[Gauge, ObsErr] {
+        return self.add(-1)
+    }
+
     pub fn value(self) -> i64 {
-        if let Some(series) = self.series { return series.read(0) }
+        if let Some(series) = self.series { return series.read() }
         return self.current
     }
 
@@ -488,7 +755,7 @@ pub struct Histogram {
     fourth: HistBucket,
     total_sum: i64,
     total_count: i64,
-    series: Option[MetricSeries],
+    series: Option[HistogramSeries],
 }
 
 impl Histogram {
@@ -526,12 +793,12 @@ impl Histogram {
     }
 
     pub fn count(self) -> i64 {
-        if let Some(series) = self.series { return series.read(0) }
+        if let Some(series) = self.series { return series.count() }
         return self.total_count
     }
 
     pub fn sum(self) -> i64 {
-        if let Some(series) = self.series { return series.read(1) }
+        if let Some(series) = self.series { return series.sum() }
         return self.total_sum
     }
 
@@ -583,50 +850,448 @@ struct MetricDescriptor {
     state: LockSlot[MetricDescriptorState],
 }
 
-struct MetricSeriesState {
-    labels: Vec[LockSlot[Bytes]],
-    values: Vec[i64],
+// Cold-path label storage (registration matching and snapshot export only).
+struct SeriesLabels {
+    gate: CoMutex,
+    labels: LockSlot[Vec[LockSlot[Bytes]]],
 }
 
-struct MetricSeries {
+impl SeriesLabels {
+    fn create(mut labels: Vec[MetricLabel]) -> SeriesLabels {
+        let mut owned = metric_vector[LockSlot[Bytes]](labels.len())
+        let mut i = 0
+        while i < labels.len() {
+            owned.push(LockSlot[Bytes].new(metric_text(labels.index_get(i).value)))
+            i += 1
+        }
+        return SeriesLabels {
+            gate: CoMutex.create(),
+            labels: LockSlot[Vec[LockSlot[Bytes]]].new(move owned),
+        }
+    }
+
+    fn matches(self, mut labels: Vec[MetricLabel]) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let count = self.labels.read(|stored: Vec[LockSlot[Bytes]]| stored.len())
+        if count != labels.len() { return false }
+        let mut i = 0
+        while i < count {
+            let value = self.labels.read(|stored: Vec[LockSlot[Bytes]]| metric_label_text(stored.index_get(i)))
+            if value != labels.index_get(i).value { return false }
+            i += 1
+        }
+        return true
+    }
+
+    fn snapshot_labels(self, descriptor: MetricDescriptor) -> Vec[MetricLabel] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let count = self.labels.read(|stored: Vec[LockSlot[Bytes]]| stored.len())
+        let mut result = metric_vector[MetricLabel](count)
+        let mut i = 0
+        while i < count {
+            let value = self.labels.read(|stored: Vec[LockSlot[Bytes]]| metric_label_text(stored.index_get(i)))
+            result.push(MetricLabel.create(descriptor.key_text(i), value))
+            i += 1
+        }
+        return result
+    }
+
+    fn destroy(self) -> void {
+        let labels = self.labels
+        let gate = self.gate
+        labels.read(|stored: Vec[LockSlot[Bytes]]| {
+            let mut i = 0
+            while i < stored.len() {
+                stored.index_get(i).destroy()
+                i += 1
+            }
+        })
+        labels.destroy()
+        gate.destroy()
+    }
+}
+
+fn alloc_sharded_scalar_cells() -> i64 {
+    let bytes = OBS_METRIC_SHARDS * OBS_CACHE_LINE_BYTES
+    let ptr = __alloc_state(bytes)
+    assert_msg(ptr != 0, "cannot allocate lock-free metric shards")
+    let mut s = 0
+    while s < OBS_METRIC_SHARDS {
+        unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](ptr + s * OBS_CACHE_LINE_BYTES), 0, OBS_MEM_RELEASE) }
+        s += 1
+    }
+    return ptr
+}
+
+// Type-safe lock-free sharded Counter backing (zero CoMutex on add/inc/value).
+struct CounterSeries {
     descriptor: MetricDescriptor,
-    gate: CoMutex,
-    state: LockSlot[MetricSeriesState],
+    labels: SeriesLabels,
+    shards: i64,
     start_time_unix_nano: u64,
+}
+
+impl CounterSeries {
+    fn create(descriptor: MetricDescriptor, mut labels: Vec[MetricLabel]) -> CounterSeries {
+        return CounterSeries {
+            descriptor: descriptor,
+            labels: SeriesLabels.create(mut labels),
+            shards: alloc_sharded_scalar_cells(),
+            start_time_unix_nano: metric_unix_nano(),
+        }
+    }
+
+    fn matches(self, mut labels: Vec[MetricLabel]) -> bool {
+        return self.labels.matches(mut labels)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn add(self, delta: i64) -> Result[void, ObsErr] {
+        if delta < 0 { return Err(ObsErr.NegativeValue) }
+        let slot = builtin.lossy_to[usize](self.shards + obs_shard_index() * OBS_CACHE_LINE_BYTES)
+        let prev = unsafe { keel_atomic_i64_fetch_add(slot, delta, OBS_MEM_RELAXED) }
+        if delta > 0 && prev > 9223372036854775807 - delta {
+            let _ = unsafe { keel_atomic_i64_fetch_add(slot, -delta, OBS_MEM_RELAXED) }
+            return Err(ObsErr.Overflow)
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn read(self) -> i64 {
+        let mut total: i64 = 0
+        let mut s = 0
+        while s < OBS_METRIC_SHARDS {
+            let slot = builtin.lossy_to[usize](self.shards + s * OBS_CACHE_LINE_BYTES)
+            total = total.wrapping_add(unsafe { keel_atomic_i64_load(slot, OBS_MEM_ACQUIRE) })
+            s += 1
+        }
+        return total
+    }
+
+    fn snapshot(self) -> OtlpMetricPoint {
+        return OtlpMetricPoint {
+            labels: self.labels.snapshot_labels(self.descriptor),
+            data: OtlpPointData.Number(self.read()),
+            start_time_unix_nano: self.start_time_unix_nano,
+        }
+    }
+
+    fn render_text(self, openmetrics: bool) -> String {
+        let point = self.snapshot()
+        let sample = self.descriptor.name_text()
+        let family = if openmetrics { byte_slice(sample, 0, byte_len(sample) - 6) } else { sample }
+        return prometheus_header(family, self.descriptor.help_text(), MetricKind.Counter) +
+            prometheus_point(sample, move point)
+    }
+
+    fn destroy(self) -> void {
+        self.labels.destroy()
+        __free_state(self.shards)
+    }
+}
+
+// Type-safe lock-free sharded Gauge backing (zero CoMutex on set/add/inc/dec/value).
+struct GaugeSeries {
+    descriptor: MetricDescriptor,
+    labels: SeriesLabels,
+    shards: i64,
+}
+
+impl GaugeSeries {
+    fn create(descriptor: MetricDescriptor, mut labels: Vec[MetricLabel]) -> GaugeSeries {
+        return GaugeSeries {
+            descriptor: descriptor,
+            labels: SeriesLabels.create(mut labels),
+            shards: alloc_sharded_scalar_cells(),
+        }
+    }
+
+    fn matches(self, mut labels: Vec[MetricLabel]) -> bool {
+        return self.labels.matches(mut labels)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn add(self, delta: i64) -> Result[void, ObsErr] {
+        let slot = builtin.lossy_to[usize](self.shards + obs_shard_index() * OBS_CACHE_LINE_BYTES)
+        let prev = unsafe { keel_atomic_i64_fetch_add(slot, delta, OBS_MEM_RELAXED) }
+        let min_i64 = -9223372036854775807 - 1
+        if (delta > 0 && prev > 9223372036854775807 - delta) || (delta < 0 && prev < min_i64 - delta) {
+            let _ = unsafe { keel_atomic_i64_fetch_add(slot, -delta, OBS_MEM_RELAXED) }
+            return Err(ObsErr.Overflow)
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn set(self, value: i64) -> void {
+        let current = self.read()
+        if let Some(diff) = value.checked_sub(current) {
+            let slot0 = builtin.lossy_to[usize](self.shards)
+            let _ = unsafe { keel_atomic_i64_fetch_add(slot0, diff, OBS_MEM_ACQ_REL) }
+            return
+        }
+        let mut s = 1
+        while s < OBS_METRIC_SHARDS {
+            unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](self.shards + s * OBS_CACHE_LINE_BYTES), 0, OBS_MEM_RELEASE) }
+            s += 1
+        }
+        unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](self.shards), value, OBS_MEM_RELEASE) }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn read(self) -> i64 {
+        let mut total: i64 = 0
+        let mut s = 0
+        while s < OBS_METRIC_SHARDS {
+            let slot = builtin.lossy_to[usize](self.shards + s * OBS_CACHE_LINE_BYTES)
+            total = total.wrapping_add(unsafe { keel_atomic_i64_load(slot, OBS_MEM_ACQUIRE) })
+            s += 1
+        }
+        return total
+    }
+
+    fn snapshot(self) -> OtlpMetricPoint {
+        return OtlpMetricPoint {
+            labels: self.labels.snapshot_labels(self.descriptor),
+            data: OtlpPointData.Number(self.read()),
+            start_time_unix_nano: 0,
+        }
+    }
+
+    fn render_text(self, openmetrics: bool) -> String {
+        let _ = openmetrics
+        let point = self.snapshot()
+        let sample = self.descriptor.name_text()
+        return prometheus_header(sample, self.descriptor.help_text(), MetricKind.Gauge) +
+            prometheus_point(sample, move point)
+    }
+
+    fn destroy(self) -> void {
+        self.labels.destroy()
+        __free_state(self.shards)
+    }
+}
+
+// Type-safe lock-free sharded Histogram backing (immutable flat bounds + cache-line-padded shards,
+// zero CoMutex on observe/count/sum).
+struct HistogramSeries {
+    descriptor: MetricDescriptor,
+    labels: SeriesLabels,
+    bounds_ptr: i64,
+    bounds_len: i64,
+    shard_stride: i64,
+    shards: i64,
+    start_time_unix_nano: u64,
+}
+
+impl HistogramSeries {
+    fn create(descriptor: MetricDescriptor, mut labels: Vec[MetricLabel]) -> HistogramSeries {
+        let mut bounds = descriptor.copy_bounds()
+        defer bounds.drop()
+        let b_len = bounds.len()
+        let b_bytes = if b_len > 0 { b_len * 8 } else { 8 }
+        let bounds_ptr = __alloc_state(b_bytes)
+        assert_msg(bounds_ptr != 0, "cannot allocate histogram bounds")
+        let mut i = 0
+        while i < b_len {
+            unsafe { ptr_store[i64](bounds_ptr, i, bounds.index_get(i)) }
+            i += 1
+        }
+        // Per-shard layout: [0]=count, [1]=sum, [2..2+b_len]=disjoint bucket counts (incl. +Inf).
+        let slots_per_shard = b_len + 3
+        let raw_stride = slots_per_shard * 8
+        let shard_stride = ((raw_stride + OBS_CACHE_LINE_BYTES - 1) / OBS_CACHE_LINE_BYTES) * OBS_CACHE_LINE_BYTES
+        let shards = __alloc_state(OBS_METRIC_SHARDS * shard_stride)
+        assert_msg(shards != 0, "cannot allocate lock-free histogram shards")
+        let mut s = 0
+        while s < OBS_METRIC_SHARDS {
+            let base = shards + s * shard_stride
+            let mut k = 0
+            while k < slots_per_shard {
+                unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](base + k * 8), 0, OBS_MEM_RELEASE) }
+                k += 1
+            }
+            s += 1
+        }
+        return HistogramSeries {
+            descriptor: descriptor,
+            labels: SeriesLabels.create(mut labels),
+            bounds_ptr: bounds_ptr,
+            bounds_len: b_len,
+            shard_stride: shard_stride,
+            shards: shards,
+            start_time_unix_nano: metric_unix_nano(),
+        }
+    }
+
+    fn matches(self, mut labels: Vec[MetricLabel]) -> bool {
+        return self.labels.matches(mut labels)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn observe(self, value: i64) -> Result[void, ObsErr] {
+        let mut bucket = 0
+        while bucket < self.bounds_len && value > unsafe { ptr_load[i64](self.bounds_ptr, bucket) } {
+            bucket += 1
+        }
+        let base = self.shards + obs_shard_index() * self.shard_stride
+        let count_addr = builtin.lossy_to[usize](base)
+        let sum_addr = builtin.lossy_to[usize](base + 8)
+        let bucket_addr = builtin.lossy_to[usize](base + (bucket + 2) * 8)
+        let prev_count = unsafe { keel_atomic_i64_fetch_add(count_addr, 1, OBS_MEM_RELAXED) }
+        if prev_count == 9223372036854775807 {
+            let _ = unsafe { keel_atomic_i64_fetch_add(count_addr, -1, OBS_MEM_RELAXED) }
+            return Err(ObsErr.Overflow)
+        }
+        let _ = unsafe { keel_atomic_i64_fetch_add(sum_addr, value, OBS_MEM_RELAXED) }
+        let _ = unsafe { keel_atomic_i64_fetch_add(bucket_addr, 1, OBS_MEM_RELAXED) }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn read_slot(self, slot_index: i64) -> i64 {
+        let mut total: i64 = 0
+        let offset = slot_index * 8
+        let mut s = 0
+        while s < OBS_METRIC_SHARDS {
+            let addr = builtin.lossy_to[usize](self.shards + s * self.shard_stride + offset)
+            total = total.wrapping_add(unsafe { keel_atomic_i64_load(addr, OBS_MEM_ACQUIRE) })
+            s += 1
+        }
+        return total
+    }
+
+    @no_alloc
+    @no_suspend
+    fn count(self) -> i64 {
+        return self.read_slot(0)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn sum(self) -> i64 {
+        return self.read_slot(1)
+    }
+
+    fn snapshot(self) -> OtlpMetricPoint {
+        let labels = self.labels.snapshot_labels(self.descriptor)
+        let bucket_total = self.bounds_len + 1
+        let mut counts = metric_vector[i64](bucket_total)
+        let mut i = 0
+        while i < bucket_total {
+            counts.push(self.read_slot(i + 2))
+            i += 1
+        }
+        let data = OtlpPointData.Histogram(OtlpHistogramPoint {
+            bounds: self.descriptor.copy_bounds(),
+            bucket_counts: move counts,
+            count: self.count(),
+            sum: self.sum(),
+        })
+        return OtlpMetricPoint {
+            labels: move labels,
+            data: move data,
+            start_time_unix_nano: self.start_time_unix_nano,
+        }
+    }
+
+    fn render_text(self, openmetrics: bool) -> String {
+        let _ = openmetrics
+        let point = self.snapshot()
+        let sample = self.descriptor.name_text()
+        return prometheus_header(sample, self.descriptor.help_text(), MetricKind.Histogram) +
+            prometheus_point(sample, move point)
+    }
+
+    fn destroy(self) -> void {
+        self.labels.destroy()
+        __free_state(self.bounds_ptr)
+        __free_state(self.shards)
+    }
+}
+
+enum MetricSeriesHandle {
+    Counter(CounterSeries),
+    Gauge(GaugeSeries),
+    Histogram(HistogramSeries),
+}
+
+impl MetricSeriesHandle {
+    fn create(descriptor: MetricDescriptor, mut labels: Vec[MetricLabel]) -> MetricSeriesHandle {
+        return match descriptor.kind_value() {
+            MetricKind.Counter => MetricSeriesHandle.Counter(CounterSeries.create(descriptor, mut labels)),
+            MetricKind.Gauge => MetricSeriesHandle.Gauge(GaugeSeries.create(descriptor, mut labels)),
+            MetricKind.Histogram => MetricSeriesHandle.Histogram(HistogramSeries.create(descriptor, mut labels)),
+        }
+    }
+
+    fn matches(self, mut labels: Vec[MetricLabel]) -> bool {
+        return match self {
+            MetricSeriesHandle.Counter(s) => s.matches(mut labels),
+            MetricSeriesHandle.Gauge(s) => s.matches(mut labels),
+            MetricSeriesHandle.Histogram(s) => s.matches(mut labels),
+        }
+    }
+
+    fn snapshot(self) -> OtlpMetricPoint {
+        return match self {
+            MetricSeriesHandle.Counter(s) => s.snapshot(),
+            MetricSeriesHandle.Gauge(s) => s.snapshot(),
+            MetricSeriesHandle.Histogram(s) => s.snapshot(),
+        }
+    }
+
+    fn destroy(self) -> void {
+        match self {
+            MetricSeriesHandle.Counter(s) => s.destroy(),
+            MetricSeriesHandle.Gauge(s) => s.destroy(),
+            MetricSeriesHandle.Histogram(s) => s.destroy(),
+        }
+    }
 }
 
 struct MetricFamily {
     descriptor: MetricDescriptor,
     series_gate: CoMutex,
-    series: LockSlot[Vec[MetricSeries]],
+    series: LockSlot[Vec[MetricSeriesHandle]],
 }
 
 impl MetricFamily {
     fn find_or_create(self, descriptor: MetricDescriptor, max_series: i64,
-        mut labels: Vec[MetricLabel]) -> Result[MetricSeries, ObsErr] {
+        mut labels: Vec[MetricLabel]) -> Result[MetricSeriesHandle, ObsErr] {
         self.series_gate.lock()
         defer self.series_gate.unlock()
-        let count = self.series.read(|list: Vec[MetricSeries]| list.len())
+        let count = self.series.read(|list: Vec[MetricSeriesHandle]| list.len())
         let mut i = 0
         while i < count {
-            let series = self.series.read(|list: Vec[MetricSeries]| list.index_get(i))
+            let series = self.series.read(|list: Vec[MetricSeriesHandle]| list.index_get(i))
             if series.matches(mut labels) { return Ok(series) }
             i += 1
         }
         if count >= max_series { return Err(ObsErr.SeriesLimitExceeded) }
-        let added = MetricSeries.create(descriptor, mut labels)
-        self.series.write(|mut list: Vec[MetricSeries]| list.push(added))
+        let added = MetricSeriesHandle.create(descriptor, mut labels)
+        self.series.write(|mut list: Vec[MetricSeriesHandle]| list.push(added))
         return Ok(added)
     }
 
     fn snapshot_points(self) -> Vec[OtlpMetricPoint] {
         self.series_gate.lock()
         defer self.series_gate.unlock()
-        let count = self.series.read(|list: Vec[MetricSeries]| list.len())
+        let count = self.series.read(|list: Vec[MetricSeriesHandle]| list.len())
         let mut points = metric_vector[OtlpMetricPoint](count)
         let mut i = 0
         while i < count {
-            let series = self.series.read(|list: Vec[MetricSeries]| list.index_get(i))
+            let series = self.series.read(|list: Vec[MetricSeriesHandle]| list.index_get(i))
             points.push(series.snapshot())
             i += 1
         }
@@ -637,10 +1302,10 @@ impl MetricFamily {
         let gate = self.series_gate
         let series = self.series
         gate.lock()
-        let count = series.read(|list: Vec[MetricSeries]| list.len())
+        let count = series.read(|list: Vec[MetricSeriesHandle]| list.len())
         let mut i = 0
         while i < count {
-            let entry = series.read(|list: Vec[MetricSeries]| list.index_get(i))
+            let entry = series.read(|list: Vec[MetricSeriesHandle]| list.index_get(i))
             entry.destroy()
             i += 1
         }
@@ -854,166 +1519,8 @@ impl MetricDescriptor {
     }
 }
 
-impl MetricSeries {
-    fn create(descriptor: MetricDescriptor, mut labels: Vec[MetricLabel]) -> MetricSeries {
-        let mut owned = metric_vector[LockSlot[Bytes]](labels.len())
-        let mut i = 0
-        while i < labels.len() {
-            owned.push(LockSlot[Bytes].new(metric_text(labels.index_get(i).value)))
-            i += 1
-        }
-        let slots = if descriptor.kind_value() == MetricKind.Histogram { descriptor.bounds_len() + 3 } else { 1 }
-        let mut values = metric_vector[i64](slots)
-        i = 0
-        while i < slots {
-            values.push(0)
-            i += 1
-        }
-        return MetricSeries {
-            descriptor: descriptor,
-            gate: CoMutex.create(),
-            state: LockSlot[MetricSeriesState].new(MetricSeriesState { labels: move owned, values: move values }),
-            start_time_unix_nano: if descriptor.kind_value() == MetricKind.Gauge { 0 } else { metric_unix_nano() },
-        }
-    }
-
-    fn matches(self, mut labels: Vec[MetricLabel]) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let count = self.state.read(|state: MetricSeriesState| state.labels.len())
-        if count != labels.len() { return false }
-        let mut i = 0
-        while i < count {
-            let stored = self.state.read(|state: MetricSeriesState| metric_label_text(state.labels.index_get(i)))
-            if stored != labels.index_get(i).value { return false }
-            i += 1
-        }
-        return true
-    }
-
-    fn read(self, index: i64) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.state.read(|state: MetricSeriesState| state.values.index_get(index))
-    }
-
-    fn add(self, delta: i64, monotonic: bool) -> Result[void, ObsErr] {
-        if monotonic && delta < 0 { return Err(ObsErr.NegativeValue) }
-        self.gate.lock()
-        defer self.gate.unlock()
-        let current = self.state.read(|state: MetricSeriesState| state.values.index_get(0))
-        let next = checked_signed_add(current, delta) catch error { return Err(error) }
-        self.state.write(|mut state: MetricSeriesState| {
-            let _ = state.values.set(0, next)
-        })
-        return Ok(void)
-    }
-
-    fn set(self, value: i64) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        self.state.write(|mut state: MetricSeriesState| {
-            let _ = state.values.set(0, value)
-        })
-    }
-
-    fn observe(self, value: i64) -> Result[void, ObsErr] {
-        let mut bucket = 0
-        let bounds_len = self.descriptor.bounds_len()
-        while bucket < bounds_len && value > self.descriptor.bound_at(bucket) { bucket += 1 }
-        self.gate.lock()
-        defer self.gate.unlock()
-        let current_count = self.state.read(|state: MetricSeriesState| state.values.index_get(0))
-        let current_sum = self.state.read(|state: MetricSeriesState| state.values.index_get(1))
-        let count = checked_signed_add(current_count, 1) catch error { return Err(error) }
-        let sum = checked_signed_add(current_sum, value) catch error { return Err(error) }
-        self.state.write(|mut state: MetricSeriesState| {
-            let _ = state.values.set(0, count)
-            let _ = state.values.set(1, sum)
-            // The chosen bucket cannot overflow before the total count.
-            let _ = state.values.set(bucket + 2, state.values.index_get(bucket + 2) + 1)
-        })
-        return Ok(void)
-    }
-
-    fn copy_values(self) -> Vec[i64] {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let count = self.state.read(|state: MetricSeriesState| state.values.len())
-        let mut result = metric_vector[i64](count)
-        let mut i = 0
-        while i < count {
-            result.push(self.state.read(|state: MetricSeriesState| state.values.index_get(i)))
-            i += 1
-        }
-        return result
-    }
-
-    fn snapshot(self) -> OtlpMetricPoint {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let label_count = self.state.read(|state: MetricSeriesState| state.labels.len())
-        let mut labels = metric_vector[MetricLabel](label_count)
-        let mut i = 0
-        while i < label_count {
-            let value = self.state.read(|state: MetricSeriesState| metric_label_text(state.labels.index_get(i)))
-            labels.push(MetricLabel.create(self.descriptor.key_text(i), value))
-            i += 1
-        }
-        let value_count = self.state.read(|state: MetricSeriesState| state.values.len())
-        let mut values = metric_vector[i64](value_count)
-        i = 0
-        while i < value_count {
-            values.push(self.state.read(|state: MetricSeriesState| state.values.index_get(i)))
-            i += 1
-        }
-        defer values.drop()
-        let data = if self.descriptor.kind_value() == MetricKind.Histogram {
-            let mut counts = metric_vector[i64](values.len() - 2)
-            i = 2
-            while i < values.len() {
-                counts.push(values.index_get(i))
-                i += 1
-            }
-            OtlpPointData.Histogram(OtlpHistogramPoint {
-                bounds: self.descriptor.copy_bounds(), bucket_counts: move counts,
-                count: values.index_get(0), sum: values.index_get(1),
-            })
-        } else {
-            OtlpPointData.Number(values.index_get(0))
-        }
-        return OtlpMetricPoint {
-            labels: move labels, data: move data, start_time_unix_nano: self.start_time_unix_nano,
-        }
-    }
-
-    fn render_text(self, openmetrics: bool) -> String {
-        let point = self.snapshot()
-        let sample = self.descriptor.name_text()
-        let family = if openmetrics && self.descriptor.kind_value() == MetricKind.Counter {
-            byte_slice(sample, 0, byte_len(sample) - 6)
-        } else { sample }
-        return prometheus_header(family, self.descriptor.help_text(), self.descriptor.kind_value()) +
-            prometheus_point(sample, move point)
-    }
-
-    fn destroy(self) -> void {
-        let state = self.state
-        let gate = self.gate
-        state.read(|stored: MetricSeriesState| {
-            let mut i = 0
-            while i < stored.labels.len() {
-                stored.labels.index_get(i).destroy()
-                i += 1
-            }
-        })
-        state.destroy()
-        gate.destroy()
-    }
-}
-
-/// Owns metric families and their series. Copies of registration handles
-/// share a series. Destroy the registry once after all callers finish.
+/// Owns metric families and their lock-free sharded series. Copies of registration
+/// handles share a series. Destroy the registry once after all callers finish.
 pub struct MetricsRegistry {
     gate: CoMutex,
     families: LockSlot[Vec[MetricFamily]],
@@ -1042,7 +1549,7 @@ impl MetricsRegistry {
     }
 
     fn register(self, name: String, help: String, kind: MetricKind,
-        mut labels: Vec[MetricLabel], mut bounds: Vec[i64]) -> Result[MetricSeries, ObsErr] {
+        mut labels: Vec[MetricLabel], mut bounds: Vec[i64]) -> Result[MetricSeriesHandle, ObsErr] {
         let base = if kind == MetricKind.Counter && ends_with(name, "_total") {
             byte_slice(name, 0, byte_len(name) - 6)
         } else { name }
@@ -1073,7 +1580,7 @@ impl MetricsRegistry {
     }
 
     fn publish(self, name: String, help: String, kind: MetricKind, mut labels: Vec[MetricLabel],
-        mut bounds: Vec[i64]) -> Result[MetricSeries, ObsErr] {
+        mut bounds: Vec[i64]) -> Result[MetricSeriesHandle, ObsErr] {
         self.gate.lock()
         defer self.gate.unlock()
         let count = self.families.read(|list: Vec[MetricFamily]| list.len())
@@ -1095,13 +1602,13 @@ impl MetricsRegistry {
             i += 1
         }
         let descriptor = metric_descriptor(name, help, kind, mut labels, mut bounds)
-        let series = MetricSeries.create(descriptor, mut labels)
-        let mut entries = metric_vector[MetricSeries](1)
+        let series = MetricSeriesHandle.create(descriptor, mut labels)
+        let mut entries = metric_vector[MetricSeriesHandle](1)
         entries.push(series)
         let result = entries.index_get(0)
         let family = MetricFamily {
             descriptor: descriptor, series_gate: CoMutex.create(),
-            series: LockSlot[Vec[MetricSeries]].new(move entries),
+            series: LockSlot[Vec[MetricSeriesHandle]].new(move entries),
         }
         self.families.write(|mut list: Vec[MetricFamily]| list.push(family))
         return Ok(result)
@@ -1110,20 +1617,23 @@ impl MetricsRegistry {
     pub fn counter(self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Counter, ObsErr] {
         let mut bounds = Vec[i64].new()
         defer bounds.drop()
-        let series = self.register(name, help, MetricKind.Counter, mut labels, mut bounds)?
+        let handle = self.register(name, help, MetricKind.Counter, mut labels, mut bounds)?
+        let MetricSeriesHandle.Counter(series) = handle else { return Err(ObsErr.ConflictingMetric) }
         return Ok(Counter { name: "", total: 0, series: Some(series) })
     }
 
     pub fn gauge(self, name: String, help: String, mut labels: Vec[MetricLabel]) -> Result[Gauge, ObsErr] {
         let mut bounds = Vec[i64].new()
         defer bounds.drop()
-        let series = self.register(name, help, MetricKind.Gauge, mut labels, mut bounds)?
+        let handle = self.register(name, help, MetricKind.Gauge, mut labels, mut bounds)?
+        let MetricSeriesHandle.Gauge(series) = handle else { return Err(ObsErr.ConflictingMetric) }
         return Ok(Gauge { name: "", current: 0, series: Some(series) })
     }
 
     pub fn histogram(self, name: String, help: String, mut labels: Vec[MetricLabel],
         mut bounds: Vec[i64]) -> Result[Histogram, ObsErr] {
-        let series = self.register(name, help, MetricKind.Histogram, mut labels, mut bounds)?
+        let handle = self.register(name, help, MetricKind.Histogram, mut labels, mut bounds)?
+        let MetricSeriesHandle.Histogram(series) = handle else { return Err(ObsErr.ConflictingMetric) }
         let empty = HistBucket.create(0)
         return Ok(Histogram {
             name: "", first: empty, second: empty, third: empty, fourth: empty,
