@@ -13,6 +13,15 @@ SCRIPT = Path(__file__).resolve().parents[2] / "cmake" / "prepare_stage0_std.py"
 
 
 class PrepareStage0StdTests(unittest.TestCase):
+    def test_prebuilt_bootstrap_atomic_layout(self):
+        root = SCRIPT.parents[1]
+        staged = Path(self.enterContext(tempfile.TemporaryDirectory())) / "stage0-sources-native"
+        subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova", "--portable-seed"], check=True)
+        atomic = (root / "bootstrap/stage0_atomic.kova").read_bytes()
+        for name in ("core/atomic.kova", "std/core/atomic.kova"):
+            self.assertEqual((staged / name).read_bytes(), atomic)
+        self.assertIn("import rt.atomic.", (staged / "std/mem/mem.kova").read_text())
+
     def test_stages_legacy_atomic_source_layout(self):
         tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root = SCRIPT.parents[1]

@@ -188,7 +188,10 @@ def prepare_sources(checkout, root, mem_source="mem.kova", *, portable_seed=Fals
     shutil.copytree(checkout / "runtime", staged_rt)
     if pinned and not stage1_tests:
         atomic = (checkout / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
-        (root / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
+        # Support both distribution-root and std-root Stage-0 lookups.
+        for base in (root, root / "std"):
+            (base / "core").mkdir(exist_ok=True)
+            (base / "core/atomic.kova").write_text(atomic, encoding="utf-8")
         (staged_rt / "atomic.kova").write_text(
             atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
         )

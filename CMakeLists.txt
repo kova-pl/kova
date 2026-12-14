@@ -2041,10 +2041,9 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
-    set(_keel_bootstrap_prepare_args)
-    if(KEEL_BOOTSTRAP_FROM_SEED)
-        list(APPEND _keel_bootstrap_prepare_args --portable-seed)
-    else()
+    # The locked prebuilt compiler also predates the atomic loader alias,
+    # visibility annotations and affine Tier-0 containers.
+    if(NOT KEEL_BOOTSTRAP_FROM_SEED)
         # Keep outputs separate when reconfiguring between bootstrap modes.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")
     endif()
@@ -2058,12 +2057,13 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
         BYPRODUCTS "${_keel_bootstrap_inputs}/core/atomic.kova"
+                   "${_keel_bootstrap_std_dir}/core/atomic.kova"
                    "${_keel_bootstrap_inputs}/runtime/atomic.kova"
                    "${_keel_bootstrap_inputs}/rt/atomic.kova"
                    "${_keel_bootstrap_entry}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
-                "${_keel_bootstrap_mem_name}" ${_keel_bootstrap_prepare_args}
+                "${_keel_bootstrap_mem_name}" --portable-seed
         DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
                 cmake/prepare_stage0_std.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
         VERBATIM
