@@ -30,6 +30,16 @@ class BootstrapSourceModesTest(unittest.TestCase):
                              (seed / "std/collections/vec.kova").read_bytes())
             self.assertIn("let include_lines = attempt == 0",
                           (tests / "compiler/driver_diag_agent.kova").read_text())
+            seed_atomic = (ROOT / "bootstrap/stage0_atomic.kova").read_text()
+            self.assertEqual((seed / "core/atomic.kova").read_text(), seed_atomic)
+            self.assertEqual((seed / "runtime/atomic.kova").read_text(),
+                             seed_atomic.replace("package core.atomic", "package rt.atomic"))
+            self.assertFalse((tests / "core/atomic.kova").exists())
+            self.assertEqual((tests / "runtime/atomic.kova").read_bytes(),
+                             (ROOT / "runtime/atomic.kova").read_bytes())
+            self.assertIn("import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, "
+                          "atomic_load_u64, atomic_store_u64}",
+                          (tests / "std/mem/mem.kova").read_text())
 
             # Every staged native std file must match the current source.
             for path in (native / "std").rglob("*"):
