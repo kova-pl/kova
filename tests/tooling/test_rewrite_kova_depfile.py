@@ -48,7 +48,7 @@ class RewriteKovaDepfileTests(unittest.TestCase):
             staged / "compiler" / "loader.kova",
             staged / "compiler" / "diagnostics" / "diagnostic_playbook.kova",
             staged / "runtime" / "sync" / "wait_core_exports.kova",
-            staged / "std" / "mem" / "mem.kova",
+            staged / "std" / "text" / "regex.kova",
             ROOT / "runtime" / "sync" / "wait_core_exports.kova",
             ROOT / "std" / "mem" / "mem.kova",
             ROOT / "core" / "obs" / "task_context.kova",
@@ -74,6 +74,7 @@ class RewriteKovaDepfileTests(unittest.TestCase):
             "compiler/diagnostics/diagnostic_playbook.kova",
             "runtime/sync/wait_core_exports.kova",
             "std/mem/mem.kova",
+            "cmake/stage0_std.zip",
             "core/obs/task_context.kova",
         ):
             target = Path(ROOT / expected).resolve()

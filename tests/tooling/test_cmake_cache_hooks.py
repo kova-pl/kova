@@ -274,17 +274,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                             ]
                             self.assertEqual(len(compile_commands), 1)
                             compile_command = compile_commands[0]
-                            self.assertIn("--checkout-imports", compile_command)
-                            for name, value in (
-                                ("KEEL_SOURCE_ROOT", ROOT), ("KEEL_INSTALLED_ROOT", ROOT),
-                                ("KEEL_STD_DIR", ROOT / "std"), ("KOVA_STD_DIR", ROOT / "std"),
-                            ):
-                                self.assertIn(f"{name}={value.as_posix()}", compile_command)
+                            self.assertIn("--stage1-compiler", compile_command)
                             staged = (build / "stage1-test-harness/sources").as_posix()
+                            self.assertIn(f"{staged}/bin/kova{suffix}", compile_command)
                             self.assertIn(f"{staged}/compiler/stage1_test_harness.kova", compile_command)
-                            self.assertNotIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
-                            self.assertNotIn(f"KEEL_STD_DIR={staged}/std", compile_command)
-                            self.assertNotIn(f"KOVA_STD_DIR={staged}/std", compile_command)
+                            self.assertIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
+                            self.assertIn(f"KEEL_STD_DIR={staged}/std", compile_command)
+                            self.assertIn(f"KOVA_STD_DIR={staged}/std", compile_command)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
                         self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":

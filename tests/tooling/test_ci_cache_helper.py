@@ -524,7 +524,7 @@ class NativeKeysTests(RepositoryFixture):
             with self.subTest(path=path):
                 self.write(path, "stage0 source preparation changed\n")
                 changed = self.native_keys(*args, environment=environment)
-                for key in ("stage1_objects_action_key", "stage1_exe_action_key"):
+                for key in ("stage1_objects_action_key", "stage1_exe_action_key", "stage1_harness_action_key"):
                     self.assertNotEqual(changed[key], baseline[key])
                 baseline = changed
 

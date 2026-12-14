@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +40,12 @@ def rewrite_depfile(depfile, output, staged=None, fixtures=()):
     checkout = escape_path(ROOT) + "/"
     copied_fixtures = {escape_path(Path("compiler") / path.name): escape_path(path)
                        for path in fixtures}
+    # Some pinned modules have no checkout equivalent. Track their actual input.
+    archive = ROOT / "cmake/stage0_std.zip"
+    with zipfile.ZipFile(archive) as pinned:
+        for name in pinned.namelist():
+            if name.endswith(".kova"):
+                copied_fixtures[escape_path(Path(name))] = escape_path(archive)
     prerequisites = set()
     for path in PREREQUISITE.findall(inputs):
         if path.startswith(prefix):

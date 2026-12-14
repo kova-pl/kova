@@ -1949,11 +1949,11 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             set(depfile_keyword)
             set(rewrite)
             list(GET STAGE1_COMPILE 0 compiler)
-            if(KOVA_USE_EXACT_DEPFILE AND (compiler STREQUAL _keel_public_exe OR _keel_bootstrap_exact_depfile))
+            if(KOVA_USE_EXACT_DEPFILE AND (STAGE1_STAGED_SOURCES OR compiler STREQUAL _keel_public_exe OR _keel_bootstrap_exact_depfile))
                 keel_depfile_args("${object}.d")
                 set(compile_deps "${CMAKE_CURRENT_LIST_FILE}" "${_keel_rewrite_depfile}"
                     "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
-                if(compiler STREQUAL _keel_public_exe)
+                if(STAGE1_STAGED_SOURCES OR compiler STREQUAL _keel_public_exe)
                     list(APPEND compile_deps kova_rt_core)
                 else()
                     list(APPEND compile_deps "${_keel_stage1_entry}")
@@ -2830,36 +2830,35 @@ if(KOVA_USE_EXACT_DEPFILE)
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
         --staged "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
 endif()
+set(_keel_test_prepare "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+    --stage1-compiler "${_keel_public_exe}" "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
+set(_keel_test_inputs tests/stage_stage1_test_harness.py tests/migrated_l3/compiler_sidecar.py
+    cmake/prepare_stage0_std.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
+    "${_keel_tier0_manifest}" ${_keel_stage1_test_fixtures})
+set(_keel_test_env "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+    "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
+    "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" "KOVA_STD_DIR=${_keel_stage1_test_sources}/std")
+set(_keel_test_compile "${_keel_stage1_test_sources}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}"
+    build "${_keel_stage1_test_entry}" --self-link --opt=0)
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
         STAGED_SOURCES "${_keel_stage1_test_sources}"
-        PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-            --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
-        ENV
-            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
-            "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-            "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-        COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
-            --self-link --opt=0
-        DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
-            ${_keel_stage1_test_fixtures})
+        PREPARE ${_keel_test_prepare}
+        ENV "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_JOBS=1" ${_keel_test_env}
+        COMPILE ${_keel_test_compile}
+        DEPENDS ${_keel_self_hosted_compiler_deps} ${_keel_test_inputs})
 else()
 keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-        --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
-    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
-        "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-        "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
-        -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
+    COMMAND ${_keel_test_prepare}
+    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_test_env} ${_keel_test_compile}
+        -o "${_keel_stage1_test_exe}" ${depfile_arg}
     ${_keel_stage1_test_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
         ${_keel_stage1_test_source_deps}
-        tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
+        ${_keel_test_inputs}
     ${depfile_keyword}
     JOB_POOL keel_stage1_compile
     VERBATIM
