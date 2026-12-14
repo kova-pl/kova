@@ -13,10 +13,10 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova"))).resolve()
 ARCH = platform.machine().lower()
 RUNNING_IMAGE_IDENTITY = (
-    sys.platform == "darwin"
+    sys.platform in {"darwin", "win32"}
     or (sys.platform.startswith("linux") and ARCH in {"x86_64", "aarch64"})
 )
 
@@ -50,6 +50,9 @@ class CompilerDigestReuseTests(unittest.TestCase):
         )
         for name in ("KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
             self.env.pop(name, None)
+        if os.name == "nt":
+            # A copied compiler still needs the original installation's DLLs.
+            self.env["PATH"] = str(COMPILER.parent) + os.pathsep + self.env["PATH"]
         response = COMPILER.with_name("keel_backend_libs.rsp")
         if response.is_file():
             self.env["KEEL_BACKEND_RSP"] = str(response)
@@ -134,6 +137,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
         self.assertEqual(replaced.read_bytes(), original.read_bytes())
         self.assertEqual(self.build("replacement-hit", cache, hit=True, compiler=compiler), replaced)
 
+    @unittest.skipIf(os.name == "nt", "requires a POSIX preload constructor")
     def test_running_image_survives_executable_path_swaps(self):
         # Run the swap after exec has selected the image, before the compiler
         # can inspect its own path. No timing window in the test process.

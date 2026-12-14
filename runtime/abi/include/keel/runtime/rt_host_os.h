@@ -15,6 +15,10 @@ const char *keel_rt_host_build_directory(void);
 int keel_rt_host_errno(void);
 
 const char *keel_rt_host_executable(void);
+#if defined(_WIN32)
+/* Binary CRT descriptor authenticated against the main image, or -1. */
+int keel_rt_host_open_image(void);
+#endif
 const char *keel_rt_host_stdout_path(void);
 const char *keel_rt_host_realpath(const char *path);
 /* Resolve an entry beneath a canonical parent without following its leaf.
