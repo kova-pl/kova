@@ -2,7 +2,7 @@ package tests.workspace.manifest
 
 import std.text.{contains, starts_with}
 import std.sys.workspace.{BuildOptionValue, ModKovaManifest, parse_mod_kova, mod_kova_manifest_destroy,
-    inherit_workspace_dependency, manifest_dependency_destroy}
+    inherit_workspace_dependency, manifest_dependency_destroy, build_manifest_destroy, workspace_manifest_destroy}
 
 fn parse(source: String) -> ModKovaManifest {
     return parse_mod_kova(source) catch error {
@@ -13,7 +13,7 @@ fn parse(source: String) -> ModKovaManifest {
 
 fn reject(source: String, expected: String) {
     match parse_mod_kova(source) {
-        Ok(document) => {
+        Ok(move document) => {
             mod_kova_manifest_destroy(document)
             assert_msg(false, "unexpectedly accepted: " + source)
         },
@@ -45,7 +45,7 @@ fn test_hybrid_manifest() {
     assert_eq(workspace.default_members.index_get(0), "services/*")
     assert_eq(workspace.exclude.index_get(0), "services/experimental-*")
     assert_eq(workspace.only_host_build_deps.index_get(0), "codegen")
-    assert_eq(workspace.deps.index_get(0).version, "1.3.0")
+    assert_eq(workspace.deps.as_slice()[0].version, "1.3.0")
     assert_msg(contains(document.build_fn_source, "import std.build.{Build}"), "build import")
     assert_msg(contains(document.build_fn_source, "pub fn build"), "build entry")
     assert_msg(!contains(document.build_fn_source, "pub const"), "build source contains only code")
@@ -77,10 +77,17 @@ fn test_dependency_inheritance() {
         "options: .{flag: true, mode: .fast}}}, build_deps: .{base: .workspace}, " +
         "dev_deps: .{base: .{workspace: true, options: .{flag: \"wrong\"}}}}"
     )
-    defer mod_kova_manifest_destroy(document)
-    let Some(package) = document.package else { assert_msg(false, "missing package"); return }
-    let Some(workspace) = document.workspace else { assert_msg(false, "missing workspace"); return }
-    let result = inherit_workspace_dependency(package.deps.index_get(0), workspace) catch error {
+    let ModKovaManifest { package: move pkg, workspace: move ws, .. } = move document
+    let Some(move member) = pkg else { assert_msg(false, "missing package"); return }
+    let mut package = move member
+    defer build_manifest_destroy(package)
+    let Some(move root) = ws else { assert_msg(false, "missing workspace"); return }
+    let mut workspace = move root
+    defer workspace_manifest_destroy(workspace)
+    let Some(move dep) = package.deps.remove(0) else { assert(false); return }
+    let mut reference = move dep
+    defer manifest_dependency_destroy(reference)
+    let result = inherit_workspace_dependency(mut reference, mut workspace) catch error {
         assert_msg(false, error)
         return
     }
@@ -91,9 +98,12 @@ fn test_dependency_inheritance() {
     assert_msg(result.lazy && !result.workspace_alias.is_some(), "inherited dependency state")
     assert_eq(result.options.len(), 3)
     assert_eq(result.options.index_get(0).value, BuildOptionValue.Bool(true))
-    assert_eq(workspace.deps.index_get(0).options.index_get(0).value, BuildOptionValue.Bool(false))
-    match inherit_workspace_dependency(package.dev_deps.index_get(0), workspace) {
-        Ok(resolved) => {
+    assert_eq(workspace.deps.as_slice()[0].options.index_get(0).value, BuildOptionValue.Bool(false))
+    let Some(move dev) = package.dev_deps.remove(0) else { assert(false); return }
+    let mut conflict = move dev
+    defer manifest_dependency_destroy(conflict)
+    match inherit_workspace_dependency(mut conflict, mut workspace) {
+        Ok(move resolved) => {
             manifest_dependency_destroy(resolved)
             assert_msg(false, "workspace option kind conflict was accepted")
         },

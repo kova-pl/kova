@@ -1,6 +1,6 @@
 import std.bytes.bytesize.{ByteSize}
 import std.time.{Deadline}
-import std.collections.{BitSet, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec}
+import std.collections.{BitSet, Deque, HashMap, HashSet, PriorityQueue, SlotMap}
 import std.collections.btree.{BTreeMap, BTreeSet}
 import std.collections.lru.{LruCache}
 import std.collections.ring_buf.{RingBuf}
@@ -17,7 +17,7 @@ extern "C" fn keel_rt_audit_alloc_total() -> i64
 
 @test("HashMap and HashSet preserve live iteration order")
 fn check_map_order() -> void {
-    let map = HashMap[i64, i64].with_capacity(16)
+    let mut map = HashMap[i64, i64].with_capacity(16)
     defer map.drop()
     for key in 0..6 { assert(map.insert(key, key + 10).is_none()) }
     assert_eq(map.remove(1) ?? -1, 11)
@@ -41,21 +41,21 @@ fn check_map_order() -> void {
     assert_eq(values[3], 32)
 
     map.rehash() catch { assert(false); return }
-    assert_eq(map.get(3) ?? -1, 13)
+    let Some(value) = map.get(3) else { assert(false); return }
+    assert_eq(value[0], 13)
     assert_eq(map.iter_get(1).key, 3)
-    let mut index = 0
-    for entry in map {
+    for index in 0..map.iter_len() {
+        let entry = map.iter_get(index)
         assert_eq(entry.key, keys[index])
         assert_eq(entry.value, values[index])
-        index += 1
     }
-    assert_eq(index, 4)
+    assert_eq(map.iter_len(), 4)
     map.clear()
     assert(map.is_empty())
     assert(map.insert_reserved(7, 70).is_ok())
     assert_eq(map.iter_get(0).key, 7)
 
-    let set = HashSet[i64].with_capacity(8)
+    let mut set = HashSet[i64].with_capacity(8)
     defer set.drop()
     assert(set.insert(1) && set.insert(2) && set.insert(3))
     assert(set.remove(2))
@@ -66,14 +66,15 @@ fn check_map_order() -> void {
 
 @test("Reserved HashMap churn makes zero allocation attempts")
 fn check_map_reserved() -> void {
-    let map = HashMap[i64, i64].with_capacity(16)
+    let mut map = HashMap[i64, i64].with_capacity(16)
     defer map.drop()
     let buckets = map.bucket_capacity()
     assert_eq(map.capacity(), 16)
     let before = unsafe { keel_rt_audit_alloc_total() }
     for key in 0..15 { assert(map.insert_reserved(key, key).is_ok()) }
     for key in 15..10015 {
-        assert(map.insert_reserved(key, key).is_ok())
+        let value = key
+        assert(map.insert_reserved(key, value).is_ok())
         assert_eq(map.remove(key) ?? -1, key)
     }
     let after = unsafe { keel_rt_audit_alloc_total() }
@@ -87,7 +88,7 @@ fn check_map_reserved() -> void {
 
 @test("HashMap front removals preserve the remaining order")
 fn check_map_front_removals() -> void {
-    let map = HashMap[i64, i64].with_capacity(10000)
+    let mut map = HashMap[i64, i64].with_capacity(10000)
     defer map.drop()
     for key in 0..10000 { let _ = map.insert(key, key) }
 
@@ -104,12 +105,27 @@ fn check_map_front_removals() -> void {
     assert_eq(map.iter_get(4998).key, 9999)
 }
 
+// Cleanup closures share the count and up to three observed values.
+struct CleanupLog {
+    count: []mut i64,
+    values: []mut i64,
+}
+
+impl CleanupLog {
+    fn push(self, value: i64) {
+        self.values[self.count[0]] = value
+        self.count[0] += 1
+    }
+
+    fn clear(self) { self.count[0] = 0 }
+    fn len(self) -> i64 { return self.count[0] }
+}
+
 @test("Collection cleanup visits only live entries")
 fn check_collection_cleanup() -> void {
-    let seen = Vec[i64].new()
-    defer seen.drop()
+    let seen = CleanupLog { count: [0], values: [0, 0, 0] }
 
-    let map = HashMap[i64, i64].new()
+    let mut map = HashMap[i64, i64].new()
     let _ = map.insert(1, 10)
     let _ = map.insert(2, 20)
     assert_eq(map.remove(1) ?? -1, 10)
@@ -118,11 +134,11 @@ fn check_collection_cleanup() -> void {
     let _ = map.insert(3, 30)
     map.destroy_with(|key, value| { seen.push(key + value) })
     assert_eq(seen.len(), 2)
-    assert_eq(seen[0], 22)
-    assert_eq(seen[1], 33)
+    assert_eq(seen.values[0], 22)
+    assert_eq(seen.values[1], 33)
     seen.clear()
 
-    let set = HashSet[i64].create()
+    let mut set = HashSet[i64].create()
     assert(set.insert(1) && set.insert(2))
     assert(set.remove(1))
     set.clear_with(|value| { seen.push(value) })
@@ -130,8 +146,8 @@ fn check_collection_cleanup() -> void {
     assert(set.insert(3))
     set.destroy_with(|value| { seen.push(value) })
     assert_eq(seen.len(), 2)
-    assert_eq(seen[0], 2)
-    assert_eq(seen[1], 3)
+    assert_eq(seen.values[0], 2)
+    assert_eq(seen.values[1], 3)
     seen.clear()
 
     let mut deque = Deque[i64].new()
@@ -142,9 +158,9 @@ fn check_collection_cleanup() -> void {
     deque.push_back(3)
     deque.destroy_with(|value| { seen.push(value) })
     assert_eq(seen.len(), 3)
-    assert_eq(seen[0], 1)
-    assert_eq(seen[1], 2)
-    assert_eq(seen[2], 3)
+    assert_eq(seen.values[0], 1)
+    assert_eq(seen.values[1], 2)
+    assert_eq(seen.values[2], 3)
     seen.clear()
 
     let mut queue = PriorityQueue[i64].new()
@@ -160,11 +176,11 @@ fn check_collection_cleanup() -> void {
     queue.push(7, 4)
     queue.destroy_with(|value| { seen.push(value) })
     assert_eq(seen.len(), 2)
-    assert_eq(seen[0], 3)
-    assert_eq(seen[1], 4)
+    assert_eq(seen.values[0], 3)
+    assert_eq(seen.values[1], 4)
     seen.clear()
 
-    let slots = SlotMap[i64].new()
+    let mut slots = SlotMap[i64].new()
     let removed = slots.insert(1)
     let stale = slots.insert(2)
     assert_eq(slots.remove(removed) ?? -1, 1)
@@ -173,47 +189,45 @@ fn check_collection_cleanup() -> void {
     let _ = slots.insert(3)
     slots.destroy_with(|value| { seen.push(value) })
     assert_eq(seen.len(), 2)
-    assert_eq(seen[0], 2)
-    assert_eq(seen[1], 3)
+    assert_eq(seen.values[0], 2)
+    assert_eq(seen.values[1], 3)
 }
 
+struct CleanupFixture { map: HashMap[i64, Bytes] }
+
 fn check_map_cleanup_alias(destroy: bool) -> void {
-    let map = HashMap[i64, Bytes].new()
+    let mut map = HashMap[i64, Bytes].new()
     for key in 1..5 {
-        let value = Bytes.owned_from_str(fmt_i64(key)) catch { assert(false); return }
-        let _ = map.insert(key, value)
+        let value = Bytes.from_str(fmt_i64(key)) catch { assert(false); return }
+        let _ = map.insert(key, move value)
     }
     let removed = map.remove(1) ?? { assert(false); return }
     removed.drop()
 
-    let alias = map
-    let seen = Vec[i64].new()
-    defer seen.drop()
-    let lengths = Vec[i64].new()
-    defer lengths.drop()
+    let mut alias: []mut CleanupFixture = [CleanupFixture { map: move map }]
+    let seen = CleanupLog { count: [0], values: [0, 0, 0] }
     let cleanup = |key: i64, value: Bytes| {
-        lengths.push(alias.iter_len())
-        assert_eq(alias.len(), 0)
-        assert(match alias.get(key) { None => true, Some(_) => false })
+        assert_eq(alias[0].map.iter_len(), 0)
+        assert_eq(alias[0].map.len(), 0)
+        assert(!alias[0].map.contains(key))
         assert_eq(value.to_str() catch { "" }, fmt_i64(key))
         seen.push(key)
         value.drop()
     }
     if destroy {
-        map.destroy_with(cleanup)
+        alias[0].map.destroy_with(cleanup)
     } else {
-        map.clear_with(cleanup)
-        assert(map.is_empty())
-        let value = Bytes.owned_from_str("reused") catch { assert(false); return }
-        let _ = map.insert(4, value)
-        assert_eq(map.iter_len(), 1)
-        assert_eq(map.iter_get(0).key, 4)
-        map.destroy_with(|_, value| { value.drop() })
+        alias[0].map.clear_with(cleanup)
+        assert(alias[0].map.is_empty())
+        let value = Bytes.from_str("reused") catch { assert(false); return }
+        let _ = alias[0].map.insert(4, move value)
+        assert_eq(alias[0].map.iter_len(), 1)
+        assert_eq(alias[0].map.index_of(4), Some(0))
+        alias[0].map.destroy_with(|_, value| { value.drop() })
     }
     assert_eq(seen.len(), 3)
     for index in 0..3 {
-        assert_eq(seen[index], index + 2)
-        assert_eq(lengths[index], 0)
+        assert_eq(seen.values[index], index + 2)
     }
 }
 
@@ -385,7 +399,7 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
     assert_eq((reader.read_byte() catch { None }) ?? 0, 97)
     let prefix = reader.read_until(99, 8) catch { None }
     match prefix {
-        Some(bytes) => { assert_eq(bytes.to_str() catch { "" }, "bc"); bytes.drop() },
+        Some(move bytes) => { assert_eq(bytes.to_str() catch { "" }, "bc"); bytes.drop() },
         None => assert(false),
     }
     let rest = reader.read_all(ByteSize.b(8)) catch { reader.drop(); return Err(FsErr.Other) }
