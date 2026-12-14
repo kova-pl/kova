@@ -132,6 +132,11 @@ def main():
             (args.destination / "std" / mem).read_text(encoding="utf-8"),
             flags=re.MULTILINE | re.DOTALL,
         )
+        # The pinned memory module still carries the retired manager and its FFI.
+        compatible = re.sub(
+            r'^extern "C" fn keel_local_gc_create\(.*?^impl LocalGcMgr \{\n.*?^\}\n\n',
+            "", compatible, flags=re.MULTILINE | re.DOTALL,
+        )
         # The endian value types use layout witness derives introduced after the seed.
         compatible = compatible.replace("import endian\n", "")
         compatible = compatible.replace("import core.atomic.", "import rt.atomic.")

@@ -325,10 +325,15 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
     return Ok(buf_as_str(out) + "")
 }
 
+fn hws_standard_relative(name: String) -> String {
+    if name == HWS_STD_CORE { return "internal/rt" }
+    if build_text_starts(name, "x.") { return "../" + replace_all(name, ".", "/") }
+    return replace_all(build_text_slice(name, 4, name.len()), ".", "/")
+}
+
 pub fn hws_standard_source(root: String, name: String) -> Result[String, String] {
     if root == "" || !hws_is_standard(name) { return Err("invalid WASM standard package or std root") }
-    let relative = if name == HWS_STD_CORE { "internal/rt" }
-        else { replace_all(build_text_slice(name, 4, name.len()), ".", "/") }
+    let relative = hws_standard_relative(name)
     let nested = relative + "/" + host_path_basename(relative)
     for extension in [".kova"] {
         for stem in [nested, relative] {
@@ -346,10 +351,6 @@ pub fn hws_helper_pack(name: String) -> String {
     return ""
 }
 
-pub fn hws_gc_method(name: String) -> bool {
-    return build_text_starts(name, "LocalGcMgr__") || build_text_starts(name, "$method.LocalGcMgr.")
-}
-
 pub fn hws_stage1_package_function(name: String) -> bool {
     let mut symbol = name
     if build_text_starts(name, "$method.") { symbol = build_text_slice(name, 8, name.len()) }
@@ -360,7 +361,16 @@ pub fn hws_stage1_package_function(name: String) -> bool {
     return role == "$place" || role == "$mut"
 }
 
+fn hws_uses_island_abi(kir: String) -> bool {
+    for prefix in ["keel_island_", "keel_foreign_borrow_", "keel_mem_island_",
+                   "kova_external_buffer_"] {
+        if contains(kir, "\nEXT " + prefix) { return true }
+    }
+    return false
+}
+
 pub struct HwsBaseInputs {
+    pub islands: bool,
     pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String],
     pub math: String, pub std_root: String,
 }
@@ -382,7 +392,7 @@ fn hws_file_digest(path: String) -> Result[String, String] {
     return Ok(blake3_hex_bytes_buf(bytes))
 }
 
-pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) -> Result[HwsBaseInputs, String] {
+pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String, islands: bool) -> Result[HwsBaseInputs, String] {
     let arch = if build_text_starts(target, "wasm32-") { "wasm32" } else if build_text_starts(target, "wasm64-") { "wasm64" } else { "" }
     let missing = "missing WASM runtime archive for " + target
     if arch == "" { return Err(missing) }
@@ -390,7 +400,7 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     let micro = hws_archive("libkeel_rt_micro_" + arch + "_pic.a", arch, compiler_dir, runtime_dir)
     // Compiler builtins and portable math/crypto are linked on demand by each chunk.
     let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", arch, compiler_dir, runtime_dir)
-    let required = ["gc", "collections", "bytes", "err", "json", "debug", "task"]
+    let required = ["collections", "bytes", "err", "json", "debug", "task"]
     let packages = HashMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.drop() } }
@@ -407,6 +417,8 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     if core == "" { return Err(missing) }
     let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
         (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    // Island roots change core exports and must never share a cached module.
+    if modular && islands { material = material + "\nislands" }
     for name in required {
         if let Some(archive) = packages.get(name) {
             material = material + name + (try hws_file_digest(archive))
@@ -414,7 +426,7 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     }
     if math != "" { material = material + "math" + (try hws_file_digest(math)) }
     complete = true
-    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages,
+    return Ok(HwsBaseInputs { islands: islands, target: target, abi: blake3_hex(material), core: core, packages: packages,
         math: math, std_root: host_std_root() })
 }
 
@@ -436,8 +448,7 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     let dir = host_path_dirname(primary)
     let files = Vec[String].new()
     defer files.drop()
-    let relative = if name == HWS_STD_CORE { "internal/rt" }
-        else { replace_all(build_text_slice(name, 4, name.len()), ".", "/") }
+    let relative = hws_standard_relative(name)
     if dir == host_path_join(base.std_root, relative) { try hps_list_names(dir, files) }
     else { files.push(host_path_basename(primary)) }
     let mut package = hws_new_package(name)
@@ -465,15 +476,13 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
             if dep != name && hws_is_standard(dep) { hpb_unique(package.eager_imports, dep) }
         }
     }
+    // The JSON pack supplies the C float conversion functions used by both packages.
+    if name == "std.fmt" || name == "std.text" { hpb_unique(package.eager_imports, "std.json") }
     let fingerprints = Vec[String].new()
     defer fingerprints.drop()
     for dep in package.eager_imports {
         try hws_standard_package(base, dep, packages, visiting)
         if let Some(provider) = packages.get(dep) { fingerprints.push(provider.semantic_fingerprint) }
-    }
-    if name == "std.mem" && base.packages.contains("gc") {
-        package.eager_imports.push("keel_rt_gc")
-        fingerprints.push(blake3_hex(base.abi + "keel_rt_gc"))
     }
     package.semantic_fingerprint = hws_chunk_key(base.abi, HWS_SIZE_OPT, package.sources, fingerprints)
     packages.insert(name, package)
@@ -597,14 +606,6 @@ fn hws_trace_relative(root: String, path: String) -> String {
     return if hws_project_source(relative) { relative } else { "" }
 }
 
-fn hws_uses_island_abi(kir: String) -> bool {
-    for prefix in ["keel_island_", "keel_foreign_borrow_", "keel_mem_island_",
-                   "keel_mem_gc_import", "keel_mem_gc_release_imports", "kova_external_buffer_"] {
-        if contains(kir, "\nEXT " + prefix) { return true }
-    }
-    return false
-}
-
 fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: HwsTraceSymbols,
     packages: HashMap[String, HwsPackage], owners: HashMap[String, String]) -> Result[String, String] {
     let bad = "cannot resolve Stage-1 WASM package graph"
@@ -671,9 +672,6 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     defer packs.drop()
     if base.packages.contains("debug") && request.wasm_debug { hpb_unique(packs, "keel_rt_debug") }
     if base.packages.contains("task") && packages.contains("std.task") { hpb_unique(packs, "keel_rt_task") }
-    if base.packages.contains("gc") && (packages.contains("std.mem") || hws_uses_island_abi(request.kir)) {
-        hpb_unique(packs, "keel_rt_gc")
-    }
     if hws_get(snapshot, "references") != "" {
         let refs = try hws_items(hws_get(snapshot, "references"))
         defer refs.drop()
@@ -686,9 +684,6 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
             for name in [hps_json_string(hws_get(reference, "name")) ?? { "" }, hps_json_string(hws_get(reference, "target_name")) ?? { "" }] {
                 if base.packages.contains("debug") && (name == "keel_async_backtrace_format" || build_text_starts(name, "keel_rt_audit_")) {
                     hpb_unique(packs, "keel_rt_debug")
-                }
-                if base.packages.contains("gc") && (build_text_starts(name, "LocalGcMgr") || build_text_starts(name, "keel_local_gc_")) {
-                    hpb_unique(packs, "keel_rt_gc")
                 }
             }
         }
@@ -951,7 +946,8 @@ pub fn hws_wasm_build(mut request: HwsBuildRequest, backend: HwsBackend) -> Resu
     let project_root = if request.root == "" { hps_real(".") } else { request.root }
     request.root = hps_canonical(if request.root == "" { host_path_dirname(hps_canonical(request.input)) } else { request.root })
     if request.output == "" && request.trace { request.output = "a.wasm" }
-    let base = try hws_base_inputs(request.target, hws_compiler(), backend.runtime_dir)
+    let islands = request.manifest != "" || hws_uses_island_abi(request.kir)
+    let base = try hws_base_inputs(request.target, hws_compiler(), backend.runtime_dir, islands)
     defer base.packages.drop()
     let mut trace = hws_new_trace(request.target)
     defer hws_destroy_trace_symbols(trace)
@@ -1003,7 +999,7 @@ pub fn hws_wasm_build(mut request: HwsBuildRequest, backend: HwsBackend) -> Resu
 }
 
 pub fn hws_pack_base(target: String, output: String, base_url: String, include: String, backend: HwsBackend) -> Result[i64, String] {
-    let base = try hws_base_inputs(target, hws_compiler(), backend.runtime_dir)
+    let base = try hws_base_inputs(target, hws_compiler(), backend.runtime_dir, true)
     defer base.packages.drop()
     let packages = HashMap[String, HwsPackage].new()
     let visiting = HashMap[String, bool].new()
@@ -1014,7 +1010,7 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
     runtime.push(HWS_RUNTIME)
     if include == "all" {
         for name in WASM_STD_PACKAGES { try hws_standard_package(base, name, packages, visiting) }
-        for name in ["gc", "debug", "task"] { if base.packages.contains(name) { runtime.push("keel_rt_" + name) } }
+        for name in ["debug", "task"] { if base.packages.contains(name) { runtime.push("keel_rt_" + name) } }
     } else {
         let names = split_vec(include, ",")
         defer names.drop()
@@ -1023,7 +1019,7 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
             i += 1
             if raw == "" && i == names.len() { break }
             let name = if raw == "core" { HWS_STD_CORE }
-                else if raw == "gc" || raw == "debug" || raw == "task" { "keel_rt_" + raw }
+                else if raw == "debug" || raw == "task" { "keel_rt_" + raw }
                 else if hws_is_standard("std." + raw) { "std." + raw } else { raw }
             if hws_is_standard(name) { try hws_standard_package(base, name, packages, visiting) }
             else if name == HWS_RUNTIME || (hws_is_runtime(name) && base.packages.contains(build_text_slice(name, 8, name.len()))) {
@@ -1032,7 +1028,6 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
         }
     }
     if packages.len() != 0 { try hws_standard_package(base, HWS_STD_CORE, packages, visiting) }
-    if packages.contains("std.mem") && base.packages.contains("gc") { hpb_unique(runtime, "keel_rt_gc") }
     for name in runtime { packages.insert(name, hws_runtime_package(base, name)) }
     let inputs = Vec[HwsPackage].new()
     let overlays = Vec[HostProjectOverlay].new()

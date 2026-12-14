@@ -58,11 +58,19 @@ async function standalone(compiler, work, stage1) {
   let fixture = await readFile(join(fixtures, "standalone.kova"), "utf8")
   // The frozen Stage-0 needs legacy FFI, Option fallback and string concatenation.
   if (!stage1) fixture = fixture.replaceAll('extern "C"', 'extern "c"')
+    .replace("Vec[String].new_in(arena)", "Vec[String].create()")
     .replaceAll(" ?? ", " orelse ")
     .replace('"shared collection " + ', '"shared collection " ++ ')
   await writeFile(source, fixture)
   const output = join(work, "standalone.wasm")
-  build(compiler, source, output, work, [`--target=${target}`, "--wasm-chunks=single"])
+  const flags = [`--target=${target}`, "--wasm-chunks=single"]
+  if (stage1) {
+    const clock = join(work, "observer_clock.o")
+    cli(compiler, ["build", join(fixtures, "observer_clock.kova"), `--target=${memory64 ? target : browserTarget}`,
+      "--freestanding-archive=standalone", "--emit-obj", "-o", clock], work)
+    flags.push(`--link-lib=${clock}`)
+  }
+  build(compiler, source, output, work, flags)
 
   const bytes = await readFile(output)
   assert.ok(WebAssembly.validate(bytes))
@@ -97,7 +105,7 @@ async function standalone(compiler, work, stage1) {
   const bufferOutput = join(work, "single-buffer.wasm")
   await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
-    let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
+    let mut bytes = Bytes.${stage1 ? "try_with_capacity" : "owned_with_capacity"}(1) catch { return 0 }
     defer bytes.drop()
     let data = bytes.as_mut_ptr()
     let value: u8 = 42
@@ -183,7 +191,9 @@ fn main() -> i64 {
         box.value
     })
     assert_eq(island.with_mut(|box: ref mut Box| -> i64 { box.value }), 42)
-    island.drop()
+    let frozen = island.freeze()
+    assert_eq(frozen.root().value, result)
+    frozen.drop()
     return result
 }
 `)
@@ -191,10 +201,18 @@ fn main() -> i64 {
   const {instance} = await WebAssembly.instantiate(await readFile(output))
   assert.equal(instance.exports.keel_fn_main(), 42n)
   if (stage1) {
+    const removed = join(work, "removed.kova")
+    await writeFile(removed, "import std.mem.{LocalGcMgr}\nfn main() { LocalGcMgr.create(1).drop() }\n")
+    const rejected = spawnSync(compiler, ["check", removed, `--target=${browserTarget}`], {cwd: work, encoding: "utf8"})
+    assert.equal(rejected.status, 1)
+    assert.match(rejected.stderr, /LocalGcMgr/)
+
     const layeredOutput = join(work, "island-layered")
     build(compiler, source, layeredOutput, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
     const bundle = await readBundle(layeredOutput)
-    assert.ok(bundle.map.preload[bundle.map.entry].includes(logicalId(bundle, "keel_rt_gc")))
+    const core = logicalId(bundle, "keel_rt_core")
+    assert.deepEqual(Object.keys(bundle.map.imports).filter(id => id.startsWith("keel:keel_rt_")), [core])
+    assert.ok(WebAssembly.Module.exports(bundle.modules[core].module).some(item => item.name === "keel_island_freeze"))
     const {createLoader} = await import(pathToFileURL(join(layeredOutput, "keel-loader.mjs")).href)
     const loader = await createLoader(bundle.map, {
       fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
@@ -369,7 +387,6 @@ async function layered(compiler, work, t) {
   const firstLog = build(compiler, app, out, work, args, env)
   assert.match(firstLog, /\[wasm-cache\] miss std\.json/)
   const before = await readBundle(out)
-  assert.ok(!Object.keys(before.map.imports).some(id => id.startsWith("keel:keel_rt_gc@")))
 
   const coreBytes = before.modules[logicalId(before, "keel_rt_core")].bytes
   const stdBytes = before.modules[logicalId(before, "std_core")].bytes
@@ -430,6 +447,10 @@ async function externalBase(compiler, work, t, stage1) {
   const baseURL = "https://static.example/keel/v1"
   const targetArg = `--target=${browserTarget}`
   const buildEnv = {KEEL_DEBUG_WASM_CACHE: "1"}
+  const invalid = spawnSync(compiler, ["wasm", "pack-base", targetArg, "--out", base, "--include=gc"],
+    {cwd: work, encoding: "utf8"})
+  assert.equal(invalid.status, 1)
+  assert.match(invalid.stderr, /unknown or unavailable WASM base package .gc./)
   cli(compiler, ["wasm", "pack-base", targetArg, "--out", base, `--base-url=${baseURL}`], work, buildEnv)
   const manifestPath = join(base, "keel-base-manifest.json")
   const manifest = JSON.parse(await readFile(manifestPath))
@@ -438,9 +459,9 @@ async function externalBase(compiler, work, t, stage1) {
   assert.equal(manifest.base_url, baseURL)
   assert.match(manifest.abi_fingerprint, /^[0-9a-f]{64}$/)
   for (const name of ["keel_rt_core", "std_core", ...[
-    "alloc", "mem", "bytes", "collections", "json", "err", "fmt", "iter", "encoding", "regex", "url",
-    "text", "compress", "cache",
-  ].map(name => `std.${name}`)]) assert.ok(manifest.packages[name], name)
+    "alloc", "mem", "mem.buffer", "bytes", "collections", "json", "err", "fmt", "iter", "encoding", "regex", "url",
+    "text", "compress",
+  ].map(name => `std.${name}`), "x.cache"]) assert.ok(manifest.packages[name], name)
   const baseFiles = new Map()
   const packages = Object.values(manifest.packages)
   const sri = bytes => "sha256-" + createHash("sha256").update(bytes).digest("base64")
@@ -563,13 +584,10 @@ async function nestedEagerImports(compiler, work, stage1) {
   const input = join(work, "main.kova")
   await writeFile(input, [
     "package nested_app",
-    `import std.mem.{${stage1 ? "ArenaMgr, " : ""}LocalGcMgr, MutIsland}`,
+    `import std.mem.{${stage1 ? "ArenaMgr, " : ""}MutIsland}`,
     "import first",
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
-    "    let mut gc = LocalGcMgr.create(65536)",
-    "    defer gc.drop()",
-    "    gc.collect()",
     ...(stage1 ? [
       "    let arena = ArenaMgr.create(65536)",
       "    defer arena.destroy()",
@@ -673,7 +691,7 @@ fn main() -> i64 {
 async function incompleteModularRuntime(compiler, work) {
   const compilerDir = dirname(compiler)
   const coreArchive = "libkeel_rt_core_wasm32.a"
-  const archives = [coreArchive, ...["micro", "gc", "collections", "bytes", "err", "json", "debug", "task"]
+  const archives = [coreArchive, ...["micro", "collections", "bytes", "err", "json", "debug", "task"]
     .map(pack => `libkeel_rt_${pack}_wasm32_pic.a`)]
   const runtimeDir = [compilerDir, join(compilerDir, "..", "lib"), dirname(compilerDir)]
     .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
@@ -933,8 +951,9 @@ fn main() -> i64 { return buffer_route.read() }
   await writeFile(join(work, "buffer_route.kova"), `package buffer_route
 import std.bytes.{Bytes}
 
+${stage1 ? "@io" : ""}
 pub fn read() -> i64 {
-    let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
+    let mut bytes = Bytes.${stage1 ? "try_with_capacity" : "owned_with_capacity"}(1) catch { return 0 }
     defer bytes.drop()
     let data = bytes.as_mut_ptr()
     let value: u8 = 42
@@ -980,9 +999,9 @@ pub fn entropy_status() -> i64 {
 fn main() -> i64 {
     let input = Bytes.from_str("abc") catch { return 1 }
     defer input.drop()
-    let digest = sha512(input) catch { return 2 }
+    let digest = sha512(input.as_slice()) catch { return 2 }
     defer digest.drop()
-    if hex_encode_bytes(ByteString.from_bytes(digest)) !=
+    if hex_encode_bytes(ByteString.from_slice(digest.as_slice())) !=
         "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +
         "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f" { return 3 }
 
@@ -990,19 +1009,19 @@ fn main() -> i64 {
     zeroize(data[1..2])
     if data[0] != 3 || data[1] != 0 || data[2] != 7 { return 4 }
 
-    let key = Bytes.with_capacity(32) catch { return 5 }
+    let mut key = Bytes.with_capacity(32)
     defer key.drop()
     key.set_len(32)
-    let nonce = Bytes.with_capacity(12) catch { return 6 }
+    let mut nonce = Bytes.with_capacity(12)
     defer nonce.drop()
     nonce.set_len(12)
-    let aad = Bytes.with_capacity(0) catch { return 7 }
+    let aad = Bytes.new()
     defer aad.drop()
-    let sealed = aes256_gcm_seal(key, nonce, aad, input) catch { return 8 }
+    let sealed = aes256_gcm_seal(key.as_slice(), nonce.as_slice(), aad.as_slice(), input.as_slice()) catch { return 8 }
     defer sealed.drop()
-    let opened = aes256_gcm_open(key, nonce, aad, sealed) catch { return 9 }
+    let opened = aes256_gcm_open(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice()) catch { return 9 }
     defer opened.drop()
-    return if opened.eq(input) { 42 } else { 10 }
+    return if opened.eq(input.as_slice()) { 42 } else { 10 }
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])

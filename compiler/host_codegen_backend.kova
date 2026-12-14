@@ -59,9 +59,9 @@ fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[Hcb
     return Ok(functions)
 }
 
-fn hcb_wasm_symbol(function: HcbFunction, gc: bool) -> bool {
+fn hcb_wasm_symbol(function: HcbFunction) -> bool {
     return !hws_is_standard(function.package_name) ||
-        (function.published && (!gc || !hws_gc_method(function.name)) && hws_stage1_package_function(function.name))
+        (function.published && hws_stage1_package_function(function.name))
 }
 
 fn hcb_lazy_routes(plan: HwsChunkPlan) -> HashMap[String, bool] {
@@ -125,6 +125,7 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
         let archive = if name == HWS_RUNTIME { base.core } else {
             base.packages.get(str_slice(name, 8, name.len())) ?? { return Err("missing WASM archive for " + name) }
         }
+        writer.field_bool("omit_islands", name == HWS_RUNTIME && !base.islands)
         writer.field_bool("whole_archive", name == HWS_RUNTIME && base.packages.is_empty())
         writer.begin_field_array("archives")
         writer.elem_str(archive)
@@ -144,8 +145,7 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
     writer.begin_field_array("exports")
     for function in module.functions {
         let symbol = function.signature.name
-        if function.is_extern || !function.location.is_pub || !hws_stage1_package_function(symbol) ||
-            (base.packages.contains("gc") && hws_gc_method(symbol)) { continue }
+        if function.is_extern || !function.location.is_pub || !hws_stage1_package_function(symbol) { continue }
         let filename = host_path_basename(function.source_file)
         for file in request.chunk.package.sources {
             if file.key == filename { writer.elem_str(symbol); break }
@@ -162,7 +162,6 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
 fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[String, String] {
     let plan = request.plan
     let name = request.chunk.package.name
-    let gc = request.base.packages.contains("gc")
     let routes = hcb_lazy_routes(plan)
     defer routes.drop()
     hcb_write_routes(writer, plan, state.functions)
@@ -179,7 +178,7 @@ fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBu
     writer.end_array()
     writer.begin_field_array("standard_imports")
     for function in state.functions {
-        if function.package_name != name && hws_is_standard(function.package_name) && hcb_wasm_symbol(function, gc) {
+        if function.package_name != name && hws_is_standard(function.package_name) && hcb_wasm_symbol(function) {
             writer.elem_str(function.name)
         }
     }
@@ -187,7 +186,7 @@ fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBu
     writer.begin_field_object("imports")
     for function in state.functions {
         let owner = function.package_name
-        if owner == name || !plan.indices.contains(owner) || !hcb_wasm_symbol(function, gc) { continue }
+        if owner == name || !plan.indices.contains(owner) || !hcb_wasm_symbol(function) { continue }
         let chunk = hws_chunk(plan, owner)
         if chunk.layer < 2 && !function.published { continue }
         writer.field_str(function.name, (if routes.contains(owner) { "keel:lazy/" } else { "" }) + chunk.logical_id)

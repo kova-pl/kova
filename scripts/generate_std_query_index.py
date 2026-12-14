@@ -442,7 +442,8 @@ def result(module, export, members=(), example=None, preferred="", imported=None
 def render(row):
     card = row.get("card")
     if not card:
-        lines = [row["symbol"], row.get("import"), row.get("signature")]
+        # query_record prepends the symbol from the first field of the JSON row.
+        lines = [row.get("import"), row.get("signature")]
     else:
         lines = [card["import"], card["constructor"], card["cleanup"], *card["members"],
                  *card["fields"], card["example"]]

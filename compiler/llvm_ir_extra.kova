@@ -164,6 +164,7 @@ struct LieLinkage {
     support_archive: String,
     has_archives: bool,
     whole_archive: bool,
+    omit_islands: bool,
 }
 
 fn lie_read_map(raw: String, out: HashMap[String, String]) {
@@ -192,6 +193,7 @@ fn lie_linkage(raw: String) -> Result[LieLinkage, String] {
         standard_imports: HashSet[String].create(), standard: hws_get(fields, "standard") == "true",
         archives: Vec[String].new(), has_archives: starts_with(trim_ascii(hws_get(fields, "archives")), "["),
         support_archive: hps_json_string(hws_get(fields, "support_archive")) ?? "",
+        omit_islands: hws_get(fields, "omit_islands") == "true",
         whole_archive: hws_get(fields, "whole_archive") == "true" }
     lie_read_map(hws_get(fields, "owners"), linkage.owners)
     lie_read_map(hws_get(fields, "lazy"), linkage.lazy)
@@ -480,7 +482,7 @@ fn lie_wasm_symbols(path: String) -> Result[Vec[String], String] {
     return hws_items(try hws_read(table))
 }
 
-fn lie_archive_exports(path: String, args: Vec[String]) -> Result[void, String] {
+fn lie_archive_exports(path: String, args: Vec[String], omit_islands: bool) -> Result[void, String] {
     let rows = try lie_wasm_symbols(path)
     defer rows.drop()
     let unique = HashSet[String].create()
@@ -491,6 +493,8 @@ fn lie_archive_exports(path: String, args: Vec[String]) -> Result[void, String] 
         let flags = hac_uint(row, "flags") ?? 0
         // WASM_SYMBOL_BINDING_LOCAL | WASM_SYMBOL_VISIBILITY_HIDDEN | WASM_SYMBOL_UNDEFINED
         if (flags & 22) != 0 { continue }
+        // Rooting even one export would pull the entire PIC island member into L0.
+        if omit_islands && host_path_basename(hac_text(row, "member")) == "island.o" { continue }
         let name = hac_text(row, "name")
         if unique.insert(name) { names.push(name) }
     }
@@ -535,7 +539,7 @@ pub fn lie_link_chunk(kir: String, target: String, opt: i64, debug: bool,
         else if kir == "" { args.push("--export-dynamic") }
         for archive in linkage.archives {
             if linkage.whole_archive { args.push(archive) }
-            else { try lie_archive_exports(archive, args) }
+            else { try lie_archive_exports(archive, args, linkage.omit_islands) }
         }
     }
     if linkage.support_archive != "" { args.push(linkage.support_archive) }
@@ -725,7 +729,7 @@ fn lie_trace_inputs(args: Vec[String], object: String, options: LilBackendOption
     let micro = lie_wasm_archive(roots, "libkeel_rt_micro" + suffix)
     let core = if micro != "" { micro } else { lie_wasm_archive(roots, "libkeel_rt_core" + suffix) }
     if micro != "" {
-        for pack in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
+        for pack in ["collections", "bytes", "err", "json", "debug", "task"] {
             let archive = lie_wasm_archive(roots, "libkeel_rt_" + pack + suffix)
             if archive != "" { args.push(archive) }
         }

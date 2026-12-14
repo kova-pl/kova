@@ -1327,7 +1327,7 @@ Status keel_llvm_bridge_wasm_symbols(const char* path, const char* output_path, 
             for (const auto& entry : object.symbols()) {
                 const auto& symbol = object.getWasmSymbol(entry);
                 result.emplace_back(llvm::json::Object{
-                    {"name", symbol.Info.Name.str()}, {"flags", symbol.Info.Flags}, {"kind", symbol.Info.Kind},
+                    {"member", object.getFileName().str()}, {"name", symbol.Info.Name.str()}, {"flags", symbol.Info.Flags}, {"kind", symbol.Info.Kind},
                     {"size", symbol.isTypeFunction() && !symbol.isUndefined() ? object.getSymbolSize(entry) : 0}
                 });
             }

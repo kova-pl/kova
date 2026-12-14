@@ -236,8 +236,8 @@ test("poll results are read from the slot before it is freed", async () => {
 })
 
 test("external runtime packs share env and fetch verifies SRI", async () => {
-  const core = "keel:keel_rt_core@00", gc = "keel:keel_rt_gc@01", app = "keel:app@02"
-  const staticURL = "https://cdn.example/wasm/gc.wasm"
+  const core = "keel:keel_rt_core@00", task = "keel:keel_rt_task@01", app = "keel:app@02"
+  const staticURL = "https://cdn.example/wasm/task.wasm"
   const files = {
     "https://app.example/core.wasm": makeChunk({seed: 1, runtime: true}),
     [staticURL]: makeChunk({seed: 42}),
@@ -246,9 +246,9 @@ test("external runtime packs share env and fetch verifies SRI", async () => {
   const digest = binary => "sha256-" + createHash("sha256").update(binary).digest("base64")
   const map = {
     entry: app,
-    imports: {[core]: "core.wasm", [gc]: staticURL, [app]: "app.wasm"},
-    preload: {[gc]: [core], [app]: [core, gc]},
-    integrity: {[gc]: digest(files[staticURL])},
+    imports: {[core]: "core.wasm", [task]: staticURL, [app]: "app.wasm"},
+    preload: {[task]: [core], [app]: [core, task]},
+    integrity: {[task]: digest(files[staticURL])},
   }
   let corrupt = true
   const loader = await createLoader(map, {
@@ -256,7 +256,7 @@ test("external runtime packs share env and fetch verifies SRI", async () => {
     fetch(url, options) {
       const binary = files[url.href]
       assert.ok(binary, url.href)
-      assert.equal(options.integrity, url.href === staticURL ? map.integrity[gc] : undefined)
+      assert.equal(options.integrity, url.href === staticURL ? map.integrity[task] : undefined)
       const body = url.href === staticURL && corrupt ? makeChunk({seed: 41}) : binary
       return fetch("data:application/wasm;base64," + Buffer.from(body).toString("base64"), options)
     },
