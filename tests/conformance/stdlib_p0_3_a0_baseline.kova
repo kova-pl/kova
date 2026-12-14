@@ -1,7 +1,7 @@
 import std.bytes.bytesize.{ByteSize}
 import std.sync.byte_channel.{ByteBoundedChannel}
 import std.time.{Deadline}
-import std.collections.{BitSet, Deque, HashMap, HashSet, PriorityQueue, SlotMap}
+import std.collections.{BitSet, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec}
 import std.collections.btree.{BTreeMap, BTreeSet}
 import std.collections.lru.{LruCache}
 import std.collections.ring_buf.{RingBuf}
@@ -192,35 +192,9 @@ fn check_collection_cleanup() -> void {
     seen.assert_empty()
 }
 
-// Cleanup closures share the count and up to three observed values.
-struct CleanupLog {
-    count: []mut i64,
-    values: []mut i64,
-}
-
-impl CleanupLog {
-    fn push(self, value: i64) {
-        self.values[self.count[0]] = value
-        self.count[0] += 1
-    }
-
-    fn clear(self) { self.count[0] = 0 }
-    fn len(self) -> i64 { return self.count[0] }
-}
-
 struct CleanupFixture { map: HashMap[i64, Bytes] }
 
-fn check_map_cleanup_alias(destroy: bool) -> void {
-    let mut map = HashMap[i64, Bytes].new()
-    for key in 1..5 {
-        let value = Bytes.from_str(fmt_i64(key)) catch { assert(false); return }
-        let _ = map.insert(key, move value)
-    }
-    let removed = map.remove(1) ?? { assert(false); return }
-    removed.drop()
-
-    let mut alias: []mut CleanupFixture = [CleanupFixture { map: move map }]
-    let seen = CleanupLog { count: [0], values: [0, 0, 0] }
+fn cleanup_map(alias: []mut CleanupFixture, destroy: bool, seen: CleanupEvents) -> void {
     let cleanup = |key: i64, value: Bytes| {
         assert_eq(alias[0].map.iter_len(), 0)
         assert_eq(alias[0].map.len(), 0)
@@ -233,17 +207,39 @@ fn check_map_cleanup_alias(destroy: bool) -> void {
         alias[0].map.destroy_with(cleanup)
     } else {
         alias[0].map.clear_with(cleanup)
-        assert(alias[0].map.is_empty())
+    }
+}
+
+fn check_map_cleanup_alias(destroy: bool) -> void {
+    let mut map = HashMap[i64, Bytes].new()
+    for key in 1..5 {
+        let value = Bytes.from_str(fmt_i64(key)) catch { assert(false); return }
+        let _ = map.insert(key, move value)
+    }
+    let removed = map.remove(1) ?? { assert(false); return }
+    removed.drop()
+
+    let seen = CleanupEvents { entries: ByteBoundedChannel[i64].create(3 * 8) }
+    defer seen.entries.destroy()
+    if destroy {
+        cleanup_map([CleanupFixture { map: move map }], true, seen)
+    } else {
+        let mut fixtures = Vec[CleanupFixture].new()
+        defer fixtures.drop()
+        fixtures.push(CleanupFixture { map: move map })
+        cleanup_map(fixtures.as_mut_slice(), false, seen)
+        let mut fixture = fixtures.pop() ?? { assert(false); return }
+        assert(fixture.map.is_empty())
         let value = Bytes.from_str("reused") catch { assert(false); return }
-        let _ = alias[0].map.insert(4, move value)
-        assert_eq(alias[0].map.iter_len(), 1)
-        assert_eq(alias[0].map.index_of(4), Some(0))
-        alias[0].map.destroy_with(|_, value| { value.drop() })
+        let _ = fixture.map.insert(4, move value)
+        assert_eq(fixture.map.iter_len(), 1)
+        assert_eq(fixture.map.index_of(4), Some(0))
+        fixture.map.destroy_with(|_, value| { value.drop() })
     }
-    assert_eq(seen.len(), 3)
-    for index in 0..3 {
-        assert_eq(seen.values[index], index + 2)
-    }
+    seen.expect(2)
+    seen.expect(3)
+    seen.expect(4)
+    seen.assert_empty()
 }
 
 @test("HashMap cleanup detaches live entries before callbacks read an alias")
