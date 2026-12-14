@@ -273,8 +273,9 @@ static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG d
 
 int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) {
     if (name[0] == '.' && name[1] == '\0') {
-        HANDLE file = ReOpenFile(HANDLE_OF(parent), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
-        return file == INVALID_HANDLE_VALUE ? -keel_pal_fs_errno() : (int64_t)(intptr_t)file;
+        // An empty NT relative name reopens the pinned directory itself. A stream
+        // needs both FILE_READ_ATTRIBUTES for stat and FILE_LIST_DIRECTORY for scans.
+        return nt_child(parent, "", PAL_FS_DIR | PAL_FS_READ, 1);
     }
     return nt_child(parent, name, mode, mode & PAL_FS_EXCLUSIVE ? 2 : mode & PAL_FS_CREATE ? 3 : 1);
 }
