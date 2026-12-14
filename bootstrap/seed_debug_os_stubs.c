@@ -1,6 +1,5 @@
 /* The portable seed and temporary Stage-1 need host I/O before the Kova
  * runtime exists. Keep their compatibility entry points in the seed link. */
-#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_mem.h"
@@ -169,21 +168,6 @@ int64_t keel_rt_host_write(int fd, const char* bytes, int64_t count) {
 
 int64_t keel_rt_host_total_memory_bytes(void) { return kova_pal_host_total_memory_bytes(); }
 int64_t keel_rt_host_avail_memory_bytes(void) { return kova_pal_host_avail_memory_bytes(); }
-
-void keel_crypto_wipe_buffer(int64_t out) {
-    if (!out) return;
-    kova_pal_crypto_wipe((uint8_t*)keel_bytes_data(out), (size_t)keel_bytes_len(out));
-    keel_bytes_commit(out, 0);
-}
-
-int32_t keel_crypto_random_buffer(int64_t out) {
-    if (!out) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    int64_t size = keel_bytes_capacity(out);
-    int32_t status = keel_crypto_random_bytes((uint8_t*)keel_bytes_data(out), (size_t)size);
-    if (!status) keel_bytes_commit(out, size);
-    return status;
-}
 
 /* Optional CLI services and simulation are unavailable during bootstrap. */
 int keel_rt_host_audit_write(const char* path, const char* record, int64_t length) {

@@ -22,43 +22,44 @@ struct TypedBuffer {
     pins: u32,
 }
 
-extern "C" fn aligned_alloc(alignment: usize, size: usize) -> usize
-extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> usize
-extern "C" fn _aligned_free(data: usize)
+extern "C" fn keel_mem_aligned_alloc(alignment: usize, size: usize) -> usize
+extern "C" fn keel_mem_aligned_free(data: usize)
 extern "C" fn keel_wasm_aligned_alloc(alignment: usize, size: usize) -> usize
 
-fn c_aligned_alloc(size: usize, alignment: usize) -> usize {
+fn pal_aligned_alloc(size: usize, alignment: usize) -> usize {
     let mask = alignment - 1
     if size > ~(0 as usize) - mask { return 0 }
-    return unsafe { aligned_alloc(alignment, (size + mask) & ~mask) }
+    return unsafe { keel_mem_aligned_alloc(alignment, (size + mask) & ~mask) }
+}
+
+fn pal_aligned_release(data: usize, size: usize) {
+    unsafe { keel_mem_aligned_free(data) }
+    account_bytes(size, 0)
 }
 
 @cfg(target_os: "macos")
-fn allocate_aligned(size: usize, alignment: usize) -> usize { return c_aligned_alloc(size, alignment) }
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return pal_aligned_alloc(size, alignment) }
 
 @cfg(target_os: "linux")
-fn allocate_aligned(size: usize, alignment: usize) -> usize { return c_aligned_alloc(size, alignment) }
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return pal_aligned_alloc(size, alignment) }
 
 @cfg(target_os: "windows")
-fn allocate_aligned(size: usize, alignment: usize) -> usize { return unsafe { _aligned_malloc(size, alignment) } }
+fn allocate_aligned(size: usize, alignment: usize) -> usize { return pal_aligned_alloc(size, alignment) }
 
 @cfg(target_os: "unknown")
 fn allocate_aligned(size: usize, alignment: usize) -> usize { return unsafe { keel_wasm_aligned_alloc(alignment, size) } }
 
 @cfg(target_os: "macos")
-fn aligned_release(data: usize, size: usize) { release(data, size) }
+fn aligned_release(data: usize, size: usize) { pal_aligned_release(data, size) }
 
 @cfg(target_os: "linux")
-fn aligned_release(data: usize, size: usize) { release(data, size) }
+fn aligned_release(data: usize, size: usize) { pal_aligned_release(data, size) }
+
+@cfg(target_os: "windows")
+fn aligned_release(data: usize, size: usize) { pal_aligned_release(data, size) }
 
 @cfg(target_os: "unknown")
 fn aligned_release(data: usize, size: usize) { release(data, size) }
-
-@cfg(target_os: "windows")
-fn aligned_release(data: usize, size: usize) {
-    unsafe { _aligned_free(data) }
-    account_bytes(size, 0)
-}
 
 fn heap_data(size: usize, alignment: usize) -> usize {
     if !allow_allocation() { return 0 }
@@ -125,10 +126,10 @@ fn create_owned(element_size: i64, alignment: i64, capacity: i64) -> i64 {
 fn clone_owned(handle: i64) -> i64 {
     if handle == 0 { return 0 }
     let source = unsafe { *buffer_at(handle) }
-    if source.len() == 0 {
+    if source.len == 0 {
         return create_owned(builtin.lossy_to[i64](source.element_size), builtin.lossy_to[i64](source.element_align), 0)
     }
-    let len = builtin.lossy_to[usize](source.len())
+    let len = builtin.lossy_to[usize](source.len)
     let bytes = len * source.element_size
     let mask = source.element_align - 1
     let padding = if source.element_align > alignof[TypedBuffer]() as usize { mask } else { 0 }
@@ -144,7 +145,7 @@ fn clone_owned(handle: i64) -> i64 {
     let buffer = buffer_at(target)
     unsafe {
         *buffer = TypedBuffer {
-            data: builtin.lossy_to[i64](data), len: source.len(), capacity: len,
+            data: builtin.lossy_to[i64](data), len: source.len, capacity: len,
             element_size: source.element_size, element_align: source.element_align,
             arena: 0, embedded_bytes: embedded, version: 0, pins: 0,
         }

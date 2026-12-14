@@ -10,7 +10,7 @@ import shutil
 import sys
 import tempfile
 from urllib.parse import quote
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -101,7 +101,8 @@ def resolve(manifest, explicit_dir=None, verify_only=False):
         try:
             with tempfile.NamedTemporaryFile(dir=directory, prefix=".kova-seed-", suffix=".tmp", delete=False) as out:
                 temp = Path(out.name)
-                with urlopen(url, timeout=60) as source:
+                req = Request(url, headers={"User-Agent": "kova-bootstrap-seed-fetcher/1"})
+                with urlopen(req, timeout=120) as source:
                     while True:
                         chunk = source.read(1024 * 1024)
                         if not chunk:
@@ -121,20 +122,26 @@ def main():
     parser.add_argument("--seed-dir", type=Path, help="verify and use this offline directory")
     parser.add_argument("--verify-only", action="store_true", help="do not download seeds")
     parser.add_argument("--format", choices=("directory", "json"), default="directory")
-    parser.add_argument("--verify-file", type=Path, help="verify this bitcode file against the manifest")
-    parser.add_argument("--output", type=Path, help="copy bitcode to this path and verify the copy")
+    parser.add_argument("--verify-file", type=Path, help="verify this seed file against the manifest")
+    parser.add_argument("--kind", choices=("bitcode", "rt_bitcode", "seed"), default="bitcode",
+                        help="manifest entry kind to verify when using --verify-file")
+    parser.add_argument("--output", type=Path, help="copy verified seed to this path and verify the copy")
     args = parser.parse_args()
     try:
         if args.verify_file:
             fields = manifest_fields(args.manifest)
             seed_specs(fields)  # Validate all manifest metadata first.
+            size_key = f"{args.kind}_bytes"
+            sha_key = f"{args.kind}_sha256"
+            if size_key not in fields or sha_key not in fields:
+                raise ValueError(f"manifest lacks {args.kind} metadata")
             source = args.verify_file
             if args.output:
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, args.output)
                 source = args.output
             try:
-                verify(source, int(fields["bitcode_bytes"]), fields["bitcode_sha256"])
+                verify(source, int(fields[size_key]), fields[sha_key])
             except (OSError, ValueError):
                 if args.output:
                     args.output.unlink(missing_ok=True)
@@ -146,8 +153,13 @@ def main():
             directory = resolve(args.manifest, args.seed_dir, args.verify_only)
             if args.format == "json":
                 fields = manifest_fields(args.manifest)
-                print(json.dumps({"bitcode": str(directory / fields["bitcode_file"]),
-                                  "kir": str(directory / fields["seed_file"])}))
+                payload = {
+                    "bitcode": str(directory / fields["bitcode_file"]),
+                    "kir": str(directory / fields["seed_file"]),
+                }
+                if fields.get("rt_bitcode_file"):
+                    payload["rt_bitcode"] = str(directory / fields["rt_bitcode_file"])
+                print(json.dumps(payload))
             else:
                 print(directory)
     except (OSError, ValueError, KeyError) as error:

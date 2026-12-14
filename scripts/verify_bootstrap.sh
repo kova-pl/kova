@@ -213,7 +213,7 @@ if [[ ! "$cgu_count" =~ ^(auto|[1-9]|[1-5][0-9]|6[0-4])$ ]]; then
 fi
 
 # Recover a pending publication before checking the seed manifest and bytes.
-seed_publication "$ROOT_DIR/bootstrap" -- python3 "$ROOT_DIR/scripts/fetch_bootstrap_seeds.py" --manifest "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt"
+seed_publication "$ROOT_DIR/bootstrap" -- python3 "$ROOT_DIR/scripts/fetch_bootstrap_seeds.py" --manifest "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" --format json
 
 echo "[1/5] Build public kova (Stage-1)"
 seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova

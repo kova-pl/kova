@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# Combined C runtime after Waves 4A through 4E.
-DEFAULT_MAX_LINES = 30_876
+# Combined C runtime after KOV-1434 (pure-Kova types + dual bitcode seed cutover).
+DEFAULT_MAX_LINES = 30_160
 
 
 def main():

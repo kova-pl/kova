@@ -18,7 +18,7 @@ option(KOVA_STATIC_TOOLCHAIN
     "Build static/self-contained host compiler binaries (Linux musl -static, macOS 13.0 static archives, Windows /MT)"
     OFF)
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
-option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
+option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" ON)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()
@@ -210,6 +210,8 @@ if(KEEL_BOOTSTRAP_SEED STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_se
 endif()
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc" CACHE FILEPATH
     "Path to the Stage-1 LLVM bitcode bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
+set(KOVA_BOOTSTRAP_RT_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/kova_rt_seed.bc" CACHE FILEPATH
+    "Path to the Stage-0 runtime LLVM bitcode bootstrap seed")
 
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     if(NOT EXISTS "${KEEL_PREBUILT_STAGE1_COMPILER}" OR IS_DIRECTORY "${KEEL_PREBUILT_STAGE1_COMPILER}")
@@ -243,9 +245,13 @@ if(NOT _kova_seed_result STREQUAL "0")
 endif()
 string(JSON _kova_seed_bitcode GET "${_kova_seed_paths}" bitcode)
 string(JSON _kova_seed_kir GET "${_kova_seed_paths}" kir)
+string(JSON _kova_seed_rt_bitcode ERROR_VARIABLE _kova_seed_rt_err GET "${_kova_seed_paths}" rt_bitcode)
 if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
     # Keep the cache entry unchanged so subsequent configurations re-resolve it.
     set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
+endif()
+if(_kova_seed_rt_bitcode AND KOVA_BOOTSTRAP_RT_SEED STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/kova_rt_seed.bc")
+    set(KOVA_BOOTSTRAP_RT_SEED "${_kova_seed_rt_bitcode}")
 endif()
 include(cmake/KeelToolchainCache.cmake)
 
@@ -607,14 +613,13 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_core.c
     runtime/native/rt_wasm_waker.c
     runtime/native/rt_mem_storage.c
-    runtime/native/rt_retry_counter.c
     runtime/native/rt_types_core.c
     runtime/native/rt_async_frame_pal.c
 )
-set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
-set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
+set(_keel_wasm_collections_sources)
+set(_keel_wasm_bytes_sources)
 set(_keel_wasm_err_sources runtime/native/rt_cold_storage_pal.c)
-set(_keel_wasm_json_sources runtime/native/rt_wasm_json.c)
+set(_keel_wasm_json_sources runtime/native/rt_wasm_json_strings.c)
 set(_keel_wasm_debug_sources runtime/native/rt_wasm_debug.c)
 set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
 set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
@@ -633,16 +638,13 @@ set(_kova_native_core_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/testing.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/test_domain.kova")
+if(NOT KOVA_RT_PURE_TYPES)
+    message(FATAL_ERROR "KOVA_RT_PURE_TYPES=OFF is no longer supported; replaced C runtime type sources have been removed in favor of dual bitcode seeds (kova_rt_seed.bc) and pure-Kova runtime modules")
+endif()
 if(KOVA_RT_PURE_TYPES)
     if(KEEL_PREBUILT_RUNTIME_DIR OR KEEL_PREBUILT_STAGE1_COMPILER OR _keel_compiler_only)
         message(FATAL_ERROR "KOVA_RT_PURE_TYPES requires a source runtime and a relinkable Stage-1")
     endif()
-    set(_kova_seed_type_sources
-        runtime/native/rt_retry_counter.c
-        ${_kova_native_collections_sources}
-        ${_kova_native_bytes_sources}
-        runtime/native/rt_wasm_json.c)
-    list(REMOVE_ITEM _kova_native_micro_sources runtime/native/rt_retry_counter.c)
     set(_kova_native_collections_sources)
     set(_kova_native_bytes_sources)
     set(_kova_native_retry_counter "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/retry_counter.kova")
@@ -1689,6 +1691,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         add_library(keel_seed_debug_os_stubs OBJECT bootstrap/seed_debug_os_stubs.c)
         target_include_directories(keel_seed_debug_os_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_debug_os_inputs "$<TARGET_OBJECTS:keel_seed_debug_os_stubs>")
+        add_library(keel_seed_crypto_buf_stubs OBJECT bootstrap/seed_crypto_buf_stubs.c)
+        target_include_directories(keel_seed_crypto_buf_stubs PRIVATE runtime/abi/include runtime/native)
+        set(_keel_seed_crypto_buf_inputs "$<TARGET_OBJECTS:keel_seed_crypto_buf_stubs>")
         add_library(keel_seed_fs_cache_stubs OBJECT bootstrap/seed_fs_cache_stubs.c)
         target_include_directories(keel_seed_fs_cache_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_fs_cache_inputs "$<TARGET_OBJECTS:keel_seed_fs_cache_stubs>")
@@ -1714,7 +1719,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
             ${_keel_seed_fs_cache_inputs}
-            ${_kova_seed_type_sources})
+            ${_keel_seed_crypto_buf_inputs})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
         if(MSVC)
@@ -2103,6 +2108,24 @@ set(_keel_bootstrap_std_env
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     list(APPEND _keel_bootstrap_std_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
 endif()
+set(_keel_rt_seed_obj)
+set(_keel_rt_seed_option)
+if(TARGET kova-seed-boot AND NOT KEEL_PREBUILT_RUNTIME_DIR AND NOT _keel_compiler_only AND KOVA_BOOTSTRAP_RT_SEED)
+    set(_keel_rt_seed_obj "${_keel_seed_dir}/rt_seed.o")
+    set(_keel_rt_seed_option "--link-lib=${_keel_rt_seed_obj}")
+    set(_keel_verified_rt_seed "${_keel_seed_dir}/verified-rt-seed.bc")
+    add_custom_command(
+        OUTPUT "${_keel_rt_seed_obj}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
+        COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${KOVA_BOOTSTRAP_SEED_MANIFEST}"
+                --kind rt_bitcode --verify-file "${KOVA_BOOTSTRAP_RT_SEED}" --output "${_keel_verified_rt_seed}"
+        COMMAND "$<TARGET_FILE:kova-seed-boot>" --emit-object "${_keel_verified_rt_seed}" "${_keel_rt_seed_obj}"
+                --opt=2
+        DEPENDS kova-seed-boot "${KOVA_BOOTSTRAP_RT_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
+        VERBATIM
+        COMMENT "Materializing Stage-0 runtime types from portable LLVM bitcode"
+    )
+endif()
 if(KEEL_BOOTSTRAP_FROM_SEED)
     if(UNIX)
         # The portable seed emits suspension attributes after debug metadata.
@@ -2119,12 +2142,15 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 --verify-file "${KEEL_BOOTSTRAP_SEED}" --output "${_keel_verified_seed}"
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+                ${_keel_seed_link_before} "${_keel_seed_obj}" ${_keel_rt_seed_obj} $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
+                ${_keel_seed_crypto_buf_inputs}
                 "${_keel_seed_context_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+                ${_keel_rt_seed_obj}
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
+                ${_keel_seed_crypto_buf_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
@@ -2145,11 +2171,11 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
-            --self-link ${_keel_seed_context_option}
+            --self-link ${_keel_seed_context_option} ${_keel_rt_seed_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
+        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs} ${_keel_rt_seed_obj}
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
-                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
+                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_rt_seed_obj})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -2162,7 +2188,7 @@ add_custom_command(
             ${_keel_stage1_bootstrap_command}
             build "${_keel_bootstrap_entry}"
             -o "${_keel_stage1_exe}"
-            --self-link ${_keel_seed_context_option}
+            --self-link ${_keel_seed_context_option} ${_keel_rt_seed_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
@@ -2480,6 +2506,8 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_io_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_fs_cache_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_debug_os_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_crypto_buf_stubs.c"
+                "${KOVA_BOOTSTRAP_RT_SEED}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_flight_compat.c"
@@ -3923,11 +3951,7 @@ endif()
 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c)
-    if(KOVA_RT_PURE_TYPES)
-        target_link_libraries(kova_rt_wasm_json_tests PRIVATE keel_rt kova_rt_core keel_rt)
-    else()
-        target_sources(kova_rt_wasm_json_tests PRIVATE runtime/native/rt_wasm_json.c)
-    endif()
+    target_link_libraries(kova_rt_wasm_json_tests PRIVATE keel_rt kova_rt_core keel_rt)
     target_include_directories(kova_rt_wasm_json_tests PRIVATE runtime/abi/include)
     keel_enable_warnings(kova_rt_wasm_json_tests)
     add_test(NAME kova_rt_wasm_json_tests COMMAND kova_rt_wasm_json_tests)
