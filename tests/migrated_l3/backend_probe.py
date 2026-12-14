@@ -2,13 +2,13 @@
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 
-from compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
+from compiler_sidecar import stage_shared_bridge
 
-
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stage_stage1_test_harness import seed_compiler_source, stage_whitebox
 
 
 def build_probe(compiler, work, source, *, env=None, opt=0):
@@ -20,14 +20,9 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     # Keep both relative and stage1-qualified imports on one source tree.
     source_root = work / "source"
     stage1 = source_root / "compiler"
-    shutil.copytree(ROOT / "compiler", stage1)
-    for tree in ("std", "runtime", "x", "core"):
-        shutil.copytree(ROOT / tree, source_root / tree)
-    environment["KEEL_INSTALLED_ROOT"] = str(source_root)
+    staged_compiler, staged_env = stage_whitebox(compiler, source_root)
+    environment.update(staged_env)
     environment["KEEL_SOURCE_ROOT"] = str(source_root)
-    environment["KEEL_STD_DIR"] = str(source_root / "std")
-    environment["KOVA_STD_DIR"] = str(source_root / "std")
-    staged_compiler = stage_distribution_compiler(compiler, source_root)
     if "import kova_s1\n" in source:
         driver = stage1 / "kova_s1.kova"
         driver.write_text(driver.read_text(encoding="utf-8").replace(
@@ -45,7 +40,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     }
 """, 1)
     entry = stage1 / "backend-probe.kova"
-    entry.write_text(source, encoding="utf-8")
+    entry.write_text(seed_compiler_source(entry.name, source), encoding="utf-8")
     output = work / ("backend-probe" + compiler.suffix)
     result = subprocess.run(
         [str(staged_compiler), "build", str(entry), "--self-link", f"--opt={opt}", "-o", str(output)],
