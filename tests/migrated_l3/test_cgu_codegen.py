@@ -666,7 +666,10 @@ CTX_SLOT other "widget-fp" "widget.slot"
                        for line in debug_map.splitlines() if " OSO " in line]
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
-                self.assertTrue((self.work / obj).is_file(), obj)
+                # ld records static archive members as archive.a(member.o).
+                archive = re.fullmatch(r"(.+\.a)\([^()]+\)", str(obj))
+                path = self.work / (archive[1] if archive else obj)
+                self.assertTrue(path.is_file(), obj)
 
     def test_retained_self_link_archive_uses_the_cgu_cache(self):
         self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="",
