@@ -328,7 +328,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         )
         self.assertEqual(first_obj.read_bytes(), second_obj.read_bytes())
         debug = self.debug_file(first)
-        text = self.dwarfdump_debug(debug)
+        text = self.kova_debug_info(debug)
         self.assertIn('DW_AT_comp_dir\t(".")', text)
         self.assertIn('DW_AT_call_file\t("/keel-ws/app/src/main.kova")', text)
         self.assertIn('DW_AT_call_file\t("/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova")', text)
@@ -343,6 +343,14 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         if sys.platform == "darwin":
             return executable.with_name(executable.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / executable.name
         return executable.with_name(executable.name + ".debug")
+
+    def kova_debug_info(self, path):
+        # dsymutil also collects Clang runtime units, which may have full
+        # debug info and relative C source paths even in a release sidecar.
+        units = self.dwarfdump_debug(path).split("DW_TAG_compile_unit")[1:]
+        kova = [unit for unit in units if 'DW_AT_producer\t("kova ' in unit]
+        self.assertTrue(kova, f"No Kova compilation unit in {path}")
+        return "\n".join(kova)
 
     def dwarfdump_debug(self, path):
         self.need_dwarf()
@@ -383,7 +391,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
     def test_external_source_paths(self):
         # test_debug_decode.cpp:156-181. path_virtualizer itself is blocker 1.
         first, first_obj = self.link(self.kir("../dep-a/src/../util.kova", "../dep-b/util.kova"), "external-a")
-        text = self.dwarfdump_debug(self.debug_file(first))
+        text = self.kova_debug_info(self.debug_file(first))
         self.assertIn('DW_AT_name\t("/keel-ext/', text)
         self.assertIn('DW_AT_comp_dir\t(".")', text)
         metadata = "\n".join(line for line in text.splitlines() if "DW_AT" in line)
