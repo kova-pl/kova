@@ -4054,6 +4054,13 @@ endif()
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
+
+add_executable(kova_pal_windows_env_tests tests/test_pal_windows_env.c)
+set_target_properties(kova_pal_windows_env_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+target_include_directories(kova_pal_windows_env_tests PRIVATE runtime/native)
+keel_enable_warnings(kova_pal_windows_env_tests)
+add_test(NAME kova_pal_windows_env_tests COMMAND kova_pal_windows_env_tests)
+
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub keel_rt_obs_stub)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
