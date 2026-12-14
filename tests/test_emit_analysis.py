@@ -546,7 +546,7 @@ pub fn leak() -> Window {
 }
 """)
     diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["targets"][0]["diagnostics"]
-    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", "x/example.kova")]
+    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", str(module.resolve()))]
 
 
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:
