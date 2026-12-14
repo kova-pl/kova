@@ -119,18 +119,19 @@ fn server_test_policy() {
     let missing_ca = ObsMtlsConfig { cert: "server.pem", key: "server.key", client_ca: "" }
     assert_msg(obs_mtls_listen("127.0.0.1", 0, missing_ca).is_err(), "never downgrade to server-only TLS")
     let state = server_test_state(); defer state.drop()
-    let config = server_test_config(state); defer server_test_config_destroy(config)
-    let server = obs_server_create(config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(server)
+    let mut config = server_test_config(state)
+    let server = obs_server_create(move config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(server)
     let good_manifest = server_test_manifest(); defer good_manifest.drop()
-    let build = config.targets.index_get(0).build_id
-    assert_msg(obs_server_manifest_valid(good_manifest, build), "v1 manifest")
+    let mut build = server_test_bytes(32); defer build.drop()
+    build.set(0, 98) catch { assert_msg(false, "build pin"); return }
+    assert_msg(obs_server_manifest_valid(good_manifest.as_slice(), build.as_slice()), "v1 manifest")
     for at in [0, 32, 36, 38, 39] {
         let corrupt = good_manifest.slice_owned(0, 256) catch { assert_msg(false, "manifest copy"); return }
         server_test_put(corrupt, at, 1, 0)
-        assert_msg(!obs_server_manifest_valid(corrupt, build), "build, anchor and mask checks"); corrupt.drop()
+        assert_msg(!obs_server_manifest_valid(corrupt.as_slice(), build.as_slice()), "build, anchor and mask checks"); corrupt.drop()
     }
     let short_manifest = good_manifest.slice_owned(0, 255) catch { assert_msg(false, "short manifest"); return }
-    assert_msg(!obs_server_manifest_valid(short_manifest, build), "fixed manifest size"); short_manifest.drop()
+    assert_msg(!obs_server_manifest_valid(short_manifest.as_slice(), build.as_slice()), "fixed manifest size"); short_manifest.drop()
     let manifest = server_test_request(1, "app.sock"); defer manifest.payload.drop()
     let overview = server_test_request(2, "app.sock"); defer overview.payload.drop()
     let open = server_test_request(3, "app.sock"); defer open.payload.drop()
@@ -170,12 +171,12 @@ fn server_test_policy() {
     bad = manifest; bad.status = OBS_PARTIAL; server_test_status(server, "reader", bad, OBS_BAD_REQUEST)
     let short = server_test_request(1, "app.sock"); defer short.payload.drop()
     let mut short_auth = short; short_auth.opcode = 2; server_test_status(server, "reader", short_auth, OBS_BAD_REQUEST)
-    let invalid_config = server_test_config(state); defer server_test_config_destroy(invalid_config)
-    invalid_config.targets.push(invalid_config.targets.index_get(0))
-    assert_msg(obs_server_create(invalid_config).is_err(), "duplicate target configuration")
-    let _deduplicated = invalid_config.targets.pop()
-    // The policy owns copies of pins, independent of its caller's buffers.
-    server_test_put(config.targets.index_get(0).build_id, 0, 1, 99)
+    let mut invalid_config = server_test_config(state)
+    let duplicate_build = server_test_bytes(32)
+    invalid_config.targets.push(ObsServerTarget { instance: "app.sock", build_id: move duplicate_build })
+    assert_msg(obs_server_create(move invalid_config).is_err(), "duplicate target configuration")
+    // Mutating an independent expected pin cannot change the transferred policy.
+    build.set(0, 99) catch { assert_msg(false, "independent build pin"); return }
     server_test_status(server, "reader", manifest, OBS_OK)
     obs_server_close(server); obs_server_close(server)
     server_test_status(server, "reader", manifest, OBS_UNAVAILABLE); assert_eq(obs_server_active_sessions(server), 0)
