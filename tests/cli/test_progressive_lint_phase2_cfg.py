@@ -439,6 +439,7 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_blocking_foreign_call_requires_a_suspending_caller(self):
         path = self.source("""
+            import std.bytes.bytesize.{ByteSize}
             import std.fs.{OsFs}
 
             extern "C" fn sleep(seconds: u32) -> u32
@@ -458,7 +459,7 @@ fn assertion_test() { builtin.assert(true) }
             }
             @io
             pub fn reads_file(fs: OsFs) -> i64 {
-                let text = fs.read_to_string("input", 1024) catch { "" }
+                let text = fs.read_to_string("input", ByteSize.b(1024)) catch { "" }
                 let result = select { tick_ns(1) => 1, canceled => 2 }
                 return text.len() + result
             }

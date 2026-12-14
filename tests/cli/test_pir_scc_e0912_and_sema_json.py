@@ -123,6 +123,7 @@ import stage1.pir.pir_grammar.{PIR_CALL}
 import stage1.pir.pir_model.{PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
+import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 import std.process.{env_get}
 
@@ -192,7 +193,7 @@ fn typed_forms(text: String) -> bool {
 fn main() -> i64 {
     let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
     defer fs.destroy()
-    let text = fs.read_to_string("scc.kir", 4096) catch { return 2 }
+    let text = fs.read_to_string("scc.kir", ByteSize.b(4096)) catch { return 2 }
     let parsed = lkp_parse_kir(text) catch { return 3 }
     defer lkp_free_module(parsed)
     let pir = lkp_to_pir_lowered(parsed, "scc.kova") catch { return 4 }
@@ -236,7 +237,7 @@ fn main() -> i64 {
         _ => { return 13 },
     }
     assert(!decoded.is_publishable())
-    let typed = fs.read_to_string("typed.kir", 2097152) catch { return 9 }
+    let typed = fs.read_to_string("typed.kir", ByteSize.b(2097152)) catch { return 9 }
     assert(typed_forms(typed))
     return 0
 }
