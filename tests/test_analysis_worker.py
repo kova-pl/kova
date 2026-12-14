@@ -427,7 +427,10 @@ def check_warm_edit_latency(project):
                     samples.append(elapsed)
             edited.write_text(module(17, 140), newline="\n")
             assert output.read_bytes() == export(entry, project / "clean.json")
-            assert len(json.loads(output.read_bytes())["packages"]) == 50
+            # The implicit prelude is separate from the 50 fixture packages.
+            packages = json.loads(output.read_bytes())["packages"]
+            names = sorted(p["name"] for p in packages if p["name"] != "std.prelude")
+            assert names == [f"p{i:03}" for i in range(50)], names
             # Closing stdin also exits successfully.
 
         p50 = statistics.median(samples)

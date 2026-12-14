@@ -659,14 +659,7 @@ fn assertion_test() { builtin.assert(true) }
     def test_agent_preset_stays_quiet_on_std(self):
         standard = ROOT / "std"
         report = json.loads(self.invoke(standard, "--preset=agent", status=1, timeout=900))
-        # Directory discovery includes these API reference examples.
-        references = {
-            "collections/btree/btree_contract.kova", "collections/lru/lru_contract.kova",
-            "iter/generic/iterator_contract.kova", "sync/rwlock/rwlock_reference.kova",
-            "unicode/text/text_reference.kova",
-        }
-        failed = {Path(item["file"]).relative_to(standard).as_posix() for item in report["errors"]}
-        self.assertLessEqual(failed, references)
+        self.assertEqual(report["errors"], [])
         targets = [path for path in standard.rglob("*.kova") if path.name != "mod.kova"]
         self.assertEqual(report["checked"], len(targets))
         phase_two = [item for item in report["warnings"] if item["code"] in PHASE_TWO]

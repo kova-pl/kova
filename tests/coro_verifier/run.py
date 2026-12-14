@@ -110,12 +110,21 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     args = (compiler, "build", project, f"-O{opt}", "-o", exe)
     run(*args, cwd=project, env=env)
     leaf.write_text(prefix + "{ unsafe { keel_coro_yield() } }\n", encoding="utf-8")
-    result = run(*args, cwd=project, env=env, expected=1)
-    assert "package patch candidate: leaf" in result.stderr, result.stderr
-    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
-    result = run(*args, cwd=project, env=env, expected=1)
-    assert "whole-program frontend cache hit" in result.stderr, result.stderr
-    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    # std.mem brings in generic trait impls, so the arena case requires a
+    # full reload. A failed reload leaves the last successful entry intact.
+    fallback = "previous entry cannot patch @project/src/leaf/leaf.kova"
+    events = (fallback, fallback) if scalar_view else (
+        "package patch candidate: leaf", "whole-program frontend cache hit",
+    )
+    for event in events:
+        result = run(*args, cwd=project, env=env, expected=1)
+        assert event in result.stderr, result.stderr
+        assert "[E0912]" in result.stderr, result.stderr
+        assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    if scalar_view:
+        leaf.write_text(prefix + "{}\n", encoding="utf-8")
+        result = run(*args, cwd=project, env=env)
+        assert "whole-program frontend cache hit" in result.stderr, result.stderr
 
 
 def public(compiler, work, opt):
