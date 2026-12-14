@@ -1,5 +1,6 @@
 // Mach-O LLD accepts -stack_size but leaves LC_MAIN.stacksize at zero.
 // Finish the thin executable before publishing it, without an external signer.
+#define _DARWIN_C_SOURCE
 #include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <errno.h>
