@@ -77,6 +77,7 @@ def seed_compiler_source(name, text):
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
             "host_debug_format.kova": 'Bytes.create() catch { return Err("cannot write " + path) }',
+            "obs_server.kova": "Bytes.create() catch { return None }",
             "table_derive_json.kova": "Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }",
             "wasm32_direct_emitter.kova": "try Bytes.create()",
             "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
