@@ -186,7 +186,7 @@ def prepare_sources(checkout, root, mem_source="mem.kova", *, portable_seed=Fals
     shutil.copytree(checkout / "core", root / "core")
     staged_rt = root / "runtime"
     shutil.copytree(checkout / "runtime", staged_rt)
-    if pinned:
+    if pinned and not stage1_tests:
         atomic = (checkout / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
         (root / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
         (staged_rt / "atomic.kova").write_text(
