@@ -190,7 +190,7 @@ def public(compiler, work, opt):
 
 if __name__ == "__main__":
     command, compiler = sys.argv[1:]
-    with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-") as directory:
+    with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-", ignore_cleanup_errors=os.name == "nt") as directory:
         work = Path(directory)
         if command == "harness" or command == "harness_2":
             harness(compiler, work, "2" if command == "harness_2" else "0")

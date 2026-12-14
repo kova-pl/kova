@@ -19,7 +19,7 @@ TUPLE_FIXTURE = ROOT / "tests/conformance/tuple_patterns_and_let_else.kova"
 
 class FrontendParityTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="kova-frontend-parity-")
+        directory = tempfile.TemporaryDirectory(prefix="kova-frontend-parity-", ignore_cleanup_errors=os.name == "nt")
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.compiler = KOVA

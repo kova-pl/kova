@@ -31,7 +31,7 @@ extern "C" fn keel_arena_alloc(manager: i64, size: i64) -> *mut u8
 
 class ArenaEscapeTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="kova-arena-")
+        self.temp = tempfile.TemporaryDirectory(prefix="kova-arena-", ignore_cleanup_errors=os.name == "nt")
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 

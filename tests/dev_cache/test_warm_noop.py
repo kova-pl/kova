@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -86,16 +87,20 @@ def exercise(compiler: Path, root: Path) -> None:
     cache.mkdir()
     checked_run([compiler, "cache", "gc"], cwd=workspace, env=env)
 
-    last_stderr = ""
+    previous_stderr = last_stderr = ""
 
     def build(*extra: str, opt: str = "-O0", changes: dict[str, str] | None = None,
               timing_options: tuple[str, ...] = ("--timings", "--format=json")) -> dict:
-        nonlocal last_stderr
+        nonlocal previous_stderr, last_stderr
+        if os.name == "nt":
+            # hno_track_file refuses to publish a memo for inputs changed on
+            # the same GetSystemTimeAsFileTime tick as the build started.
+            time.sleep(0.025)
         run = checked_run(
             [compiler, "build", ".", "-o", output, opt, *timing_options, *extra],
             cwd=workspace, env={**env, **(changes or {})},
         )
-        last_stderr = run.stderr
+        previous_stderr, last_stderr = last_stderr, run.stderr
         try:
             return json.loads(run.stdout.splitlines()[-1])
         except (IndexError, json.JSONDecodeError) as error:
@@ -106,7 +111,7 @@ def exercise(compiler: Path, root: Path) -> None:
         assert timing["project_resolve_us"] > 0, (timing, last_stderr)
 
     def hit(timing: dict, *, restored: bool = False) -> None:
-        assert timing.get("noop_fastpath") is True, (timing, last_stderr)
+        assert timing.get("noop_fastpath") is True, (timing, previous_stderr, last_stderr)
         assert timing["noop_restored"] is restored, timing
         assert all(timing[phase] == 0 for phase in PHASES), timing
 

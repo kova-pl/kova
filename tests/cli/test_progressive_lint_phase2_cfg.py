@@ -668,10 +668,15 @@ fn assertion_test() { builtin.assert(true) }
             if path.name != "mod.kova":
                 groups[path.parent].append(path)
 
+        # Windows CI shares four cores with other tests. Stay within the two
+        # CTest slots and leave large packages room within the 1200s suite limit.
+        workers = min(2 if os.name == "nt" else 6, os.cpu_count() or 1)
+        package_timeout = 600 if os.name == "nt" else 240
+
         def lint_group(paths):
             proc = subprocess.run(
                 [COMPILER, "lint", "--format=json", "--no-baseline", "--preset=agent", *paths],
-                cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=240,
+                cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=package_timeout,
             )
             self.assertIn(proc.returncode, (0, 1), (paths, proc.stderr[-12000:]))
             report = json.loads(proc.stdout)
@@ -684,7 +689,7 @@ fn assertion_test() { builtin.assert(true) }
 
         # Start large packages first and bound concurrent compiler memory.
         batches = sorted(groups.values(), key=len, reverse=True)
-        with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(lint_group, batches))
         self.assertIn(1, [status for status, _ in results])
         phase_two = [item for _, warnings in results for item in warnings if item["code"] in PHASE_TWO]
