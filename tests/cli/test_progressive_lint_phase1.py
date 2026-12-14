@@ -58,6 +58,38 @@ class ProgressiveLintTests(CliTest):
                 if expected:
                     self.assertIn("ArenaMgr.new(ByteSize.b(", report["warnings"][0]["message"])
 
+    def test_agent_unbounded_bytesize_literals(self):
+        for unit, literal, unbounded in (
+            ("b", "18446744073709551615", True),
+            ("b", "0x7fff_ffff_ffff_ffff", True),
+            ("b", "9_223_372_036_854_775_807", True),
+            ("b", "9223372036854775806", False),
+            ("kib", "9007199254740992", True),
+            ("mib", "8796093022208", True),
+            ("gib", "8589934592", True),
+            ("kb", "9223372036854776", True),
+            ("mb", "9223372036855", True),
+            ("gb", "9223372037", True),
+            ("gb", "18446744073709551615", True),
+            ("gib", "8589934591", False),
+        ):
+            with self.subTest(unit=unit, literal=literal):
+                size = f"ByteSize.{unit}({literal})"
+                if unit != "b":
+                    size += " ?? ByteSize.b(1)"
+                path = self.source("budget.kova", f"""
+                    import std.mem.{{ArenaMgr, ByteSize}}
+                    fn main() {{
+                        let arena = ArenaMgr.new({size})
+                        defer arena.destroy()
+                    }}
+                """)
+                report = self.lint(path, "--preset=agent", "--no-baseline",
+                                   status=1 if unbounded else 0)
+                self.assertEqual(report["errors"], [])
+                items = [item for item in report["warnings"] if item["code"] == "W1210"]
+                self.assertEqual(len(items), int(unbounded), items)
+
     def test_formatter_sorts_imports_and_diff_is_read_only(self):
         path = self.source("fmt.kova", """
             import zoo

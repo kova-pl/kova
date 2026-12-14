@@ -172,6 +172,40 @@ fn driver_lint_tok(tokens: Vec[DriverLintToken], index: i64) -> String {
     if index < 0 || index >= tokens.len() || tokens.index_get(index).literal { return "" }; return tokens.index_get(index).text
 }
 
+// Parse only integer literals, saturating before arithmetic can overflow.
+fn driver_lint_unsigned_literal(text: String) -> Option[u64] {
+    let hex = str_at(text, 0) == 48 && (str_at(text, 1) == 120 || str_at(text, 1) == 88)
+    let radix: u64 = if hex { 16 } else { 10 }
+    let mut i = if hex { 2 } else { 0 }
+    let mut value: u64 = 0; let mut digits = 0
+    let max: u64 = 18446744073709551615
+    while i < str_len(text) {
+        let c = str_at(text, i); i += 1
+        if c == 95 { continue }
+        let digit = if c >= 48 && c <= 57 { c - 48 }
+            else if c >= 65 && c <= 70 { c - 65 + 10 }
+            else if c >= 97 && c <= 102 { c - 97 + 10 }
+            else { return None }
+        if digit >= builtin.lossy_to[i64](radix) { return None }
+        let d = builtin.lossy_to[u64](digit); digits += 1
+        if value > (max - d) / radix { value = max } else { value = value * radix + d }
+    }
+    if digits == 0 { return None }
+    return Some(value)
+}
+
+fn driver_lint_unbounded_bytesize(unit: String, literal: String) -> bool {
+    let factor: u64 = if unit == "b" { 1 } else if unit == "kib" { 1024 }
+        else if unit == "mib" { 1048576 } else if unit == "gib" { 1073741824 }
+        else if unit == "kb" { 1000 } else if unit == "mb" { 1000000 }
+        else if unit == "gb" { 1000000000 } else { 0 }
+    if factor == 0 { return false }
+    let Some(value) = driver_lint_unsigned_literal(literal) else { return false }
+    let max: u64 = 18446744073709551615
+    let bytes = if value > max / factor { max } else { value * factor }
+    return bytes >= 9223372036854775807
+}
+
 fn driver_lint_string_concat(tokens: Vec[DriverLintToken], index: i64) -> bool {
     let op = driver_lint_tok(tokens, index)
     if (op != "+" && op != "++") || index == 0 || index + 1 >= tokens.len() { return false }
@@ -489,11 +523,11 @@ fn driver_lint_phase_one(items: DriverFindingIndex, file: String, source: String
             (driver_lint_tok(tokens, i + 2) == "new" || driver_lint_tok(tokens, i + 2) == "create" ||
              driver_lint_tok(tokens, i + 2) == "try_create") &&
             driver_lint_tok(tokens, i + 3) == "(" && driver_lint_tok(tokens, i + 4) == "ByteSize" &&
-            driver_lint_tok(tokens, i + 5) == "." && driver_lint_tok(tokens, i + 6) == "b" &&
+            driver_lint_tok(tokens, i + 5) == "." &&
             driver_lint_tok(tokens, i + 7) == "(" {
-            let limit = driver_lint_tok(tokens, i + 8)
-            if (limit == "9223372036854775807" || limit == "9_223_372_036_854_775_807") &&
-                driver_lint_tok(tokens, i + 9) == ")" && driver_lint_tok(tokens, i + 10) == ")" {
+            let after = driver_lint_tok(tokens, i + 10)
+            if driver_lint_unbounded_bytesize(driver_lint_tok(tokens, i + 6), driver_lint_tok(tokens, i + 8)) &&
+                driver_lint_tok(tokens, i + 9) == ")" && (after == ")" || after == "?" || after == "catch") {
                 driver_lint_emit(items, file, source, "W1210", "give the arena a finite allocation budget", token)
             }
         }
