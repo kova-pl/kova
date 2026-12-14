@@ -87,7 +87,12 @@ def discover_packages(source_root):
         package = source_package(source)
         if package is None or package == "std.internal" or package.startswith("std.internal."):
             raise ValueError(f"{path.relative_to(source_root)} has no recognized public package declaration")
-        exports = EXPORT.findall(source)
+        exports = []
+        for declaration in EXPORT.finditer(source):
+            attributes = re.search(r"(?m)(?:^@[^\n]*\n)+\Z", source[:declaration.start()])
+            if attributes and re.search(r"(?m)^@internal(?:\s|\(|$)", attributes.group()):
+                continue
+            exports.append(declaration.group(1))
         packages.setdefault(package, set()).update(exports)
         implementations.add(relative)
 

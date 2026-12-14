@@ -36,6 +36,12 @@ pub fn example() -> i64 { return 0 }
             "std.flat": {"Value"},
         })
 
+    def test_recipe_examples_and_internal_declarations_are_not_public_exports(self):
+        self.write("recipes/example.kova", "package main\npub fn snippet() {}\n")
+        self.write("mem/buffer.kova", "package std.mem.buffer\n"
+                   "pub const PUBLIC: i64 = 1\n@internal\n@no_suspend\npub fn hidden() {}\n")
+        self.assertEqual(discover_packages(self.root), {"std.mem.buffer": {"PUBLIC"}})
+
     def test_unrecognized_public_source_fails_discovery(self):
         self.write("good/good.kova", "package std.good\npub type Value = i64\n")
         for relative in ("bad.kova", "nested/bad/bad.kova"):
