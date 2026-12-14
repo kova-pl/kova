@@ -168,12 +168,13 @@ def discover(
             directory_prefix = directory.relative_to(resolved_root).as_posix() + "/"
         except ValueError:
             directory_prefix = directory.relative_to(root.resolve()).as_posix() + "/"
+        whole_suite = filter_glob in (directory_prefix.rstrip("/"), directory.name)
         for path in sorted(directory.rglob("*.kova")):
             if not path.is_file() or not contains_test(path):
                 continue
             display = path.relative_to(root.resolve()).as_posix()
             filter_targets = (display, display.removeprefix(directory_prefix))
-            if filter_glob and not any(
+            if filter_glob and not whole_suite and not any(
                 fnmatch.fnmatch(value, filter_glob) or fnmatch.fnmatch(Path(value).name, filter_glob)
                 for value in filter_targets
             ):
@@ -542,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--parallel", type=positive_int,
         help="cap local workers within the shared kova resources budget (also capped by KOVA_MAX_JOBS)",
     )
-    parser.add_argument("--filter", help="fnmatch glob against repository-relative paths")
+    parser.add_argument("--filter", help="suite directory, suite name, or fnmatch glob against test paths")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     parser.add_argument("--timeout", type=positive_float, help="per-suite timeout in seconds")
     parser.add_argument("--check", action="store_true",
