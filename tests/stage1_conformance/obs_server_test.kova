@@ -7,6 +7,7 @@ package kova_stage1
 // kova build "$work/obs_server_test.kova" -o "$work/obs_server_test" --verify-llvm
 // "$work/obs_server_test"
 
+import std.time.{Duration}
 import obs_server
 import obs_mtls
 import obs_client
@@ -59,18 +60,18 @@ fn server_test_config(state: Vec[i64]) -> ObsServerConfig {
         let _count = state.set(1, state.index_get(1) + 1)
         let mut payload = server_test_bytes(0)
         if request.opcode == 1 {
-            payload.destroy(); payload = server_test_manifest()
+            payload.drop(); payload = server_test_manifest()
             if state.index_get(0) == 1 { server_test_put(payload, 0, 1, 99) }
             if state.index_get(0) == 2 { server_test_put(payload, 39, 1, 0) }
         } else if request.opcode == 3 {
-            assert_eq(request.flags, builtin.lossy_to[u32](256)); payload.destroy(); payload = server_test_bytes(16)
+            assert_eq(request.flags, builtin.lossy_to[u32](256)); payload.drop(); payload = server_test_bytes(16)
             server_test_put(payload, 0, 8, 37); server_test_put(payload, 8, 8, 10000000000)
             let _opened = state.set(2, state.index_get(2) + 1)
         } else if request.opcode == 6 {
             assert_eq(request.payload.len(), 72); assert_eq(obs_read_le(request.payload, 64, 8), builtin.lossy_to[u64](37))
             let _closed = state.set(3, state.index_get(3) + 1)
         } else if request.opcode == 2 {
-            payload.destroy(); payload = server_test_bytes(if state.index_get(0) == 4 { 96 } else { 24 })
+            payload.drop(); payload = server_test_bytes(if state.index_get(0) == 4 { 96 } else { 24 })
             if state.index_get(0) == 4 { server_test_put(payload, 30, 2, 64) }
         }
         return Some(ObsFrame { opcode: request.opcode, flags: if request.opcode == 3 { if state.index_get(4) == 0 { 512 } else { 1024 } } else { 0 },
@@ -89,8 +90,8 @@ fn server_test_config(state: Vec[i64]) -> ObsServerConfig {
 }
 fn server_test_config_destroy(config: ObsServerConfig) {
     let targets = config.targets
-    for target in targets { target.build_id.destroy() }
-    targets.destroy()
+    for target in targets { target.build_id.drop() }
+    targets.drop()
 }
 fn server_test_state() -> Vec[i64] {
     let state = Vec[i64].new(); for _ in 0..6 { state.push(0) }; return state
@@ -100,7 +101,7 @@ fn server_test_request(opcode: i64, instance: String) -> ObsFrame {
     bytes.append_str(instance) catch { assert_msg(false, "instance") }
     if opcode != 1 {
         let auth = server_test_bytes(if opcode == 3 { 112 } else if opcode == 6 { 72 } else { 64 })
-        defer auth.destroy()
+        defer auth.drop()
         server_test_put(auth, 0, 1, 98)
         for i in 32..64 { server_test_put(auth, i, 1, 83) }
         if opcode == 6 { server_test_put(auth, 64, 8, 37) }
@@ -111,29 +112,29 @@ fn server_test_request(opcode: i64, instance: String) -> ObsFrame {
 }
 fn server_test_status(server: ObsServer, peer: String, request: ObsFrame, expected: i64) {
     let Some(reply) = obs_server_dispatch(server, peer, request) else { assert_msg(false, "dispatch reply"); return }
-    defer reply.payload.destroy()
+    defer reply.payload.drop()
     assert_eq(reply.status, expected); assert_eq(reply.opcode, request.opcode); assert_eq(reply.request_id, request.request_id)
 }
 fn server_test_policy() {
     let missing_ca = ObsMtlsConfig { cert: "server.pem", key: "server.key", client_ca: "" }
     assert_msg(obs_mtls_listen("127.0.0.1", 0, missing_ca).is_err(), "never downgrade to server-only TLS")
-    let state = server_test_state(); defer state.destroy()
+    let state = server_test_state(); defer state.drop()
     let config = server_test_config(state); defer server_test_config_destroy(config)
     let server = obs_server_create(config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(server)
-    let good_manifest = server_test_manifest(); defer good_manifest.destroy()
+    let good_manifest = server_test_manifest(); defer good_manifest.drop()
     let build = config.targets.index_get(0).build_id
     assert_msg(obs_server_manifest_valid(good_manifest, build), "v1 manifest")
     for at in [0, 32, 36, 38, 39] {
         let corrupt = good_manifest.slice_owned(0, 256) catch { assert_msg(false, "manifest copy"); return }
         server_test_put(corrupt, at, 1, 0)
-        assert_msg(!obs_server_manifest_valid(corrupt, build), "build, anchor and mask checks"); corrupt.destroy()
+        assert_msg(!obs_server_manifest_valid(corrupt, build), "build, anchor and mask checks"); corrupt.drop()
     }
     let short_manifest = good_manifest.slice_owned(0, 255) catch { assert_msg(false, "short manifest"); return }
-    assert_msg(!obs_server_manifest_valid(short_manifest, build), "fixed manifest size"); short_manifest.destroy()
-    let manifest = server_test_request(1, "app.sock"); defer manifest.payload.destroy()
-    let overview = server_test_request(2, "app.sock"); defer overview.payload.destroy()
-    let open = server_test_request(3, "app.sock"); defer open.payload.destroy()
-    let close = server_test_request(6, "app.sock"); defer close.payload.destroy()
+    assert_msg(!obs_server_manifest_valid(short_manifest, build), "fixed manifest size"); short_manifest.drop()
+    let manifest = server_test_request(1, "app.sock"); defer manifest.payload.drop()
+    let overview = server_test_request(2, "app.sock"); defer overview.payload.drop()
+    let open = server_test_request(3, "app.sock"); defer open.payload.drop()
+    let close = server_test_request(6, "app.sock"); defer close.payload.drop()
     server_test_status(server, "reader", manifest, OBS_OK); server_test_status(server, "reader", overview, OBS_OK)
     let before = state.index_get(1)
     server_test_status(server, "reader", open, OBS_DENIED); server_test_status(server, "reader", close, OBS_DENIED)
@@ -142,7 +143,7 @@ fn server_test_policy() {
     server_test_status(server, "stopper", close, OBS_OK); assert_eq(state.index_get(3), 1)
     server_test_status(server, "operator", open, OBS_OK); assert_eq(state.index_get(2), 1)
     let Some(admitted) = obs_server_dispatch(server, "operator", open) else { assert_msg(false, "admission"); return }
-    defer admitted.payload.destroy()
+    defer admitted.payload.drop()
     assert_eq(admitted.flags, builtin.lossy_to[u32](516))
     assert_eq(obs_read_le(admitted.payload, 8, 8), builtin.lossy_to[u64](0))
     let opened = state.index_get(2)
@@ -161,13 +162,13 @@ fn server_test_policy() {
     let _wrong_evidence = state.set(0, 4); server_test_status(server, "reader", overview, OBS_UNAVAILABLE)
     let _normal = state.set(0, 0)
     server_test_put(overview.payload, 9, 1, 99); server_test_status(server, "reader", overview, OBS_DENIED)
-    let traversal = server_test_request(1, "../app.sock"); defer traversal.payload.destroy()
+    let traversal = server_test_request(1, "../app.sock"); defer traversal.payload.drop()
     server_test_status(server, "reader", traversal, OBS_BAD_REQUEST)
-    let missing = server_test_request(1, "other.sock"); defer missing.payload.destroy()
+    let missing = server_test_request(1, "other.sock"); defer missing.payload.drop()
     server_test_status(server, "reader", missing, OBS_UNAVAILABLE)
     let mut bad = manifest; bad.flags = 0; server_test_status(server, "reader", bad, OBS_BAD_REQUEST)
     bad = manifest; bad.status = OBS_PARTIAL; server_test_status(server, "reader", bad, OBS_BAD_REQUEST)
-    let short = server_test_request(1, "app.sock"); defer short.payload.destroy()
+    let short = server_test_request(1, "app.sock"); defer short.payload.drop()
     let mut short_auth = short; short_auth.opcode = 2; server_test_status(server, "reader", short_auth, OBS_BAD_REQUEST)
     let invalid_config = server_test_config(state); defer server_test_config_destroy(invalid_config)
     invalid_config.targets.push(invalid_config.targets.index_get(0))
@@ -181,10 +182,10 @@ fn server_test_policy() {
 }
 
 fn server_test_command(args: Vec[String]) {
-    defer args.destroy()
+    defer args.drop()
     let configured = unsafe { keel_env_get("OPENSSL") }; let executable = if configured == "" { "openssl" } else { configured }
     let command = Cmd.new(executable) catch { assert_msg(false, "openssl command"); return }
-    let status = command.args(args).timeout_ms(20000).status() catch { assert_msg(false, "run openssl"); return }
+    let status = command.args(args).timeout(Duration.from_ms(20000)).status() catch { assert_msg(false, "run openssl"); return }
     assert_eq(status, 0)
 }
 fn server_test_args() -> Vec[String] { return Vec[String].new() }
@@ -217,7 +218,7 @@ fn server_test_remove_certificates(dir: String) {
 }
 fn server_test_deadline() -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 5000000000 }
 fn server_test_tls_case(server: ObsServer, dir: String, credential: String, valid: bool, expected: i64, malformed: i64) {
-    let outcomes = Vec[ObsServerResult].new(); defer outcomes.destroy()
+    let outcomes = Vec[ObsServerResult].new(); defer outcomes.drop()
     let until = server_test_deadline()
     let job = __alloc_state(sizeof[ServerTestJob]()); assert_msg(job != 0, "allocate server job"); defer __free_state(job)
     unsafe { ptr_store[ServerTestJob](job, 0, ServerTestJob { server: server, deadline: until, outcomes: outcomes }) }
@@ -232,11 +233,11 @@ fn server_test_tls_case(server: ObsServer, dir: String, credential: String, vali
         let state = Vec[i64].new(); state.push(handle)
         let client = ObsMtlsSession { handle: state, peer_cn: "localhost" }; defer obs_mtls_session_destroy(client)
         if valid {
-            let mut request = server_test_request(1, "app.sock"); defer request.payload.destroy()
+            let mut request = server_test_request(1, "app.sock"); defer request.payload.drop()
             if malformed == 1 { request.status = OBS_PARTIAL }
             if malformed >= 2 {
                 let Some(wire) = obs_encode_frame(request) else { assert_msg(false, "encode corrupt frame"); return }
-                defer wire.destroy()
+                defer wire.drop()
                 if malformed == 2 { server_test_put(wire, 28, 4, 0) }
                 if malformed == 4 { server_test_put(wire, 8, 4, 65537) }
                 let length = if malformed == 3 { 8 } else if malformed == 4 { 32 } else { wire.len() }
@@ -246,7 +247,7 @@ fn server_test_tls_case(server: ObsServer, dir: String, credential: String, vali
             } else {
                 obs_mtls_send(client, request, until) catch { assert_msg(false, "send request") }
                 let reply = obs_mtls_receive(client, until) catch { assert_msg(false, "receive response"); return }
-                defer reply.payload.destroy()
+                defer reply.payload.drop()
                 assert_eq(reply.status, expected)
                 if expected == OBS_OK { assert_eq(reply.payload.len(), 256) }
             }
@@ -267,7 +268,7 @@ fn server_test_tls() {
     let dir = unsafe { keel_make_temp_dir("keel-obs-server-") }
     assert_msg(dir != "", "private certificate directory"); defer server_test_remove_certificates(dir)
     server_test_certificates(dir)
-    let state = server_test_state(); defer state.destroy()
+    let state = server_test_state(); defer state.drop()
     let config = server_test_config(state); defer server_test_config_destroy(config)
     let tls = ObsMtlsConfig { cert: dir + "/server.pem", key: dir + "/server.key", client_ca: dir + "/ca.pem" }
     let server = obs_server_listen("127.0.0.1", 0, tls, config) catch { assert_msg(false, "listen"); return }

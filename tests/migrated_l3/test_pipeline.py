@@ -581,23 +581,36 @@ class ProgramExecutionTests(Case):
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'cleanup\ntail\ntail\n')
-    TEMPLATE = 'fn once(x: i64, counter: []mut i64) -> i64 {\n    counter[0] += 1\n    print_i64(x)\n    return x\n}\nfn main() -> i64 {\n    let counter: []mut i64 = [0]\n    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\\"b":?} {\'界\'}"\n    println(values)\n    println(f"{0.0 / 0.0} {1.0 / 0.0}")\n    assert_eq(counter[0], 2)\n    let input = "a\'; b"\n    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"\n    println(query.sql)\n    assert_eq(query.params.len(), 2)\n    match query.params[0] {\n        SqlParam.Text(value) => { println(value) },\n        _ => { return 1 },\n    };\n    let cmdline = cmd"git -C {input} status"\n    println(cmdline.program)\n    assert_eq(cmdline.argv.len(), 3)\n    println(cmdline.argv[1])\n    log"event={once(9, counter)} {once(8, counter)}"\n    println(f"calls={counter[0]}")\n    return 0\n}\n'
 
-    def test_tagged_template_rendering_and_log_hole_counts(self) -> None:
-        source = self.source('templates.kova', self.TEMPLATE)
-        disabled, _ = self.build_and_run(source)
-        self.assertEqual(disabled.returncode, 0, disabled.stderr)
-        self.assertIn('{12} 1.2 -0.0 "a\\"b" 界', disabled.stdout)
-        self.assertIn('SELECT x FROM t WHERE name = $1 AND id = $2', disabled.stdout)
-        self.assertIn("a'; b\ngit\na'; b", disabled.stdout)
-        self.assertIn('nan inf', disabled.stdout)
-        self.assertTrue(disabled.stdout.endswith('calls=2\n'), disabled.stdout)
-        self.assertNotIn('event=', disabled.stdout)
-        enabled_env = {**self.env, 'KEEL_LOG': '1'}
-        enabled, _ = self.build_and_run(source, env=enabled_env)
-        self.assertEqual(enabled.returncode, 0, enabled.stderr)
-        self.assertTrue(enabled.stdout.endswith('9\n8\nevent=9 8\ncalls=4\n'), enabled.stdout)
-        for name, program, code in (('display', 'struct Value {} fn f(v: Value) { let s = f"{v}" }', 'E0833'), ('alloc', '@no_alloc\nfn f() { let s = f"text" }', 'E0834'), ('sql-comment', 'fn f() { let x = sql"SELECT 1 -- {42}" }', 'E0835'), ('sql-empty', 'fn f() { let x = sql" " }', 'E0835'), ('cmd', 'fn f() { let x = cmd"{42}" }', 'E0836')):
+    def test_formatted_template_rendering_and_types(self) -> None:
+        source = self.source('templates.kova', r"""
+fn once(x: i64, counter: []mut i64) -> i64 {
+    counter[0] += 1
+    print_i64(x)
+    return x
+}
+fn main() -> i64 {
+    let counter: []mut i64 = [0]
+    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\"b":?} {'界'}"
+    println(values)
+    println(f"{0.0 / 0.0} {1.0 / 0.0}")
+    assert_eq(counter[0], 2)
+    println(f"calls={counter[0]}")
+    return 0
+}
+""")
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(r'{12} 1.2 -0.0 "a\"b" 界', run.stdout)
+        self.assertIn('nan inf', run.stdout)
+        self.assertTrue(run.stdout.endswith('calls=2\n'), run.stdout)
+        for name, program, code in (
+            ('display', 'struct Value {} fn f(v: Value) { let s = f"{v}" }', 'E0833'),
+            ('alloc', '@no_alloc\nfn f() { let s = f"text" }', 'E0834'),
+            ('sql', 'fn f() { let x = sql"SELECT 1 -- {42}" }', 'E0920'),
+            ('cmd', 'fn f() { let x = cmd"{42}" }', 'E0920'),
+            ('log', 'fn f() { log"message" }', 'E0920'),
+        ):
             path = self.source(f'template-{name}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), name)
 

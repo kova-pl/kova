@@ -2,9 +2,15 @@
 
 package std.http
 
-import types
-import parse
 import octets
+import parse
+import types
+
+pub enum HttpWireFrameMode {
+    Request,
+    Response,
+    HeadResponse,
+}
 
 fn scan_min(left: i64, right: i64) -> i64 {
     return if left < right { left } else { right }
@@ -21,7 +27,11 @@ impl HttpScanState {
     }
 
     fn read(mut self, header: bool, limit: i64) -> i64 {
-        self.used = unsafe { keel_http_wire_scan_next(self.handle, if header { 1 } else { 0 }, limit) }
+        self.used = unsafe { keel_http_wire_scan_next(
+            self.handle,
+            if header { 1 } else { 0 },
+            limit,
+        ) }
         return self.used
     }
 
@@ -62,7 +72,12 @@ fn scan_chunked_frame(mut state: HttpScanState, start: i64, limit: i64) -> i64 {
     while true {
         let end = state.line(pos, false, limit)
         if end < 0 { return end }
-        let count = read_chunk_size(state.address(), pos, end, max_body_bytes() - decoded) catch error {
+        let count = read_chunk_size(
+            state.address(),
+            pos,
+            end,
+            max_body_bytes() - decoded,
+        ) catch error {
             return match error { HttpErr.MessageTooLarge => -3, _ => -1 }
         }
         pos = end + 2
@@ -87,11 +102,11 @@ fn scan_chunked_frame(mut state: HttpScanState, start: i64, limit: i64) -> i64 {
     return -2
 }
 
-fn scan_frame(mut state: HttpScanState, limit: i64, mode: i32) -> i64 {
+fn scan_frame(mut state: HttpScanState, limit: i64, mode: HttpWireFrameMode) -> i64 {
     let head_limit = scan_min(limit, max_head_bytes())
     let line_end = state.line(0, true, head_limit)
     if line_end < 0 { return line_end }
-    let status = scan_start_line(state.address(), line_end, mode != 0)
+    let status = scan_start_line(state.address(), line_end, mode != HttpWireFrameMode.Request)
     if status < 0 { return status }
     let mut pos = line_end + 2
     let mut length = -1
@@ -124,9 +139,9 @@ fn scan_frame(mut state: HttpScanState, limit: i64, mode: i32) -> i64 {
         pos = end + 2
     }
     if has_encoding && !chunked { return -6 }
-    if mode != 0 {
+    if mode != HttpWireFrameMode.Request {
         if !valid_response_framing(status, length, chunked) { return -1 }
-        if mode == 2 || no_content(status) { return pos }
+        if mode == HttpWireFrameMode.HeadResponse || no_content(status) { return pos }
     }
     if chunked { return scan_chunked_frame(state, pos, limit) }
     if length <= 0 { return pos }
@@ -141,9 +156,14 @@ fn scan_frame(mut state: HttpScanState, limit: i64, mode: i32) -> i64 {
 
 // Measure one frame. Take only the returned length so any following
 // message stays buffered on the connection.
-pub fn http_wire_frame_length(handle: i64, max_bytes: i64, mode: i32) -> i64 {
+pub fn http_wire_frame_length(handle: i64, max_bytes: i64, mode: HttpWireFrameMode) -> i64 {
     let limit = scan_min(max_bytes, max_message_bytes())
-    let used = unsafe { keel_http_wire_scan_begin(handle, if mode == 0 { 1 } else { 0 }, scan_min(limit, max_head_bytes())) }
+    let request: i32 = if mode == HttpWireFrameMode.Request { 1 } else { 0 }
+    let used = unsafe { keel_http_wire_scan_begin(
+        handle,
+        request,
+        scan_min(limit, max_head_bytes()),
+    ) }
     if used <= 0 { return used }
     let state = HttpScanState { handle: handle, used: used }
     let end = scan_frame(state, limit, mode)

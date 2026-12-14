@@ -2,7 +2,7 @@ package signal_unit
 
 import std.signal.{ShutdownSignal, Signal, SignalErr, signal_from_num, signal_name, signal_to_num}
 import std.sync.{Completion, Mutex}
-import std.time.{Deadline}
+import std.time.{Duration, Deadline}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 
 @cfg(target_os: "macos")
@@ -26,14 +26,14 @@ fn expect_error[T](result: Result[T, SignalErr], expected: SignalErr, message: S
 }
 
 fn expect_empty(watcher: ShutdownSignal, timeout_ms: i64) -> void {
-    match watcher.wait_timeout_ms(timeout_ms) {
+    match watcher.wait_timeout(Duration.from_ms(timeout_ms)) {
         Ok(None) => {},
         _ => assert_msg(false, "expected a timeout with no pending signal"),
     }
 }
 
 fn expect_delivery(watcher: ShutdownSignal, expected: Signal) -> void {
-    match watcher.wait_timeout_ms(1000) {
+    match watcher.wait_timeout(Duration.from_ms(1000)) {
         Ok(Some(actual)) => assert_msg(actual == expected, "expected " + signal_name(expected)),
         _ => assert_msg(false, "no delivery for " + signal_name(expected)),
     }
@@ -78,7 +78,7 @@ fn test_shutdown_subscription_is_exclusive_and_can_be_reopened_after_close() {
     trigger(watcher, Signal.SigTerm)
     watcher.close()
     expect_error(watcher.wait(), SignalErr.Closed, "closed watcher cannot wait")
-    expect_error(watcher.wait_timeout_ms(50), SignalErr.Closed, "closed watcher cannot wait with a deadline")
+    expect_error(watcher.wait_timeout(Duration.from_ms(50)), SignalErr.Closed, "closed watcher cannot wait with a deadline")
     expect_error(watcher.trigger_for_test(Signal.SigInt), SignalErr.Closed, "closed watcher cannot trigger")
 
     let reopened = ShutdownSignal.watch() catch {
@@ -87,7 +87,7 @@ fn test_shutdown_subscription_is_exclusive_and_can_be_reopened_after_close() {
     }
     defer reopened.close()
     watcher.close()
-    expect_error(watcher.wait_timeout_ms(50), SignalErr.Closed, "stale watcher cannot wait")
+    expect_error(watcher.wait_timeout(Duration.from_ms(50)), SignalErr.Closed, "stale watcher cannot wait")
     expect_error(watcher.trigger_for_test(Signal.SigInt), SignalErr.Closed, "stale watcher cannot trigger")
     expect_empty(reopened, 10)
     trigger(reopened, Signal.SigInt)
@@ -103,8 +103,8 @@ fn test_empty_waits_and_invalid_deadlines_leave_the_subscription_usable() {
     defer watcher.close()
     expect_empty(watcher, 0)
     expect_empty(watcher, 10)
-    expect_error(watcher.wait_timeout_ms(-1), SignalErr.InvalidSignal, "negative timeout must be invalid")
-    expect_error(watcher.wait_timeout_ms(9223372036854775807), SignalErr.System, "deadline overflow must fail")
+    expect_error(watcher.wait_timeout(Duration.from_ms(-1)), SignalErr.InvalidSignal, "negative timeout must be invalid")
+    expect_error(watcher.wait_timeout(Duration.from_ns(9223372036854775807)), SignalErr.System, "deadline overflow must fail")
     trigger(watcher, Signal.SigTerm)
     expect_delivery(watcher, Signal.SigTerm)
 }
@@ -220,13 +220,13 @@ fn test_closing_a_subscription_wakes_its_pending_waiter() {
     }) catch { assert_msg(false, "could not spawn waiter") }
     // The local scheduler runs the first task until it parks, then the second.
     manager.spawn(move || {
-        busy.set(match watcher.wait_timeout_ms(0) {
+        busy.set(match watcher.wait_timeout(Duration.from_ms(0)) {
             Err(error) => error == SignalErr.Busy,
             Ok(_) => false,
         })
         watcher.close()
     }) catch { assert_msg(false, "could not spawn closer") }
-    assert_msg(manager.join(monotonic_now_ns() + 5000000000), "close test did not finish")
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "close test did not finish")
     assert_msg(busy.get(), "second concurrent waiter must be busy")
     assert_msg(closed.get(), "closing must wake the first waiter with Closed")
 }
@@ -251,8 +251,8 @@ fn test_an_already_canceled_task_cannot_wait_for_a_signal() {
             Ok(_) => {},
         }
     }) catch { assert_msg(false, "could not spawn canceled waiter") }
-    assert_msg(manager.join(monotonic_now_ns() + 5000000000), "canceled wait did not finish")
-    match canceled.wait_until(monotonic_now_ns() + 1000000000) {
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "canceled wait did not finish")
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "wait must report Canceled"),
     }
@@ -284,11 +284,11 @@ fn test_cancellation_wakes_a_pending_signal_waiter() {
     }) catch { assert_msg(false, "could not spawn pending waiter") }
     manager.spawn(move || {
         // The first task parks on the local scheduler before this task runs.
-        expect_error(watcher.wait_timeout_ms(0), SignalErr.Busy, "wait must be pending before cancellation")
+        expect_error(watcher.wait_timeout(Duration.from_ms(0)), SignalErr.Busy, "wait must be pending before cancellation")
         scope.cancel()
     }) catch { assert_msg(false, "could not spawn canceling task") }
-    assert_msg(manager.join(monotonic_now_ns() + 5000000000), "pending wait did not finish after cancellation")
-    match canceled.wait_until(monotonic_now_ns() + 1000000000) {
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "pending wait did not finish after cancellation")
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "cancellation must wake the waiter with Canceled"),
     }

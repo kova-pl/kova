@@ -2,14 +2,14 @@ import std.err.{isolate}
 import std.io.{IoErr, Reactor}
 import std.mem.{MutIsland}
 import std.sync.{Completion}
-import std.time.{Deadline}
+import std.time.{Duration, Deadline}
 import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, scope, with_cancel_shield}
 
 fn shielded_sleep() -> i64 {
     assert_msg(!is_canceled(), "shield masks cancellation")
     let reactor = Reactor.create()
     defer reactor.destroy()
-    match reactor.sleep_ns(1000000) {
+    match reactor.sleep(Duration.from_ns(1000000)) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "shield permits sleep"),
     }
@@ -24,13 +24,13 @@ fn verify_cancellation() -> void {
     let mut i = 0
     while i < 2 {
         assert_msg(is_canceled(), "cancellation is sticky")
-        match reactor.sleep_ns(1000000) {
+        match reactor.sleep(Duration.from_ns(1000000)) {
             Ok(_) => assert_msg(false, "canceled sleep must return an error"),
             Err(error) => assert_msg(error == IoErr.Canceled, "canceled sleep result"),
         }
         i += 1
     }
-    assert_eq(with_cancel_shield[i64](2000, shielded_sleep), 17)
+    assert_eq(with_cancel_shield[i64](Duration.from_ms(2000), shielded_sleep), 17)
     assert_msg(is_canceled(), "shield restores cancellation")
 }
 
@@ -51,7 +51,7 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     let reactor = Reactor.create()
     defer reactor.destroy()
     ready.complete()
-    match reactor.sleep_ns(1000000000) {
+    match reactor.sleep(Duration.from_ns(1000000000)) {
         Ok(_) => assert_msg(false, "scope unwind should cancel the child"),
         Err(error) => assert_msg(error == IoErr.Canceled, "unwinding scope canceled the child"),
     }
@@ -95,7 +95,7 @@ fn main() -> i64 {
         Ok(_) => {},
         Err(_) => assert_msg(false, "cancellation test task should be admitted"),
     }
-    assert_msg(manager.join(0), "cancellation test joined")
+    assert_msg(manager.join(Deadline.none()), "cancellation test joined")
     match scope[i64](manager, Deadline.none(), start_child) {
         Ok(result) => assert_eq(result, 23),
         Err(_) => assert_msg(false, "structured scope should join successfully"),
@@ -117,7 +117,7 @@ fn main() -> i64 {
     })
     assert_eq(adopted, 28)
     assert_eq(parent.root(), 1)
-    parent.destroy()
+    parent.drop()
     println("island adoption PASS")
     return 0
 }

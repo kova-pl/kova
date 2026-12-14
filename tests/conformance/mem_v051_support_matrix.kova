@@ -7,7 +7,7 @@
 //!    backed by live `rt.mem` + `rt.obs.ledger` state transitions.
 //! 3. Verifies strict negative/guard rules:
 //!    - Unknown targets/backends are never default-authorized (`UNKNOWN_TARGET_OR_BACKEND_DENIED`).
-//!    - Deferred features (`LocalGC`, `try_thaw`, `DPS`, `AutoOnlineBackgroundReclaim`) return
+//!    - Deferred features (`try_thaw`, `DPS`, `AutoOnlineBackgroundReclaim`) return
 //!      explicit `ResultStatus.Unsupported` (`DEFERRED_POST_V051_CAPABILITY`), never silent empty `Ok`.
 //!    - Stackless `SuspendFrameBorrowRoot` (`M5`) surfaces `Guarded` / `ResultStatus.Unavailable`
 //!      citing `KOV-283,KOV-286,KOV-324` without substituting stackful demos!
@@ -32,21 +32,21 @@ import stage1.obs_runtime_contract.{
 fn verify_inventory_m1_m7_and_single_writer_registry() -> bool {
     let stages = build_pipeline_stage_inventory()
     if stages.len() != 4 {
-        stages.destroy()
+        stages.drop()
         return false
     }
     let hir_stage = stages.index_get(1)
     let hir_ok = hir_stage.pipeline_stage == "typed_hir_and_cfg_fact_table" &&
     mem_support_verdict_name(hir_stage.verdict) == "guarded" &&
     contains(hir_stage.upstream_blocker_issues, "KOV-324")
-    stages.destroy()
+    stages.drop()
     if !hir_ok {
         return false
     }
 
     let milestones = build_m1_to_m7_finite_scope()
     if milestones.len() != 7 {
-        milestones.destroy()
+        milestones.drop()
         return false
     }
     let m5 = milestones.index_get(4)
@@ -54,14 +54,14 @@ fn verify_inventory_m1_m7_and_single_writer_registry() -> bool {
     m5.owner_issue == "KOV-406" &&
     contains(m5.upstream_blockers, "KOV-283") &&
     contains(m5.upstream_blockers, "KOV-328")
-    milestones.destroy()
+    milestones.drop()
     if !m5_ok {
         return false
     }
 
     let writers = build_shared_entry_single_writer_registry()
     if writers.len() != 4 {
-        writers.destroy()
+        writers.drop()
         return false
     }
     let w0 = writers.index_get(0)
@@ -70,7 +70,7 @@ fn verify_inventory_m1_m7_and_single_writer_registry() -> bool {
     contains(w0.preserved_inflight_issues, "KOV-176") &&
     contains(w0.preserved_inflight_issues, "KOV-328") &&
     contains(w1.preserved_inflight_issues, "KOV-293")
-    writers.destroy()
+    writers.drop()
     if !writers_ok {
         return false
     }
@@ -81,7 +81,7 @@ fn verify_inventory_m1_m7_and_single_writer_registry() -> bool {
     let f_ok = fields_len == 5 &&
     f4.provider_kind == "mem.suspend_frame_roots.v1" &&
     availability_state_name(f4.availability) == "unsupported"
-    fields.destroy()
+    fields.drop()
     return f_ok
 }
 
@@ -126,18 +126,24 @@ fn verify_supported_linux_x64_probe_and_capability_receipt() -> bool {
     return env_ok
 }
 
+fn rejects_removed_gc(shape: MemResourceShape, op: MemOperationKind) -> bool {
+    let cell = evaluate_mem_matrix_cell(
+        NativeTargetTriple.LinuxX86_64,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        shape,
+        op,
+    )
+    return mem_support_verdict_name(cell.verdict) == "unsupported" &&
+    adoption_state_name(cell.adoption) == "rejected" && cell.reason_code == "LOCAL_GC_REMOVED"
+}
+
 fn verify_negative_deferred_unknown_and_stackless_honesty() -> bool {
     let linux_x64 = NativeTargetTriple.LinuxX86_64
 
-    let gc_eval = evaluate_mem_matrix_cell(
-        linux_x64,
-        CarrierBackendKind.Llvm23Stackful,
-        BuildProfile.Production,
-        MemResourceShape.LocalGcGraph,
-        MemOperationKind.FullLocalGcCollect,
-    )
-    if mem_support_verdict_name(gc_eval.verdict) != "unsupported" ||
-    adoption_state_name(gc_eval.adoption) != "deferred" {
+    if !rejects_removed_gc(MemResourceShape.LocalGcGraph, MemOperationKind.FullLocalGcCollect) ||
+    !rejects_removed_gc(MemResourceShape.LocalGcGraph, MemOperationKind.BumpAllocAndColdReclaim) ||
+    !rejects_removed_gc(MemResourceShape.ArenaChunkSlice, MemOperationKind.FullLocalGcCollect) {
         return false
     }
 

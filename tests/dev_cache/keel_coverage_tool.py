@@ -386,7 +386,7 @@ fn main() -> i64 {
     let fs = BuildCacheFs.open(".") catch { return 1 }
     defer fs.destroy()
     let bytes = fs.read_bytes("inst.kir", 67108864) catch { return 1 }
-    defer bytes.destroy()
+    defer bytes.drop()
     let kir = bytes.to_str() catch { return 1 }
     let backend = host_create_llvm_backend()
     defer lil_backend_destroy(backend)

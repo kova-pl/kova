@@ -1,5 +1,6 @@
 package issue070_logger
 
+import std.time.{Deadline}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -50,8 +51,8 @@ impl CountingSink {
     fn destroy(self) -> void {
         let buffer = self.buffer
         let writes = self.writes
-        buffer.destroy()
-        writes.destroy()
+        buffer.drop()
+        writes.drop()
     }
 }
 
@@ -85,7 +86,7 @@ impl CountingSource {
     }
 
     fn destroy(self) -> void {
-        self.reads.destroy()
+        self.reads.drop()
     }
 }
 
@@ -158,7 +159,7 @@ fn disabled_path_avoids_evaluation_lookup_and_context() -> void {
     let source = new_counting_source(None)
     defer source.destroy()
     let mut logger = new_logger(LogLevel.Warn, sink).with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
 
     let mut evaluated = 0
     if logger.enabled(LogLevel.Info, Callsite.create(7)) {
@@ -178,7 +179,7 @@ fn context_is_read_once_and_missing_fields_are_appended() -> void {
     let source = new_counting_source(Some(LogContext.create("trace-1", "span-1")))
     defer source.destroy()
     let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
 
     assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
     match logger.emit_enabled(LogLevel.Info, Callsite.create(7), "hello", one_field()) {
@@ -198,7 +199,7 @@ fn partial_context_appends_only_the_present_correlation_field() -> void {
     let source = new_counting_source(Some(LogContext.create("trace-only", "")))
     defer source.destroy()
     let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
 
     assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
     emit_ok(logger, LogLevel.Info, Callsite.create(7), "partial", one_field())
@@ -213,7 +214,7 @@ fn explicit_correlation_fields_win() -> void {
     let source = new_counting_source(Some(LogContext.create("ambient", "ambient-span")))
     defer source.destroy()
     let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
 
     let mut fields = LogFields.empty()
     assert_eq(fields.set("trace_id", LogValue.Text("explicit")), true)
@@ -231,7 +232,7 @@ fn scoped_ambient_context_nests_restores_and_disappears() -> void {
     let sink = new_counting_sink() catch { return }
     defer sink.destroy()
     let mut logger = new_logger(LogLevel.Info, sink)
-    defer logger.destroy()
+    defer logger.drop()
 
     with_log_context[void](LogContext.create("00000000000000010000000000000002", "0000000000000003"), || {
         assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
@@ -267,7 +268,7 @@ fn provider_hook_and_unknown_callsites() -> void {
     let source = new_counting_source(Some(LogContext.create("hooked", "span")))
     defer source.destroy()
     let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
 
     match logger.emit_enabled(LogLevel.Info, Callsite.create(99), "missing", one_field()) {
         Err(LoggerErr.UnknownCallsite) => {},
@@ -288,9 +289,9 @@ fn reused_spilled_fields_keep_per_context_correlation() -> void {
     let sink = new_counting_sink() catch { return }
     defer sink.destroy()
     let mut logger = new_logger(LogLevel.Info, sink)
-    defer logger.destroy()
+    defer logger.drop()
     let mut fields = spilled_fields()
-    defer fields.destroy()
+    defer fields.drop()
     assert_eq(fields.len(), 9)
 
     with_log_context[void](LogContext.create("00000000000000010000000000000002", "0000000000000003"), || {
@@ -324,9 +325,9 @@ fn eight_inline_fields_emit_without_promotion_or_leak() -> void {
     let source = new_counting_source(Some(LogContext.create("trace-spill", "span-spill")))
     defer source.destroy()
     let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
     let mut fields = eight_inline_fields()
-    defer fields.destroy()
+    defer fields.drop()
     assert_eq(fields.len(), 8)
     assert_eq(fields.has_spilled(), false)
 
@@ -364,7 +365,7 @@ fn test_queued_stream_logger() {
     defer source.destroy()
     let mut logger = Logger.create(LogFilter.create(LogLevel.Info), registry, JsonLayout.create(), queue)
         .with_context_source(source)
-    defer logger.destroy()
+    defer logger.drop()
 
     assert(logger.emit_enabled(LogLevel.Info, site, "first", LogFields.empty()).is_ok())
     assert(manager.spawn(move || {
@@ -392,7 +393,7 @@ fn test_queued_stream_logger() {
     }
     assert_eq(source.read_count(), 3)
     assert(release.send(1).is_ok())
-    assert(manager.join(monotonic_now_ns() + 2000000000))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
 
     assert(release.send(1).is_ok())
     let drained = logger.drain_one() catch { assert(false); return }
@@ -410,7 +411,7 @@ fn test_stream_sink_logger() {
     let writer: LogWriteFn = |_frame| { return Err(LogSinkErr.WriteFailed) }
     let sink = StreamSink.create(writer)
     let mut logger = Logger.create(LogFilter.create(LogLevel.Info), registry, JsonLayout.create(), sink)
-    defer logger.destroy()
+    defer logger.drop()
     assert(logger.emit_enabled(LogLevel.Info, site, "deferred", LogFields.empty()).is_ok())
     match logger.drain_one() {
         Err(LogSinkErr.WriteFailed) => {},

@@ -105,7 +105,7 @@ fn lkpp_text_operand(pools: PirPools, kind: u32, ty: u32, text: String) -> Resul
 
 fn lkpp_float_bits(value: f64, narrow: bool) -> Result[u64, PirError] {
     let mut bytes = Bytes.try_with_capacity(8) catch { return Err(PirError.OutOfMemory) }
-    defer bytes.destroy()
+    defer bytes.drop()
     let addr = builtin.lossy_to[i64](unsafe { builtin.addr(bytes.as_mut_ptr()) })
     if narrow {
         return Ok(unsafe {
@@ -176,7 +176,7 @@ fn lkpp_identity_signature(out: LkpIdentityWriter, sig: LkpSignature) -> Result[
 // Encode the indexed ABI environment once for projection verification.
 fn lkpp_abi_graph(module: LkpModule) -> Result[PirDigest, PirError] {
     let mut data = Bytes.new()
-    defer data.destroy()
+    defer data.drop()
     let out = LkpIdentityWriter { data: data, start: 0 }
     try lkpp_identity_text(out, "lkp.abi-graph.v1")
     try lkpp_identity_int(out, module.types.len())
@@ -353,11 +353,11 @@ fn lkpp_contract(builder: LkpPirBuilder, local: LkpLocalAbi, name: String, indir
 
 fn lkpp_local_globals(builder: LkpPirBuilder, local: LkpLocalAbi, node: LkpInst) -> Result[void, PirError] {
     let op = node.opcode
-    let context = op == "CTX_ID" || op == "ctx_get" || op == "evidence_get" || op == "ctx"
-    if !context && op != "make_dyn" { return Ok(void) }
+    let is_context = op == "CTX_ID" || op == "ctx_get" || op == "evidence_get" || op == "ctx"
+    if !is_context && op != "make_dyn" { return Ok(void) }
     let args = node.operands
     for global in builder.module.globals {
-        if context {
+        if is_context {
             if (global.kind != "CTX_KEY" && global.kind != "CTX_SLOT") ||
                 args.index_get(0).integer_bits != Some(global.context_id) { continue }
         } else if global.kind != "VTABLE" || global.target != args.index_get(0).text ||
@@ -380,16 +380,16 @@ fn lkpp_dependencies(body: LkpPirBody, invokes: HashMap[i64, String]) -> Result[
     let builder = body.builder
     let module = builder.module
     let mut data = Bytes.new()
-    defer data.destroy()
+    defer data.drop()
     let out = LkpIdentityWriter { data: data, start: 0 }
     let local = LkpLocalAbi {
         ids: HashMap[i64, i64].new(), order: Vec[i64].new(), callees: HashSet[String].create(), out: out,
     }
     defer {
         let LkpLocalAbi { ids, order, callees, .. } = local
-        ids.destroy()
-        order.destroy()
-        callees.destroy()
+        ids.drop()
+        order.drop()
+        callees.drop()
     }
     let name = body.function.signature.name
     try lkpp_contract(builder, local, name, false)
@@ -975,15 +975,15 @@ fn lkpp_builder(pir: PirModule, module: LkpModule, input: String, mode: PirBuild
 
 fn lkpp_free_builder(builder: LkpPirBuilder) {
     for f in builder.module.functions {
-        if let Some(rows) = builder.reads.get(f.signature.name) { rows.destroy() }
+        if let Some(rows) = builder.reads.get(f.signature.name) { rows.drop() }
     }
     let LkpPirBuilder { body_names, symbols, files, signatures, functions, reads, .. } = builder
-    functions.destroy()
-    reads.destroy()
-    body_names.destroy()
-    symbols.destroy()
-    files.destroy()
-    signatures.destroy()
+    functions.drop()
+    reads.drop()
+    body_names.drop()
+    symbols.drop()
+    files.drop()
+    signatures.drop()
 }
 
 @allow(W1210, reason: "Temporary lowering storage is freed after processing each body")
@@ -991,7 +991,7 @@ fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] 
     try lkpp_identity_prefix(builder.module, builder.pools, builder.mode)
     try lkpp_prepare(builder)
     let worklist = hir_monomorphization_worklist(builder.module)
-    defer worklist.destroy()
+    defer worklist.drop()
     for f in worklist {
         let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(PirError.OutOfMemory) }
         defer arena.destroy()
@@ -1150,15 +1150,15 @@ pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: HashS
 fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: HashSet[String],
                        additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
     let contracts = lkpp_effect_contracts(module, additional)
-    defer contracts.destroy()
+    defer contracts.drop()
     if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
     let may_suspend = HashSet[String].create()
-    defer may_suspend.destroy()
+    defer may_suspend.drop()
     try lkpp_suspend_set(pir, contracts, may_suspend)
     if !may_suspend.is_empty() {
         let short = pir_borrow_types(module, views)
         let bodies = pir_borrow_body_names(module)
-        defer { short.destroy(); bodies.destroy() }
+        defer { short.drop(); bodies.drop() }
         for fnc in module.functions {
             if fnc.body < 0 || !may_suspend.contains(fnc.signature.name) { continue }
             if let Some(issue) = pir_verify_borrow_function(module, fnc, short, bodies, may_suspend) {
@@ -1174,7 +1174,8 @@ fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: HashSet[String]
 // The parser interns derived types in declaration storage, so type IDs are
 // already final when a body is emitted. Only the prefix length is unknown.
 // Rotate the completed prefix into place without a second body-sized buffer.
-fn lkpp_reverse(pools: PirPools, mut left: i64, mut right: i64, bytes: bool) -> Result[void, PirError] {
+fn lkpp_reverse(source: PirPools, mut left: i64, mut right: i64, bytes: bool) -> Result[void, PirError] {
+    let mut pools = source
     while left + 1 < right {
         right -= 1
         if bytes {
@@ -1201,7 +1202,7 @@ fn lkpp_rebase(id: u32, slot: PirSlot, delta: u32) -> u32 {
 }
 
 fn lkpp_finish_source(builder: LkpPirBuilder) -> Result[void, PirError] {
-    let pools = builder.pools
+    let mut pools = builder.pools
     let operands = pools.operands.len()
     let bytes = pools.content.len()
     try lkpp_identity_prefix(builder.module, pools, builder.mode)
@@ -1294,7 +1295,7 @@ fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode:
 fn lkpp_declaration_reads(pir: PirModule, reads: Vec[KpirDeclarationRead]) -> Result[void, PirError] {
     let pools = pir.pools()
     let by_symbol = HashMap[String, i64].create()
-    defer by_symbol.destroy()
+    defer by_symbol.drop()
     for i in 0..pools.pods.len() {
         let name = try pir_symbol(pools.read(), pools.pods.index_get(i).symbol_id)
         let _row = by_symbol.insert(name, i)
@@ -1311,17 +1312,17 @@ fn lkpp_verify_source(source: LkpBodySource, pir: PirModule, views: HashSet[Stri
                       additional: Vec[PirEffectContract], mode: PirBuildMode) -> Result[PirVerification, String] {
     let module = source.declarations()
     let contracts = lkpp_effect_contracts(module, Some(additional))
-    defer contracts.destroy()
+    defer contracts.drop()
     let violation = pir_verify_scc(pir, contracts) catch { return Err("PIR effect verification failed") }
     if let Some(issue) = violation { return Ok(PirVerification.Effect(issue)) }
     let may_suspend = HashSet[String].create()
-    defer may_suspend.destroy()
+    defer may_suspend.drop()
     lkpp_suspend_set(pir, contracts, may_suspend) catch { return Err("PIR suspension facts unavailable") }
     if !may_suspend.is_empty() {
         let short = pir_borrow_types(module, views)
         let bodies = pir_borrow_body_names(module)
         let failures = Vec[PirBorrowViolation].with_capacity(1)
-        defer { short.destroy(); bodies.destroy(); failures.destroy() }
+        defer { short.drop(); bodies.drop(); failures.drop() }
         source.visit(Some(may_suspend), |body, fnc, arena| {
             let issue = with (mem: arena) { pir_verify_borrow_function(body, fnc, short, bodies, may_suspend) }
             pir.record_fn_hir_watermark(arena.used())
@@ -1375,7 +1376,7 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
 
 fn lkpp_verify_and_publish(module: LkpModule, pir: PirModule) -> Result[void, PirError] {
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     return match try lkpp_verify_lowered(module, pir, views, None) {
         PirVerification.Published => Ok(void),
         PirVerification.Effect(_) => Err(PirError.EffectContract),

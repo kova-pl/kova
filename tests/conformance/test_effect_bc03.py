@@ -76,7 +76,7 @@ class EffectPolarity(unittest.TestCase):
                 "E0219": ["render -> fmt_i64"],
                 "E0220": ["render_after_wait -> opaque_wait"],
                 "E0238": [
-                    "file_log -> write -> write_all", "net_log -> write -> send", "stdout_log -> log template",
+                    "file_log -> write -> write_all", "net_log -> write -> send", "stdout_log -> println",
                     "submission_time -> export_log_submit",
                 ],
             },

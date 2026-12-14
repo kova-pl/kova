@@ -745,7 +745,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         endif()
 
         set(compat_objects "")
-        foreach(pack IN ITEMS micro gc collections bytes err json debug task)
+        foreach(pack IN ITEMS micro collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
             set(pack_pic_flags ${pic_flags})
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
@@ -774,9 +774,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
-            if(pack STREQUAL "gc")
-                list(APPEND objects "${directory}/standalone/gc_exports.o")
-            elseif(pack STREQUAL "micro")
+            if(pack STREQUAL "micro")
                 list(APPEND objects "${directory}/standalone/island.o" "${directory}/standalone/arena_wasm.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
@@ -794,10 +792,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/pic"
                 SOURCES ${sources} FLAGS ${pack_pic_flags} EXTRA_DEPENDS ${extra_depends})
-            if(pack STREQUAL "gc")
-                list(APPEND objects "${directory}/pic/gc_exports.o" "${directory}/pic/island.o")
-            elseif(pack STREQUAL "micro")
-                list(APPEND objects "${directory}/pic/arena_wasm.o")
+            if(pack STREQUAL "micro")
+                # Member order affects the linked L0 gzip size. Keep the memory objects first.
+                list(PREPEND objects "${directory}/pic/island.o" "${directory}/pic/arena_wasm.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")
@@ -2025,6 +2022,13 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
+    set(_keel_bootstrap_prepare_args)
+    if(KEEL_BOOTSTRAP_FROM_SEED)
+        list(APPEND _keel_bootstrap_prepare_args --portable-seed)
+    else()
+        # Keep outputs separate when reconfiguring between bootstrap modes.
+        set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")
+    endif()
     # Stage-0 resolves rt.* from KEEL_INSTALLED_ROOT when it contains std/.
     set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
     set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
@@ -2040,9 +2044,9 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
                    "${_keel_bootstrap_entry}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
-                "${_keel_bootstrap_mem_name}"
+                "${_keel_bootstrap_mem_name}" ${_keel_bootstrap_prepare_args}
         DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
-                cmake/prepare_stage0_std.py bootstrap/stage0_atomic.kova
+                cmake/prepare_stage0_std.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
     if(KOVA_BOOTSTRAP)
@@ -2261,7 +2265,6 @@ if(KOVA_RT_PURE_TYPES)
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
 endif()
 keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports")
-keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports")
 keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/island")
 keel_source_path(_kova_rt_wasm_arena "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_wasm")
 list(APPEND _kova_rt_subsystem_roots "${_kova_rt_island_exports}")
@@ -2369,7 +2372,7 @@ file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" 
 # The seed and Stage-1 link native archives. Compile the freestanding Wasm
 # packs after Stage-1 exists so the packs do not feed back into bootstrap.
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    set(_kova_wasm_pieces "${_kova_rt_gc_exports}" "${_kova_rt_island_exports}"
+    set(_kova_wasm_pieces "${_kova_rt_island_exports}"
         "${_kova_rt_wasm_arena}" ${_kova_wasm_err_roots})
     if(KOVA_RT_PURE_TYPES)
         list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
@@ -2434,6 +2437,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources}
             ${_keel_tier0_sources} "${_keel_tier0_manifest}"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage0_std.zip"
             "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage0_atomic.kova")
     endif()
     if(_kova_rt_producer AND "$ENV{KOVA_LLVM_BRIDGE_WORKER_EXE}" STREQUAL "")
@@ -4052,7 +4056,6 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1;LSAN_OPTIONS=exitcode=23")
 endif()
 keel_add_runtime_test(mem_arena_obs)
-keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
 
 add_executable(kova_pal_windows_env_tests tests/test_pal_windows_env.c)

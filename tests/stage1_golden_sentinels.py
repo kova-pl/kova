@@ -20,7 +20,7 @@ FIXTURES = ROOT / "tests" / "stage1_conformance"
 MANIFEST = Path(__file__).with_name("stage1_golden_manifest.json")
 SENTINEL_COUNT = 228
 # Sorted invocation identities from the expanded parity gate.
-SENTINEL_INVENTORY_SHA256 = "f9ca948aab8441d716f505cbb1e9c6adb9643d5c8d59ea0f25be65953a90059d"
+SENTINEL_INVENTORY_SHA256 = "7534f087577b3aa2e93cf6f43681f4df5cd66ffa7f83310e3955bae0621049e1"
 WORK_PREFIX = "@work/"
 LOCATION = r"(.+):([1-9][0-9]*):([1-9][0-9]*)"
 ERROR = r"error\[([^\]]*)\]:"

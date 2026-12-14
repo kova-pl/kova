@@ -74,9 +74,9 @@ fn lie_intrinsics(kir: String) -> String {
     // The language intrinsic retains String values through concatenation.
     // Older KIR can declare the same name as a C-string function.
     let mut out = Buf.new()
-    defer out.destroy()
+    defer out.drop()
     let lines = split_vec(kir, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     for line in lines {
         let text = trim_ascii(line)
         if !starts_with(text, "EXT keel_str_concat ") && !starts_with(text, "ATTR fn keel_str_concat ") {
@@ -120,7 +120,7 @@ fn lie_header_symbol(line: String) -> LisName {
 // in the graph so the stackless planner can distinguish imports from definitions.
 fn lie_assembly(ll: String, functions: Vec[LisFunction], mut preamble: Buf) -> Result[void, String] {
     let lines = split_vec(ll, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let mut i = 0
     while i < lines.len() {
         let line = lines.index_get(i)
@@ -164,11 +164,12 @@ struct LieLinkage {
     support_archive: String,
     has_archives: bool,
     whole_archive: bool,
+    omit_islands: bool,
 }
 
 fn lie_read_map(raw: String, out: HashMap[String, String]) {
     let fields = hws_fields(raw) catch { return }
-    defer fields.destroy()
+    defer fields.drop()
     for field in fields {
         if let Some(value) = hps_json_string(field.value) { out.insert(field.key, value) }
     }
@@ -176,7 +177,7 @@ fn lie_read_map(raw: String, out: HashMap[String, String]) {
 
 fn lie_read_names(raw: String, names: HashSet[String]) {
     let items = hws_items(raw) catch { return }
-    defer items.destroy()
+    defer items.drop()
     for item in items {
         if let Some(value) = hps_json_string(item) { names.insert(value) }
     }
@@ -184,14 +185,15 @@ fn lie_read_names(raw: String, names: HashSet[String]) {
 
 fn lie_linkage(raw: String) -> Result[LieLinkage, String] {
     let fields = hws_fields(raw) catch { return Err("invalid LLVM Wasm linkage request") }
-    defer fields.destroy()
+    defer fields.drop()
     let archives = hws_items(hws_get(fields, "archives")) catch { Vec[String].new() }
-    defer archives.destroy()
+    defer archives.drop()
     let linkage = LieLinkage { owners: HashMap[String, String].new(), lazy: HashMap[String, String].new(),
         imports: HashMap[String, String].new(), effects: HashMap[String, bool].new(), exports: HashSet[String].create(),
         standard_imports: HashSet[String].create(), standard: hws_get(fields, "standard") == "true",
         archives: Vec[String].new(), has_archives: starts_with(trim_ascii(hws_get(fields, "archives")), "["),
         support_archive: hps_json_string(hws_get(fields, "support_archive")) ?? "",
+        omit_islands: hws_get(fields, "omit_islands") == "true",
         whole_archive: hws_get(fields, "whole_archive") == "true" }
     lie_read_map(hws_get(fields, "owners"), linkage.owners)
     lie_read_map(hws_get(fields, "lazy"), linkage.lazy)
@@ -202,7 +204,7 @@ fn lie_linkage(raw: String) -> Result[LieLinkage, String] {
         if let Some(path) = hps_json_string(archive) { linkage.archives.push(path) }
     }
     let effects = hws_fields(hws_get(fields, "effects")) catch { return Ok(linkage) }
-    defer effects.destroy()
+    defer effects.drop()
     for field in effects {
         if field.value == "true" || field.value == "false" {
             linkage.effects.insert(field.key, field.value == "true")
@@ -219,13 +221,13 @@ fn lie_destroy_linkage(linkage: LieLinkage) {
     let exports = linkage.exports
     let standard_imports = linkage.standard_imports
     let archives = linkage.archives
-    owners.destroy()
-    lazy.destroy()
-    imports.destroy()
-    effects.destroy()
-    exports.destroy()
-    standard_imports.destroy()
-    archives.destroy()
+    owners.drop()
+    lazy.drop()
+    imports.drop()
+    effects.drop()
+    exports.drop()
+    standard_imports.drop()
+    archives.drop()
 }
 
 fn lie_lazy_module(linkage: LieLinkage, caller: String, callee: String) -> String {
@@ -238,7 +240,7 @@ fn lie_lazy_module(linkage: LieLinkage, caller: String, callee: String) -> Strin
 fn lie_chunk_lazy_calls(functions: Vec[LisFunction], linkage: LieLinkage, mut preamble: Buf) {
     if linkage.lazy.is_empty() { return }
     let routes = HashMap[String, String].new()
-    defer routes.destroy()
+    defer routes.drop()
     let mut declared = false
     for fnc in functions {
         if fnc.name == "keel_wasm_require_chunk" { declared = true }
@@ -267,7 +269,7 @@ fn lie_chunk_lazy_calls(functions: Vec[LisFunction], linkage: LieLinkage, mut pr
                 instructions.push(inst)
             }
             let old = block.instructions
-            old.destroy()
+            old.drop()
             fnc.blocks.set(i, LisBlock { label: label, instructions: instructions })
         }
     }
@@ -288,13 +290,13 @@ pub fn lie_wasm_effects(kir: String, target: String, raw: String) -> Result[Stri
     let functions = Vec[LisFunction].new()
     defer lis_destroy_assembly(functions)
     let mut preamble = Buf.new()
-    defer preamble.destroy()
+    defer preamble.drop()
     try lie_assembly(ll, functions, preamble)
     lie_chunk_lazy_calls(functions, linkage, preamble)
     let suspends = lis_infer_stackless_functions(functions)
-    defer suspends.destroy()
+    defer suspends.drop()
     let names = HashSet[String].create()
-    defer names.destroy()
+    defer names.drop()
     for name in suspends { names.insert(name) }
     let mut result = JsonBuilder.create()
     defer result.close()
@@ -314,9 +316,9 @@ pub fn lie_wasm_effects(kir: String, target: String, raw: String) -> Result[Stri
 fn lie_discard_blocks(blocks: Vec[LisBlock]) {
     for block in blocks {
         for inst in block.instructions {
-            if let Some(call) = lis_is_call(inst) { call.args.destroy() }
+            if let Some(call) = lis_is_call(inst) { call.args.drop() }
         }
-        block.instructions.destroy()
+        block.instructions.drop()
     }
     blocks.clear()
 }
@@ -324,15 +326,15 @@ fn lie_discard_blocks(blocks: Vec[LisBlock]) {
 fn lie_main_layout(fnc: LisFunction, preamble: String, target: LilTarget) -> Result[LisLayout, String] {
     if fnc.ret == "void" { return Ok(LisLayout { size: 0, align: 1 }) }
     let mut decls = Buf.new()
-    defer decls.destroy()
+    defer decls.drop()
     let lines = split_vec(preamble, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     for line in lines {
         if starts_with(line, "%") && contains(line, " = type ") { decls.append(line + "\n") }
     }
     let declarations = decls.finish()
     let layout = try lkp_raw_query(target.triple, declarations, fnc.ret, byte_len(declarations) + 4096)
-    defer layout.offsets.destroy()
+    defer layout.offsets.drop()
     return Ok(LisLayout { size: builtin.lossy_to[i64](layout.size), align: builtin.lossy_to[i64](layout.alignment) })
 }
 
@@ -345,7 +347,7 @@ fn lie_replace_symbols(line: String, renames: HashMap[String, String]) -> String
     let mut at = lis_find_sigil(line, 64, 0)
     if at < 0 { return line }
     let mut out = Buf.new()
-    defer out.destroy()
+    defer out.drop()
     let mut start = 0
     while at >= 0 {
         let name = lis_read_name(line, at + 1)
@@ -375,20 +377,20 @@ fn lie_order_function_attrs(line: String) -> String {
 fn lie_order_debug_attrs(ll: String) -> String {
     if !contains(ll, " !dbg !") { return ll }
     let lines = split_vec(ll, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let mut out = Buf.new()
-    defer out.destroy()
+    defer out.drop()
     for line in lines { out.append(lie_order_function_attrs(line) + "\n") }
     return out.finish()
 }
 
 fn lie_chunk_exports(ll: String, linkage: LieLinkage) -> String {
     let renames = HashMap[String, String].new()
-    defer renames.destroy()
+    defer renames.drop()
     let lines = split_vec(ll, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let mut out = Buf.new()
-    defer out.destroy()
+    defer out.drop()
     for line in lines {
         if !starts_with(line, "define ") { continue }
         let entry = lie_header_symbol(line)
@@ -421,7 +423,7 @@ fn lie_chunk_ir(ll: String, linkage: LieLinkage, options: LilLowerOptions) -> Re
     let functions = Vec[LisFunction].new()
     defer lis_destroy_assembly(functions)
     let mut preamble = Buf.new()
-    defer preamble.destroy()
+    defer preamble.drop()
     try lie_assembly(ll, functions, preamble)
     let mut entry = false
     for i in 0..functions.len() {
@@ -460,7 +462,7 @@ fn lie_chunk_ir(ll: String, linkage: LieLinkage, options: LilLowerOptions) -> Re
         lie_stackless_options(options, mode != "stackful", entry, false))
     let ir = lowered.ir
     let sites = lowered.suspend_sites
-    sites.destroy()
+    sites.drop()
     return Ok(lie_chunk_exports(ir, linkage))
 }
 
@@ -474,23 +476,25 @@ fn lie_wasm_symbols(path: String) -> Result[Vec[String], String] {
     let input = try lil_cstring(path, storage, false)
     let output = try lil_cstring(table, storage, false)
     let error = try lil_bytes(512)
-    defer error.destroy()
+    defer error.drop()
     let status = unsafe { keel_llvm_bridge_wasm_symbols(input, output, error.as_mut_ptr()) }
     try lil_bridge_check(status, error, "read Wasm symbols")
     return hws_items(try hws_read(table))
 }
 
-fn lie_archive_exports(path: String, args: Vec[String]) -> Result[void, String] {
+fn lie_archive_exports(path: String, args: Vec[String], omit_islands: bool) -> Result[void, String] {
     let rows = try lie_wasm_symbols(path)
-    defer rows.destroy()
+    defer rows.drop()
     let unique = HashSet[String].create()
-    defer unique.destroy()
+    defer unique.drop()
     let names = Vec[String].new()
-    defer names.destroy()
+    defer names.drop()
     for row in rows {
         let flags = hac_uint(row, "flags") ?? 0
         // WASM_SYMBOL_BINDING_LOCAL | WASM_SYMBOL_VISIBILITY_HIDDEN | WASM_SYMBOL_UNDEFINED
         if (flags & 22) != 0 { continue }
+        // Rooting even one export would pull the entire PIC island member into L0.
+        if omit_islands && host_path_basename(hac_text(row, "member")) == "island.o" { continue }
         let name = hac_text(row, "name")
         if unique.insert(name) { names.push(name) }
     }
@@ -510,7 +514,7 @@ pub fn lie_link_chunk(kir: String, target: String, opt: i64, debug: bool,
     let cgu = try lil_cgu_open(options, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     if kir == "" && linkage.archives.is_empty() && !linkage.has_archives {
         return Err("Wasm linking requires a WebAssembly target and at least one linker input")
     }
@@ -535,7 +539,7 @@ pub fn lie_link_chunk(kir: String, target: String, opt: i64, debug: bool,
         else if kir == "" { args.push("--export-dynamic") }
         for archive in linkage.archives {
             if linkage.whole_archive { args.push(archive) }
-            else { try lie_archive_exports(archive, args) }
+            else { try lie_archive_exports(archive, args, linkage.omit_islands) }
         }
     }
     if linkage.support_archive != "" { args.push(linkage.support_archive) }
@@ -602,15 +606,15 @@ fn lie_trace_edge(calls: Vec[LieTraceEdge], seen: HashSet[String], callee: i64, 
 
 fn lie_trace_calls(ll: String, ids: HashMap[String, i64], calls: Vec[Vec[LieTraceEdge]]) {
     let lines = split_vec(ll, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let debug = HashMap[String, i64].new()
-    defer debug.destroy()
+    defer debug.drop()
     lie_trace_debug(lines, debug)
     let taken = HashSet[i64].create()
-    defer taken.destroy()
+    defer taken.drop()
     lie_trace_address_taken(lines, ids, taken)
     let seen = HashSet[String].create()
-    defer seen.destroy()
+    defer seen.drop()
     let mut caller = -1
     for line in lines {
         if starts_with(line, "define ") {
@@ -642,11 +646,11 @@ fn lie_trace_calls(ll: String, ids: HashMap[String, i64], calls: Vec[Vec[LieTrac
 
 fn lie_instrument_trace(ll: String, ids: HashMap[String, i64]) -> String {
     let mut out = Buf.new()
-    defer out.destroy()
+    defer out.drop()
     let lines = split_vec(ll, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let groups = HashMap[String, String].new()
-    defer groups.destroy()
+    defer groups.drop()
     for line in lines {
         if starts_with(line, "attributes #") {
             if let Some(origin) = lis_header_origin(line, groups) {
@@ -697,7 +701,7 @@ fn lie_instrument_trace(ll: String, ids: HashMap[String, i64]) -> String {
 
 fn lie_trace_sizes(object: String, ids: HashMap[String, i64], sizes: Vec[u64]) -> Result[void, String] {
     let rows = try lie_wasm_symbols(object)
-    defer rows.destroy()
+    defer rows.drop()
     for row in rows {
         if (hac_uint(row, "kind") ?? 255) != 0 || ((hac_uint(row, "flags") ?? 0) & 16) != 0 { continue }
         let name = hac_text(row, "name")
@@ -725,7 +729,7 @@ fn lie_trace_inputs(args: Vec[String], object: String, options: LilBackendOption
     let micro = lie_wasm_archive(roots, "libkeel_rt_micro" + suffix)
     let core = if micro != "" { micro } else { lie_wasm_archive(roots, "libkeel_rt_core" + suffix) }
     if micro != "" {
-        for pack in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
+        for pack in ["collections", "bytes", "err", "json", "debug", "task"] {
             let archive = lie_wasm_archive(roots, "libkeel_rt_" + pack + suffix)
             if archive != "" { args.push(archive) }
         }
@@ -749,14 +753,14 @@ fn lie_trace_inputs(args: Vec[String], object: String, options: LilBackendOption
 pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object: String, output: String,
                       baseline: String, libraries: String, names_json: String) -> Result[String, String] {
     let names = hws_items(names_json) catch { return Err("invalid LLVM Wasm trace symbols") }
-    defer names.destroy()
+    defer names.drop()
     if names.len() > 65536 { return Err("invalid LLVM Wasm trace symbols") }
     let ids = HashMap[String, i64].new()
-    defer ids.destroy()
+    defer ids.drop()
     let sizes = Vec[u64].new()
-    defer sizes.destroy()
+    defer sizes.drop()
     let calls = Vec[Vec[LieTraceEdge]].new()
-    defer { for edges in calls { edges.destroy() }; calls.destroy() }
+    defer { for edges in calls { edges.drop() }; calls.drop() }
     for i in 0..names.len() {
         let name = hps_json_string(names.index_get(i)) ?? { return Err("invalid LLVM Wasm trace symbol") }
         ids.insert("keel_fn_" + name, i)
@@ -771,7 +775,7 @@ pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object
     let cgu = try lil_cgu_open(options, false, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     let trace = lie_trace_inputs(args, object, options, cgu.target, host_llvm_default_roots())
     if trace == "" { return Err("WASM trace runtime archive is unavailable") }
     let mut lower = lil_lower_options(options, cgu.target, false)
@@ -833,7 +837,7 @@ fn lie_symbol_tool(name: String, fallback: String, arguments: []String) -> Resul
     if tool == "" && fallback != "" { tool = hps_executable(hps_compiler_path(fallback)) }
     if tool == "" { return Err("release symbols require " + name) }
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     for i in 0..arguments.len() { args.push(arguments[i]) }
     let child = try hps_gov_capture(tool, args)
     if child.status != 0 {
@@ -860,9 +864,9 @@ fn lie_release_sidecar(executable: String) -> Result[void, String] {
 fn lie_native_link(cgu: LilCgu, object: String, output: String, options: LilBackendOptions,
                    storage: Vec[Bytes]) -> Result[void, String] {
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     let objects = Vec[String].new()
-    defer objects.destroy()
+    defer objects.drop()
     objects.push(object)
     try lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots(), false, output)
     try lil_bridge_link(cgu, 1, output, args, storage)
@@ -880,18 +884,18 @@ pub fn lie_link_object(object: String, output: String, options: LilBackendOption
 
 fn lie_observed_evidence(parsed: LkpModule, ll: String) -> String {
     let specializations = HashMap[String, String].new()
-    defer specializations.destroy()
+    defer specializations.drop()
     for global in parsed.globals {
         if global.kind == "@specialization" { specializations.insert(global.name, global.text) }
     }
     let sources = HashMap[String, i64].new()
-    defer sources.destroy()
+    defer sources.drop()
     for i in 0..parsed.functions.len() {
         let fnc = parsed.functions.index_get(i)
         if fnc.source_file != "" { sources.insert(fnc.signature.name, i) }
     }
     let frames = lis_collect_frame_evidence(ll, specializations)
-    defer { for frame in frames { frame.suspend_points.destroy() }; frames.destroy() }
+    defer { for frame in frames { frame.suspend_points.drop() }; frames.drop() }
     let mut result = JsonBuilder.create()
     defer result.close()
     result.begin_array()
@@ -948,7 +952,7 @@ fn lie_json_integer(raw: String) -> Option[i64] {
 
 fn lie_probe_projection(raw: String) -> Result[LieProjection, String] {
     let fields = hws_fields(raw) catch { return Err("invalid LLVM probe projection") }
-    defer fields.destroy()
+    defer fields.drop()
     let argument = lie_json_integer(hws_get(fields, "argument")) ?? -1
     let index = lie_json_integer(hws_get(fields, "index"))
     let member = index ?? 0
@@ -960,7 +964,7 @@ fn lie_probe_projection(raw: String) -> Result[LieProjection, String] {
 
 fn lie_probe_predicate(raw: String, prior: i64) -> Result[LiePredicate, String] {
     let fields = hws_fields(raw) catch { return Err("invalid LLVM probe predicate") }
-    defer fields.destroy()
+    defer fields.drop()
     let op = hps_json_string(hws_get(fields, "op")) ?? ""
     let left = lie_json_integer(hws_get(fields, "left")) ?? -1
     let right = lie_json_integer(hws_get(fields, "right")) ?? -1
@@ -979,7 +983,7 @@ fn lie_probe_member(ty: String, index: i64, types: HashMap[String, String]) -> S
     let unpacked = if starts_with(body, "<{") { byte_slice(body, 1, byte_len(body) - 1) } else { body }
     if !starts_with(unpacked, "{") { return "" }
     let fields = lis_call_args_text("(" + byte_slice(unpacked, 1, byte_len(unpacked) - 1) + ")", 0)
-    defer fields.destroy()
+    defer fields.drop()
     return fields.get(index) ?? ""
 }
 
@@ -1034,7 +1038,7 @@ fn lie_emit_probe(mut out: Buf, params: Vec[LisValue], types: HashMap[String, St
                   fields: HashMap[String, LieProjection], predicate: Vec[LiePredicate],
                   captures: Vec[String], max_hits: i64) -> Result[void, String] {
     let values = Vec[String].new()
-    defer values.destroy()
+    defer values.drop()
     for i in 0..predicate.len() {
         let node = predicate.index_get(i)
         let suffix = "test." + fmt_i64(i)
@@ -1048,7 +1052,7 @@ fn lie_emit_probe(mut out: Buf, params: Vec[LisValue], types: HashMap[String, St
         } else { values.push(lie_probe_test(out, node, values, suffix)) }
     }
     let mut stored = Vec[String].new()
-    defer stored.destroy()
+    defer stored.drop()
     for i in 0..captures.len() {
         let projection = fields.get(captures.index_get(i)) ?? { return Err("ephemeral probe capture is unavailable in LLVM") }
         let value = lie_probe_value(out, projection, params, types, "capture." + fmt_i64(i)) ??
@@ -1074,9 +1078,9 @@ fn lie_emit_probe(mut out: Buf, params: Vec[LisValue], types: HashMap[String, St
 fn lie_instrument_probe(ll: String, symbol: String, fields: HashMap[String, LieProjection],
                         predicate: Vec[LiePredicate], captures: Vec[String], max_hits: i64) -> Result[String, String] {
     let lines = split_vec(ll, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let types = HashMap[String, String].new()
-    defer types.destroy()
+    defer types.drop()
     for line in lines {
         if !starts_with(line, "%") { continue }
         if let Some(at) = find_byte_offset(line, " = type ", 0) {
@@ -1084,7 +1088,7 @@ fn lie_instrument_probe(ll: String, symbol: String, fields: HashMap[String, LieP
         }
     }
     let mut out = Buf.new()
-    defer out.destroy()
+    defer out.drop()
     let mut header = ""
     let mut found = false
     let mut needs_declaration = true
@@ -1096,7 +1100,7 @@ fn lie_instrument_probe(ll: String, symbol: String, fields: HashMap[String, LieP
             header = line
         } else if header != "" && starts_with(line, "  ") {
             let params = lis_assembly_params(header, lie_header_symbol(header).end, true)
-            defer params.destroy()
+            defer params.drop()
             try lie_emit_probe(out, params, types, fields, predicate, captures, max_hits)
             header = ""
             found = true
@@ -1110,24 +1114,24 @@ fn lie_instrument_probe(ll: String, symbol: String, fields: HashMap[String, LieP
 
 pub fn lie_compile_probe(kir: String, object: String, raw: String) -> Result[void, String] {
     let request = hws_fields(raw) catch { return Err("invalid LLVM probe request") }
-    defer request.destroy()
+    defer request.drop()
     let max_hits = lie_json_integer(hws_get(request, "max_hits")) ?? 0
     if max_hits <= 0 || max_hits > 1024 { return Err("invalid LLVM probe request") }
     let projections = hws_fields(hws_get(request, "fields")) catch { return Err("invalid LLVM probe request") }
-    defer projections.destroy()
+    defer projections.drop()
     let nodes = hws_items(hws_get(request, "predicate")) catch { return Err("invalid LLVM probe request") }
-    defer nodes.destroy()
+    defer nodes.drop()
     let names = hws_items(hws_get(request, "capture")) catch { return Err("invalid LLVM probe request") }
-    defer names.destroy()
+    defer names.drop()
     if nodes.len() > 32 || names.len() > 16 { return Err("invalid LLVM probe request") }
     let fields = HashMap[String, LieProjection].new()
-    defer fields.destroy()
+    defer fields.drop()
     for field in projections { fields.insert(field.key, try lie_probe_projection(field.value)) }
     let predicate = Vec[LiePredicate].new()
-    defer predicate.destroy()
+    defer predicate.drop()
     for node in nodes { predicate.push(try lie_probe_predicate(node, predicate.len())) }
     let captures = Vec[String].new()
-    defer captures.destroy()
+    defer captures.drop()
     for name in names {
         captures.push(hps_json_string(name) ?? { return Err("invalid LLVM probe capture") })
     }

@@ -77,7 +77,7 @@ def render_array(name: str, values: list[int]) -> str:
 def text_encoder(name: str, length: int) -> str:
     return f"""fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> Result[String, BytesErr] {{
     let buffer = try Bytes.new()
-    defer buffer.destroy()
+    defer buffer.drop()
     let mut index = 0
     while index < count {{
         let code = codes[offset + index]

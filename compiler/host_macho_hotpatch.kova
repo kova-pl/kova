@@ -2,6 +2,7 @@
 // instruction immediates. The published executable always gets a fresh inode.
 package kova_stage1
 
+import std.time.{Duration}
 import build_cas
 import build_fetch
 import runtime_abi
@@ -165,10 +166,10 @@ fn mhp_plan(old: Bytes, current: Bytes, image: Bytes, cd: ParsedMachoCodeDir,
     let after = Vec[MhpSymbol].new()
     let relocated = HashMap[i64, bool].new()
     let names = HashMap[String, i64].new()
-    defer before.destroy()
-    defer after.destroy()
-    defer relocated.destroy()
-    defer names.destroy()
+    defer before.drop()
+    defer after.drop()
+    defer relocated.drop()
+    defer names.drop()
     if !mhp_symbols(old, obj, before) || !mhp_symbols(image, linked, after) ||
         !mhp_relocations(old, obj, relocated) { return Err(MHP_GEOMETRY) }
     for i in 0..after.len() {
@@ -238,12 +239,12 @@ struct MhpResult { pages: i64, page_shift: i64, slots: i64, }
 fn mhp_update(output: String, expected: String, old: Bytes, current: Bytes) -> Result[MhpResult, i64] {
     let live = hca_file_stamp(output) catch { return Err(MHP_GEOMETRY) }
     let image = hfc_read_stamped_bytes(output, live.size, 268435456) catch { return Err(MHP_GEOMETRY) }
-    defer image.destroy()
+    defer image.drop()
     let cd = parse_macho_arm64_codedir_bytes(image)
     if !cd.valid { return Err(cd.fallback_reason) }
     if mhp_stamp(live) != expected || unsafe { keel_rt_host_executable_access(output) } != 0 { return Err(MHP_VERIFY) }
     let edits = Vec[MachoCodeEdit].new()
-    defer edits.destroy()
+    defer edits.drop()
     try mhp_plan(old, current, image, cd, edits)
     if edits.is_empty() { return Ok(MhpResult { pages: 0, page_shift: cd.page_shift, slots: cd.n_code_slots }) }
 
@@ -265,7 +266,7 @@ fn mhp_update(output: String, expected: String, old: Bytes, current: Bytes) -> R
     if staged.size != live.size { return Err(MHP_GEOMETRY) }
     let pages = try mhp_write_stage(file, image, cd, live, staged, edits)
     let command = Cmd.new("/usr/bin/codesign") catch { return Err(MHP_VERIFY) }
-    let status = command.arg("--verify").arg("--strict").arg(file).timeout_ms(2000).status() catch {
+    let status = command.arg("--verify").arg("--strict").arg(file).timeout(Duration.from_ms(2000)).status() catch {
         return Err(MHP_VERIFY)
     }
     let latest = hca_file_stamp(output) catch { return Err(MHP_VERIFY) }

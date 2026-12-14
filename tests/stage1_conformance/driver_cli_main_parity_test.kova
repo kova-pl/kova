@@ -7,6 +7,7 @@ package kova_stage1
 // With a compiler, delegated commands also execute the same native tools used
 // by the C++ entry, comparing exact status/stdout/stderr for invalid arguments.
 // No network services, shared cache or project initialization are needed.
+import std.time.{Duration}
 import driver_main
 import kova_s1
 import runtime_abi
@@ -23,7 +24,7 @@ struct ParityHarness {
 
 fn parity_capture(program: String, arguments: Vec[String], max_bytes: i64, timeout_ms: i64) -> Result[CmdOutput, String] {
     let command = Cmd.new(program) catch { return Err("missing executable") }
-    let output = command.args(arguments).max_output_bytes(max_bytes).timeout_ms(timeout_ms).output() catch {
+    let output = command.args(arguments).max_output_bytes(max_bytes).timeout(Duration.from_ms(timeout_ms)).output() catch {
         return Err("cannot capture child process")
     }
     return Ok(output)
@@ -56,10 +57,10 @@ fn parity_harness(compiler: String) -> ParityHarness {
             calls.push(plan.command); for argument in plan.program_args { calls.push(argument) }
             for entry in environment { assert_msg(env_get(entry.name) == Some(entry.value), "host execution environment: " + entry.name) }
             if compiler == "" { return state.index_get(0) }
-            let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(plan.command)
+            let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(plan.command)
             for argument in plan.program_args { arguments.push(argument) }
             let result = parity_capture(compiler, arguments, 4194304, 30000) catch { return 2 }
-            defer result.destroy(); if result.timed_out || result.signaled { return 2 }
+            defer result.drop(); if result.timed_out || result.signaled { return 2 }
             output.push(result.stdout_str() catch { return 2 })
             errors.push(result.stderr_str() catch { return 2 }); return result.exit_code
         },
@@ -86,7 +87,7 @@ fn parity_harness(compiler: String) -> ParityHarness {
 fn parity_destroy(harness: ParityHarness) {
     let output = harness.output; let errors = harness.errors; let calls = harness.calls
     let state = harness.state; let input = harness.input; let environment = harness.environment
-    output.destroy(); errors.destroy(); calls.destroy(); state.destroy(); input.destroy(); environment.destroy()
+    output.drop(); errors.drop(); calls.drop(); state.drop(); input.drop(); environment.drop()
 }
 
 fn parity_argv(arguments: []String) -> Vec[String] {
@@ -94,12 +95,12 @@ fn parity_argv(arguments: []String) -> Vec[String] {
 }
 
 fn parity_parse(arguments: []String) -> DriverCommandPlan {
-    let argv = parity_argv(arguments); defer argv.destroy(); return driver_parse_cli(argv)
+    let argv = parity_argv(arguments); defer argv.drop(); return driver_parse_cli(argv)
 }
 
 fn parity_call(harness: ParityHarness, arguments: []String) -> i64 {
     harness.output.clear(); harness.errors.clear(); harness.calls.clear(); harness.state.set(2, 0)
-    let argv = parity_argv(arguments); defer argv.destroy(); return driver_main(argv, harness.services)
+    let argv = parity_argv(arguments); defer argv.drop(); return driver_main(argv, harness.services)
 }
 
 fn parity_bad(harness: ParityHarness, arguments: []String) {
@@ -197,7 +198,7 @@ fn parity_options(harness: ParityHarness) {
 
 fn parity_environment(harness: ParityHarness, file: String) {
     let names = ["KEEL_CORO_MODE", "KEEL_SANITIZE_MEM", "KEEL_SIM_ENABLED", "KEEL_SIM_SHRINK", "KEEL_SIM_SEED", "KEEL_TRACK_ALLOC", "KEEL_SANITIZE_QUARANTINE"]
-    let previous = Vec[Option[String]].new(); defer previous.destroy()
+    let previous = Vec[Option[String]].new(); defer previous.drop()
     for name in names { previous.push(env_get(name)) }
     harness.environment.push(DriverOption { name: "KEEL_CORO_MODE", value: "stackless" })
     harness.environment.push(DriverOption { name: "KEEL_SANITIZE_MEM", value: "1" })
@@ -311,9 +312,9 @@ fn parity_native(compiler: String) {
     // Compare malformed calls and missing plugins with the native entry,
     // including both streams so adapter errors cannot masquerade as tool errors.
     for command in ["init", "fetch", "bindgen", "inspect", "tidy", "cache", "wasm", "bench", "debug", "obs", "profile", "missing-parity-plugin"] {
-        let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(command); arguments.push("--unknown-parity-option")
+        let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(command); arguments.push("--unknown-parity-option")
         let native = parity_capture(compiler, arguments, 4194304, 30000) catch { assert_msg(false, "native tool starts"); return }
-        defer native.destroy(); assert_msg(!native.timed_out && !native.signaled, "native tool terminates")
+        defer native.drop(); assert_msg(!native.timed_out && !native.signaled, "native tool terminates")
         assert_eq(native.exit_code, if command == "missing-parity-plugin" { 127 } else { 2 })
         assert_eq(parity_call(harness, [command, "--unknown-parity-option"]), native.exit_code)
         assert_msg(parity_text(harness.output) == (native.stdout_str() catch { assert_msg(false, "native stdout UTF-8"); return }), "native stdout parity")
@@ -322,7 +323,7 @@ fn parity_native(compiler: String) {
 }
 
 fn main() -> i64 {
-    let argv = Vec[String].new(); defer argv.destroy()
+    let argv = Vec[String].new(); defer argv.drop()
     let argc = unsafe { keel_argc() }
     for index in 0..argc { argv.push(unsafe { keel_argv(index) }) }
     let root = unsafe { keel_make_temp_dir("driver-cli-main-parity-") }

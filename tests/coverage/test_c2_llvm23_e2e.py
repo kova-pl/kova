@@ -116,11 +116,11 @@ pub fn main() -> i32 {{
 
     let rec_back = recs.index_get(0)
     cov_destroy_covfun_record(rec_back)
-    recs.destroy()
-    vfiles.destroy()
+    recs.drop()
+    vfiles.drop()
     cov_destroy_fn_plan(plan)
     cov_destroy_covmap_bundle(covmap)
-    files.destroy()
+    files.drop()
     return 0
 }}
 """,

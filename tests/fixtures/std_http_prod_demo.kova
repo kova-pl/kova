@@ -1,5 +1,5 @@
 import std.bytes.{Bytes}
-import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, RequestScope, HttpServer,
+import std.http.{HttpMethod, HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, RequestScope, HttpServer,
     HttpTimeouts, HttpsServer, ServerShutdown,
     HttpMiddleware, HttpRoute, HttpRouter, MiddlewareChain, MiddlewareContext, MiddlewareStep, RouteMatch,
     decode_http_chunks, encode_http_chunks, header_value, parse_cookie, parse_http_request, parse_query_param}
@@ -41,7 +41,7 @@ fn check_chunks() -> Result[void, HttpErr] {
 
 fn check_many_chunks() -> Result[void, HttpErr] {
     let mut builder = Buf.new()
-    defer builder.destroy()
+    defer builder.drop()
     let mut count = 0
     while count < 32000 {
         builder.write_str("1\r\nx\r\n") catch { return Err(HttpErr.MessageTooLarge) }
@@ -53,23 +53,26 @@ fn check_many_chunks() -> Result[void, HttpErr] {
     return Ok(void)
 }
 
-fn demo_identify(mut state: MiddlewareContext) -> MiddlewareStep {
+fn demo_identify(move incoming: MiddlewareContext) -> MiddlewareStep {
+    let mut state = move incoming
     state.request_id = header_value(state.request.headers, "x-request-id") ?? "generated-42"
-    return MiddlewareStep.Continue(state)
+    return MiddlewareStep.Continue(move state)
 }
 
-fn demo_validate(state: MiddlewareContext) -> MiddlewareStep {
+fn demo_validate(move state: MiddlewareContext) -> MiddlewareStep {
     if state.request_id == "invalid" { return MiddlewareStep.Reply(HttpResponse.bad_request("invalid id")) }
-    return MiddlewareStep.Continue(state)
+    return MiddlewareStep.Continue(move state)
 }
 
-fn demo_log(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
+fn demo_log(state: MiddlewareContext, move original: HttpResponse) -> HttpResponse {
+    let mut response = move original
     require(state.elapsed_ns() >= 0, "structured middleware elapsed time")
     response.body.append_str("|log") catch { assert_msg(false, "append response suffix") }
     return response
 }
 
-fn demo_finish(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
+fn demo_finish(state: MiddlewareContext, move original: HttpResponse) -> HttpResponse {
+    let mut response = move original
     response.body.append_str("|" + state.request_id) catch { assert_msg(false, "append response suffix") }
     return response
 }
@@ -85,28 +88,47 @@ fn demo_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpRespons
     return Ok(HttpResponse.ok(order + ":" + state.request_id))
 }
 
+fn check_method(method: HttpMethod, token: String) -> void {
+    require(method.as_str() == token, "HTTP method spelling")
+    require(HttpMethod.parse(token) == Some(method), "HTTP method parsing")
+}
+
 fn test_router() -> Result[void, HttpErr] {
+    check_method(.Get, "GET")
+    check_method(.Head, "HEAD")
+    check_method(.Post, "POST")
+    check_method(.Put, "PUT")
+    check_method(.Delete, "DELETE")
+    check_method(.Connect, "CONNECT")
+    check_method(.Options, "OPTIONS")
+    check_method(.Trace, "TRACE")
+    check_method(.Patch, "PATCH")
+    require(HttpMethod.parse("get") == None && HttpMethod.parse("GET ") == None, "exact method tokens")
     let routes: []HttpRoute = [
-        HttpRoute { method: "GET", pattern: "/orders/:id", id: 1 },
-        HttpRoute { method: "POST", pattern: "/orders/:id", id: 2 },
-        HttpRoute { method: "PATCH", pattern: "/users/:uid/items/:iid", id: 3 },
-        HttpRoute { method: "GET", pattern: "/static/*path", id: 4 },
-        HttpRoute { method: "GET", pattern: "/static/logo.svg", id: 5 },
-        HttpRoute { method: "PUT", pattern: "/orders/:id", id: 6 },
-        HttpRoute { method: "DELETE", pattern: "/orders/:id", id: 7 },
-        HttpRoute { method: "HEAD", pattern: "/orders/:id", id: 8 },
-        HttpRoute { method: "GET", pattern: "/error", id: 9 },
-        HttpRoute { method: "OPTIONS", pattern: "*", id: 10 },
+        HttpRoute { method: .Get, pattern: "/orders/:id", id: 1 },
+        HttpRoute { method: .Post, pattern: "/orders/:id", id: 2 },
+        HttpRoute { method: .Patch, pattern: "/users/:uid/items/:iid", id: 3 },
+        HttpRoute { method: .Get, pattern: "/static/*path", id: 4 },
+        HttpRoute { method: .Get, pattern: "/static/logo.svg", id: 5 },
+        HttpRoute { method: .Put, pattern: "/orders/:id", id: 6 },
+        HttpRoute { method: .Delete, pattern: "/orders/:id", id: 7 },
+        HttpRoute { method: .Head, pattern: "/orders/:id", id: 8 },
+        HttpRoute { method: .Get, pattern: "/error", id: 9 },
+        HttpRoute { method: .Options, pattern: "*", id: 10 },
     ]
     let mut router = HttpRouter.from_routes(routes)
-    defer router.destroy()
-    let nested = router.lookup("PATCH", "/users/7/items/8")
+    defer router.drop()
+    let extension = try parse_http_request("PROPFIND /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    require(extension.method == "PROPFIND" && extension.method_kind() == None, "extension method preserved")
+    let denied = router.handle(move extension)
+    require(denied.response.status == 405 && denied.allow == "GET, POST, PUT, DELETE, HEAD", "extension method denied")
+    let nested = router.lookup(.Patch, "/users/7/items/8")
     require(nested.route_id == 3 && nested.param("uid") == Some("7") && nested.param("iid") == Some("8"),
         "nested path parameters")
-    require(router.lookup("GET", "/static/images/test.png").param("path") == Some("images/test.png"), "wildcard")
-    require(router.lookup("GET", "/static/logo.svg").route_id == 5, "literal over wildcard")
-    require(router.lookup("HEAD", "/orders/2").route_id == 8, "HEAD route")
-    require(router.lookup("OPTIONS", "*").route_id == 10, "OPTIONS route")
+    require(router.lookup(.Get, "/static/images/test.png").param("path") == Some("images/test.png"), "wildcard")
+    require(router.lookup(.Get, "/static/logo.svg").route_id == 5, "literal over wildcard")
+    require(router.lookup(.Head, "/orders/2").route_id == 8, "HEAD route")
+    require(router.lookup(.Options, "*").route_id == 10, "OPTIONS route")
     require(parse_query_param("m%6fde=hello+%E7%8C%AB&mode=second", "mode") == Some("hello 猫"), "decoded query")
     require(parse_query_param("bad=%GG", "bad") == None && parse_query_param("empty&x=2", "empty") == Some(""),
         "malformed escapes and empty query values")
@@ -118,21 +140,21 @@ fn test_router() -> Result[void, HttpErr] {
         HttpMiddleware { before: demo_identify, after: demo_finish },
         HttpMiddleware { before: demo_validate, after: demo_log },
     ]
-    let chain = MiddlewareChain.create(hooks, demo_recover)
-    defer chain.destroy()
+    let mut chain = MiddlewareChain.create(hooks, demo_recover)
+    defer chain.drop()
     let request = try parse_http_request("GET /orders/42 HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: request-7\r\n\r\n")
-    let result = router.dispatch(request, chain, demo_route)
+    let result = router.dispatch(move request, mut chain, demo_route)
     require((result.response.body_text() catch { "" }) == "42:request-7|log|request-7", "ordered middleware and injected id")
     let missing = try parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    require(router.dispatch(missing, chain, demo_route).response.status == 404, "automatic 404")
+    require(router.dispatch(move missing, mut chain, demo_route).response.status == 404, "automatic 404")
     let mismatch = try parse_http_request("PATCH /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    let refused = router.dispatch(mismatch, chain, demo_route)
+    let refused = router.dispatch(move mismatch, mut chain, demo_route)
     require(refused.response.status == 405 && refused.allow == "GET, POST, PUT, DELETE, HEAD", "automatic 405 and Allow")
     let bad = try parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    let recovered = router.dispatch(bad, chain, demo_route)
+    let recovered = router.dispatch(move bad, mut chain, demo_route)
     require((recovered.response.body_text() catch { "" }) == "recovered|log|generated-42", "handler error recovery")
     let invalid = try parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: invalid\r\n\r\n")
-    let rejected = router.dispatch(invalid, chain, demo_route)
+    let rejected = router.dispatch(move invalid, mut chain, demo_route)
     require((rejected.response.body_text() catch { "" }) == "invalid id|log|invalid", "short circuit")
     return Ok(void)
 }
@@ -154,9 +176,9 @@ fn http_demo_client_pair(client: HttpClientConn) -> Result[void, HttpErr] {
     defer client.close()
     client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
     let chunks: []String = ["first", " second"]
-    let first = try client.request_chunked("POST", "/orders/42", "text/plain", chunks)
+    let first = try client.request_chunked(.Post, "/orders/42", "text/plain", chunks)
     require(first.status == 200 && (first.body_text() catch { "" }) == "reply chunks", "receive chunked response")
-    let head = try client.request("HEAD", "/orders/43", "", "")
+    let head = try client.request(.Head, "/orders/43", "", "")
     require(head.status == 200 && (head.body_text() catch { "" }) == "", "HEAD response has no body")
     return Ok(void)
 }

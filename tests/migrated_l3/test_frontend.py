@@ -572,14 +572,12 @@ fn receive(channel: i64) -> i64 {
             self.assert_diagnostic(document, "E0701", "insert `->` before the explicit return type")
 
     def test_template_scanner(self) -> None:
-        # test_template_scanner: one shared hole scanner for nested f/sql/cmd/
-        # log templates, plus the E0830/E0832 malformed-template diagnostics.
         valid = (
             'fn demo() {\n'
             '        let x = f"{{{f"{1:X}"}:?}}"\n'
-            '        let y = sql"select {1}"\n'
-            '        let z = cmd"git -C {"dir"} status"\n'
-            '        log"count={1}"\n'
+            '        let y = f"select {1}"\n'
+            '        let z = f"git -C {"dir"} status"\n'
+            '        let w = f"count={1}"\n'
             '    }\n'
         )
         status, document = self.check_json(valid, "--syntax-only")
@@ -595,25 +593,34 @@ fn receive(channel: i64) -> i64 {
         for literal, code in (
             ('f"stray }"', "E0830"),
             ('f"{1)"', "E0831"),
-            ('sql"{}"', "E0831"),
-            ('log"{1:.19f}"', "E0832"),
+            ('f"{}"', "E0831"),
+            ('f"{1:.19f}"', "E0832"),
         ):
             status, document = self.check_json(f"fn f() {{ let x = {literal} }}\n", "--syntax-only")
             self.assertNotEqual(status, 0)
             self.assert_diagnostic(document, code)
-        # The original expected E0831 for cmd"git {x+.}".  Stage-1 lexes the
-        # command hole as an expression and reports ordered parser recovery.
-        # Assert that replacement exactly; the code substitution is recorded.
-        status, document = self.check_json('fn f() { let x = cmd"git {x+.}" }\n', "--syntax-only")
-        self.assertNotEqual(status, 0)
-        self.assertEqual(
-            [(item["code"], item["message"]) for item in document["diagnostics"]],
-            [
-                ("E0101", "expected an inferred variant name"),
-                ("E0101", "expected the end of the template"),
-                ("E0101", "expected `}` after block"),
-            ],
-        )
+
+    def test_retired_templates(self) -> None:
+        for tag, replacement in (
+            ("sql", "parameterized query APIs"),
+            ("cmd", "`std.process.Cmd`"),
+            ("log", '`std.obs.logging` or `f"..."`'),
+        ):
+            with self.subTest(tag=tag):
+                status, document = self.check_json(f'fn f() {{ let x = {tag}"{{42}}" }}\n', "--syntax-only")
+                self.assertNotEqual(status, 0)
+                message = f'`{tag}"..."` template literals are retired in v0.5.0; use {replacement} instead.'
+                self.assertEqual(
+                    [(item["code"], item["message"]) for item in document["diagnostics"]],
+                    [("E0920", message)],
+                )
+                literal = f'{tag}""'
+                nested = f'f"{{{literal}}}"'
+                for expr in (literal, nested, f'f"{{{nested}}}"'):
+                    with self.subTest(expr=expr):
+                        result = self.invoke(["fmt", "--stdin"], input_text=f'fn f() {{ let x = {expr} }}\n')
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(f"E0920: {message}", result.stderr)
 
     def test_v02_syntax_formatting(self) -> None:
         # test_v02_syntax_formatting: canonical derive, ranges, tuple loops,
@@ -1081,11 +1088,6 @@ class ObservabilityGapsTests(unittest.TestCase):
                 "exactly five TemplateHole lexer tokens",
                 "five AST template nodes and nested hole shape",
                 "a hole-token classification regression that preserves the AST",
-            ),
-            (
-                "cmd-hole E0831",
-                "ordered E0101 recovery messages through syntax-only check",
-                "the original diagnostic code and its direct command-hole classification",
             ),
         ],
         "test_fixture_fail_and_json": [

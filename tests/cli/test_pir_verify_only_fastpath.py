@@ -47,9 +47,9 @@ import std.fs.{OsFs}
 fn main() -> i64 {
     let source = "KIR 2\nFN caller i64\nRET (call callee)\nENDFN\nFN callee i64\nRET (int 42)\nENDFN\n"
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     let contracts = Vec[PirEffectContract].new()
-    defer contracts.destroy()
+    defer contracts.drop()
     contracts.push(PirEffectContract { symbol: "callee", roots: PIR_EFFECT_ALLOC })
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         let (verified, checked) = try lkp_pir_build_source_with_mode(
@@ -75,7 +75,7 @@ fn main() -> i64 {
         match kpir_encode(verified) {
             Err(PirError.UnverifiedModule) => {},
             Err(_) => { return Ok(6) },
-            Ok(bytes) => { bytes.destroy(); return Ok(7) },
+            Ok(bytes) => { bytes.drop(); return Ok(7) },
         }
 
         let (published, verification) = try lkp_pir_build_source(bodies, "publish.kova", views, contracts, None)
@@ -87,7 +87,7 @@ fn main() -> i64 {
         if check_abi.hi != 7 || publish_abi.hi != check_abi.hi + 32 { return Ok(16) }
         if verified.read_pools().content.len() + 32 != published.read_pools().content.len() { return Ok(17) }
         let encoded = kpir_encode(published) catch { return Ok(9) }
-        defer encoded.destroy()
+        defer encoded.drop()
         let decoded = kpir_decode(encoded) catch { return Ok(10) }
         defer decoded.destroy()
         let published_pods = published.read_pools().pods
@@ -141,9 +141,9 @@ fn main() -> i64 {
         _ => { return 9 },
     }
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     let contracts = Vec[PirEffectContract].new()
-    defer contracts.destroy()
+    defer contracts.drop()
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         if !rejected(bodies, views, contracts, PirBuildMode.VerifyOnly) { return Ok(3) }
         if !rejected(bodies, views, contracts, PirBuildMode.Publishable) { return Ok(4) }

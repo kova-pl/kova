@@ -10,6 +10,10 @@ import std.collections.{Vec}
 // Keep annotation syntax available to synthesized methods without changing
 // the declaration or expression grammar used to check those methods.
 fn source_tokens(st: CompilerState, first: i64, end: i64) -> String {
+    return source_tokens_prefixed(st, first, end, "", 0)
+}
+
+fn source_tokens_prefixed(st: CompilerState, first: i64, end: i64, prefix: String, positions: i64) -> String {
     let out: i64 = buf_new()
     let mut i: i64 = first
     while i < end {
@@ -23,6 +27,7 @@ fn source_tokens(st: CompilerState, first: i64, end: i64) -> String {
                 buf_push_byte(out, 32)
             }
         }
+        if positions != 0 && contains_number(positions, i) { buf_push_str(out, prefix) }
         if kind == 3 {
             buf_push_str(out, "\"" + text + "\"")
         } else if kind == 5 {
@@ -457,6 +462,19 @@ fn install_format_trait(st: CompilerState, starts: i64, pos: i64, name: String, 
     let _start: i64 = ivec_push(starts, start)
 }
 
+// Keep the prelude in its own namespace even in legacy, unqualified builds.
+fn install_drop_prelude(st: CompilerState, starts: i64) {
+    let source = "pub trait Drop { pub fn drop(move self) -> void }\n" +
+        "pub fn drop[T](move x: T) -> void {}\n"
+    write_state_cell(st.drop_module, ivec_len(st.module_starts))
+    let start = recipe_module(st, source, "<built-in Drop>", "std.prelude", 1)
+    let _start = ivec_push(starts, start)
+}
+
+fn builtin_drop_trait(st: CompilerState) -> i64 {
+    return read_state_cell(st.drop_trait)
+}
+
 fn install_format_traits(st: CompilerState, starts: i64) {
     for i in 0..ivec_len(st.aggregate_templates) {
         let pos = ivec_get(ivec_get(st.aggregate_templates, i), 0) - 1
@@ -550,9 +568,9 @@ fn synthesize_recipe(st: CompilerState, ty: i64, pos: i64, recipe: String, metho
 fn synthesize_derives(st: CompilerState, ty: i64, pos: i64) {
     let records = annotations_at(st, pos - 1)
     let body = Vec[DerivePiece].create()
-    defer body.destroy()
+    defer body.drop()
     let impls = Vec[DerivePiece].create()
-    defer impls.destroy()
+    defer impls.drop()
     let methods = svec_new()
     let before = error_count(st)
     derive_emit(body, "impl @ {\n", [DeriveArg.Type(ty)])

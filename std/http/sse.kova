@@ -2,6 +2,7 @@
 
 package std.http
 
+import std.time.{Duration}
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_as_str}
@@ -104,8 +105,9 @@ impl SseEvent {
         return SseEvent { event: self.event, data: self.data, id: id, retry_ms: self.retry_ms }
     }
 
-    pub fn with_retry_ms(self, retry_ms: i64) -> SseEvent {
-        return SseEvent { event: self.event, data: self.data, id: self.id, retry_ms: Some(retry_ms) }
+    pub fn with_retry(self, retry: Duration) -> SseEvent {
+        let retry_ms: Option[i64] = if retry.as_ns() < 0 { None } else { Some(retry.as_ms()) }
+        return SseEvent { event: self.event, data: self.data, id: self.id, retry_ms: retry_ms }
     }
 
     pub fn format(self) -> String {
@@ -143,7 +145,7 @@ impl SseStream {
 
     fn send(mut self, text: String) -> Result[void, HttpErr] {
         let bytes = try http_bytes_from_text(text)
-        defer bytes.destroy()
+        defer bytes.drop()
         return self.writer.write_chunk(bytes.as_slice())
     }
 
@@ -174,6 +176,7 @@ impl SseStream {
     }
 }
 
+@unique
 pub struct SseReader {
     body: HttpBodyReader,
     block: Bytes,
@@ -228,7 +231,7 @@ impl SseReader {
     // upstream HTTP chunk or the event stream is still open.
     pub fn next_event(mut self) -> Result[Option[SseEvent], HttpErr] {
         let mut line = Bytes.new()
-        defer line.destroy()
+        defer line.drop()
         let mut pending = SseFields.empty()
         let mut remaining = self.max_event_bytes
         while try self.read_line(mut line, remaining) {
@@ -248,8 +251,10 @@ impl SseReader {
         }
         return Ok(None)
     }
+}
 
-    pub fn destroy(move self) -> void { self.block.destroy() }
+impl Drop for SseReader {
+    fn drop(move self) -> void { self.block.drop() }
 }
 
 fn sse_parse_retry(value: String) -> Option[i64] {

@@ -3,6 +3,7 @@
 @experimental(reason: "Cryptographic interfaces are under review")
 package std.crypto
 
+import std.time.civil.{Timestamp}
 import std.bytes.{Bytes, BytesErr}
 import std.encoding
 import random
@@ -209,7 +210,7 @@ pub fn zeroize(buf: []mut u8) -> void {
         assert_msg(false, "could not allocate the zeroize slice adapter")
         return
     }
-    defer bridge.destroy()
+    defer bridge.drop()
     let address = builtin.lossy_to[i64](builtin.addr(bridge.as_mut_ptr()))
     unsafe {
         ptr_store[[]mut u8](address, 0, buf)
@@ -218,7 +219,7 @@ pub fn zeroize(buf: []mut u8) -> void {
     }
 }
 
-/// Owns a private copy. Call destroy to wipe and release it.
+/// Owns a private copy. Call drop to wipe and release it.
 @unique
 pub struct SecretBytes {
     value: Option[Bytes],
@@ -255,8 +256,10 @@ impl SecretBytes {
     pub fn format(self) -> String {
         return "[REDACTED]"
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for SecretBytes {
+    fn drop(move self) -> void {
         let SecretBytes { value: move value } = move self
         if let Some(move bytes) = value { crypto_wipe_and_destroy(move bytes) }
     }
@@ -461,7 +464,7 @@ fn jwt_base64url_encode(input: ByteString) -> Result[String, CryptoErr] {
     let padded = base64_encode_bytes(input)
     let view = ByteString.from_str(padded)
     let mut buffer = try crypto_buffer(view.len())
-    defer buffer.destroy()
+    defer buffer.drop()
     for i in 0..view.len() {
         let byte = view.at(i) ?? 0
         if byte == 61 { break }
@@ -478,7 +481,7 @@ fn jwt_base64url_decode(input: String) -> Result[String, CryptoErr] {
     if length % 4 == 1 || length > 9223372036854775804 { return Err(CryptoErr.InvalidToken) }
     let padded = (length + 3) / 4 * 4
     let mut buffer = try crypto_buffer(padded)
-    defer buffer.destroy()
+    defer buffer.drop()
     for i in 0..length {
         let byte = view.at(i) ?? 0
         let symbol: u8 = match byte {
@@ -644,7 +647,7 @@ pub fn jwt_sign_hs256(payload_json: String, secret: String) -> Result[String, Cr
     return Ok(input + "." + signature)
 }
 
-pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Result[String, CryptoErr] {
+pub fn jwt_verify_hs256(token: String, secret: String, now: Timestamp) -> Result[String, CryptoErr] {
     if secret.len() == 0 { return Err(CryptoErr.InvalidArgument) }
     let first = jwt_find_dot(token, 0)
     if first < 0 { return Err(CryptoErr.InvalidToken) }
@@ -659,6 +662,7 @@ pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Re
 
     let payload = try jwt_base64url_decode(token[first + 1..second])
     try jwt_validate_object(payload)
+    let now_unix_secs = now.epoch_s()
     if now_unix_secs > 0 {
         try jwt_check_date(payload, "$.exp", now_unix_secs, true)
         try jwt_check_date(payload, "$.nbf", now_unix_secs, false)

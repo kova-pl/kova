@@ -58,9 +58,9 @@ EXAMPLES = {
     "std.mem.SharedBuffer":
         'fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }',
     "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
-    "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
-    "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
-    "std.regex.Regex": 'let re = Regex.compile("a+") catch { return }; defer re.destroy()',
+    "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.drop()',
+    "std.collections.Vec": 'let values = Vec[i64].new(); defer values.drop()',
+    "std.regex.Regex": 'let re = Regex.compile("a+") catch { return }; defer re.drop()',
     "std.json.JsonBuilder": 'let mut json = JsonBuilder.new(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
@@ -79,7 +79,7 @@ PREFERRED_MEMBERS = {
     "std.sync.Mutex": ("with_lock", "update", "replace"),
     "std.task.TaskMgr": ("spawn", "join", "isolated"),
 }
-CLEANUP = ("destroy", "close", "release", "dispose", "deinit", "teardown", "abort")
+CLEANUP = ("drop", "destroy", "close", "release", "dispose", "deinit", "teardown", "abort")
 FACTORIES = ("new", "create", "open", "bind", "connect", "compile", "msg", "parse", "with_capacity")
 
 
@@ -383,12 +383,17 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
     by_name = {member.name: member for member in methods}
     primary = next((by_name[name] for name in FACTORIES if name in by_name), None)
     clean = next((name for name in CLEANUP if name in by_name), None)
+    cleanup = None
+    if clean:
+        cleanup = f"defer .{clean}()"
+        if clean != "drop":
+            cleanup += " (no using let)"
     if export.kind != "trait":
         example = example or EXAMPLES.get(symbol) or fallback_example(export, methods)
     card = {
         "import": import_line,
         "constructor": primary.render_signature(export.name + ".") if primary else None,
-        "cleanup": f"Cleanup: defer .{clean}() ('using let' is unavailable)" if clean else None,
+        "cleanup": cleanup,
         "example": example,
         "total_members": len(methods),
         "members": [],
@@ -437,7 +442,8 @@ def result(module, export, members=(), example=None, preferred="", imported=None
 def render(row):
     card = row.get("card")
     if not card:
-        lines = [row["symbol"], row.get("import"), row.get("signature")]
+        # query_record prepends the symbol from the first field of the JSON row.
+        lines = [row.get("import"), row.get("signature")]
     else:
         lines = [card["import"], card["constructor"], card["cleanup"], *card["members"],
                  *card["fields"], card["example"]]
@@ -478,10 +484,14 @@ def build_rows(root):
         candidates = owners.get(export.owner, set())
         if module not in candidates and len(candidates) == 1:
             module, = candidates
-        if export.trait and export.trait not in traits:
-            continue
         primitive = export.owner in BUILTINS and bool(export.trait)
         if module not in candidates and not primitive:
+            continue
+        if export.trait and export.trait not in traits:
+            # Built-in Drop has no importable std trait. Show its method on
+            # the owner card without creating a separate trait lookup.
+            if export.trait == "Drop" and export.name == "drop":
+                members[f"{module}.{export.owner}"].append(export)
             continue
         parent = declarations.get(f"{module}.{export.owner}")
         if parent:
@@ -510,6 +520,8 @@ def build_rows(root):
         for key in {*words(export.name), " ".join(words(export.name))}:
             keywords[key][symbol] = row
         for member in members[symbol]:
+            if member.trait == "Drop":
+                continue
             for key in words(member.name):
                 keywords[key].setdefault(symbol, row)
 

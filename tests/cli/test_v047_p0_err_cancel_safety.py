@@ -66,7 +66,7 @@ fn main() {
         while monotonic_now_ns() < deadline {}
         assert(!unsafe { keel_task_is_canceled() })
     }) catch { assert(false) }
-    assert(local.join(0))
+    assert(local.join(Deadline.none()))
 }
 """, ["inherited cancellation cleanup", "elapsed deadline cleanup"])
 
@@ -118,7 +118,7 @@ fn main() {
     assert_eq(error.depth(), 1)
     assert(error.code() == "OUT_OF_MEMORY" && error.root_code() == "OUT_OF_MEMORY")
     println(error.format_json())
-    error.destroy()
+    error.drop()
     assert_eq(AnyError.live_count(), baseline)
 }
 """, ['{"code":"OUT_OF_MEMORY","message":"cold error allocation failed","site_id":0,"fields":[],"causes":[]}'])

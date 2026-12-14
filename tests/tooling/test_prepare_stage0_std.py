@@ -11,10 +11,17 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "cmake" / "prepare_stage0_std.py"
 
 
+def test_seed_skips_only_new_lint_policies():
+    lower = runpy.run_path(str(SCRIPT))["seed_compiler_source"]
+    retained = '@allow(W0101, reason: "existing")\nfn example() {}\n'
+    source = '@allow(W1001, reason: "optional")\n    @allow(W1210, reason: "bounded lifetime")\n' + retained
+    assert lower("example.kova", source) == retained
+
+
 def test_stages_legacy_atomic_source_layout(tmp_path):
     root = SCRIPT.parents[1]
     staged = tmp_path / "stage0-sources"
-    subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova"], check=True)
+    subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova", "--portable-seed"], check=True)
 
     assert (staged / "std/compress/lz4.kova").is_file()
     assert not (staged / "std/compress/zstd.kova").exists()
@@ -24,6 +31,19 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     assert "@experimental" not in mem
     assert "@experimental" not in (staged / "std/crypto/crypto.kova").read_text()
     assert "import core.atomic." not in mem
+    assert "impl[Root] MutIsland[Root] {" in mem
+    assert "Drop for" not in mem
+    owners = (staged / "std/fs/fs.kova").read_text()
+    assert "impl Drop for File" not in owners
+    assert "pub fn destroy(move self)" in owners.rsplit("impl File {", 1)[1].split("\n}", 1)[0]
+    generic = (staged / "std/collections/inline_vec/array_vec.kova").read_text()
+    assert "Drop for ArrayVec" not in generic
+    assert "pub fn destroy(move self)" in generic.rsplit("impl[T, const N: usize] ArrayVec[T, N] {", 1)[1]
+    assert "fn(mut T)" not in (staged / "std/sync/locks.kova").read_text()
+    assert "Bytes.owned_with_capacity(" in (staged / "compiler/kova_s1_codegen.kova").read_text()
+    assert "defer lines.destroy()" in (staged / "compiler/driver_doc_render.kova").read_text()
+    assert "__format_buffer.drop()" in (staged / "compiler/hir_derive.kova").read_text()
+    assert "scratch.evacuate(bmeta_shared_body_digest_impl" not in (staged / "compiler/bmeta_emit.kova").read_text()
     core_atomic = (staged / "core/atomic.kova").read_text(encoding="utf-8")
     assert "package core.atomic" in core_atomic
     for layout in ("runtime", "rt"):

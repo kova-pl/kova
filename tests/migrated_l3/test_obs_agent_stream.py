@@ -97,7 +97,7 @@ fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     if mode == "escape" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let quoted = escaped_quote()
         let fields = "{\"fields\":[42,true,null,{\"text\":" + quoted + "}]}"
         let Some(record) = obs_agent_record("build\n", fields, paths) else { print_str("RECORD-FAILED\n"); return 5 }
@@ -108,7 +108,7 @@ fn main() -> i64 {
     }
     if mode == "callback" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let quoted = escaped_quote()
         let fields = "{\"fields\":[42,true,null,{\"text\":" + quoted + "}]}"
         let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
@@ -121,7 +121,7 @@ fn main() -> i64 {
     }
     if mode == "disabled" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let stream = obs_agent_stream(65536, 0, 4, 1000, 0)
         defer obs_agent_destroy(stream)
         assert_eq(obs_agent_emit(stream, "build", "{}", paths, 0), false)
@@ -134,7 +134,7 @@ fn main() -> i64 {
     }
     if mode == "descriptor" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
         defer obs_agent_destroy(stream)
         assert_msg(obs_agent_emit(stream, "start", "{}", paths, 0), "start emit must succeed")
@@ -146,7 +146,7 @@ fn main() -> i64 {
     }
     if mode == "broken" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
         defer obs_agent_destroy(stream)
         assert_msg(obs_agent_emit(stream, "build", "{}", paths, 0), "broken emit must succeed")

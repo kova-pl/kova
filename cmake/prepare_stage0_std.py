@@ -3,6 +3,7 @@
 import argparse
 import re
 import shutil
+import zipfile
 from pathlib import Path
 
 
@@ -23,11 +24,29 @@ def strip_visibility_annotations(text):
     return re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text)
 
 
+def lower_drop_calls(text):
+    # Preserve source fragments the compiler emits for the next stage.
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\.drop\(\)',
+                  lambda match: ".destroy()" if match[0] == ".drop()" else match[0], text)
+
+
+def seed_std_source(text):
+    # Keep generic parameters and bounds on the seed's inherent impl.
+    text = re.sub(r"(?m)^(impl(?:\[[^\n]*?\])?) Drop for ", r"\1 ", text)
+    text = re.sub(r"(?m)^([ \t]*)(?:pub )?fn drop\(move self\)", r"\1pub fn destroy(move self)", text)
+    return lower_drop_calls(strip_visibility_annotations(text))
+
+
 def stage_std_source(source, destination):
     if source.suffix != ".kova":
         shutil.copy2(source, destination)
         return
     text = source.read_text(encoding="utf-8")
+    if source.parts[-2:] == ("collections", "collections.kova"):
+        text = text.replace("    fn hash(self) -> i64 { return unsafe { keel_collection_hash_string",
+                            "    pub fn hash(self) -> i64 { return unsafe { keel_collection_hash_string")
+    if source.parts[-2:] == ("fmt", "fmt.kova"):
+        text += "\nimpl Buf { pub fn destroy(self) -> void { self.close() } }\n"
     # The seed understands the original keel_str_t field but lacks slice.as_ptr().
     if source.name == "bytes.kova" and source.parent.name == "bytes":
         text = text.replace("words: [3]u64,", "text: String,").replace(
@@ -36,7 +55,56 @@ def stage_std_source(source, destination):
             "            return Ok(unsafe { *ptr.from_addr[*const String](address) })",
             "            return Ok(snapshot.text)",
         )
-    destination.write_text(strip_visibility_annotations(text), encoding="utf-8")
+    destination.write_text(seed_std_source(text), encoding="utf-8")
+
+
+def seed_compiler_source(name, text):
+    # These lint policies postdate the portable seed. Stage-1 checks the
+    # annotations in the original compiler sources.
+    text = re.sub(r'(?m)^[ \t]*@allow\(W(?:1001|1210), reason: "[^"\n]*"\)\n', "", text)
+    text = lower_drop_calls(text).replace("Bytes.try_with_capacity(", "Bytes.owned_with_capacity(")
+    # The pinned Bytes handle predates slice views and Cmd inherits its environment.
+    if name == "host_cache_accel.kova":
+        text = text.replace("input: []u8", "input: Bytes").replace("input.as_ptr()", "input.as_mut_ptr()")
+        text = text.replace("ByteString.from_slice(", "ByteString.from_bytes(")
+    if name in ("host_cache_accel.kova", "host_frontend_cache_inputs.kova", "host_artifact_cache_link.kova"):
+        text = text.replace(".as_slice()", "")
+    if name == "host_platform_governance.kova":
+        text = text.replace('cmd.env("CI", "true").args(args)', "cmd.args(args)")
+    # The seed cannot track evacuation of nested diagnostic snapshots.
+    if name == "kova_s1_driver.kova":
+        text = text.replace("let frontend = ArenaMgr.create(9223372036854775807)\n    ", "")
+        text = re.sub(r"let snapshot = with \(mem: frontend\) \{\n        let rows = ([^\n]+)\n.*?\n    \}",
+                      r"let snapshot = \1", text, flags=re.DOTALL)
+        text = text.replace("    frontend.destroy()\n", "")
+    # The portable seed's pinned Cmd still takes literal milliseconds.
+    text, lowered = re.subn(r"\.timeout\(Duration\.from_ms\(([0-9_]+)\)\)", r".timeout_ms(\1)", text)
+    if lowered and text.count("Duration") == 1:
+        text = text.replace("import std.time.{Duration}\n", "")
+    # The handle-based constructors are fallible. Keep each caller's error type.
+    if "Bytes.new()" in text:
+        constructor = {
+            "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
+            "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
+            "host_debug_format.kova": 'Bytes.create() catch { return Err("cannot write " + path) }',
+            "table_derive_json.kova": "Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }",
+            "wasm32_direct_emitter.kova": "try Bytes.create()",
+            "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
+            "pir_printer.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
+            "pir_model.kova": "Bytes.owned_with_capacity(0) catch { return Err(PirError.OutOfMemory) }",
+        }[name]
+        text = text.replace("Bytes.new()", constructor)
+    # Legacy lookups return values directly instead of one-element slices.
+    if name in ("host_cache_gc.kova", "host_driver_tools.kova", "direct_wasm32.kova"):
+        text = re.sub(r"\b(count|info|next|blob|file|index)\[0\]", r"\1", text)
+    if name in ("host_cache_gc.kova", "direct_wasm32.kova", "wasm32_direct_emitter.kova"):
+        text = text.replace(".as_slice()", "")
+        text = re.sub(r"\[\](Wasm\w+)", r"Vec[\1]", text)
+        text = re.sub(r"\b(actions_view|actions|known|params|results|functions|extra_types|signatures)\[(\w+)\]",
+                      r"\1.index_get(\2)", text)
+    if name == "engine.kova":
+        text = text.replace("let slot = item.value[0]", "let slot = item.value")
+    return text
 
 
 def main():
@@ -44,18 +112,10 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
+    parser.add_argument("--portable-seed", action="store_true",
+                        help="apply compatibility transformations for the portable seed")
     args = parser.parse_args()
-    standard = args.source / "std"
     mem = Path("mem") / args.mem_source
-    compatible = re.sub(
-        r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
-        "",
-        (standard / mem).read_text(encoding="utf-8"),
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    # The endian value types use layout witness derives introduced after the seed.
-    compatible = compatible.replace("import endian\n", "")
-    compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
@@ -67,58 +127,94 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            stage_std_source(path, destination)
-    (args.destination / "std" / mem).write_text(strip_visibility_annotations(compatible), encoding="utf-8")
+            if args.portable_seed:
+                stage_std_source(path, destination)
+            else:
+                shutil.copy2(path, destination)
+    if args.portable_seed:
+        # The compiler still relies on shared, handle-backed Vec/Bytes and map
+        # values. The seed cannot instantiate their affine replacements. Pin only
+        # the affected Tier-0 sources, including pre-scoped locks and task wrappers.
+        # Rebuild with git archive --format=zip using the archive comment (commit)
+        # and its .kova member names. No Git history is required at build time.
+        with zipfile.ZipFile(args.source / "cmake/stage0_std.zip") as archive:
+            for entry in archive.namelist():
+                if not entry.endswith(".kova"):
+                    continue
+                path = Path(archive.extract(entry, args.destination))
+                stage_std_source(path, path)
+        compatible = re.sub(
+            r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
+            "",
+            (args.destination / "std" / mem).read_text(encoding="utf-8"),
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        # The pinned memory module still carries the retired manager and its FFI.
+        compatible = re.sub(
+            r'^extern "C" fn keel_local_gc_create\(.*?^impl LocalGcMgr \{\n.*?^\}\n\n',
+            "", compatible, flags=re.MULTILINE | re.DOTALL,
+        )
+        # The endian value types use layout witness derives introduced after the seed.
+        compatible = compatible.replace("import endian\n", "")
+        compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
+        (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
     shutil.copytree(args.source / "core", args.destination / "core")
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
-    atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
-    (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
-    (staged_rt / "atomic.kova").write_text(
-        atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
-    )
+    if args.portable_seed:
+        atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
+        (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
+        (staged_rt / "atomic.kova").write_text(
+            atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
+        )
     link_source(staged_rt, args.destination / "rt")
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
-    # Stage-0 has single-callback effect contracts and predates I/O effect
-    # checking. Stage-1 checks the complete contracts in the original sources.
-    for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):
-        path = compiler / "dev_cache" / name
-        source = path.read_text(encoding="utf-8")
-        path.write_text(re.sub(r"^@effects_of\([^\n]*, [^\n]*\)\n", "", source, flags=re.MULTILINE),
-                        encoding="utf-8")
-    # The portable seed still assigns the arena provenance to the whole
-    # `with` expression after evacuate. Compute this digest in the caller's
-    # arena for Stage-0. Stage-1 retains the scratch arena of the original.
-    digest = compiler / "bmeta_emit.kova"
-    source = digest.read_text(encoding="utf-8")
-    digest.write_text(source.replace(
-        "    let scratch = ArenaMgr.create(9223372036854775807)\n"
-        "    defer scratch.destroy()\n"
-        "    return with (mem: scratch) {\n"
-        "        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))\n"
-        "    }",
-        "    return bmeta_shared_body_digest_impl(st, index, root)",
-    ), encoding="utf-8")
-    # As with the digest above, Stage-0 misattributes the evacuated result.
-    # Parse into the declaration arena when building with the portable seed.
-    contracts = compiler / "hir_contracts.kova"
-    source = contracts.read_text(encoding="utf-8")
-    original = (
-        "    let checked = with (mem: fn_hir_arena) {\n"
-        "        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)\n"
-        "        fn_hir_arena.evacuate(value)\n"
-        "    }"
-    )
-    if source.count(original) != 1:
-        raise ValueError("expected one hir contract arena expression")
-    contracts.write_text(source.replace(
-        original,
-        "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
-    ), encoding="utf-8")
+    if args.portable_seed:
+        for path in compiler.rglob("*.kova"):
+            source = path.read_text(encoding="utf-8")
+            compatible = seed_compiler_source(path.name, source)
+            if compatible != source:
+                path.write_text(compatible, encoding="utf-8")
+        # Stage-0 has single-callback effect contracts and predates I/O effect
+        # checking. Stage-1 checks the complete contracts in the original sources.
+        for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):
+            path = compiler / "dev_cache" / name
+            source = path.read_text(encoding="utf-8")
+            path.write_text(re.sub(r"^@effects_of\([^\n]*, [^\n]*\)\n", "", source, flags=re.MULTILINE),
+                            encoding="utf-8")
+        # The portable seed still assigns the arena provenance to the whole
+        # `with` expression after evacuate. Compute this digest in the caller's
+        # arena for Stage-0. Stage-1 retains the scratch arena of the original.
+        digest = compiler / "bmeta_emit.kova"
+        source = digest.read_text(encoding="utf-8")
+        digest.write_text(source.replace(
+            "    let scratch = ArenaMgr.create(9223372036854775807)\n"
+            "    defer scratch.destroy()\n"
+            "    return with (mem: scratch) {\n"
+            "        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))\n"
+            "    }",
+            "    return bmeta_shared_body_digest_impl(st, index, root)",
+        ), encoding="utf-8")
+        # As with the digest above, Stage-0 misattributes the evacuated result.
+        # Parse into the declaration arena when building with the portable seed.
+        contracts = compiler / "hir_contracts.kova"
+        source = contracts.read_text(encoding="utf-8")
+        original = (
+            "    let checked = with (mem: fn_hir_arena) {\n"
+            "        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)\n"
+            "        fn_hir_arena.evacuate(value)\n"
+            "    }"
+        )
+        if source.count(original) != 1:
+            raise ValueError("expected one hir contract arena expression")
+        contracts.write_text(source.replace(
+            original,
+            "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
+        ), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 
 

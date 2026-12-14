@@ -335,7 +335,7 @@ fn main() -> i64 {
     let mut store = EntityStore[i64].create(1)
     let id = store.insert(4)
     let result = store.modify(id, CALLBACK) catch _ { 0 }
-    store.destroy()
+    store.drop()
     return 0
 }
 """
@@ -477,7 +477,7 @@ fn hex(c: u8) -> i64 {
 }
 fn check(input: []u8, accepted: bool) {
     let bytes = Bytes.new() catch { assert(false); return }
-    defer bytes.destroy()
+    defer bytes.drop()
     for byte in input { bytes.push_byte(byte) catch { assert(false) } }
     let digest = blake3_hex_bytes_buf(bytes)
     for i in 0..32 {

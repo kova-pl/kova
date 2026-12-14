@@ -38,7 +38,7 @@ fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[Hcb
     let Some(files) = files else { return Err("missing WASM frontend snapshot") }
     defer hdd_destroy_wasm_snapshot(files)
     let owners = HashMap[String, HddWasmFile].new()
-    defer owners.destroy()
+    defer owners.drop()
     let directory = host_path_dirname(hps_canonical(input))
     for file in files.files {
         let identity = if file.kir_path == "" { file.path } else { file.kir_path }
@@ -59,9 +59,9 @@ fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[Hcb
     return Ok(functions)
 }
 
-fn hcb_wasm_symbol(function: HcbFunction, gc: bool) -> bool {
+fn hcb_wasm_symbol(function: HcbFunction) -> bool {
     return !hws_is_standard(function.package_name) ||
-        (function.published && (!gc || !hws_gc_method(function.name)) && hws_stage1_package_function(function.name))
+        (function.published && hws_stage1_package_function(function.name))
 }
 
 fn hcb_lazy_routes(plan: HwsChunkPlan) -> HashMap[String, bool] {
@@ -74,7 +74,7 @@ fn hcb_lazy_routes(plan: HwsChunkPlan) -> HashMap[String, bool] {
 
 fn hcb_write_routes(mut writer: JsonBuilder, plan: HwsChunkPlan, functions: Vec[HcbFunction]) {
     let routes = hcb_lazy_routes(plan)
-    defer routes.destroy()
+    defer routes.drop()
     writer.begin_field_object("lazy")
     for function in functions {
         let owner = function.package_name
@@ -100,11 +100,11 @@ fn hcb_infer_wasm(state: HcbWasmState, request: HwsBuildRequest, plan: HwsChunkP
     hcb_write_owners(writer, state.functions)
     writer.end_object()
     let routes = hcb_lazy_routes(plan)
-    defer routes.destroy()
+    defer routes.drop()
     if !routes.is_empty() {
         let raw = try lie_wasm_effects(request.kir, request.target, writer.finish())
         let fields = try hws_fields(raw)
-        defer fields.destroy()
+        defer fields.drop()
         for field in fields { state.effects.insert(field.key, field.value == "true") }
     }
     let poll = Vec[HpsJsonField].new()
@@ -120,11 +120,12 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
     let name = request.chunk.package.name
     let base = request.base
     let archives = Vec[String].new()
-    defer archives.destroy()
+    defer archives.drop()
     if request.chunk.layer == 0 {
         let archive = if name == HWS_RUNTIME { base.core } else {
             base.packages.get(str_slice(name, 8, name.len())) ?? { return Err("missing WASM archive for " + name) }
         }
+        writer.field_bool("omit_islands", name == HWS_RUNTIME && !base.islands)
         writer.field_bool("whole_archive", name == HWS_RUNTIME && base.packages.is_empty())
         writer.begin_field_array("archives")
         writer.elem_str(archive)
@@ -134,7 +135,7 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
     let source = try hws_standard_source(base.std_root, name)
     let kir_path = host_path_join(request.scratch, "base.kir")
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     for arg in ["check", source, "--target=" + base.target, "--emit-kir=" + kir_path] { args.push(arg) }
     let child = try hps_gov_capture(hws_compiler(), args)
     if child.status != 0 { return Err("cannot compile bundled `" + name + "` with the Stage-1 frontend\n" + child.error) }
@@ -144,8 +145,7 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
     writer.begin_field_array("exports")
     for function in module.functions {
         let symbol = function.signature.name
-        if function.is_extern || !function.location.is_pub || !hws_stage1_package_function(symbol) ||
-            (base.packages.contains("gc") && hws_gc_method(symbol)) { continue }
+        if function.is_extern || !function.location.is_pub || !hws_stage1_package_function(symbol) { continue }
         let filename = host_path_basename(function.source_file)
         for file in request.chunk.package.sources {
             if file.key == filename { writer.elem_str(symbol); break }
@@ -162,9 +162,8 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
 fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[String, String] {
     let plan = request.plan
     let name = request.chunk.package.name
-    let gc = request.base.packages.contains("gc")
     let routes = hcb_lazy_routes(plan)
-    defer routes.destroy()
+    defer routes.drop()
     hcb_write_routes(writer, plan, state.functions)
     hcb_write_owners(writer, state.functions)
     writer.begin_field_object("effects")
@@ -179,7 +178,7 @@ fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBu
     writer.end_array()
     writer.begin_field_array("standard_imports")
     for function in state.functions {
-        if function.package_name != name && hws_is_standard(function.package_name) && hcb_wasm_symbol(function, gc) {
+        if function.package_name != name && hws_is_standard(function.package_name) && hcb_wasm_symbol(function) {
             writer.elem_str(function.name)
         }
     }
@@ -187,7 +186,7 @@ fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBu
     writer.begin_field_object("imports")
     for function in state.functions {
         let owner = function.package_name
-        if owner == name || !plan.indices.contains(owner) || !hcb_wasm_symbol(function, gc) { continue }
+        if owner == name || !plan.indices.contains(owner) || !hcb_wasm_symbol(function) { continue }
         let chunk = hws_chunk(plan, owner)
         if chunk.layer < 2 && !function.published { continue }
         writer.field_str(function.name, (if routes.contains(owner) { "keel:lazy/" } else { "" }) + chunk.logical_id)
@@ -216,7 +215,7 @@ fn hcb_link_chunk(state: Option[HcbWasmState], request: HwsLinkRequest) -> Resul
 
 fn hcb_link_trace(state: HcbWasmState, request: HwsTraceRequest) -> Result[void, String] {
     let functions = Vec[HcbFunction].new()
-    defer functions.destroy()
+    defer functions.drop()
     for function in state.functions {
         if request.plan.indices.contains(function.package_name) { functions.push(function) }
     }
@@ -232,7 +231,7 @@ fn hcb_link_trace(state: HcbWasmState, request: HwsTraceRequest) -> Result[void,
     let result = try lie_link_trace(build.kir, build.target, build.opt, build.wasm_debug,
         object, build.output, request.baseline, build.libraries, writer.finish())
     let rows = try hws_items(result)
-    defer rows.destroy()
+    defer rows.drop()
     if rows.len() != functions.len() { return Err("invalid LLVM trace evidence") }
     let mut i = 0
     while i < rows.len() {
@@ -240,7 +239,7 @@ fn hcb_link_trace(state: HcbWasmState, request: HwsTraceRequest) -> Result[void,
         let function = functions.index_get(i)
         let calls = Vec[HwsTraceCall].new()
         let edges = try hws_items(build_json_raw(row, "calls"))
-        defer edges.destroy()
+        defer edges.drop()
         for edge in edges {
             let callee = hws_number(build_json_raw(edge, "callee"), HWS_LIMIT) catch { -1 }
             if callee < 0 || callee >= functions.len() { return Err("invalid LLVM trace call target") }
@@ -276,10 +275,10 @@ fn hcb_wasm_backend(state: Option[HcbWasmState], queue: Option[HostCacheGcQueue]
 
 fn hcb_wasm_build(request: HcdWasmRequest, queue: Option[HostCacheGcQueue]) -> Result[i64, String] {
     let overlays = hcd_project_overlays(request.project)
-    defer overlays.destroy()
+    defer overlays.drop()
     let functions = try hcb_functions(request.kir, request.input, request.snapshot)
     let effects = HashMap[String, bool].new()
-    defer { functions.destroy(); effects.destroy() }
+    defer { functions.drop(); effects.drop() }
     let state = HcbWasmState { functions: functions, effects: effects }
     return hws_wasm_build(HwsBuildRequest {
         root: request.root, input: request.input, target: request.target, opt: request.opt_level,
@@ -302,7 +301,7 @@ fn hcb_observed(request: HacObservedLink, frames: Vec[HacCoroFrame]) -> Result[v
         LilBackendOptions { opt_level: request.opt_level, self_link: request.self_link,
             release_symbols: request.release_symbols, libraries: request.libraries, libc_mode: request.libc_mode })
     let rows = try hws_items(raw)
-    defer rows.destroy()
+    defer rows.drop()
     for row in rows {
         frames.push(HacCoroFrame { symbol: hac_text(row, "symbol"), generic_specialization: hac_text(row, "generic"),
             file: hac_text(row, "file"), line: hac_u32(row, "line") ?? { 0 },

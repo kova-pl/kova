@@ -407,7 +407,7 @@ pub fn leak(input: Window) -> Window { input }
         transitive = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_suspend_helpers.kova')
         diagnostics = transitive.stderr + transitive.stdout
         self.assertEqual(transitive.returncode, 1, 'suspension reachable through helpers or methods must be rejected inside with (err: ...)')
-        for callee in ('helper_yield', 'helper_channel', 'helper_reactor', 'helper_select', '$impl.Channel.send', 'sleep_ns'):
+        for callee in ('helper_yield', 'helper_channel', 'helper_reactor', 'helper_select', '$impl.Channel.send', 'sleep'):
             self.assertIn(f'suspendable function `{callee}`', diagnostics, f'{callee} must be reported as reachable suspension: {diagnostics}')
         direct_select = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_direct_select.kova')
         select_diagnostics = direct_select.stderr + direct_select.stdout

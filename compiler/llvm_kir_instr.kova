@@ -175,7 +175,7 @@ fn lkp_structure_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpO
     let fields = lkp_type(p, id).fields
     if head == "struct_spread" { try lkp_check_type(p, c, id, try lkp_expr_arg(p, c, scope, out)) }
     let initialized = Vec[i64].new()
-    defer initialized.destroy()
+    defer initialized.drop()
     while lkp_peek(c) != 41 {
         let field = try lkp_word_arg(c, out, "=")
         try lkp_expect(c, 61, "=")
@@ -327,56 +327,15 @@ fn lkp_atomic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand])
     return Ok(lkp_primitive(p, atomic_result_type(op, width)))
 }
 
-fn lkp_templates(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
-    let first = try lkp_string_arg(c, out)
-    let log = head == "LOG_TEMPLATE" || head == "log_template"
-    if log || head == "FMT_SPEC" || head == "fmt_spec" {
-        while lkp_peek(c) != 41 {
-            let spec = try lkp_string_arg(c, out)
-            let value = try lkp_expr_arg(p, c, scope, out)
-            if !lkp_format_spec(p, value, spec) { return Err(lkp_error(c, "invalid format specification or value type")) }
-            let _text = try lkp_string_arg(c, out)
-        }
-        return Ok(lkp_primitive(p, if log { "void" } else { "String" }))
-    }
-    let sql = head == "SQL_QUERY" || head == "sql_query"
-    let name = if sql { "SqlQuery" } else { "CmdSpec" }
-    let id = try lkp_named_type(p, c, name, "struct")
-    let fields = lkp_type(p, id).fields
-    let string = lkp_primitive(p, "String")
-    if fields.len() != 2 || fields.index_get(0).type_id != string ||
-        fields.index_get(0).name != (if sql { "sql" } else { "program" }) ||
-        fields.index_get(1).name != (if sql { "params" } else { "argv" }) {
-        return Err(lkp_error(c, "incompatible template aggregate"))
-    }
-    let element = if sql { try lkp_named_type(p, c, "SqlParam", "enum") } else { string }
-    let slice = lkp_type(p, fields.index_get(1).type_id)
-    if (slice.kind != "slice" && slice.kind != "slice_mut") || slice.first != element {
-        return Err(lkp_error(c, "incompatible template parameter slice"))
-    }
-    if sql {
-        let variants = lkp_type(p, element).cases
-        if variants.len() != 6 { return Err(lkp_error(c, "incompatible SqlParam variants")) }
-        let expected = ["Signed", "Unsigned", "Real", "Bool", "Text", "Character"]
-        let types = ["i64", "u64", "f64", "bool", "String", "char"]
-        let mut i = 0
-        while i < 6 {
-            let variant = variants.index_get(i)
-            if variant.name != expected[i] || variant.params.len() != 1 ||
-                variant.params.index_get(0).type_id != lkp_primitive(p, types[i]) {
-                return Err(lkp_error(c, "incompatible SqlParam payload"))
-            }
-            i += 1
-        }
-    }
-    if first == "" { return Err(lkp_error(c, "expected a SQL template or command program")) }
+fn lkp_format(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+    let _first = try lkp_string_arg(c, out)
     while lkp_peek(c) != 41 {
+        let spec = try lkp_string_arg(c, out)
         let value = try lkp_expr_arg(p, c, scope, out)
-        if (sql && !lkp_template_type(p, value)) || (!sql && value != string) {
-            return Err(lkp_error(c, "invalid SQL parameter or command argument type"))
-        }
+        if !lkp_format_spec(p, value, spec) { return Err(lkp_error(c, "invalid format specification or value type")) }
+        let _text = try lkp_string_arg(c, out)
     }
-    return Ok(id)
+    return Ok(lkp_primitive(p, "String"))
 }
 
 fn lkp_trait_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
@@ -566,7 +525,7 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         match guard {
             Some(facts) => {
                 let excluded = facts.excluded
-                defer excluded.destroy()
+                defer excluded.drop()
                 yes.facts = Some(facts)
                 try lkp_branch_arg(p, c, yes, out, ty)
             },
@@ -628,9 +587,8 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         head == "SLICE_SUB" || head == "slice_sub" || head == "SLICE_RANGE" {
         return lkp_array_expr(p, c, scope, out, head)
     }
-    if head == "FMT_SPEC" || head == "fmt_spec" || head == "LOG_TEMPLATE" || head == "log_template" ||
-        head == "SQL_QUERY" || head == "sql_query" || head == "CMD_SPEC" || head == "cmd_spec" {
-        return lkp_templates(p, c, scope, out, head)
+    if head == "FMT_SPEC" || head == "fmt_spec" {
+        return lkp_format(p, c, scope, out)
     }
     return Err(lkp_error(c, "unknown expression " + head))
 }
@@ -870,7 +828,7 @@ fn lkp_inline_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, id: i64) ->
     } else if key == "defer" {
         let inner = lkp_deferred_scope(scope)
         let cleanup = inner.cleanups
-        defer cleanup.destroy()
+        defer cleanup.drop()
         lkp_block_arg(out, try lkp_inline_block(p, c, inner, unit))
         scope.cleanups.push(id)
     } else {
@@ -1078,7 +1036,7 @@ fn lkp_match_coverage(module: LkpModule, scrutinee: i64, patterns: Vec[LkpPatter
                 None => {},
             }
             let candidates = patterns.clone()
-            defer candidates.destroy()
+            defer candidates.drop()
             let mut i = 0
             while i < info.excluded.len() {
                 candidates.push(info.excluded.index_get(i))
@@ -1101,7 +1059,7 @@ fn lkp_inline_match(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOpe
         None => {},
     }
     let patterns = Vec[LkpPattern].new()
-    defer patterns.destroy()
+    defer patterns.drop()
     let mut defaulted = false
     while lkp_peek(c) != 41 {
         if defaulted { return Err(lkp_error(c, "default must be the last match arm")) }
@@ -1120,7 +1078,7 @@ fn lkp_inline_match(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOpe
             lkp_store_pattern(p, arm, pat)
             if variable != "" {
                 let excluded = patterns.clone()
-                defer excluded.destroy()
+                defer excluded.drop()
                 let mut fallback = LkpMatchFacts { variable: variable, excluded: excluded }
                 match facts {
                     Some(info) => {
@@ -1167,7 +1125,7 @@ fn lkp_node_falls_through(module: LkpModule, id: i64) -> bool {
     }
     if key == "MATCH" || key == "match" || key == "match_expr" {
         let patterns = Vec[LkpPattern].new()
-        defer patterns.destroy()
+        defer patterns.drop()
         let offset = if key == "MATCH" { 0 } else { 1 }
         let scrutinee = module.instructions.index_get(out.index_get(offset).index).type_id
         let mut i = offset + 1

@@ -172,7 +172,7 @@ struct Root {{ problem: Option[AnyError] }}
 
 fn store(manager: ArenaMgr) {{
     let island = MutIsland[Root].{constructor}(manager, Root {{ problem: None }})
-    island.destroy()
+    island.drop()
 }}
 """, "E0907", "AnyError cannot be stored in an arena allocation")
 

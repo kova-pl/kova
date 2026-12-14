@@ -350,6 +350,7 @@ pub trait Pair {
     def test_no_suspend_impl_dispatches_from_native_and_suspending_callers(self):
         source = self.write("dispatch.kova", """\
 package dispatch
+import std.time.{Deadline}
 import std.task.{TaskMgr}
 
 extern "C" fn keel_coro_yield()
@@ -393,7 +394,7 @@ fn main() -> i64 {
     manager.spawn(move || {
         assert_eq(across_yield(value), 109)
     }) catch { assert(false) }
-    assert(manager.join(0))
+    assert(manager.join(Deadline.none()))
     return 0
 }
 """)

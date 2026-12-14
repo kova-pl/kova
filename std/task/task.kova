@@ -3,7 +3,7 @@
 package std.task
 
 import local
-import std.time.{Deadline}
+import std.time.{Duration, Deadline}
 
 import std.collections.{BoundedVec}
 import std.internal.opaque.{OpaqueHandle}
@@ -68,16 +68,18 @@ pub struct SpawnPermit[Payload] {
 }
 
 impl[Payload] SpawnPermit[Payload] {
-    pub fn destroy(move self) -> void {
-        let SpawnPermit { handle: handle } = move self
-        unsafe { keel_vthread_spawn_permit_abort(handle) }
-    }
-
     // The compiler moves captures into the reserved storage and publishes
     // the task. This operation has no admission error.
     pub fn spawn_with_permit(move self, body: TaskEntry) -> void {
-        self.destroy()
+        self.drop()
         assert_msg(false, "spawn_with_permit requires a direct call")
+    }
+}
+
+impl[Payload] Drop for SpawnPermit[Payload] {
+    fn drop(move self) -> void {
+        let SpawnPermit { handle: handle } = move self
+        unsafe { keel_vthread_spawn_permit_abort(handle) }
     }
 }
 
@@ -176,14 +178,14 @@ impl TaskMgr {
             if joined { return Ok(void) }
             let next = now.saturating_add(1000000)
             let until = if end != 0 && end < next { end } else { next }
-            joined = self.join(until)
+            joined = self.join(Deadline.at_ns(until))
         }
     }
 
     // Join from outside the manager's tasks. For a local manager, the creating
-    // thread runs its tasks here. The absolute monotonic deadline may be zero.
-    pub fn join(self, deadline_ns: i64) -> bool {
-        return unsafe { keel_vthread_join(self.handle, deadline_ns) } == 1
+    // thread runs its tasks here. Use Deadline.none() for an unbounded wait.
+    pub fn join(self, deadline: Deadline) -> bool {
+        return unsafe { keel_vthread_join(self.handle, deadline.as_ns()) } == 1
     }
 
     pub fn spawned(self) -> i64 {
@@ -269,7 +271,7 @@ pub fn monotonic_now_ns() -> i64 {
 // `keel_vthread_entry`. `join_all` closes a batch and waits until it drains.
 pub trait TaskManager {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr]
-    pub fn join_all(self, deadline_ns: i64) -> bool
+    pub fn join_all(self, deadline: Deadline) -> bool
     pub fn active_count(self) -> i64
 }
 
@@ -278,8 +280,8 @@ impl TaskManager for TaskMgr {
         return self.__spawn_entry(entry, arg)
     }
 
-    pub fn join_all(self, deadline_ns: i64) -> bool {
-        return self.join(deadline_ns)
+    pub fn join_all(self, deadline: Deadline) -> bool {
+        return self.join(deadline)
     }
 
     pub fn active_count(self) -> i64 {
@@ -413,8 +415,8 @@ impl TaskManager for LimitMgr {
         return self.spawn(move || { unsafe { keel_vthread_call_entry(entry, arg) } })
     }
 
-    pub fn join_all(self, deadline_ns: i64) -> bool {
-        return self.inner.join(deadline_ns)
+    pub fn join_all(self, deadline: Deadline) -> bool {
+        return self.inner.join(deadline)
     }
 
     pub fn active_count(self) -> i64 {
@@ -434,9 +436,9 @@ pub fn cancel_current() -> void {
     unsafe { keel_task_cancel_current() }
 }
 
-pub fn with_cancel_shield[T](timeout_ms: i64, body: fn() -> T) -> T {
-    assert_msg(timeout_ms >= 0, "cancel shield timeout must be nonnegative")
-    let timeout_ns = builtin.bitcast[u64](timeout_ms).saturating_mul(1000000)
+pub fn with_cancel_shield[T](timeout: Duration, body: fn() -> T) -> T {
+    assert_msg(timeout.as_ns() >= 0, "cancel shield timeout must be nonnegative")
+    let timeout_ns = builtin.bitcast[u64](timeout.as_ns())
     let previous = unsafe { keel_cancel_shield_enter(timeout_ns) }
     defer { unsafe { keel_cancel_shield_leave(previous) } }
     return body()

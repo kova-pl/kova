@@ -14,7 +14,7 @@ issuer, so stale file and directory tokens remain invalid.
 import std.fs.mem.{MemFs}
 
 let mut fs = try MemFs.new(1)
-defer fs.destroy()
+defer fs.drop()
 ```
 
 `MemFs.create(issuer)` creates a read-write root,
@@ -66,9 +66,9 @@ not affect positional writes.
 ## Resource Lifecycle
 
 Call `close_file` and `close_dir` when finished with handles. `ReadDir.close`
-releases its snapshot and is idempotent; `ReadDir.destroy` consumes the
+releases its snapshot and is idempotent; `ReadDir.drop` consumes the
 iterator. The move-only `MemFs` owns its tables, entry names, and file buffers
-independently of the active memory scope. Call `MemFs.destroy` or `MemFs.close`
+independently of the active memory scope. Call `MemFs.drop` or `MemFs.close`
 after the last operation to consume the root and release that storage.
 
 ## Example
@@ -81,7 +81,7 @@ import std.path.components.{PathView}
 
 fn write_config() -> Result[void, FsErr] {
     let mut fs = try MemFs.new(1)
-    defer fs.destroy()
+    defer fs.drop()
     try fs.create_dir(PathView.posix("config"))
     let file = try fs.open(
         PathView.posix("config/service.toml"),
@@ -92,7 +92,7 @@ fn write_config() -> Result[void, FsErr] {
         Ok(move value) => value,
         Err(_) => { return Err(FsErr.Io) },
     }
-    defer data.destroy()
+    defer data.drop()
     let _ = try fs.write_at(file, 0, data.as_slice())
     return Ok(void)
 }

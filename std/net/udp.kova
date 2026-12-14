@@ -3,9 +3,9 @@
 package std.net
 
 import std.bytes.{Bytes}
-import std.mem.{ArenaMgr}
 import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
 import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 
 extern "C" fn keel_buf_push_span(handle: i64, data: i64, size: usize) -> void
@@ -25,7 +25,11 @@ fn udp_send(fd: i64, host: String, port: i64, data: []u8, loopback: bool) -> Res
         let buffer = unsafe { keel_buf_new() }
         if buffer == 0 { return Err(NetErr.OutOfMemory) }
         defer { unsafe { keel_buf_free(buffer) } }
-        unsafe { keel_buf_push_span(buffer, builtin.lossy_to[i64](builtin.addr(data.as_ptr())), builtin.lossy_to[usize](size)) }
+        unsafe { keel_buf_push_span(
+            buffer,
+            builtin.lossy_to[i64](builtin.addr(data.as_ptr())),
+            builtin.lossy_to[usize](size),
+        ) }
         if unsafe { keel_buf_byte_len(buffer) } != builtin.lossy_to[usize](size) { return Err(NetErr.OutOfMemory) }
         let payload = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
         if byte_len(payload) != size { return Err(NetErr.OutOfMemory) }
@@ -85,18 +89,25 @@ impl UdpSocket {
         // Read a full UDP datagram before applying the caller's bound. This
         // also avoids platform-specific errors on a truncated datagram.
         let mut data = Bytes.try_with_capacity(65535) catch { return Err(NetErr.OutOfMemory) }
-        let count = unsafe { keel_tcp_recv_bytes(self.fd, net_bytes_address(data.as_mut_ptr()), 65535, 0) }
+        let count = unsafe { keel_tcp_recv_bytes(
+            self.fd,
+            net_bytes_address(data.as_mut_ptr()),
+            65535,
+            0,
+        ) }
         if count < 0 {
-            data.destroy()
+            data.drop()
             return Err(net_interruption() ?? NetErr.IoFailed)
         }
         data.set_len(if count < max_bytes { count } else { max_bytes })
         return Ok(data)
     }
 
-    pub fn close(move self) -> void { self.destroy() }
+    pub fn close(move self) -> void { self.drop() }
+}
 
-    fn destroy(self) -> void {
+impl Drop for UdpSocket {
+    fn drop(move self) -> void {
         if self.fd >= 0 {
             unsafe { keel_udp_close(self.fd) }
         }
@@ -129,10 +140,60 @@ pub fn dns_resolve(host: String) -> Result[String, NetErr] {
     if separator < 0 { return Ok(addresses) }
     return Ok(byte_slice(addresses, 0, separator))
 }
+
+pub enum DnsRecordType {
+    A,
+    Ns,
+    Cname,
+    Soa,
+    Ptr,
+    Mx,
+    Txt,
+    Aaaa,
+    Srv,
+    Caa,
+    Any,
+}
+
+impl DnsRecordType {
+    pub fn wire_code(self) -> i64 {
+        return match self {
+            DnsRecordType.A => 1,
+            DnsRecordType.Ns => 2,
+            DnsRecordType.Cname => 5,
+            DnsRecordType.Soa => 6,
+            DnsRecordType.Ptr => 12,
+            DnsRecordType.Mx => 15,
+            DnsRecordType.Txt => 16,
+            DnsRecordType.Aaaa => 28,
+            DnsRecordType.Srv => 33,
+            DnsRecordType.Caa => 257,
+            DnsRecordType.Any => 255,
+        }
+    }
+
+    pub fn from_wire_code(code: i64) -> Option[DnsRecordType] {
+        return match code {
+            1 => Some(DnsRecordType.A),
+            2 => Some(DnsRecordType.Ns),
+            5 => Some(DnsRecordType.Cname),
+            6 => Some(DnsRecordType.Soa),
+            12 => Some(DnsRecordType.Ptr),
+            15 => Some(DnsRecordType.Mx),
+            16 => Some(DnsRecordType.Txt),
+            28 => Some(DnsRecordType.Aaaa),
+            33 => Some(DnsRecordType.Srv),
+            257 => Some(DnsRecordType.Caa),
+            255 => Some(DnsRecordType.Any),
+            _ => None,
+        }
+    }
+}
+
 // DNS messages contain zero bytes. ByteString is the wire representation;
 // the String APIs below carry the same bytes in lowercase hexadecimal.
-pub fn dns_encode_query(id: i64, domain: String, qtype: i64) -> Result[String, NetErr] {
-    if id < 0 || id > 65535 || qtype < 1 || qtype > 65535 {
+pub fn dns_encode_query(id: i64, domain: String, qtype: DnsRecordType) -> Result[String, NetErr] {
+    if id < 0 || id > 65535 {
         return Err(NetErr.BadDns)
     }
     let input = ByteString.from_str(domain)
@@ -161,10 +222,14 @@ pub fn dns_encode_query(id: i64, domain: String, qtype: i64) -> Result[String, N
         if count == 0 || count > 63 { return Err(NetErr.BadDns) }
         packet = packet + net_hex_octet(count) + hex_encode(byte_slice(domain, start, end))
     }
-    return Ok(packet + "00" + dns_hex_u16(qtype) + "0001")
+    return Ok(packet + "00" + dns_hex_u16(qtype.wire_code()) + "0001")
 }
 
-pub fn dns_encode_query_bytes(id: i64, domain: String, qtype: i64) -> Result[ByteString, NetErr] {
+pub fn dns_encode_query_bytes(
+    id: i64,
+    domain: String,
+    qtype: DnsRecordType,
+) -> Result[ByteString, NetErr] {
     let packet = try dns_encode_query(id, domain, qtype)
     return Ok(hex_decode(packet) catch { return Err(NetErr.BadDns) })
 }
@@ -183,8 +248,15 @@ fn net_hex_octet(value: i64) -> String {
 @experimental(reason: "DNS and pooling interfaces may change")
 pub struct DnsQuestion {
     pub name: String,
+    // Retain unknown record types from the wire.
     pub qtype: i64,
     pub qclass: i64,
+}
+
+impl DnsQuestion {
+    pub fn record_type(self) -> Option[DnsRecordType] {
+        return DnsRecordType.from_wire_code(self.qtype)
+    }
 }
 
 @experimental(reason: "DNS and pooling interfaces may change")
@@ -216,11 +288,17 @@ impl DnsResponse {
         let mut pos = 12
         let mut i = 0
         while i <= index {
-            let name = dns_read_name(self.packet, pos, self.packet.len(), i == index) catch { return None }
+            let name = dns_read_name(
+                self.packet,
+                pos,
+                self.packet.len(),
+                i == index,
+            ) catch { return None }
             pos = name.next
             if i == index {
                 return Some(DnsQuestion { name: name.text, qtype: dns_u16(self.packet, pos),
-                    qclass: dns_u16(self.packet, pos + 2) })
+                    qclass: dns_u16(self.packet, pos + 2),
+                })
             }
             pos += 4
             i += 1
@@ -235,14 +313,31 @@ impl DnsResponse {
         let mut ipv4 = 0
         while i < self.answer_count {
             let name_start = pos
-            let name = dns_read_name(self.packet, pos, self.packet.len(), false) catch { return None }
+            let name = dns_read_name(
+                self.packet,
+                pos,
+                self.packet.len(),
+                false,
+            ) catch { return None }
             pos = name.next
             let length = dns_u16(self.packet, pos + 8)
-            if dns_u16(self.packet, pos) == 1 && dns_u16(self.packet, pos + 2) == 1 {
+            if dns_u16(
+                self.packet,
+                pos,
+            ) == DnsRecordType.A.wire_code() && dns_u16(self.packet, pos + 2) == 1 {
                 if ipv4 == index {
-                    let owner = dns_read_name(self.packet, name_start, self.packet.len(), true) catch { return None }
+                    let owner = dns_read_name(
+                        self.packet,
+                        name_start,
+                        self.packet.len(),
+                        true,
+                    ) catch { return None }
                     let ttl = dns_u16(self.packet, pos + 4) * 65536 + dns_u16(self.packet, pos + 6)
-                    return Some(DnsARecord { name: owner.text, ttl: ttl, address: dns_ipv4_text(self.packet, pos + 10) })
+                    return Some(DnsARecord {
+                        name: owner.text,
+                        ttl: ttl,
+                        address: dns_ipv4_text(self.packet, pos + 10),
+                    })
                 }
                 ipv4 += 1
             }
@@ -277,10 +372,15 @@ fn dns_display_byte(ch: i64) -> String {
 
 fn dns_ipv4_text(packet: ByteString, start: i64) -> String {
     return fmt_i64(dns_octet(packet, start)) + "." + fmt_i64(dns_octet(packet, start + 1)) +
-        "." + fmt_i64(dns_octet(packet, start + 2)) + "." + fmt_i64(dns_octet(packet, start + 3))
+    "." + fmt_i64(dns_octet(packet, start + 2)) + "." + fmt_i64(dns_octet(packet, start + 3))
 }
 
-fn dns_read_name(packet: ByteString, start: i64, size: i64, render: bool) -> Result[DnsName, NetErr] {
+fn dns_read_name(
+    packet: ByteString,
+    start: i64,
+    size: i64,
+    render: bool,
+) -> Result[DnsName, NetErr] {
     let mut pos = start
     let mut limit = size
     let mut segment_start = start
@@ -364,7 +464,7 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
         let length = dns_u16(packet, pos + 8)
         pos += 10
         if length > size - pos { return Err(NetErr.BadDns) }
-        if kind == 1 && rrclass == 1 {
+        if kind == DnsRecordType.A.wire_code() && rrclass == 1 {
             if length != 4 { return Err(NetErr.BadDns) }
             if i < an { ipv4_count += 1 }
         }

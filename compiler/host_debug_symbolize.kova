@@ -23,9 +23,9 @@ fn hdd_read_object(path: String) -> Result[HddObject, String] {
             hdd_macho(bytes, magic, sections, symbols)
         } else { Err(HDD_INVALID_OBJECT) }
     let image = parsed catch error {
-        sections.destroy()
-        symbols.destroy()
-        bytes.destroy()
+        sections.drop()
+        symbols.drop()
+        bytes.drop()
         return Err(error)
     }
     return Ok(image)
@@ -82,9 +82,9 @@ fn hdd_unit_frames(image: HddObject, reader: HddReader, info: HddSection, header
     let matches = Vec[bool].new()
     let files = Vec[String].new()
     defer {
-        dies.destroy()
-        matches.destroy()
-        files.destroy()
+        dies.drop()
+        matches.drop()
+        files.drop()
     }
     let unit = try hdd_read_dies(image, reader, info, header, dies)
     let mut index = -1
@@ -126,7 +126,7 @@ fn hdd_prepare_dwarf(image: HddObject) -> Result[void, String] {
             entry.name != ".debug_ranges" && entry.name != ".debug_rnglists" && entry.name != ".debug_addr" { continue }
         if entry.compression != 1 || entry.raw_size > 536870912 { return Err(HDD_INVALID_DWARF) }
         let expanded = try hdd_inflate_zlib(bytes, entry.start, entry.end, builtin.lossy_to[i64](entry.raw_size))
-        defer expanded.destroy()
+        defer expanded.drop()
         if builtin.lossy_to[u64](expanded.len()) != entry.raw_size { return Err(HDD_INVALID_DWARF) }
         let start = bytes.len()
         bytes.append_bytes(expanded) catch { return Err(HDD_INVALID_DWARF) }
@@ -140,12 +140,12 @@ fn hdd_symbolize(image: HddObject, address: u64, chain: Vec[HddInlineFrame]) -> 
     try hdd_prepare_dwarf(image)
     if let Some(info) = hdd_find_section(image, ".debug_info") {
         let reader = hdd_reader(image, info.start, info.end)
-        defer reader.position.destroy()
+        defer reader.position.drop()
         while reader.position.index_get(0) < reader.end {
             let start = reader.position.index_get(0) - info.start
             let contribution = try hdd_contribution(reader)
             let unit_reader = hdd_reader(image, reader.position.index_get(0), contribution.end)
-            defer unit_reader.position.destroy()
+            defer unit_reader.position.drop()
             reader.position.set(0, contribution.end)
             let Some(unit) = (try hdd_read_unit(unit_reader, start, contribution.offset_size)) else { continue }
             if try hdd_unit_frames(image, unit_reader, info, unit, address, chain) { return Ok(void) }
@@ -165,7 +165,7 @@ pub fn hdd_symbolize_address(path: String, address: u64) -> Result[Vec[HddInline
     defer hdd_destroy_object(image)
     let chain = Vec[HddInlineFrame].new()
     hdd_symbolize(image, address, chain) catch error {
-        chain.destroy()
+        chain.drop()
         return Err(error)
     }
     return Ok(chain)
@@ -244,7 +244,7 @@ fn hdd_symbol_image(store: String, image: HddImageRecord) -> HddSymbolLookup {
     let id = hdd_normalized_id(image.build_id)
     if id == "" { return HddSymbolLookup { reason: "invalid_build_id" } }
     let paths = Vec[String].new()
-    defer paths.destroy()
+    defer paths.drop()
     hdd_symbol_candidates(store, host_path_basename(image.name), id, paths)
     let mut reason = "symbol_file_missing"
     for path in paths {
@@ -285,13 +285,13 @@ fn hdd_read_packet(path: String) -> Result[Bytes, String] {
     defer fs.destroy()
     let filename = host_path_basename(real)
     let mut count = Bytes.try_with_capacity(sizeof[usize]()) catch { return Err("packet_unreadable") }
-    defer count.destroy()
+    defer count.drop()
     let length = unsafe { builtin.ptr_cast[*mut usize](count.as_mut_ptr()) }
     let mut wire = Bytes.try_with_capacity(HDD_PACKET_LIMIT) catch { return Err("packet_unreadable") }
     let status = unsafe { keel_osfs_read_at_bytes(fs.handle, filename, builtin.lossy_to[usize](filename.len()),
         0, wire.as_mut_ptr(), builtin.lossy_to[usize](HDD_PACKET_LIMIT), length) }
     if status != 0 {
-        wire.destroy()
+        wire.drop()
         return Err("packet_unreadable")
     }
     wire.set_len(builtin.lossy_to[i64](unsafe { *length }))
@@ -342,7 +342,7 @@ fn hdd_decode_frames(wire: Bytes, legacy: bool, images: Vec[HddImageRecord], sto
         for cached in cache {
             if let Some(object) = cached.object { hdd_destroy_object(object) }
         }
-        cache.destroy()
+        cache.drop()
     }
     for image in images { cache.push(HddSymbolLookup {}) }
     let count = builtin.lossy_to[i64](hdd_load(wire, 36, 4, false))
@@ -354,7 +354,7 @@ fn hdd_decode_frames(wire: Bytes, legacy: bool, images: Vec[HddImageRecord], sto
         (kind == "SIGSEGV" || kind == "SIGBUS" || kind == "SIGILL" || kind == "SIGABRT")
     let mut incomplete = false
     let chain = Vec[HddInlineFrame].new()
-    defer chain.destroy()
+    defer chain.drop()
     for i in 0..count {
         chain.clear()
         let start = if legacy { 368 + i * 8 } else { HDD_V2_FRAME_START + i * 24 }
@@ -475,13 +475,13 @@ pub fn hdd_decode_crash_bytes(wire: Bytes, symbols: String) -> String {
         return hdd_crash_error(kind, "invalid_packet")
     }
     let images = Vec[HddImageRecord].new()
-    defer images.destroy()
+    defer images.drop()
     for i in 0..builtin.lossy_to[i64](count) { images.push(hdd_read_image(wire, i)) }
     return hdd_crash_report(wire, kind, legacy, trap, images, symbols)
 }
 
 pub fn hdd_decode_crash_packet_json(packet: String, symbols: String) -> String {
     let wire = hdd_read_packet(packet) catch { return hdd_crash_error("unknown", "packet_unreadable") }
-    defer wire.destroy()
+    defer wire.drop()
     return hdd_decode_crash_bytes(wire, symbols)
 }

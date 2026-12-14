@@ -15,13 +15,13 @@ import std.process.{Cmd}
 fn hac_test_symlink(target: String, path: String) -> Result[void, String] {
     let command = Cmd.new("ln") catch { return Err("start symlink fixture") }
     let output = command.arg("-s").arg(target).arg(path).output_checked() catch { return Err("create symlink fixture") }
-    output.destroy()
+    output.drop()
     return Ok(void)
 }
 
 fn hac_test_virtual_paths(root: String) -> Result[void, String] {
     let mappings = Vec[HacPathMapping].new()
-    defer mappings.destroy()
+    defer mappings.drop()
     for directory in ["wt-1", "wt-10", "stdlib", "build", "toolchain"] {
         try hpb_mkdir(path_join(root, directory))
         try hpb_write(path_join(root, directory + "/input.kova"), directory)
@@ -71,21 +71,21 @@ fn hac_test_index(root: String) -> Result[void, String] {
     let key = blake3_hex("cgu")
     let object = Bytes.from_str("object") catch { return Err("allocate object fixture") }
     let dwo = Bytes.from_str("") catch { return Err("allocate debug fixture") }
-    defer { object.destroy(); dwo.destroy() }
+    defer { object.drop(); dwo.drop() }
     let path = try hac_cgu_store(layout, key, object, Some(dwo), false)
     assert_msg((hac_cgu_lookup(layout, key, true) ?? { "" }) == path, "CGU and zero-length DWO verified")
     assert_msg(hac_cgu_lookup(layout, key, false).is_none(), "index records the sidecar")
     let manifest = blake3_hex("module")
     let keys = Vec[String].new()
-    defer keys.destroy()
+    defer keys.drop()
     keys.push(key)
     keys.push(key)
     try hac_kir_store(layout, manifest, keys)
     let cached = hac_kir_lookup(layout, manifest, 2, true) ?? { return Err("read verified module index") }
-    defer cached.destroy()
+    defer cached.drop()
     assert_msg(cached.len() == 2, "module index returns both objects")
     let digests = hac_read_index(path + ".digests")
-    defer digests.destroy()
+    defer digests.drop()
     try hac_write_index(path + ".other", digests)
     let theft = try hpb_read(path + ".other", 1024)
     try hpb_write(path + ".digests", theft)
@@ -97,18 +97,18 @@ fn hac_test_wasm(root: String) -> Result[void, String] {
     let layout = hac_cache_layout(root)
     let key = blake3_hex("base-chunk")
     let wasm = Bytes.with_capacity(8) catch { return Err("allocate Wasm fixture") }
-    defer wasm.destroy()
+    defer wasm.drop()
     let header: [8]u8 = [0, 97, 115, 109, 1, 0, 0, 0]
     for byte in header { wasm.push_byte(byte) catch { return Err("write Wasm fixture") } }
     try hac_wasm_store(layout, HacWasmChunk { name: "std_core", key: key }, wasm)
     let cached = hac_wasm_lookup(layout, key) ?? { return Err("read v2 Wasm action") }
-    defer cached.destroy()
+    defer cached.drop()
     assert_msg(cached.eq(wasm), "v2 action resolves its binary CAS object")
     let digest = blake3_hex_bytes_buf(wasm)
     let action = hac_action_path(layout, key)
     try hpb_write(action, "keel.action.v1\n-\n" + digest + "\tchunk.wasm\n")
     let legacy = hac_wasm_lookup(layout, key) ?? { return Err("read legacy Wasm action") }
-    defer legacy.destroy()
+    defer legacy.drop()
     assert_msg(legacy.eq(wasm), "v1 action resolves the same object")
     try hpb_write(action, "keel.action.v2\n-\t-\n" + digest + "\tchunk.wasm\t9\n")
     assert_msg(hac_wasm_lookup(layout, key).is_none(), "v2 length mismatch is a miss")
@@ -123,7 +123,7 @@ fn hac_test_manifest(root: String) -> Result[void, String] {
         "{\"site_id\":12,\"tier\":2,\"qualified_name\":\"demo.hidden\",\"file\":\"main.kova\"}]," +
         "\"inferred_effects\":[{\"function\":\"demo.live\",\"may_allocate\":false}]}"
     let frames = Vec[HacCoroFrame].new()
-    defer frames.destroy()
+    defer frames.drop()
     frames.push(HacCoroFrame { symbol: "demo.live", generic_specialization: "", file: "main.kova", line: 3,
         frame_bytes: Some(128), stackful_fallback: false })
     let manifest = try hac_obs_extract(snapshot, root, path_join(root, "main.kova"), "image", "test-target", frames)
@@ -141,7 +141,7 @@ fn hac_test_manifest(root: String) -> Result[void, String] {
         "\"max_coro_frame_bytes\":127,\"require_zero_stackful_fallbacks\":true}]}"
     let effects = Vec[HacPerfEffectCheck].new()
     let checks = Vec[HacPerfFrameCheck].new()
-    defer { effects.destroy(); checks.destroy() }
+    defer { effects.drop(); checks.drop() }
     try hac_perf_checks(lock, snapshot, parsed, "test-target", "-O3", false, effects, checks)
     assert_msg(!(effects.index_get(0).observed ?? { true }), "explicit negative effect evidence")
     assert_msg(effects.index_get(1).observed.is_none(), "missing effect evidence stays unknown")
@@ -165,7 +165,7 @@ fn hac_test_probe(root: String) -> Result[void, String] {
     assert_msg(hac_probe_canonical(spec) ==
         "at demo::observe when ((count>=-9223372036854775808)&&!enabled) capture {count} max_hits=1024", "canonical probe")
     let allowed = hac_probe_resolve(spec, snapshot, symbols)
-    defer allowed.candidates.destroy()
+    defer allowed.candidates.drop()
     assert_msg(allowed.status == "ok", hac_probe_resolution_json(allowed))
     assert_msg(hac_probe_shadow(root, allowed, 1, "compiler").is_some(), "permitted probe plans a shadow")
 
@@ -173,16 +173,16 @@ fn hac_test_probe(root: String) -> Result[void, String] {
         { return Err("parse sensitive projection") }
     defer hac_probe_spec_destroy(denied_spec)
     let denied = hac_probe_resolve(denied_spec, snapshot, symbols)
-    defer denied.candidates.destroy()
+    defer denied.candidates.drop()
     assert_msg(hac_probe_resolution_json(denied) == "{\"status\":\"denied\",\"candidates\":[]}", "sensitive predicate denied")
     return Ok(void)
 }
 
 fn hac_test_action(cache: BuildCas, input: String, bytes: Bytes) -> Result[void, String] {
     let dependencies = Vec[BuildBmeta].new()
-    defer dependencies.destroy()
+    defer dependencies.drop()
     let metadata = Bytes.from_str("shared metadata") catch { return Err("allocate metadata") }
-    defer metadata.destroy()
+    defer metadata.drop()
     let key = build_action_key(input, dependencies)
     let digest = try build_cas_put(cache, bytes)
     let public = try build_cas_put(cache, metadata)
@@ -193,7 +193,7 @@ fn hac_test_action(cache: BuildCas, input: String, bytes: Bytes) -> Result[void,
 
 fn hac_test_worker(root: String, worker: String, filename: String) -> Result[void, String] {
     let payload = try hfc_read_bytes(filename, HAC_ARTIFACT_LIMIT)
-    defer payload.destroy()
+    defer payload.drop()
     let deadline = host_cache_gc_now() + 10
     let mut step = 0
     while step < 24 {
@@ -205,7 +205,7 @@ fn hac_test_worker(root: String, worker: String, filename: String) -> Result[voi
         if step == 0 { try hac_test_action(cache, "large-" + worker, payload) }
         let input = if step % 2 == 0 { f"overlap-{step}" } else { f"writer-{worker}-{step}" }
         let bytes = Bytes.from_str(input) catch { return Err("allocate payload") }
-        defer bytes.destroy()
+        defer bytes.drop()
         try hac_test_action(cache, input, bytes)
         step += 1
     }
@@ -216,7 +216,7 @@ fn hac_test_action_valid(cache: BuildCas, path: String) -> bool {
     let record = build_cache_parse_action(build_read_cache_text(cache, path)) catch { return false }
     defer build_cache_usage_destroy(record.used)
     let bytes = (build_cache_record_blob(cache, record) catch { return false }) ?? { return false }
-    bytes.destroy()
+    bytes.drop()
     return true
 }
 
@@ -224,7 +224,7 @@ fn hac_test_audit(root: String) -> Result[void, String] {
     let cache = build_cas_open(root) catch { return Ok(void) }
     defer build_cas_close(cache)
     let entries = Vec[HostCacheEntry].new()
-    defer entries.destroy()
+    defer entries.drop()
     host_cache_collect(cache.fs.handle, root, "ac", entries)
     for entry in entries {
         if !host_cache_shard(entry.path, "ac") { continue }
@@ -261,21 +261,21 @@ fn hac_test_command(args: Vec[String]) -> Result[void, String] {
     }
     defer build_cas_close(cache)
     let dependencies = Vec[BuildBmeta].new()
-    defer dependencies.destroy()
+    defer dependencies.drop()
     if action == "seed" {
         let bytes = try hfc_read_bytes(file, HAC_ARTIFACT_LIMIT)
-        defer bytes.destroy()
+        defer bytes.drop()
         try hac_test_action(cache, input, bytes)
         println(build_cache_path("ac", build_action_key(input, dependencies)))
     } else if action == "pin-blob" {
         let bytes = try hfc_read_bytes(input, HAC_ARTIFACT_LIMIT)
-        defer bytes.destroy()
+        defer bytes.drop()
         let digest = try build_cas_put(cache, bytes)
         try hpb_write(file, build_cas_path(digest))
         let _ = try stage1_read_stdin()
     } else if action == "hit" {
         if let Some(output) = (try build_cache_lookup(cache, input, dependencies)) {
-            output.bytes.destroy()
+            output.bytes.drop()
             println("hit")
         } else { println("miss") }
     } else if action == "generation" {
@@ -283,10 +283,10 @@ fn hac_test_command(args: Vec[String]) -> Result[void, String] {
         let key = blake3_hex("object-" + input)
         let manifest = blake3_hex("manifest-" + input)
         let bytes = Bytes.from_str(input) catch { return Err("allocate object") }
-        defer bytes.destroy()
+        defer bytes.drop()
         let _ = try hac_cgu_store(layout, key, bytes, if file == "dwarf" { Some(bytes) } else { None }, false)
         let keys = Vec[String].new()
-        defer keys.destroy()
+        defer keys.drop()
         keys.push(key)
         keys.push(key)
         try hac_kir_store(layout, manifest, keys)
@@ -306,7 +306,7 @@ fn main() -> i64 {
     defer arena.destroy()
     with (mem: arena) {
         let args = hps_argv(1)
-        defer args.destroy()
+        defer args.drop()
         if !args.is_empty() {
             hac_test_command(args) catch error {
                 println(error)

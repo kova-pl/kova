@@ -520,7 +520,7 @@ class NativeKeysTests(RepositoryFixture):
         args = ("--llvm-root", str(sdk), "--linkage", "static")
         environment = self.environment()
         baseline = self.native_keys(*args, environment=environment)
-        for path in ("cmake/prepare_stage0_std.py", "bootstrap/stage0_atomic.kova"):
+        for path in ("cmake/prepare_stage0_std.py", "cmake/stage0_std.zip", "bootstrap/stage0_atomic.kova"):
             with self.subTest(path=path):
                 self.write(path, "stage0 source preparation changed\n")
                 changed = self.native_keys(*args, environment=environment)

@@ -1,7 +1,7 @@
 //! DNS wire compatibility and TCP stream checks on the release compiler.
 
-import std.net
 import std.encoding.{hex_decode, hex_encode_bytes}
+import std.net
 import std.text.{byte_len, byte_slice}
 
 fn require(label: String, passed: bool) -> void {
@@ -16,29 +16,69 @@ fn bad_dns(packet: String) -> bool {
     }
 }
 
+fn check_record_type(kind: DnsRecordType, code: i64) -> void {
+    require("DNS type code", kind.wire_code() == code)
+    require("DNS type round trip", DnsRecordType.from_wire_code(code) == Some(kind))
+}
+
 fn dns_checks() -> Result[void, NetErr] {
-    let query = try dns_encode_query(0xbeef, "www.example.com.", 1)
+    check_record_type(.A, 1)
+    check_record_type(.Ns, 2)
+    check_record_type(.Cname, 5)
+    check_record_type(.Soa, 6)
+    check_record_type(.Ptr, 12)
+    check_record_type(.Mx, 15)
+    check_record_type(.Txt, 16)
+    check_record_type(.Aaaa, 28)
+    check_record_type(.Srv, 33)
+    check_record_type(.Caa, 257)
+    check_record_type(.Any, 255)
+    require("unknown DNS codes", DnsRecordType.from_wire_code(0) == None &&
+        DnsRecordType.from_wire_code(65) == None && DnsRecordType.from_wire_code(65536) == None,
+    )
+    let unknown = try dns_decode_response("0000818000010000000000000000410001")
+    let Some(other) = unknown.question(0) else { return Err(NetErr.BadDns) }
+    require("unknown DNS question preserved", other.qtype == 65 && other.record_type() == None)
+    let query = try dns_encode_query(0xbeef, "www.example.com.", .A)
     require("RFC 1035 query bytes", query ==
-        "beef0100000100000000000003777777076578616d706c6503636f6d0000010001")
-    let binary = try dns_encode_query_bytes(0, ".", 28)
-    require("root query contains actual NUL bytes", binary.len() == 17 && binary.at(0) == Some(0.truncate[u8]()) &&
-        hex_encode_bytes(binary) == "00000100000100000000000000001c0001")
+        "beef0100000100000000000003777777076578616d706c6503636f6d0000010001",
+    )
+    let caa_wire = try dns_encode_query(0xcafe, "caa.example", .Caa)
+    require("CAA query QTYPE hex", caa_wire ==
+        "cafe0100000100000000000003636161076578616d706c650001010001",
+    )
+    let caa_query = try dns_encode_query_bytes(0xcafe, "caa.example", .Caa)
+    require("CAA query QTYPE bytes", caa_query.len() == 29 &&
+        caa_query.at(caa_query.len() - 4) == Some(1.truncate[u8]()) &&
+        caa_query.at(caa_query.len() - 3) == Some(1.truncate[u8]()),
+    )
+    let binary = try dns_encode_query_bytes(0, ".", .Aaaa)
+    require("root query contains actual NUL bytes",
+        binary.len() == 17 && binary.at(0) == Some(0.truncate[u8]()) &&
+        hex_encode_bytes(binary) == "00000100000100000000000000001c0001",
+    )
     let response = "beef8180000100020000000003777777076578616d706c6503636f6d0000010001" +
-        "c00c000100010000003c0004c0000201c00c00010001000000780004cb007102"
+    "c00c000100010000003c0004c0000201c00c00010001000000780004cb007102"
     let bytes = hex_decode(response) catch { return Err(NetErr.BadDns) }
     let dns = try dns_decode_response_bytes(bytes)
     require("response header", dns.id == 0xbeef && dns.rcode == 0 && dns.flags == 0x8180 &&
-        dns.question_count == 1 && dns.answer_count == 2 && dns.ipv4_count == 2)
+        dns.question_count == 1 && dns.answer_count == 2 && dns.ipv4_count == 2,
+    )
     let Some(question) = dns.question(0) else { return Err(NetErr.BadDns) }
-    require("response question", question.name == "www.example.com" && question.qtype == 1 && question.qclass == 1)
+    require(
+        "response question",
+        question.name == "www.example.com" && question.record_type() == Some(DnsRecordType.A) && question.qclass == 1,
+    )
     let Some(first) = dns.answer(0) else { return Err(NetErr.BadDns) }
     let Some(second) = dns.answer(1) else { return Err(NetErr.BadDns) }
     require("compressed A records", first.name == question.name && first.address == "192.0.2.1" &&
-        first.ttl == 60 && second.address == "203.0.113.2" && second.ttl == 120)
+        first.ttl == 60 && second.address == "203.0.113.2" && second.ttl == 120,
+    )
     require("response accessor bounds", match dns.answer(2) { None => true, Some(_) => false })
     require("compression pointer loop", bad_dns("000081800001000000000000c00c00010001"))
     require("compression pointer after a label loops back", bad_dns(
-        "0000818000010000000000000161c00c00010001"))
+        "0000818000010000000000000161c00c00010001"),
+    )
     require("compression pointer forward", bad_dns("000081800001000000000000c00e00010001"))
     require("unsupported label type", bad_dns("000081800001000000000000400000010001"))
     require("truncated RDATA", bad_dns(byte_slice(response, 0, byte_len(response) - 2)))
@@ -47,17 +87,20 @@ fn dns_checks() -> Result[void, NetErr] {
     require("malformed hex", bad_dns("aaZ0") && bad_dns("abc"))
     let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let longest = label + "." + label + "." + label + "." + byte_slice(label, 0, 61)
-    let limit = try dns_encode_query_bytes(65535, longest + ".", 255)
+    let limit = try dns_encode_query_bytes(65535, longest + ".", .Any)
     require("255-byte wire name", limit.len() == 271)
-    require("label length bound", match dns_encode_query(1, label + "a", 1) {
+    require("label length bound", match dns_encode_query(1, label + "a", .A) {
         Err(error) => error == NetErr.BadDns, Ok(_) => false,
-    })
-    require("domain length bound", match dns_encode_query(1, longest + "a", 1) {
+    },
+    )
+    require("domain length bound", match dns_encode_query(1, longest + "a", .A) {
         Err(error) => error == NetErr.BadDns, Ok(_) => false,
-    })
-    require("empty interior label", match dns_encode_query(1, "a..b", 1) {
+    },
+    )
+    require("empty interior label", match dns_encode_query(1, "a..b", .A) {
         Err(error) => error == NetErr.BadDns, Ok(_) => false,
-    })
+    },
+    )
     let mut records = "00000100010000000000047f000001"
     let mut doubled = 0
     while doubled < 10 {
@@ -66,7 +109,10 @@ fn dns_checks() -> Result[void, NetErr] {
     }
     let many = try dns_decode_response("000081800000040000000000" + records)
     let Some(last) = many.answer(1023) else { return Err(NetErr.BadDns) }
-    require("large answer sets fit the bootstrap arena", many.ipv4_count == 1024 && last.address == "127.0.0.1")
+    require(
+        "large answer sets fit the bootstrap arena",
+        many.ipv4_count == 1024 && last.address == "127.0.0.1",
+    )
     return Ok(void)
 }
 
@@ -88,10 +134,14 @@ fn frame_checks() -> Result[void, NetErr] {
     try tcp_send_frame(client, large, byte_len(large))
     let empty = try tcp_recv_frame(server, 0)
     let received = try tcp_recv_frame(server, byte_len(large))
-    require("frame boundaries, empty frame and multi-read Unicode text", empty == "" && received == large)
+    require(
+        "frame boundaries, empty frame and multi-read Unicode text",
+        empty == "" && received == large,
+    )
     require("sender cap", match tcp_send_frame(server, "123", 2) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
-    })
+    },
+    )
 
     let _prefix = try client.send("abc")
     let _suffix = try client.send("def\r\nsecond\n")
@@ -103,33 +153,39 @@ fn frame_checks() -> Result[void, NetErr] {
     require("blank line", blank == "")
     require("embedded delimiter rejected", match tcp_send_line(server, "a\nb", 4) {
         Err(error) => error == NetErr.BadFrame, Ok(_) => false,
-    })
+    },
+    )
     try tcp_send_line(server, "four", 4)
     require("line receive cap", match tcp_recv_line(client, 3) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
-    })
+    },
+    )
 
     // This hostile length word arrives without a payload. Bound checking
     // must fail immediately, before any body allocation or read.
     let _forged = try client.send("AAAA")
     require("receiver frame cap", match tcp_recv_frame(server, 16) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
-    })
+    },
+    )
     let mut short_client = try tcp_connect_loopback(listener.port)
     let mut short_server = try listener.accept()
     let _partial = try short_client.send("X")
     short_client.close()
     require("EOF mid-prefix is an error", match tcp_recv_frame(short_server, 4) {
         Err(error) => error == NetErr.IoFailed, Ok(_) => false,
-    })
+    },
+    )
     require("clean EOF", (try short_server.recv_bounded(4)) == "")
     short_server.close()
     require("closed receive", match short_server.recv_bounded(4) {
         Err(NetErr.IoFailed) => true, _ => false,
-    })
+    },
+    )
     require("invalid stream reports an I/O error", match tcp_send_frame(short_server, "retry", 5) {
         Err(error) => error == NetErr.IoFailed, Ok(_) => false,
-    })
+    },
+    )
     return Ok(void)
 }
 
@@ -150,7 +206,8 @@ fn pool_checks() -> Result[void, NetErr] {
     let _sent = try client.send("z")
     require("negative limit", match reused.recv_bounded(-1) {
         Err(NetErr.IoFailed) => true, _ => false,
-    })
+    },
+    )
     require("bounded receive", (try reused.recv_bounded(1)) == "z")
     try tcp_send_frame(client, "ok", 8)
     let payload = try tcp_recv_frame(reused, 8)
@@ -159,10 +216,13 @@ fn pool_checks() -> Result[void, NetErr] {
     let _bad_header = try client.send("AAAA")
     require("framing error poisons connection", match tcp_recv_frame(reused, 8) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
-    })
+    },
+    )
     pool.release_poisoned(reused)
-    require("poisoned connection removed from pool", pool.idle_count() == 0 && pool.evicted_count() == 1 &&
-        (match pool.acquire() { None => true, Some(_) => false }))
+    require("poisoned connection removed from pool",
+        pool.idle_count() == 0 && pool.evicted_count() == 1 &&
+        (match pool.acquire() { None => true, Some(_) => false }),
+    )
     require("poisoned connection is closed", (try client.recv_bounded(1)) == "")
 
     let mut second_client = try tcp_connect_loopback(listener.port)
@@ -173,11 +233,16 @@ fn pool_checks() -> Result[void, NetErr] {
     defer third_client.close()
     let third = try listener.accept()
     pool.release(third)
-    require("idle capacity and eviction metric", pool.idle_count() == 1 && pool.evicted_count() == 2)
+    require(
+        "idle capacity and eviction metric",
+        pool.idle_count() == 1 && pool.evicted_count() == 2,
+    )
     require("overflow connection is closed", (try third_client.recv_bounded(1)) == "")
     pool.close()
-    require("pool close drains idle connections", pool.idle_count() == 0 && pool.evicted_count() == 2 &&
-        (try second_client.recv_bounded(1)) == "")
+    require("pool close drains idle connections",
+        pool.idle_count() == 0 && pool.evicted_count() == 2 &&
+        (try second_client.recv_bounded(1)) == "",
+    )
 
     let zero = ConnPool.create(0)
     defer zero.close()
@@ -185,7 +250,8 @@ fn pool_checks() -> Result[void, NetErr] {
     defer last_client.close()
     zero.release(try listener.accept())
     require("zero idle capacity", zero.idle_count() == 0 && zero.evicted_count() == 1 &&
-        (try last_client.recv_bounded(1)) == "")
+        (try last_client.recv_bounded(1)) == "",
+    )
     return Ok(void)
 }
 

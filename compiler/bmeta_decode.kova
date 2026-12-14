@@ -361,8 +361,11 @@ fn bmeta_read_struct(st: CompilerState, meta: CompilerState, out: i64, node: i64
                 }
                 buf_push_str(out, ", ")
             } else {
+                // Only the public name path above can emit a pub field.
+                let private_name = bmeta_string(meta, bmeta_field(meta, field, "private_name"))
                 let mut placeholder = "__bmeta_private_" + i64_text(i)
                 while bmeta_public_field(meta, node, placeholder) != 0 { placeholder = placeholder + "_" }
+                if bmeta_identifier(private_name, false) { placeholder = private_name }
                 buf_push_str(out, placeholder + ": " + ty + ", ")
             }
         }
@@ -508,7 +511,8 @@ fn bmeta_read_method(meta: CompilerState, out: i64, node: i64, qualified_package
     let owner = bmeta_source_type(str_slice(qualified, 0, separator))
     let method = str_slice(qualified, separator + 1, str_len(qualified))
     if str_eq(owner, "") || !bmeta_identifier(method, false) { return }
-    let trait_name = if qualified_package { bmeta_string(meta, bmeta_field(meta, node, "trait")) } else { "" }
+    let trait_id = bmeta_string(meta, bmeta_field(meta, node, "trait"))
+    let trait_name = if qualified_package || trait_id == "std.prelude.Drop" { trait_id } else { "" }
     let head = if trait_name == "" { owner } else { trait_name + " for " + owner }
     buf_push_str(out, "impl " + head + " { ")
     bmeta_read_signature(meta, out, node, method, true, false)
@@ -847,6 +851,23 @@ fn bmeta_key_json(meta: CompilerState, node: i64) -> String {
     return "[" + bmeta_join(values, ",") + "]"
 }
 
+fn bmeta_read_drop_template(meta: CompilerState, out: i64, node: i64) -> bool {
+    let template = bmeta_field(meta, node, "drop_template")
+    if template == 0 { return true }
+    let receiver = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, template, "receiver")))
+    let body = bmeta_decoded(meta, bmeta_field(meta, template, "body"))
+    if bmeta_string(meta, bmeta_field(meta, node, "trait")) != "std.prelude.Drop" ||
+        receiver == "" || !bmeta_valid_comptime_body(body) ||
+        ivec_len(bmeta_array(bmeta_field(meta, template, "type_params"))) == 0 { return false }
+    buf_push_str(out, "impl")
+    bmeta_read_type_parameters(meta, out, template)
+    buf_push_str(out, " std.prelude.Drop for " + receiver + " {\n")
+    bmeta_write_annotations(out, bmeta_read_effects(meta, template))
+    if bmeta_flag(meta, bmeta_field(meta, template, "io")) { buf_push_str(out, "@io ") }
+    buf_push_str(out, "fn drop(move self) -> void " + body + "\n}\n")
+    return true
+}
+
 fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: String, file: String) {
     let mut trait_name = bmeta_string(meta, bmeta_field(meta, node, "trait"))
     let mut receiver = bmeta_decoded(meta, bmeta_field(meta, node, "type"))
@@ -1022,6 +1043,13 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
                 report_error(st, "E0733", file, 1, 1, "metadata contains removed dynamic context keys; rebuild this package")
                 return ""
             } else if category == 8 {
+                if bmeta_string(meta, bmeta_field(meta, node, "trait")) == "std.prelude.Drop" {
+                    let mask = bmeta_number(meta, bmeta_field(meta, node, "drop_body_effects"))
+                    let symbol = bmeta_string(meta, bmeta_field(meta, node, "symbol"))
+                    if mask >= 0 && (mask & ~BODY_EFFECT_ALL) == 0 && symbol != "" {
+                        sym_index_insert(st.bmeta_drop_effects, symbol, mask)
+                    }
+                }
                 bmeta_read_method(meta, out, node, qualified)
             } else if category == 9 {
                 bmeta_read_const(meta, out, node)
@@ -1030,13 +1058,17 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
                     report_error(st, "E0891", file, 1, 1, "invalid siv_trait_coherence_v1 implementation")
                     return ""
                 }
+                if !bmeta_read_drop_template(meta, out, node) {
+                    report_error(st, "E0891", file, 1, 1, "invalid generic Drop implementation")
+                    return ""
+                }
                 bmeta_read_impl(st, meta, node, owner, file)
             }
             i += 1
         }
         category += 1
     }
-    if qualified {
+    if qualified || bmeta_field(meta, summary, "drop_helpers") != 0 {
         let layout = bmeta_array(bmeta_field(meta, summary, "private_layout"))
         let mut i = 0
         while i < ivec_len(layout) {
@@ -1044,15 +1076,20 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             let kind = bmeta_string(meta, bmeta_field(meta, node, "kind"))
             let visibility = bmeta_field(meta, node, "public")
             if (kind != "struct" && kind != "enum") || visibility == 0 || bmeta_flag(meta, visibility) ||
-                !bmeta_qualified_record(meta, node, owner, 1) || !bmeta_validate_layout(meta, node) {
-                report_error(st, "E0891", file, 1, 1, "invalid private layout in qualified metadata")
+                (qualified && !bmeta_qualified_record(meta, node, owner, 1)) || !bmeta_validate_layout(meta, node) {
+                report_error(st, "E0891", file, 1, 1, "invalid private layout in metadata")
                 return ""
+            }
+            if !qualified {
+                let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
+                sym_index_insert(st.bmeta_private_layouts, package_symbol(owner, name), 0)
             }
             if kind == "enum" { bmeta_read_enum(meta, out, node) }
             else { bmeta_read_struct(st, meta, out, node, owner) }
             i += 1
         }
     }
+    bmeta_read_private_list(st, meta, out, summary, "drop_helpers", "fn", file)
     bmeta_read_private_list(st, meta, out, summary, "private_comptime_fns", "fn", file)
     bmeta_read_private_list(st, meta, out, summary, "private_consts", "const", file)
     if version == 3 || bmeta_field(meta, summary, "semantic_facts") != 0 {

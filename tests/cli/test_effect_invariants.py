@@ -202,7 +202,7 @@ import provider.{{emit}}
 def test_recursive_destructor(kova, body, error):
     check(kova, f"""@unique
 struct Item {{ n: i64 }}
-impl Item {{ fn destroy(move self) {{ {body} }} }}
+impl Drop for Item {{ fn drop(move self) -> void {{ {body} }} }}
 struct Outer {{ item: Item }}
 pub fn release(move value: Outer) {{ builtin.drop_in_place[Outer](move value) }}
 """, error)
@@ -259,7 +259,7 @@ fn field[T](n: T, h: Holder[T]) -> i64 {{ return h.action(n) }}
 def test_armed_destructor_paths(kova, body, error):
     check(kova, f"""@unique
 struct Item {{ n: i64 }}
-impl Item {{ fn destroy(move self) {{ println("drop") }} }}
+impl Drop for Item {{ fn drop(move self) -> void {{ println("drop") }} }}
 pub fn pass(move value: Item, flag: bool) -> Item {{ {body} }}
 """, error)
 
@@ -271,7 +271,7 @@ pub fn pass(move value: Item, flag: bool) -> Item {{ {body} }}
 def test_suspending_destructor_transfer(kova, result, error):
     check(kova, f"""@unique
 struct Item {{ n: i64 }}
-impl Item {{ fn destroy(move self) {{ let n = select {{ tick_ns(0) => 0 }} }} }}
+impl Drop for Item {{ fn drop(move self) -> void {{ let n = select {{ tick_ns(0) => 0 }} }} }}
 @no_suspend
 fn make() -> Item {{
     let value = Item {{ n: 1 }}

@@ -136,7 +136,7 @@ fn lil_atom_end(text: String, start: i64) -> Result[i64, String] {
 
 fn lil_scan_line(mut nodes: Vec[LilKirNode], text: String, line: i64) -> Result[void, String] {
     let stack = Vec[i64].new()
-    defer stack.destroy()
+    defer stack.drop()
     let mut i = 0
     while i < str_len(text) && lil_space(str_at(text, i)) { i += 1 }
     if i == str_len(text) { return Ok(void) }
@@ -383,7 +383,7 @@ fn lil_type(m: LilLowerer, raw: String) -> Result[String, String] {
     }
     if str_starts_with(ty, "res:") {
         let parts = try lil_result_parts(ty)
-        defer parts.destroy()
+        defer parts.drop()
         let ok = try lil_type(m, lil_option_payload(parts.index_get(0)))
         let err = try lil_type(m, lil_option_payload(parts.index_get(1)))
         return Ok("{ i1, " + ok + ", " + err + " }")
@@ -453,7 +453,7 @@ fn lil_field_alignment(m: LilLowerer, ty: String, name: String) -> i64 {
 
 fn lil_scalar_alignment(m: LilLowerer, kind: String, bits: i64, fallback: i64) -> Result[i64, String] {
     let entries = split_vec(m.options.target.data_layout, "-")
-    defer entries.destroy()
+    defer entries.drop()
     let prefix = kind + i64_text(bits) + ":"
     for entry in entries {
         if str_starts_with(entry, prefix) {
@@ -499,7 +499,7 @@ fn lil_layout(m: LilLowerer, raw: String, depth: i64) -> Result[LilLayout, Strin
         layout = lil_aggregate_layout(LilLayout { size: 1, align: 1 }, payload)
     } else if str_starts_with(ty, "res:") {
         let parts = try lil_result_parts(ty)
-        defer parts.destroy()
+        defer parts.drop()
         let ok = try lil_layout(m, lil_option_payload(parts.index_get(0)), depth + 1)
         let err = try lil_layout(m, lil_option_payload(parts.index_get(1)), depth + 1)
         layout = lil_aggregate_layout(lil_aggregate_layout(LilLayout { size: 1, align: 1 }, ok), err)
@@ -620,8 +620,8 @@ fn lil_define_type(m: LilLowerer, ty: String, info: LilType) -> Result[void, Str
     } else {
         let fields = Vec[LilField].new()
         let physical = Vec[String].new()
-        defer fields.destroy()
-        defer physical.destroy()
+        defer fields.drop()
+        defer physical.drop()
         let custom = try lil_struct_fields(m, ty, physical, fields)
         let open = if info.packed || custom { "<{ " } else { "{ " }
         let close = if info.packed || custom { " }>" } else { " }" }
@@ -640,8 +640,8 @@ fn lil_define_type(m: LilLowerer, ty: String, info: LilType) -> Result[void, Str
 fn lil_field(b: LilBody, ty: String, name: String, index: i64) -> Result[LilField, String] {
     let fields = Vec[LilField].new()
     let physical = Vec[String].new()
-    defer fields.destroy()
-    defer physical.destroy()
+    defer fields.drop()
+    defer physical.drop()
     let _custom = try lil_struct_fields(b.module, ty, physical, fields)
     if index >= 0 && index < fields.len() {
         let field = fields.index_get(index)
@@ -674,7 +674,7 @@ fn lil_error_variant_index(ty: String, variant: String) -> Result[i64, String] {
 
 fn lil_error_index(ty: String, member: String) -> Result[i64, String] {
     let types = lil_error_types(ty)
-    defer types.destroy()
+    defer types.drop()
     for i in 0..types.len() {
         if lil_error_enum(types.index_get(i)) == member { return Ok(i) }
     }
@@ -684,36 +684,8 @@ fn lil_error_index(ty: String, member: String) -> Result[i64, String] {
 fn lil_error_size(m: LilLowerer, ty: String, depth: i64) -> Result[i64, String] {
     if depth > 96 { return Err("invalid recursive error union layout") }
     let types = lil_error_types(ty)
-    defer types.destroy()
+    defer types.drop()
     let mut size = 40
     for member in types { size = lil_max(size, (try lil_layout(m, lil_error_enum(member), depth + 1)).size) }
     return Ok(size)
-}
-
-fn lil_template_types(nodes: Vec[LilKirNode]) -> Result[void, String] {
-    let mut sql = false
-    let mut cmd = false
-    let mut param_decl = false
-    let mut sql_decl = false
-    let mut cmd_decl = false
-    let mut i = 0
-    while i + 2 < nodes.len() {
-        let current = nodes.index_get(i)
-        if current.form {
-            let key = nodes.index_get(i + 1).text
-            let name = nodes.index_get(i + 2).text
-            sql = sql || key == "SQL_QUERY" || key == "sql_query" || name == "struct:SqlQuery" || name == "enum:SqlParam"
-            cmd = cmd || key == "CMD_SPEC" || key == "cmd_spec" || name == "struct:CmdSpec"
-            param_decl = param_decl || (key == "ENUM" && name == "SqlParam")
-            sql_decl = sql_decl || (key == "STRUCT" && name == "SqlQuery")
-            cmd_decl = cmd_decl || (key == "STRUCT" && name == "CmdSpec")
-        }
-        i += 1
-    }
-    if sql && !param_decl {
-        try lil_scan_line(nodes, "ENUM SqlParam Signed((i64)) Unsigned((u64)) Real((f64)) Bool((bool)) Text((str)) Character((char))", 0)
-    }
-    if sql && !sql_decl { try lil_scan_line(nodes, "STRUCT SqlQuery sql:str params:slice:enum:SqlParam", 0) }
-    if cmd && !cmd_decl { try lil_scan_line(nodes, "STRUCT CmdSpec program:str argv:slice:str", 0) }
-    return Ok(void)
 }
