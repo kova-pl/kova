@@ -4,7 +4,7 @@ import std.io.{Reactor}
 import std.sync.{Channel, Completion}
 import std.sync.byte_channel.{ByteBoundedChannel, ByteReservation}
 import std.sync.permit_pool.{PermitLease, PermitPool}
-import std.time.{Deadline}
+import std.time.{Duration, Deadline}
 import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, cancel_current, is_canceled, monotonic_now_ns, scope, with_cancel_shield}
 
 extern "C" fn keel_task_current_exec() -> *mut void
@@ -26,10 +26,10 @@ fn test_scope_drain() {
         let deadline = monotonic_now_ns() + 300000000
         let outcome = scope[i64](manager, Deadline.at_ns(deadline), |children| {
             assert(children.spawn(move || {
-                with_cancel_shield[void](3000, || {
+                with_cancel_shield[void](Duration.from_ms(3000), || {
                     ready.complete()
                     let wait_ns = deadline - monotonic_now_ns() + 20000000
-                    if wait_ns > 0 { assert(reactor.sleep_ns(wait_ns).is_ok()) }
+                    if wait_ns > 0 { assert(reactor.sleep(Duration.from_ns(wait_ns)).is_ok()) }
                     assert(monotonic_now_ns() >= deadline)
                     assert(unsafe { keel_exec_freeze_pin_depth(parent) } > initial_pin)
                     access.complete()
@@ -59,7 +59,7 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     if entry % 3 == 1 && entry_error().is_err() { return }
     let reactor = Reactor.create()
     defer reactor.destroy()
-    assert(reactor.sleep_ns(arg).is_ok())
+    assert(reactor.sleep(Duration.from_ns(arg)).is_ok())
 }
 
 @test("limiter slots become reusable before any join")
@@ -74,13 +74,13 @@ fn test_limit_reuse() {
         assert(monotonic_now_ns() < deadline)
         match manager.spawn_entry(submitted + 1, 4000000) {
             Ok(_) => { submitted += 1 },
-            Err(SpawnErr.Overloaded) => assert(reactor.sleep_ns(500000).is_ok()),
+            Err(SpawnErr.Overloaded) => assert(reactor.sleep(Duration.from_ns(500000)).is_ok()),
             Err(_) => assert(false),
         }
     }
     while manager.active_count() != 0 {
         assert(monotonic_now_ns() < deadline)
-        assert(reactor.sleep_ns(500000).is_ok())
+        assert(reactor.sleep(Duration.from_ns(500000)).is_ok())
     }
     assert_eq(manager.admitted_count(), 30)
     assert(manager.join_all(deadline))
