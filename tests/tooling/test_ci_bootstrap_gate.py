@@ -1,6 +1,5 @@
 """Check the full-bootstrap gate against the active CI workflows."""
 
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
