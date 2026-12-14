@@ -97,7 +97,7 @@ fn stage1_verify_lowering(opts: CliOptions, testing: bool) -> bool {
 }
 
 fn stage1_verify_emitted_kir(st: CompilerState, kir: String, input: String, verify_lowering: bool) -> bool {
-    defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
+    defer stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "stage1_verify_emitted_kir")
     if verify_lowering {
         return kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLOSURES) &&
             kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLEANUP)
@@ -114,12 +114,12 @@ struct CheckVerification {
 
 fn stage1_verify_check_lines(st: CompilerState, live: Vec[String], input: String,
                              verify_lowering: bool, frontend: Option[Vec[HirFrontendBody]]) -> bool {
-    defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
+    defer stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "stage1_verify_emitted_kir")
     if verify_lowering {
-        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory, frontend), KIR_VERIFY_CLOSURES) &&
-            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory, frontend), KIR_VERIFY_CLEANUP)
+        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st_flag(st, ST_TRACE_MEMORY), frontend), KIR_VERIFY_CLOSURES) &&
+            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st_flag(st, ST_TRACE_MEMORY), frontend), KIR_VERIFY_CLEANUP)
     }
-    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory, frontend), KIR_VERIFY_FINAL)
+    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st_flag(st, ST_TRACE_MEMORY), frontend), KIR_VERIFY_FINAL)
 }
 
 fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
@@ -134,16 +134,16 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     if status == "" || !retain { return status }
     let live = Vec[String].new()
     kir_reachable_lines(header, body, live)
-    stage_mem_mark(st.trace_memory, "kir_reachable_lines")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "kir_reachable_lines")
     if let Some(plans) = opts.check_verification {
         plans.push(CheckVerification {
             lines: live, pir_facts: stage1_pir_check_context(st),
-            verify_lowering: verify_lowering, trace_memory: st.trace_memory,
+            verify_lowering: verify_lowering, trace_memory: st_flag(st, ST_TRACE_MEMORY),
         })
         return status
     }
     defer live.drop()
-    if !stage1_verify_check_lines(st, live, input, verify_lowering, st.hir_frontend_bodies) { return "" }
+    if !stage1_verify_check_lines(st, live, input, verify_lowering, st_hir_frontend_bodies(st)) { return "" }
     if let Some(codegen) = opts.pir_codegen {
         if !codegen(st, live) { return "" }
     } else if opts.analysis_path != "" {
@@ -216,10 +216,11 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
             frontend_arena.destroy()
             let mut ok = compiled
             let mut verifier = st_new(false)
-            verifier.check_diagnostics = Some(diagnosed)
-            write_state_cell(verifier.json_diagnostics, flag(opts.json_diagnostics))
+            defer st_free(verifier)
+            st_set_check_diagnostics(verifier, Some(diagnosed))
+            st_set_slot(verifier, ST_JSON_DIAGNOSTICS, flag(opts.json_diagnostics))
             if let Some(plan) = plans.get(0) {
-                verifier.trace_memory = plan.trace_memory
+                st_set_flag(verifier, ST_TRACE_MEMORY, plan.trace_memory)
                 stage_mem_mark(plan.trace_memory, "frontend_released")
                 let verified = stage1_verify_check_plan(verifier, plan, input)
                 ok = ok && verified
@@ -257,55 +258,56 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
                  todos: Option[Vec[TestTodoCase]]) -> String {
     let mut st: CompilerState = st_new_with_todos(testing, todos)
-    st.agent_test = testing && unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) } != "" &&
-        unsafe { keel_env_get("KEEL_TEST_JSON") } != "1"
+    defer st_free(st)
+    st_set_flag(st, ST_AGENT_TEST, testing && unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) } != "" &&
+        unsafe { keel_env_get("KEEL_TEST_JSON") } != "1")
     if opts.check_without_kir || opts.emit_sema_json {
-        st.hir_frontend_bodies = Some(Vec[HirFrontendBody].new())
+        st_set_hir_frontend_bodies(st, Some(Vec[HirFrontendBody].new()))
     }
     if opts.check_without_kir && opts.analysis_path == "" {
         // The check verifier needs source anchors, while CGU body hashes are
         // consumed by the frontend cache and code generator.
-        if opts.pir_codegen.is_none() { st.emit_cgu_sources = false }
-        st.omit_frontend_body_kir = opts.pir_codegen.is_none() && opts.header_path == "" && !opts.emit_sema_json
+        if opts.pir_codegen.is_none() { st_set_flag(st, ST_EMIT_CGU_SOURCES, false) }
+        st_set_flag(st, ST_OMIT_FRONTEND_BODY_KIR, opts.pir_codegen.is_none() && opts.header_path == "" && !opts.emit_sema_json)
     }
     if opts.pir_codegen.is_some() {
-        st.kpir_read_capture = Some(KpirReadCapture {
+        st_set_kpir_read_capture(st, Some(KpirReadCapture {
             rows: Vec[KpirDeclarationRead].new(), seen: HashSet[String].create(), digests: HashMap[String, PirDigest].create(),
-        })
+        }))
     }
-    st.collect_bmeta_cleanup = opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
-        st.emit_cgu_sources || opts.wasm_chunks == "layered" || opts.wasm_trace
-    st.trace_memory = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
-    stage_mem_mark(st.trace_memory, "frontend_start")
-    st.std_sdk = host_std_sdk_open(opts.std_sdk)
-    if st.std_sdk.is_some() { st.std_sdk_entries = Some(Vec[HpbStdSdkEntry].new()) }
-    defer { if let Some(entries) = st.std_sdk_entries { entries.drop() } }
-    st.reject_todo = opts.reject_todo
-    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf(false)) }
-    st.check_diagnostics = opts.check_diagnostics
-    st.frontend = opts.frontend
-    let retain_locations = read_state_cell(st.emit_kir_locs) != 0
+    st_set_flag(st, ST_COLLECT_BMETA_CLEANUP, opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
+        st_flag(st, ST_EMIT_CGU_SOURCES) || opts.wasm_chunks == "layered" || opts.wasm_trace)
+    st_set_flag(st, ST_TRACE_MEMORY, (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "frontend_start")
+    st_set_std_sdk(st, host_std_sdk_open(opts.std_sdk))
+    if st_std_sdk(st).is_some() { st_set_std_sdk_entries(st, Some(Vec[HpbStdSdkEntry].new())) }
+    defer { if let Some(entries) = st_std_sdk_entries(st) { entries.drop() } }
+    st_set_flag(st, ST_REJECT_TODO, opts.reject_todo)
+    if opts.warn_serial_suspend { st_set_serial_perf(st, Some(serial_perf(false))) }
+    st_set_check_diagnostics(st, opts.check_diagnostics)
+    st_set_frontend(st, opts.frontend)
+    let retain_locations = st_slot(st, ST_EMIT_KIR_LOCS) != 0
     let patching = cache_open != 0 && unsafe { host_frontend_mode(opts.frontend) } == 2
-    write_state_cell(st.frontend_caching, cache_open)
+    st_set_slot(st, ST_FRONTEND_CACHING, cache_open)
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
     if !str_eq(opts.analysis_path, "") {
-        write_state_cell(st.analysis_site_index, sym_index_new())
+        st_set_slot(st, ST_ANALYSIS_SITE_INDEX, sym_index_new())
     }
     if opts.emit_sema_json {
-        write_state_cell(st.structured_output, 1)
-        write_state_cell(st.json_diagnostics, 1)
+        st_set_slot(st, ST_STRUCTURED_OUTPUT, 1)
+        st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
     }
-    if opts.json_diagnostics || patching { write_state_cell(st.json_diagnostics, 1) }
-    if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
+    if opts.json_diagnostics || patching { st_set_slot(st, ST_JSON_DIAGNOSTICS, 1) }
+    if opts.dump_ast { st_set_slot(st, ST_SYNTAX_DUMP, 1) }
     let mut kir: String = ""
     let loaded = load_program(st, in_path, starts, project)
-    stage_mem_mark(st.trace_memory, "load_program")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "load_program")
     if loaded {
         if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
         if opts.syntax_only || opts.dump_ast {
             parse_program_syntax(st, starts, opts.dump_ast)
-            stage_mem_mark(st.trace_memory, "parse_program_syntax")
+            stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "parse_program_syntax")
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }
@@ -341,8 +343,8 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     if patching && error_count(st) != 0 {
         let mut diagnostic = 0
-        while diagnostic < svec_len(st.diagnostic_strings) {
-            if str_eq(svec_get(st.diagnostic_strings, diagnostic + 1), "E9901") {
+        while diagnostic < svec_len(st_slot(st, ST_DIAGNOSTIC_STRINGS)) {
+            if str_eq(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), diagnostic + 1), "E9901") {
                 stage1_write_diagnostics(opts, diagnostic_json(st, in_path))
                 return ""
             }
@@ -389,14 +391,14 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
             kir = unsafe { host_frontend_kir(opts.frontend) }
-        } else if cache_open != 0 || (st.emit_cgu_sources && opts.pir_codegen.is_none()) {
+        } else if cache_open != 0 || (st_flag(st, ST_EMIT_CGU_SOURCES) && opts.pir_codegen.is_none()) {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
             let started: i64 = unsafe { keel_monotonic_now_ns() }
             let contracts = buf_new()
             defer { unsafe { keel_buf_free(contracts) } }
             let manifest_ok = bmeta_cache_manifest(st, contracts, cache_open != 0, None)
-            if st.emit_cgu_sources { kir = kir + buf_as_str(contracts) }
+            if st_flag(st, ST_EMIT_CGU_SOURCES) { kir = kir + buf_as_str(contracts) }
             if debug != 0 {
                 unsafe { keel_eprintln("[frontend-cache] manifest " + i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) + " us") }
             }
@@ -407,8 +409,8 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 // blanket pattern impls (entry[5] != 0) can match unseen receivers.
                 let mut has_blanket_impls = false
                 let mut ti: i64 = 0
-                while ti < ivec_len(st.trait_implementations) {
-                    let impl_entry = ivec_get(st.trait_implementations, ti)
+                while ti < ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS)) {
+                    let impl_entry = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), ti)
                     if ivec_get(impl_entry, 5) != 0 {
                         has_blanket_impls = true
                         break
@@ -416,8 +418,8 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                     ti += 1
                 }
                 let patchable = !has_blanket_impls &&
-                    ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0 &&
-                    ivec_get(st.qualified_packages, 1) == 0
+                    ivec_len(st_slot(st, ST_IMPORTED_IMPLS)) == 0 && st_lazy_imports(st).len() == 0 &&
+                    ivec_get(st_slot(st, ST_QUALIFIED_PACKAGES), 1) == 0
                 let shadowed_builtins = frontend_shadowed_builtins(st)
                 let _stored: i64 = unsafe { host_frontend_store(opts.frontend, kir, flag(patchable), shadowed_builtins) }
             }
@@ -720,14 +722,14 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
 
 fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String, opts: CliOptions, command: String,
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
-    return lkp_with_frontend_body_source[i64]("", Some(forms), st.hir_frontend_bodies,
+    return lkp_with_frontend_body_source[i64]("", Some(forms), st_hir_frontend_bodies(st),
         |source: LkpBodySource| -> Result[i64, String] {
             let pir = try stage1_verify_pir_source(st, source, input, None)
             defer pir.destroy()
             let declarations = source.declarations()
             // PIR bypasses the serialized KIR manifest. Supply the same package
             // contracts before projecting type, extern and vtable dependencies.
-            if st.emit_cgu_sources {
+            if st_flag(st, ST_EMIT_CGU_SOURCES) {
                 let _manifest = bmeta_cache_manifest(st, 0, false, Some(declarations.cgu_contracts))
             }
             for i in 0..declarations.functions.len() {
@@ -747,7 +749,7 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             let invalidated = HashSet[String].create()
             defer invalidated.drop()
             if let Some(open) = cache {
-                if let Some(reads) = st.kpir_read_capture {
+                if let Some(reads) = st_kpir_read_capture(st) {
                     kpir_previous_readers(open, cache_path, reads.digests, invalidated)
                 }
             }
@@ -760,9 +762,9 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
                 tls = tls || str_starts_with(line, "ATTR fn $tls.")
                 try lil_scan_line(nodes, line, i + 1)
             }
-            stage_mem_mark(st.trace_memory, "pir_default_codegen")
+            stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "pir_default_codegen")
             let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: tls })
-            stage_mem_mark(st.trace_memory, "pir_default_codegen_finished")
+            stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "pir_default_codegen_finished")
             if status == 0 {
                 if let Some(open) = cache {
                     if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
@@ -888,7 +890,8 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         let verify_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
         let verified = with (mem: verify_arena) {
             let verification = st_new(false)
-            write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
+            defer st_free(verification)
+            st_set_slot(verification, ST_JSON_DIAGNOSTICS, flag(opts.json_diagnostics))
             // A patch can introduce suspension in a callee whose caller was reused.
             if !stage1_verify_emitted_kir(verification, kir, input, stage1_verify_lowering(opts, testing)) ||
                 (cache_mode != 0 && !kir_verify_suspend_borrows(verification, kir, input)) {
@@ -1217,7 +1220,8 @@ fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, 
     path: String, sink: Option[fn(String) -> i64]) -> String {
     let mut triple = target
     let st = st_new(false)
-    write_state_cell(st.json_diagnostics, 1)
+    defer st_free(st)
+    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
     if !str_eq(triple, "") && !wasm_target(triple) {
         if unsafe { keel_llvm_bridge_is_host_target(triple) } == 0 {
             report_error(st, "E0917", input, 1, 1, "unsupported target '" + triple + "'")
@@ -1226,15 +1230,15 @@ fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, 
         triple = ""
     }
     configure_annotation_target_triple(st, triple)
-    write_state_cell(st.analysis_site_index, sym_index_new())
+    st_set_slot(st, ST_ANALYSIS_SITE_INDEX, sym_index_new())
     let starts = ivec_new()
     let mut emitted = false
     if load_program(st, input, starts, project) && error_count(st) == 0 {
         // The loader snapshots sources in the same order as the host records
         // them. Restore empty overlays before hashing their original text.
         let mut i = 0
-        while i < ivec_len(st.snapshot_file_records) {
-            let details = ivec_get(ivec_get(st.snapshot_file_records, i), 0)
+        while i < ivec_len(st_slot(st, ST_SNAPSHOT_FILE_RECORDS)) {
+            let details = ivec_get(ivec_get(st_slot(st, ST_SNAPSHOT_FILE_RECORDS), i), 0)
             if str_eq(svec_get(details, 0), " ") && unsafe { host_analysis_empty_overlay(project, i) } != 0 {
                 svec_set(details, 0, "")
             }
@@ -1280,10 +1284,11 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
     }
 
     let st: CompilerState = st_new(false)
+    defer st_free(st)
     configure_annotation_target_triple(st, target)
-    write_state_cell(st.overlay_handle, overlay)
-    write_state_cell(st.structured_output, 1)
-    write_state_cell(st.json_diagnostics, 1)
+    st_set_slot(st, ST_OVERLAY_HANDLE, overlay)
+    st_set_slot(st, ST_STRUCTURED_OUTPUT, 1)
+    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
     let starts: i64 = ivec_new()
     let mut kir: String = ""
     if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
@@ -1292,9 +1297,9 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
     hir_modal_check_trap_decisions(st)
     if error_count(st) == 0 && !str_eq(kir, "") { return "" }
     let mut i: i64 = 0
-    while i < svec_len(st.diagnostic_strings) {
-        if str_eq(svec_get(st.diagnostic_strings, i + 3), "error") {
-            return svec_get(st.diagnostic_strings, i + 1) + ": " + svec_get(st.diagnostic_strings, i + 2)
+    while i < svec_len(st_slot(st, ST_DIAGNOSTIC_STRINGS)) {
+        if str_eq(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), i + 3), "error") {
+            return svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), i + 1) + ": " + svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), i + 2)
         }
         i += 4
     }

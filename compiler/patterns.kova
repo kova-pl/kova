@@ -93,10 +93,10 @@ fn pattern_literal(st: CompilerState, pos: i64, ty: i64, subject: String) -> Pat
         report_error_at(st, pos, "E0844", "integer pattern requires an integer subject")
         number_ty = 0
     }
-    let previous = read_state_cell(st.diagnostic_context)
-    write_state_cell(st.diagnostic_context, 4)
+    let previous = st_slot(st, ST_DIAGNOSTIC_CONTEXT)
+    st_set_slot(st, ST_DIAGNOSTIC_CONTEXT, 4)
     let value = integer_literal_text(st, cur_pos(st), number_ty, negative)
-    write_state_cell(st.diagnostic_context, previous)
+    st_set_slot(st, ST_DIAGNOSTIC_CONTEXT, previous)
     advance(st)
     let literal = "(scalar " + ty_to_kir(st, number_ty) + " " + value + ")"
     return literal_plan("(bin == " + subject + " " + literal + ")", value)
@@ -237,8 +237,8 @@ fn slice_expression(st: CompilerState, ty: i64, op: String, args: String) -> Str
             return "(" + op + args + ")"
         }
         let runtime = "keel_str_slice_cstr"
-        if !pattern_keys_have(st.pattern_runtime, runtime) {
-            let _runtime = svec_push(st.pattern_runtime, runtime)
+        if !pattern_keys_have(st_slot(st, ST_PATTERN_RUNTIME), runtime) {
+            let _runtime = svec_push(st_slot(st, ST_PATTERN_RUNTIME), runtime)
         }
         return "(call " + runtime + args + ")"
     }
@@ -415,7 +415,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: 
         let mut owner = ty
         let mut variant = ""
         if imported >= 0 {
-            let binding = st.package_imports.index_get(imported)
+            let binding = st_package_imports(st).index_get(imported)
             let dot = import_variant_dot(binding.item)
             owner = imported_enum_type(st, binding, dot)
             variant = str_slice(binding.item, dot + 1, str_len(binding.item))
@@ -561,8 +561,8 @@ fn parse_tuple_pattern(st: CompilerState, pos: i64, ty: i64, subject: String) ->
 fn imported_pattern_variant(st: CompilerState, pos: i64) -> i64 {
     let module = token_package(st, pos)
     if qualified_package(st, module) {
-        let binding = sym_index_find(st.package_import_index, package_import_key(module, token_text(st, pos)))
-        if binding >= 0 && import_variant_dot(st.package_imports.index_get(binding).item) >= 0 {
+        let binding = sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(module, token_text(st, pos)))
+        if binding >= 0 && import_variant_dot(st_package_imports(st).index_get(binding).item) >= 0 {
             return binding
         }
     }
@@ -721,24 +721,24 @@ fn pattern_width(key: String) -> i64 {
 }
 
 fn pattern_unreachable_value(st: CompilerState, ty: i64) -> String {
-    if !contains_number(st.pattern_unreachable_types, ty) {
-        let _type = ivec_push(st.pattern_unreachable_types, ty)
+    if !contains_number(st_slot(st, ST_PATTERN_UNREACHABLE_TYPES), ty) {
+        let _type = ivec_push(st_slot(st, ST_PATTERN_UNREACHABLE_TYPES), ty)
     }
     return "(call $pattern.unreachable." + i64_text(ty) + ")"
 }
 
 fn emit_pattern_runtime(st: CompilerState) {
     let mut j = 0
-    while j < ivec_len(st.pattern_unreachable_types) {
-        let ty = ivec_get(st.pattern_unreachable_types, j)
+    while j < ivec_len(st_slot(st, ST_PATTERN_UNREACHABLE_TYPES)) {
+        let ty = ivec_get(st_slot(st, ST_PATTERN_UNREACHABLE_TYPES), j)
         emit_line(st, "FN $pattern.unreachable." + i64_text(ty) + " " + ty_to_kir(st, ty))
         emit_line(st, "EXPR (call keel_trap (str \"invalid pattern payload\"))")
         emit_line(st, "ENDFN")
         j += 1
     }
     let mut i = 0
-    while i < svec_len(st.pattern_runtime) {
-        let name = svec_get(st.pattern_runtime, i)
+    while i < svec_len(st_slot(st, ST_PATTERN_RUNTIME)) {
+        let name = svec_get(st_slot(st, ST_PATTERN_RUNTIME), i)
         if lookup_fn(st, name) < 0 {
             let mut signature = " i64 str"
             if str_eq(name, "keel_str_byte_at") { signature = " i64 str i64" }
@@ -786,15 +786,14 @@ fn pattern_contains_tuple(node: i64) -> bool {
     return false
 }
 
-fn pattern_coverage_state(st: CompilerState) -> CompilerState {
+fn pattern_coverage_aggregates(st: CompilerState) -> i64 {
     // The coverage engine solves struct products field by field. Present tuple
     // layouts as positional products in a local view of the aggregate table.
-    let mut view = st
-    view.aggregates = ivec_new()
+    let view_aggs = ivec_new()
     let labels = svec_new()
     let _label = svec_push(labels, TUPLE_COVERAGE_LABEL)
     let mut i = 0
-    while i < ivec_len(st.aggregates) {
+    while i < ivec_len(st_slot(st, ST_AGGREGATES)) {
         let ty = first_aggregate_type() + i
         let mut entry = aggregate_entry(st, ty)
         if aggregate_kind(st, ty) == AGG_TUPLE {
@@ -805,18 +804,28 @@ fn pattern_coverage_state(st: CompilerState) -> CompilerState {
             let _types = ivec_push(entry, member_types(st, ty))
             let _name = ivec_push(entry, labels)
         }
-        let _entry = ivec_push(view.aggregates, entry)
+        let _entry = ivec_push(view_aggs, entry)
         i += 1
     }
-    return view
+    return view_aggs
 }
 
 fn solve_pattern(st: CompilerState, rows: i64, ty: i64, node: i64) -> i64 {
-    if pattern_contains_tuple(node) { return pattern_solution(pattern_coverage_state(st), rows, ty, node) }
+    if pattern_contains_tuple(node) {
+        let saved_aggs = st_slot(st, ST_AGGREGATES)
+        let view_aggs = pattern_coverage_aggregates(st)
+        st_set_slot(st, ST_AGGREGATES, view_aggs)
+        defer st_set_slot(st, ST_AGGREGATES, saved_aggs)
+        return pattern_solution(st, rows, ty, node)
+    }
     let mut i = 0
     while i < ivec_len(rows) {
         if pattern_contains_tuple(ivec_get(ivec_get(rows, i), 0)) {
-            return pattern_solution(pattern_coverage_state(st), rows, ty, node)
+            let saved_aggs = st_slot(st, ST_AGGREGATES)
+            let view_aggs = pattern_coverage_aggregates(st)
+            st_set_slot(st, ST_AGGREGATES, view_aggs)
+            defer st_set_slot(st, ST_AGGREGATES, saved_aggs)
+            return pattern_solution(st, rows, ty, node)
         }
         i += 1
     }
@@ -844,7 +853,7 @@ fn register_pattern_bindings(st: CompilerState, bindings: i64) -> bool {
     while i < ivec_len(bindings) {
         let binding = ivec_get(bindings, i)
         let name = reg_var(st, ivec_get(binding, 0), ivec_get(binding, 1), 0)
-        ivec_set(st.var_sensitive, var_count(st) - 1, ivec_get(binding, 4))
+        ivec_set(st_slot(st, ST_VAR_SENSITIVE), var_count(st) - 1, ivec_get(binding, 4))
         let _kir = svec_push(ivec_get(binding, 3), name)
         if ivec_get(binding, 2) == PATTERN_BIND_MOVE { moved = true }
         i += 1
@@ -857,7 +866,7 @@ fn activate_pattern_bindings(st: CompilerState, bindings: i64, base: i64, guard:
     while i < ivec_len(bindings) {
         let binding = ivec_get(bindings, i)
         let mode = ivec_get(binding, 2)
-        if mode == PATTERN_BIND_MUT && !guard { ivec_set(st.var_is_mut, base + i, 1) }
+        if mode == PATTERN_BIND_MUT && !guard { ivec_set(st_slot(st, ST_VAR_IS_MUT), base + i, 1) }
         let mut operation = 3
         if type_is_unique(st, ivec_get(binding, 1)) && mode != PATTERN_BIND_MOVE { operation = 10 }
         let owns_value = operation == 3 && !guard && owned_subject
@@ -884,16 +893,16 @@ fn pattern_save_subject(st: CompilerState, ty: i64, value: String) -> String {
     let subject = temporary_value(st, ty, value)
     if ty == TY_STRING || aggregate_kind(st, ty) == AGG_SLICE {
         let length = temporary_value(st, 0, slice_expression(st, ty, "SLICE_LEN", " " + subject))
-        let _subject = svec_push(st.slice_subject_lengths, subject)
-        let _length = svec_push(st.slice_subject_lengths, length)
+        let _subject = svec_push(st_slot(st, ST_SLICE_SUBJECT_LENGTHS), subject)
+        let _length = svec_push(st_slot(st, ST_SLICE_SUBJECT_LENGTHS), length)
     }
     return subject
 }
 
 fn pattern_find_length(st: CompilerState, ty: i64, subject: String) -> String {
-    let mut i = svec_len(st.slice_subject_lengths) - 2
+    let mut i = svec_len(st_slot(st, ST_SLICE_SUBJECT_LENGTHS)) - 2
     while i >= 0 {
-        if str_eq(svec_get(st.slice_subject_lengths, i), subject) { return svec_get(st.slice_subject_lengths, i + 1) }
+        if str_eq(svec_get(st_slot(st, ST_SLICE_SUBJECT_LENGTHS), i), subject) { return svec_get(st_slot(st, ST_SLICE_SUBJECT_LENGTHS), i + 1) }
         i -= 2
     }
     return slice_expression(st, ty, "SLICE_LEN", " " + subject)

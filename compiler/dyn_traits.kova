@@ -69,7 +69,7 @@ fn parse_dyn_type(st: CompilerState, pos: i64, trait_ty: i64) -> i64 {
 
 fn validate_dyn_type(st: CompilerState, pos: i64, ty: i64) -> i64 {
     if ty < 0 { return ty }
-    let pending = read_state_cell(st.pending_dyn_types)
+    let pending = st_slot(st, ST_PENDING_DYN_TYPES)
     if pending != 0 {
         let _pos = ivec_push(pending, pos)
         let _type = ivec_push(pending, ty)
@@ -80,8 +80,8 @@ fn validate_dyn_type(st: CompilerState, pos: i64, ty: i64) -> i64 {
 }
 
 fn validate_pending_dyn_types(st: CompilerState) {
-    let pending = read_state_cell(st.pending_dyn_types)
-    write_state_cell(st.pending_dyn_types, 0)
+    let pending = st_slot(st, ST_PENDING_DYN_TYPES)
+    st_set_slot(st, ST_PENDING_DYN_TYPES, 0)
     let mut i = 0
     while i < ivec_len(pending) {
         let _type = validate_dyn_type(st, ivec_get(pending, i), ivec_get(pending, i + 1))
@@ -220,8 +220,8 @@ fn check_dyn_contract(st: CompilerState, pos: i64, dyn_ty: i64) -> bool {
         if issue != DYN_ISSUE_NONE { good = false }
         i += 1
     }
-    if good && ivec_len(member_types(st, dyn_ty)) > 1 && !contains_number(st.dyn_contracts, dyn_ty) {
-        let _contract = ivec_push(st.dyn_contracts, dyn_ty)
+    if good && ivec_len(member_types(st, dyn_ty)) > 1 && !contains_number(st_slot(st, ST_DYN_CONTRACTS), dyn_ty) {
+        let _contract = ivec_push(st_slot(st, ST_DYN_CONTRACTS), dyn_ty)
     }
     return good
 }
@@ -345,14 +345,14 @@ fn record_trait_conflict(st: CompilerState, pos: i64, trait_ty: i64, owner: i64)
     let _trait = ivec_push(entry, trait_ty)
     let _owner = ivec_push(entry, owner)
     let _reported = ivec_push(entry, 0)
-    let _entry = ivec_push(st.trait_conflicts, entry)
+    let _entry = ivec_push(st_slot(st, ST_TRAIT_CONFLICTS), entry)
 }
 
 fn dyn_impl_conflicts(st: CompilerState, trait_ty: i64, owner: i64) -> bool {
     let mut i = 0
     let mut found = false
-    while i < ivec_len(st.trait_conflicts) {
-        let entry = ivec_get(st.trait_conflicts, i)
+    while i < ivec_len(st_slot(st, ST_TRAIT_CONFLICTS)) {
+        let entry = ivec_get(st_slot(st, ST_TRAIT_CONFLICTS), i)
         if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(st, ivec_new(), ivec_get(entry, 2), owner) {
             ivec_set(entry, 3, 1)
             found = true
@@ -364,8 +364,8 @@ fn dyn_impl_conflicts(st: CompilerState, trait_ty: i64, owner: i64) -> bool {
 
 fn validate_trait_conflicts(st: CompilerState) {
     let mut i = 0
-    while i < ivec_len(st.trait_conflicts) {
-        let entry = ivec_get(st.trait_conflicts, i)
+    while i < ivec_len(st_slot(st, ST_TRAIT_CONFLICTS)) {
+        let entry = ivec_get(st_slot(st, ST_TRAIT_CONFLICTS), i)
         if ivec_get(entry, 3) == 0 {
             report_error_at(st, ivec_get(entry, 0), "E0721", "overlapping trait implementation")
         }
@@ -383,15 +383,15 @@ fn dyn_wrapped_owner(st: CompilerState, owner: i64) -> String {
 
 fn require_dyn_vtable(st: CompilerState, dyn_ty: i64, owner: i64) {
     let mut i = 0
-    while i < ivec_len(st.dyn_vtables) {
-        let entry = ivec_get(st.dyn_vtables, i)
+    while i < ivec_len(st_slot(st, ST_DYN_VTABLES)) {
+        let entry = ivec_get(st_slot(st, ST_DYN_VTABLES), i)
         if ivec_get(entry, 0) == dyn_ty && ivec_get(entry, 1) == owner { return }
         i += 1
     }
     let entry = ivec_new()
     let _type = ivec_push(entry, dyn_ty)
     let _owner = ivec_push(entry, owner)
-    let _entry = ivec_push(st.dyn_vtables, entry)
+    let _entry = ivec_push(st_slot(st, ST_DYN_VTABLES), entry)
 }
 
 fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: String) -> String {
@@ -465,8 +465,8 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
 
 fn emit_dyn_contracts(st: CompilerState) {
     let mut entry = 0
-    while entry < ivec_len(st.dyn_contracts) {
-        let dyn_ty = ivec_get(st.dyn_contracts, entry)
+    while entry < ivec_len(st_slot(st, ST_DYN_CONTRACTS)) {
+        let dyn_ty = ivec_get(st_slot(st, ST_DYN_CONTRACTS), entry)
         let trait_ty = type_component(st, dyn_ty, 0)
         let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
         let methods = member_types(st, trait_ty)
@@ -514,22 +514,22 @@ fn emit_dyn_forwarder(st: CompilerState, wrapper: String, target: String, forwar
     if ret == TY_VOID { stmt = "EXPR" }
     emit_line(st, f"{stmt} (call {target}{args})")
     emit_line(st, "ENDFN")
-    if has_decl_flag(effect_mask(ivec_get(st.fn_flags, fn_id)), 1) {
+    if has_decl_flag(effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), fn_id)), 1) {
         emit_line(st, f"ATTR fn {forwarder} no_suspend")
     }
 }
 
 fn emit_dyn_box(st: CompilerState, owner: i64, wrapper: String) {
-    if !contains_number(st.dyn_boxes, owner) {
-        let _seen = ivec_push(st.dyn_boxes, owner)
-        let _decl = svec_push(st.closure_structs, f"STRUCT {wrapper} inner:{ty_to_kir(st, owner)}")
+    if !contains_number(st_slot(st, ST_DYN_BOXES), owner) {
+        let _seen = ivec_push(st_slot(st, ST_DYN_BOXES), owner)
+        let _decl = svec_push(st_slot(st, ST_CLOSURE_STRUCTS), f"STRUCT {wrapper} inner:{ty_to_kir(st, owner)}")
     }
 }
 
 fn emit_dyn_vtables(st: CompilerState) {
     let mut i = 0
-    while i < ivec_len(st.dyn_vtables) {
-        let entry = ivec_get(st.dyn_vtables, i)
+    while i < ivec_len(st_slot(st, ST_DYN_VTABLES)) {
+        let entry = ivec_get(st_slot(st, ST_DYN_VTABLES), i)
         let dyn_ty = ivec_get(entry, 0)
         let owner = ivec_get(entry, 1)
         let trait_ty = type_component(st, dyn_ty, 0)
@@ -563,7 +563,7 @@ fn emit_dyn_vtables(st: CompilerState) {
             }
             j += 1
         }
-        if st.emit_cgu_sources {
+        if st_flag(st, ST_EMIT_CGU_SOURCES) {
             if implementation != 0 { emit_cgu_owner(st, "vtable", table_name, ivec_get(implementation, 0)) }
         }
         emit_line(st, f"{table} ]")
@@ -651,8 +651,8 @@ fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragmen
         let name = "$scoped_mut.address.ref." + address
         let kir = ty_to_kir(st, receiver.owner)
         let declaration = f"EXT {name} ptr_mut:{kir} ref:{kir}"
-        if find_member_name(st.closure_functions, declaration) < 0 {
-            let _entry = svec_push(st.closure_functions, declaration)
+        if find_member_name(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration) < 0 {
+            let _entry = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration)
         }
         return f"(call {name} {receiver.value})"
     }

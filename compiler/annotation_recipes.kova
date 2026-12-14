@@ -17,9 +17,9 @@ fn source_tokens_prefixed(st: CompilerState, first: i64, end: i64, prefix: Strin
     let out: i64 = buf_new()
     let mut i: i64 = first
     while i < end {
-        let kind: i64 = ivec_get(st.tok_kinds, i)
+        let kind: i64 = ivec_get(st_slot(st, ST_TOK_KINDS), i)
         let text: String = token_text(st, i)
-        let previous: i64 = ivec_get(st.tok_kinds, i - 1)
+        let previous: i64 = ivec_get(st_slot(st, ST_TOK_KINDS), i - 1)
         if i > first && kind != 25 && kind != 26 && kind != 27 && kind != 28 && previous != 26 {
             if token_line(st, i) != token_line(st, i - 1) {
                 buf_push_byte(out, 10)
@@ -175,11 +175,11 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
         if pattern_keys_have(seen, rule) {
             report_error_at(st, position, "E0820", "duplicate validation constraint `" + rule + "`")
         } else if (str_eq(rule, "min") || str_eq(rule, "max")) && label >= 0 && is_numeric_type(ty) {
-            let saved: i64 = read_state_cell(st.diagnostic_context)
-            write_state_cell(st.diagnostic_context, 1)
+            let saved: i64 = st_slot(st, ST_DIAGNOSTIC_CONTEXT)
+            st_set_slot(st, ST_DIAGNOSTIC_CONTEXT, 1)
             let vm: ComptimeVM = comptime_vm(st)
             let value: ComptimeValue = validate_constraint(vm, arg, ty)
-            write_state_cell(st.diagnostic_context, saved)
+            st_set_slot(st, ST_DIAGNOSTIC_CONTEXT, saved)
             if read_state_cell(vm.failed) == 0 {
                 let literal: String = source_tokens(st, first, last)
                 if str_eq(rule, "min") {
@@ -193,11 +193,11 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
                 }
             }
         } else if (str_eq(rule, "min_len") || str_eq(rule, "max_len")) && label >= 0 && ty == 1 {
-            let saved: i64 = read_state_cell(st.diagnostic_context)
-            write_state_cell(st.diagnostic_context, 1)
+            let saved: i64 = st_slot(st, ST_DIAGNOSTIC_CONTEXT)
+            st_set_slot(st, ST_DIAGNOSTIC_CONTEXT, 1)
             let vm: ComptimeVM = comptime_vm(st)
             let value: ComptimeValue = validate_constraint(vm, arg, 0)
-            write_state_cell(st.diagnostic_context, saved)
+            st_set_slot(st, ST_DIAGNOSTIC_CONTEXT, saved)
             if read_state_cell(vm.failed) == 0 {
                 if value.bits < 0 {
                     report_error_at(st, first, "E0820", "length bound must be nonnegative")
@@ -415,19 +415,19 @@ fn has_derive_recipe(st: CompilerState, subject: i64, recipe: String) -> bool {
 }
 
 fn recipe_module(st: CompilerState, source: String, file: String, owner: String, internal: i64) -> i64 {
-    let start: i64 = ivec_len(st.tok_kinds)
+    let start: i64 = ivec_len(st_slot(st, ST_TOK_KINDS))
     lex_module_source(st, source, file, None, internal != 0)
     register_recipe_module(st, start, owner, internal)
     return start
 }
 
 fn register_recipe_module(st: CompilerState, start: i64, owner: String, internal: i64) {
-    let _module: i64 = ivec_push(st.module_starts, start)
-    let _owner: i64 = svec_push(st.module_packages, owner)
-    let _attributes: i64 = ivec_push(st.module_package_attributes, -1)
+    let _module: i64 = ivec_push(st_slot(st, ST_MODULE_STARTS), start)
+    let _owner: i64 = svec_push(st_slot(st, ST_MODULE_PACKAGES), owner)
+    let _attributes: i64 = ivec_push(st_slot(st, ST_MODULE_PACKAGE_ATTRIBUTES), -1)
     // Generated modules keep the module metadata vectors aligned and inherit
     // their originating module's distribution provenance.
-    let _internal: i64 = ivec_push(st.internal_source_modules, internal)
+    let _internal: i64 = ivec_push(st_slot(st, ST_INTERNAL_SOURCE_MODULES), internal)
 }
 
 fn recipe_type_name(st: CompilerState, ty: i64) -> String {
@@ -437,15 +437,15 @@ fn recipe_type_name(st: CompilerState, ty: i64) -> String {
 }
 
 fn recipe_module_imports(st: CompilerState, original: i64, generated: i64) {
-    let count = st.package_imports.len()
+    let count = st_package_imports(st).len()
     for i in 0..count {
-        let binding = st.package_imports.index_get(i)
+        let binding = st_package_imports(st).index_get(i)
         if binding.module == original {
-            let index = st.package_imports.len()
-            st.package_imports.push(PackageImport { module: generated, position: binding.position,
+            let index = st_package_imports(st).len()
+            st_package_imports(st).push(PackageImport { module: generated, position: binding.position,
                 end: binding.end, owner: binding.owner, path: binding.path, binding: binding.binding,
                 item: binding.item, compat_module: binding.compat_module, distribution: binding.distribution })
-            sym_index_insert(st.package_import_index, package_import_key(generated, binding.binding), index)
+            sym_index_insert(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(generated, binding.binding), index)
         }
     }
 }
@@ -466,18 +466,18 @@ fn install_format_trait(st: CompilerState, starts: i64, pos: i64, name: String, 
 fn install_drop_prelude(st: CompilerState, starts: i64) {
     let source = "pub trait Drop { pub fn drop(move self) -> void }\n" +
         "pub fn drop[T](move x: T) -> void {}\n"
-    write_state_cell(st.drop_module, ivec_len(st.module_starts))
+    st_set_slot(st, ST_DROP_MODULE, ivec_len(st_slot(st, ST_MODULE_STARTS)))
     let start = recipe_module(st, source, "<built-in Drop>", "std.prelude", 1)
     let _start = ivec_push(starts, start)
 }
 
 fn builtin_drop_trait(st: CompilerState) -> i64 {
-    return read_state_cell(st.drop_trait)
+    return st_slot(st, ST_DROP_TRAIT)
 }
 
 fn install_format_traits(st: CompilerState, starts: i64) {
-    for i in 0..ivec_len(st.aggregate_templates) {
-        let pos = ivec_get(ivec_get(st.aggregate_templates, i), 0) - 1
+    for i in 0..ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
+        let pos = ivec_get(ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i), 0) - 1
         if has_derive_recipe(st, pos, "Display") { install_format_trait(st, starts, pos, "Display", "to_string") }
         if has_derive_recipe(st, pos, "Debug") { install_format_trait(st, starts, pos, "Debug", "debug_str") }
     }
@@ -587,37 +587,37 @@ fn synthesize_derives(st: CompilerState, ty: i64, pos: i64) {
     derive_emit(body, "}\n", [])
     derive_append(body, DeriveArg.Code(impls))
     let original = token_package(st, pos)
-    let start = ivec_len(st.tok_kinds)
-    let file = svec_get(st.tok_files, pos) + " (derived " + diagnostic_type_name(st, ty) + ")"
+    let start = ivec_len(st_slot(st, ST_TOK_KINDS))
+    let file = svec_get(st_slot(st, ST_TOK_FILES), pos) + " (derived " + diagnostic_type_name(st, ty) + ")"
     lower_derive_tokens(st, body, file)
-    register_recipe_module(st, start, package_name(st, pos), ivec_get(st.internal_source_modules, original))
+    register_recipe_module(st, start, package_name(st, pos), ivec_get(st_slot(st, ST_INTERNAL_SOURCE_MODULES), original))
     if qualified_package(st, original) { recipe_module_imports(st, original, token_package(st, start)) }
     let saved = cur_pos(st)
-    let parameters = read_state_cell(st.active_type_params)
-    let arguments = read_state_cell(st.active_type_args)
-    let trait_ty = read_state_cell(st.active_trait)
-    let implementation = read_state_cell(st.active_impl)
-    let impl_owner = read_state_cell(st.active_impl_owner)
-    write_state_cell(st.active_type_params, 0)
-    write_state_cell(st.active_type_args, 0)
-    write_state_cell(st.active_trait, -1)
-    write_state_cell(st.active_impl, 0)
-    write_state_cell(st.active_impl_owner, -1)
+    let parameters = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
+    let arguments = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let trait_ty = st_slot(st, ST_ACTIVE_TRAIT)
+    let implementation = st_slot(st, ST_ACTIVE_IMPL)
+    let impl_owner = st_slot(st, ST_ACTIVE_IMPL_OWNER)
+    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, 0)
+    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, 0)
+    st_set_slot(st, ST_ACTIVE_TRAIT, -1)
+    st_set_slot(st, ST_ACTIVE_IMPL, 0)
+    st_set_slot(st, ST_ACTIVE_IMPL_OWNER, -1)
     collect_signatures(st, start, ivec_new())
-    write_state_cell(st.active_type_params, parameters)
-    write_state_cell(st.active_type_args, arguments)
-    write_state_cell(st.active_trait, trait_ty)
-    write_state_cell(st.active_impl, implementation)
-    write_state_cell(st.active_impl_owner, impl_owner)
+    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
+    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, arguments)
+    st_set_slot(st, ST_ACTIVE_TRAIT, trait_ty)
+    st_set_slot(st, ST_ACTIVE_IMPL, implementation)
+    st_set_slot(st, ST_ACTIVE_IMPL_OWNER, impl_owner)
     set_pos(st, saved)
 }
 
 fn synthesize_pending_generic_derives(st: CompilerState) {
-    let mut ty = read_state_cell(st.generic_derive_cursor)
+    let mut ty = st_slot(st, ST_GENERIC_DERIVE_CURSOR)
     if ty == 0 { return }
     // Signature collection can intern more types. Finish the current
     // instance before processing any that it added.
-    write_state_cell(st.generic_derive_cursor, 0)
+    st_set_slot(st, ST_GENERIC_DERIVE_CURSOR, 0)
     while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
         let kind = aggregate_kind(st, ty)
         if kind >= 1 && kind <= 3 && aggregate_arguments(st, ty) != 0 {
@@ -629,14 +629,14 @@ fn synthesize_pending_generic_derives(st: CompilerState) {
         }
         ty += 1
     }
-    write_state_cell(st.generic_derive_cursor, ty)
+    st_set_slot(st, ST_GENERIC_DERIVE_CURSOR, ty)
 }
 
 fn generate_recipes(st: CompilerState) {
     let end = first_aggregate_type() + ivec_len(aggregate_table(st))
     let mut json_support = false
-    for i in 0..ivec_len(st.aggregate_templates) {
-        let template = ivec_get(st.aggregate_templates, i)
+    for i in 0..ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
+        let template = ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i)
         let pos = ivec_get(template, 0)
         derive_validate_names(st, pos - 1)
         if ivec_get(template, 1) != AGG_C_STRUCT && has_derive_recipe(st, pos - 1, "AnyBitPattern") {
@@ -662,7 +662,7 @@ fn generate_recipes(st: CompilerState) {
         generate_field_recipes(st, ty, kind, pos)
         if annotation_named(st, pos - 1, "derive") != 0 { synthesize_derives(st, ty, pos) }
     }
-    write_state_cell(st.generic_derive_cursor, first_aggregate_type())
+    st_set_slot(st, ST_GENERIC_DERIVE_CURSOR, first_aggregate_type())
     synthesize_pending_generic_derives(st)
 }
 
@@ -679,8 +679,8 @@ fn generate_field_recipes(st: CompilerState, ty: i64, kind: i64, pos: i64) {
         source = "extern \"C\" fn keel_str_byte_len(s: String) -> i64;\n" + source
     }
     let original = token_package(st, pos)
-    let start = recipe_module(st, source, svec_get(st.tok_files, pos) + " (derived " + name + ")",
-        package_name(st, pos), ivec_get(st.internal_source_modules, original))
+    let start = recipe_module(st, source, svec_get(st_slot(st, ST_TOK_FILES), pos) + " (derived " + name + ")",
+        package_name(st, pos), ivec_get(st_slot(st, ST_INTERNAL_SOURCE_MODULES), original))
     if qualified_package(st, original) { recipe_module_imports(st, original, token_package(st, start)) }
     collect_signatures(st, start, ivec_new())
 }
