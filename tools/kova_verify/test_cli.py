@@ -220,6 +220,15 @@ class VerifierCliTests(unittest.TestCase):
         ]:
             self.assert_input_error(args, expected)
 
+    def test_source_extension_and_help(self):
+        for source in ("input.txt", "foo.keel"):
+            self.assert_input_error([source], ".kova file")
+        for args in (["--help"], ["verify", "--help"]):
+            result = subprocess.run([self.verifier, *args], check=True, capture_output=True,
+                                    text=True, timeout=10)
+            self.assertIn("Only .kova files", result.stdout)
+            self.assertNotIn(".keel", result.stdout)
+
     def test_usage_errors_go_to_stderr(self):
         for args, expected in [
             (["verify"], "requires exactly one"),
