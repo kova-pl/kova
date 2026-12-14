@@ -3,6 +3,7 @@
 package tests.conformance.runtime_diag.live_read_model
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 
 import stage1.diagnostics.live_read_model.{
     LiveEntityNode, LiveSnapshotModel, ReadModelLimits, TaskExecState, WaitCategory, WaitFactEdge,
@@ -22,8 +23,8 @@ fn ent(inc: String, kind: EntityKind, id: i64, gen_num: i64) -> EntityRef {
     }
 }
 
-fn sample_model(dropped_events: i64) -> LiveSnapshotModel {
-    let entities = Vec[LiveEntityNode].create()
+fn sample_model(arena: ArenaMgr, dropped_events: i64) -> LiveSnapshotModel {
+    let mut entities = Vec[LiveEntityNode].new_in(arena)
     let t1 = ent("inc-a", EntityKind.Task, 10, 2)
     let t2 = ent("inc-a", EntityKind.Task, 20, 5)
     let m1 = ent("inc-a", EntityKind.Mutex, 100, 1)
@@ -70,7 +71,7 @@ fn sample_model(dropped_events: i64) -> LiveSnapshotModel {
         opaque_reason: "c_blocking_dns_lookup",
     })
 
-    let edges = Vec[WaitFactEdge].create()
+    let mut edges = Vec[WaitFactEdge].new_in(arena)
     edges.push(WaitFactEdge {
         fact_id: "ev-wait-1",
         waiter: t1,
@@ -100,7 +101,7 @@ fn sample_model(dropped_events: i64) -> LiveSnapshotModel {
         provenance: "observation",
     })
 
-    let missing = Vec[String].create()
+    let missing = Vec[String].new_in(arena)
     return LiveSnapshotModel {
         snapshot_id: "snap-101",
         process_incarnation: "inc-a",
@@ -110,21 +111,21 @@ fn sample_model(dropped_events: i64) -> LiveSnapshotModel {
         window_end_ns: 2000,
         scope: CaptureScope.PerShard,
         consistency: CaptureConsistency.EntityConsistent,
-        entities: entities,
-        wait_edges: edges,
-        missing_sources: missing,
+        entities: move entities,
+        wait_edges: move edges,
+        missing_sources: move missing,
         dropped_events: dropped_events,
     }
 }
 
 @test("why_waiting resolves multi-hop chain across mutex owner and opaque FFI boundary")
 fn test_why_waiting_resolves_multi_hop_chain_across_mutex_owner_and_opaque_ffi_boundary() {
-    let model = sample_model(0)
-    defer model.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let limits = ReadModelLimits.default_v1()
     let t1 = ent("inc-a", EntityKind.Task, 10, 2)
 
-    let exp = explain_why_waiting(model, "build-8bea5cd6", "epoch-1", t1, limits)
+    let exp = explain_why_waiting(sample_model(arena, 0), "build-8bea5cd6", "epoch-1", t1, limits)
     defer exp.destroy()
 
     assert_msg(result_status_name(exp.status) == "partial", "opaque FFI boundary yields partial")
@@ -141,29 +142,31 @@ fn test_why_waiting_resolves_multi_hop_chain_across_mutex_owner_and_opaque_ffi_b
 
 @test("negative identity checks: stale generation, wrong build, wrong incarnation")
 fn test_negative_identity_checks_stale_generation_wrong_build_wrong_incarnation() {
-    let model = sample_model(0)
-    defer model.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let limits = ReadModelLimits.default_v1()
 
     let stale_t1 = ent("inc-a", EntityKind.Task, 10, 1)
-    let r_stale = explain_why_waiting(model, "build-8bea5cd6", "epoch-1", stale_t1, limits)
+    let r_stale = explain_why_waiting(sample_model(arena, 0), "build-8bea5cd6", "epoch-1", stale_t1, limits)
     assert_msg(result_status_name(r_stale.status) == "stale", "same ID different gen -> stale")
     r_stale.destroy()
 
     let valid_t1 = ent("inc-a", EntityKind.Task, 10, 2)
-    let r_build = explain_why_waiting(model, "build-wrong", "epoch-1", valid_t1, limits)
+    let r_build = explain_why_waiting(sample_model(arena, 0), "build-wrong", "epoch-1", valid_t1, limits)
     assert_msg(result_status_name(r_build.status) == "denied", "wrong build -> denied")
     r_build.destroy()
 
     let wrong_inc = ent("inc-restarted", EntityKind.Task, 10, 2)
-    let r_inc = explain_why_waiting(model, "build-8bea5cd6", "epoch-1", wrong_inc, limits)
+    let r_inc = explain_why_waiting(sample_model(arena, 0), "build-8bea5cd6", "epoch-1", wrong_inc, limits)
     assert_msg(result_status_name(r_inc.status) == "expired", "wrong incarnation -> expired")
     r_inc.destroy()
 }
 
 @test("wait cycle reports bounded candidate without claiming proven deadlock; missing completion safe")
 fn test_wait_cycle_reports_bounded_candidate_without_claiming_proven_deadlock_missing_completion_safe() {
-    let entities = Vec[LiveEntityNode].create()
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
+    let mut entities = Vec[LiveEntityNode].new_in(arena)
     let t1 = ent("inc-a", EntityKind.Task, 1, 1)
     let t2 = ent("inc-a", EntityKind.Task, 2, 1)
     let m1 = ent("inc-a", EntityKind.Mutex, 51, 1)
@@ -210,7 +213,7 @@ fn test_wait_cycle_reports_bounded_candidate_without_claiming_proven_deadlock_mi
         opaque_reason: "",
     })
 
-    let edges = Vec[WaitFactEdge].create()
+    let mut edges = Vec[WaitFactEdge].new_in(arena)
     edges.push(WaitFactEdge {
         fact_id: "f1",
         waiter: t1,
@@ -230,7 +233,7 @@ fn test_wait_cycle_reports_bounded_candidate_without_claiming_proven_deadlock_mi
         provenance: "observation",
     })
 
-    let missing = Vec[String].create()
+    let missing = Vec[String].new_in(arena)
     let model = LiveSnapshotModel {
         snapshot_id: "snap-cycle",
         process_incarnation: "inc-a",
@@ -240,15 +243,14 @@ fn test_wait_cycle_reports_bounded_candidate_without_claiming_proven_deadlock_mi
         window_end_ns: 150,
         scope: CaptureScope.PerShard,
         consistency: CaptureConsistency.BestEffort,
-        entities: entities,
-        wait_edges: edges,
-        missing_sources: missing,
+        entities: move entities,
+        wait_edges: move edges,
+        missing_sources: move missing,
         dropped_events: 3,
     }
-    defer model.destroy()
 
     let exp = explain_why_waiting(
-        model,
+        move model,
         "build-8bea5cd6",
         "epoch-1",
         t1,
@@ -264,8 +266,8 @@ fn test_wait_cycle_reports_bounded_candidate_without_claiming_proven_deadlock_mi
 
 @test("snapshot pagination enforces cross-snapshot rejection, generation drift, and budget cap")
 fn test_snapshot_pagination_enforces_cross_snapshot_rejection_generation_drift_and_budget_cap() {
-    let model = sample_model(2)
-    defer model.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let limits = ReadModelLimits.default_v1()
     let anchor = ent("inc-a", EntityKind.Task, 10, 2)
 
@@ -287,7 +289,7 @@ fn test_snapshot_pagination_enforces_cross_snapshot_rejection_generation_drift_a
     }
 
     let p1 = paginate_snapshot_entities(
-        model,
+        sample_model(arena, 2),
         c0,
         "inc-a",
         "build-8bea5cd6",
@@ -306,7 +308,7 @@ fn test_snapshot_pagination_enforces_cross_snapshot_rejection_generation_drift_a
 
     // Cross-snapshot cursor reuse -> conflict with 0 leaked items
     let p_cross = paginate_snapshot_entities(
-        model,
+        sample_model(arena, 2),
         p1.next_cursor,
         "inc-a",
         "build-8bea5cd6",
@@ -324,7 +326,7 @@ fn test_snapshot_pagination_enforces_cross_snapshot_rejection_generation_drift_a
 
     // Budget refresh attempt -> denied
     let p_refresh = paginate_snapshot_entities(
-        model,
+        sample_model(arena, 2),
         p1.next_cursor,
         "inc-a",
         "build-8bea5cd6",
