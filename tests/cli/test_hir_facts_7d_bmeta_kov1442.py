@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from bundled_sdk import stage_sdk
+from bundled_sdk import stage_fixture, stage_sdk, stage_whitebox
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,21 +132,19 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.compiler = KOVA
+        self.assertTrue(KOVA.is_file(), f"Set KOVA_BIN to Stage-1: {KOVA}")
+        self.compiler, self.std, paths = stage_sdk(KOVA, self.root)
         self.env = {
             **os.environ,
-            "KEEL_SOURCE_ROOT": str(ROOT),
-            "KEEL_STD_DIR": str(ROOT / "std"),
-            "KOVA_STD_DIR": str(ROOT / "std"),
+            **paths,
             "KEEL_NOOP_FASTPATH": "0",
             "KEEL_FRONTEND_CACHE": "0",
             "KEEL_NO_CACHE": "0",
             "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
             "KOVA_CACHE_DIR": str(self.root / "cache"),
         }
-        for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_INSTALLED_ROOT"):
+        for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
             self.env.pop(name, None)
-        self.assertTrue(KOVA.is_file(), f"Set KOVA_BIN to Stage-1: {KOVA}")
 
     def write(self, name, text):
         path = self.root / name
@@ -154,8 +152,13 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def run_kova(self, *args, status=0, timeout=180, **env):
-        result = subprocess.run([str(self.compiler), *map(str, args)], cwd=self.root, env={**self.env, **env},
+    def run_whitebox(self, source, **env):
+        root = self.root / "stage0-sources"
+        compiler, paths = stage_whitebox(KOVA, root)
+        return self.run_kova("run", stage_fixture(root, source), compiler=compiler, **paths, **env)
+
+    def run_kova(self, *args, status=0, timeout=180, compiler=None, **env):
+        result = subprocess.run([str(compiler or self.compiler), *map(str, args)], cwd=self.root, env={**self.env, **env},
                                 text=True, capture_output=True, timeout=timeout)
         self.assertEqual(result.returncode, status, "\n".join((result.stdout + result.stderr).splitlines()[-80:]))
         return result
@@ -227,9 +230,7 @@ pub fn dead_cleanup() -> Result[i64, i64] {
         })
 
     def test_source_lowering_uses_storage_frame_and_partition_facts(self):
-        self.compiler, std, env = stage_sdk(KOVA, self.root)
-        self.env.update(env)
-        source = self.write(std / "lowering.kova", """\
+        source = self.write(self.std / "lowering.kova", """\
 package lowering
 import std.collections.{split_at_mut}
 import std.sys.verified_frame.{ValidatedFrame}
@@ -319,7 +320,7 @@ fn main() -> i64 {
 """.replace("KIR_TEXT", json.dumps(kir_text, ensure_ascii=False)))
         # The inspector only needs the KIR above. Its own compiler imports
         # don't need code-generation unit source digests.
-        ir = self.run_kova("run", inspect, timeout=270, KEEL_KIR_LOCS="0").stdout
+        ir = self.run_whitebox(inspect, timeout=270, KEEL_KIR_LOCS="0").stdout
         loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_\w+)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
         self.assertEqual(set(loops), {"read_pair", "read_overlap", "read_effectful", "read_dynamic"})
         self.assertIn("!llvm.loop", loops["read_pair"])
@@ -401,7 +402,7 @@ fn check_spawn() {
                                         for item in json.loads(result.stdout)["diagnostics"]), result.stdout)
 
     def test_truth_tables_use_compiler_contract(self):
-        self.run_kova("run", self.write("arbitration.kova", ARBITRATION))
+        self.run_whitebox(self.write("arbitration.kova", ARBITRATION))
 
     def test_transient_fields_rejected_by_metadata_import(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
@@ -476,7 +477,7 @@ fn hex(c: u8) -> i64 {
     return n - 48
 }
 fn check(input: []u8, accepted: bool) {
-    let bytes = Bytes.new() catch { assert(false); return }
+    let bytes = Bytes.create() catch { assert(false); return }
     defer bytes.drop()
     for byte in input { bytes.push_byte(byte) catch { assert(false) } }
     let digest = blake3_hex_bytes_buf(bytes)
@@ -490,7 +491,7 @@ fn check(input: []u8, accepted: bool) {
 }
 fn main() -> i64 {
 ''' + "".join(checks) + "    return 0\n}\n"
-        self.run_kova("run", self.write("envelope.kova", source))
+        self.run_whitebox(self.write("envelope.kova", source))
 
     def test_fact_identities_must_match_exports_even_with_valid_checksum(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")

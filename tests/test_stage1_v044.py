@@ -11,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
+from stage_stage1_test_harness import stage_fixture, stage_whitebox
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,20 +40,25 @@ def backend_libraries(response):
 
 def compiler_fixture(compiler, build, work, name):
     stage1 = work / "compiler"
-    shutil.copytree(ROOT / "compiler", stage1)
-    for tree in ("std", "runtime", "x", "core"):
-        shutil.copytree(ROOT / tree, work / tree)
-    compiler = stage_distribution_compiler(compiler, work)
     source = FIXTURES / name
-    entry = stage1 / name
-    shutil.copyfile(source, entry)
+    if name == "obs_agent_stream_test.kova":
+        # This fixture exercises the current slice-based observability API.
+        shutil.copytree(ROOT / "compiler", stage1)
+        for tree in ("std", "runtime", "x", "core"):
+            shutil.copytree(ROOT / tree, work / tree)
+        compiler = stage_distribution_compiler(compiler, work)
+        entry = stage1 / name
+        shutil.copyfile(source, entry)
+        paths = dict(KEEL_INSTALLED_ROOT=str(work), KEEL_STD_DIR=str(work / "std"),
+                     KOVA_STD_DIR=str(work / "std"))
+    else:
+        compiler, paths = stage_whitebox(compiler, work)
+        entry = stage_fixture(work, source)
     response = build / "keel_backend_libs.rsp"
     if not response.is_file():
         response = build.parent / response.name
     response = Path(os.environ.get("KEEL_BACKEND_RSP", response)).resolve()
-    env = {**os.environ, "KEEL_BACKEND_RSP": str(response),
-           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std"),
-           "KOVA_STD_DIR": str(work / "std")}
+    env = {**os.environ, **paths, "KEEL_BACKEND_RSP": str(response)}
     expectation = source.with_suffix(".stdout")
     if expectation.is_file():
         actual = invoke(compiler, ["run", entry], stage1, env=env).replace("\r\n", "\n")
