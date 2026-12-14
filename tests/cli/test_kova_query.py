@@ -502,6 +502,57 @@ class KovaQueryTests(unittest.TestCase):
                 self.assertEqual(actual["results"], expected["results"])
                 self.assertEqual(actual["suggestions"], expected["suggestions"])
 
+    def test_intent_skips_missing_recipe_record(self):
+        baseline = self.query_json("--intent", "file", "--schema=3")["results"]
+        self.assertEqual(baseline[0]["symbol"], "fs.write_atomic")
+        self.assertGreaterEqual(len(baseline), 2)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "bin" / BIN.name
+            binary.parent.mkdir()
+            shutil.copy2(BIN, binary)
+            for dependency in BIN.resolve().parent.glob("*"):
+                if dependency.suffix in (".dll", ".dylib", ".so") and dependency.is_file():
+                    shutil.copy2(dependency, binary.parent / dependency.name)
+            index = root / "index" / INDEX_NAME
+            index.parent.mkdir()
+            shutil.copyfile(find_file(INDEX_NAME), index)
+            recipes = bytearray(find_file("std_query_recipes.index").read_bytes())
+            parsed = json.loads(recipes)
+            original = b"fs.write_atomic:8:18"
+            self.assertEqual(recipes.count(original), 1)
+            recipes = recipes.replace(original, b"fs.write_atomiX:8:18", 1)
+
+            # Preserve the pinned checksum by compensating in an unrelated final
+            # payload record. Its bytes are never read by this query.
+            first = recipes.index(b'"directory":{\n') + len(b'"directory":{\n')
+            offset = (len(recipes) - 12) // 8 * 8
+            payload = first + parsed["directory_bytes"] + len(b'},\n"records":[\n')
+            self.assertGreater(offset, payload)
+            mask = (1 << 64) - 1
+            prime = 1099511628211
+            inverse = pow(prime, -1, 1 << 64)
+            checksum = 0xcbf29ce484222325
+            for pos in range(first // 8 * 8, offset, 8):
+                checksum = ((checksum ^ int.from_bytes(recipes[pos:pos + 8], "little")) * prime) & mask
+            target = int(parsed["fingerprint"], 16)
+            end = len(recipes) // 8 * 8
+            for byte in reversed(recipes[end:]):
+                target = ((target * inverse) & mask) ^ byte
+            for pos in range(end - 8, offset, -8):
+                target = ((target * inverse) & mask) ^ int.from_bytes(recipes[pos:pos + 8], "little")
+            word = checksum ^ ((target * inverse) & mask)
+            recipes[offset:offset + 8] = word.to_bytes(8, "little")
+            index.with_name("std_query_recipes.index").write_bytes(recipes)
+            missing = str(root / "missing")
+            env = dict(os.environ, KOVA_STD_DIR=missing, KEEL_STD_DIR=missing, KEEL_INSTALLED_ROOT=missing)
+            answer = self.run_query("--intent", "file", "--schema=3", "--json",
+                                    binary=binary, cwd=root, env=env)
+            results = json.loads(answer.stdout)["results"]
+            self.assertTrue(results)
+            self.assertIn(baseline[1]["symbol"], [row["symbol"] for row in results])
+            self.assertNotIn("fs.write_atomic", [row["symbol"] for row in results])
+
     def test_recipe_and_intent_protocol(self):
         for selector in ("--how", "--problem", "--intent"):
             answer = self.query_json(selector, "指数退避", "--schema=3")
