@@ -73,10 +73,11 @@ pub fn main() -> i64 {
     let part = text[0..2]
     let offset = sizeof[Point]() as i64
     let bump = move |v: i64| -> i64 { v + 1 }
-    let counts = HashMap[String, i64].create()
-    defer counts.destroy()
+    let mut counts = HashMap[String, i64].new()
+    defer counts.drop()
     let _inserted = counts.insert("a", 1)
-    for entry in counts {
+    for index in 0..counts.iter_len() {
+        let entry = counts.iter_get(index)
         assert(entry.key != "")
         assert_msg(entry.value > 0, "positive")
     }
@@ -225,7 +226,7 @@ try {
     client.notify('textDocument/didOpen', {
         textDocument: { uri: mainUri, languageId: 'keel', version: 1, text: mainText }
     });
-    assert.deepEqual(await openedMain, [], 'clean Keel v0.2 code must have no diagnostics');
+    assert.deepEqual(await openedMain, [], 'clean Kova v0.5.0 code must have no diagnostics');
 
     const openedLinted = diagnosticsFor(lintedUri, 1);
     client.notify('textDocument/didOpen', {
