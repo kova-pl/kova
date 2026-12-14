@@ -31,6 +31,8 @@ int keel_pal_fs_sync(int64_t fd, int kind);
 int keel_pal_fs_append_mode(int64_t fd, bool append);
 int keel_pal_fs_clone(int64_t fd, int64_t parent, const char *name);
 uintptr_t keel_pal_fs_scan(int64_t file);
+/* The caller retains a private, readable directory until scan_close. */
+uintptr_t keel_pal_fs_scan_borrowed(int64_t file);
 const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind);
 void keel_pal_fs_scan_close(uintptr_t cursor);
 int keel_pal_fs_touch(int64_t file);
