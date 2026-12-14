@@ -3023,7 +3023,6 @@ foreach(_suite IN ITEMS
     std_stage_b
     comptime_pir_vm_kov1488
     hir_facts_7d_bmeta_kov1442
-    compiler_and_lint_memory_budget
     tls_sanitizers_freestanding_kov1433
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
@@ -3037,6 +3036,29 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
+# Each RSS fixture has its own compiler invocation budget. Run the two most
+# expensive fixtures separately so their cumulative time cannot exhaust the
+# suite's CTest deadline.
+set(_keel_memory_test_class tests.cli.test_compiler_and_lint_memory_budget.CompilerAndLintMemoryBudgetTests)
+set(_keel_memory_environment "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli")
+add_test(NAME kova_compiler_and_lint_memory_budget
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        ${_keel_memory_test_class}.test_borrow_diagnostic_after_frontend_release
+        ${_keel_memory_test_class}.test_trace_preserves_check_diagnostics
+        ${_keel_memory_test_class}.test_hello_check_and_build_memory
+        ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
+        ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
+foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
+    add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest ${_keel_memory_test_class}.test_${_keel_memory_case})
+endforeach()
+set_tests_properties(kova_compiler_and_lint_memory_budget
+    kova_compiler_and_lint_memory_budget_compiler_check_memory_and_phase_trace
+    kova_compiler_and_lint_memory_budget_lint_peak_rss_and_retained_import_diagnostic
+    PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
+
 set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
 add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
