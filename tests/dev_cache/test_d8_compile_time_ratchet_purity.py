@@ -7,11 +7,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+from tests.stage_smoke_sources import stage_smoke_sources
+
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
@@ -30,12 +34,14 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
-            for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
-                (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
-            test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.kova"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova", test_dst)
+            stage_smoke_sources(
+                KOVA_BIN, pkg_dir,
+                REPO_ROOT / "compiler/dev_cache/wire_canonical.kova",
+                REPO_ROOT / "compiler/dev_cache/ratchet_enforcer.kova",
+                REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova",
+            )
             proc = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg_dir / "test_d8_compile_time_ratchet_purity.kova")],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,
