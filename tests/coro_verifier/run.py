@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 HERE = Path(__file__).resolve().parent
@@ -73,6 +74,10 @@ def noop_verifier_gate(compiler, work, env, opt):
     args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", exe)
 
     def timings(setting, ci=""):
+        if os.name == "nt":
+            # hno_track_file refuses to publish a memo for inputs changed on
+            # the same GetSystemTimeAsFileTime tick as the build started.
+            time.sleep(0.025)
         result = run(*args, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
         return json.loads(result.stdout.splitlines()[-1]), result.stderr
 
