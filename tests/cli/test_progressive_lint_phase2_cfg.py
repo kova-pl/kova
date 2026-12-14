@@ -229,7 +229,7 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return count
             }
         """)
-        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=self.work)
+        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=ROOT)
         target, = json.loads(output)["targets"]
         codes = [item["code"] for item in target["lints"]]
         self.assertCountEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
@@ -248,7 +248,9 @@ class ProgressiveLintPhase2Tests(CliTest):
             + lsp_frame("shutdown", request_id=3)
             + lsp_frame("exit")
         )
-        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=self.work, capture_output=True, timeout=180)
+        # Keep inherited working directories outside the fixture on Windows.
+        # run drains the pipes and reaps the server, including on timeout.
+        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=ROOT, capture_output=True, timeout=180)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode()[-12000:])
         messages = list(lsp_responses(proc.stdout))
         published, = [msg for msg in messages if msg.get("method") == "textDocument/publishDiagnostics"]
