@@ -110,8 +110,8 @@ fn server_test_request(opcode: i64, instance: String) -> ObsFrame {
     }
     return ObsFrame { opcode: opcode, flags: 1, request_id: 19, status: OBS_OK, payload: bytes }
 }
-fn server_test_status(server: ObsServer, peer: String, request: ObsFrame, expected: i64) {
-    let Some(reply) = obs_server_dispatch(server, peer, request) else { assert_msg(false, "dispatch reply"); return }
+fn server_test_status(mut server: ObsServer, peer: String, mut request: ObsFrame, expected: i64) {
+    let Some(reply) = obs_server_dispatch(mut server, peer, mut request) else { assert_msg(false, "dispatch reply"); return }
     defer reply.payload.drop()
     assert_eq(reply.status, expected); assert_eq(reply.opcode, request.opcode); assert_eq(reply.request_id, request.request_id)
 }
@@ -120,7 +120,7 @@ fn server_test_policy() {
     assert_msg(obs_mtls_listen("127.0.0.1", 0, missing_ca).is_err(), "never downgrade to server-only TLS")
     let state = server_test_state(); defer state.drop()
     let mut config = server_test_config(state)
-    let server = obs_server_create(move config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(server)
+    let mut server = obs_server_create(move config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(move server)
     let good_manifest = server_test_manifest(); defer good_manifest.drop()
     let mut build = server_test_bytes(32); defer build.drop()
     build.set(0, 98) catch { assert_msg(false, "build pin"); return }
@@ -132,54 +132,54 @@ fn server_test_policy() {
     }
     let short_manifest = good_manifest.slice_owned(0, 255) catch { assert_msg(false, "short manifest"); return }
     assert_msg(!obs_server_manifest_valid(short_manifest.as_slice(), build.as_slice()), "fixed manifest size"); short_manifest.drop()
-    let manifest = server_test_request(1, "app.sock"); defer manifest.payload.drop()
-    let overview = server_test_request(2, "app.sock"); defer overview.payload.drop()
-    let open = server_test_request(3, "app.sock"); defer open.payload.drop()
-    let close = server_test_request(6, "app.sock"); defer close.payload.drop()
-    server_test_status(server, "reader", manifest, OBS_OK); server_test_status(server, "reader", overview, OBS_OK)
+    let mut manifest = server_test_request(1, "app.sock"); defer manifest.payload.drop()
+    let mut overview = server_test_request(2, "app.sock"); defer overview.payload.drop()
+    let mut open = server_test_request(3, "app.sock"); defer open.payload.drop()
+    let mut close = server_test_request(6, "app.sock"); defer close.payload.drop()
+    server_test_status(mut server, "reader", mut manifest, OBS_OK); server_test_status(mut server, "reader", mut overview, OBS_OK)
     let before = state.index_get(1)
-    server_test_status(server, "reader", open, OBS_DENIED); server_test_status(server, "reader", close, OBS_DENIED)
-    server_test_status(server, "stopper", open, OBS_DENIED); server_test_status(server, "stranger", manifest, OBS_DENIED)
+    server_test_status(mut server, "reader", mut open, OBS_DENIED); server_test_status(mut server, "reader", mut close, OBS_DENIED)
+    server_test_status(mut server, "stopper", mut open, OBS_DENIED); server_test_status(mut server, "stranger", mut manifest, OBS_DENIED)
     assert_eq(state.index_get(1), before)
-    server_test_status(server, "stopper", close, OBS_OK); assert_eq(state.index_get(3), 1)
-    server_test_status(server, "operator", open, OBS_OK); assert_eq(state.index_get(2), 1)
-    let Some(admitted) = obs_server_dispatch(server, "operator", open) else { assert_msg(false, "admission"); return }
+    server_test_status(mut server, "stopper", mut close, OBS_OK); assert_eq(state.index_get(3), 1)
+    server_test_status(mut server, "operator", mut open, OBS_OK); assert_eq(state.index_get(2), 1)
+    let Some(admitted) = obs_server_dispatch(mut server, "operator", mut open) else { assert_msg(false, "admission"); return }
     defer admitted.payload.drop()
     assert_eq(admitted.flags, builtin.lossy_to[u32](516))
     assert_eq(obs_read_le(admitted.payload, 8, 8), builtin.lossy_to[u64](0))
     let opened = state.index_get(2)
     let _audit_pending = state.set(5, 1)
-    server_test_status(server, "operator", open, OBS_DENIED); assert_eq(state.index_get(2), opened)
+    server_test_status(mut server, "operator", mut open, OBS_DENIED); assert_eq(state.index_get(2), opened)
     let _audit_result = state.set(5, 2)
-    server_test_status(server, "operator", open, OBS_DENIED); assert_eq(state.index_get(3), 2)
+    server_test_status(mut server, "operator", mut open, OBS_DENIED); assert_eq(state.index_get(3), 2)
     let _replayed = state.set(4, 1)
-    server_test_status(server, "operator", open, OBS_DENIED); assert_eq(state.index_get(3), 2)
+    server_test_status(mut server, "operator", mut open, OBS_DENIED); assert_eq(state.index_get(3), 2)
     let _audit_ok = state.set(5, 0)
     for mode in [1, 2] {
         let _mode = state.set(0, mode); let opens = state.index_get(2)
-        server_test_status(server, "operator", open, OBS_UNAVAILABLE); assert_eq(state.index_get(2), opens)
+        server_test_status(mut server, "operator", mut open, OBS_UNAVAILABLE); assert_eq(state.index_get(2), opens)
     }
-    let _wrong_id = state.set(0, 3); server_test_status(server, "reader", overview, OBS_UNAVAILABLE)
-    let _wrong_evidence = state.set(0, 4); server_test_status(server, "reader", overview, OBS_UNAVAILABLE)
+    let _wrong_id = state.set(0, 3); server_test_status(mut server, "reader", mut overview, OBS_UNAVAILABLE)
+    let _wrong_evidence = state.set(0, 4); server_test_status(mut server, "reader", mut overview, OBS_UNAVAILABLE)
     let _normal = state.set(0, 0)
-    server_test_put(overview.payload, 9, 1, 99); server_test_status(server, "reader", overview, OBS_DENIED)
-    let traversal = server_test_request(1, "../app.sock"); defer traversal.payload.drop()
-    server_test_status(server, "reader", traversal, OBS_BAD_REQUEST)
-    let missing = server_test_request(1, "other.sock"); defer missing.payload.drop()
-    server_test_status(server, "reader", missing, OBS_UNAVAILABLE)
-    let mut bad = manifest; bad.flags = 0; server_test_status(server, "reader", bad, OBS_BAD_REQUEST)
-    bad = manifest; bad.status = OBS_PARTIAL; server_test_status(server, "reader", bad, OBS_BAD_REQUEST)
-    let short = server_test_request(1, "app.sock"); defer short.payload.drop()
-    let mut short_auth = short; short_auth.opcode = 2; server_test_status(server, "reader", short_auth, OBS_BAD_REQUEST)
+    server_test_put(overview.payload, 9, 1, 99); server_test_status(mut server, "reader", mut overview, OBS_DENIED)
+    let mut traversal = server_test_request(1, "../app.sock"); defer traversal.payload.drop()
+    server_test_status(mut server, "reader", mut traversal, OBS_BAD_REQUEST)
+    let mut missing = server_test_request(1, "other.sock"); defer missing.payload.drop()
+    server_test_status(mut server, "reader", mut missing, OBS_UNAVAILABLE)
+    let mut bad = manifest; bad.flags = 0; server_test_status(mut server, "reader", mut bad, OBS_BAD_REQUEST)
+    bad = manifest; bad.status = OBS_PARTIAL; server_test_status(mut server, "reader", mut bad, OBS_BAD_REQUEST)
+    let mut short = server_test_request(1, "app.sock"); defer short.payload.drop()
+    let mut short_auth = short; short_auth.opcode = 2; server_test_status(mut server, "reader", mut short_auth, OBS_BAD_REQUEST)
     let mut invalid_config = server_test_config(state)
     let duplicate_build = server_test_bytes(32)
     invalid_config.targets.push(ObsServerTarget { instance: "app.sock", build_id: move duplicate_build })
     assert_msg(obs_server_create(move invalid_config).is_err(), "duplicate target configuration")
     // Mutating an independent expected pin cannot change the transferred policy.
     build.set(0, 99) catch { assert_msg(false, "independent build pin"); return }
-    server_test_status(server, "reader", manifest, OBS_OK)
+    server_test_status(mut server, "reader", mut manifest, OBS_OK)
     obs_server_close(server); obs_server_close(server)
-    server_test_status(server, "reader", manifest, OBS_UNAVAILABLE); assert_eq(obs_server_active_sessions(server), 0)
+    server_test_status(mut server, "reader", mut manifest, OBS_UNAVAILABLE); assert_eq(obs_server_active_sessions(server), 0)
 }
 
 fn server_test_command(args: Vec[String]) {
