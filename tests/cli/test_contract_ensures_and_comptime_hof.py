@@ -21,7 +21,9 @@ comptime fn aspect_factory() -> ComptimeClosure {
 
 class ContractsAndStaticAspectTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="kova-contract-aspect-")
+        directory = tempfile.TemporaryDirectory(
+            prefix="kova-contract-aspect-", ignore_cleanup_errors=(os.name == "nt")
+        )
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.env = {**os.environ, "KEEL_FRONTEND_CACHE": "0", "KEEL_CGU_COUNT": "1"}
