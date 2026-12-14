@@ -110,6 +110,27 @@ def seed_compiler_source(name, text):
         text = re.sub(r"\[\](Wasm\w+)", r"Vec[\1]", text)
         text = re.sub(r"\b(actions_view|actions|known|params|results|functions|extra_types|signatures)\[(\w+)\]",
                       r"\1.index_get(\2)", text)
+    if name == "obs_client.kova":
+        # The seed's Bytes and Vec are shared handles rather than slice owners.
+        text = re.sub(r"for (\w+) in ([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.as_slice\(\) \{",
+                      lambda m: (f"for obs_index_{m[1]} in 0..{m[2]}.len() {{ "
+                                 + ("" if m[1] == "_" else f"let {m[1]} = {m[2]}.index_get(obs_index_{m[1]}); ")),
+                      text)
+        text = text.replace(".as_slice()", "").replace(".slice_copy(", ".slice_owned(")
+        text = text.replace("[]u8", "Bytes").replace("[]String", "Vec[String]").replace("[]ObsEvent", "Vec[ObsEvent]")
+        text = text.replace("bytes[offset + i]", "(bytes.at(offset + i) ?? 0)")
+        text = text.replace("bytes[i]", "(bytes.at(i) ?? 0)")
+        text = text.replace("rows[offset + i]", "rows.index_get(offset + i)")
+        text = text.replace("events[i]", "events.index_get(i)")
+        text = re.sub(r"(client\.(?:slices|captures))\[i\]", r"\1.index_get(i)", text)
+    if name == "host_obs_cli.kova":
+        # Empty redaction paths remain a slice, built from a fixed array.
+        text = text.replace('let paths = Vec[String].new(); defer paths.destroy()', 'let paths = [""]')
+        text = text.replace("paths.as_slice()", "paths[0..0]")
+        text = text.replace(".as_slice()", "")
+    if name == "obs_mtls.kova":
+        text = text.replace(".as_slice()", "")
+        text = text.replace("wire.try_reserve(builtin.lossy_to[usize](length))", "wire.reserve(length)")
     if name == "engine.kova":
         text = text.replace("let slot = item.value[0]", "let slot = item.value")
     return text
