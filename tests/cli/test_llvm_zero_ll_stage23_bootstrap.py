@@ -9,12 +9,12 @@ import tempfile
 import unittest
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT
-from test_llvm_zero_ll_bootstrap import LlvmZeroLlBootstrap
+import test_llvm_zero_ll_bootstrap as fast_bootstrap
 
 
 class LlvmStage23Bootstrap(CompilerTest):
-    setUp = LlvmZeroLlBootstrap.setUp
-    assert_in_memory = LlvmZeroLlBootstrap.assert_in_memory
+    setUp = fast_bootstrap.LlvmZeroLlBootstrap.setUp
+    assert_in_memory = fast_bootstrap.LlvmZeroLlBootstrap.assert_in_memory
 
     def test_stage_two_and_three_are_byte_identical(self):
         build_dir = Path(os.environ.get("KOVA_BUILD_DIR", self.compiler.parent))
