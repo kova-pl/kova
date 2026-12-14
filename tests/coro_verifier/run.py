@@ -99,8 +99,8 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     (project / "src" / "leaf").mkdir(parents=True)
     (project / "mod.kova").write_text('Mod { name: "borrow_cache", }\n', encoding="utf-8")
     if scalar_view:
-        main = ("import std.mem.{ArenaMgr}\nstruct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
-                "    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n"
+        main = ("import std.mem.{ByteSize, ArenaMgr}\nstruct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
+                "    let arena = ArenaMgr.create(ByteSize.b(4096))\n    defer arena.destroy()\n"
                 "    with (mem: arena) {\n        let view = new Window { value: 41 }\n"
                 "        step()\n        return view.value\n    }\n}\n")
     else:

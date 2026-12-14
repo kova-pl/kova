@@ -172,7 +172,7 @@ fn main() -> i64 {
 
     def test_struct_slice_cannot_be_stored_in_longer_lived_arena(self):
         source = self.kova.source("arena_slice.kova", """\
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 struct Wrap { s: []u8 }
 fn store(arena: ArenaMgr) {
@@ -202,10 +202,10 @@ fn stash(out: []mut Wrap, s: []u8) { out[0] = Wrap { s: s } }
     def test_conditional_arena_result_cannot_be_stored_in_caller_slice(self):
         source = self.kova.source("store_indexed_arena_result.kova", """\
 import std.bytes.{BytesErr}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn stash(out: []mut Result[Bytes, BytesErr]) {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     with (mem: scratch) { out[0] = Bytes.from_str("arena") }
 }
@@ -214,7 +214,7 @@ fn stash(out: []mut Result[Bytes, BytesErr]) {
 
     def test_custom_manager_adapter_cannot_escape_through_parameter(self):
         source = self.kova.source("adapter_escape.kova", """\
-import std.mem.{MemManager, QuotaArenaMgr}
+import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
 import std.collections.{Vec}
 
 fn escape(mgr: QuotaArenaMgr) -> Vec[i64] {
