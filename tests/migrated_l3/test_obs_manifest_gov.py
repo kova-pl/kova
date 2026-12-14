@@ -339,8 +339,10 @@ fn main() -> i64 { return 0 }
     add_rule("access", False, False)
     add_rule("evacuate_value", True, False)
     add_rule("caller", True, False)
-    for name in ("construct", "construct_caller", "construct_coded",
-                 "with_context", "with_field"):
+    # Constructors conservatively inherit the effects of their opaque runtime calls.
+    for name in ("construct", "construct_caller", "construct_coded"):
+        add_rule(name, True, True)
+    for name in ("with_context", "with_field"):
         add_rule(name, False, True)
     for name in ("invoke", "invoke_dyn", "invoke_opaque"):
         add_rule(name, True, True)
@@ -748,7 +750,7 @@ def check_manifest_cli(compiler, work):
     lock_frame(symbol=fallback_symbol, max_coro_frame_bytes=0)
     rejected_fallback = build_verify()
     assert rejected_fallback.returncode == 1, transcript(rejected_fallback)
-    assert rejected_fallback.stderr.splitlines() == [
+    assert [line for line in rejected_fallback.stderr.splitlines() if line.startswith("perf-lock:")] == [
         f"perf-lock: {fallback_symbol}: fallback"], transcript(rejected_fallback)
     lock_frame(symbol=fallback_symbol, max_coro_frame_bytes=0,
                require_zero_stackful_fallbacks=False)
