@@ -18,6 +18,13 @@ def stage_whitebox(compiler, root, checkout=ROOT):
     root = root.resolve()
     prepare_sources(checkout, root, stage1_tests=True)
     binary = stage_distribution_compiler(compiler, root)
+    # Prefer adjacent bridges, then fill in versioned or build-root libraries.
+    for directory in (compiler.parent, compiler.parent.parent):
+        for pattern in ("libkeel_llvm_bridge*.dylib", "libkeel_llvm_bridge*.so*", "keel_llvm_bridge*.dll"):
+            for bridge in directory.glob(pattern):
+                destination = binary.with_name(bridge.name)
+                if bridge.is_file() and not destination.exists():
+                    shutil.copy2(bridge, destination)
     env = dict(KEEL_INSTALLED_ROOT=str(root), KEEL_STD_DIR=str(root / "std"),
                KOVA_STD_DIR=str(root / "std"))
     return binary, env
