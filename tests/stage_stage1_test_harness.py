@@ -23,9 +23,24 @@ def stage_whitebox(compiler, root, checkout=ROOT):
     return binary, env
 
 
-def stage_fixture(root, fixture):
-    entry = root / "compiler" / fixture.name
+def stage_models(root, checkout=ROOT):
+    models = root / "tests" / "models"
+    shutil.copytree(checkout / "tests" / "models", models)
+    for path in models.rglob("*.kova"):
+        path.write_text(seed_compiler_source(path.name, path.read_text(encoding="utf-8")), encoding="utf-8")
+
+
+def stage_fixture(root, fixture, *, directory=None):
+    entry = (directory or root / "compiler") / fixture.name
+    entry.parent.mkdir(parents=True, exist_ok=True)
     text = seed_compiler_source(fixture.name, fixture.read_text(encoding="utf-8"))
+    # The pinned collection API exposes handles instead of borrowed slices.
+    if fixture.name == "pir_roundtrip_and_hash.kova":
+        text = text.replace("ByteString.from_slice(raw.as_slice())", "ByteString.from_bytes(raw)")
+    elif fixture.name == "mem_v051_support_matrix.kova":
+        text = re.sub(r"receipt\.providers\.as_slice\(\)\[(\d+)\]", r"receipt.providers.index_get(\1)", text)
+    if ".new_in(arena)" in text:
+        text = re.sub(r"Vec\[(\w+)\]\.new_in\(arena\)", r"with (mem: arena) { Vec[\1].new() }", text)
     entry.write_text(text, encoding="utf-8", newline="\n")
     return entry
 

@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+from tests.stage_smoke_sources import stage_smoke_sources
+
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -30,9 +33,12 @@ class TestKov748G01Config(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            for name in ("g00_baseline_contract.kova", "g01_config_policy.kova"):
-                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov748_g01_config.kova", pkg / "test_kov748_g01_config.kova")
+            stage_smoke_sources(
+                KOVA_BIN, pkg,
+                REPO_ROOT / "compiler/arg_governor/g00_baseline_contract.kova",
+                REPO_ROOT / "compiler/arg_governor/g01_config_policy.kova",
+                REPO_ROOT / "tests/arg_governor/test_kov748_g01_config.kova",
+            )
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov748_g01_config.kova")],

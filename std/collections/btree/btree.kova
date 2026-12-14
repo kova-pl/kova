@@ -1652,9 +1652,52 @@ impl[T: BTreeKey] BTreeSet[T] {
     pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
     pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
 
+    fn build_sorted_range(mut self, index: i64, keys: []T,
+                          start: i64, count: i64, child_capacity: i64, is_root: bool) {
+        let mut node = new_btree_node[T, SlotKey](child_capacity == 0)
+        if child_capacity == 0 {
+            for offset in 0..count {
+                node.keys.push(keys[start + offset])
+                node.values.push(self.map.storage.insert(true))
+            }
+        } else {
+            let fitting_keys = count / (child_capacity + 1)
+            let key_count = if !is_root && fitting_keys < btree_min_keys() { btree_min_keys() } else { fitting_keys }
+            let children = key_count + 1
+            let child_size = (count - key_count) / children
+            let extra = (count - key_count) % children
+            let next_capacity = child_capacity / (btree_max_keys() + 1)
+            let mut cursor = start
+            for child in 0..children {
+                let size = child_size + (if child < extra { 1 } else { 0 })
+                let target = self.map.tree.allocate_node(next_capacity == 0)
+                self.build_sorted_range(target, keys, cursor, size, next_capacity, false)
+                node.children.push(target)
+                cursor += size
+                if child < key_count {
+                    node.keys.push(keys[cursor])
+                    node.values.push(self.map.storage.insert(true))
+                    cursor += 1
+                }
+            }
+        }
+        self.map.tree.store_node(index, node)
+    }
+
     fn from_sorted_keys(keys: []T) -> BTreeSet[T] {
-        let mut set = BTreeSet[T].with_capacity(keys.len())
-        for i in 0..keys.len() { let _ = set.insert(keys[i]) }
+        let count = keys.len()
+        let mut set = BTreeSet[T].with_capacity(count)
+        if count == 0 { return set }
+        // A full subtree holds branching^height - 1 keys. Choose the
+        // smallest height that fits, then distribute keys across siblings.
+        let branching = btree_max_keys() + 1
+        let mut child_capacity = 0
+        while count / (child_capacity + 1) >= branching {
+            child_capacity = child_capacity * branching + btree_max_keys()
+        }
+        let root = set.map.tree.allocate_node(child_capacity == 0)
+        set.build_sorted_range(root, keys, 0, count, child_capacity, true)
+        set.map.tree.set_len(count)
         return set
     }
 

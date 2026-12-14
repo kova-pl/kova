@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+from tests.stage_smoke_sources import stage_smoke_sources
+
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -33,9 +36,11 @@ class TestC1RegionContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg_dir = Path(tmp) / "coverage"
             pkg_dir.mkdir()
-            shutil.copy2(REPO_ROOT / "compiler" / "coverage" / "region_contract.kova", pkg_dir / "region_contract.kova")
-            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c1_region_contract.kova", pkg_dir / "test_c1_region_contract.kova")
-
+            stage_smoke_sources(
+                KOVA_BIN, pkg_dir,
+                REPO_ROOT / "compiler/coverage/region_contract.kova",
+                REPO_ROOT / "tests/coverage/test_c1_region_contract.kova",
+            )
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
