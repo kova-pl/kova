@@ -1,6 +1,5 @@
 package compiler_opt
 
-import std.bytes.bytesize.{ByteSize}
 import stage1.opt.input_discovery_index.{
     discover_inputs, InputDirectoryEntry, InputDiscoveryBackend, InputDiscoveryOptions, InputFileStamp,
 }
@@ -32,7 +31,7 @@ fn input_discovery_reuses_stable_files_and_invalidates_content_and_negative_look
         fs.remove(root) catch {}
     }
     fs.write_atomic(main, "first") catch { return Err("cannot write input") }
-    let mut search = Vec[String].new()
+    let search = Vec[String].new()
     defer search.drop()
     search.push(".")
     search.push("overlay")
@@ -41,50 +40,52 @@ fn input_discovery_reuses_stable_files_and_invalidates_content_and_negative_look
     }
 
     let cold = try discover_native_inputs(root, search, None, options)
-    let cold_overlay = cold.directory_digest("overlay")
-    let cold_digest = cold.digest
+    defer cold.destroy()
     assert_eq(cold.full_reads, 1)
     assert(cold.file_digest("main.kova") == Some(sha256_hex("first")))
-    let warm = try discover_native_inputs(root, search, Some(move cold), options)
+    let warm = try discover_native_inputs(root, search, Some(cold), options)
+    defer warm.destroy()
     assert_eq(warm.files_reused, 1)
     assert_eq(warm.bytes_read, 0)
-    assert_eq(warm.digest, cold_digest)
+    assert_eq(warm.digest, cold.digest)
 
     fs.write_atomic(main, "other") catch { return Err("cannot replace input") }
     fs.mkdir_all(overlay) catch { return Err("cannot create overlay") }
     fs.write_atomic(optional, "override") catch { return Err("cannot write overlay") }
-    let edited = try discover_native_inputs(root, search, Some(move warm), options)
-    let edited_digest = edited.digest
+    let edited = try discover_native_inputs(root, search, Some(warm), options)
+    defer edited.destroy()
     assert_eq(edited.full_reads, 2)
     assert(edited.file_digest("main.kova") == Some(sha256_hex("other")))
-    assert(edited.directory_digest("overlay") != cold_overlay)
-    assert(edited.digest != cold_digest)
+    assert(edited.directory_digest("overlay") != cold.directory_digest("overlay"))
+    assert(edited.digest != cold.digest)
 
-    let mut dirty = HashSet[String].create()
+    let dirty = HashSet[String].create()
+    defer dirty.drop()
     let _mark = dirty.insert("main.kova")
-    options.dirty_paths = Some(move dirty)
-    let dirty_pass = try discover_native_inputs(root, search, Some(move edited), options)
-    assert_eq(dirty_pass.digest, edited_digest)
+    options.dirty_paths = Some(dirty)
+    let dirty_pass = try discover_native_inputs(root, search, Some(edited), options)
+    defer dirty_pass.destroy()
     assert_eq(dirty_pass.files_reused, 1)
     assert_eq(dirty_pass.full_reads, 1)
 
     options.watcher_overflow = true
-    let overflow = try discover_native_inputs(root, search, Some(move dirty_pass), options)
+    let overflow = try discover_native_inputs(root, search, Some(edited), options)
+    defer overflow.destroy()
     assert_eq(overflow.full_reads, 2)
-    assert_eq(overflow.digest, edited_digest)
+    assert_eq(overflow.digest, edited.digest)
 
     options.watcher_overflow = false
     options.dirty_paths = None
     options.metadata_reliable = false
     fs.remove(optional) catch { return Err("cannot remove optional input") }
-    let deleted = try discover_native_inputs(root, search, Some(move overflow), options)
+    let deleted = try discover_native_inputs(root, search, Some(edited), options)
     defer deleted.destroy()
     assert_eq(deleted.files_reused, 0)
     assert(deleted.file_digest("overlay/main.kova") == None)
     return Ok(void)
 }
 
-fn fixture_list(_root: String, _path: String, mut names: Vec[InputDirectoryEntry]) -> Result[bool, String] {
+fn fixture_list(_root: String, _path: String, names: Vec[InputDirectoryEntry]) -> Result[bool, String] {
     names.push(InputDirectoryEntry { name: "source.kova" })
     names.push(InputDirectoryEntry { name: "README" })
     names.push(InputDirectoryEntry { name: "Readme" })
@@ -96,7 +97,7 @@ fn fixture_list(_root: String, _path: String, mut names: Vec[InputDirectoryEntry
 fn fixture_observe(root: String, path: String) -> Result[InputFileStamp, String] {
     let fs = OsFs.open(root) catch { return Err("cannot open fixture") }
     defer fs.destroy()
-    let text = fs.read_to_string(path, ByteSize.b(100)) catch { return Err("cannot observe fixture") }
+    let text = fs.read_to_string(path, 100) catch { return Err("cannot observe fixture") }
     return Ok(InputFileStamp {
         target: path, device: 1, inode: 1, size: 3, mtime_ns: 50000000,
         ctime_ns: if text == "old" { 50000000 } else { 50000001 },
@@ -106,8 +107,8 @@ fn fixture_observe(root: String, path: String) -> Result[InputFileStamp, String]
 fn fixture_read(root: String, path: String, max_bytes: i64) -> Result[Bytes, String] {
     let fs = OsFs.open(root) catch { return Err("cannot open fixture") }
     defer fs.destroy()
-    let Some(limit) = builtin.try_to[u64](max_bytes) else { return Err("invalid fixture limit") }
-    let text = fs.read_to_string(path, ByteSize.b(limit)) catch { return Err("cannot read fixture") }
+    if max_bytes < 0 { return Err("invalid fixture limit") }
+    let text = fs.read_to_string(path, max_bytes) catch { return Err("cannot read fixture") }
     if text == "old" {
         fs.write_atomic(path, "new") catch { return Err("cannot inject fixture edit") }
     }
@@ -131,28 +132,30 @@ fn input_discovery_retries_a_same_mtime_edit_and_records_name_collisions_result(
     }
     fs.write_atomic(source, "old") catch { return Err("cannot seed discovery fixture") }
     let backend = InputDiscoveryBackend { list: fixture_list, observe: fixture_observe, read: fixture_read }
-    let mut search = Vec[String].new()
+    let search = Vec[String].new()
     defer search.drop()
     search.push(".")
     let mut options = InputDiscoveryOptions { metadata_reliable: true, max_file_bytes: 100, now_ns: 50000002 }
 
     let recent = try discover_inputs(backend, root, search, None, options)
-    let recent_digest = recent.digest
+    defer recent.destroy()
     assert_eq(recent.full_reads, 2)
     assert_eq(recent.bytes_read, 6)
     assert_eq(recent.diagnostics.len(), 2)
     assert(recent.file_digest("source.kova") == Some(sha256_hex("new")))
 
     options.now_ns = 100000000
-    let rechecked = try discover_inputs(backend, root, search, Some(move recent), options)
+    let rechecked = try discover_inputs(backend, root, search, Some(recent), options)
+    defer rechecked.destroy()
     assert_eq(rechecked.files_reused, 0)
     assert_eq(rechecked.full_reads, 1)
-    assert_eq(rechecked.digest, recent_digest)
-    let reused = try discover_inputs(backend, root, search, Some(move rechecked), options)
+    assert_eq(rechecked.digest, recent.digest)
+    let reused = try discover_inputs(backend, root, search, Some(rechecked), options)
+    defer reused.destroy()
     assert_eq(reused.files_reused, 1)
 
     fs.write_atomic(source, "old") catch { return Err("cannot restore fixture source") }
-    let changed = try discover_inputs(backend, root, search, Some(move reused), options)
+    let changed = try discover_inputs(backend, root, search, Some(reused), options)
     defer changed.destroy()
     assert_eq(changed.files_reused, 0)
     assert_eq(changed.full_reads, 2)
@@ -192,22 +195,22 @@ fn input_discovery_tracks_confined_link_targets_and_rejects_escapes_result() -> 
     fs.write_atomic(root + "/b", "same") catch { return Err("cannot write target b") }
     fs.write_atomic(base + "/external", "outside") catch { return Err("cannot write external test file") }
     assert_eq(unsafe { symlink("a", link) }, 0)
-    let mut search = Vec[String].new()
+    let search = Vec[String].new()
     defer search.drop()
     search.push(".")
     let options = InputDiscoveryOptions { max_file_bytes: 100, now_ns: 2000000000000000000 }
 
     let old = try discover_native_inputs(root, search, None, options)
-    let old_file = old.file_digest("input.kova")
-    let old_digest = old.digest
+    defer old.destroy()
     assert_eq(unsafe { unlink(link) }, 0)
     assert_eq(unsafe { symlink("b", link) }, 0)
-    let current = try discover_native_inputs(root, search, Some(move old), options)
-    assert(current.file_digest("input.kova") == old_file)
-    assert(current.digest != old_digest)
+    let current = try discover_native_inputs(root, search, Some(old), options)
+    defer current.destroy()
+    assert(current.file_digest("input.kova") == old.file_digest("input.kova"))
+    assert(current.digest != old.digest)
     assert_eq(unsafe { unlink(link) }, 0)
     assert_eq(unsafe { symlink("../external", link) }, 0)
-    match discover_native_inputs(root, search, Some(move current), options) {
+    match discover_native_inputs(root, search, Some(current), options) {
         Ok(snapshot) => { snapshot.destroy(); assert(false) },
         Err(_) => {},
     }

@@ -25,21 +25,21 @@ fn base_env() -> CacheableEnvKey {
 
 // The first byte counts work in the test. The remaining bytes are the
 // deterministic result for this derivation's data revision.
-fn derive(_env: CacheableEnvKey, mut input: Bytes) -> Result[Bytes, CacheableError] {
+fn derive(_env: CacheableEnvKey, input: Bytes) -> Result[Bytes, CacheableError] {
     let Some(calls) = input.at(0) else { return Err(CacheableError.DerivationFailed) }
     input.set(0, calls + 1) catch { return Err(CacheableError.DerivationFailed) }
-    let value = input.slice_copy(1, input.len()) catch { return Err(CacheableError.OutOfMemory) }
+    let value = input.slice_owned(1, input.len()) catch { return Err(CacheableError.OutOfMemory) }
     return Ok(value)
 }
 
-fn assert_called(input: []u8, expected: u8) {
-    let count = input[0]
+fn assert_called(input: Bytes, expected: u8) {
+    let Some(count) = input.at(0) else { assert_msg(false, "missing call counter"); return }
     assert_eq(count, expected)
 }
 
 fn assert_cache_error(result: Result[Bytes, CacheableError], expected: CacheableError) {
     match result {
-        Ok(move value) => { value.drop(); assert_msg(false, "expected cacheable error") },
+        Ok(value) => { value.drop(); assert_msg(false, "expected cacheable error") },
         Err(error) => { assert_eq(error, expected) },
     }
 }
@@ -50,7 +50,7 @@ fn test_cacheable_env_dimensions() -> Result[void, String] {
     defer memo.destroy()
     let quota = CacheableQuota.create(100) catch { return Err("create quota") }
     defer quota.destroy()
-    let mut input = Bytes.from_str("0row") catch { return Err("allocate input") }
+    let input = Bytes.owned_from_str("0row") catch { return Err("allocate input") }
     defer input.drop()
     input.set(0, 0) catch { return Err("initialize counter") }
     let base = base_env()
@@ -73,12 +73,12 @@ fn test_cacheable_env_dimensions() -> Result[void, String] {
         assert(!cacheable_env_matches(base, changed))
         let miss = memo.evaluate(changed, input, 4, quota, derive) catch { return Err("derive changed environment") }
         defer miss.drop()
-        assert(miss.eq(baseline.as_slice()))
-        assert_called(input.as_slice(), dimension + 2)
+        assert(miss.eq(baseline))
+        assert_called(input, dimension + 2)
         let hit = memo.evaluate(changed, input, 4, quota, derive) catch { return Err("read changed environment") }
         defer hit.drop()
-        assert(hit.eq(baseline.as_slice()))
-        assert_called(input.as_slice(), dimension + 2)
+        assert(hit.eq(baseline))
+        assert_called(input, dimension + 2)
         dimension += 1
     }
     assert_eq(memo.len(), 10)
@@ -100,7 +100,7 @@ fn test_cacheable_quota_equivalence() -> Result[void, String] {
     defer exact.destroy()
     let exact_cold = CacheableQuota.create(5760) catch { return Err("create exact recompute quota") }
     defer exact_cold.destroy()
-    let mut input = Bytes.from_str("0view-model") catch { return Err("allocate input") }
+    let input = Bytes.owned_from_str("0view-model") catch { return Err("allocate input") }
     defer input.drop()
     input.set(0, 0) catch { return Err("initialize counter") }
     let key = base_env()
@@ -111,13 +111,15 @@ fn test_cacheable_quota_equivalence() -> Result[void, String] {
     assert_cache_error(memo.evaluate(key, input, 5760, low, derive), CacheableError.UserQuotaExceeded)
     assert_cache_error(recompute.evaluate(key, input, 5760, low, derive), CacheableError.UserQuotaExceeded)
     assert_eq(low.remaining_bytes(), 1024)
-    assert_called(input.as_slice(), 1)
+    assert_called(input, 1)
 
     let warm = memo.evaluate(key, input, 5760, exact, derive) catch { return Err("use exact hit quota") }
-    assert_called(input.as_slice(), 1)
+    defer warm.drop()
+    assert_called(input, 1)
     let cold = recompute.evaluate(key, input, 5760, exact_cold, derive) catch { return Err("use exact recompute quota") }
-    assert_called(input.as_slice(), 2)
-    assert(warm.eq(cold.as_slice()))
+    defer cold.drop()
+    assert_called(input, 2)
+    assert(warm.eq(cold))
     assert_eq(exact.remaining_bytes(), 0)
     assert_eq(exact_cold.remaining_bytes(), 0)
     assert_eq(recompute.len(), 0)
@@ -125,7 +127,7 @@ fn test_cacheable_quota_equivalence() -> Result[void, String] {
     // A changed resource footprint is evaluated again under its own charge.
     let revised = memo.evaluate(key, input, 1000, low, derive) catch { return Err("derive revised footprint") }
     defer revised.drop()
-    assert_called(input.as_slice(), 3)
+    assert_called(input, 3)
     assert_eq(low.remaining_bytes(), 24)
     assert_eq(memo.len(), 1)
     assert_cache_error(memo.evaluate(key, input, -1, low, derive), CacheableError.InvalidFootprint)
@@ -141,7 +143,7 @@ fn test_cacheable_eviction() -> Result[void, String] {
     defer memo.destroy()
     let quota = CacheableQuota.create(100) catch { return Err("create quota") }
     defer quota.destroy()
-    let mut input = Bytes.from_str("0abc") catch { return Err("allocate input") }
+    let input = Bytes.owned_from_str("0abc") catch { return Err("allocate input") }
     defer input.drop()
     input.set(0, 0) catch { return Err("initialize counter") }
     let a = base_env()
@@ -149,50 +151,50 @@ fn test_cacheable_eviction() -> Result[void, String] {
     b.data_revision = 2
     let mut c = base_env()
     c.data_revision = 3
-    let mut first = memo.evaluate(a, input, 4, quota, derive) catch { return Err("store first value") }
+    let first = memo.evaluate(a, input, 4, quota, derive) catch { return Err("store first value") }
     defer first.drop()
     first.set(0, 120) catch { return Err("mutate returned value") }
     let second = memo.evaluate(b, input, 4, quota, derive) catch { return Err("store second value") }
     defer second.drop()
     let hit = memo.evaluate(a, input, 4, quota, derive) catch { return Err("read cached copy") }
     defer hit.drop()
-    assert(hit.eq(second.as_slice()))
-    assert(!hit.eq(first.as_slice()))
-    assert_called(input.as_slice(), 2)
+    assert(hit.eq(second))
+    assert(!hit.eq(first))
+    assert_called(input, 2)
 
     let third = memo.evaluate(c, input, 4, quota, derive) catch { return Err("evict first entry") }
     defer third.drop()
     assert_eq(memo.len(), 2)
     let again = memo.evaluate(a, input, 4, quota, derive) catch { return Err("recompute oldest entry") }
     defer again.drop()
-    assert_called(input.as_slice(), 4)
-    assert(again.eq(second.as_slice()))
+    assert_called(input, 4)
+    assert(again.eq(second))
 
-    let mut large = Bytes.from_str("0longer") catch { return Err("allocate larger input") }
+    let large = Bytes.owned_from_str("0longer") catch { return Err("allocate larger input") }
     defer large.drop()
     large.set(0, 0) catch { return Err("initialize larger counter") }
     let longer = memo.evaluate(b, large, 8, quota, derive) catch { return Err("store larger value") }
     defer longer.drop()
     assert_eq(memo.len(), 1)
-    let mut oversize = Bytes.from_str("0oversized") catch { return Err("allocate oversized input") }
+    let oversize = Bytes.owned_from_str("0oversized") catch { return Err("allocate oversized input") }
     defer oversize.drop()
     oversize.set(0, 0) catch { return Err("initialize oversized counter") }
     let one = memo.evaluate(c, oversize, 10, quota, derive) catch { return Err("compute oversized value") }
     defer one.drop()
     let two = memo.evaluate(c, oversize, 10, quota, derive) catch { return Err("recompute oversized value") }
     defer two.drop()
-    assert(one.eq(two.as_slice()))
-    assert_called(oversize.as_slice(), 2)
+    assert(one.eq(two))
+    assert_called(oversize, 2)
     assert_eq(memo.len(), 1)
 
     memo.clear()
     assert_eq(memo.len(), 0)
     let after_clear = memo.evaluate(a, input, 4, quota, derive) catch { return Err("recompute after clear") }
     defer after_clear.drop()
-    assert_called(input.as_slice(), 5)
-    assert(after_clear.eq(second.as_slice()))
+    assert_called(input, 5)
+    assert(after_clear.eq(second))
 
-    let empty = Bytes.try_with_capacity(0) catch { return Err("allocate empty input") }
+    let empty = Bytes.owned_with_capacity(0) catch { return Err("allocate empty input") }
     defer empty.drop()
     let before_failure = quota.remaining_bytes()
     assert_cache_error(memo.evaluate(b, empty, 4, quota, derive), CacheableError.DerivationFailed)

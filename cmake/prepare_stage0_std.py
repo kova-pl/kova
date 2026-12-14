@@ -163,6 +163,9 @@ def prepare_sources(checkout, root, mem_source="mem.kova", *, portable_seed=Fals
             for entry in archive.namelist():
                 if not entry.endswith(".kova"):
                     continue
+                # Whitebox fixtures use OsFs with the pinned io.Writer and Bytes APIs.
+                if entry.startswith("std/fs/") and not stage1_tests:
+                    continue
                 path = Path(archive.extract(entry, root))
                 stage_std_source(path, path, portable_seed=portable_seed)
         compatible = re.sub(

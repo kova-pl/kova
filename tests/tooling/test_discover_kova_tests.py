@@ -90,6 +90,12 @@ class DiscoveryTests(Fixture):
             expected,
         )
 
+    def test_filter_matches_whole_suite(self):
+        expected = discover.discover(self.root, ["tests/conformance"])
+        for name in ("tests/conformance", "conformance"):
+            with self.subTest(name=name):
+                self.assertEqual(discover.discover(self.root, self.suites, filter_glob=name), expected)
+
     def test_filter_matches_relative_path_or_filename(self):
         suites = discover.discover(self.root, self.suites, filter_glob="nested/*")
         self.assertEqual(
