@@ -67,10 +67,17 @@ class ProgressiveLintTests(CliTest):
             ("kib", "9007199254740992", True),
             ("mib", "8796093022208", True),
             ("gib", "8589934592", True),
+            ("tib", "8388608", True),
             ("kb", "9223372036854776", True),
             ("mb", "9223372036855", True),
             ("gb", "9223372037", True),
-            ("gb", "18446744073709551615", True),
+            ("tb", "9223373", True),
+            ("gb", "18446744073709551615", False),
+            ("gib", "18446744073709551615", False),
+            ("tib", "16777215", True),
+            ("tib", "16777216", False),
+            ("tb", "18446744", True),
+            ("tb", "18446745", False),
             ("gib", "8589934591", False),
         ):
             with self.subTest(unit=unit, literal=literal):
