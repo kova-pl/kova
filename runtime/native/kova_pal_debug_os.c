@@ -29,6 +29,7 @@
 #if defined(_WIN32)
 #include <wchar.h>
 #include <ws2tcpip.h>
+#include "kova_pal_windows_env.h"
 typedef SOCKET signal_fd_t;
 #define SIGNAL_INVALID INVALID_SOCKET
 #else
@@ -163,38 +164,11 @@ static wchar_t* process_widen(const char* text) {
     return wide;
 }
 
-// Keep the inherited UTF-16 environment sorted and double-NUL terminated.
-// Windows keys are case-insensitive, including when replacing a previous edit.
 static wchar_t* child_environment(const char* const overrides[]) {
     wchar_t* inherited = GetEnvironmentStringsW();
     if (!inherited) return NULL;
-    size_t used = 0;
-    while (inherited[used]) used += wcslen(inherited + used) + 1;
-    wchar_t* block = malloc((used + 1) * sizeof(*block));
-    if (block) memcpy(block, inherited, (used + 1) * sizeof(*block));
+    wchar_t* block = build_windows_environment(inherited, overrides, process_widen);
     FreeEnvironmentStringsW(inherited);
-    if (!block) return NULL;
-    for (size_t i = 0; overrides[i]; ++i) {
-        wchar_t* pair = process_widen(overrides[i]);
-        wchar_t* eq = pair ? wcschr(pair, L'=') : NULL;
-        if (!eq || eq == pair) { free(pair); free(block); return NULL; }
-        size_t pos = 0, old = 0, len = wcslen(pair) + 1;
-        while (pos < used) {
-            const wchar_t* entry = block + pos;
-            size_t key = 1 + wcscspn(entry + 1, L"=");
-            int cmp = CompareStringOrdinal(entry, (int)key, pair, (int)(eq - pair), TRUE);
-            if (cmp == CSTR_EQUAL) old = wcslen(entry) + 1;
-            if (cmp != CSTR_LESS_THAN) break;
-            pos += wcslen(entry) + 1;
-        }
-        wchar_t* next = realloc(block, (used + len + 1) * sizeof(*block));
-        if (!next) { free(pair); free(block); return NULL; }
-        block = next;
-        memmove(block + pos + len, block + pos + old, (used - pos - old + 1) * sizeof(*block));
-        memcpy(block + pos, pair, len * sizeof(*block));
-        used = used - old + len;
-        free(pair);
-    }
     return block;
 }
 
