@@ -95,59 +95,59 @@ fn hoc_hex(text: String, size: i64, pad: bool) -> Result[Bytes, String] {
 fn hoc_split(text: String, ch: i64) -> i64 {
     for i in 0..str_len(text) { if str_at(text, i) == ch { return i } }; return -1
 }
-fn hoc_json_take(c: ObsJsonCursor, ch: i64) -> bool {
-    obs_json_ws(c)
-    if obs_json_at(c) != ch { return false }; obs_json_move(c, 1); return true
+fn hoc_json_take(mut c: ObsJsonCursor, ch: i64) -> bool {
+    obs_json_ws(mut c)
+    if obs_json_at(c) != ch { return false }; obs_json_move(mut c, 1); return true
 }
-fn hoc_json_scalar(c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u64, String] {
-    obs_json_ws(c); let negative = signed && obs_json_at(c) == 45
-    if negative { obs_json_move(c, 1) }
+fn hoc_json_scalar(mut c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u64, String] {
+    obs_json_ws(mut c); let negative = signed && obs_json_at(c) == 45
+    if negative { obs_json_move(mut c, 1) }
     let start = c.pos.index_get(0)
-    while obs_json_digit(obs_json_at(c)) { obs_json_move(c, 1) }
+    while obs_json_digit(obs_json_at(c)) { obs_json_move(mut c, 1) }
     let value = try hoc_number(str_slice(c.text, start, c.pos.index_get(0)), if negative { 9223372036854775808 } else { maximum })
     return Ok(if negative && value != 0 { (~value) + 1 } else { value })
 }
 fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
     let text = unsafe { keel_read_file(path) }; let paths = Vec[String].new(); defer paths.drop()
-    if obs_json_redact(text, false, paths).is_none() { return Err("invalid lease plan JSON") }
-    let c = obs_json_cursor(text); defer c.pos.drop()
-    if !hoc_json_take(c, 123) { return Err("lease plan must be an object") }
+    if obs_json_redact(text, false, paths.as_slice()).is_none() { return Err("invalid lease plan JSON") }
+    let mut c = obs_json_cursor(text); defer c.pos.drop()
+    if !hoc_json_take(mut c, 123) { return Err("lease plan must be an object") }
     let mut bytes = Bytes.try_with_capacity(512) catch { return Err("out of memory") }
     let mut have_site = false; let mut have_plan = false
     while true {
-        obs_json_ws(c); let Some(name) = obs_json_string(c, true) else { bytes.drop(); return Err("invalid lease plan field") }
-        if !hoc_json_take(c, 58) { bytes.drop(); return Err("invalid lease plan field") }
+        obs_json_ws(mut c); let Some(name) = obs_json_string(mut c, true) else { bytes.drop(); return Err("invalid lease plan field") }
+        if !hoc_json_take(mut c, 58) { bytes.drop(); return Err("invalid lease plan field") }
         if name == "site_id" && !have_site {
-            let value = hoc_json_scalar(c, 4294967295, false) catch { bytes.drop(); return Err("invalid site_id") }
+            let value = hoc_json_scalar(mut c, 4294967295, false) catch { bytes.drop(); return Err("invalid site_id") }
             let _set = site.set(0, builtin.lossy_to[u32](value)); have_site = true
         } else if name == "instructions" && !have_plan {
             have_plan = true
-            if !hoc_json_take(c, 91) { bytes.drop(); return Err("invalid instructions") }
-            if !hoc_json_take(c, 93) {
+            if !hoc_json_take(mut c, 91) { bytes.drop(); return Err("invalid instructions") }
+            if !hoc_json_take(mut c, 93) {
                 while true {
-                    if bytes.len() >= 512 || !hoc_json_take(c, 123) { bytes.drop(); return Err("invalid instruction count or object") }
+                    if bytes.len() >= 512 || !hoc_json_take(mut c, 123) { bytes.drop(); return Err("invalid instruction count or object") }
                     let start = bytes.len(); bytes.set_len(start + 16)
                     let fields = Vec[String].new(); defer fields.drop()
-                    if !hoc_json_take(c, 125) {
+                    if !hoc_json_take(mut c, 125) {
                         while true {
-                            obs_json_ws(c); let Some(key) = obs_json_string(c, true) else { bytes.drop(); return Err("invalid instruction field") }
+                            obs_json_ws(mut c); let Some(key) = obs_json_string(mut c, true) else { bytes.drop(); return Err("invalid instruction field") }
                             for prior in fields { if prior == key { bytes.drop(); return Err("duplicate instruction field") } }; fields.push(key)
-                            if !hoc_json_take(c, 58) { bytes.drop(); return Err("invalid instruction field") }
+                            if !hoc_json_take(mut c, 58) { bytes.drop(); return Err("invalid instruction field") }
                             let offset = if key == "op" { 0 } else if key == "dst" { 1 } else if key == "src0" { 2 } else if key == "src1" { 3 } else if key == "field_idx" { 4 } else if key == "imm" { 8 } else { -1 }
                             if offset < 0 { bytes.drop(); return Err("unknown instruction field") }
-                            let value = hoc_json_scalar(c, if offset < 4 { 255 } else if offset == 4 { 4294967295 } else { 9223372036854775807 }, offset == 8) catch { bytes.drop(); return Err("invalid instruction scalar") }
+                            let value = hoc_json_scalar(mut c, if offset < 4 { 255 } else if offset == 4 { 4294967295 } else { 9223372036854775807 }, offset == 8) catch { bytes.drop(); return Err("invalid instruction scalar") }
                             let _put = obs_write_le(mut bytes, start + offset, if offset < 4 { 1 } else if offset == 4 { 4 } else { 8 }, value)
-                            if hoc_json_take(c, 125) { break }
-                            if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid instruction") }
+                            if hoc_json_take(mut c, 125) { break }
+                            if !hoc_json_take(mut c, 44) { bytes.drop(); return Err("invalid instruction") }
                         }
                     }
-                    if hoc_json_take(c, 93) { break }
-                    if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid instructions") }
+                    if hoc_json_take(mut c, 93) { break }
+                    if !hoc_json_take(mut c, 44) { bytes.drop(); return Err("invalid instructions") }
                 }
             }
         } else { bytes.drop(); return Err("unknown or duplicate lease plan field") }
-        if hoc_json_take(c, 125) { break }
-        if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid lease plan") }
+        if hoc_json_take(mut c, 125) { break }
+        if !hoc_json_take(mut c, 44) { bytes.drop(); return Err("invalid lease plan") }
     }
     if !have_site || !have_plan || site.index_get(0) == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
     return Ok(bytes)
@@ -388,7 +388,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         if reply.payload.len() == 0 { return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 }) }
         let json = reply.payload.to_str() catch { return Err("invalid catalog JSON") }
         let paths = Vec[String].new(); defer paths.drop()
-        if obs_json_redact(json, false, paths).is_none() { return Err("invalid catalog JSON") }
+        if obs_json_redact(json, false, paths.as_slice()).is_none() { return Err("invalid catalog JSON") }
         if str_len(json) > budget { return Err("catalog exceeds token budget") }
         println(json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
     }
