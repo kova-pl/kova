@@ -1033,6 +1033,7 @@ if(WIN32)
     # upstream of the compiler that produces the native observation object.
     add_library(keel_seed_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
     target_include_directories(keel_seed_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_seed_obs_uds)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
