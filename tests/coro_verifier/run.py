@@ -62,9 +62,11 @@ def noop_verifier_gate(compiler, work, env, opt):
         encoding="utf-8")
     (project / "src" / "main.kova").write_text(
         "package noop_gate\nimport leaf\npub fn main() -> i64 { return value() }\n", encoding="utf-8")
-    cache = str(work / "noop-cache")
+    # Keep background GC from taking the exclusive cache lock between builds.
+    cache = str(work / "cas")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="1",
                KEEL_CGU_CACHE="1", KEEL_CGU_COUNT="", KEEL_NO_CACHE="0", KEEL_CACHE_DIR=cache,
+               KOVA_CACHE_DIR=cache, KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
                KEEL_GLOBAL_CACHE_DIR=cache, KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="",
                KEEL_DEBUG_FRONTEND="1", CI="")
     exe = project / ("program.exe" if os.name == "nt" else "program")
