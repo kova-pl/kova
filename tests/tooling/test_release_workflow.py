@@ -75,7 +75,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_macos_test_concurrency_and_compiler_stack(self):
         job = self.workflow["jobs"]["macos-arm64"]
         tests = self.step(job, "Test the public Stage-1 compiler and native libraries")
-        self.assertIn('ctest --test-dir "$BUILD_DIR" --parallel 2 --output-on-failure', tests["run"])
+        self.assertIn('ctest --test-dir "$BUILD_DIR" --parallel 2 -LE release_bootstrap --output-on-failure', tests["run"])
+        bootstrap = self.step(job, "Full stage 2/3 bootstrap reproducibility")
+        self.assertIn('-L release_bootstrap --no-tests=error', bootstrap["run"])
         audit = self.step(job, "Verify zero external dylibs on macOS")["run"]
         self.assertIn('stacksize=$(otool -l "$BUILD_DIR/kova"', audit)
         self.assertIn('$2 == "LC_MAIN"', audit)
