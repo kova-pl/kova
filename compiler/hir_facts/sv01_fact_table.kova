@@ -314,7 +314,7 @@ pub fn proof_fact_table_digest(table: HirProofFactTable) -> String {
 }
 
 /// Serializes a `HirProofFactTable` into a canonical, BLAKE3-authenticated JSON envelope.
-/// Wire layout (closed 7-element tuple):
+/// Wire layout (closed 8-element tuple):
 /// `[format, schema_version, target_triple, digest_hex, contract_count, overflow_count, bounds_count, payload_object]`
 pub fn serialize_proof_fact_table(table: HirProofFactTable) -> String {
     let schema_i64 = builtin.to[i64](table.schema_version)
@@ -339,6 +339,63 @@ fn wire_next(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
     return Ok(void)
 }
 
+struct PayloadArrayCounts {
+    contracts: i64 = 0,
+    overflow_facts: i64 = 0,
+    bounds_facts: i64 = 0,
+}
+
+@no_suspend
+fn count_json_array_elems(cursor: JsonCursor) -> Result[i64, JsonDecodeErr] {
+    try cursor.expect_array_start()
+    let mut count: i64 = 0
+    while try cursor.next_array_elem() {
+        try cursor.skip_value()
+        count += 1
+    }
+    return Ok(count)
+}
+
+@no_suspend
+fn parse_payload_counts(payload_raw: String) -> Result[PayloadArrayCounts, Sv01DiagCode] {
+    let cursor = JsonCursor.create(payload_raw)
+    cursor.expect_object_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut seen_contracts = false
+    let mut seen_overflow = false
+    let mut seen_bounds = false
+    let mut contracts: i64 = 0
+    let mut overflow_facts: i64 = 0
+    let mut bounds_facts: i64 = 0
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err(Sv01DiagCode.WireMalformed) }
+        let Some(field) = field_opt else { break }
+        if field == "contracts" {
+            if seen_contracts { return Err(Sv01DiagCode.WireMalformed) }
+            seen_contracts = true
+            contracts = count_json_array_elems(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "overflow_facts" {
+            if seen_overflow { return Err(Sv01DiagCode.WireMalformed) }
+            seen_overflow = true
+            overflow_facts = count_json_array_elems(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "bounds_facts" {
+            if seen_bounds { return Err(Sv01DiagCode.WireMalformed) }
+            seen_bounds = true
+            bounds_facts = count_json_array_elems(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+    }
+    cursor.expect_eof() catch { return Err(Sv01DiagCode.WireMalformed) }
+    if !seen_contracts || !seen_overflow || !seen_bounds {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
+    return Ok(PayloadArrayCounts {
+        contracts: contracts,
+        overflow_facts: overflow_facts,
+        bounds_facts: bounds_facts,
+    })
+}
+
 fn parse_header_inner(wire_json: String) -> Result[ProofFactTableHeader, Sv01DiagCode] {
     let cursor = JsonCursor.create(wire_json)
     cursor.expect_array_start() catch { return Err(Sv01DiagCode.WireMalformed) }
@@ -359,6 +416,9 @@ fn parse_header_inner(wire_json: String) -> Result[ProofFactTableHeader, Sv01Dia
     let overflow_count = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
     wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
     let bounds_count = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+    if contract_count < 0 || overflow_count < 0 || bounds_count < 0 {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
     wire_next(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
     let payload_raw = cursor.read_raw_value() catch { return Err(Sv01DiagCode.WireMalformed) }
     let has_extra = cursor.next_array_elem() catch { return Err(Sv01DiagCode.WireMalformed) }
@@ -367,14 +427,20 @@ fn parse_header_inner(wire_json: String) -> Result[ProofFactTableHeader, Sv01Dia
     if compute_wire_digest(schema_version, target_triple, payload_raw) != digest_hex {
         return Err(Sv01DiagCode.WireDigestMismatch)
     }
+    let derived = try parse_payload_counts(payload_raw)
+    if contract_count != derived.contracts ||
+        overflow_count != derived.overflow_facts ||
+        bounds_count != derived.bounds_facts {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
     return Ok(ProofFactTableHeader {
         format: format,
         schema_version: schema_version,
         target_triple: target_triple,
         digest_hex: digest_hex,
-        contract_count: contract_count,
-        overflow_count: overflow_count,
-        bounds_count: bounds_count,
+        contract_count: derived.contracts,
+        overflow_count: derived.overflow_facts,
+        bounds_count: derived.bounds_facts,
     })
 }
 

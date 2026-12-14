@@ -34,6 +34,7 @@ import stage1.hir_facts.sv01_fact_table.{
     query_site_proof_flags, serialize_proof_fact_table,
 }
 import std.collections.{Vec}
+import std.crypto.{blake3_hex}
 
 fn sample_item(name: String) -> StableItemIdentity {
     return StableItemIdentity {
@@ -403,5 +404,123 @@ fn test_sv01_fact_table_and_wire_serialization() {
     match parse_proof_fact_table_header(bad_schema) {
         Err(Sv01DiagCode.WireSchemaMismatch) => {},
         _ => assert(false),
+    }
+}
+
+@test("SV-01 wire parser rejects header count mismatch, negative counts, and unexpected payload while accepting valid empty table")
+fn test_header_count_mismatch() {
+    let empty_table = proof_fact_table_new("x86_64-unknown-linux-gnu")
+    defer proof_fact_table_drop(move empty_table)
+
+    // Positive case: valid empty table round-trips cleanly with zero counts
+    let valid_empty_wire = serialize_proof_fact_table(empty_table)
+    let empty_digest = proof_fact_table_digest(empty_table)
+    match parse_proof_fact_table_header(valid_empty_wire) {
+        Ok(hdr) => {
+            assert_eq(hdr.format, SV01_PROOF_WIRE_FORMAT_V1)
+            assert_eq(hdr.schema_version, builtin.to[i64](SV01_PROOF_FACT_SCHEMA_V1))
+            assert_eq(hdr.target_triple, "x86_64-unknown-linux-gnu")
+            assert_eq(hdr.digest_hex, empty_digest)
+            assert_eq(hdr.contract_count, 0)
+            assert_eq(hdr.overflow_count, 0)
+            assert_eq(hdr.bounds_count, 0)
+        },
+        Err(_) => assert(false),
+    }
+
+    // Negative case 1: empty payload with valid digest, but mutated overflow_count=1 must be rejected
+    let mismatched_overflow = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        empty_digest + "\",0,1,0,{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[]}]"
+    match parse_proof_fact_table_header(mismatched_overflow) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative case 2: negative header count must be rejected
+    let negative_count = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        empty_digest + "\",-1,0,0,{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[]}]"
+    match parse_proof_fact_table_header(negative_count) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative case 3: unexpected payload structure (extra field) with valid digest must be rejected
+    let extra_payload = "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[],\"extra\":[]}"
+    let extra_digest = blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n1\nx86_64-unknown-linux-gnu\n" + extra_payload)
+    let bad_extra_wire = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        extra_digest + "\",0,0,0," + extra_payload + "]"
+    match parse_proof_fact_table_header(bad_extra_wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative case 4: non-array field in payload with valid digest must be rejected
+    let non_array_payload = "{\"contracts\":{},\"overflow_facts\":[],\"bounds_facts\":[]}"
+    let non_array_digest = blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n1\nx86_64-unknown-linux-gnu\n" + non_array_payload)
+    let bad_non_array_wire = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        non_array_digest + "\",0,0,0," + non_array_payload + "]"
+    match parse_proof_fact_table_header(bad_non_array_wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test("SV-01 proof_flag_grant rejects negative and undefined required masks while allowing zero")
+fn test_negative_required_mask() {
+    let empty_table = proof_fact_table_new("x86_64-unknown-linux-gnu")
+    defer proof_fact_table_drop(move empty_table)
+
+    let flags_missing = query_site_proof_flags(empty_table, sample_site(404, "missing_site"))
+    // Only required_mask == 0 passes unconditionally
+    assert(proof_flag_grant(flags_missing, 0) catch { false })
+
+    // Negative required_mask on missing site must be rejected
+    match proof_flag_grant(flags_missing, -1) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+    match proof_flag_grant(flags_missing, -16) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+
+    // Undefined bits on missing site must be rejected
+    match proof_flag_grant(flags_missing, 32) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative and undefined bits must also be rejected even on a fully CoveredExact site
+    let flags_full = HirProofFlags {
+        coverage: FactCoverageStatus.CoveredExact,
+        known_mask: 31,
+        proved_mask: 31,
+        proved_no_overflow: true,
+        proved_in_bounds: true,
+    }
+    assert(proof_flag_grant(flags_full, 0) catch { false })
+    assert(proof_flag_grant(flags_full, PROOF_FLAG_NO_OVERFLOW | PROOF_FLAG_IN_BOUNDS) catch { false })
+
+    match proof_flag_grant(flags_full, -1) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+    match proof_flag_grant(flags_full, 32) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+    match proof_flag_grant(flags_full, PROOF_FLAG_NO_OVERFLOW | 64) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
     }
 }
