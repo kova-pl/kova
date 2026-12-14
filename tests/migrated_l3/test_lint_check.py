@@ -255,7 +255,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         """C++ 349-395: relocated compiler and split stdlib import usage."""
         distribution = self.path('split-distribution')
         relocated = stage_distribution_compiler(Path(COMPILER), distribution)
-        for tree in ('std', 'core', 'runtime'):
+        for tree in ('std', 'core', 'runtime', 'x'):
             shutil.copytree(ROOT / tree, distribution / tree)
         main = self.write('main.kova', 'package split_lint\n\nimport std.collections.{HashMap}\n\n@io\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
