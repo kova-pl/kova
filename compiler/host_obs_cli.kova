@@ -30,9 +30,9 @@ fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] {
     if !host_uds_transfer(fd, request, 0, request.len(), true, deadline) { return None }
     let mut reply = Bytes.try_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
     if !host_uds_transfer(fd, reply, 0, 32, false, deadline) { reply.drop(); return None }
-    let size = builtin.lossy_to[i64](obs_read_le(reply, 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
+    let size = builtin.lossy_to[i64](obs_read_le(reply.as_slice(), 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
     if !host_uds_transfer(fd, reply, 32, 32 + size, false, deadline) { reply.drop(); return None }
-    let Some(frame) = obs_decode_frame(reply) else { reply.drop(); return None }; frame.payload.drop()
+    let Some(frame) = obs_decode_frame(mut reply) else { reply.drop(); return None }; frame.payload.drop()
     return Some(reply)
 }
 
@@ -136,7 +136,7 @@ fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
                             let offset = if key == "op" { 0 } else if key == "dst" { 1 } else if key == "src0" { 2 } else if key == "src1" { 3 } else if key == "field_idx" { 4 } else if key == "imm" { 8 } else { -1 }
                             if offset < 0 { bytes.drop(); return Err("unknown instruction field") }
                             let value = hoc_json_scalar(c, if offset < 4 { 255 } else if offset == 4 { 4294967295 } else { 9223372036854775807 }, offset == 8) catch { bytes.drop(); return Err("invalid instruction scalar") }
-                            let _put = obs_write_le(bytes, start + offset, if offset < 4 { 1 } else if offset == 4 { 4 } else { 8 }, value)
+                            let _put = obs_write_le(mut bytes, start + offset, if offset < 4 { 1 } else if offset == 4 { 4 } else { 8 }, value)
                             if hoc_json_take(c, 125) { break }
                             if !hoc_json_take(c, 44) { bytes.drop(); return Err("invalid instruction") }
                         }
@@ -259,7 +259,7 @@ fn hoc_restore_slice(client: ObsClient, target: String, path: String, lease: u64
     for i in 0..builtin.lossy_to[i64](correlated) { slice.correlated.push(lines.index_get(index)); index += 1 }
     client.slices.push(slice); return true
 }
-fn hoc_causal_slice(client: ObsClient, target: String, prefix: String, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
+fn hoc_causal_slice(mut client: ObsClient, target: String, prefix: String, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
     let denied = obs_failure(client.build_id, OBS_DENIED, budget, "cursor")
     let path = prefix + ".cursor-" + cursor
     if cursor != "" {
@@ -268,7 +268,7 @@ fn hoc_causal_slice(client: ObsClient, target: String, prefix: String, lease: u6
         let bytes = hoc_hex(cursor, 16, false) catch { return denied }; bytes.drop()
         if !hoc_restore_slice(client, target, path, lease, tag, cursor) { return denied }
     }
-    let response = obs_client_causal_slice(client, lease, tag, budget, cursor)
+    let response = obs_client_causal_slice(mut client, lease, tag, budget, cursor)
     if response.status != OBS_OK && response.status != OBS_PARTIAL { return response }
     let next_path = prefix + ".cursor-" + response.cursor
     if response.cursor != "" {
@@ -342,25 +342,26 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         if hoc_split(path, 58) >= 0 { return Err("unsupported observability target scheme") }
         unix_path = path; audit_default = path + ".audit"
     }
-    let exchange: fn(Bytes) -> Option[Bytes] = move |wire: Bytes| -> Option[Bytes] {
+    let exchange: fn(Bytes) -> Option[Bytes] = move |mut wire: Bytes| -> Option[Bytes] {
         if !tls { return hoc_unix_exchange(unix_path, wire) }
-        let Some(request) = obs_decode_frame(wire) else { return None }; defer request.payload.drop()
+        let Some(request) = obs_decode_frame(mut wire) else { return None }; defer request.payload.drop()
         let sent = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); let deadline = sent + 3000000000
         let fd = hoc_connect(host, port, deadline)
         if fd < 0 { obs_mtls_debug_status("TCP connect", fd); return None }
-        let session = obs_mtls_connect_fd(fd, host, config, deadline) catch {
+        let mut session = obs_mtls_connect_fd(fd, host, config, deadline) catch {
             obs_mtls_debug("could not establish TLS session"); return None
-        }; defer obs_mtls_session_destroy(session)
-        let mut payload = Bytes.try_with_capacity(request.payload.len() + 256) catch { return None }; defer payload.drop()
+        }; defer obs_mtls_session_destroy(mut session)
+        let mut payload = Bytes.try_with_capacity(request.payload.len() + 256) catch { return None }
         if instance != "" {
             payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
             payload.append_str(instance) catch { return None }
         }
-        payload.append_bytes(request.payload) catch { return None }
-        obs_mtls_send(session, ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: payload }, deadline) catch {
+        payload.append_bytes(request.payload.as_slice()) catch { return None }
+        let mut outbound = ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: move payload }
+        obs_mtls_send(mut session, mut outbound, deadline) catch {
             obs_mtls_debug("could not send request frame"); return None
         }
-        let reply = obs_mtls_receive(session, deadline) catch {
+        let mut reply = obs_mtls_receive(mut session, deadline) catch {
             obs_mtls_debug("could not receive reply frame"); return None
         }; defer reply.payload.drop()
         if reply.opcode != request.opcode || reply.request_id != request.request_id {
@@ -369,18 +370,20 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         let admission = reply.flags & ~builtin.lossy_to[u32](4)
         if reply.flags != 0 {
             if (reply.flags & 4) == 0 || (admission != 512 && admission != 1024) || reply.opcode != 3 || reply.status != OBS_OK || reply.payload.len() != 16 { return None }
-            let remaining = obs_read_le(reply.payload, 8, 8)
+            let remaining = obs_read_le(reply.payload.as_slice(), 8, 8)
             let duration = if remaining > 9223372036854775806 - sent { 9223372036854775806 - sent } else { remaining }
-            let _expiry = obs_write_le(reply.payload, 8, 8, sent + duration)
+            let _expiry = obs_write_le(mut reply.payload, 8, 8, sent + duration)
         }
-        return obs_encode_frame(ObsFrame { opcode: reply.opcode, flags: admission, request_id: reply.request_id, status: reply.status, payload: reply.payload })
+        reply.flags = admission
+        return obs_encode_frame(mut reply)
     }
     if tls && instance == "" {
-        let mut empty = Bytes.try_with_capacity(8) catch { return Err("out of memory") }; defer empty.drop(); empty.set_len(8)
-        let _budget = obs_write_le(empty, 0, 8, builtin.lossy_to[u64](budget))
-        let Some(wire) = obs_encode_frame(ObsFrame { opcode: 2, flags: 2, request_id: 1, status: OBS_OK, payload: empty }) else { return Err("cannot encode catalog request") }; defer wire.drop()
-        let Some(raw) = exchange(wire) else { return Err("cannot read observability catalog") }; defer raw.drop()
-        let Some(reply) = obs_decode_frame(raw) else { return Err("invalid catalog reply") }; defer reply.payload.drop()
+        let mut empty = Bytes.try_with_capacity(8) catch { return Err("out of memory") }; empty.set_len(8)
+        let _budget = obs_write_le(mut empty, 0, 8, builtin.lossy_to[u64](budget))
+        let mut frame = ObsFrame { opcode: 2, flags: 2, request_id: 1, status: OBS_OK, payload: move empty }
+        let Some(wire) = obs_encode_frame(mut frame) else { return Err("cannot encode catalog request") }
+        let Some(mut raw) = exchange(move wire) else { return Err("cannot read observability catalog") }; defer raw.drop()
+        let Some(reply) = obs_decode_frame(mut raw) else { return Err("invalid catalog reply") }; defer reply.payload.drop()
         if reply.flags != 0 { return Err("invalid catalog flags") }
         if reply.payload.len() == 0 { return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 }) }
         let json = reply.payload.to_str() catch { return Err("invalid catalog JSON") }
@@ -392,37 +395,38 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     let token = try hoc_hex(get("--token", unsafe { keel_env_get("KEEL_OBS_TOKEN") }), 32, false); defer token.drop()
     let build = get("--build-id", unsafe { keel_env_get("KEEL_OBS_BUILD_ID") })
     let mut auth = if build != "" { try hoc_hex(build, 32, true) } else {
-        let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }; defer empty.drop()
-        let Some(wire) = obs_encode_frame(ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: empty }) else { return Err("cannot encode manifest request") }; defer wire.drop()
-        let Some(raw) = exchange(wire) else { return Err("cannot read observability instance build ID") }; defer raw.drop()
-        let Some(reply) = obs_decode_frame(raw) else { return Err("invalid manifest reply") }; defer reply.payload.drop()
+        let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }
+        let mut frame = ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: move empty }
+        let Some(wire) = obs_encode_frame(mut frame) else { return Err("cannot encode manifest request") }
+        let Some(mut raw) = exchange(move wire) else { return Err("cannot read observability instance build ID") }; defer raw.drop()
+        let Some(reply) = obs_decode_frame(mut raw) else { return Err("invalid manifest reply") }; defer reply.payload.drop()
         if reply.opcode != 1 || reply.request_id != 1 || reply.flags != 0 || reply.status != OBS_OK || reply.payload.len() != 256 { return Err("invalid manifest reply") }
         reply.payload.slice(0, 32) catch { return Err("out of memory") }
     }; defer auth.drop()
-    auth.append_bytes(token) catch { return Err("out of memory") }
+    auth.append_bytes(token.as_slice()) catch { return Err("out of memory") }
     let audit_path = get("--audit", audit_default)
     let audit: fn(String) -> bool = move |record: String| -> bool {
         return hoc_audit(audit_path, record)
     }
-    let Some(client) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }; defer obs_client_destroy(client)
+    let Some(mut client) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }; defer obs_client_destroy(move client)
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
-    if command == "overview" { return Ok(hoc_print(obs_client_overview(client, budget))) }
+    if command == "overview" { return Ok(hoc_print(obs_client_overview(mut client, budget))) }
     if command == "open" {
         let site = Vec[u32].new(); defer site.drop(); site.push(0)
-        let instructions = try hoc_plan(get("--plan", ""), site); defer instructions.drop()
+        let mut instructions = try hoc_plan(get("--plan", ""), site); defer instructions.drop()
         let text = get("--ttl", "15s"); let ms = ends_with(text, "ms"); let suffix = if ms { 2 } else { 1 }
         if !ms && !ends_with(text, "s") { return Err("TTL requires a duration in s or ms") }
         let ttl = (try hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })) * (if ms { 1 } else { 1000 })
         let key_text = get("--idempotency-key", ""); if key_text == "" { return Err("missing --idempotency-key") }
-        let key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.drop()
-        let response = obs_client_open_lease(client, site.index_get(0), instructions, builtin.lossy_to[u32](ttl), key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
+        let mut key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.drop()
+        let response = obs_client_open_lease(mut client, site.index_get(0), mut instructions, builtin.lossy_to[u32](ttl), mut key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
         if response.status == OBS_OK {
             let lease = client.leases.index_get(0); let path = checkpoint + f".lease-{lease.id}"
             let now = (client.clock)(); let wall = builtin.lossy_to[u64](unsafe { keel_wall_now_ns() }) + (if lease.deadline > now { lease.deadline - now } else { 0 })
             if !hoc_checkpoint_write(client, target, path, f"{lease.id}\n{lease.deadline}\n{wall}\n") {
                 // A lease without durable local state cannot be used by the
                 // next invocation. Roll back the remote admission as well.
-                let rollback = obs_client_close_lease(client, lease.id)
+                let rollback = obs_client_close_lease(mut client, lease.id)
                 if rollback.status != OBS_OK && rollback.status != OBS_EXPIRED {
                     cli_error(f"checkpoint write failed and rollback failed for remote observability lease {lease.id}. The lease may still be active.")
                 }
@@ -434,7 +438,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     let lease = try hoc_number(get("--lease", ""), 18446744073709551615)
     let lease_path = checkpoint + f".lease-{lease}"
     if command == "close" {
-        let response = obs_client_close_lease(client, lease)
+        let response = obs_client_close_lease(mut client, lease)
         // A failed remote close leaves the checkpoint available for retry.
         if response.status == OBS_OK && !hoc_unlink_checkpoint(lease_path, true) {
             cli_error(f"remote observability lease {lease} closed, but its local checkpoint could not be removed")
@@ -443,12 +447,12 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         return Ok(hoc_print(response))
     }
     let _restored = hoc_restore_lease(client, target, lease_path, lease)
-    if command == "causal-slice" { return Ok(hoc_print(hoc_causal_slice(client, target, checkpoint, lease, try hoc_number(get("--request-tag", ""), 18446744073709551615), budget, get("--cursor", "")))) }
+    if command == "causal-slice" { return Ok(hoc_print(hoc_causal_slice(mut client, target, checkpoint, lease, try hoc_number(get("--request-tag", ""), 18446744073709551615), budget, get("--cursor", "")))) }
     let entity = get("--entity", ""); let colon = hoc_split(entity, 58)
     if colon < 0 { return Err("entity requires id:generation") }
     let id = try hoc_number(str_slice(entity, 0, colon), 18446744073709551615)
     let generation = try hoc_number(str_slice(entity, colon + 1, str_len(entity)), 4294967295)
-    return Ok(hoc_print(obs_client_drill_down(client, lease, id, builtin.lossy_to[u32](generation), budget)))
+    return Ok(hoc_print(obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
 }
 // argv includes the executable at index 0 and the subcommand at index 1.
 pub fn host_obs_cli(argv: Vec[String]) -> Option[i64] {
