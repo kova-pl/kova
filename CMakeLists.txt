@@ -4157,3 +4157,15 @@ foreach(_keel_coro_verifier_case IN ITEMS harness harness_2 0 2)
     set_tests_properties(kova_coro_verifier_${_keel_coro_verifier_case} PROPERTIES TIMEOUT 660)
 endforeach()
 set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PROPERTIES TIMEOUT 1200)
+
+# Long-running suites commonly spawn compilers. Reserve at least two CTest
+# slots unless a suite already has a stronger reservation or runs serially.
+get_property(_keel_registered_tests DIRECTORY PROPERTY TESTS)
+foreach(_keel_test IN LISTS _keel_registered_tests)
+    get_property(_keel_timeout TEST "${_keel_test}" PROPERTY TIMEOUT)
+    get_property(_keel_processors TEST "${_keel_test}" PROPERTY PROCESSORS)
+    get_property(_keel_serial TEST "${_keel_test}" PROPERTY RUN_SERIAL)
+    if(_keel_timeout AND _keel_timeout GREATER_EQUAL 300 AND NOT _keel_processors AND NOT _keel_serial)
+        set_property(TEST "${_keel_test}" PROPERTY PROCESSORS 2)
+    endif()
+endforeach()
