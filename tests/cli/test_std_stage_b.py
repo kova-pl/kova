@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tarfile
@@ -21,6 +22,17 @@ from test_kpir_binary_protocol import blake3_256
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from precompile_std import SDK_ABI, publish, seal_generation, validate_metadata, write_archive
+
+
+def depfile_inputs(depfile):
+    # Kova emits one Make rule with forward slashes on Windows. Path
+    # compares separators and case using the host filesystem conventions.
+    rule = depfile.read_text(encoding="utf-8").rstrip("\n")
+    _, inputs = rule.split(": ", 1)
+    return {
+        Path(re.sub(r"\\([ \t#:])", r"\1", item).replace("$$", "$"))
+        for item in re.split(r"(?<!\\) ", inputs)
+    }
 
 
 def sdk_tool(key, fallback):
@@ -249,12 +261,13 @@ class StageBSdkTests(unittest.TestCase):
                 target_flags.append("--libc=" + target.rsplit("-", 1)[1])
             command = ("build", source, *target_flags, f"--emit-depfile={depfile}", "-o", output)
             kova.run(*command)
-            dependencies = depfile.read_text()
+            dependencies = depfile_inputs(depfile)
             for name, row in records["packages"].items():
-                assert str((generation / row["bmeta"]).resolve()) in dependencies, name
-                assert str((generation / row["archive"]).resolve()) in dependencies, name
-            assert "sdk_generic.kova" in dependencies and "sdk_uncached.kova" in dependencies
-            assert "sdk_ready.kova" not in dependencies
+                assert (generation / row["bmeta"]).resolve() in dependencies, name
+                assert (generation / row["archive"]).resolve() in dependencies, name
+            names = {path.name for path in dependencies}
+            assert {"sdk_generic.kova", "sdk_uncached.kova"} <= names
+            assert "sdk_ready.kova" not in names
             if wasm:
                 assert output.read_bytes().startswith(b"\x00asm")
             else:
@@ -268,21 +281,21 @@ class StageBSdkTests(unittest.TestCase):
             # Preserve the metadata fingerprint prefix while changing the body.
             companion.write_bytes(original_companion + b"\n// tampered\n")
             kova.run(*command)
-            dependencies = depfile.read_text()
-            assert str(generic.resolve()) in dependencies
-            assert str((generation / generic_row["archive"]).resolve()) not in dependencies
+            dependencies = depfile_inputs(depfile)
+            assert generic.resolve() in dependencies
+            assert (generation / generic_row["archive"]).resolve() not in dependencies
             if not wasm:
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
             companion.unlink()
             kova.run(*command)
-            assert str((generation / generic_row["archive"]).resolve()) not in depfile.read_text()
+            assert (generation / generic_row["archive"]).resolve() not in depfile_inputs(depfile)
             companion.write_bytes(original_companion)
 
             generic.write_text(generic.read_text().replace("return 1", "return 2"))
             kova.run(*command)
-            dependencies = depfile.read_text()
-            assert records["packages"]["std.sdk_ready"]["archive"] in dependencies
-            assert records["packages"]["std.sdk_generic"]["archive"] not in dependencies
+            dependencies = depfile_inputs(depfile)
+            assert (generation / records["packages"]["std.sdk_ready"]["archive"]).resolve() in dependencies
+            assert (generation / records["packages"]["std.sdk_generic"]["archive"]).resolve() not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 1
@@ -304,14 +317,14 @@ class StageBSdkTests(unittest.TestCase):
             assert original_archive.read_bytes() == original_bytes
             assert (generation / "packages.json").read_bytes() == manifest_bytes
             kova.run(*command)
-            assert str(new_archive.resolve()) in depfile.read_text()
+            assert new_archive.resolve() in depfile_inputs(depfile)
 
             # Swap in a well-formed archive with the wrong digest.
             new_archive.write_bytes(original_bytes)
             kova.run(*command)
-            dependencies = depfile.read_text()
-            assert "sdk_ready.kova" in dependencies
-            assert str(new_archive.resolve()) not in dependencies
+            dependencies = depfile_inputs(depfile)
+            assert ready.resolve() in dependencies
+            assert new_archive.resolve() not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 3
@@ -324,8 +337,9 @@ class StageBSdkTests(unittest.TestCase):
                     (wrong_generation / manifest.name).write_bytes(changed)
                     manifest.write_bytes(changed)
                     kova.run(*command)
-                    dependencies = depfile.read_text()
-                    assert "sdk_ready.kova" in dependencies and "/cache/" not in dependencies
+                    dependencies = depfile_inputs(depfile)
+                    assert ready.resolve() in dependencies
+                    assert all(cache.parent.resolve() not in path.parents for path in dependencies)
 
     def test_concurrent_publication_serializes_cache_and_archive(self):
         with tempfile.TemporaryDirectory() as directory:
