@@ -162,20 +162,20 @@ fn test_metric_series_limit() { with_test_arena(assert_metric_series_limit) }
 fn assert_metric_series_limit() {
     let registry = MetricsRegistry.create_with_series_limit(2) catch { assert(false); return }
     defer registry.destroy()
-    let labels = Vec[MetricLabel].with_capacity(1)
+    let mut labels = Vec[MetricLabel].with_capacity(1)
     defer labels.drop()
     labels.push(MetricLabel.create("route", "first"))
-    let first = registry.counter("requests", "Requests", labels) catch { assert(false); return }
+    let first = registry.counter("requests", "Requests", mut labels) catch { assert(false); return }
     assert(labels.set(0, MetricLabel.create("route", "second")))
-    assert(registry.counter("requests", "Requests", labels).is_ok())
+    assert(registry.counter("requests", "Requests", mut labels).is_ok())
     assert(labels.set(0, MetricLabel.create("route", "third")))
-    match registry.counter("requests", "Requests", labels) {
+    match registry.counter("requests", "Requests", mut labels) {
         Err(ObsErr.SeriesLimitExceeded) => {},
         _ => assert(false),
     }
-    assert(registry.gauge("connections", "Connections", labels).is_ok())
+    assert(registry.gauge("connections", "Connections", mut labels).is_ok())
     assert(labels.set(0, MetricLabel.create("route", "first")))
-    let mut existing = registry.counter("requests_total", "Requests", labels) catch { assert(false); return }
+    let mut existing = registry.counter("requests_total", "Requests", mut labels) catch { assert(false); return }
     assert(existing.inc().is_ok())
     assert(first.value() == 1)
 }
@@ -186,10 +186,10 @@ fn test_registry_counter_openmetrics() { with_test_arena(assert_registry_counter
 fn assert_registry_counter_openmetrics() {
     let registry = MetricsRegistry.create()
     defer registry.destroy()
-    let labels = Vec[MetricLabel].with_capacity(1)
+    let mut labels = Vec[MetricLabel].with_capacity(1)
     defer labels.drop()
     labels.push(MetricLabel.create("method", "GET"))
-    let mut counter = registry.counter("http_requests_total", "Requests", labels) catch { assert(false); return }
+    let mut counter = registry.counter("http_requests_total", "Requests", mut labels) catch { assert(false); return }
     assert(counter.add(7).is_ok())
     assert(counter.render_openmetrics() ==
         "# HELP http_requests Requests\n# TYPE http_requests counter\nhttp_requests_total{method=\"GET\"} 7\n# EOF\n")
@@ -215,30 +215,30 @@ impl OtlpMetricsExporter for TestOtlpExporter {
     fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr] {
         assert(payload.time_unix_nano > 0)
         assert(payload.metrics.len() == 3)
-        let counter = payload.metrics.index_get(0)
-        assert(counter.kind == MetricKind.Counter && counter.name == "http_requests_total")
-        let point = counter.points.index_get(1)
-        let OtlpPointData.Number(value) = point.data else { return Err(ObsErr.ExportFailed) }
-        assert(point.start_time_unix_nano > 0 && point.start_time_unix_nano <= payload.time_unix_nano)
-        assert(value == 320 && point.labels.index_get(0).value == "POST")
-
-        let metric = payload.metrics.index_get(2)
-        assert(metric.name == "response_size" && metric.kind == MetricKind.Histogram)
-        assert(metric.points.len() == 2)
-        let mut i = 0
-        while i < metric.points.len() {
-            let point = metric.points.index_get(i)
-            let OtlpPointData.Histogram(hist) = point.data else { return Err(ObsErr.ExportFailed) }
-            assert(point.labels.len() == 2)
-            assert(point.labels.index_get(0).key == "method" && point.labels.index_get(1).key == "route")
-            assert(hist.count == 480 && hist.sum == 5280 && hist.bounds.len() == 5)
-            assert(hist.bounds.index_get(0) == -3 && hist.bounds.index_get(4) == 30)
-            assert(hist.bucket_counts.len() == 6)
-            assert(hist.bucket_counts.index_get(0) == 160 && hist.bucket_counts.index_get(1) == 0)
-            assert(hist.bucket_counts.index_get(2) == 160 && hist.bucket_counts.index_get(3) == 0)
-            assert(hist.bucket_counts.index_get(4) == 0 && hist.bucket_counts.index_get(5) == 160)
-            i += 1
-        }
+        let timestamp = payload.time_unix_nano
+        assert(payload.metrics.for_each_range(0, 1, |counter| {
+            assert(counter.kind == MetricKind.Counter && counter.name == "http_requests_total")
+            let points = counter.points.as_slice()
+            let OtlpPointData.Number(value) = points[1].data else { assert(false); return }
+            assert(points[1].start_time_unix_nano > 0 && points[1].start_time_unix_nano <= timestamp)
+            assert(value == 320 && points[1].labels.index_get(0).value == "POST")
+        }).is_ok())
+        assert(payload.metrics.for_each_range(2, 3, |metric| {
+            assert(metric.name == "response_size" && metric.kind == MetricKind.Histogram)
+            assert(metric.points.len() == 2)
+            let points = metric.points.as_slice()
+            for i in 0..points.len() {
+                let OtlpPointData.Histogram(hist) = points[i].data else { assert(false); return }
+                assert(points[i].labels.len() == 2)
+                assert(points[i].labels.index_get(0).key == "method" && points[i].labels.index_get(1).key == "route")
+                assert(hist.count == 480 && hist.sum == 5280 && hist.bounds.len() == 5)
+                assert(hist.bounds.index_get(0) == -3 && hist.bounds.index_get(4) == 30)
+                assert(hist.bucket_counts.len() == 6)
+                assert(hist.bucket_counts.index_get(0) == 160 && hist.bucket_counts.index_get(1) == 0)
+                assert(hist.bucket_counts.index_get(2) == 160 && hist.bucket_counts.index_get(3) == 0)
+                assert(hist.bucket_counts.index_get(4) == 0 && hist.bucket_counts.index_get(5) == 160)
+            }
+        }).is_ok())
         return Ok(void)
     }
 }
@@ -249,43 +249,43 @@ fn test_registry() { with_test_arena(assert_registry) }
 fn assert_registry() {
     let registry = MetricsRegistry.create()
     defer registry.destroy()
-    let get = Vec[MetricLabel].new()
+    let mut get = Vec[MetricLabel].new()
     defer get.drop()
-    let post = Vec[MetricLabel].new()
+    let mut post = Vec[MetricLabel].new()
     defer post.drop()
     get.push(MetricLabel.create("route", "/v1/\"a\"\\b\nend"))
     get.push(MetricLabel.create("method", "GET"))
     post.push(MetricLabel.create("method", "POST"))
     post.push(MetricLabel.create("route", "/v2"))
-    let bounds = Vec[i64].new()
+    let mut bounds = Vec[i64].new()
     defer bounds.drop()
     for boundary in [-3, 0, 5, 9, 30] { bounds.push(boundary) }
 
     let help = "Requests\\route\nby method"
-    let Ok(get_counter) = registry.counter("http_requests", help, get) else { assert(false); return }
-    let Ok(post_counter) = registry.counter("http_requests_total", help, post) else { assert(false); return }
-    let Ok(get_gauge) = registry.gauge("net_active", "Active connections", get) else { assert(false); return }
-    let Ok(post_gauge) = registry.gauge("net_active", "Active connections", post) else { assert(false); return }
-    let Ok(get_hist) = registry.histogram("response_size", "Response bytes", get, bounds) else { assert(false); return }
-    let Ok(post_hist) = registry.histogram("response_size", "Response bytes", post, bounds) else { assert(false); return }
-    assert(registry.counter("http_requests", "Different help", get).is_err())
-    assert(registry.gauge("response_size_bucket", "Conflicting sample name", get).is_err())
+    let Ok(get_counter) = registry.counter("http_requests", help, mut get) else { assert(false); return }
+    let Ok(post_counter) = registry.counter("http_requests_total", help, mut post) else { assert(false); return }
+    let Ok(get_gauge) = registry.gauge("net_active", "Active connections", mut get) else { assert(false); return }
+    let Ok(post_gauge) = registry.gauge("net_active", "Active connections", mut post) else { assert(false); return }
+    let Ok(get_hist) = registry.histogram("response_size", "Response bytes", mut get, mut bounds) else { assert(false); return }
+    let Ok(post_hist) = registry.histogram("response_size", "Response bytes", mut post, mut bounds) else { assert(false); return }
+    assert(registry.counter("http_requests", "Different help", mut get).is_err())
+    assert(registry.gauge("response_size_bucket", "Conflicting sample name", mut get).is_err())
     bounds.push(30)
-    assert(registry.histogram("invalid_bounds", "Invalid bounds", get, bounds).is_err())
-    let reordered = Vec[MetricLabel].new()
+    assert(registry.histogram("invalid_bounds", "Invalid bounds", mut get, mut bounds).is_err())
+    let mut reordered = Vec[MetricLabel].new()
     defer reordered.drop()
     reordered.push(get.index_get(1))
     reordered.push(get.index_get(0))
-    let Ok(shared) = registry.counter("http_requests_total", help, reordered) else { assert(false); return }
+    let Ok(shared) = registry.counter("http_requests_total", help, mut reordered) else { assert(false); return }
     reordered.push(get.index_get(0))
-    assert(registry.counter("duplicate_labels", "", reordered).is_err())
+    assert(registry.counter("duplicate_labels", "", mut reordered).is_err())
 
     let manager = TaskMgr.isolated(4, 8)
     defer manager.destroy()
     let mut i = 0
     while i < 4 {
-        assert(manager.spawn(move || { observe_metrics(get_counter, get_gauge, get_hist) }).is_ok())
-        assert(manager.spawn(move || { observe_metrics(post_counter, post_gauge, post_hist) }).is_ok())
+        assert(manager.spawn(move || { with_test_arena(|| { observe_metrics(get_counter, get_gauge, get_hist) }) }).is_ok())
+        assert(manager.spawn(move || { with_test_arena(|| { observe_metrics(post_counter, post_gauge, post_hist) }) }).is_ok())
         i += 1
     }
     assert(manager.join(Deadline.none()))
@@ -415,7 +415,7 @@ fn assert_drained_trace_ids() {
     })
     set_log_manual_polling(false)
 
-    let output = Bytes.owned_with_capacity(1024) catch { assert(false); return }
+    let mut output = Bytes.try_with_capacity(1024) catch { assert(false); return }
     defer output.drop()
     let fallback = "{\"level\":\"info\",\"msg\":\"anchor fallback\",\"fields\":{\"trace_id\":\"f123456789abcdef0123456789abcdef\",\"span_id\":\"fedcba9876543210\"}}\n"
     let explicit = "{\"level\":\"info\",\"msg\":\"explicit trace\",\"fields\":{\"trace_id\":\"override\",\"span_id\":\"fedcba9876543210\"}}\n"
