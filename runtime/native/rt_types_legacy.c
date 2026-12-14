@@ -11,11 +11,14 @@
 
 #if !defined(__wasm__)
 #include <locale.h>
+#include <stdio.h>
 
 const char* keel_json_format_f64(double value, int64_t address) {
     char* buffer = (char*)(uintptr_t)address;
 #if defined(_WIN32)
-    return _gcvt(value, 17, buffer);
+    /* UCRT _gcvt leaves a trailing decimal point on integral values, including -0. */
+    snprintf(buffer, 32, "%.17g", value);
+    return buffer;
 #else
     return gcvt(value, 17, buffer);
 #endif
