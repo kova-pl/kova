@@ -667,7 +667,7 @@ fn frontend_hir_fields(st: CompilerState, types: FrontendHirTypes, owner: HirTyp
     }
 }
 
-fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> HirTypeId {
+fn frontend_hir_type(st: CompilerState, mut types: FrontendHirTypes, ty: i64) -> HirTypeId {
     if ty < 0 { return HirTypeId { slot: -1 } }
     if let Some(prior) = types.slots.get(ty) { return HirTypeId { slot: prior } }
     let source_kind = aggregate_kind(st, ty)
@@ -693,7 +693,8 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
         row.has_frozen_backing = declaration_in_package(st, ty, "std.mem", "SharedBuffer") &&
             bundled_mem_declaration(st, ivec_get(aggregate_entry(st, ty), 0))
     }
-    let id = hir_add_type(types.table, row)
+    // Reserve the ID for recursive references while constructing the owned row.
+    let id = hir_add_type(mut types.table, hir_type(kind, name))
     let _slot = types.slots.insert(ty, id.slot)
     if source_kind == AGG_ARRAY {
         row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
@@ -719,7 +720,6 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
         if ivec_len(args) > 0 { row.element = frontend_hir_type(st, types, ivec_get(args, 0)) }
         if ivec_len(args) > 1 { row.second = frontend_hir_type(st, types, ivec_get(args, 1)) }
     }
-    let _updated = types.table.rows.set(id.slot, row)
     if source_kind == AGG_ENUM {
         let members = member_types(st, ty)
         let mut i = 0
@@ -729,10 +729,18 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
             row.variants.push(HirVariant { name: svec_get(member_names(st, ty), i), fields: fields })
             i += 1
         }
-    } else if kind == HIR_TY_STRUCT {
+    }
+    let reserved = types.table.rows.replace(id.slot, move row) catch {
+        assert_msg(false, "missing reserved HIR type")
+        return HirTypeId { slot: -1 }
+    }
+    let HirType { fields: move empty_fields, variants: move empty_variants, .. } = move reserved
+    defer empty_fields.drop()
+    empty_variants.drop()
+    if kind == HIR_TY_STRUCT {
         let members = member_types(st, ty)
         let pos = ivec_get(aggregate_entry(st, ty), 0)
-        frontend_hir_fields(st, types, id, ty, members, row.fields, pos)
+        frontend_hir_fields(st, types, id, ty, members, empty_fields, pos)
     } else if source_kind == AGG_CLOSURE {
         let members = member_types(st, ty)
         for i in 2..ivec_len(members) {
