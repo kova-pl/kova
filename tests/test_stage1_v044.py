@@ -96,7 +96,7 @@ def word_width(compiler, work):
 
 
 def stdin_cli(compiler, work):
-    (work / "dep.kova").write_text("package dep\npub fn value() -> i64 { return 42 }\n")
+    (work / "dep.kova").write_text("package dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8")
     source = b"import dep.{value}\nfn main() -> i64 { let v: String = value(); return 0 }\n"
     for alias in ("-", "<stdin>", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
         output = invoke(compiler, ["check", alias, "--emit-sema-json"], work, source=source, status=1)
@@ -203,7 +203,7 @@ def relative_import_order(compiler, work):
 
 
 def compile_fail_blocks(compiler, work, fixture, cwd, *, support=(), require_main_diagnostic=False):
-    for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
+    for block in fixture.read_text(encoding="utf-8").split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
         name, *expected = header.split()
         directory = work / name
@@ -218,7 +218,7 @@ def compile_fail_blocks(compiler, work, fixture, cwd, *, support=(), require_mai
             elif line.startswith("//| "):
                 fragments.setdefault(source, []).append(line.removeprefix("//| "))
         for path, lines in fragments.items():
-            path.write_text("\n".join(lines) + "\n")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         output = invoke(compiler, ["check", directory / "main.kova", "--format=json"], cwd, status=1)
         report = json.loads(output)
         diagnostics = report.get("diagnostics", [])

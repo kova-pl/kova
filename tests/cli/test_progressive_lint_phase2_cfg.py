@@ -27,7 +27,7 @@ class ProgressiveLintPhase2Tests(CliTest):
     def invoke(self, path, *options, status=0, format="json", compiler=COMPILER, env=None, timeout=180):
         proc = subprocess.run(
             [compiler, "lint", f"--format={format}", "--no-baseline", *options, path],
-            cwd=self.work, env=env, capture_output=True, text=True, timeout=timeout,
+            cwd=self.work, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         tail = "\n".join((proc.stdout + "\n" + proc.stderr).splitlines()[-80:])[-12_000:]
         self.assertEqual(proc.returncode, status, tail)
@@ -88,7 +88,7 @@ class ProgressiveLintPhase2Tests(CliTest):
         self.assertTrue(unused["fixable"])
         report = self.lint(path, "--fix")
         self.assertGreater(report["applied_fixes"], 0)
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         self.assertIn("let spare = 7", text)
         self.assertIn("let mut spare = 3", text)
         self.assertIn("let mut tally = 1", text)
@@ -239,7 +239,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             lsp_frame("initialize", request_id=1, params={})
             + lsp_frame("initialized", params={})
             + lsp_frame("textDocument/didOpen", params={"textDocument": {
-                **document, "version": 1, "languageId": "keel", "text": path.read_text(),
+                **document, "version": 1, "languageId": "keel", "text": path.read_text(encoding="utf-8"),
             }})
             + lsp_frame("textDocument/codeAction", request_id=2, params={
                 "textDocument": document, "context": {"diagnostics": []},
@@ -326,9 +326,9 @@ class ProgressiveLintPhase2Tests(CliTest):
         report = self.lint(path)
         self.findings(report, "W1006")
         self.assertFalse(any("unfulfilled" in item["message"] for item in report["warnings"]))
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             '@expect(W1006, reason: "intentional duplicate")', "@deny(W1006)"
-        ))
+        ), encoding="utf-8")
         report = json.loads(self.invoke(path, status=1))
         self.assertTrue(any(item["code"] == "E0809" for item in report["errors"]))
 
@@ -393,8 +393,8 @@ class ProgressiveLintPhase2Tests(CliTest):
         findings = self.findings(report, "W1104", "eager", "shared", "diverging")
         self.assertEqual([item["symbol"] for item in findings if item["fixable"]], ["eager"])
         self.assertGreater(self.lint(path, "--ai-hints", "--fix")["applied_fixes"], 0)
-        self.assertIn("return value ?? expensive()", path.read_text().split("pub fn lazy")[0])
-        self.assertIn("let fallback = recursive()", path.read_text())
+        self.assertIn("return value ?? expensive()", path.read_text(encoding="utf-8").split("pub fn lazy")[0])
+        self.assertIn("let fallback = recursive()", path.read_text(encoding="utf-8"))
         self.findings(self.lint(path, "--ai-hints"), "W1104", "shared", "diverging")
 
     def test_eager_fallback_fix_rejects_aspect_wrappers(self):
@@ -419,8 +419,8 @@ class ProgressiveLintPhase2Tests(CliTest):
         findings = self.findings(self.lint(path, "--ai-hints"), "W1104", "wrapped", "unwrapped")
         self.assertEqual([item["symbol"] for item in findings if item["fixable"]], ["unwrapped"])
         self.lint(path, "--ai-hints", "--fix")
-        self.assertIn("let fallback = decorated()", path.read_text())
-        self.assertIn("return value ?? plain()", path.read_text())
+        self.assertIn("let fallback = decorated()", path.read_text(encoding="utf-8"))
+        self.assertIn("return value ?? plain()", path.read_text(encoding="utf-8"))
 
     def test_placeholder_assert_uses_the_resolved_builtin(self):
         path = self.source("""
@@ -428,11 +428,11 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn shadowed() -> bool { return assert(true) }
         """)
         self.findings(self.lint(path, "--preset=agent"), "W1105")
-        path.write_text(path.read_text() + """
+        path.write_text(path.read_text(encoding="utf-8") + """
 pub fn placeholder() { builtin.assert(true) }
 @test("assertion")
 fn assertion_test() { builtin.assert(true) }
-""")
+""", encoding="utf-8")
         report = json.loads(self.invoke(path, "--preset=agent", status=1))
         placeholder, = self.findings(report, "W1105", "placeholder")
         self.assertTrue(placeholder["denied"])
@@ -574,12 +574,12 @@ fn assertion_test() { builtin.assert(true) }
                                   ["64 bytes", "64 bytes", "56 bytes"])
 
         bundled = sdk / "std" / fixture.name
-        bundled.write_text("package std.copy_policy\n\n" + path.read_text() + textwrap.dedent("""
+        bundled.write_text("package std.copy_policy\n\n" + path.read_text(encoding="utf-8") + textwrap.dedent("""
             @no_alloc
             fn no_heap(value: CacheLine) -> i64 { return value.words[0] }
             @hot
             fn hot(value: CacheLine) -> i64 { return value.words[0] }
-        """))
+        """), encoding="utf-8")
         report = json.loads(self.invoke(bundled, compiler=compiler, env=env))
         self.assertEqual(report["errors"], [])
         self.findings(report, "W1207", "hot", "over_budget", "smaller_budget")

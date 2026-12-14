@@ -4241,6 +4241,8 @@ set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PRO
 # slots unless a suite already has a stronger reservation or runs serially.
 get_property(_keel_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(_keel_test IN LISTS _keel_registered_tests)
+    set_property(TEST "${_keel_test}" APPEND PROPERTY ENVIRONMENT
+        "PYTHONUTF8=1" "PYTHONIOENCODING=utf-8")
     get_property(_keel_timeout TEST "${_keel_test}" PROPERTY TIMEOUT)
     get_property(_keel_processors TEST "${_keel_test}" PROPERTY PROCESSORS)
     get_property(_keel_serial TEST "${_keel_test}" PROPERTY RUN_SERIAL)
