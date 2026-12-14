@@ -5,10 +5,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import unittest
 
-from test_direct_x86_64_pir_diff import CompilerTest, ROOT
+from bundled_sdk import stage_whitebox
+from test_direct_x86_64_pir_diff import CompilerTest
 import test_llvm_zero_ll_bootstrap as fast_bootstrap
 
 
@@ -20,21 +20,19 @@ class LlvmStage23Bootstrap(CompilerTest):
         build_dir = Path(os.environ.get("KOVA_BUILD_DIR", self.compiler.parent))
         response = build_dir / "keel_backend_libs.rsp"
         self.assertTrue(response.is_file(), f"missing self-link response file {response}")
-        # Annotation provenance follows the compiler executable's enclosing
-        # checkout. Keep the two stages alongside the current compiler build.
-        scratch = tempfile.TemporaryDirectory(prefix="llvm-bootstrap-", dir=self.compiler.parent)
-        self.addCleanup(scratch.cleanup)
-        work = Path(scratch.name)
+        root = self.directory / "stage0-sources"
+        compiler, paths = stage_whitebox(self.compiler, root)
+        # Both self-hosted executables need the same distribution provenance.
+        work = compiler.parent
         # Keep both stages partitioned identically without serializing the two
         # full compiler builds into a single LLVM worker. Respect KEEL_CGU_JOBS.
         cgu_count = 8
         env = dict(
-            self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
-            KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
+            self.trace, **paths, KEEL_BACKEND_RSP=str(response), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
             KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
         )
         source = Path("compiler/kova_s1.kova")
-        binary = work / ("kova.exe" if os.name == "nt" else "kova")
+        binary = work / ("self-hosted.exe" if os.name == "nt" else "self-hosted")
         intermediate = work / ("stage2.exe" if os.name == "nt" else "stage2")
         archive = work / "compiler.a"
         kir = work / "compiler.kir"
@@ -45,7 +43,7 @@ class LlvmStage23Bootstrap(CompilerTest):
                 result = subprocess.run(
                     [compiler, "build", source, "--release", "--self-link",
                      f"--keep-obj={archive}", f"--emit-kir={kir}", "-o", binary],
-                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
+                    cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
                 )
             if result.returncode:
                 self.fail("\n".join(log.read_text(errors="replace").splitlines()[-80:]))
@@ -55,7 +53,7 @@ class LlvmStage23Bootstrap(CompilerTest):
                     digests[artifact.name] = hashlib.file_digest(file, "sha256").hexdigest()
             return digests, log.read_text(errors="replace")
 
-        stage2, stage2_log = build(self.compiler, "stage2")
+        stage2, stage2_log = build(compiler, "stage2")
         shutil.copy2(binary, intermediate)
         stage3, stage3_log = build(intermediate, "stage3")
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):

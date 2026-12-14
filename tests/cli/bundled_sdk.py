@@ -5,6 +5,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tests.migrated_l3.compiler_sidecar import stage_distribution_compiler
+from tests.stage_stage1_test_harness import stage_fixture, stage_whitebox
 
 
 def stage_sdk(compiler, directory):

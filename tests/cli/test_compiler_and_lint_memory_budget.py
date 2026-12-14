@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+from bundled_sdk import stage_whitebox
+
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).absolute()
@@ -79,7 +81,10 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
         self.assertEqual(result.returncode, status, tail)
 
     def test_compiler_check_memory_and_phase_trace(self):
-        result, peak = self.invoke("check", "compiler/kova_s1.kova", cwd=ROOT, trace=True)
+        root = self.directory / "stage0-sources"
+        compiler, paths = stage_whitebox(COMPILER, root)
+        self.env.update(paths)
+        result, peak = self.invoke("check", "compiler/kova_s1.kova", cwd=root, trace=True, compiler=compiler)
         self.assert_exit(result, 0)
         phases = {match[0]: tuple(map(int, match[1:])) for match in TRACE_LINE.findall(result.stderr)}
         expected = {"frontend_start", "load_program", "parse_declarations", "prepare_declarations",
