@@ -16,7 +16,7 @@ if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
     BINARY = Path(sys.argv.pop(1)).resolve()
 
 IMPORTS = """import std.mem.{ByteSize, ArenaMgr}
-import std.collections.{Vec, HashMap, HashSet}
+import std.collections.{BoundedVec, Vec, HashMap, HashSet}
 import std.collections.inline_vec.{IndexMap, IndexSet}
 import std.bytes.{Bytes}
 """
@@ -175,8 +175,8 @@ fn leak() -> Vec[i64] {
 
     def test_nested_evacuation_keeps_destination_lifetime(self):
         self.assert_escape(self.source("""
-fn child() -> Vec[i64] { return Vec[i64].new() }
-fn leak() -> Vec[i64] {
+fn child() -> BoundedVec[i64] { return BoundedVec[i64].with_capacity(1) }
+fn leak() -> BoundedVec[i64] {
     let outer = ArenaMgr.create(ByteSize.b(65536))
     let escaped = with (mem: outer) {
         let inner = ArenaMgr.create(ByteSize.b(65536))
@@ -188,8 +188,12 @@ fn leak() -> Vec[i64] {
 }
 """))
         source = self.source("""
-fn child() -> Vec[i64] { let mut v = Vec[i64].new(); v.push(42); return v }
-fn copy_into_caller(outer: ArenaMgr) -> Vec[i64] {
+fn child() -> BoundedVec[i64] {
+    let v = BoundedVec[i64].with_capacity(1)
+    assert(v.try_push(42))
+    return v
+}
+fn copy_into_caller(outer: ArenaMgr) -> BoundedVec[i64] {
     return with (mem: outer) {
         let inner = ArenaMgr.create(ByteSize.b(65536))
         defer inner.destroy()
@@ -199,8 +203,8 @@ fn copy_into_caller(outer: ArenaMgr) -> Vec[i64] {
 fn main() -> i64 {
     let outer = ArenaMgr.create(ByteSize.b(65536))
     let copied = copy_into_caller(outer)
-    assert_eq(copied.index_get(0), 42)
-    copied.drop()
+    assert_eq(copied.iter_get(0), 42)
+    copied.destroy()
     outer.destroy()
     return 0
 }
@@ -208,8 +212,25 @@ fn main() -> i64 {
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
 
+    def test_priority_queue_evacuation_is_rejected(self):
+        source = self.source("""import std.mem.{ByteSize, ArenaMgr}
+import std.collections.{PriorityQueue}
+fn main() {
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
+    with (mem: scratch) {
+        let queue = PriorityQueue[i64].new()
+        let copied = scratch.evacuate(queue)
+    }
+    scratch.destroy()
+}
+""", imports=False)
+        result = self.invoke("check", "--format=json", source)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        self.assertTrue(any(d["code"] == "E0905" for d in diagnostics), diagnostics)
+
     def test_pod_owned_and_evacuated_values_survive_destroy(self):
-        source = ROOT / "tests/conformance/arena_escape_uaf_regression.kova"
+        source = ROOT / "tests/conformance/bounded_evacuation_uaf.kova"
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
 
@@ -234,26 +255,27 @@ import std.bytes.{BytesErr}
 fn from_result() -> Result[Bytes, BytesErr] {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
-    return with (mem: scratch) { forward_owned() }
+    let text = with (mem: scratch) { scratch.evacuate("owned " + "helper") }
+    return forward_owned(text)
 }
 
 fn from_plain() -> Bytes {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
-    return with (mem: scratch) { make_plain() }
+    let text = with (mem: scratch) { scratch.evacuate("owned " + "helper") }
+    return make_plain(text)
 }
 
-fn forward_owned() -> Result[Bytes, BytesErr] {
-    let owned = try make_owned()
+fn forward_owned(text: String) -> Result[Bytes, BytesErr] {
+    let owned = try make_owned(text)
     return Ok(owned)
 }
 
-fn make_plain() -> Bytes {
-    let owned = make_owned() catch { return make_plain() }
-    return owned
+fn make_plain(text: String) -> Bytes {
+    return make_owned(text) catch { return Bytes.new() }
 }
 
-fn make_owned() -> Result[Bytes, BytesErr] { Bytes.owned_from_str("owned helper") }
+fn make_owned(text: String) -> Result[Bytes, BytesErr] { Bytes.from_str(text) }
 
 fn main() -> i64 {
     let a = from_result() catch { return 1 }
@@ -274,12 +296,12 @@ import std.bytes.{BytesErr}
 fn leak() -> Result[Bytes, BytesErr] {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
-    return with (mem: scratch) { maybe_owned(false) }
+    return with (mem: scratch) { maybe_owned(false, scratch) }
 }
 
-fn maybe_owned(owned: bool) -> Result[Bytes, BytesErr] {
-    if owned { return Bytes.owned_from_str("heap") }
-    return Bytes.from_str("arena")
+fn maybe_owned(owned: bool, scratch: ArenaMgr) -> Result[Bytes, BytesErr] {
+    if owned { return Bytes.from_str("heap") }
+    return Ok(Bytes.new_in(scratch))
 }
 """))
 
@@ -288,11 +310,12 @@ fn maybe_owned(owned: bool) -> Result[Bytes, BytesErr] {
 fn main() -> i64 {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     let owned = with (mem: scratch) {
-        Bytes.owned_with_capacity(32) catch { return 1 }
+        Bytes.try_with_capacity(32) catch { return 1 }
     }
     let copy = with (mem: scratch) {
-        let source = Bytes.from_str("copied") catch { return 2 }
-        source.slice_owned(0, 6) catch { return 3 }
+        let mut source = Bytes.new_in(scratch)
+        source.append_str("copied") catch { return 2 }
+        source.slice_copy(0, 6) catch { return 3 }
     }
     scratch.destroy()
     assert_eq(owned.len(), 0)
