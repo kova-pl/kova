@@ -8,50 +8,47 @@ import std.mem.{ByteSize, ArenaMgr}
 import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_as_str, keel_buf_free}
 import std.text.{byte_len, byte_slice, contains}
 fn obs_test_bytes(size: i64) -> Bytes {
-    let bytes = Bytes.with_capacity(size) catch { assert_msg(false, "test allocation failed"); return obs_test_bytes(0) }; bytes.set_len(size)
+    let mut bytes = Bytes.try_with_capacity(size) catch { assert_msg(false, "test allocation failed"); return obs_test_bytes(0) }; bytes.set_len(size)
     return bytes
 }
-fn obs_test_put(bytes: Bytes, at: i64, width: i64, value: u64) {
-    assert_msg(obs_write_le(bytes, at, width, value), "fixture write")
+fn obs_test_put(mut bytes: Bytes, at: i64, width: i64, value: u64) {
+    assert_msg(obs_write_le(mut bytes, at, width, value), "fixture write")
 }
 fn obs_test_wire() {
-    let payload = Bytes.from_str("abc") catch { assert_msg(false, "payload"); return }
-    defer payload.drop()
-    let frame = ObsFrame { opcode: 5, flags: 0x80000400, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: payload }
-    let Some(bytes) = obs_encode_frame(frame) else { assert_msg(false, "encode"); return }
-    defer bytes.drop()
+    let mut payload = Bytes.from_str("abc") catch { assert_msg(false, "payload"); return }
+    let mut frame = ObsFrame { opcode: 5, flags: 0x80000400, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: move payload }
+    let Some(mut bytes) = obs_encode_frame(mut frame) else { assert_msg(false, "encode"); return }
     assert_eq(bytes.len(), 35)
-    assert_msg(obs_hex(bytes, bytes.len()) == "4b4f4253010005000300000000040080ffffffffffffffff01000000b45fb09f616263", "wire golden bytes")
-    let Some(decoded) = obs_decode_frame(bytes) else { assert_msg(false, "decode"); return }
-    defer decoded.payload.drop()
+    assert_msg(obs_hex(bytes.as_slice(), bytes.len()) == "4b4f4253010005000300000000040080ffffffffffffffff01000000b45fb09f616263", "wire golden bytes")
+    let Some(mut decoded) = obs_decode_frame(mut bytes) else { assert_msg(false, "decode"); return }
     assert_eq(decoded.request_id, frame.request_id); assert_eq(decoded.flags, frame.flags)
-    assert_msg(decoded.payload.eq(payload), "payload round trip")
+    assert_msg((decoded.payload.to_str() catch { return }) == "abc", "payload round trip")
     for size in 0..32 {
-        let truncated = bytes.slice(0, size) catch { assert_msg(false, "slice"); return }; assert_msg(obs_decode_frame(truncated).is_none(), "short header"); truncated.drop()
+        let mut truncated = bytes.slice_copy(0, size) catch { assert_msg(false, "slice"); return }
+        assert_msg(obs_decode_frame(mut truncated).is_none(), "short header")
     }
-    let extra = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }
-    defer extra.drop()
-    extra.push_byte(0) catch { assert_msg(false, "append"); return }; assert_msg(obs_decode_frame(extra).is_none(), "trailing wire byte")
+    let mut extra = bytes.slice_copy(0, bytes.len()) catch { assert_msg(false, "copy"); return }
+    extra.push_byte(0) catch { assert_msg(false, "append"); return }; assert_msg(obs_decode_frame(mut extra).is_none(), "trailing wire byte")
     for at in [0, 4, 6, 8, 24, 32] {
-        let bad = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }; obs_test_put(bad, at, 1, 255)
-        if at != 32 { obs_test_put(bad, 28, 4, builtin.to[u64](obs_frame_crc(bad))) }
-        assert_msg(obs_decode_frame(bad).is_none(), "invalid code/version/length/CRC"); bad.drop()
+        let mut bad = bytes.slice_copy(0, bytes.len()) catch { assert_msg(false, "copy"); return }; obs_test_put(mut bad, at, 1, 255)
+        if at != 32 { let crc = obs_frame_crc(mut bad); obs_test_put(mut bad, 28, 4, builtin.to[u64](crc)) }
+        assert_msg(obs_decode_frame(mut bad).is_none(), "invalid code/version/length/CRC")
     }
     for opcode in [8, 9] {
-        assert_msg(obs_encode_frame(ObsFrame { opcode: opcode, flags: 0, request_id: 1, status: OBS_OK, payload: payload }).is_none(), "stub opcode range on encode")
-        let bad = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }
-        defer bad.drop()
-        obs_test_put(bad, 6, 2, builtin.lossy_to[u64](opcode))
-        obs_test_put(bad, 28, 4, builtin.to[u64](obs_frame_crc(bad)))
-        assert_msg(obs_decode_frame(bad).is_none(), "stub opcode range on decode")
+        frame.opcode = opcode
+        assert_msg(obs_encode_frame(mut frame).is_none(), "stub opcode range on encode")
+        let mut bad = bytes.slice_copy(0, bytes.len()) catch { assert_msg(false, "copy"); return }
+        obs_test_put(mut bad, 6, 2, builtin.lossy_to[u64](opcode))
+        let crc = obs_frame_crc(mut bad); obs_test_put(mut bad, 28, 4, builtin.to[u64](crc))
+        assert_msg(obs_decode_frame(mut bad).is_none(), "stub opcode range on decode")
     }
-    let maximum = obs_test_bytes(65536)
-    defer maximum.drop()
-    let Some(encoded) = obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }) else { assert_msg(false, "max frame"); return }
-    defer encoded.drop()
-    let Some(maximum_frame) = obs_decode_frame(encoded) else { assert_msg(false, "max decode"); return }; maximum_frame.payload.drop()
-    maximum.push_byte(0) catch { assert_msg(false, "oversize fixture"); return }
-    assert_msg(obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }).is_none(), "payload maximum")
+    let mut maximum = obs_test_bytes(65536)
+    let mut max_frame = ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: move maximum }
+    let Some(mut encoded) = obs_encode_frame(mut max_frame) else { assert_msg(false, "max frame"); return }
+    let Some(mut maximum_frame) = obs_decode_frame(mut encoded) else { assert_msg(false, "max decode"); return }
+    assert_eq(maximum_frame.payload.len(), 65536)
+    max_frame.payload.push_byte(0) catch { assert_msg(false, "oversize fixture"); return }
+    assert_msg(obs_encode_frame(mut max_frame).is_none(), "payload maximum")
 }
 fn obs_test_agent() {
     let mut paths = Vec[String].new()
@@ -75,12 +72,10 @@ fn obs_test_agent() {
     unsafe { keel_buf_free(buffer) }
     let Some(record) = obs_agent_record("build\n", raw, paths.as_slice()) else { assert_msg(false, "record"); return }
     assert_msg(!contains(record, "private-value") && !contains(record, "key-value"), "no plaintext in NDJSON"); assert_msg(obs_agent_decode(record, paths.as_slice()) == Some(record), "NDJSON stable redaction")
-    let payload = Bytes.from_str(record) catch { assert_msg(false, "record bytes"); return }
-    defer payload.drop()
-    let Some(wire) = obs_encode_frame(ObsFrame { opcode: 5, flags: 0, request_id: 9, status: OBS_OK, payload: payload }) else { assert_msg(false, "record frame"); return }
-    defer wire.drop()
-    let Some(decoded) = obs_decode_frame(wire) else { assert_msg(false, "record decode"); return }
-    defer decoded.payload.drop()
+    let mut payload = Bytes.from_str(record) catch { assert_msg(false, "record bytes"); return }
+    let mut frame = ObsFrame { opcode: 5, flags: 0, request_id: 9, status: OBS_OK, payload: move payload }
+    let Some(mut wire) = obs_encode_frame(mut frame) else { assert_msg(false, "record frame"); return }
+    let Some(mut decoded) = obs_decode_frame(mut wire) else { assert_msg(false, "record decode"); return }
     assert_msg((decoded.payload.to_str() catch { return }) == record, "Wire and NDJSON share identical redaction")
     for invalid in ["{}\n", "{\"event\":1}\n", "{\"event\":\"x\",\"event\":\"y\"}\n", "{\"event\":\"x\"}", "{\"event\":\"x\"}\n{}\n"] {
         assert_msg(obs_agent_decode(invalid, paths.as_slice()).is_none(), "NDJSON boundary")
@@ -94,13 +89,13 @@ fn obs_test_agent() {
     assert_msg(hidden == "{\"event\":\"[REDACTED]\"}\n" && obs_agent_decode(hidden, paths.as_slice()) == Some(hidden), "event redaction parity")
 }
 fn obs_test_evidence(count: i64, dropped: u64) -> Bytes {
-    let bytes = obs_test_bytes(33 + count * 64); obs_test_put(bytes, 0, 8, 100); obs_test_put(bytes, 8, 8, 1000000); obs_test_put(bytes, 16, 8, dropped)
-    obs_test_put(bytes, 28, 2, builtin.lossy_to[u64](count)); obs_test_put(bytes, 30, 2, 1); obs_test_put(bytes, 32, 1, 98)
+    let mut bytes = obs_test_bytes(33 + count * 64); obs_test_put(mut bytes, 0, 8, 100); obs_test_put(mut bytes, 8, 8, 1000000); obs_test_put(mut bytes, 16, 8, dropped)
+    obs_test_put(mut bytes, 28, 2, builtin.lossy_to[u64](count)); obs_test_put(mut bytes, 30, 2, 1); obs_test_put(mut bytes, 32, 1, 98)
     for i in 0..count {
-        let at = 33 + i * 64; obs_test_put(bytes, at, 8, builtin.lossy_to[u64](100 + i)); obs_test_put(bytes, at + 8, 8, builtin.lossy_to[u64](1000 + i)); obs_test_put(bytes, at + 16, 8, 81)
-        obs_test_put(bytes, at + 24, 4, 1); obs_test_put(bytes, at + 28, 4, 4); obs_test_put(bytes, at + 36, 2, if i == 0 { 256 } else { 10 })
-        obs_test_put(bytes, at + 40, 8, if i == 0 { 2000 } else { 123456789 })
-        obs_test_put(bytes, at + 48, 8, if i == 0 { 1 } else { 0 })
+        let at = 33 + i * 64; obs_test_put(mut bytes, at, 8, builtin.lossy_to[u64](100 + i)); obs_test_put(mut bytes, at + 8, 8, builtin.lossy_to[u64](1000 + i)); obs_test_put(mut bytes, at + 16, 8, 81)
+        obs_test_put(mut bytes, at + 24, 4, 1); obs_test_put(mut bytes, at + 28, 4, 4); obs_test_put(mut bytes, at + 36, 2, if i == 0 { 256 } else { 10 })
+        obs_test_put(mut bytes, at + 40, 8, if i == 0 { 2000 } else { 123456789 })
+        obs_test_put(mut bytes, at + 48, 8, if i == 0 { 1 } else { 0 })
     }
     return bytes
 }
@@ -112,32 +107,27 @@ fn obs_test_response(response: ObsResponse, budget: i64) {
     assert_msg(!contains(response.json, "123456789"), "event fields never serialized")
 }
 fn obs_test_pages() {
-    let bytes = obs_test_evidence(70, 3)
+    let mut bytes = obs_test_evidence(70, 3)
     defer bytes.drop()
-    assert_msg(obs_decode_evidence(bytes, "other-build").is_none(), "build binding"); let Some(evidence) = obs_decode_evidence(bytes, "b") else { assert_msg(false, "evidence"); return }
-    defer obs_evidence_destroy(evidence)
-    let slice = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
-    defer obs_slice_destroy(slice)
-    let first = obs_slice_page(slice, 37, 81, 20000, "", 0); obs_test_response(first, 20000); assert_msg(contains(first.json, "task_handoff"), "causal edge"); assert_msg(first.cursor != "" && first.status == OBS_PARTIAL, "cursor with partial coverage")
+    assert_msg(obs_decode_evidence(mut bytes, "other-build").is_none(), "build binding"); let Some(mut evidence) = obs_decode_evidence(mut bytes, "b") else { assert_msg(false, "evidence"); return }
+    let mut slice = obs_slice(mut evidence, OBS_OK, 37, 81, 10000000000, "")
+    let first = obs_slice_page(mut slice, 37, 81, 20000, "", 0); obs_test_response(first, 20000); assert_msg(contains(first.json, "task_handoff"), "causal edge"); assert_msg(first.cursor != "" && first.status == OBS_PARTIAL, "cursor with partial coverage")
     assert_msg(contains(first.json, "\"history_gap\":true") && contains(first.json, "\"ring_history\""), "explicit dropped history")
     assert_msg(contains(first.json, "\"entity_id\":1031") && !contains(first.json, "\"entity_id\":1032"), "32 row page")
-    let blocked = obs_slice_page(slice, 37, 81, 500, first.cursor, 0); assert_msg(blocked.status == OBS_DENIED && blocked.json == "", "undersized continuation emits no bytes")
-    let wrong = obs_slice_page(slice, 37, 82, 20000, first.cursor, 0); assert_eq(wrong.status, OBS_DENIED)
-    let second = obs_slice_page(slice, 37, 81, 20000, first.cursor, 0); obs_test_response(second, 20000 - first.tokens_used)
+    let blocked = obs_slice_page(mut slice, 37, 81, 500, first.cursor, 0); assert_msg(blocked.status == OBS_DENIED && blocked.json == "", "undersized continuation emits no bytes")
+    let wrong = obs_slice_page(mut slice, 37, 82, 20000, first.cursor, 0); assert_eq(wrong.status, OBS_DENIED)
+    let second = obs_slice_page(mut slice, 37, 81, 20000, first.cursor, 0); obs_test_response(second, 20000 - first.tokens_used)
     assert_msg(second.cursor != "" && second.cursor != first.cursor, "rotate cursor")
     assert_msg(contains(second.json, "\"entity_id\":1032") && !contains(second.json, "\"entity_id\":1031"), "retry has no row loss or duplication")
-    assert_eq(obs_slice_page(slice, 37, 81, 20000, first.cursor, 0).status, OBS_DENIED); let last = obs_slice_page(slice, 37, 81, 20000, second.cursor, 0)
+    assert_eq(obs_slice_page(mut slice, 37, 81, 20000, first.cursor, 0).status, OBS_DENIED); let last = obs_slice_page(mut slice, 37, 81, 20000, second.cursor, 0)
     obs_test_response(last, 20000 - first.tokens_used - second.tokens_used); assert_msg(last.cursor == "" && contains(last.json, "\"entity_id\":1069"), "terminal page")
-    assert_eq(obs_slice_page(slice, 37, 81, 20000, "", 0).status, OBS_DENIED); let narrow = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
-    defer obs_slice_destroy(narrow)
-    let start = obs_slice_page(narrow, 37, 81, 20000, "", 0); let small = obs_slice_page(narrow, 37, 81, 700, start.cursor, 0); obs_test_response(small, 700)
+    assert_eq(obs_slice_page(mut slice, 37, 81, 20000, "", 0).status, OBS_DENIED); let mut narrow = obs_slice(mut evidence, OBS_OK, 37, 81, 10000000000, "")
+    let start = obs_slice_page(mut narrow, 37, 81, 20000, "", 0); let small = obs_slice_page(mut narrow, 37, 81, 700, start.cursor, 0); obs_test_response(small, 700)
     assert_msg(small.cursor != "" && narrow.state.index_get(0).offset > 32 && narrow.state.index_get(0).offset < 64, "smaller continuation page preserves the rest")
-    let truncated = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
-    defer obs_slice_destroy(truncated)
-    let partial = obs_slice_page(truncated, 37, 81, 900, "", 0); obs_test_response(partial, 900)
-    assert_msg(partial.status == OBS_PARTIAL && partial.cursor == "" && contains(partial.json, "\"token_budget\""), "terminal truncation"); let expired = obs_slice(evidence, OBS_OK, 37, 81, 10, "")
-    defer obs_slice_destroy(expired)
-    assert_eq(obs_slice_page(expired, 37, 81, 2000, "", 10).status, OBS_EXPIRED); assert_msg(obs_slice_page(expired, 37, 81, 1, "", 0).json == "", "admission denial")
+    let mut truncated = obs_slice(mut evidence, OBS_OK, 37, 81, 10000000000, "")
+    let partial = obs_slice_page(mut truncated, 37, 81, 900, "", 0); obs_test_response(partial, 900)
+    assert_msg(partial.status == OBS_PARTIAL && partial.cursor == "" && contains(partial.json, "\"token_budget\""), "terminal truncation"); let mut expired = obs_slice(mut evidence, OBS_OK, 37, 81, 10, "")
+    assert_eq(obs_slice_page(mut expired, 37, 81, 2000, "", 10).status, OBS_EXPIRED); assert_msg(obs_slice_page(mut expired, 37, 81, 1, "", 0).json == "", "admission denial")
 }
 fn obs_test_blocked(text: String) -> i64 { return 0 }
 fn obs_test_short(text: String) -> i64 { return if byte_len(text) > 3 { 3 } else { byte_len(text) } }
