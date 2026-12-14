@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from test_direct_x86_64_pir_diff import CompilerTest
+from test_direct_x86_64_pir_diff import PirCompilerTest
 
 
 TYPED_SOURCE = """package typed_window
@@ -110,7 +110,7 @@ ENDFN
 ATTR fn second no_suspend
 """
 
-PIR_DRIVER = """package verify_pir_scc
+PIR_DRIVER = """package kova_stage1
 
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
@@ -123,8 +123,7 @@ import stage1.pir.pir_grammar.{PIR_CALL}
 import stage1.pir.pir_model.{PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
-import std.bytes.bytesize.{ByteSize}
-import std.fs.{OsFs}
+import build_cas
 import std.process.{env_get}
 
 fn operand(pools: PirReadPools, at: i64) -> PirOperand {
@@ -191,9 +190,9 @@ fn typed_forms(text: String) -> bool {
 
 @io
 fn main() -> i64 {
-    let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
+    let fs = BuildCacheFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
     defer fs.destroy()
-    let text = fs.read_to_string("scc.kir", ByteSize.b(4096)) catch { return 2 }
+    let text = fs.read_to_string("scc.kir", 4096) catch { return 2 }
     let parsed = lkp_parse_kir(text) catch { return 3 }
     defer lkp_free_module(parsed)
     let pir = lkp_to_pir_lowered(parsed, "scc.kova") catch { return 4 }
@@ -237,14 +236,14 @@ fn main() -> i64 {
         _ => { return 13 },
     }
     assert(!decoded.is_publishable())
-    let typed = fs.read_to_string("typed.kir", ByteSize.b(2097152)) catch { return 9 }
+    let typed = fs.read_to_string("typed.kir", 2097152) catch { return 9 }
     assert(typed_forms(typed))
     return 0
 }
 """
 
 
-class PirSccAndTooling(CompilerTest):
+class PirSccAndTooling(PirCompilerTest):
     def source(self, name, text):
         result = self.directory / name
         result.write_text(text, encoding="utf-8")
@@ -375,8 +374,7 @@ fn main() {
         self.source("scc.kir", SCC_KIR)
         driver = self.source("scc.kova", PIR_DRIVER)
         binary = self.directory / "verify-scc"
-        self.command(self.compiler, "build", driver, "-o", binary,
-                     env=dict(self.env, KEEL_KIR_LOCS="0"))
+        self.pir_command("build", driver, "-o", binary, KEEL_KIR_LOCS="0")
         self.command(binary)
 
     def test_arena_peak_tracks_largest_body_across_many_functions(self):

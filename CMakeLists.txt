@@ -3026,7 +3026,8 @@ set_tests_properties(kova_fs_streaming_file_p0 kova_fs_streaming_compile_fail PR
 
 keel_source_path(_kova_pir_roundtrip "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/pir_roundtrip_and_hash")
 add_test(NAME kova_pir_roundtrip_and_hash
-    COMMAND "${_keel_public_exe}" test "${_kova_pir_roundtrip}")
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py"
+            "${_keel_public_exe}" "${_kova_pir_roundtrip}")
 add_test(NAME kova_kpir_binary_protocol
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kpir_binary_protocol.py")
 set_tests_properties(kova_kpir_binary_protocol PROPERTIES
