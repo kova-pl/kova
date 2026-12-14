@@ -486,7 +486,12 @@ int main(void) {
 """, "ThreadSanitizer: data race")
 
     def sanitizer_fault(self, sanitizer, harness, report):
-        clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
+        # Sanitizer instrumentation and runtime must use the same LLVM ABI.
+        llvm_bin = os.environ.get("KOVA_TEST_LLVM_BIN")
+        llvm_clang = Path(llvm_bin) / "clang" if llvm_bin else None
+        clang = os.environ.get("KOVA_TEST_CLANG") or (
+            str(llvm_clang) if llvm_clang and llvm_clang.is_file() else self.tool("clang")
+        )
         source = self.source("""
 @export("kova_store")
 fn store(data: *mut i64, index: i64, value: i64) {
