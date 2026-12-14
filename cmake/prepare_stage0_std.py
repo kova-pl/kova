@@ -37,7 +37,7 @@ def seed_std_source(text):
     return lower_drop_calls(strip_visibility_annotations(text))
 
 
-def stage_std_source(source, destination):
+def stage_std_source(source, destination, *, portable_seed):
     if source.suffix != ".kova":
         shutil.copy2(source, destination)
         return
@@ -48,7 +48,7 @@ def stage_std_source(source, destination):
     if source.parts[-2:] == ("fmt", "fmt.kova"):
         text += "\nimpl Buf { pub fn destroy(self) -> void { self.close() } }\n"
     # The seed understands the original keel_str_t field but lacks slice.as_ptr().
-    if source.name == "bytes.kova" and source.parent.name == "bytes":
+    if portable_seed and source.name == "bytes.kova" and source.parent.name == "bytes":
         text = text.replace("words: [3]u64,", "text: String,").replace(
             "            let words = snapshot.words[0..3]\n"
             "            let address = unsafe { builtin.addr(words.as_ptr()) }\n"
@@ -124,41 +124,51 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
-    parser.add_argument("--portable-seed", action="store_true",
-                        help="apply compatibility transformations for the portable seed")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage1-tests", action="store_true",
+                      help="use the pinned compiler library with Stage-1 ABI checks")
+    mode.add_argument("--portable-seed", action="store_true",
+                      help="apply compatibility transformations for the portable seed")
     args = parser.parse_args()
-    mem = Path("mem") / args.mem_source
-    if args.destination.exists():
-        shutil.rmtree(args.destination)
-    tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
+    prepare_sources(args.source, args.destination, args.mem_source,
+                    portable_seed=args.portable_seed, stage1_tests=args.stage1_tests)
+
+
+def prepare_sources(checkout, root, mem_source="mem.kova", *, portable_seed=False, stage1_tests=False):
+    root = root.resolve()
+    pinned = portable_seed or stage1_tests
+    mem = Path("mem") / mem_source
+    if root.exists():
+        shutil.rmtree(root)
+    tier0 = checkout / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
-        source = args.source / entry
+        source = checkout / entry
         files = source.rglob("*") if source.is_dir() else (source,)
         for path in files:
             if path.suffix not in (".kova", ".bmeta", ".comptime"):
                 continue
-            destination = args.destination / path.relative_to(args.source)
+            destination = root / path.relative_to(checkout)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if args.portable_seed:
-                stage_std_source(path, destination)
+            if pinned:
+                stage_std_source(path, destination, portable_seed=portable_seed)
             else:
                 shutil.copy2(path, destination)
-    if args.portable_seed:
+    if pinned:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map
         # values. The seed cannot instantiate their affine replacements. Pin only
         # the affected Tier-0 sources, including pre-scoped locks and task wrappers.
         # Rebuild with git archive --format=zip using the archive comment (commit)
         # and its .kova member names. No Git history is required at build time.
-        with zipfile.ZipFile(args.source / "cmake/stage0_std.zip") as archive:
+        with zipfile.ZipFile(checkout / "cmake/stage0_std.zip") as archive:
             for entry in archive.namelist():
                 if not entry.endswith(".kova"):
                     continue
-                path = Path(archive.extract(entry, args.destination))
-                stage_std_source(path, path)
+                path = Path(archive.extract(entry, root))
+                stage_std_source(path, path, portable_seed=portable_seed)
         compatible = re.sub(
             r"^impl MemManager for (?:BudgetArenaMgr|GenPool64Mgr) \{\n.*?^\}\n",
             "",
-            (args.destination / "std" / mem).read_text(encoding="utf-8"),
+            (root / "std" / mem).read_text(encoding="utf-8"),
             flags=re.MULTILINE | re.DOTALL,
         )
         # The pinned memory module still carries the retired manager and its FFI.
@@ -169,26 +179,30 @@ def main():
         # The endian value types use layout witness derives introduced after the seed.
         compatible = compatible.replace("import endian\n", "")
         compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
-        (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
+        (root / "std" / mem).write_text(compatible, encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
-    shutil.copytree(args.source / "core", args.destination / "core")
-    staged_rt = args.destination / "runtime"
-    shutil.copytree(args.source / "runtime", staged_rt)
-    if args.portable_seed:
-        atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
-        (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
+    shutil.copytree(checkout / "core", root / "core")
+    staged_rt = root / "runtime"
+    shutil.copytree(checkout / "runtime", staged_rt)
+    if pinned:
+        atomic = (checkout / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
+        (root / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
         (staged_rt / "atomic.kova").write_text(
             atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
         )
-    link_source(staged_rt, args.destination / "rt")
-    compiler = args.destination / "compiler"
-    shutil.copytree(args.source / "compiler", compiler)
-    if args.portable_seed:
+    link_source(staged_rt, root / "rt")
+    compiler = root / "compiler"
+    shutil.copytree(checkout / "compiler", compiler)
+    if pinned:
         for path in compiler.rglob("*.kova"):
             source = path.read_text(encoding="utf-8")
             compatible = seed_compiler_source(path.name, source)
+            if stage1_tests and path.name == "driver_diag_agent.kova":
+                # Avoid keeping an array iterator borrow live across group formatting (E0912).
+                compatible = compatible.replace("for include_lines in [true, false] {",
+                                                "for attempt in 0..2 {\n            let include_lines = attempt == 0")
             if compatible != source:
                 path.write_text(compatible, encoding="utf-8")
         # Stage-0 has single-callback effect contracts and predates I/O effect
@@ -227,7 +241,7 @@ def main():
             original,
             "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
         ), encoding="utf-8")
-    link_source(compiler, args.destination / "stage1")
+    link_source(compiler, root / "stage1")
 
 
 if __name__ == "__main__":

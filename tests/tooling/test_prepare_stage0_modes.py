@@ -17,9 +17,19 @@ class BootstrapSourceModesTest(unittest.TestCase):
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             native, seed = (Path(tmp) / name for name in ("native", "seed"))
-            for dest, flags in ((native, []), (seed, ["--portable-seed"])):
+            tests = Path(tmp) / "stage1-tests"
+            for dest, flags in ((native, []), (seed, ["--portable-seed"]), (tests, ["--stage1-tests"])):
                 subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(dest),
                                 "mem.kova", *flags], check=True)
+
+            snapshot = "std/bytes/bytes.kova"
+            self.assertIn("return Ok(snapshot.text)", (seed / snapshot).read_text())
+            self.assertIn("words: [3]u64,", (tests / snapshot).read_text())
+            self.assertIn("snapshot.words[0..3]", (tests / snapshot).read_text())
+            self.assertEqual((tests / "std/collections/vec.kova").read_bytes(),
+                             (seed / "std/collections/vec.kova").read_bytes())
+            self.assertIn("let include_lines = attempt == 0",
+                          (tests / "compiler/driver_diag_agent.kova").read_text())
 
             # Every staged native std file must match the current source.
             for path in (native / "std").rglob("*"):

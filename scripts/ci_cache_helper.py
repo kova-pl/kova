@@ -768,7 +768,7 @@ def stage1_keys(
         root, Path("compiler") / Path(harness_entry).name, (harness_entry, *fixtures),
     )
     harness = hashlib.sha256(
-        f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
+        f"{stage0_std_preparation}\n{tree_hash(root, (), (staging, 'tests/migrated_l3/compiler_sidecar.py'))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
     runtime_core = tree_hash(root, ("runtime", "core"), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
