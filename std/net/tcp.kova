@@ -2,6 +2,7 @@
 
 package std.net
 
+import std.bytes.bytesize.{ByteSize}
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, BytesErr}
@@ -32,12 +33,12 @@ impl TcpStream {
         return wrap
     }
 
-    pub fn new(host: String, port: i64) -> Result[TcpStream, NetErr] {
+    pub fn new(host: String, port: u16) -> Result[TcpStream, NetErr] {
         return TcpStream.connect(host, port)
     }
 
-    pub fn connect(host: String, port: i64) -> Result[TcpStream, NetErr] {
-        let fd = unsafe { keel_tcp_connect_addr(host, port) }
+    pub fn connect(host: String, port: u16) -> Result[TcpStream, NetErr] {
+        let fd = unsafe { keel_tcp_connect_addr(host, builtin.to[i64](port)) }
         if fd < 0 { return Err(net_interruption() ?? NetErr.ConnectFailed) }
         return Ok(TcpStream { fd: fd })
     }
@@ -52,22 +53,23 @@ impl TcpStream {
     }
 
     // Reads one available chunk. An empty buffer marks EOF for a positive limit.
-    pub fn recv_bytes(self, max_bytes: i64) -> Result[Bytes, NetErr] {
+    pub fn recv_bytes(self, max_bytes: ByteSize) -> Result[Bytes, NetErr] {
         return self.recv_into_buffer(max_bytes, Bytes.new())
     }
 
     /// The manager must outlive the returned owner. A rejected allocation
     /// leaves pending data available for a subsequent receive.
-    pub fn recv_bytes_in[M: BufferManager](self, max_bytes: i64, mgr: M) -> Result[Bytes, NetErr] {
+    pub fn recv_bytes_in[M: BufferManager](self, max_bytes: ByteSize, mgr: M) -> Result[Bytes, NetErr] {
         return self.recv_into_buffer(max_bytes, Bytes.new_in(mgr))
     }
 
-    fn recv_into_buffer(self, max_bytes: i64, move storage: Bytes) -> Result[Bytes, NetErr] {
-        if max_bytes < 0 || max_bytes > net_frame_limit() { return Err(NetErr.IoFailed) }
-        if max_bytes == 0 { return Ok(storage) }
+    fn recv_into_buffer(self, max_bytes: ByteSize, move storage: Bytes) -> Result[Bytes, NetErr] {
+        let limit = max_bytes.as_bytes()
+        if limit > NET_FRAME_LIMIT { return Err(NetErr.IoFailed) }
+        if limit == 0 { return Ok(storage) }
         if let Some(pending) = net_interruption() { return Err(pending) }
         let mut data = move storage
-        data.try_reserve_total(builtin.lossy_to[usize](max_bytes)) catch { return Err(NetErr.OutOfMemory) }
+        data.try_reserve_total(builtin.lossy_to[usize](limit)) catch { return Err(NetErr.OutOfMemory) }
         let count = unsafe { keel_net_recv_buffer(self.fd, data.runtime_handle()) }
         if count < 0 {
             data.drop()
@@ -87,7 +89,7 @@ impl TcpStream {
 
     // Read one chunk, then copy validated UTF-8. Empty means EOF for a
     // positive limit. Both allocations are bounded by max_bytes.
-    pub fn recv_bounded(self, max_bytes: i64) -> Result[String, NetErr] {
+    pub fn recv_bounded(self, max_bytes: ByteSize) -> Result[String, NetErr] {
         if self.fd < 0 { return Err(NetErr.IoFailed) }
         let chunk = try self.recv_bytes(max_bytes)
         defer chunk.drop()
@@ -99,9 +101,9 @@ impl TcpStream {
     }
 
     // One reader and one writer per connection. Close after a framing error.
-    pub fn send_frame(self, payload: []u8, max_bytes: i64) -> Result[void, NetErr] {
+    pub fn send_frame(self, payload: []u8, max_bytes: ByteSize) -> Result[void, NetErr] {
         let size = payload.len()
-        if max_bytes < 0 || size > max_bytes || size > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
+        if size > net_frame_limit(max_bytes) { return Err(NetErr.FrameTooLarge) }
         if self.fd < 0 { return Err(NetErr.IoFailed) }
         // Finish borrowing the caller's payload before the first suspending write.
         let mut frame = Bytes.try_with_capacity(size + 4) catch { return Err(NetErr.OutOfMemory) }
@@ -117,8 +119,7 @@ impl TcpStream {
         return net_send_all(self.fd, address, size + 4)
     }
 
-    pub fn recv_frame(self, max_bytes: i64) -> Result[Bytes, NetErr] {
-        if max_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+    pub fn recv_frame(self, max_bytes: ByteSize) -> Result[Bytes, NetErr] {
         let mut prefix = Bytes.try_with_capacity(4) catch { return Err(NetErr.OutOfMemory) }
         try net_recv_exact(self.fd, net_bytes_address(prefix.as_mut_ptr()), 4)
         prefix.set_len(4)
@@ -128,7 +129,7 @@ impl TcpStream {
             length = length * 256 + builtin.to[i64](prefix.at(index) ?? 0)
             index += 1
         }
-        if length > max_bytes || length > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
+        if length > net_frame_limit(max_bytes) { return Err(NetErr.FrameTooLarge) }
         let mut data = Bytes.try_with_capacity(length) catch { return Err(NetErr.OutOfMemory) }
         net_recv_exact(self.fd, net_bytes_address(data.as_mut_ptr()), length) catch error {
             data.drop()
@@ -150,23 +151,26 @@ impl TcpStream {
 // copy-based instead of linear.
 pub struct TcpListener {
     pub fd: i64,
-    pub port: i64,
+    pub port: u16,
 }
 
 impl TcpListener {
-    pub fn new(host: String, port: i64) -> Result[TcpListener, NetErr] {
+    pub fn new(host: String, port: u16) -> Result[TcpListener, NetErr] {
         return TcpListener.bind(host, port)
     }
 
-    pub fn bind(host: String, port: i64) -> Result[TcpListener, NetErr] {
-        let fd = unsafe { keel_tcp_listen_addr(host, port) }
+    pub fn bind(host: String, port: u16) -> Result[TcpListener, NetErr] {
+        let fd = unsafe { keel_tcp_listen_addr(host, builtin.to[i64](port)) }
         if fd < 0 { return Err(NetErr.BindFailed) }
-        let actual_port = unsafe { keel_net_local_port(fd) }
-        if actual_port <= 0 {
+        return TcpListener.from_bound_fd(fd, unsafe { keel_net_local_port(fd) })
+    }
+
+    fn from_bound_fd(fd: i64, actual_port: i64) -> Result[TcpListener, NetErr] {
+        if actual_port <= 0 || actual_port > 65535 {
             unsafe { keel_tcp_close(fd) }
             return Err(NetErr.BindFailed)
         }
-        return Ok(TcpListener { fd: fd, port: actual_port })
+        return Ok(TcpListener { fd: fd, port: builtin.truncate[u16](actual_port) })
     }
 
     pub fn accept(self) -> Result[TcpStream, NetErr] {
@@ -190,12 +194,11 @@ pub fn tcp_listen_loopback() -> Result[TcpListener, NetErr] {
     if fd < 0 {
         return Err(NetErr.BindFailed)
     }
-    let port = unsafe { keel_tcp_local_port(fd) }
-    return Ok(TcpListener { fd: fd, port: port })
+    return TcpListener.from_bound_fd(fd, unsafe { keel_tcp_local_port(fd) })
 }
 
-pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
-    let fd = unsafe { keel_tcp_connect_loopback(port) }
+pub fn tcp_connect_loopback(port: u16) -> Result[TcpStream, NetErr] {
+    let fd = unsafe { keel_tcp_connect_loopback(builtin.to[i64](port)) }
     if fd < 0 {
         return Err(net_interruption() ?? NetErr.ConnectFailed)
     }
@@ -203,7 +206,13 @@ pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
 }
 extern "C" fn memchr(address: i64, byte: i32, count: i64) -> i64
 
-fn net_frame_limit() -> i64 { return 16777216 }
+const NET_FRAME_LIMIT: u64 = 16777216
+
+fn net_frame_limit(requested: ByteSize) -> i64 {
+    let bytes = requested.as_bytes()
+    return builtin.bitcast[i64](if bytes < NET_FRAME_LIMIT { bytes } else { NET_FRAME_LIMIT })
+}
+
 fn net_chunk_size() -> i64 { return 4096 }
 
 fn net_bytes_address(data: *mut u8) -> i64 {
@@ -234,19 +243,19 @@ fn net_recv_exact(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
 }
 
 // Text adapters retained for the compiler's test-host protocol.
-pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: i64) -> Result[void, NetErr] {
+pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: ByteSize) -> Result[void, NetErr] {
     let bytes = Bytes.from_str(payload) catch { return Err(NetErr.OutOfMemory) }
     return stream.send_frame(bytes.as_slice(), max_frame_bytes)
 }
 
-pub fn tcp_recv_frame(stream: TcpStream, max_frame_bytes: i64) -> Result[String, NetErr] {
+pub fn tcp_recv_frame(stream: TcpStream, max_frame_bytes: ByteSize) -> Result[String, NetErr] {
     let bytes = try stream.recv_frame(max_frame_bytes)
     return Ok(bytes.to_str() catch { return Err(NetErr.BadFrame) })
 }
 
-pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Result[void, NetErr] {
+pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: ByteSize) -> Result[void, NetErr] {
     let size = byte_len(line)
-    if max_line_bytes < 0 || size > max_line_bytes || size > net_frame_limit() {
+    if size > net_frame_limit(max_line_bytes) {
         return Err(NetErr.FrameTooLarge)
     }
     if find_byte_offset(line, "\n", 0) != None || find_byte_offset(line, "\r", 0) != None {
@@ -260,10 +269,9 @@ pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Re
 }
 
 // Read a single LF or CRLF line, leaving bytes from the next line queued.
-pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, NetErr] {
-    if max_line_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: ByteSize) -> Result[String, NetErr] {
     if stream.fd < 0 { return Err(NetErr.IoFailed) }
-    let bound = if max_line_bytes < net_frame_limit() { max_line_bytes } else { net_frame_limit() }
+    let bound = net_frame_limit(max_line_bytes)
     let mut scratch = Bytes.try_with_capacity(net_chunk_size()) catch { return Err(NetErr.OutOfMemory) }
     let address = net_bytes_address(scratch.as_mut_ptr())
     let mut text = Bytes.new()

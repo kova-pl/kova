@@ -55,24 +55,24 @@ fn order_json(id: i64, quantity: i64) -> String {
     return json.finish() + ""
 }
 
-fn order_error(status: i64, message: String) -> HttpResponse {
+fn order_error(status: HttpStatus, message: String) -> HttpResponse {
     return HttpResponse.text(status, message)
 }
 
 impl OrderService {
     fn create_order(self, mut request: HttpRequest, id: i64, now: i64) -> HttpResponse {
-        if !self.limiter.allow(now) { return order_error(429, "rate limit exceeded") }
+        if !self.limiter.allow(now) { return order_error(HttpStatus.too_many_requests(), "rate limit exceeded") }
         let body = request.body_text() catch { return HttpResponse.bad_request("body must be valid UTF-8") }
         // The loopback client supports query parameters and a content type.
         if !ct_eq(request.query, "sig=" + order_signature(body)) {
-            return order_error(401, "invalid signature")
+            return order_error(HttpStatus.unauthorized(), "invalid signature")
         }
         let quantity = parse_quantity(body) catch error { return HttpResponse.bad_request(error) }
-        if !self.checkout.allow(now) { return order_error(503, "checkout cooling down") }
+        if !self.checkout.allow(now) { return order_error(HttpStatus.service_unavailable(), "checkout cooling down") }
         // The demo checkout has ten units available per order.
         if quantity > 10 {
             self.checkout.record_failure(now)
-            return order_error(503, "checkout inventory unavailable")
+            return order_error(HttpStatus.service_unavailable(), "checkout inventory unavailable")
         }
         let body = order_json(id, quantity)
         // Cached buffers must outlive the arena of the request that creates them.
@@ -80,7 +80,7 @@ impl OrderService {
             self.cache.put("/orders/" + fmt_i64(id), lz_compress(body), now, 60000000000)
         }
         self.checkout.record_success()
-        return HttpResponse.json_with_status(201, body)
+        return HttpResponse.json_with_status(HttpStatus.created(), body)
     }
 
     fn route(self, mut request: HttpRequest, orders: Counter, now: i64) -> HttpResponse {
@@ -91,13 +91,13 @@ impl OrderService {
         if method == Some(HttpMethod.Get) {
             if request.path == "/health" { return HttpResponse.json("{\"status\":\"ok\"}") }
             if request.path == "/metrics" {
-                let mut response = HttpResponse.text(200, orders.render_openmetrics())
+                let mut response = HttpResponse.text(HttpStatus.ok(), orders.render_openmetrics())
                 response.content_type = "application/openmetrics-text; version=1.0.0; charset=utf-8"
                 return response
             }
             if starts_with(request.path, "/orders/") {
                 let Some(packed) = self.cache.get(request.path, now) else { return HttpResponse.not_found("order absent") }
-                let body = lz_decompress_bounded(packed, ByteSize.b(128)) catch { return order_error(500, "invalid cached order") }
+                let body = lz_decompress_bounded(packed, ByteSize.b(128)) catch { return order_error(HttpStatus.internal_server_error(), "invalid cached order") }
                 return HttpResponse.json(body)
             }
         }
@@ -121,7 +121,7 @@ fn serve_orders(ready: Channel) -> Result[void, HttpErr] {
     defer svc.destroy()
     let logger = Logger.create(LogLevel.Info)
     let mut orders = Counter.create("orders_created_total") catch { return Err(HttpErr.Malformed) }
-    ready.send(server.port()) catch { return Err(HttpErr.InvalidPort) }
+    ready.send(builtin.to[i64](server.port())) catch { return Err(HttpErr.InvalidPort) }
 
     let span_name = "http.request"
     let mut served = 0
@@ -156,12 +156,14 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
         let Some(ready) = Channel.from_task_arg(arg) else { demo_check("borrow ready channel", false); return }
         serve_orders(ready) catch { demo_check("serve Order API", false) }
     } else if entry == 2 {
-        let health = HttpClient.get_loopback(arg, "/health") catch { demo_check("GET /health", false); return }
+        let Some(port) = builtin.try_to[u16](arg) else { return demo_check("valid health port", false) }
+        let health = HttpClient.get_loopback(port, "/health") catch { demo_check("GET /health", false); return }
         defer health.body.drop()
         demo_check("health response", health.status == 200 && (health.body_text() catch { "" }) == "{\"status\":\"ok\"}")
     } else if entry == 3 {
         let body = "{\"quantity\":3}"
-        let order = HttpClient.post_loopback(arg, "/orders?sig=" + order_signature(body), "application/json", body)
+        let Some(port) = builtin.try_to[u16](arg) else { return demo_check("valid order port", false) }
+        let order = HttpClient.post_loopback(port, "/orders?sig=" + order_signature(body), "application/json", body)
         catch { demo_check("POST /orders", false); return }
         defer order.body.drop()
         demo_check("created response", order.status == 201 && (order.body_text() catch { "" }) == "{\"id\":1,\"quantity\":3}")
@@ -176,16 +178,17 @@ fn main() -> i64 {
     let server = TaskMgr.isolated(1, 1)
     defer server.destroy()
     server.spawn_entry(1, ready.task_arg()) catch { demo_check("spawn server", false) }
-    let port = ready.recv() catch { demo_check("receive listener port", false); return 1 }
+    let raw_port = ready.recv() catch { demo_check("receive listener port", false); return 1 }
 
     // The health and create requests can run together. The dependent reads
     // start once the two clients have finished and the order is committed.
     let clients = TaskMgr.isolated(2, 2)
     defer clients.destroy()
-    clients.spawn_entry(2, port) catch { demo_check("spawn health client", false) }
-    clients.spawn_entry(3, port) catch { demo_check("spawn order client", false) }
+    clients.spawn_entry(2, raw_port) catch { demo_check("spawn health client", false) }
+    clients.spawn_entry(3, raw_port) catch { demo_check("spawn order client", false) }
     demo_check("concurrent clients completed", clients.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
 
+    let Some(port) = builtin.try_to[u16](raw_port) else { return 1 }
     let order = HttpClient.get_loopback(port, "/orders/1") catch { demo_check("GET /orders/1", false); return 1 }
     defer order.body.drop()
     demo_check("cached order response", order.status == 200 && (order.body_text() catch { "" }) == "{\"id\":1,\"quantity\":3}")
