@@ -111,6 +111,21 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
             "end_line": 1, "end_col": 31,
         }])
 
+    def test_optimized_borrow_verification_matches_plain_check(self):
+        source = (ROOT / "tests/conformance/coro_borrow_ifexpr.kova").read_text(encoding="utf-8")
+        self.env.pop("KEEL_VERIFY_MIDEND", None)
+        for flag in ("-O2", "--release"):
+            with self.subTest(flag=flag):
+                plain = self.check("borrow.kova", source, flag)
+                structured = self.check("borrow.kova", source, "--format=json", flag)
+                self.assertEqual(plain.returncode, 1, plain.stderr)
+                self.assertEqual(structured.returncode, plain.returncode, structured.stderr)
+                target, = json.loads(structured.stdout)["targets"]
+                error, = [d for d in target["diagnostics"] if d["severity"] == "error"]
+                self.assertEqual(error["code"], "E0912")
+                self.assertIn(b"E0912", plain.stdout + plain.stderr)
+                self.assertIn(error["message"].encode(), plain.stdout + plain.stderr)
+
     def test_verifier_error_between_frontend_and_finalization_warnings(self):
         name = "borrow.kova"
         source = (ROOT / "tests/conformance/coro_borrow_ifexpr.kova").read_text(encoding="utf-8")
