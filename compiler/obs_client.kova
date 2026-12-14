@@ -33,55 +33,59 @@ pub fn obs_uds_identify(directory: i32, name: String) -> Option[Bytes] {
     if directory < 0 || !obs_uds_name(name) { return None }
     let mut identity = Bytes.try_with_capacity(24) catch { return None }; identity.set_len(24)
     if !unsafe { keel_obs_uds_identify(directory, name, identity.as_mut_ptr()) } { identity.drop(); return None }
-    return Some(identity)
+    return Some(move identity)
 }
-pub fn obs_uds_exchange(directory: i32, name: String, identity: Bytes, request: Bytes, timeout_ms: u32) -> Option[Bytes] {
+pub fn obs_uds_exchange(directory: i32, name: String, mut identity: Bytes, mut request: Bytes, timeout_ms: u32) -> Option[Bytes] {
     if directory < 0 || !obs_uds_name(name) || identity.len() != 24 || timeout_ms == 0 { return None }
     let capacity = OBS_WIRE_HEADER_SIZE + OBS_MAX_PAYLOAD
     let mut reply = Bytes.try_with_capacity(capacity) catch { return None }
     let size = unsafe { keel_obs_uds_exchange(directory, name, identity.as_mut_ptr(), timeout_ms,
         request.as_mut_ptr(), builtin.lossy_to[usize](request.len()), reply.as_mut_ptr(), builtin.lossy_to[usize](capacity)) }
     if size < builtin.lossy_to[usize](OBS_WIRE_HEADER_SIZE) || size > builtin.lossy_to[usize](capacity) { reply.drop(); return None }
-    reply.set_len(builtin.lossy_to[i64](size)); return Some(reply)
+    reply.set_len(builtin.lossy_to[i64](size)); return Some(move reply)
 }
 pub struct ObsFrame { pub opcode: i64, pub flags: u32, pub request_id: u64, pub status: i64, pub payload: Bytes, }
-fn obs_read_le(bytes: Bytes, offset: i64, width: i64) -> u64 {
+fn obs_read_le(bytes: []u8, offset: i64, width: i64) -> u64 {
     let mut result: u64 = 0; let mut i = width
     while i > 0 {
         i -= 1
-        let Some(ch) = bytes.at(offset + i) else { return 0 }
+        if offset < 0 || offset + i >= bytes.len() { return 0 }
+        let ch = bytes[offset + i]
         result = (result << 8) | builtin.to[u64](ch)
     }
     return result
 }
-fn obs_write_le(bytes: Bytes, offset: i64, width: i64, mut value: u64) -> bool {
+fn obs_write_le(mut bytes: Bytes, offset: i64, width: i64, mut value: u64) -> bool {
     let mut i = 0
     while i < width {
         bytes.set(offset + i, builtin.truncate[u8](value)) catch { return false }; value = value >> 8; i += 1
     }
     return true
 }
-pub fn obs_frame_crc(bytes: Bytes) -> u32 {
+pub fn obs_frame_crc(mut bytes: Bytes) -> u32 {
     return obs_stub_frame_crc(builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())), bytes.len())
 }
 
 // Returned frame/payload buffers are owned by the caller. The input is borrowed.
-pub fn obs_encode_frame(frame: ObsFrame) -> Option[Bytes] {
-    if frame.payload.len() > OBS_MAX_PAYLOAD { return None }
-    let mut out = Bytes.try_with_capacity(OBS_WIRE_HEADER_SIZE + frame.payload.len()) catch { return None }
-    out.set_len(OBS_WIRE_HEADER_SIZE)
-    out.append_bytes(frame.payload) catch { out.drop(); return None }
+pub fn obs_encode_frame(mut frame: ObsFrame) -> Option[Bytes] {
     let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
+    return obs_encode_payload(header, frame.payload.as_slice())
+}
+fn obs_encode_payload(header: ObsStubFrameHeader, payload: []u8) -> Option[Bytes] {
+    if payload.len() > OBS_MAX_PAYLOAD { return None }
+    let mut out = Bytes.try_with_capacity(OBS_WIRE_HEADER_SIZE + payload.len()) catch { return None }
+    out.set_len(OBS_WIRE_HEADER_SIZE)
+    out.append_bytes(payload) catch { out.drop(); return None }
     let address = builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr()))
     if !encode_obs_stub_header(address, out.len(), header) { out.drop(); return None }
-    return Some(out)
+    return Some(move out)
 }
-pub fn obs_decode_frame(bytes: Bytes) -> Option[ObsFrame] {
+pub fn obs_decode_frame(mut bytes: Bytes) -> Option[ObsFrame] {
     let address = builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr()))
     let Some(header) = decode_obs_stub_header(address, bytes.len()) else { return None }
-    let payload = bytes.slice(OBS_WIRE_HEADER_SIZE, bytes.len()) catch { return None }
+    let payload = bytes.slice_copy(OBS_WIRE_HEADER_SIZE, bytes.len()) catch { return None }
     return Some(ObsFrame { opcode: header.opcode, flags: header.flags,
-        request_id: header.request_id, status: header.status, payload: payload })
+        request_id: header.request_id, status: header.status, payload: move payload })
 }
 pub fn obs_status_name(status: i64) -> String {
     if status == OBS_OK { return "ok" }
@@ -95,7 +99,7 @@ pub fn obs_status_name(status: i64) -> String {
 struct ObsShard { worker: u64, epoch: u64, running_since: u64, site: u64, flags: u64, }
 struct ObsEntity {
     id: u64, generation: u64, since: u64, target: u64, target_generation: u64, site: u64, kind: u64,
-    wait_kind: u64, worker: u64, epoch: u64, sites: Vec[u64],
+    wait_kind: u64, worker: u64, epoch: u64, sites: [4]u64, site_count: i64,
 }
 struct ObsEvent {
     time: u64, entity: u64, tag: u64, generation: u64, site: u64, worker: u64, kind: u64, flags: u64,
@@ -110,7 +114,7 @@ fn obs_empty_evidence(build_id: String) -> ObsEvidence {
         shards: Vec[ObsShard].new(), entities: Vec[ObsEntity].new(), events: Vec[ObsEvent].new(),
         ring_gap: false, scheduler_snapshot_missing: false, event_history_missing: false }
 }
-fn obs_read_event(bytes: Bytes, at: i64) -> ObsEvent {
+fn obs_read_event(bytes: []u8, at: i64) -> ObsEvent {
     return ObsEvent { time: obs_read_le(bytes, at, 8), entity: obs_read_le(bytes, at + 8, 8),
         tag: obs_read_le(bytes, at + 16, 8), generation: obs_read_le(bytes, at + 24, 4),
         site: obs_read_le(bytes, at + 28, 4), worker: obs_read_le(bytes, at + 32, 4),
@@ -122,14 +126,14 @@ fn obs_read_event(bytes: Bytes, at: i64) -> ObsEvent {
 // Validate the entire payload before constructing any observable evidence.
 // Numeric event fields deliberately never enter rendered output: only proved
 // identities and public scheduler metadata may leave this boundary.
-pub fn obs_decode_evidence(bytes: Bytes, expected_build: String) -> Option[ObsEvidence] {
+pub fn obs_decode_evidence(mut bytes: Bytes, expected_build: String) -> Option[ObsEvidence] {
     if bytes.len() < 32 || bytes.len() > OBS_MAX_PAYLOAD { return None }
-    let start = obs_read_le(bytes, 0, 8); let end = obs_read_le(bytes, 8, 8)
-    let shards = builtin.lossy_to[i64](obs_read_le(bytes, 24, 2)); let entities = builtin.lossy_to[i64](obs_read_le(bytes, 26, 2))
-    let events = builtin.lossy_to[i64](obs_read_le(bytes, 28, 2)); let id_size = builtin.lossy_to[i64](obs_read_le(bytes, 30, 2))
+    let start = obs_read_le(bytes.as_slice(), 0, 8); let end = obs_read_le(bytes.as_slice(), 8, 8)
+    let shards = builtin.lossy_to[i64](obs_read_le(bytes.as_slice(), 24, 2)); let entities = builtin.lossy_to[i64](obs_read_le(bytes.as_slice(), 26, 2))
+    let events = builtin.lossy_to[i64](obs_read_le(bytes.as_slice(), 28, 2)); let id_size = builtin.lossy_to[i64](obs_read_le(bytes.as_slice(), 30, 2))
     if start > end || id_size < 1 || id_size > 128 ||
         bytes.len() != 32 + id_size + shards * 24 + entities * 68 + events * 64 { return None }
-    let id_bytes = bytes.slice(32, 32 + id_size) catch { return None }
+    let id_bytes = bytes.slice_copy(32, 32 + id_size) catch { return None }
     defer id_bytes.drop()
     for i in 0..id_size {
         let Some(ch) = id_bytes.at(i) else { return None }
@@ -138,44 +142,40 @@ pub fn obs_decode_evidence(bytes: Bytes, expected_build: String) -> Option[ObsEv
     let build_id = id_bytes.to_str() catch { return None }
     if build_id != expected_build { return None }
     let shard_at = 32 + id_size; let entity_at = shard_at + shards * 24; let event_at = entity_at + entities * 68
-    for i in 0..shards { if obs_read_le(bytes, shard_at + i * 24 + 20, 4) > 7 { return None } }
+    for i in 0..shards { if obs_read_le(bytes.as_slice(), shard_at + i * 24 + 20, 4) > 7 { return None } }
     for i in 0..entities {
         let at = entity_at + i * 68
-        if obs_read_le(bytes, at, 8) == 0 || obs_read_le(bytes, at + 24, 4) == 0 ||
-            obs_read_le(bytes, at + 48, 4) > 4 { return None }
+        if obs_read_le(bytes.as_slice(), at, 8) == 0 || obs_read_le(bytes.as_slice(), at + 24, 4) == 0 ||
+            obs_read_le(bytes.as_slice(), at + 48, 4) > 4 { return None }
     }
     for i in 0..events {
-        let time = obs_read_le(bytes, event_at + i * 64, 8)
+        let time = obs_read_le(bytes.as_slice(), event_at + i * 64, 8)
         if time < start || time > end { return None }
     }
-    let mut result = obs_empty_evidence(build_id); result.start = start; result.end = end; result.dropped = obs_read_le(bytes, 16, 8)
+    let mut result = obs_empty_evidence(build_id); result.start = start; result.end = end; result.dropped = obs_read_le(bytes.as_slice(), 16, 8)
     for i in 0..shards {
         let at = shard_at + i * 24
-        result.shards.push(ObsShard { worker: obs_read_le(bytes, at, 4), epoch: obs_read_le(bytes, at + 4, 4),
-            running_since: obs_read_le(bytes, at + 8, 8), site: obs_read_le(bytes, at + 16, 4), flags: obs_read_le(bytes, at + 20, 4) })
+        result.shards.push(ObsShard { worker: obs_read_le(bytes.as_slice(), at, 4), epoch: obs_read_le(bytes.as_slice(), at + 4, 4),
+            running_since: obs_read_le(bytes.as_slice(), at + 8, 8), site: obs_read_le(bytes.as_slice(), at + 16, 4), flags: obs_read_le(bytes.as_slice(), at + 20, 4) })
     }
     for i in 0..entities {
-        let at = entity_at + i * 68; let sites = Vec[u64].new()
-        for j in 0..builtin.lossy_to[i64](obs_read_le(bytes, at + 48, 4)) { sites.push(obs_read_le(bytes, at + 52 + j * 4, 4)) }
-        result.entities.push(ObsEntity { id: obs_read_le(bytes, at, 8), since: obs_read_le(bytes, at + 8, 8),
-            target: obs_read_le(bytes, at + 16, 8), generation: obs_read_le(bytes, at + 24, 4),
-            target_generation: obs_read_le(bytes, at + 28, 4), site: obs_read_le(bytes, at + 32, 4),
-            kind: obs_read_le(bytes, at + 36, 2), wait_kind: obs_read_le(bytes, at + 38, 2),
-            worker: obs_read_le(bytes, at + 40, 4), epoch: obs_read_le(bytes, at + 44, 4), sites: sites })
+        let at = entity_at + i * 68; let mut sites: [4]u64 = [0; 4]
+        let site_count = builtin.lossy_to[i64](obs_read_le(bytes.as_slice(), at + 48, 4))
+        for j in 0..site_count { sites[j] = obs_read_le(bytes.as_slice(), at + 52 + j * 4, 4) }
+        result.entities.push(ObsEntity { id: obs_read_le(bytes.as_slice(), at, 8), since: obs_read_le(bytes.as_slice(), at + 8, 8),
+            target: obs_read_le(bytes.as_slice(), at + 16, 8), generation: obs_read_le(bytes.as_slice(), at + 24, 4),
+            target_generation: obs_read_le(bytes.as_slice(), at + 28, 4), site: obs_read_le(bytes.as_slice(), at + 32, 4),
+            kind: obs_read_le(bytes.as_slice(), at + 36, 2), wait_kind: obs_read_le(bytes.as_slice(), at + 38, 2),
+            worker: obs_read_le(bytes.as_slice(), at + 40, 4), epoch: obs_read_le(bytes.as_slice(), at + 44, 4), sites: sites, site_count: site_count })
     }
-    for i in 0..events { result.events.push(obs_read_event(bytes, event_at + i * 64)) }
-    return Some(result)
+    for i in 0..events { result.events.push(obs_read_event(bytes.as_slice(), event_at + i * 64)) }
+    return Some(move result)
 }
-pub fn obs_evidence_destroy(evidence: ObsEvidence) {
-    let shards = evidence.shards; let entities = evidence.entities; let events = evidence.events
-    for entity in entities { entity.sites.drop() }
-    shards.drop(); events.drop(); entities.drop()
-}
-fn obs_array(rows: Vec[String], offset: i64, count: i64) -> String {
+fn obs_array(rows: []String, offset: i64, count: i64) -> String {
     let mut out = "["
     for i in 0..count {
         if i != 0 { out = out + "," }
-        out = out + rows.index_get(offset + i)
+        out = out + rows[offset + i]
     }
     return out + "]"
 }
@@ -183,9 +183,9 @@ fn obs_entity_json(entity: ObsEntity, detail: bool) -> String {
     let mut out = f"{{\"entity_id\":{entity.id},\"generation\":{entity.generation},\"worker\":{entity.worker},\"wait_kind\":{entity.wait_kind},\"since_mono_ns\":{entity.since},\"last_site_id\":{entity.site}"
     if detail {
         out = out + f",\"entity_kind\":{entity.kind},\"epoch\":{entity.epoch},\"wait_target_id\":{entity.target},\"wait_target_gen\":{entity.target_generation},\"async_sites\":["
-        for i in 0..entity.sites.len() {
+        for i in 0..entity.site_count {
             if i != 0 { out = out + "," }
-            let site = entity.sites.index_get(i); out = out + f"{site}"
+            let site = entity.sites[i]; out = out + f"{site}"
         }
         out = out + "]"
     }
@@ -198,12 +198,12 @@ struct ObsEnvelope {
     build_id: String, status: i64, coverage: String, missing: String, ttl: u64, lease: u64,
     breaker: String,
 }
-fn obs_envelope(e: ObsEvidence, status: i64, missing: String, ttl: u64, lease: u64) -> ObsEnvelope {
-    let rows = Vec[String].new()
+fn obs_envelope(mut e: ObsEvidence, status: i64, missing: String, ttl: u64, lease: u64) -> ObsEnvelope {
+    let mut rows = Vec[String].new()
     defer rows.drop()
     let mut gaps = if missing == "" { "" } else { obs_agent_quote(missing) }; let mut missed = false
     if e.event_history_missing { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"event_history\"" }
-    for shard in e.shards {
+    for shard in e.shards.as_slice() {
         let stale = (shard.flags & 2) != 0; let in_systemstack = (shard.flags & 1) != 0; let state = if stale { "stale" } else { "ok" }
         rows.push(f"{{\"worker\":{shard.worker},\"epoch\":{shard.epoch},\"status\":\"{state}\",\"running_since\":{shard.running_since},\"last_site\":{shard.site},\"in_systemstack\":{in_systemstack}}}")
         if stale { gaps = gaps + (if gaps == "" { "" } else { "," }) + obs_agent_quote(f"worker:{shard.worker}") }
@@ -212,7 +212,7 @@ fn obs_envelope(e: ObsEvidence, status: i64, missing: String, ttl: u64, lease: u
     if missed || e.scheduler_snapshot_missing { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"scheduler_snapshot\"" }
     if e.dropped != 0 || e.ring_gap { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"ring_history\"" }
     let coverage = f"{{\"window\":{{\"start_mono_ns\":{e.start},\"end_mono_ns\":{e.end}}},\"shard_epochs\":" +
-        obs_array(rows, 0, rows.len()) + f",\"dropped\":{e.dropped},\"missing\":["
+        obs_array(rows.as_slice(), 0, rows.len()) + f",\"dropped\":{e.dropped},\"missing\":["
     return ObsEnvelope { build_id: e.build_id, status: status, coverage: coverage, missing: gaps, ttl: ttl, lease: lease, breaker: "unknown" }
 }
 pub struct ObsResponse { pub status: i64, pub json: String, pub tokens_used: i64, pub cursor: String, pub lease_id: u64, }
@@ -237,9 +237,9 @@ fn obs_render(env: ObsEnvelope, data: String, cursor: String, omitted: bool) -> 
     return obs_empty_response(OBS_UNAVAILABLE)
 }
 fn obs_failure(build_id: String, status: i64, budget: i64, reason: String) -> ObsResponse {
-    let e = obs_empty_evidence(build_id)
-    defer obs_evidence_destroy(e)
-    let response = obs_render(obs_envelope(e, status, reason, 0, 0), "{}", "", false)
+    let mut e = obs_empty_evidence(build_id)
+
+    let response = obs_render(obs_envelope(mut e, status, reason, 0, 0), "{}", "", false)
     if response.tokens_used > budget { return obs_empty_response(OBS_DENIED) }
     return response
 }
@@ -252,7 +252,7 @@ pub struct ObsSlice {
     envelope: ObsEnvelope, lease: u64, tag: u64, deadline: u64, history_gap: bool, edges: Vec[String],
     entities: Vec[String], correlated: Vec[String], state: Vec[ObsPageState],
 }
-fn obs_sort_events(events: Vec[ObsEvent]) {
+fn obs_sort_events(mut events: Vec[ObsEvent]) {
     // Keep equal timestamps in capture order, as the native stable_sort does.
     for i in 1..events.len() {
         let value = events.index_get(i); let mut j = i
@@ -279,10 +279,10 @@ fn obs_valid_peer(event: ObsEvent) -> bool {
 // A duplicate endpoint makes an interval ambiguous. Matching timestamps alone
 // never prove a causal edge. I/O keys are token/generation; lock keys also
 // include entity/generation and the nonzero interval id.
-fn obs_endpoint(events: Vec[ObsEvent], event: ObsEvent, kind: u64, lock: bool) -> i64 {
+fn obs_endpoint(events: []ObsEvent, event: ObsEvent, kind: u64, lock: bool) -> i64 {
     let mut found = -1
     for i in 0..events.len() {
-        let other = events.index_get(i)
+        let other = events[i]
         if other.kind == kind && obs_valid_peer(other) && other.peer == event.peer && other.peer_generation == event.peer_generation &&
             (!lock || (other.entity == event.entity && other.generation == event.generation && other.interval == event.interval)) {
             if found >= 0 { return -1 }
@@ -291,18 +291,18 @@ fn obs_endpoint(events: Vec[ObsEvent], event: ObsEvent, kind: u64, lock: bool) -
     }
     return found
 }
-pub fn obs_slice(e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u64, missing: String) -> ObsSlice {
-    let state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: 0, remaining: 0, cursor: "", started: false })
-    let mut slice = ObsSlice { envelope: obs_envelope(e, status, missing, 0, lease), lease: lease, tag: tag, deadline: deadline,
-        history_gap: e.dropped != 0 || e.ring_gap, edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: state }
-    for entity in e.entities { slice.entities.push(obs_entity_json(entity, true)) }
+pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u64, missing: String) -> ObsSlice {
+    let mut state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: 0, remaining: 0, cursor: "", started: false })
+    let mut slice = ObsSlice { envelope: obs_envelope(mut e, status, missing, 0, lease), lease: lease, tag: tag, deadline: deadline,
+        history_gap: e.dropped != 0 || e.ring_gap, edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: move state }
+    for entity in e.entities.as_slice() { slice.entities.push(obs_entity_json(entity, true)) }
     // Clone before sorting: callers retain their original capture, while the
     // slice freezes public JSON rows and coverage for every later page.
-    let events = e.events.clone()
+    let mut events = e.events.clone()
     defer events.drop()
-    obs_sort_events(events); let proved = Vec[bool].new()
+    obs_sort_events(mut events); let mut proved = Vec[bool].new()
     defer proved.drop()
-    for _ in events { proved.push(false) }
+    for _ in events.as_slice() { proved.push(false) }
     for i in 0..events.len() {
         let event = events.index_get(i)
         if !obs_valid_peer(event) { continue }
@@ -314,21 +314,21 @@ pub fn obs_slice(e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u6
             let _mark = proved.set(i, true)
         }
     }
-    let io_order = Vec[ObsEvent].new(); let waits = Vec[ObsEvent].new(); let holds = Vec[ObsEvent].new()
+    let mut io_order = Vec[ObsEvent].new(); let mut waits = Vec[ObsEvent].new(); let mut holds = Vec[ObsEvent].new()
     defer io_order.drop()
     defer waits.drop()
     defer holds.drop()
-    for event in events {
+    for event in events.as_slice() {
         if !obs_valid_peer(event) { continue }
         if event.kind == 262 { io_order.push(event) }
-        if event.interval != 0 && event.kind == 260 { waits.push(event) }
-        if event.interval != 0 && event.kind == 258 { holds.push(event) }
+        else if event.interval != 0 && event.kind == 260 { waits.push(event) }
+        else if event.interval != 0 && event.kind == 258 { holds.push(event) }
     }
     io_order.sort_by(obs_resource_less); waits.sort_by(obs_interval_less); holds.sort_by(obs_interval_less)
-    for start in io_order {
-        let i = obs_endpoint(events, start, 262, false)
+    for start in io_order.as_slice() {
+        let i = obs_endpoint(events.as_slice(), start, 262, false)
         if i < 0 { continue }
-        let end_index = obs_endpoint(events, start, 263, false)
+        let end_index = obs_endpoint(events.as_slice(), start, 263, false)
         if end_index < 0 { continue }
         let end = events.index_get(end_index)
         if start.tag != tag || end.tag != tag || start.time > end.time { continue }
@@ -336,23 +336,23 @@ pub fn obs_slice(e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u6
             obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
         let _start = proved.set(i, true); let _end = proved.set(end_index, true)
     }
-    for wait in waits {
-        let i = obs_endpoint(events, wait, 260, true)
+    for wait in waits.as_slice() {
+        let i = obs_endpoint(events.as_slice(), wait, 260, true)
         if wait.tag != tag || i < 0 { continue }
-        let end_index = obs_endpoint(events, wait, 261, true)
+        let end_index = obs_endpoint(events.as_slice(), wait, 261, true)
         if end_index < 0 { continue }
         let end = events.index_get(end_index)
         if end.tag != tag || wait.time >= end.time { continue }
-        for hold in holds {
-            let j = obs_endpoint(events, hold, 258, true)
+        for hold in holds.as_slice() {
+            let j = obs_endpoint(events.as_slice(), hold, 258, true)
             if j < 0 || hold.peer != wait.peer || hold.peer_generation != wait.peer_generation ||
                 (hold.entity == wait.entity && hold.generation == wait.generation) { continue }
-            let released_index = obs_endpoint(events, hold, 259, true)
+            let released_index = obs_endpoint(events.as_slice(), hold, 259, true)
             if released_index < 0 { continue }
             let released = events.index_get(released_index); let first = if wait.time > hold.time { wait.time } else { hold.time }
             let last = if end.time < released.time { end.time } else { released.time }
             if first >= last { continue }
-            if slice.edges.len() == 1024 { slice.envelope = obs_envelope(e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
+            if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
             slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.peer},\"lock_generation\":{wait.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
                 obs_event_json(hold) + ",\"to\":" + obs_event_json(wait) + "}")
             let _a = proved.set(i, true); let _b = proved.set(end_index, true); let _c = proved.set(j, true); let _d = proved.set(released_index, true)
@@ -370,8 +370,8 @@ pub fn obs_slice(e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u6
     }
     return slice
 }
-fn obs_slice_json(slice: ObsSlice, offset: i64, count: i64) -> String {
-    let edges = Vec[String].new(); let entities = Vec[String].new(); let samples = Vec[String].new()
+fn obs_slice_json(mut slice: ObsSlice, offset: i64, count: i64) -> String {
+    let mut edges = Vec[String].new(); let mut entities = Vec[String].new(); let mut samples = Vec[String].new()
     defer edges.drop()
     defer entities.drop()
     defer samples.drop()
@@ -380,13 +380,13 @@ fn obs_slice_json(slice: ObsSlice, offset: i64, count: i64) -> String {
         else if i < slice.edges.len() + slice.entities.len() { entities.push(slice.entities.index_get(i - slice.edges.len())) }
         else { samples.push(slice.correlated.index_get(i - slice.edges.len() - slice.entities.len())) }
     }
-    return f"{{\"history_gap\":{slice.history_gap},\"causal_edges\":" + obs_array(edges, 0, edges.len()) +
-        (if slice.entities.is_empty() { "" } else { ",\"entities\":" + obs_array(entities, 0, entities.len()) }) +
-        ",\"correlated\":" + obs_array(samples, 0, samples.len()) + "}"
+    return f"{{\"history_gap\":{slice.history_gap},\"causal_edges\":" + obs_array(edges.as_slice(), 0, edges.len()) +
+        (if slice.entities.is_empty() { "" } else { ",\"entities\":" + obs_array(entities.as_slice(), 0, entities.len()) }) +
+        ",\"correlated\":" + obs_array(samples.as_slice(), 0, samples.len()) + "}"
 }
 
 // Caller supplies monotonic nanoseconds in the lease deadline's clock domain.
-pub fn obs_slice_page(slice: ObsSlice, lease: u64, tag: u64, budget: i64, cursor: String, now: u64) -> ObsResponse {
+pub fn obs_slice_page(mut slice: ObsSlice, lease: u64, tag: u64, budget: i64, cursor: String, now: u64) -> ObsResponse {
     let mut state = slice.state.index_get(0)
     if budget <= 0 { return obs_empty_response(OBS_DENIED) }
     if lease == 0 || tag == 0 { return obs_failure(slice.envelope.build_id, OBS_BAD_REQUEST, budget, "lease_or_tag") }
@@ -401,10 +401,10 @@ pub fn obs_slice_page(slice: ObsSlice, lease: u64, tag: u64, budget: i64, cursor
     if env.ttl > 4294967295 { env.ttl = 4294967295 }
     let mut count = if pending < 32 { pending } else { 32 }; let mut next_cursor = ""; let mut terminal: Option[ObsResponse] = None; let mut terminal_count = 0
     while count >= 0 {
-        let data = obs_slice_json(slice, state.offset, count)
+        let data = obs_slice_json(mut slice, state.offset, count)
         if env.ttl != 0 && count > 0 && count < pending {
             if next_cursor == "" { next_cursor = Csprng.token_hex(16) catch { return obs_empty_response(OBS_DENIED) } }
-            let response = obs_render(env, data, next_cursor, false); let next = obs_render(env, obs_slice_json(slice, state.offset + count, 1), "", count + 1 < pending)
+            let response = obs_render(env, data, next_cursor, false); let next = obs_render(env, obs_slice_json(mut slice, state.offset + count, 1), "", count + 1 < pending)
             if response.tokens_used <= limit && next.tokens_used <= state.remaining - response.tokens_used {
                 state.offset += count; state.remaining -= response.tokens_used; state.cursor = next_cursor; state.started = true
                 let _set = slice.state.set(0, state)
@@ -426,14 +426,10 @@ pub fn obs_slice_page(slice: ObsSlice, lease: u64, tag: u64, budget: i64, cursor
     if state.cursor != "" { return obs_empty_response(OBS_DENIED) }
     return obs_failure(env.build_id, OBS_DENIED, limit, "token_budget")
 }
-pub fn obs_slice_destroy(slice: ObsSlice) {
-    let state = slice.state; let edges = slice.edges; let entities = slice.entities; let correlated = slice.correlated
-    state.drop(); edges.drop(); entities.drop(); correlated.drop()
-}
 struct ObsLease { id: u64, deadline: u64, closed: bool, }
 struct ObsCapture { lease: u64, evidence: ObsEvidence, }
 
-// Exchange borrows a complete request and returns an owned complete reply.
+// Exchange takes ownership of a complete request and returns an owned complete reply.
 // Clock uses the runtime's monotonic ns epoch. Audit must durably append one
 // complete line before returning true. All client operations are serialized
 // by their owner; neither callbacks nor descriptor lifetimes are hidden here.
@@ -448,69 +444,70 @@ pub struct ObsClient {
     slices: Vec[ObsSlice],
     captures: Vec[ObsCapture],
 }
-fn obs_hex(bytes: Bytes, count: i64) -> String {
+fn obs_hex(bytes: []u8, count: i64) -> String {
     let alphabet = "0123456789abcdef"; let mut out = ""
     for i in 0..count {
-        let Some(byte) = bytes.at(i) else { return "" }
+        if i >= bytes.len() { return "" }
+        let byte = bytes[i]
         let ch = builtin.to[i64](byte); out = out + byte_slice(alphabet, ch / 16, ch / 16 + 1) + byte_slice(alphabet, ch % 16, ch % 16 + 1)
     }
     return out
 }
-pub fn obs_client(auth: Bytes, exchange: fn(Bytes) -> Option[Bytes], clock: fn() -> u64, audit: fn(String) -> bool) -> Option[ObsClient] {
+pub fn obs_client(mut auth: Bytes, exchange: fn(Bytes) -> Option[Bytes], clock: fn() -> u64, audit: fn(String) -> bool) -> Option[ObsClient] {
     if auth.len() != 64 { return None }
-    let copy = auth.slice(0, 64) catch { return None }; let sequence = Vec[u64].new(); sequence.push(0)
-    return Some(ObsClient { auth: copy, build_id: obs_hex(auth, 32), exchange: exchange, clock: clock, audit: audit,
-        sequence: sequence, leases: Vec[ObsLease].new(), slices: Vec[ObsSlice].new(), captures: Vec[ObsCapture].new() })
+    let copy = auth.slice_copy(0, 64) catch { return None }; let mut sequence = Vec[u64].new(); sequence.push(0)
+    return Some(ObsClient { auth: move copy, build_id: obs_hex(auth.as_slice(), 32), exchange: exchange, clock: clock, audit: audit,
+        sequence: move sequence, leases: Vec[ObsLease].new(), slices: Vec[ObsSlice].new(), captures: Vec[ObsCapture].new() })
 }
-fn obs_client_args(client: ObsClient, extra: i64) -> Option[Bytes] {
-    let mut args = Bytes.try_with_capacity(64 + extra) catch { return None }; args.append_bytes(client.auth) catch { args.drop(); return None }; args.set_len(64 + extra)
-    return Some(args)
+fn obs_client_args(mut client: ObsClient, extra: i64) -> Option[Bytes] {
+    let mut args = Bytes.try_with_capacity(64 + extra) catch { return None }; args.append_bytes(client.auth.as_slice()) catch { args.drop(); return None }; args.set_len(64 + extra)
+    return Some(move args)
 }
-fn obs_client_call(client: ObsClient, opcode: i64, args: Bytes) -> Option[ObsFrame] {
+fn obs_client_call(mut client: ObsClient, opcode: i64, mut args: Bytes) -> Option[ObsFrame] {
     let previous = client.sequence.index_get(0)
     if previous == 18446744073709551615 { return None }
-    let id = previous + 1; let _next = client.sequence.set(0, id)
-    let Some(request) = obs_encode_frame(ObsFrame { opcode: opcode, flags: 0, request_id: id, status: OBS_OK, payload: args }) else { return None }
-    defer request.drop()
-    let Some(response) = (client.exchange)(request) else { return None }
+    let id = previous + 1; let _next = client.sequence.set(0, previous + 1)
+    let header = ObsStubFrameHeader { opcode: opcode, flags: 0, request_id: id, status: OBS_OK }
+    let Some(move request) = obs_encode_payload(header, args.as_slice()) else { return None }
+    let Some(move response_owner) = (client.exchange)(move request) else { return None }
+    let mut response = move response_owner
     defer response.drop()
-    let Some(frame) = obs_decode_frame(response) else { return None }
+    let Some(move frame) = obs_decode_frame(mut response) else { return None }
     if frame.opcode != opcode || frame.request_id != id ||
         (frame.flags != 0 && (opcode != 3 || frame.status != OBS_OK || (frame.flags != 512 && frame.flags != 1024))) { frame.payload.drop(); return None }
-    return Some(frame)
+    return Some(move frame)
 }
-fn obs_client_lease(client: ObsClient, id: u64) -> i64 {
+fn obs_client_lease(mut client: ObsClient, id: u64) -> i64 {
     for i in 0..client.leases.len() { if client.leases.index_get(i).id == id { return i } }
     return -1
 }
-fn obs_client_expired(client: ObsClient, id: u64) -> bool {
-    let index = obs_client_lease(client, id)
+fn obs_client_expired(mut client: ObsClient, id: u64) -> bool {
+    let index = obs_client_lease(mut client, id)
     if index < 0 { return false }
     let lease = client.leases.index_get(index)
     return lease.closed || (client.clock)() >= lease.deadline
 }
-fn obs_client_ttl(client: ObsClient, id: u64) -> u64 {
-    let index = obs_client_lease(client, id)
+fn obs_client_ttl(mut client: ObsClient, id: u64) -> u64 {
+    let index = obs_client_lease(mut client, id)
     if index < 0 { return 0 }
     let now = (client.clock)(); let lease = client.leases.index_get(index)
     if lease.closed || now >= lease.deadline { return 0 }
     let delta = lease.deadline - now; let ttl = delta / 1000000 + (if delta % 1000000 == 0 { 0 } else { 1 })
     return if ttl > 4294967295 { 4294967295 } else { ttl }
 }
-fn obs_client_clear(client: ObsClient, id: u64) {
+fn obs_slice_matches(mut client: ObsClient, i: i64, lease: u64) -> bool { return client.slices.as_slice()[i].lease == lease }
+fn obs_capture_matches(mut client: ObsClient, i: i64, lease: u64) -> bool { return client.captures.as_slice()[i].lease == lease }
+fn obs_slice_tag(mut client: ObsClient, i: i64) -> u64 { return client.slices.as_slice()[i].tag }
+fn obs_client_clear(mut client: ObsClient, id: u64) {
     let mut i = client.slices.len()
     while i > 0 {
         i -= 1
-        if client.slices.index_get(i).lease == id {
-            let Some(slice) = client.slices.remove(i) else { continue }; obs_slice_destroy(slice)
-        }
+        if obs_slice_matches(mut client, i, id) { let _removed = client.slices.remove(i) }
     }
     i = client.captures.len()
     while i > 0 {
         i -= 1
-        if client.captures.index_get(i).lease == id {
-            let Some(capture) = client.captures.remove(i) else { continue }; obs_evidence_destroy(capture.evidence)
-        }
+        if obs_capture_matches(mut client, i, id) { let _removed = client.captures.remove(i) }
     }
 }
 fn obs_invalid_evidence_status(status: i64) -> i64 {
@@ -522,27 +519,30 @@ fn obs_candidate_less(left: ObsEntity, right: ObsEntity) -> bool {
     if left.id != right.id { return left.id < right.id }
     return left.generation < right.generation
 }
-pub fn obs_client_overview(client: ObsClient, budget: i64) -> ObsResponse {
+pub fn obs_client_overview(mut client: ObsClient, budget: i64) -> ObsResponse {
     if obs_failure(client.build_id, OBS_DENIED, budget, "token_budget").json == "" { return obs_empty_response(OBS_DENIED) }
-    let Some(args) = obs_client_args(client, 0) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let Some(move args_owner) = obs_client_args(mut client, 0) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let mut args = move args_owner
     defer args.drop()
-    let Some(reply) = obs_client_call(client, 2, args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "overview") }
+    let Some(move reply_owner) = obs_client_call(mut client, 2, mut args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "overview") }
+    let mut reply = move reply_owner
     defer reply.payload.drop()
     if reply.status == OBS_OK && reply.payload.len() == 24 {
-        let breaker = obs_read_le(reply.payload, 16, 4); let workers = obs_read_le(reply.payload, 20, 4); let e = obs_empty_evidence(client.build_id)
-        defer obs_evidence_destroy(e)
-        let mut env = obs_envelope(e, OBS_PARTIAL, "scheduler_snapshot", 0, 0)
+        let breaker = obs_read_le(reply.payload.as_slice(), 16, 4); let workers = obs_read_le(reply.payload.as_slice(), 20, 4); let mut e = obs_empty_evidence(client.build_id)
+
+        let mut env = obs_envelope(mut e, OBS_PARTIAL, "scheduler_snapshot", 0, 0)
         env.breaker = if breaker == 0 { "CLOSED" } else if breaker == 1 { "DEGRADED" } else if breaker == 2 { "OPEN" } else if breaker == 3 { "HALF_OPEN" } else { "unknown" }
         return obs_within(obs_render(env, f"{{\"worker_count\":{workers},\"anomaly_distribution\":[],\"candidates\":[]}}", "", false), client.build_id, budget)
     }
     if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return obs_failure(client.build_id, reply.status, budget, "overview") }
-    let Some(e) = obs_decode_evidence(reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "overview") }
-    defer obs_evidence_destroy(e)
+    let Some(move e_owner) = obs_decode_evidence(mut reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "overview") }
+    let mut e = move e_owner
+
     // Wait-kind distribution is sorted independently of candidate priority.
-    let kinds = Vec[u64].new()
+    let mut kinds = Vec[u64].new()
     defer kinds.drop()
-    for entity in e.entities { kinds.push(entity.wait_kind) }
-    kinds.sort_by(obs_u64_less); let distribution = Vec[String].new()
+    for entity in e.entities.as_slice() { kinds.push(entity.wait_kind) }
+    kinds.sort_by(obs_u64_less); let mut distribution = Vec[String].new()
     defer distribution.drop()
     let mut i = 0
     while i < kinds.len() {
@@ -550,13 +550,13 @@ pub fn obs_client_overview(client: ObsClient, budget: i64) -> ObsResponse {
         while j < kinds.len() && kinds.index_get(j) == kind { j += 1 }
         let count = j - i; distribution.push(f"{{\"wait_kind\":{kind},\"count\":{count}}}"); i = j
     }
-    e.entities.sort_by(obs_candidate_less); let rows = Vec[String].new()
+    e.entities.sort_by(obs_candidate_less); let mut rows = Vec[String].new()
     defer rows.drop()
     let limit = if e.entities.len() < 16 { e.entities.len() } else { 16 }
     for index in 0..limit { rows.push(obs_entity_json(e.entities.index_get(index), false)) }
-    let env = obs_envelope(e, reply.status, "", 0, 0); let mut count = limit
+    let env = obs_envelope(mut e, reply.status, "", 0, 0); let mut count = limit
     while count >= 0 {
-        let data = "{\"anomaly_distribution\":" + obs_array(distribution, 0, distribution.len()) + ",\"candidates\":" + obs_array(rows, 0, count) + "}"
+        let data = "{\"anomaly_distribution\":" + obs_array(distribution.as_slice(), 0, distribution.len()) + ",\"candidates\":" + obs_array(rows.as_slice(), 0, count) + "}"
         let response = obs_render(env, data, "", count < limit)
         if response.tokens_used <= budget || count == 0 { return obs_within(response, client.build_id, budget) }
         count -= 1
@@ -567,82 +567,95 @@ fn obs_u64_less(left: u64, right: u64) -> bool { return left < right }
 
 // Instructions already use the public 16-byte predicate instruction ABI.
 // Neither instruction immediates nor authentication tokens enter the audit.
-pub fn obs_client_open_lease(client: ObsClient, site: u32, instructions: Bytes, ttl_ms: u32, key: Bytes, unix_ms: u64) -> ObsResponse {
+pub fn obs_client_open_lease(mut client: ObsClient, site: u32, mut instructions: Bytes, ttl_ms: u32, mut key: Bytes, unix_ms: u64) -> ObsResponse {
     if site == 0 || ttl_ms == 0 || key.len() != 16 || instructions.len() == 0 || instructions.len() > 512 || instructions.len() % 16 != 0 {
         return obs_failure(client.build_id, OBS_BAD_REQUEST, 2048, "lease_plan")
     }
     let count = instructions.len() / 16
     let record = f"{{\"schema_version\":1,\"action\":\"open_lease\",\"unix_ms\":{unix_ms},\"build_id\":" + obs_agent_quote(client.build_id) +
-        ",\"idempotency_key\":" + obs_agent_quote(obs_hex(key, 16)) + f",\"ttl_ms\":{ttl_ms},\"site_id\":{site},\"instruction_count\":{count}}}\n"
+        ",\"idempotency_key\":" + obs_agent_quote(obs_hex(key.as_slice(), 16)) + f",\"ttl_ms\":{ttl_ms},\"site_id\":{site},\"instruction_count\":{count}}}\n"
     if !(client.audit)(record) { return obs_failure(client.build_id, OBS_DENIED, 2048, "audit_log") }
-    let Some(args) = obs_client_args(client, 32 + instructions.len()) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let Some(move args_owner) = obs_client_args(mut client, 32 + instructions.len()) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let mut args = move args_owner
     defer args.drop()
     for i in 0..16 {
         let Some(byte) = key.at(i) else { return obs_empty_response(OBS_BAD_REQUEST) }
         args.set(64 + i, byte) catch { return obs_empty_response(OBS_UNAVAILABLE) }
     }
-    let _ttl = obs_write_le(args, 80, 8, builtin.to[u64](ttl_ms) * 1000000); let _site = obs_write_le(args, 88, 4, builtin.to[u64](site))
-    let _count = obs_write_le(args, 92, 4, builtin.lossy_to[u64](count))
+    let _ttl = obs_write_le(mut args, 80, 8, builtin.to[u64](ttl_ms) * 1000000); let _site = obs_write_le(mut args, 88, 4, builtin.to[u64](site))
+    let _count = obs_write_le(mut args, 92, 4, builtin.lossy_to[u64](count))
     for i in 0..instructions.len() {
         let Some(byte) = instructions.at(i) else { return obs_empty_response(OBS_BAD_REQUEST) }
         args.set(96 + i, byte) catch { return obs_empty_response(OBS_UNAVAILABLE) }
     }
-    let sent = (client.clock)(); let Some(reply) = obs_client_call(client, 3, args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, 2048, "lease") }
+    let sent = (client.clock)(); let Some(move reply_owner) = obs_client_call(mut client, 3, mut args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, 2048, "lease") }
+    let mut reply = move reply_owner
     defer reply.payload.drop()
-    if reply.status != OBS_OK || reply.payload.len() != 16 || obs_read_le(reply.payload, 0, 8) == 0 {
+    if reply.status != OBS_OK || reply.payload.len() != 16 || obs_read_le(reply.payload.as_slice(), 0, 8) == 0 {
         return obs_failure(client.build_id, if reply.status == OBS_OK { OBS_UNAVAILABLE } else { reply.status }, 2048, "lease")
     }
-    let id = obs_read_le(reply.payload, 0, 8); let remote_deadline = obs_read_le(reply.payload, 8, 8)
+    let id = obs_read_le(reply.payload.as_slice(), 0, 8); let remote_deadline = obs_read_le(reply.payload.as_slice(), 8, 8)
     let deadline: u64 = if remote_deadline > 9223372036854775806 { 9223372036854775806 } else { remote_deadline }
-    let lease = ObsLease { id: id, deadline: deadline, closed: false }; let index = obs_client_lease(client, id)
+    let lease = ObsLease { id: id, deadline: deadline, closed: false }; let index = obs_client_lease(mut client, id)
     if index < 0 { client.leases.push(lease) } else { let _set = client.leases.set(index, lease) }
-    if deadline <= sent || obs_client_expired(client, id) {
-        obs_client_clear(client, id)
-        if reply.flags == 512 { let _closed = obs_client_close_lease(client, id) }
+    if deadline <= sent || obs_client_expired(mut client, id) {
+        obs_client_clear(mut client, id)
+        if reply.flags == 512 { let _closed = obs_client_close_lease(mut client, id) }
         return obs_failure(client.build_id, OBS_EXPIRED, 2048, "lease")
     }
-    let e = obs_empty_evidence(client.build_id)
-    defer obs_evidence_destroy(e)
-    return obs_render(obs_envelope(e, OBS_OK, "", obs_client_ttl(client, id), id), f"{{\"lease_id\":{id}}}", "", false)
+    let mut e = obs_empty_evidence(client.build_id)
+
+    return obs_render(obs_envelope(mut e, OBS_OK, "", obs_client_ttl(mut client, id), id), f"{{\"lease_id\":{id}}}", "", false)
 }
-pub fn obs_client_close_lease(client: ObsClient, id: u64) -> ObsResponse {
+pub fn obs_client_close_lease(mut client: ObsClient, id: u64) -> ObsResponse {
     if id == 0 { return obs_failure(client.build_id, OBS_BAD_REQUEST, 2048, "lease") }
-    let Some(args) = obs_client_args(client, 8) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let Some(move args_owner) = obs_client_args(mut client, 8) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let mut args = move args_owner
     defer args.drop()
-    let _id = obs_write_le(args, 64, 8, id); let Some(reply) = obs_client_call(client, 6, args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, 2048, "lease") }
+    let _id = obs_write_le(mut args, 64, 8, id); let Some(move reply_owner) = obs_client_call(mut client, 6, mut args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, 2048, "lease") }
+    let mut reply = move reply_owner
     defer reply.payload.drop()
     if reply.status == OBS_OK && reply.payload.len() != 0 { return obs_failure(client.build_id, OBS_UNAVAILABLE, 2048, "lease") }
     if reply.status == OBS_OK || reply.status == OBS_EXPIRED {
-        let index = obs_client_lease(client, id); let closed = ObsLease { id: id, deadline: 0, closed: true }
+        let index = obs_client_lease(mut client, id); let closed = ObsLease { id: id, deadline: 0, closed: true }
         if index >= 0 { let _set = client.leases.set(index, closed) } else { client.leases.push(closed) }
-        obs_client_clear(client, id)
+        obs_client_clear(mut client, id)
     }
     return obs_failure(client.build_id, reply.status, 2048, "")
 }
-pub fn obs_client_drill_down(client: ObsClient, lease: u64, entity: u64, generation: u32, budget: i64) -> ObsResponse {
+pub fn obs_client_drill_down(mut client: ObsClient, lease: u64, entity: u64, generation: u32, budget: i64) -> ObsResponse {
     if obs_failure(client.build_id, OBS_DENIED, budget, "token_budget").json == "" { return obs_empty_response(OBS_DENIED) }
     if lease == 0 || entity == 0 || generation == 0 { return obs_failure(client.build_id, OBS_BAD_REQUEST, budget, "entity_identity") }
-    if obs_client_expired(client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
-    let Some(args) = obs_client_args(client, 20) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    if obs_client_expired(mut client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
+    let Some(move args_owner) = obs_client_args(mut client, 20) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let mut args = move args_owner
     defer args.drop()
-    let _lease = obs_write_le(args, 64, 8, lease); let _entity = obs_write_le(args, 72, 8, entity); let _generation = obs_write_le(args, 80, 4, builtin.to[u64](generation))
-    let Some(reply) = obs_client_call(client, 4, args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "scheduler_snapshot") }
+    let _lease = obs_write_le(mut args, 64, 8, lease); let _entity = obs_write_le(mut args, 72, 8, entity); let _generation = obs_write_le(mut args, 80, 4, builtin.to[u64](generation))
+    let Some(move reply_owner) = obs_client_call(mut client, 4, mut args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "scheduler_snapshot") }
+    let mut reply = move reply_owner
     defer reply.payload.drop()
-    if obs_client_expired(client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
+    if obs_client_expired(mut client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
     if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return obs_failure(client.build_id, reply.status, budget, "scheduler_snapshot") }
-    let Some(e) = obs_decode_evidence(reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "scheduler_snapshot") }
-    defer obs_evidence_destroy(e)
+    let Some(move e_owner) = obs_decode_evidence(mut reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "scheduler_snapshot") }
+    let mut e = move e_owner
+
     if e.entities.len() != 1 || e.entities.index_get(0).id != entity || e.entities.index_get(0).generation != builtin.to[u64](generation) {
-        return obs_within(obs_render(obs_envelope(e, OBS_UNAVAILABLE, "entity_generation", obs_client_ttl(client, lease), 0), "{}", "", false), client.build_id, budget)
+        return obs_within(obs_render(obs_envelope(mut e, OBS_UNAVAILABLE, "entity_generation", obs_client_ttl(mut client, lease), 0), "{}", "", false), client.build_id, budget)
     }
-    let env = obs_envelope(e, reply.status, "", obs_client_ttl(client, lease), 0); let item = e.entities.index_get(0)
+    let env = obs_envelope(mut e, reply.status, "", obs_client_ttl(mut client, lease), 0); let item = e.entities.index_get(0)
     let response = obs_render(env, "{\"entity\":" + obs_entity_json(item, true) + "}", "", false)
     if response.tokens_used <= budget { return response }
     return obs_within(obs_render(env, "{\"entity\":" + obs_entity_json(item, false) + "}", "", true), client.build_id, budget)
 }
-fn obs_client_cached_slice(client: ObsClient, lease: u64, tag: u64) -> Option[ObsSlice] {
-    for capture in client.captures {
-        if capture.lease == lease { return Some(obs_slice(capture.evidence, OBS_PARTIAL, lease, tag, 0, "")) }
+fn obs_client_cached_slice(mut client: ObsClient, lease: u64, tag: u64) -> Option[ObsSlice] {
+    for i in 0..client.captures.len() {
+        if obs_capture_matches(mut client, i, lease) {
+            let Some(move stored) = client.captures.remove(i) else { return None }
+            let mut capture = move stored
+            let slice = obs_slice(mut capture.evidence, OBS_PARTIAL, lease, tag, 0, "")
+            client.captures.push(move capture)
+            return Some(move slice)
+        }
     }
     return None
 }
@@ -651,7 +664,7 @@ struct ObsRingPage {
 }
 const OBS_RING_LIMIT: i64 = 16
 const OBS_RING_MAX_PAGES: i64 = 64
-fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, cursor: RingReadCursor) -> Option[ObsRingPage] {
+fn obs_ring_page(payload: []u8, windowed: bool, worker: u64, cursor: RingReadCursor) -> Option[ObsRingPage] {
     let prefix = if windowed { 28 } else { 8 }
     if payload.len() < prefix { return None }
     let count = builtin.lossy_to[i64](obs_read_le(payload, if windowed { 24 } else { 0 }, 4))
@@ -674,18 +687,20 @@ fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, cursor: RingReadCu
     for i in 0..count { if obs_read_event(payload, prefix + i * 64).worker != worker { return None } }
     return Some(page)
 }
-fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64]) -> Option[ObsSlice] {
-    let Some(args) = obs_client_args(client, 20) else { return None }
+fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error: Vec[i64]) -> Option[ObsSlice] {
+    let Some(move args_owner) = obs_client_args(mut client, 20) else { return None }
+    let mut args = move args_owner
     defer args.drop()
-    let Some(overview_args) = obs_client_args(client, 0) else { return None }
+    let Some(move overview_args_owner) = obs_client_args(mut client, 0) else { return None }
+    let mut overview_args = move overview_args_owner
     defer overview_args.drop()
-    let Some(overview) = obs_client_call(client, 2, overview_args) else { return None }
+    let Some(move overview) = obs_client_call(mut client, 2, mut overview_args) else { return None }
     defer overview.payload.drop()
     if overview.status != OBS_OK || overview.payload.len() != 24 { let _error = error.set(0, obs_invalid_evidence_status(overview.status)); return None }
-    let workers = obs_read_le(overview.payload, 20, 4)
-    let _lease = obs_write_le(args, 64, 8, lease)
-    let _limit = obs_write_le(args, 76, 4, builtin.lossy_to[u64](OBS_RING_LIMIT))
-    let _mode = obs_write_le(args, 80, 4, 1)
+    let workers = obs_read_le(overview.payload.as_slice(), 20, 4)
+    let _lease = obs_write_le(mut args, 64, 8, lease)
+    let _limit = obs_write_le(mut args, 76, 4, builtin.lossy_to[u64](OBS_RING_LIMIT))
+    let _mode = obs_write_le(mut args, 80, 4, 1)
     let mut e = obs_empty_evidence(client.build_id)
     e.scheduler_snapshot_missing = true
     let mut worker: u64 = 0
@@ -694,31 +709,30 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
     let mut failed = false
     let mut windowed = true
     while worker < workers && pages < OBS_RING_MAX_PAGES && !failed {
-        let _worker = obs_write_le(args, 72, 4, worker)
-        let legacy = args.slice(0, 80) catch { failed = true; break }
+        let _worker = obs_write_le(mut args, 72, 4, worker)
+        let mut legacy = args.slice_copy(0, 80) catch { failed = true; break }
         let mut cursor = RingReadCursor { next_seq: 0, head: 0, dropped: 0, has_gap: false }
         while pages < OBS_RING_MAX_PAGES {
             pages += 1
-            let Some(initial) = obs_client_call(client, 7, if windowed { args } else { legacy }) else { failed = true; break }
-            let mut reply = initial
+            let Some(move initial) = if windowed { obs_client_call(mut client, 7, mut args) } else { obs_client_call(mut client, 7, mut legacy) } else { failed = true; break }
+            let mut reply = move initial
             if pages == 1 && reply.status == OBS_BAD_REQUEST && reply.payload.len() == 0 {
-                reply.payload.drop()
                 windowed = false
-                let Some(fallback) = obs_client_call(client, 7, legacy) else { failed = true; break }
-                reply = fallback
+                let Some(move fallback) = obs_client_call(mut client, 7, mut legacy) else { failed = true; break }
+                reply = move fallback
             }
-            let payload = reply.payload
-            if reply.status != OBS_OK && reply.status != OBS_PARTIAL {
-                let _error = error.set(0, reply.status); payload.drop(); failed = true; break
+            let ObsFrame { payload: move payload, status, .. } = move reply
+            if status != OBS_OK && status != OBS_PARTIAL {
+                let _error = error.set(0, status); payload.drop(); failed = true; break
             }
-            if !windowed && reply.status == OBS_PARTIAL && payload.len() == 0 {
+            if !windowed && status == OBS_PARTIAL && payload.len() == 0 {
                 e.event_history_missing = true; payload.drop(); break
             }
-            if windowed && reply.status != OBS_OK { payload.drop(); failed = true; break }
-            let Some(page) = obs_ring_page(payload, windowed, worker, cursor) else {
+            if windowed && status != OBS_OK { payload.drop(); failed = true; break }
+            let Some(page) = obs_ring_page(payload.as_slice(), windowed, worker, cursor) else {
                 payload.drop(); failed = true; break
             }
-            for i in 0..page.count { e.events.push(obs_read_event(payload, page.prefix + i * 64)) }
+            for i in 0..page.count { e.events.push(obs_read_event(payload.as_slice(), page.prefix + i * 64)) }
             payload.drop()
             cursor = page.cursor
             accepted = true
@@ -727,8 +741,8 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
                     e.event_history_missing = true
                 }
                 if page.state != RingReadState.More { break }
-            } else if reply.status == OBS_OK || page.count == 0 {
-                if reply.status == OBS_PARTIAL && page.dropped == 0 { e.event_history_missing = true }
+            } else if status == OBS_OK || page.count == 0 {
+                if status == OBS_PARTIAL && page.dropped == 0 { e.event_history_missing = true }
                 break
             } else if pages == OBS_RING_MAX_PAGES {
                 e.event_history_missing = true
@@ -739,69 +753,71 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
         e.ring_gap = e.ring_gap || cursor.has_gap
         worker += 1
     }
-    if failed && !accepted { obs_evidence_destroy(e); return None }
+    if failed && !accepted { return None }
     e.event_history_missing = e.event_history_missing || failed || worker < workers
     if !e.events.is_empty() {
         e.start = e.events.index_get(0).time; e.end = e.start
-        for event in e.events {
+        for i in 0..e.events.len() {
+            let event = e.events.index_get(i)
             if event.time < e.start { e.start = event.time }
             if event.time > e.end { e.end = event.time }
         }
     }
-    let slice = obs_slice(e, OBS_PARTIAL, lease, tag, 0, "")
+    let mut slice = obs_slice(mut e, OBS_PARTIAL, lease, tag, 0, "")
     // Keep validated pages after advancing the remote tail, even if page admission fails.
-    client.captures.push(ObsCapture { lease: lease, evidence: e })
-    return Some(slice)
+    client.captures.push(ObsCapture { lease: lease, evidence: move e })
+    return Some(move slice)
 }
-pub fn obs_client_causal_slice(client: ObsClient, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
+pub fn obs_client_causal_slice(mut client: ObsClient, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
     if obs_failure(client.build_id, OBS_DENIED, budget, "token_budget").json == "" { return obs_empty_response(OBS_DENIED) }
     if lease == 0 || tag == 0 { return obs_failure(client.build_id, OBS_BAD_REQUEST, budget, "lease_or_tag") }
-    if obs_client_expired(client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
+    if obs_client_expired(mut client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
     let mut count = 0
-    for slice in client.slices {
-        if slice.lease == lease {
+    for i in 0..client.slices.len() {
+        if obs_slice_matches(mut client, i, lease) {
             count += 1
-            if slice.tag == tag {
-                let mut current = slice; let index = obs_client_lease(client, lease)
+            if obs_slice_tag(mut client, i) == tag {
+                let Some(move stored) = client.slices.remove(i) else { return obs_empty_response(OBS_UNAVAILABLE) }
+                let mut current = move stored; let index = obs_client_lease(mut client, lease)
                 if index >= 0 { current.deadline = client.leases.index_get(index).deadline }
-                return obs_slice_page(current, lease, tag, budget, cursor, (client.clock)())
+                let response = obs_slice_page(mut current, lease, tag, budget, cursor, (client.clock)())
+                client.slices.push(move current)
+                return response
             }
         }
     }
     if cursor != "" { return obs_failure(client.build_id, OBS_DENIED, budget, "cursor") }
     if count >= 64 { return obs_failure(client.build_id, OBS_DENIED, budget, "slice_limit") }
-    let Some(args) = obs_client_args(client, 16) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let Some(move args_owner) = obs_client_args(mut client, 16) else { return obs_empty_response(OBS_UNAVAILABLE) }
+    let mut args = move args_owner
     defer args.drop()
-    let _lease = obs_write_le(args, 64, 8, lease); let _tag = obs_write_le(args, 72, 8, tag)
-    let mut slice = obs_client_cached_slice(client, lease, tag) ?? {
-        let Some(reply) = obs_client_call(client, 5, args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "event_history") }
+    let _lease = obs_write_le(mut args, 64, 8, lease); let _tag = obs_write_le(mut args, 72, 8, tag)
+    let mut slice = obs_client_cached_slice(mut client, lease, tag) ?? {
+        let Some(move reply_owner) = obs_client_call(mut client, 5, mut args) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "event_history") }
+        let mut reply = move reply_owner
         defer reply.payload.drop()
         if reply.status == OBS_UNAVAILABLE && reply.payload.len() == 0 {
-            let error = Vec[i64].new(); error.push(OBS_UNAVAILABLE)
+            let mut error = Vec[i64].new(); error.push(OBS_UNAVAILABLE)
             defer error.drop()
-            let Some(frozen) = obs_client_ring_slice(client, lease, tag, error) else { return obs_failure(client.build_id, error.index_get(0), budget, "event_history") }
+            let Some(move frozen) = obs_client_ring_slice(mut client, lease, tag, mut error) else { return obs_failure(client.build_id, error.index_get(0), budget, "event_history") }
             frozen
         } else {
             if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return obs_failure(client.build_id, reply.status, budget, "event_history") }
-            let Some(e) = obs_decode_evidence(reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "event_history") }
-            let frozen = obs_slice(e, reply.status, lease, tag, 0, if reply.status == OBS_PARTIAL && e.events.is_empty() { "event_history" } else { "" }); obs_evidence_destroy(e)
+            let Some(move e_owner) = obs_decode_evidence(mut reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "event_history") }
+            let mut e = move e_owner
+            let frozen = obs_slice(mut e, reply.status, lease, tag, 0, if reply.status == OBS_PARTIAL && e.events.is_empty() { "event_history" } else { "" })
             frozen
         }
     }
-    if obs_client_expired(client, lease) { obs_slice_destroy(slice); return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
-    let index = obs_client_lease(client, lease)
+    if obs_client_expired(mut client, lease) { return obs_failure(client.build_id, OBS_EXPIRED, budget, "lease") }
+    let index = obs_client_lease(mut client, lease)
     if index >= 0 { slice.deadline = client.leases.index_get(index).deadline }
-    let response = obs_slice_page(slice, lease, tag, budget, "", (client.clock)())
-    if response.status != OBS_DENIED { client.slices.push(slice) } else { obs_slice_destroy(slice) }
+    let response = obs_slice_page(mut slice, lease, tag, budget, "", (client.clock)())
+    if response.status != OBS_DENIED { client.slices.push(slice) }
     return response
 }
-pub fn obs_client_destroy(client: ObsClient) {
-    let auth = client.auth; let sequence = client.sequence; let leases = client.leases; let slices = client.slices
-    let captures = client.captures
-    for slice in slices { obs_slice_destroy(slice) }
-    for capture in captures { obs_evidence_destroy(capture.evidence) }
+pub fn obs_client_destroy(move client: ObsClient) {
+    let mut owned = move client
     // The client's private credential copy is never returned or logged.
-    for i in 0..auth.len() { auth.set(i, 0) catch {} }
-    auth.drop(); sequence.drop(); leases.drop(); slices.drop()
-    captures.drop()
+    for i in 0..owned.auth.len() { owned.auth.set(i, 0) catch {} }
 }
