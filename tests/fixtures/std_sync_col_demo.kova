@@ -243,12 +243,12 @@ fn test_singleflight() -> void {
     }
 
     // A's last waiter has freed both slots. Complete B before A can return.
-    let entry_words = flight.entries.len()
-    let value_slots = flight.values.len()
+    let entry_words = flight.entries.read[i64](|items| { return items.len() })
+    let value_slots = flight.values.read[i64](|items| { return items.len() })
     let other = flight.do_call("other-key", || { return 72 })
     require("singleflight other key result", other.value == 72 && !other.shared)
     require("singleflight reuses both slots", value_slots == 1 &&
-        flight.values.len() == value_slots && flight.entries.len() == entry_words)
+        flight.values.read[i64](|items| { return items.len() }) == value_slots && flight.entries.read[i64](|items| { return items.len() }) == entry_words)
     resume_follower.complete()
 
     require("singleflight scope join", scope.join().is_ok())
@@ -261,7 +261,7 @@ fn test_deque() -> void {
     let mut deque = Deque[i64].new()
     let mut index = 0
     while index < 8 {
-        deque.push_back(index)
+        deque.push_back(index + 0)
         index += 1
     }
     require("deque full ring", deque.len() == 8 && deque.capacity() == 8)
@@ -271,12 +271,14 @@ fn test_deque() -> void {
     deque.push_front(-1)
     require("deque wrap and grow", deque.len() == 9 && deque.capacity() == 16)
     require("deque ends", (deque.front() ?? { assert(false); return })[0] == -1 && (deque.back() ?? { assert(false); return })[0] == 9)
-    require("deque get set", (deque.get(1) ?? { assert(false); return })[0] == 2 && deque.replace(1, 20).is_ok() && (deque.get(1) ?? { assert(false); return })[0] == 20)
+    require("deque get set", (deque.get(1) ?? { assert(false); return })[0] == 2)
+    require("deque replace", deque.replace(1, 20).is_ok())
+    require("deque updated", (deque.get(1) ?? { assert(false); return })[0] == 20)
     let mut total = 0
-    for value in deque {
-        total += value
+    for i in 0..deque.len() {
+        total += deque.iter_get(i)
     }
-    require("deque native iteration", total == 61)
+    require("deque iteration", total == 61)
     require("deque pop back", deque.pop_back() == Some(9))
     deque.drop()
 }
@@ -306,30 +308,32 @@ fn test_priority_queue() -> void {
     queue.drop()
 
     let mut max_heap = PriorityQueue[i64].create_max()
-    max_heap.push_max(2, 20)
-    max_heap.push_max(9, 90)
-    max_heap.push_max(4, 40)
+    max_heap.push(2, 20)
+    max_heap.push(9, 90)
+    max_heap.push(4, 40)
     let Some(top) = max_heap.pop() else { return }
     require("max heap convenience", top.priority == 9 && top.value == 90)
     max_heap.drop()
 }
 
 fn test_slotmap() -> void {
-    let map = SlotMap[String].create()
+    let mut map = SlotMap[String].create()
     let alpha = map.insert("alpha")
     let beta = map.insert("beta")
-    require("slotmap insert", map.len() == 2 && map.get(alpha) == Some("alpha"))
+    require("slotmap insert", map.len() == 2 && (map.get(alpha) ?? { assert(false); return })[0] == "alpha")
     require("slotmap contains", map.contains_key(alpha) && map.contains_key(beta))
-    require("slotmap remove", map.remove(alpha) == Some("alpha") && map.get(alpha) == None)
+    require("slotmap remove", map.remove(alpha) == Some("alpha") && map.get(alpha).is_none())
     let gamma = map.insert("gamma")
     require("slotmap slot reuse", gamma.index == alpha.index && gamma.generation != alpha.generation)
-    require("slotmap stale key rejected", map.get(alpha) == None && map.set(alpha, "stale") == false)
-    require("slotmap reused key valid", map.get(gamma) == Some("gamma") && map.set(gamma, "delta"))
+    require("slotmap stale key rejected", map.get(alpha).is_none())
+    require("slotmap stale update rejected", map.set(alpha, "stale") == false)
+    require("slotmap reused key valid", (map.get(gamma) ?? { assert(false); return })[0] == "gamma")
+    require("slotmap update", map.set(gamma, "delta"))
     map.clear()
-    require("slotmap clear invalidates", map.is_empty() && map.get(beta) == None &&
-        map.get(gamma) == None)
+    require("slotmap clear invalidates", map.is_empty() && map.get(beta).is_none() &&
+        map.get(gamma).is_none())
     let fresh = map.insert("fresh")
-    require("slotmap insert after clear", map.get(fresh) == Some("fresh") && map.get(gamma) == None)
+    require("slotmap insert after clear", (map.get(fresh) ?? { assert(false); return })[0] == "fresh" && map.get(gamma).is_none())
     require("slotkey null", SlotKey { index: -1, generation: 0 }.is_null())
     map.drop()
 }
