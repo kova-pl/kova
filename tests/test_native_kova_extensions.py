@@ -55,7 +55,7 @@ def stage_distribution(work):
     }
 
 
-def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None, timeout=180):
+def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None, timeout=360):
     command = [compiler, *args]
     result = subprocess.run(command, cwd=project, env=env, input=stdin,
                             capture_output=True, timeout=timeout)

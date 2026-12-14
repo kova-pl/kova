@@ -310,6 +310,8 @@ def needs_whitebox(root: Path, suite: Path) -> bool:
     relative = suite.relative_to(root)
     if relative.parent == Path("tests/dev_cache"):
         return True
+    if relative.is_relative_to("tests/compiler_opt"):
+        return bool(re.search(r'(?m)^import\s+(?:stage1\.|"?(?:\.\./)+compiler/)', suite.read_text(encoding="utf-8")))
     if relative.is_relative_to("tests/conformance"):
         return bool(re.search(r"(?m)^import stage1\.(?:obs_|diagnostics\.|pir\.)", suite.read_text(encoding="utf-8")))
     return False

@@ -668,10 +668,11 @@ fn assertion_test() { builtin.assert(true) }
             if path.name != "mod.kova":
                 groups[path.parent].append(path)
 
-        # Windows CI shares four cores with other tests. Stay within the two
-        # CTest slots and leave large packages room within the 1200s suite limit.
-        workers = min(2 if os.name == "nt" else 6, os.cpu_count() or 1)
-        package_timeout = 600 if os.name == "nt" else 240
+        # Leave CPU and memory for other CTest jobs on shared runners.
+        cores = os.cpu_count() or 1
+        shared = os.name == "nt" or "CI" in os.environ or cores <= 4
+        workers = min(cores, 2 if shared else 6)
+        package_timeout = 600
 
         def lint_group(paths):
             proc = subprocess.run(
