@@ -52,7 +52,11 @@ fn verify_diagnostic(mut json: JsonBuilder, file: String, line: i64, reason: Str
 }
 
 fn verify_error(agent: bool, message: String) {
-    if !agent { eprintln("error: " + message); return }
+    verify_input_error(agent, false, message)
+}
+
+fn verify_input_error(agent: bool, json_format: bool, message: String) {
+    if !agent && !json_format { eprintln("error: " + message); return }
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_object()
@@ -60,7 +64,8 @@ fn verify_error(agent: bool, message: String) {
     verify_diagnostic(mut json, "<cli>", 1, "verify", message, false)
     json.end_array()
     json.end_object()
-    println(trim(agent_report(json.finish(), false, 0)))
+    let envelope = json.finish()
+    println(if agent { trim(agent_report(envelope, false, 0)) } else { envelope })
 }
 
 fn verify_agent(mut summary: UnitVerifySummary, page: i64) {
@@ -93,7 +98,9 @@ fn run_cli() -> void {
         return
     }
     let mut agent = false
+    let mut json_format = false
     for index in 1..argv.len() {
+        if argv.index_get(index) == "--format=json" { json_format = true }
         if argv.index_get(index) == "--format=agent" { agent = true }
     }
     for index in 1..argv.len() {
@@ -126,15 +133,25 @@ fn run_cli() -> void {
         while i < argv.len() {
             let a = argv.index_get(i)
             if str_has_prefix(a, "--analysis-json=") {
+                if pre_analysis != "" {
+                    verify_input_error(agent, json_format, "duplicate --analysis-json option")
+                    exit(2)
+                    return
+                }
                 pre_analysis = str_sub(a, 16, a.len())
+                if pre_analysis == "" {
+                    verify_input_error(agent, json_format, "--analysis-json requires a non-empty path")
+                    exit(2)
+                    return
+                }
             } else if str_has_prefix(a, "--emit-receipt=") {
                 emit_receipt = str_sub(a, 15, a.len())
             } else if str_has_prefix(a, "--filter=") {
                 filter = str_sub(a, 9, a.len())
             } else if a == "--solver-proof" {
                 solver_proof = true
-            } else if a == "--format=agent" {
-                agent = true
+            } else if a == "--format=agent" || a == "--format=json" {
+                // Formats were scanned before validation so option order cannot hide input errors.
             } else if agent && str_has_prefix(a, "--diagnostic-page=") {
                 page = parse_i64(str_sub(a, 18, a.len())) ?? 0
                 if page < 1 {
@@ -152,7 +169,12 @@ fn run_cli() -> void {
             i += 1
         }
         if targets.len() != (if pre_analysis == "" { 1 } else { 0 }) {
-            verify_error(agent, "`kova verify` requires exactly one .keel/.kova file or --analysis-json=<path>")
+            verify_input_error(agent, json_format, "`kova verify` requires exactly one .keel/.kova file or --analysis-json=<path>")
+            exit(2)
+            return
+        }
+        if json_format {
+            verify_input_error(agent, json_format, "unknown option for kova verify: --format=json")
             exit(2)
             return
         }

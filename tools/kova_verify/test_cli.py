@@ -189,6 +189,37 @@ class VerifierCliTests(unittest.TestCase):
         self.assertGreater(report["total_vcs"], 0, report)
         return report
 
+    def assert_input_error(self, args, expected):
+        for mode in ("", "--format=agent", "--format=json"):
+            with self.subTest(args=args, mode=mode):
+                result = subprocess.run([self.verifier, "verify", *args, *([mode] if mode else [])],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result)
+                if not mode:
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(expected, result.stderr)
+                elif mode == "--format=agent":
+                    row, summary = map(json.loads, result.stdout.splitlines())
+                    self.assertIn(expected, row["msg"])
+                    self.assertEqual(summary["total_errors"], 1)
+                    self.assertFalse(summary["clean"])
+                else:
+                    row, = json.loads(result.stdout)["diagnostics"]
+                    self.assertIn(expected, row["message"])
+
+    def test_analysis_input_errors(self):
+        first = "--analysis-json=first.json"
+        empty = "--analysis-json="
+        for args, expected in [
+            ([first, "--analysis-json=second.json"], "duplicate"),
+            ([empty], "non-empty"),
+            ([empty, "a.kova"], "non-empty"),
+            (["a.kova", first, first], "duplicate"),
+            ([first, "a.kova"], "requires exactly one"),
+            (["a.kova", first], "requires exactly one"),
+        ]:
+            self.assert_input_error(args, expected)
+
     def test_usage_errors_go_to_stderr(self):
         for args, expected in [
             (["verify"], "requires exactly one"),
