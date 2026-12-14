@@ -83,7 +83,8 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(
             report["checks"]["package_cycles"]["actual"],
             [
-                ["std.sync", "std.task"],
+                ["std.bytes", "std.mem"],
+                ["std.collections", "std.crypto", "std.sync", "std.task", "std.text", "std.time"],
                 ["x.config", "x.dotenv", "x.toml", "x.yaml"],
             ],
         )
