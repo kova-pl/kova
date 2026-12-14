@@ -22,6 +22,13 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(dest),
                                 "mem.kova", *flags], check=True)
 
+            # Whitebox OsFs must use the same Writer contract and FsErr owner as the snapshot.
+            with zipfile.ZipFile(ROOT / "cmake/stage0_std.zip") as archive:
+                lower = runpy.run_path(str(SCRIPT))["seed_std_source"]
+                for name in ("std/fs/fs.kova", "std/fs/capability/capability.kova"):
+                    self.assertEqual((tests / name).read_text(), lower(archive.read(name).decode()))
+                    self.assertEqual((seed / name).read_text(), lower((ROOT / name).read_text()))
+
             snapshot = "std/bytes/bytes.kova"
             self.assertIn("return Ok(snapshot.text)", (seed / snapshot).read_text())
             self.assertIn("words: [3]u64,", (tests / snapshot).read_text())
