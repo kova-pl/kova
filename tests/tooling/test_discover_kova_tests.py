@@ -355,6 +355,13 @@ class RunnerTests(Fixture):
             report = json.loads(json_path.read_text())
             self.assertIn("assertion failed", report["summary"]["failures"][0]["stderr"])
 
+    def test_whitebox_selection_keeps_standalone_conformance_on_checkout_std(self):
+        fixture = self.write("tests/conformance/obs_capture_session.kova",
+                             "import stage1.obs_capture_session.{CaptureSessionLimits}\n")
+        self.assertTrue(discover.needs_whitebox(self.root, fixture))
+        self.assertTrue(discover.needs_whitebox(self.root, self.root / "tests/dev_cache/test_runner.kova"))
+        self.assertFalse(discover.needs_whitebox(self.root, self.root / "tests/conformance/alpha.kova"))
+
     def test_dev_cache_suite_runs_with_sibling_modules(self):
         self.write("compiler/dev_cache/helper.kova", "package dev_cache\n")
         compiler = self.write("build/kova", f"""#!{sys.executable}

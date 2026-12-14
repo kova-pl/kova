@@ -218,11 +218,12 @@ def run_suite(
     timeout: float | None,
     *,
     source: Path | None = None,
+    environment: dict[str, str] | None = None,
 ) -> dict:
     started = time.monotonic()
     relative = suite.relative_to(root)
     command = [str(compiler), "test", str(source or relative)]
-    env = {**os.environ, "KOVA": str(compiler)}
+    env = {**os.environ, **(environment or {}), "KOVA": str(compiler)}
     if relative.as_posix() == "tests/std_units/signal/signal_test.kova":
         # The signal harness compiles and links the native process fixture.
         command = ["bash", str(suite.with_name("run_tests.sh"))]
@@ -305,6 +306,15 @@ def check_suite(root: Path, suite: Path) -> dict:
     }
 
 
+def needs_whitebox(root: Path, suite: Path) -> bool:
+    relative = suite.relative_to(root)
+    if relative.parent == Path("tests/dev_cache"):
+        return True
+    if relative.is_relative_to("tests/conformance"):
+        return bool(re.search(r"(?m)^import stage1\.(?:obs_|diagnostics\.|pir\.)", suite.read_text(encoding="utf-8")))
+    return False
+
+
 def run_all(
     root: Path,
     suites: list[Path],
@@ -322,9 +332,29 @@ def run_all(
         tempfile.TemporaryDirectory(prefix="kova-discovery-") as temporary,
         ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor,
     ):
+        # Compiler modules still use the handle-backed collections pinned by
+        # CTest. Stage one distribution per shard, keeping fixture paths distinct
+        # from compiler modules with the same basename.
+        whitebox = {}
+        if (root / "cmake/stage0_std.zip").is_file():
+            whitebox_suites = [suite for suite in suites if needs_whitebox(root, suite)]
+            if whitebox_suites:
+                sys.path.insert(0, str(ROOT))
+                from tests.stage_stage1_test_harness import stage_fixture, stage_models, stage_whitebox
+
+                distribution = Path(temporary).resolve() / "sources"
+                binary, paths = stage_whitebox(compiler, distribution, root)
+                paths["KEEL_SOURCE_ROOT"] = str(distribution)
+                stage_models(distribution, root)
+                for suite in whitebox_suites:
+                    directory = distribution / suite.parent.relative_to(root)
+                    if suite.parent == root / "tests/dev_cache":
+                        directory = distribution / "compiler/dev_cache"
+                    whitebox[suite] = stage_fixture(distribution, suite, directory=directory)
+
         staged = {}
         for family in ("dev_cache", "compile_baseline"):
-            family_suites = [suite for suite in suites if suite.parent == root / "tests" / family]
+            family_suites = [suite for suite in suites if suite.parent == root / "tests" / family and suite not in whitebox]
             modules = root / "compiler" / family
             if family_suites and modules.is_dir():
                 # Match the sibling-import layout of the Python harnesses.
@@ -342,6 +372,8 @@ def run_all(
                 else nullcontext()
             )
             with slot:
+                if suite in whitebox:
+                    return run_suite(root, binary, suite, timeout, source=whitebox[suite], environment=paths)
                 return run_suite(root, compiler, suite, timeout, source=staged.get(suite))
 
         futures = [executor.submit(execute, suite) for suite in suites]
