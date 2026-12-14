@@ -340,7 +340,7 @@ fn main() -> i64 {{
                 "id": self.legacy_id(material), "rule": "unused_variables", "file": path.name,
                 "symbol": "sample", "reason": "legacy review",
             }, {
-                "id": "inactive", "rule": "silent_catch_swallow", "file": path.name,
+                "id": "inactive", "rule": "production_placeholder", "file": path.name,
                 "symbol": "sample", "reason": "leave inactive rules alone",
             }],
         }))
@@ -393,6 +393,31 @@ fn main() -> i64 {{
         self.assertEqual(self.lint(f"--since={revision}")["checked"], 2)
         self.assertEqual(self.lint(helper, "--changed")["checked"], 0)
         self.invoke("lint", "--since=nonexistent-lint-test-rev", status=2)
+
+    def test_default_catch_and_arena_warnings_and_scoped_allow(self):
+        path = self.source("defaults.kova", """
+            import std.mem.{ArenaMgr}
+
+            fn fallible() -> Result[void, i64] { return Err(1) }
+
+            @io
+            @allow(W1210, reason: "Scratch lives for one compiler phase")
+            pub fn phase() {
+                let scratch = ArenaMgr.create(9223372036854775807)
+                defer scratch.destroy()
+                fallible() catch {}
+            }
+
+            @io
+            pub fn unbounded() {
+                let arena = ArenaMgr.create(9223372036854775807)
+                defer arena.destroy()
+            }
+        """)
+        report = self.lint(path)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([(w["code"], w["line"], w["denied"]) for w in report["warnings"]],
+                         [("W1001", 10, False), ("W1210", 15, False)])
 
     def test_agent_denies_unbounded_arena_constructors(self):
         path = self.source("arenas.kova", """
