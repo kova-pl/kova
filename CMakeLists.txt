@@ -3156,8 +3156,12 @@ foreach(_kernel IN ITEMS
     bundle_range_index
     trust_domain_kernel)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_${_kernel}")
-    add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test
-        "${_test_source}")
+    if(_kernel STREQUAL "link_action_input" OR _kernel STREQUAL "bundle_range_index")
+        add_test(NAME kova_${_kernel} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py" "${_keel_public_exe}" "${_test_source}")
+    else()
+        add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test "${_test_source}")
+    endif()
     set_tests_properties(kova_${_kernel} PROPERTIES TIMEOUT 120
         ENVIRONMENT "KEEL_NO_CACHE=1;${_keel_library_conformance_env}")
 endforeach()
