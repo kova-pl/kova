@@ -66,6 +66,28 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
         self.assertEqual([d["severity"] for d in target["diagnostics"]], ["warning", "error"])
         self.assertEqual(target["diagnostics"][-1]["code"], "E0000")
 
+    def test_project_check_selects_configured_entry(self):
+        (self.directory / "mod.kova").write_text('Mod { name: "selection", }\n')
+        (self.directory / "build.kova").write_text(
+            'pub fn build(mut b: Build) -> void { b.add_exe("app", b.path("entry.kova")) }\n')
+        entry = self.directory / "entry.kova"
+        entry.write_text("fn main() -> i64 { return 0 }\n")
+        (self.directory / "unrelated.kova").write_text("fn broken() -> i64 { return missing }\n")
+
+        def invoke(*args):
+            run = subprocess.run([COMPILER, "check", *args], cwd=self.directory, env=self.env,
+                                 capture_output=True, timeout=240)
+            self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+            return run.stdout
+
+        invoke()
+        for args in ((), (".",), ("--emit-analysis=analysis.json",)):
+            with self.subTest(args=args):
+                target, = json.loads(invoke("--format=json", *args))["targets"]
+                self.assertEqual(target["path"], str(entry))
+                self.assertEqual(target["status"], "pass")
+        self.assertTrue((self.directory / "analysis.json").is_file())
+
     def test_warning_json_bytes(self):
         run = self.check("b.kova", WARNING_SOURCE, "--format=json")
         self.assert_envelope(run, "b.kova", 0, [{

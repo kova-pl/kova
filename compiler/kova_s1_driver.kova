@@ -461,6 +461,27 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPl
     return 0
 }
 
+fn stage1_check_error(opts: CliOptions, message: String, status: i64) -> i64 {
+    if !opts.json_diagnostics { cli_error(message); return status }
+    let report = DriverCheckReport { outcomes: Vec[DriverCheckOutcome].new(), status: status }
+    defer driver_check_report_destroy(report)
+    report.outcomes.push(driver_check_failure(if opts.input == "" { "." } else { opts.input }, message))
+    return driver_write(driver_check_json(report) + "\n", stage1_stdout, status)
+}
+
+fn stage1_check_project_sources(project: i64) -> Result[DriverSources, String] {
+    let sources = DriverSources { files: Vec[String].new(), project_root: host_project_root(project) }
+    let count = host_project_input_count(project)
+    let mut index = 0
+    while index < count {
+        let path = host_project_input(project, index)
+        if path == "" { driver_sources_destroy(sources); return Err("cannot resolve project entry") }
+        sources.files.push(path)
+        index += 1
+    }
+    return Ok(sources)
+}
+
 fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
     let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
@@ -469,7 +490,18 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
         cli_error("unsupported target '" + opts.target + "'. Use the host or a supported WebAssembly target")
         return DRIVER_USAGE
     }
-    let sources = driver_check_sources(plan.inputs, driver_has_option(plan, "--all-targets")) catch error {
+    let all_targets = driver_has_option(plan, "--all-targets")
+    let project_input = plan.inputs.is_empty() || (plan.inputs.len() == 1 &&
+        !driver_check_is_collection(opts.input) && hpb_is_dir(opts.input))
+    let project = if project_input && !all_targets {
+        stage1_open_project(opts.frontend, opts.input, "check", opts.target, flag(opts.system_libs),
+            0, 0, buf_as_str(opts.definitions), opts.workspace) catch error {
+            return stage1_check_error(opts, error, DRIVER_FAILURE)
+        }
+    } else { 0 }
+    defer host_close_project(project)
+    let sources = (if project != 0 { stage1_check_project_sources(project) }
+        else { driver_check_sources(plan.inputs, all_targets) }) catch error {
         let _written = stage1_stderr("error: " + error + "\n")
         return DRIVER_USAGE
     }
@@ -492,9 +524,18 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
         return result
     }
     let analyze = |path: String| -> Result[DriverCheckCapture, String] {
-        if !artifacts { return Ok(DriverCheckCapture { snapshot: try stage1_check_source(path, opts) }) }
+        if !artifacts {
+            if project != 0 {
+                // Select the active workspace member and its build-script modules.
+                let index = driver_string_index(sources.files, path)
+                if index >= 0 && host_project_input(project, index) == path {
+                    return Ok(DriverCheckCapture { snapshot: try stage1_check_entry(path, opts, project) })
+                }
+            }
+            return Ok(DriverCheckCapture { snapshot: try stage1_check_source(path, opts) })
+        }
         let mut target = opts
-        target.input = path
+        if project == 0 || sources.files.len() != 1 { target.input = path }
         target.check_json_buffer = buf_new()
         defer { unsafe { keel_buf_free(target.check_json_buffer) } }
         let status = stage1_compile_command("check", target)
@@ -510,11 +551,15 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
     return driver_write(output, stage1_stdout, report.status)
 }
 
-@allow(W1210, reason: "Check storage scales with the input package and retires after the check")
 fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String] {
     let project = try stage1_open_project(opts.frontend, path, "check", opts.target, flag(opts.system_libs), 0, 0,
         buf_as_str(opts.definitions), HpbWorkspaceScope {})
     defer { unsafe { host_close_project(project) } }
+    return stage1_check_entry(path, opts, project)
+}
+
+@allow(W1210, reason: "Check storage scales with the input package and retires after the check")
+fn stage1_check_entry(path: String, opts: CliOptions, project: i64) -> Result[String, String] {
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
     let mut snapshot = Bytes.try_with_capacity(0) catch { return Err("cannot retain check snapshot") }
