@@ -353,8 +353,10 @@ class LintCheckMigrationTests(unittest.TestCase):
             verify(self.env(KEEL_STD_DIR='../../.././std-alias', KEEL_INSTALLED_ROOT=configured_root), configured_compiler)
         user = self.write('configured-std-extra/escape.kova', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
         borrow = self.write('configured-std-extra/borrow.kova', '''package std.borrow
-pub struct Window { bytes: []u8 }
-pub fn leak(input: Window) -> Window { input }
+pub fn leak() -> []i64 {
+    let local: [1]i64 = [42]
+    return local[0..1]
+}
 ''')
         rejected = self.run_check(user, '--format=json', compiler=configured_compiler, cwd=project, env=configured_env)
         self.assertNotEqual(rejected.returncode, 0)
