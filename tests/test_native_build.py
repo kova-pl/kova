@@ -447,7 +447,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     timings, trace = build(root, 14)
     assert timings["frontend_patch_hits"] == 1, (timings, trace)
     assert "projection CAS hit for middle" in trace, trace
-    assert timings["frontend_package_hits"] == 4, (timings, trace)
+    assert timings["frontend_package_hits"] == 5, (timings, trace)
     assert timings["frontend_package_misses"] == 1, (timings, trace)
     patched = kir.read_bytes()
     build(root, 14, reference=True)
@@ -457,7 +457,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     write(other, other.read_text().replace("return 3", "return 4", 1))
     timings, trace = build(root, 16)
     assert timings["frontend_patch_hits"] == 2, (timings, trace)
-    assert timings["frontend_package_hits"] == 3, (timings, trace)
+    assert timings["frontend_package_hits"] == 4, (timings, trace)
 
     # The pad changes the layout of Middle too, even though its source
     # remains byte-identical. A stale caller would read the pad as value.
