@@ -9,7 +9,7 @@ from test_direct_x86_64_pir_diff import CompilerTest
 
 TYPED_SOURCE = """package typed_window
 
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 @repr(.c)
 struct Packet { tag: i8, data: [3]i16, }
@@ -28,7 +28,7 @@ fn apply(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(40) }
 fn identity(value: i64) -> i64 { return value }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let bias = 2
     let adjust: fn(i64) -> i64 = |x: i64| x + bias

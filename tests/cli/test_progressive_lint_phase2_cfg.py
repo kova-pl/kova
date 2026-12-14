@@ -490,7 +490,7 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_loop_allocation_checks_pir_escape_and_managed_scope(self):
         path = self.source("""
-            import std.mem.{ArenaMgr}
+            import std.mem.{ByteSize, ArenaMgr}
             struct Node { id: i64 }
 
             pub fn unmanaged() -> i64 {
@@ -527,7 +527,7 @@ fn assertion_test() { builtin.assert(true) }
             }
             @io
             pub fn managed() -> i64 {
-                let arena = ArenaMgr.create(4096)
+                let arena = ArenaMgr.create(ByteSize.b(4096))
                 defer arena.destroy()
                 let mut total = 0
                 with (mem: arena) {

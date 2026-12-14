@@ -3,6 +3,7 @@ package std.mem
 import blocks
 import endian
 import witness
+import std.bytes.bytesize.{ByteSize}
 import std.internal.allocation.{malloc, free}
 import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.internal.opaque.{OpaqueHandle}
@@ -53,16 +54,23 @@ pub struct ArenaMgr {
     handle: ArenaWord,
 }
 
+// The runtime stores limits in signed words. Larger limits admit every
+// representable allocation, without wrapping to a non-positive chunk default.
+fn budget_bytes(size: ByteSize) -> i64 {
+    if size.as_bytes() > 9223372036854775807 { return 9223372036854775807 }
+    return builtin.lossy_to[i64](size.as_bytes())
+}
+
 impl ArenaMgr {
-    pub fn new(budget: i64) -> ArenaMgr {
-        return ArenaMgr { handle: unsafe { keel_arena_create(budget) } }
+    pub fn new(budget: ByteSize) -> ArenaMgr {
+        return ArenaMgr { handle: unsafe { keel_arena_create(budget_bytes(budget)) } }
     }
 
     @doc(hidden)
-    pub fn create(budget: i64) -> ArenaMgr { return ArenaMgr.new(budget) }
+    pub fn create(budget: ByteSize) -> ArenaMgr { return ArenaMgr.new(budget) }
 
-    pub fn try_create(budget: i64) -> Option[ArenaMgr] {
-        let handle = unsafe { keel_chunk_mgr_create(budget) }
+    pub fn try_create(budget: ByteSize) -> Option[ArenaMgr] {
+        let handle = unsafe { keel_chunk_mgr_create(budget_bytes(budget)) }
         if handle == 0 { return None }
         return Some(ArenaMgr { handle: builtin.lossy_to[i64](handle) })
     }
@@ -247,7 +255,7 @@ impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
     pub fn new[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].create_with_budget(mgr.island_budget(), value)
+        return MutIsland[Root].create_with_budget(ByteSize.b(builtin.lossy_to[u64](mgr.island_budget())), value)
     }
 
     @doc(hidden)
@@ -262,25 +270,26 @@ impl[Root] MutIsland[Root] {
 
     /// The caller owns the manager on both success and failure.
     pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
-        return MutIsland[Root].try_create_with_budget(mgr.island_budget(), value)
+        return MutIsland[Root].try_create_with_budget(ByteSize.b(builtin.lossy_to[u64](mgr.island_budget())), value)
     }
 
     /// Creates an island directly from a byte budget.
-    pub fn create_with_budget(budget: i64, value: Root) -> MutIsland[Root] {
+    pub fn create_with_budget(budget: ByteSize, value: Root) -> MutIsland[Root] {
         return MutIsland[Root].try_create_with_budget(budget, value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
-    pub fn try_create_with_budget(budget: i64, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+    pub fn try_create_with_budget(budget: ByteSize, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+        let bytes = budget_bytes(budget)
         let align = builtin.lossy_to[usize](alignof[Root]())
         let size = builtin.lossy_to[usize](sizeof[Root]())
-        if !unsafe { keel_island_root_fits_budget(budget, size, align) } {
+        if !unsafe { keel_island_root_fits_budget(bytes, size, align) } {
             return Err(IslandCreateErr.BudgetExceeded)
         }
 
-        let handle = unsafe { keel_island_create(budget) }
+        let handle = unsafe { keel_island_create(bytes) }
         let address = builtin.lossy_to[i64](builtin.addr(handle))
         if address == 0 { return Err(IslandCreateErr.OutOfMemory) }
         let manager = unsafe { keel_island_get_manager(handle) }
@@ -478,22 +487,21 @@ pub struct QuotaArenaMgr {
 }
 
 impl QuotaArenaMgr {
-    pub fn new(limit_bytes: i64) -> QuotaArenaMgr {
-        let mut limit = limit_bytes
-        if limit < 0 { limit = 0 }
+    pub fn new(limit: ByteSize) -> QuotaArenaMgr {
+        let limit_bytes = budget_bytes(limit)
         let address = unsafe { malloc(sizeof[QuotaState]()) }
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
         quota_store(address, QuotaState {
             blocks: 0,
             used: 0,
-            limit: limit,
+            limit: limit_bytes,
             exceeded: 0,
         })
         return QuotaArenaMgr { state: OpaqueHandle[QuotaState].from_raw(address) }
     }
 
     @doc(hidden)
-    pub fn create(limit_bytes: i64) -> QuotaArenaMgr { return QuotaArenaMgr.new(limit_bytes) }
+    pub fn create(limit: ByteSize) -> QuotaArenaMgr { return QuotaArenaMgr.new(limit) }
 
     pub fn destroy(self) -> void {
         let state = quota_state(self.state.raw())
@@ -817,15 +825,16 @@ fn budget_arena_alloc_slow(raw_state: i64, size: i64, align: i64) -> i64 {
 }
 
 impl BudgetArenaMgr {
-    pub fn new(limit_bytes: i64) -> BudgetArenaMgr {
-        return BudgetArenaMgr.with_id(0, limit_bytes)
+    pub fn new(limit: ByteSize) -> BudgetArenaMgr {
+        return BudgetArenaMgr.with_id(0, limit)
     }
 
     @doc(hidden)
-    pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr { return BudgetArenaMgr.with_id(pool_id, limit_bytes) }
+    pub fn create(pool_id: u32, limit: ByteSize) -> BudgetArenaMgr { return BudgetArenaMgr.with_id(pool_id, limit) }
 
-    pub fn with_id(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
-        let backing = QuotaArenaMgr.create(limit_bytes)
+    pub fn with_id(pool_id: u32, limit: ByteSize) -> BudgetArenaMgr {
+        let backing = QuotaArenaMgr.new(limit)
+        let limit_bytes = backing.limit_bytes()
         let slab_cap = if limit_bytes > 0 && limit_bytes <= 16777216 { limit_bytes } else { 0 }
         let fast_raw = if slab_cap > 0 { __alloc_state(slab_cap + 64) } else { 0 }
         let aligned_base = if fast_raw == 0 {

@@ -252,7 +252,7 @@ fn main() -> i64 {
         source.write_text(
             """package frontend_hir_scopes
 
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn task(arena: ArenaMgr, bias: i64) -> i64 {
     let add: fn(i64) -> i64 = |n: i64| n + bias
@@ -264,7 +264,7 @@ fn task(arena: ArenaMgr, bias: i64) -> i64 {
 }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     return task(arena, 2) - 42
 }

@@ -285,7 +285,7 @@ impl ErrorManager for Policy {
 def check_effects_cli(compiler, work):
     effects = """package effects
 import std.err.{AnyError}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn pure_value() -> i64 { return 42 }
 fn evacuate_value(arena: ArenaMgr) -> i64 {
@@ -385,7 +385,7 @@ fn main() -> i64 { return 0 }
 
 def check_retention_cli(compiler, work):
     retention = """package retention
-import std.mem.{ArenaMgr, MutIsland}
+import std.mem.{ByteSize, ArenaMgr, MutIsland}
 
 struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
@@ -432,7 +432,7 @@ fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
 
 fn place() -> i64 {
     let global_node = new Node { value: 1 }
-    let arena = ArenaMgr.create(4096)
+    let arena = ArenaMgr.create(ByteSize.b(4096))
     defer arena.destroy()
     let holder = new(arena) RetainedWrapper { interior: Some(global_node) }
     return if holder.interior.is_some() { 1 } else { 0 }

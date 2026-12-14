@@ -335,7 +335,7 @@ fn main() -> i64 {{
 
     def test_agent_rules_and_safe_widening_fix(self):
         path = self.source("agent.kova", """
-            import std.mem.{ArenaMgr}
+            import std.mem.{ByteSize, ArenaMgr}
 
             fn fallible() -> Result[void, i64] { return Err(1) }
             fn close() -> Result[void, i64] { return Err(1) }
@@ -345,7 +345,7 @@ fn main() -> i64 {{
                 close() catch {}
                 defer { fallible() catch {} }
                 fallible() catch {}
-                let arena = ArenaMgr.create(9223372036854775807)
+                let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
                 defer arena.destroy()
                 let mut text = ""
                 with (mem: arena) {

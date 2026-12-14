@@ -1127,7 +1127,7 @@ static void test_conservative_fallback(char* compiler) {
             "fallback-scopes",
             "fallback scopes ok",
             "package fallback_scopes\n"
-            "import std.mem.{ArenaMgr}\n"
+            "import std.mem.{ByteSize, ArenaMgr}\n"
             "import std.task.{Local, TaskMgr, SpawnErr}\n"
             "import std.time.{Deadline}\n"
             "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
@@ -1143,7 +1143,7 @@ static void test_conservative_fallback(char* compiler) {
             "    let mgr = TaskMgr.isolated(1, 4)\n"
             "    defer mgr.destroy()\n"
             "    mgr.spawn(move || {\n"
-            "        let arena = ArenaMgr.create(4096)\n"
+            "        let arena = ArenaMgr.create(ByteSize.b(4096))\n"
             "        defer arena.destroy()\n"
             "        let mem_value = scoped(arena)\n"
             "        let request = Local[i64].create()\n"
