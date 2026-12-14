@@ -2,6 +2,7 @@
 
 package std.http
 
+import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.io.{Reader, Writer, IoErr}
 import std.mem.{ArenaMgr}
@@ -185,9 +186,10 @@ impl HttpSocket {
         return Ok(Some(try split_head(raw)))
     }
 
-    fn read_block(self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
+    fn read_block(self, dst: usize, max_bytes: ByteSize) -> Result[i64, HttpErr] {
+        let limit = builtin.try_to[i64](max_bytes.as_bytes()) ?? 9223372036854775807
         let handle = self.handle.raw()
-        let count = unsafe { keel_http_wire_read_to_close(handle, max_bytes) }
+        let count = unsafe { keel_http_wire_read_to_close(handle, limit) }
         if count < 0 { return Err(http_wire_error(count)) }
         if count == 0 { return Ok(0) }
         return http_wire_take(handle, dst, count)
@@ -297,7 +299,8 @@ impl HttpBodyReader {
         }
         let available = if self.close_delimited { self.budget } else { self.remaining }
         if available == 0 { return Ok(self.finish()) }
-        let count = try self.socket.read_block(dst, scan_min(max_bytes, available))
+        let limit = scan_min(max_bytes, available)
+        let count = try self.socket.read_block(dst, ByteSize.b(builtin.bitcast[u64](limit)))
         if count == 0 {
             if self.close_delimited { return Ok(self.finish()) }
             return Err(HttpErr.Incomplete)
@@ -310,11 +313,10 @@ impl HttpBodyReader {
         return Ok(count)
     }
 
-    pub fn read_block(mut self, mut dst: Bytes, max_bytes: i64) -> Result[i64, HttpErr] {
-        if max_bytes < 0 { return Err(HttpErr.Malformed) }
-        if self.done || max_bytes == 0 { return Ok(0) }
+    pub fn read_block(mut self, mut dst: Bytes, max_bytes: ByteSize) -> Result[i64, HttpErr] {
+        if self.done || max_bytes.as_bytes() == 0 { return Ok(0) }
         let end = dst.len()
-        let limit = scan_min(max_bytes, 16384)
+        let limit = http_byte_limit(max_bytes, 16384)
         dst.try_reserve(builtin.lossy_to[usize](limit)) catch { return Err(HttpErr.OutOfMemory) }
         let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
         let count = try self.read_span(target, limit)
@@ -330,7 +332,7 @@ impl HttpBodyReader {
     }
 
     fn collect(mut self, mut dst: Bytes) -> Result[void, HttpErr] {
-        while try self.read_block(mut dst, 16384) > 0 {}
+        while try self.read_block(mut dst, ByteSize.b(16384)) > 0 {}
         return Ok(void)
     }
 }
@@ -540,7 +542,8 @@ impl Reader for HttpKeepAliveConn {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
         let address = builtin.addr(dst.as_ptr())
         if dst.len() == 0 { return Ok(0) }
-        let count = self.socket.read_block(address, dst.len()) catch error { return Err(http_io_error(error)) }
+        let limit = ByteSize.b(builtin.bitcast[u64](dst.len()))
+        let count = self.socket.read_block(address, limit) catch error { return Err(http_io_error(error)) }
         return Ok(builtin.lossy_to[usize](count))
     }
 }
