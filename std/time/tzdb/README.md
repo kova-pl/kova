@@ -26,7 +26,7 @@ resolved link aliases).
 
 The primary APIs are available both as methods and free functions:
 
-- `offset_at(zone, unix_secs)` returns the UTC offset, DST flag, and
+- `offset_at(zone, at: Timestamp)` returns the UTC offset, DST flag, and
   abbreviation active at an instant.
 - `resolve_local(zone, civil_dt)` returns `Unique`, `Gap`, or `Fold`.
   A gap includes the missing local interval and the transition instant.
