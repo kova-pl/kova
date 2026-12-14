@@ -1,4 +1,5 @@
 import std.bytes.bytesize.{ByteSize}
+import std.sync.byte_channel.{ByteBoundedChannel}
 import std.time.{Deadline}
 import std.collections.{BitSet, Deque, HashMap, HashSet, PriorityQueue, SlotMap}
 import std.collections.btree.{BTreeMap, BTreeSet}
@@ -105,6 +106,92 @@ fn check_map_front_removals() -> void {
     assert_eq(map.iter_get(4998).key, 9999)
 }
 
+// A handle keeps observations shared without retaining slice borrows across callbacks.
+struct CleanupEvents {
+    entries: ByteBoundedChannel[i64],
+}
+
+impl CleanupEvents {
+    fn push(self, value: i64) {
+        assert(self.entries.try_send(ByteSize.b(8), value).is_ok())
+    }
+
+    fn expect(self, expected: i64) {
+        assert_eq(self.entries.try_recv() catch { assert(false); return }, expected)
+    }
+
+    fn assert_empty(self) { assert(self.entries.try_recv().is_err()) }
+}
+
+@test("Collection cleanup visits only live entries")
+fn check_collection_cleanup() -> void {
+    let seen = CleanupEvents { entries: ByteBoundedChannel[i64].create(3 * 8) }
+    defer seen.entries.destroy()
+
+    let mut map = HashMap[i64, i64].new()
+    let _ = map.insert(1, 10)
+    let _ = map.insert(2, 20)
+    assert_eq(map.remove(1) ?? -1, 10)
+    map.clear_with(|key, value| { seen.push(key + value) })
+    assert(map.is_empty())
+    let _ = map.insert(3, 30)
+    map.destroy_with(|key, value| { seen.push(key + value) })
+    seen.expect(22)
+    seen.expect(33)
+    seen.assert_empty()
+
+    let mut set = HashSet[i64].create()
+    assert(set.insert(1) && set.insert(2))
+    assert(set.remove(1))
+    set.clear_with(|value| { seen.push(value) })
+    assert(set.is_empty())
+    assert(set.insert(3))
+    set.destroy_with(|value| { seen.push(value) })
+    seen.expect(2)
+    seen.expect(3)
+    seen.assert_empty()
+
+    let mut deque = Deque[i64].new()
+    deque.push_front(2)
+    deque.push_front(1)
+    deque.clear_with(|value| { seen.push(value) })
+    assert(deque.is_empty())
+    deque.push_back(3)
+    deque.destroy_with(|value| { seen.push(value) })
+    seen.expect(1)
+    seen.expect(2)
+    seen.expect(3)
+    seen.assert_empty()
+
+    let mut queue = PriorityQueue[i64].new()
+    queue.push(7, 1)
+    queue.push(7, 2)
+    queue.push(7, 3)
+    let first = queue.pop() ?? { assert(false); return }
+    let second = queue.pop() ?? { assert(false); return }
+    assert_eq(first.value, 1)
+    assert_eq(second.value, 2)
+    queue.clear_with(|value| { seen.push(value) })
+    assert(queue.is_empty())
+    queue.push(7, 4)
+    queue.destroy_with(|value| { seen.push(value) })
+    seen.expect(3)
+    seen.expect(4)
+    seen.assert_empty()
+
+    let mut slots = SlotMap[i64].new()
+    let removed = slots.insert(1)
+    let stale = slots.insert(2)
+    assert_eq(slots.remove(removed) ?? -1, 1)
+    slots.clear_with(|value| { seen.push(value) })
+    assert(slots.get(stale).is_none())
+    let _ = slots.insert(3)
+    slots.destroy_with(|value| { seen.push(value) })
+    seen.expect(2)
+    seen.expect(3)
+    seen.assert_empty()
+}
+
 // Cleanup closures share the count and up to three observed values.
 struct CleanupLog {
     count: []mut i64,
@@ -119,78 +206,6 @@ impl CleanupLog {
 
     fn clear(self) { self.count[0] = 0 }
     fn len(self) -> i64 { return self.count[0] }
-}
-
-@test("Collection cleanup visits only live entries")
-fn check_collection_cleanup() -> void {
-    let seen = CleanupLog { count: [0], values: [0, 0, 0] }
-
-    let mut map = HashMap[i64, i64].new()
-    let _ = map.insert(1, 10)
-    let _ = map.insert(2, 20)
-    assert_eq(map.remove(1) ?? -1, 10)
-    map.clear_with(|key, value| { seen.push(key + value) })
-    assert(map.is_empty())
-    let _ = map.insert(3, 30)
-    map.destroy_with(|key, value| { seen.push(key + value) })
-    assert_eq(seen.len(), 2)
-    assert_eq(seen.values[0], 22)
-    assert_eq(seen.values[1], 33)
-    seen.clear()
-
-    let mut set = HashSet[i64].create()
-    assert(set.insert(1) && set.insert(2))
-    assert(set.remove(1))
-    set.clear_with(|value| { seen.push(value) })
-    assert(set.is_empty())
-    assert(set.insert(3))
-    set.destroy_with(|value| { seen.push(value) })
-    assert_eq(seen.len(), 2)
-    assert_eq(seen.values[0], 2)
-    assert_eq(seen.values[1], 3)
-    seen.clear()
-
-    let mut deque = Deque[i64].new()
-    deque.push_front(2)
-    deque.push_front(1)
-    deque.clear_with(|value| { seen.push(value) })
-    assert(deque.is_empty())
-    deque.push_back(3)
-    deque.destroy_with(|value| { seen.push(value) })
-    assert_eq(seen.len(), 3)
-    assert_eq(seen.values[0], 1)
-    assert_eq(seen.values[1], 2)
-    assert_eq(seen.values[2], 3)
-    seen.clear()
-
-    let mut queue = PriorityQueue[i64].new()
-    queue.push(7, 1)
-    queue.push(7, 2)
-    queue.push(7, 3)
-    let first = queue.pop() ?? { assert(false); return }
-    let second = queue.pop() ?? { assert(false); return }
-    assert_eq(first.value, 1)
-    assert_eq(second.value, 2)
-    queue.clear_with(|value| { seen.push(value) })
-    assert(queue.is_empty())
-    queue.push(7, 4)
-    queue.destroy_with(|value| { seen.push(value) })
-    assert_eq(seen.len(), 2)
-    assert_eq(seen.values[0], 3)
-    assert_eq(seen.values[1], 4)
-    seen.clear()
-
-    let mut slots = SlotMap[i64].new()
-    let removed = slots.insert(1)
-    let stale = slots.insert(2)
-    assert_eq(slots.remove(removed) ?? -1, 1)
-    slots.clear_with(|value| { seen.push(value) })
-    assert(slots.get(stale).is_none())
-    let _ = slots.insert(3)
-    slots.destroy_with(|value| { seen.push(value) })
-    assert_eq(seen.len(), 2)
-    assert_eq(seen.values[0], 2)
-    assert_eq(seen.values[1], 3)
 }
 
 struct CleanupFixture { map: HashMap[i64, Bytes] }
