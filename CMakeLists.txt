@@ -1713,6 +1713,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_kova_seed_type_sources})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
+        if(MSVC)
+            target_compile_options(keel_bootstrap_wait_core PRIVATE /experimental:c11atomics)
+        endif()
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
