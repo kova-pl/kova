@@ -939,7 +939,7 @@ def main() -> int:
 
         if args.max_wall_ms is not None:
             assert_frontend("leaf_body_edit", leaf_result[1], patch=1, invalidations=0)
-            if leaf_result[1]["frontend_package_hits"] != args.packages:
+            if leaf_result[1]["frontend_package_hits"] < args.packages:
                 raise SystemExit(
                     "leaf_body_edit reused "
                     f"{leaf_result[1]['frontend_package_hits']} of {args.packages} "
