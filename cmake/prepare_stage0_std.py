@@ -63,6 +63,13 @@ def seed_compiler_source(name, text):
     # annotations in the original compiler sources.
     text = re.sub(r'(?m)^[ \t]*@allow\(W(?:1001|1210), reason: "[^"\n]*"\)\n', "", text)
     text = lower_drop_calls(text).replace("Bytes.try_with_capacity(", "Bytes.owned_with_capacity(")
+    # The pinned Stage-0 memory module takes integer arena budgets.
+    text = re.sub(r"(ArenaMgr\.(?:create|try_create)\()ByteSize\.b\((\w+)\)\)", r"\1\2)", text)
+    text = text.replace("import std.mem.{ByteSize, ArenaMgr", "import std.mem.{ArenaMgr")
+    # The pinned TCP framing API also uses an integer byte limit.
+    if name == "persistent_test_host.kova":
+        text = text.replace("let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))",
+                            "let limit = TEST_HOST_MAX_FRAME")
     # The pinned Bytes handle predates slice views and Cmd inherits its environment.
     if name == "host_cache_accel.kova":
         text = text.replace("input: []u8", "input: Bytes").replace("input.as_ptr()", "input.as_mut_ptr()")
@@ -87,6 +94,7 @@ def seed_compiler_source(name, text):
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
             "host_debug_format.kova": 'Bytes.create() catch { return Err("cannot write " + path) }',
+            "obs_server.kova": "Bytes.create() catch { return None }",
             "table_derive_json.kova": "Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }",
             "wasm32_direct_emitter.kova": "try Bytes.create()",
             "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",

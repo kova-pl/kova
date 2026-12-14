@@ -23,6 +23,24 @@ class CapabilityIndexTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
+    def test_generation_with_gbk_default_encoding(self):
+        script = """
+import pathlib
+import runpy
+import sys
+
+read_text = pathlib.Path.read_text
+def gbk_default(self, encoding=None, errors=None):
+    return read_text(self, encoding=encoding or "gbk", errors=errors)
+pathlib.Path.read_text = gbk_default
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+sys.argv = [sys.argv[1], "--out", sys.argv[2]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        subprocess.run([sys.executable, "-c", script, str(GENERATOR), str(self.directory)],
+                       check=True, capture_output=True)
+        self.assertTrue((self.directory / "std_capability_index.json").is_file())
+
     def test_level_zero_and_signatures(self):
         tmp_path = self.directory
         subprocess.run([sys.executable, GENERATOR, "--out", tmp_path], check=True, capture_output=True)

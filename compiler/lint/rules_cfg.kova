@@ -39,12 +39,14 @@ fn lint_flow_binding_event(st: CompilerState, kind: i64, binding: i64, pos: i64)
 
 fn lint_legacy_close(st: CompilerState, pos: i64, owner: i64, id: i64, receiver: String) {
     if !lint_flow_active(st) || !has_receiver(st, id) ||
-        token_text(st, ivec_get(st.fn_positions, id)) != "close" ||
         ivec_get(fn_param_types(st, id), 0) != owner { return }
+    let method = token_text(st, ivec_get(st.fn_positions, id))
+    if method != "destroy" && method != "close" { return }
     // A consuming receiver is handled by its ownership event. For legacy
     // handles, by-value close is the cleanup endpoint only if the owner
     // does not declare a distinct destructor.
-    if ivec_get(ivec_get(st.fn_moves, id), 0) == 0 && !lint_resource_method(st, owner, "destroy") {
+    if ivec_get(ivec_get(st.fn_moves, id), 0) == 0 &&
+        (method == "destroy" || !lint_resource_method(st, owner, "destroy")) {
         lint_flow_binding_event(st, LINT_FLOW_RELEASE, operand_binding(st, receiver, false), pos)
     }
 }
@@ -314,16 +316,15 @@ fn hir_lint_finish_flow(st: CompilerState, graph: i64) {
             if op.use_kind == LINT_FLOW_WRITE { let _write = writes.insert(op.binding.slot) }
         }
     }
-    let types = frontend_hir_types()
-    let type_rows = types.table.rows
-    defer type_rows.drop()
+    let mut types = frontend_hir_types()
+    defer types.table.rows.drop()
     let bindings = ivec_get(graph, 14)
     let mut index = 0
     while index < ivec_len(bindings) {
         let span = ivec_get(bindings, index)
         let ty = ivec_get(bindings, index + 1)
         let local = HirBinding {
-            name: token_text(st, span), span_pos: span, type_id: frontend_hir_type(st, types, ty),
+            name: token_text(st, span), span_pos: span, type_id: frontend_hir_type(st, mut types, ty),
             is_mut: ivec_get(bindings, index + 2) != 0, is_param: ivec_get(bindings, index + 3) != 0,
             is_mut_self: ivec_get(bindings, index + 4) != 0,
         }

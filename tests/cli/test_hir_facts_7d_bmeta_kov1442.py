@@ -332,7 +332,7 @@ fn main() -> i64 {
 import std.collections.entity_store.{EntityStore}
 fn wait() -> i64 { return select { tick_ns(0) => 0 } }
 fn main() -> i64 {
-    let mut store = EntityStore[i64].create(1)
+    let mut store = EntityStore[i64].new()
     let id = store.insert(4)
     let result = store.modify(id, CALLBACK) catch _ { 0 }
     store.drop()

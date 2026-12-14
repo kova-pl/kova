@@ -6,6 +6,11 @@
 
 #include "llvm_bridge.h"
 
+#if defined(__APPLE__)
+#include <mach-o/loader.h>
+#include <stdbool.h>
+extern bool keel_macho_stack(const char *path, const char *const *args, size_t count);
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -369,7 +374,7 @@ static void test_native(const char *directory, const char *sdk)
     keel_llvm_bridge_cgu *cgu = create(&options);
     keel_llvm_bridge_target_info info;
     char object[4096], output[4096], ir[2048], triple[256];
-    const char *args[6];
+    const char *args[8];
     keel_llvm_bridge_link_options link = {
         {KEEL_LLVM_BRIDGE_NATIVE, NULL}, KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE, output, args, 1
     };
@@ -404,7 +409,14 @@ static void test_native(const char *directory, const char *sdk)
     args[1] = "-syslibroot";
     args[2] = sdk;
     args[3] = "-lSystem";
-    link.argument_count = 4;
+    char stack_arg[4097] = "@";
+    make_path(stack_arg + 1, sizeof(stack_arg) - 1, directory, "stack size.rsp");
+    FILE *response = fopen(stack_arg + 1, "w");
+    CHECK(response != NULL);
+    CHECK(fputs("-stack_size 0x2000000\n", response) >= 0);
+    CHECK(fclose(response) == 0);
+    args[4] = stack_arg;
+    link.argument_count = 5;
 #elif defined(_WIN32)
     args[1] = "/entry:main";
     args[2] = "/subsystem:console";
@@ -426,7 +438,41 @@ static void test_native(const char *directory, const char *sdk)
 #endif
     (void)sdk;
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
-#ifdef _WIN32
+#if defined(__APPLE__)
+    CHECK(remove(stack_arg + 1) == 0);
+    FILE *image = fopen(output, "rb");
+    struct mach_header_64 header;
+    CHECK(image && fread(&header, sizeof(header), 1, image) == 1);
+    CHECK(header.magic == MH_MAGIC_64);
+    uint64_t stacksize = 0;
+    for (uint32_t i = 0; i < header.ncmds; ++i) {
+        struct load_command cmd;
+        CHECK(fread(&cmd, sizeof(cmd), 1, image) == 1);
+        CHECK(cmd.cmdsize >= sizeof(cmd));
+        if (cmd.cmd == LC_MAIN) {
+            struct entry_point_command entry;
+            CHECK(fseek(image, -(long)sizeof(cmd), SEEK_CUR) == 0);
+            CHECK(fread(&entry, sizeof(entry), 1, image) == 1);
+            stacksize = entry.stacksize;
+            break;
+        }
+        CHECK(fseek(image, cmd.cmdsize - sizeof(cmd), SEEK_CUR) == 0);
+    }
+    CHECK(fclose(image) == 0);
+    CHECK(stacksize == 33554432);
+
+    /* Exercise the parser on a real executable without LLD pre-validating inputs. */
+    const char *invalid[] = {
+        "", "0x", "-0x2000000", "+0x2000000", " 0x2000000", "0x2000000g",
+        "0", "0x2000001", "0x40004000", "0x10000000000000000",
+    };
+    const char *stack_args[] = {"-stack_size", "0x2000000"};
+    CHECK(keel_macho_stack(output, stack_args, 2));
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        stack_args[1] = invalid[i];
+        CHECK(!keel_macho_stack(output, stack_args, 2));
+    }
+#elif defined(_WIN32)
     test_coff_def_only(directory, output, object);
 #endif
     CHECK(remove(output) == 0);
@@ -436,7 +482,10 @@ static void test_native(const char *directory, const char *sdk)
 #if defined(__APPLE__)
     args[4] = "-install_name";
     args[5] = "@rpath/libbridge.dylib";
-    link.argument_count = 6;
+    /* A legacy backend response may still supply an executable stack size. */
+    args[6] = "-stack_size";
+    args[7] = "0x2000000";
+    link.argument_count = 8;
 #elif defined(_WIN32)
     args[1] = "/noentry";
     args[2] = "/noimplib";

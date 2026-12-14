@@ -1,10 +1,11 @@
 package tests.conformance.http_binary_stream_p0
 
+import std.bytes.bytesize.{ByteSize}
 import std.time.{Deadline}
 import std.bytes.{Bytes}
 import std.http
 import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy, io_copy_n, write_buffer}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.net.{TcpStream, UdpSocket, tcp_listen_loopback, tcp_connect_loopback}
 import std.sync.{Channel, Completion}
 import std.obs.trace.{parse_traceparent, trace_id}
@@ -49,7 +50,7 @@ fn binary_exchange() -> Result[void, HttpErr] {
         let expected = binary_block(256) catch { assert(false); return }
         assert(req.body.eq(expected.as_slice()))
         assert_eq(req.body.at(0) ?? 1, 0)
-        let mut response = HttpResponse.binary(302, "application/octet-stream", move req.body)
+        let mut response = HttpResponse.binary(HttpStatus.found(), "application/octet-stream", move req.body)
             .with_header("Set-Cookie", "one=1")
             .with_header("Set-Cookie", "two=2")
             .with_header("Location", "/next")
@@ -93,8 +94,8 @@ fn framed_sockets() -> Result[void, HttpErr] {
     defer sender.close()
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
-    sender.send_frame(payload.as_slice(), 256) catch error { return Err(HttpErr.Network(error)) }
-    let frame = peer.recv_frame(256) catch error { return Err(HttpErr.Network(error)) }
+    sender.send_frame(payload.as_slice(), ByteSize.b(256)) catch error { return Err(HttpErr.Network(error)) }
+    let frame = peer.recv_frame(ByteSize.b(256)) catch error { return Err(HttpErr.Network(error)) }
     defer frame.drop()
     assert(frame.eq(payload.as_slice()))
     write_buffer(mut sender, mut payload) catch { return Err(HttpErr.Incomplete) }
@@ -118,7 +119,7 @@ fn framed_sockets() -> Result[void, HttpErr] {
     defer rx.close()
     let count = tx.send_to_loopback(rx.local_port(), payload.as_slice()) catch error { return Err(HttpErr.Network(error)) }
     assert_eq(count, 256)
-    let datagram = rx.recv_from(256) catch error { return Err(HttpErr.Network(error)) }
+    let datagram = rx.recv_from(ByteSize.b(256)) catch error { return Err(HttpErr.Network(error)) }
     defer datagram.drop()
     assert(datagram.eq(payload.as_slice()))
     return Ok(void)
@@ -136,13 +137,13 @@ fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -
     defer first.drop()
     let input: []u8 = [0, 1, 2, 3, 4, 5]
     if copy {
-        assert(match io_copy(MemoryReader.new(input), writer, 3) {
+        assert(match io_copy(MemoryReader.new(input), writer, ByteSize.b(3)) {
             Err(IoErr.BufferFull) => true,
             _ => false,
         })
     } else {
         // A successful helper call must also update the caller's budget.
-        assert_eq(io_copy(MemoryReader.new(input[0..3]), writer, 3) catch { return Err(HttpErr.Incomplete) }, 3)
+        assert_eq(io_copy(MemoryReader.new(input[0..3]), writer, ByteSize.b(3)) catch { return Err(HttpErr.Incomplete) }, 3)
         let mut alias = writer
         assert(match alias.write_chunk(first.as_slice()) {
             Err(HttpErr.MessageTooLarge) => true,
@@ -155,7 +156,7 @@ fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -
     let mut wire = Bytes.try_with_capacity(512) catch { return Err(HttpErr.OutOfMemory) }
     defer wire.drop()
     while true {
-        let part = peer.recv_bytes(512) catch error { return Err(HttpErr.Network(error)) }
+        let part = peer.recv_bytes(ByteSize.b(512)) catch error { return Err(HttpErr.Network(error)) }
         let count = part.len()
         wire.append_bytes(part.as_slice()) catch { return Err(HttpErr.OutOfMemory) }
         part.drop()
@@ -190,7 +191,7 @@ fn writer_limit_exchange(response: bool, copy: bool, temporary_arena: bool) -> R
         defer peer.close()
         let mut empty = HttpResponse.ok("")
         let writer = if temporary_arena {
-            let arena = ArenaMgr.create(65536)
+            let arena = ArenaMgr.create(ByteSize.b(65536))
             let result = with (mem: arena) { conn.begin_chunked(mut empty, false) }
             arena.destroy()
             try result
@@ -202,7 +203,7 @@ fn writer_limit_exchange(response: bool, copy: bool, temporary_arena: bool) -> R
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
     let writer = if temporary_arena {
-        let arena = ArenaMgr.create(65536)
+        let arena = ArenaMgr.create(ByteSize.b(65536))
         let result = with (mem: arena) { client.begin_chunked_request(.Post, "/limited", "application/octet-stream") }
         arena.destroy()
         try result
@@ -238,7 +239,7 @@ fn writer_completion_after_arena_destroy() -> Result[void, HttpErr] {
     let payload = try binary_block(3)
     defer payload.drop()
 
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     let result = with (mem: arena) { conn.begin_chunked(mut response, true) }
     arena.destroy()
     let mut first = try result
@@ -278,7 +279,7 @@ fn writer_after_connection_close() -> Result[void, HttpErr] {
     let empty = try binary_block(0)
     defer empty.drop()
 
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     let result = with (mem: arena) { conn.begin_chunked(mut response, false) }
     arena.destroy()
     let mut writer = try result
@@ -312,14 +313,14 @@ fn serve_streams(server: HttpServer, request_started: Completion,
     conn.set_timeouts(test_timeouts())
     let block = try binary_block(32768)
     let Some(mut request) = try conn.next_request_stream() else { return Err(HttpErr.Incomplete) }
-    let mut response = HttpResponse.binary(200, "application/octet-stream", try binary_block(0))
+    let mut response = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", try binary_block(0))
     let mut writer = try conn.begin_chunked(mut response, true)
     let mut part = Bytes.try_with_capacity(block.len()) catch { return Err(HttpErr.OutOfMemory) }
     defer part.drop()
     let mut offset = 0
     while true {
         part.clear()
-        let count = try request.body.read_block(mut part, block.len())
+        let count = try request.body.read_block(mut part, ByteSize.b(builtin.bitcast[u64](block.len())))
         if count == 0 { break }
         let mut i = 0
         while i < count {
@@ -383,7 +384,7 @@ fn streaming_exchange() -> Result[void, HttpErr] {
     let mut offset = 0
     while true {
         part.clear()
-        let count = try response.body.read_block(mut part, block.len())
+        let count = try response.body.read_block(mut part, ByteSize.b(builtin.bitcast[u64](block.len())))
         if count == 0 { break }
         let mut position = 0
         while position < count {
@@ -396,7 +397,7 @@ fn streaming_exchange() -> Result[void, HttpErr] {
     assert_eq(offset, block.len() * 40)
     let empty = try binary_block(0)
     let stream = try client.request_stream(.Get, "/events", "", "", move empty)
-    let mut events = try SseReader.create(stream.body, 1024)
+    let mut events = try SseReader.create(stream.body, ByteSize.b(1024))
     defer events.drop()
     let Some(first) = try events.next_event() else { return Err(HttpErr.Incomplete) }
     assert_eq(first.event, "progress")
@@ -418,7 +419,7 @@ fn test_streaming() {
 struct HandlerContext {
     started: Channel,
     release: Channel,
-    upstream_port: i64,
+    upstream_port: u16,
 }
 
 fn serve_request(request: HttpRequest, ctx: HandlerContext, scope: RequestScope) -> Result[HttpResponse, HttpErr] {

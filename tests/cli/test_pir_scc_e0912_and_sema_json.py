@@ -9,7 +9,7 @@ from test_direct_x86_64_pir_diff import CompilerTest
 
 TYPED_SOURCE = """package typed_window
 
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 @repr(.c)
 struct Packet { tag: i8, data: [3]i16, }
@@ -28,7 +28,7 @@ fn apply(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(40) }
 fn identity(value: i64) -> i64 { return value }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let bias = 2
     let adjust: fn(i64) -> i64 = |x: i64| x + bias
@@ -123,6 +123,7 @@ import stage1.pir.pir_grammar.{PIR_CALL}
 import stage1.pir.pir_model.{PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
+import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 import std.process.{env_get}
 
@@ -192,7 +193,7 @@ fn typed_forms(text: String) -> bool {
 fn main() -> i64 {
     let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
     defer fs.destroy()
-    let text = fs.read_to_string("scc.kir", 4096) catch { return 2 }
+    let text = fs.read_to_string("scc.kir", ByteSize.b(4096)) catch { return 2 }
     let parsed = lkp_parse_kir(text) catch { return 3 }
     defer lkp_free_module(parsed)
     let pir = lkp_to_pir_lowered(parsed, "scc.kova") catch { return 4 }
@@ -236,7 +237,7 @@ fn main() -> i64 {
         _ => { return 13 },
     }
     assert(!decoded.is_publishable())
-    let typed = fs.read_to_string("typed.kir", 2097152) catch { return 9 }
+    let typed = fs.read_to_string("typed.kir", ByteSize.b(2097152)) catch { return 9 }
     assert(typed_forms(typed))
     return 0
 }

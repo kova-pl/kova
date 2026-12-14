@@ -109,11 +109,11 @@ endif()
 
 if(KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     set(_keel_compiler_only ON)
-    project(kova VERSION 0.4.7 LANGUAGES NONE)
+    project(kova VERSION 0.5.0 LANGUAGES NONE)
 elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
-    project(kova VERSION 0.4.7 LANGUAGES C)
+    project(kova VERSION 0.5.0 LANGUAGES C)
 else()
-    project(kova VERSION 0.4.7 LANGUAGES C CXX)
+    project(kova VERSION 0.5.0 LANGUAGES C CXX)
 endif()
 include(cmake/kova_local_bootstrap_cache.cmake)
 get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
@@ -171,7 +171,7 @@ if(KOVA_STATIC_TOOLCHAIN)
         endif()
         set(_keel_musl_link_options
             "--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}"
-            -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static -Wl,-z,stack-size=8388608)
+            -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static -Wl,-z,stack-size=33554432)
         add_compile_options(${_keel_musl_compile_options})
         add_link_options(${_keel_musl_link_options})
     endif()
@@ -269,6 +269,9 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
+endif()
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -1033,6 +1036,7 @@ if(WIN32)
     # upstream of the compiler that produces the native observation object.
     add_library(keel_seed_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
     target_include_directories(keel_seed_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_seed_obs_uds)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1270,6 +1274,9 @@ else()
     else()
         add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
     endif()
+    if(APPLE)
+        target_sources(keel_llvm_bridge PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
+    endif()
     target_include_directories(keel_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
     target_include_directories(keel_llvm_bridge PRIVATE runtime/native)
     target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
@@ -1316,13 +1323,16 @@ function(keel_apply_rpath target)
 endfunction()
 
 function(keel_apply_host_link_options target)
+    if(APPLE)
+        target_link_options(${target} PRIVATE -Wl,-stack_size,0x2000000)
+    endif()
     if(NOT KOVA_STATIC_TOOLCHAIN)
         keel_apply_rpath(${target})
     elseif(UNIX)
         list(GET LLVM_LIBRARY_DIRS 0 libdir)
         set(archives "${libdir}/libc++.a" "${libdir}/libc++abi.a")
         if(APPLE)
-            target_link_options(${target} PRIVATE -Wl,-dead_strip -Wl,-stack_size,0x800000)
+            target_link_options(${target} PRIVATE -Wl,-dead_strip)
         else()
             list(APPEND archives "${libdir}/libunwind.a")
             target_link_options(${target} PRIVATE -Wl,--gc-sections)
@@ -1642,7 +1652,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # The old bitcode seed predates the Kova wait exports. Its private link
     # inputs also satisfy COFF's eager resolution in the LLVM worker.
     add_library(keel_seed_wait_stubs OBJECT
-        bootstrap/seed_wait_stubs.c bootstrap/seed_carrier_wait_stubs.c)
+        bootstrap/seed_wait_stubs.c bootstrap/seed_carrier_wait_stubs.c
+        bootstrap/seed_udp_stubs.c)
     target_include_directories(keel_seed_wait_stubs PRIVATE runtime/abi/include)
     set(_keel_seed_causal_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
@@ -1706,6 +1717,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_kova_seed_type_sources})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
+        if(MSVC)
+            target_compile_options(keel_bootstrap_wait_core PRIVATE /experimental:c11atomics)
+        endif()
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
@@ -1720,6 +1734,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
+    else()
+        # Cached Stage-1 skips the bootstrap archive, but keel_rt still needs its core ABI.
+        target_sources(kova-seed-boot PRIVATE bootstrap/seed_core_compat.c bootstrap/seed_sim_stubs.c)
+        target_include_directories(kova-seed-boot PRIVATE runtime/abi/include)
+        target_compile_options(kova-seed-boot PRIVATE ${_keel_rt_atomic_flags})
     endif()
     if(NOT KOVA_STATIC_TOOLCHAIN)
         if(APPLE)
@@ -1734,7 +1753,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_link_libraries(kova-seed-boot PRIVATE keel_seed_obs_uds)
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
-            target_link_options(kova-seed-boot PRIVATE /STACK:8388608)
+            target_link_options(kova-seed-boot PRIVATE /STACK:33554432)
         endif()
     endif()
     keel_enable_warnings(kova-seed-boot)
@@ -1791,7 +1810,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
         if(_keel_macos_sdk)
             list(APPEND _keel_seed_link_before -syslibroot "${_keel_macos_sdk}")
         endif()
-        list(APPEND _keel_seed_link_before -dead_strip -stack_size 0x800000)
+        list(APPEND _keel_seed_link_before -dead_strip -stack_size 0x2000000)
         list(APPEND _keel_seed_link_after -lSystem)
     elseif(WIN32)
         list(APPEND _keel_seed_link_before /subsystem:console /OPT:REF /STACK:33554432)
@@ -1813,7 +1832,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
             set(_keel_crti.o "${_keel_seed_crt_dir}/crti.o")
             set(_keel_crtn.o "${_keel_seed_crt_dir}/crtn.o")
             list(APPEND _keel_seed_link_before -Bstatic --no-dynamic-linker --eh-frame-hdr --gc-sections
-                -z stack-size=8388608 "${_keel_crt1.o}" "${_keel_crti.o}")
+                -z stack-size=33554432 "${_keel_crt1.o}" "${_keel_crti.o}")
             list(APPEND _keel_seed_link_after "-L${_keel_seed_crt_dir}" -lc "${_keel_crtn.o}")
         else()
             foreach(_crt IN ITEMS Scrt1.o crti.o crtn.o)
@@ -2451,6 +2470,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_udp_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_carrier_wait_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_causal_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cold_stubs.c"
@@ -2662,6 +2682,7 @@ if(KEEL_WASM_AR AND KEEL_WASM_CLANG AND _kova_std_targets)
         PATTERN ".*.lock" EXCLUDE)
 endif()
 install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
+install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
@@ -2679,6 +2700,9 @@ add_test(NAME kova_rt_abi_parity_checker
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
 if(TARGET keel_llvm_bridge)
     add_executable(kova_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
+    if(APPLE AND KEEL_SHARED_LLVM_BRIDGE)
+        target_sources(kova_llvm_bridge_abi_tests PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
+    endif()
     set_target_properties(kova_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_link_libraries(kova_llvm_bridge_abi_tests PRIVATE keel_llvm_bridge)
     keel_enable_warnings(kova_llvm_bridge_abi_tests)
@@ -3028,7 +3052,6 @@ foreach(_suite IN ITEMS
     std_stage_b
     comptime_pir_vm_kov1488
     hir_facts_7d_bmeta_kov1442
-    compiler_and_lint_memory_budget
     tls_sanitizers_freestanding_kov1433
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
@@ -3042,8 +3065,36 @@ foreach(_suite IN ITEMS
         ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
         TIMEOUT 300)
 endforeach()
-set_tests_properties(kova_progressive_lint_phase2_cfg kova_llvm_zero_ll_bootstrap
-    PROPERTIES TIMEOUT 1200)
+# Each RSS fixture has its own compiler invocation budget. Run the two most
+# expensive fixtures separately so their cumulative time cannot exhaust the
+# suite's CTest deadline.
+set(_keel_memory_test_class tests.cli.test_compiler_and_lint_memory_budget.CompilerAndLintMemoryBudgetTests)
+set(_keel_memory_environment "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli")
+add_test(NAME kova_compiler_and_lint_memory_budget
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        ${_keel_memory_test_class}.test_borrow_diagnostic_after_frontend_release
+        ${_keel_memory_test_class}.test_trace_preserves_check_diagnostics
+        ${_keel_memory_test_class}.test_hello_check_and_build_memory
+        ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
+        ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
+foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
+    add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest ${_keel_memory_test_class}.test_${_keel_memory_case})
+endforeach()
+set_tests_properties(kova_compiler_and_lint_memory_budget
+    kova_compiler_and_lint_memory_budget_compiler_check_memory_and_phase_trace
+    kova_compiler_and_lint_memory_budget_lint_peak_rss_and_retained_import_diagnostic
+    PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
+
+set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
+add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
+set_tests_properties(kova_llvm_zero_ll_stage23_bootstrap PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+    LABELS "nightly;release_bootstrap" RUN_SERIAL TRUE TIMEOUT 1800)
 
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
@@ -3522,7 +3573,7 @@ Path(sys.argv[2]).write_text(
 endif()
 
 add_test(NAME kova_native_extensions
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" extensions
         "${_keel_public_exe}" native)
 set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 600)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
@@ -3532,7 +3583,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
 endif()
 if(KEEL_HAS_RUNTIME_wasm32)
     add_test(NAME kova_native_extensions_wasm
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" extensions
             "${_keel_public_exe}" wasm)
     set_tests_properties(kova_native_extensions_wasm PROPERTIES TIMEOUT 300)
 endif()
@@ -3859,8 +3910,9 @@ add_test(NAME kova_native_runtime_search
             "${_keel_public_exe}")
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    keel_add_migrated_l3_test(relocated_crypto
-        "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/std"
+    add_test(NAME kova_relocated_crypto_tests
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" crypto
+        "${_keel_public_exe}"
         "${_keel_std_crypto_ed25519}"
         "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>"
         "$<TARGET_FILE:kova_rt_core>")
@@ -4167,3 +4219,15 @@ foreach(_keel_coro_verifier_case IN ITEMS harness harness_2 0 2)
     set_tests_properties(kova_coro_verifier_${_keel_coro_verifier_case} PROPERTIES TIMEOUT 660)
 endforeach()
 set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PROPERTIES TIMEOUT 1200)
+
+# Long-running suites commonly spawn compilers. Reserve at least two CTest
+# slots unless a suite already has a stronger reservation or runs serially.
+get_property(_keel_registered_tests DIRECTORY PROPERTY TESTS)
+foreach(_keel_test IN LISTS _keel_registered_tests)
+    get_property(_keel_timeout TEST "${_keel_test}" PROPERTY TIMEOUT)
+    get_property(_keel_processors TEST "${_keel_test}" PROPERTY PROCESSORS)
+    get_property(_keel_serial TEST "${_keel_test}" PROPERTY RUN_SERIAL)
+    if(_keel_timeout AND _keel_timeout GREATER_EQUAL 300 AND NOT _keel_processors AND NOT _keel_serial)
+        set_property(TEST "${_keel_test}" PROPERTY PROCESSORS 2)
+    endif()
+endforeach()

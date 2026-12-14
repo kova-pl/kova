@@ -116,6 +116,7 @@ import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES, pir_body_size}
 import stage1.pir.pir_model.{PirError}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
 import std.collections.{HashSet, Vec}
+import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 
 fn rejected(bodies: LkpBodySource, views: HashSet[String], contracts: Vec[PirEffectContract],
@@ -129,7 +130,7 @@ fn rejected(bodies: LkpBodySource, views: HashSet[String], contracts: Vec[PirEff
 fn main() -> i64 {
     let fs = OsFs.open(".") catch { return 1 }
     defer fs.destroy()
-    let source = fs.read_to_string("oversized.kir", 1048576) catch { return 2 }
+    let source = fs.read_to_string("oversized.kir", ByteSize.b(1048576)) catch { return 2 }
     let parsed = lkp_parse_kir(source) catch message { println(message); return 6 }
     defer lkp_free_module(parsed)
     let lowered = lkp_to_pir_lowered(parsed, "oversized.kova") catch { return 7 }

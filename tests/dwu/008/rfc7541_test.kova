@@ -1,6 +1,6 @@
 package dwu_008
 
-import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 import std.http.hpack.{
     DecodedHeader,
@@ -24,11 +24,11 @@ import std.http.hpack.{
     static_table_len,
 }
 
-fn wire_hex(bytes: Bytes) -> String {
-    return hex_encode_bytes(ByteString.from_bytes(bytes))
+fn wire_hex(bytes: []u8) -> String {
+    return hex_encode_bytes(ByteString.from_slice(bytes))
 }
 
-fn expect_wire(actual: Bytes, expected: String, label: String) -> void {
+fn expect_wire(actual: []u8, expected: String, label: String) -> void {
     let actual_hex = wire_hex(actual)
     if actual_hex != expected {
         println("FAIL " + label)
@@ -38,7 +38,7 @@ fn expect_wire(actual: Bytes, expected: String, label: String) -> void {
     }
 }
 
-fn expect_decoded(actual: Vec[DecodedHeader], expected: []HeaderField, label: String) -> void {
+fn expect_decoded(actual: []DecodedHeader, expected: []HeaderField, label: String) -> void {
     if actual.len() != expected.len() {
         println("FAIL " + label + " field count")
         assert_eq(actual.len(), expected.len())
@@ -46,15 +46,10 @@ fn expect_decoded(actual: Vec[DecodedHeader], expected: []HeaderField, label: St
     }
     let mut index = 0
     while index < expected.len() {
-        let Some(got) = actual.get(index) else {
-            println("FAIL " + label + " missing field")
-            assert_eq(0, 1)
-            return
-        }
-        let name = wire_hex(got.name)
-        let value = wire_hex(got.value)
-        let expected_name = hex_encode_bytes(expected[index].name)
-        let expected_value = hex_encode_bytes(expected[index].value)
+        let name = actual[index].name.to_str() catch { return assert_msg(false, "invalid RFC text") }
+        let value = actual[index].value.to_str() catch { return assert_msg(false, "invalid RFC text") }
+        let expected_name = expected[index].name.as_text() ?? { return assert_msg(false, "invalid RFC vector") }
+        let expected_value = expected[index].value.as_text() ?? { return assert_msg(false, "invalid RFC vector") }
         if name != expected_name || value != expected_value {
             println("FAIL " + label + " field")
             assert_eq(name, expected_name)
@@ -73,9 +68,8 @@ fn expect_table_size(table_size: i64, expected: i64, label: String) -> void {
 
 fn encode_integer_hex(value: i64, prefix_bits: i64, prefix: i64) -> String {
     let encoded = encode_integer(value, prefix_bits, prefix) catch { return "ERR" }
-    let text = wire_hex(encoded)
-    encoded.drop()
-    return text
+    defer encoded.drop()
+    return wire_hex(encoded.as_slice()) + ""
 }
 
 fn check_integers() -> void {
@@ -89,7 +83,7 @@ fn check_integers() -> void {
         assert_eq(0, 1)
         return
     }
-    let view = ByteString.from_bytes(maximum)
+    let view = ByteString.from_slice(maximum.as_slice())
     let decoded_max = decode_integer(view, 0, 8) catch {
         maximum.drop()
         assert_eq(0, 1)
@@ -105,7 +99,7 @@ fn check_huffman_primitives() -> void {
         assert_eq(0, 1)
         return
     }
-    assert_eq(wire_hex(encoded), "f1e3c2e5f23a6ba0ab90f4ff")
+    assert_eq(wire_hex(encoded.as_slice()), "f1e3c2e5f23a6ba0ab90f4ff")
     encoded.drop()
 
     let input = hex_decode("25a849e95ba97d7f") catch {
@@ -149,7 +143,7 @@ fn check_c2_representations() -> void {
             assert_eq(0, 1)
             return
         }
-    let mut incremental_decoder = HpackDecoder.create(4096)
+    let mut incremental_decoder = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(55))
     let incremental = incremental_decoder.decode(incremental_input) catch {
         assert_eq(0, 1)
         return
@@ -159,9 +153,9 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    assert_eq((field.name.to_str() catch { "" }), "custom-key")
-    assert_eq((field.value.to_str() catch { "" }), "custom-header")
-    assert_eq(field.representation == HeaderRepresentation.IncrementalIndexing, true)
+    assert_eq((field[0].name.to_str() catch { "" }), "custom-key")
+    assert_eq((field[0].value.to_str() catch { "" }), "custom-header")
+    assert_eq(field[0].representation == HeaderRepresentation.IncrementalIndexing, true)
     expect_table_size(incremental_decoder.table_size(), 55, "C.2.1 decode")
     destroy_decoded_headers(incremental)
     incremental_decoder.drop()
@@ -172,7 +166,7 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    expect_wire(encoded, "400a637573746f6d2d6b65790d637573746f6d2d686561646572", "C.2.1 encode")
+    expect_wire(encoded.as_slice(), "400a637573746f6d2d6b65790d637573746f6d2d686561646572", "C.2.1 encode")
     encoded.drop()
 
     let without_input = hex_decode("040c2f73616d706c652f70617468") catch {
@@ -188,9 +182,9 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    assert_eq((without_field.name.to_str() catch { "" }), ":path")
-    assert_eq((without_field.value.to_str() catch { "" }), "/sample/path")
-    assert_eq(without_field.representation == HeaderRepresentation.WithoutIndexing, true)
+    assert_eq((without_field[0].name.to_str() catch { "" }), ":path")
+    assert_eq((without_field[0].value.to_str() catch { "" }), "/sample/path")
+    assert_eq(without_field[0].representation == HeaderRepresentation.WithoutIndexing, true)
     expect_table_size(without_decoder.table_size(), 0, "C.2.2 decode")
     destroy_decoded_headers(without)
     without_decoder.drop()
@@ -201,7 +195,7 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    expect_wire(without_encoded, "040c2f73616d706c652f70617468", "C.2.2 encode")
+    expect_wire(without_encoded.as_slice(), "040c2f73616d706c652f70617468", "C.2.2 encode")
     without_encoded.drop()
 
     let never_input = hex_decode("100870617373776f726406736563726574") catch {
@@ -217,9 +211,9 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    assert_eq((never_field.name.to_str() catch { "" }), "password")
-    assert_eq((never_field.value.to_str() catch { "" }), "secret")
-    assert_eq(never_field.representation == HeaderRepresentation.NeverIndexed, true)
+    assert_eq((never_field[0].name.to_str() catch { "" }), "password")
+    assert_eq((never_field[0].value.to_str() catch { "" }), "secret")
+    assert_eq(never_field[0].representation == HeaderRepresentation.NeverIndexed, true)
     expect_table_size(never_decoder.table_size(), 0, "C.2.3 decode")
     destroy_decoded_headers(never)
     never_decoder.drop()
@@ -230,7 +224,7 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    expect_wire(never_encoded, "100870617373776f726406736563726574", "C.2.3 encode")
+    expect_wire(never_encoded.as_slice(), "100870617373776f726406736563726574", "C.2.3 encode")
     never_encoded.drop()
 
     let indexed_input = hex_decode("82") catch {
@@ -246,9 +240,9 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    assert_eq((indexed_field.name.to_str() catch { "" }), ":method")
-    assert_eq((indexed_field.value.to_str() catch { "" }), "GET")
-    assert_eq(indexed_field.representation == HeaderRepresentation.Indexed, true)
+    assert_eq((indexed_field[0].name.to_str() catch { "" }), ":method")
+    assert_eq((indexed_field[0].value.to_str() catch { "" }), "GET")
+    assert_eq(indexed_field[0].representation == HeaderRepresentation.Indexed, true)
     expect_table_size(indexed_decoder.table_size(), 0, "C.2.4 decode")
     destroy_decoded_headers(indexed)
     indexed_decoder.drop()
@@ -257,7 +251,7 @@ fn check_c2_representations() -> void {
         assert_eq(0, 1)
         return
     }
-    expect_wire(indexed_encoded, "82", "C.2.4 encode")
+    expect_wire(indexed_encoded.as_slice(), "82", "C.2.4 encode")
     indexed_encoded.drop()
     println("C.2 PASS")
 }
@@ -328,21 +322,21 @@ fn check_request_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_wire(first, first_hex, label + ".1 encode")
+    expect_wire(first.as_slice(), first_hex, label + ".1 encode")
     expect_table_size(encoder.table_size(), 57, label + ".1 encode")
     first.drop()
     let second = encoder.encode(request_two()) catch {
         assert_eq(0, 1)
         return
     }
-    expect_wire(second, second_hex, label + ".2 encode")
+    expect_wire(second.as_slice(), second_hex, label + ".2 encode")
     expect_table_size(encoder.table_size(), 110, label + ".2 encode")
     second.drop()
     let third = encoder.encode(request_three()) catch {
         assert_eq(0, 1)
         return
     }
-    expect_wire(third, third_hex, label + ".3 encode")
+    expect_wire(third.as_slice(), third_hex, label + ".3 encode")
     expect_table_size(encoder.table_size(), 164, label + ".3 encode")
     third.drop()
     encoder.drop()
@@ -356,7 +350,7 @@ fn check_request_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_decoded(first_decoded, request_one(), label + ".1 decode")
+    expect_decoded(first_decoded.as_slice(), request_one(), label + ".1 decode")
     expect_table_size(decoder.table_size(), 57, label + ".1 decode")
     destroy_decoded_headers(first_decoded)
     let second_input = hex_decode(second_hex) catch {
@@ -367,7 +361,7 @@ fn check_request_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_decoded(second_decoded, request_two(), label + ".2 decode")
+    expect_decoded(second_decoded.as_slice(), request_two(), label + ".2 decode")
     expect_table_size(decoder.table_size(), 110, label + ".2 decode")
     destroy_decoded_headers(second_decoded)
     let third_input = hex_decode(third_hex) catch {
@@ -378,7 +372,7 @@ fn check_request_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_decoded(third_decoded, request_three(), label + ".3 decode")
+    expect_decoded(third_decoded.as_slice(), request_three(), label + ".3 decode")
     expect_table_size(decoder.table_size(), 164, label + ".3 decode")
     destroy_decoded_headers(third_decoded)
     decoder.drop()
@@ -392,21 +386,21 @@ fn check_response_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_wire(first, first_hex, label + ".1 encode")
+    expect_wire(first.as_slice(), first_hex, label + ".1 encode")
     expect_table_size(encoder.table_size(), 222, label + ".1 encode")
     first.drop()
     let second = encoder.encode(response_two()) catch {
         assert_eq(0, 1)
         return
     }
-    expect_wire(second, second_hex, label + ".2 encode")
+    expect_wire(second.as_slice(), second_hex, label + ".2 encode")
     expect_table_size(encoder.table_size(), 222, label + ".2 encode")
     second.drop()
     let third = encoder.encode(response_three()) catch {
         assert_eq(0, 1)
         return
     }
-    expect_wire(third, third_hex, label + ".3 encode")
+    expect_wire(third.as_slice(), third_hex, label + ".3 encode")
     expect_table_size(encoder.table_size(), 215, label + ".3 encode")
     third.drop()
     encoder.drop()
@@ -420,7 +414,7 @@ fn check_response_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_decoded(first_decoded, response_one(), label + ".1 decode")
+    expect_decoded(first_decoded.as_slice(), response_one(), label + ".1 decode")
     expect_table_size(decoder.table_size(), 222, label + ".1 decode")
     let Some(newest) = decoder.dynamic_entry(62) else {
         assert_eq(0, 1)
@@ -441,7 +435,7 @@ fn check_response_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_decoded(second_decoded, response_two(), label + ".2 decode")
+    expect_decoded(second_decoded.as_slice(), response_two(), label + ".2 decode")
     expect_table_size(decoder.table_size(), 222, label + ".2 decode")
     destroy_decoded_headers(second_decoded)
     let third_input = hex_decode(third_hex) catch {
@@ -452,7 +446,7 @@ fn check_response_sequence(huffman: bool, first_hex: String, second_hex: String,
         assert_eq(0, 1)
         return
     }
-    expect_decoded(third_decoded, response_three(), label + ".3 decode")
+    expect_decoded(third_decoded.as_slice(), response_three(), label + ".3 decode")
     expect_table_size(decoder.table_size(), 215, label + ".3 decode")
     assert_eq(decoder.table_len(), 3)
     let Some(cookie) = decoder.dynamic_entry(62) else {

@@ -17,9 +17,10 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 
 PROGRAM = """\
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.time.{Deadline, Instant}
-import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
+import std.mem.{ByteSize, Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
 import std.mem.frozen_version_slot.{FrozenVersionSlot}
 import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
 import std.task.{SpawnErr, TaskMgr, TaskScope, deadline, monotonic_now_ns}
@@ -69,10 +70,10 @@ fn channels() -> void {
 
     let bytes = ByteBoundedChannel[i64].new(8)
     defer bytes.destroy()
-    let first: Result[void, ByteChanErr] = bytes.try_send(8, 31)
+    let first: Result[void, ByteChanErr] = bytes.try_send(ByteSize.b(8), 31)
     first catch { assert(false); return }
     assert_eq(bytes.recv() catch { -1 }, 31)
-    let second: Result[void, ByteChanErr] = bytes.send_sized(8, 42)
+    let second: Result[void, ByteChanErr] = bytes.send_sized(ByteSize.b(8), 42)
     second catch { assert(false); return }
     assert_eq(bytes.recv() catch { -1 }, 42)
 }
@@ -84,7 +85,7 @@ fn signed_clock_elapsed() -> void {
 }
 
 fn memory() -> void {
-    let arena = BudgetArenaMgr.new(64)
+    let arena = BudgetArenaMgr.new(ByteSize.b(64))
     defer { unsafe { arena.destroy() } }
     let pool = GenPool64Mgr.new(8, 2)
     defer { unsafe { pool.destroy() } }
@@ -104,10 +105,10 @@ fn memory() -> void {
     assert_eq(shared.get(0) catch { -1 }, 42)
     shared.drop()
 
-    let slot = FrozenVersionSlot[i64].new(32, 1, 8) catch { assert(false); return }
+    let slot = FrozenVersionSlot[i64].new(ByteSize.b(32), 1, ByteSize.b(8)) catch { assert(false); return }
     defer slot.drop()
     assert_eq(slot.slot_id, builtin.lossy_to[u32](0))
-    let epoch = slot.publish(42, 8) catch { assert(false); return }
+    let epoch = slot.publish(42, ByteSize.b(8)) catch { assert(false); return }
     assert(epoch > 1)
 }
 

@@ -15,7 +15,7 @@ BINARY = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
     BINARY = Path(sys.argv.pop(1)).resolve()
 
-IMPORTS = """import std.mem.{ArenaMgr}
+IMPORTS = """import std.mem.{ByteSize, ArenaMgr}
 import std.collections.{Vec, HashMap, HashSet}
 import std.collections.inline_vec.{IndexMap, IndexSet}
 import std.bytes.{Bytes}
@@ -64,9 +64,22 @@ class ArenaEscapeTests(unittest.TestCase):
         self.assertTrue(errors, diagnostics)
         self.assertTrue(any("evacuate" in d["message"] and "owned" in d["message"] for d in errors), errors)
 
+    def test_arena_rejects_raw_byte_count(self):
+        source = self.source("""import std.mem.{ArenaMgr}
+fn main() {
+    let arena = ArenaMgr.new(4096)
+    defer arena.destroy()
+}
+""", imports=False)
+        result = self.invoke("check", "--format=json", source)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        self.assertTrue(any(d["code"] == "E0202" and "ByteSize" in d["message"]
+                            for d in diagnostics), diagnostics)
+
     def test_callee_returns_cannot_escape_scratch_lifetime(self):
         cases = [
-            ("Vec[i64]", "let x = Vec[i64].new(); x.push(42); return x"),
+            ("Vec[i64]", "let mut x = Vec[i64].new(); x.push(42); return x"),
             ("String", 'return "dynamic arena-backed string: " + "abcdefghijklmnopqrstuvwxyz"'),
             ("HashMap[i64, i64]", "let x = HashMap[i64, i64].new(); let _ = x.insert(1, 42); return x"),
             ("HashSet[i64]", "let x = HashSet[i64].create(); let _ = x.insert(42); return x"),
@@ -79,7 +92,7 @@ class ArenaEscapeTests(unittest.TestCase):
                 source = self.source(f"""
 fn child() -> {ty} {{ {body} }}
 fn leak() -> {ty} {{
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) {{ child() }}
 }}
@@ -88,7 +101,7 @@ fn leak() -> {ty} {{
 
     def test_collection_storage_in_scratch(self):
         for module, ty in [
-            ("collections", "EntityStore[i64]"),
+            ("collections.entity_store", "EntityStore[i64]"),
             ("collections.inline_vec", "SmallVec[i64, 4]"),
             ("collections.ring_buf", "RingBuf[i64]"),
             ("collections.btree", "BTreeMap[i64, i64]"),
@@ -97,11 +110,11 @@ fn leak() -> {ty} {{
             ("collections.inline_vec", "ArrayVec[i64, 4]"),
         ]:
             with self.subTest(ty=ty):
-                source = self.source(f"""import std.mem.{{ArenaMgr}}
+                source = self.source(f"""import std.mem.{{ByteSize, ArenaMgr}}
 import std.{module}.{{{ty.split("[")[0]}}}
 fn child() -> {ty} {{ return {ty}.new() }}
 fn leak() -> {ty} {{
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) {{ child() }}
 }}
@@ -122,7 +135,7 @@ fn leak() -> {ty} {{
                 self.assert_escape(self.source(f"""{declarations}
 fn child() -> {ty} {{ {body} }}
 fn leak() -> {ty} {{
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     with (mem: scratch) {{ return child() }}
 }}
 """))
@@ -131,7 +144,7 @@ fn child() -> Vec[i64] { return Vec[i64].new() }
 fn main() {
     let mut escaped = Vec[i64].new()
     {
-        let scratch = ArenaMgr.create(65536)
+        let scratch = ArenaMgr.create(ByteSize.b(65536))
         with (mem: scratch) { escaped = child() }
         scratch.destroy()
     }
@@ -140,7 +153,7 @@ fn main() {
         self.assert_escape(self.source("""
 fn child() -> Vec[i64] { return Vec[i64].new() }
 fn leak() -> Vec[i64] {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) {
         let copied = scratch.evacuate(child())
@@ -154,7 +167,7 @@ fn leak() -> Vec[i64] {
         self.assert_escape(self.source("""
 fn child() -> Vec[i64] { return Vec[i64].new() }
 fn leak() -> Vec[i64] {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) { { let v = child(); v } }
 }
@@ -164,9 +177,9 @@ fn leak() -> Vec[i64] {
         self.assert_escape(self.source("""
 fn child() -> Vec[i64] { return Vec[i64].new() }
 fn leak() -> Vec[i64] {
-    let outer = ArenaMgr.create(65536)
+    let outer = ArenaMgr.create(ByteSize.b(65536))
     let escaped = with (mem: outer) {
-        let inner = ArenaMgr.create(65536)
+        let inner = ArenaMgr.create(ByteSize.b(65536))
         defer inner.destroy()
         with (mem: inner) { inner.evacuate(child()) }
     }
@@ -175,16 +188,16 @@ fn leak() -> Vec[i64] {
 }
 """))
         source = self.source("""
-fn child() -> Vec[i64] { let v = Vec[i64].new(); v.push(42); return v }
+fn child() -> Vec[i64] { let mut v = Vec[i64].new(); v.push(42); return v }
 fn copy_into_caller(outer: ArenaMgr) -> Vec[i64] {
     return with (mem: outer) {
-        let inner = ArenaMgr.create(65536)
+        let inner = ArenaMgr.create(ByteSize.b(65536))
         defer inner.destroy()
         with (mem: inner) { inner.evacuate(child()) }
     }
 }
 fn main() -> i64 {
-    let outer = ArenaMgr.create(65536)
+    let outer = ArenaMgr.create(ByteSize.b(65536))
     let copied = copy_into_caller(outer)
     assert_eq(copied.index_get(0), 42)
     copied.drop()
@@ -205,7 +218,7 @@ fn main() -> i64 {
 enum Failure { Unavailable }
 fn child() -> Result[Vec[i64], Failure] { return Ok(Vec[i64].new()) }
 fn leak() -> Result[Vec[i64], Failure] {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) {
         errdefer { println("rollback") }
@@ -219,13 +232,13 @@ fn leak() -> Result[Vec[i64], Failure] {
 import std.bytes.{BytesErr}
 
 fn from_result() -> Result[Bytes, BytesErr] {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) { forward_owned() }
 }
 
 fn from_plain() -> Bytes {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) { make_plain() }
 }
@@ -259,7 +272,7 @@ fn main() -> i64 {
 import std.bytes.{BytesErr}
 
 fn leak() -> Result[Bytes, BytesErr] {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) { maybe_owned(false) }
 }
@@ -273,7 +286,7 @@ fn maybe_owned(owned: bool) -> Result[Bytes, BytesErr] {
     def test_owned_capacity_and_slice(self):
         source = self.source("""
 fn main() -> i64 {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     let owned = with (mem: scratch) {
         Bytes.owned_with_capacity(32) catch { return 1 }
     }
@@ -295,11 +308,11 @@ fn main() -> i64 {
     def test_local_consumption_and_nominal_pod(self):
         source = self.source("""
 struct VecPod { handle: i64 }
-fn child() -> Vec[i64] { let x = Vec[i64].new(); x.push(42); return x }
+fn child() -> Vec[i64] { let mut x = Vec[i64].new(); x.push(42); return x }
 fn pod() -> VecPod { return VecPod { handle: 42 } }
 fn summary(values: Vec[i64]) -> VecPod { return VecPod { handle: values.len() } }
 fn main() -> i64 {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     let count = with (mem: scratch) {
         let local = if true { child() } else { child() }
         assert_eq(local.index_get(0), 42)

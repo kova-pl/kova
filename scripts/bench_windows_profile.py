@@ -490,7 +490,7 @@ def compute_suite(trial):
     mixed = stage_legacy_source(trial, "bench_keel.kova", (
         ("let server = try HttpServer.bind_loopback()", "let mut server = try HttpServer.bind_loopback()"),
         # Both digest chains' buffers accumulate until the batch is reset.
-        ("let arena = ArenaMgr.create(65536)", "let arena = ArenaMgr.create(262144)"),
+        ("let arena = ArenaMgr.create(ByteSize.b(65536))", "let arena = ArenaMgr.create(ByteSize.b(262144))"),
     ))
     workloads = (
         ("B4 CPU", cpu, b"K"),

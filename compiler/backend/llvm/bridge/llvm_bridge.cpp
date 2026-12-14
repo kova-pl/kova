@@ -92,6 +92,7 @@
 LLD_HAS_DRIVER(wasm)
 #if defined(__APPLE__)
 LLD_HAS_DRIVER(macho)
+extern "C" bool keel_macho_stack(const char*, const char* const*, size_t);
 #elif defined(_WIN32)
 LLD_HAS_DRIVER(coff)
 // lldCOFF provides this table, but SDKs do not install COFF/Driver.h.
@@ -781,13 +782,9 @@ llvm::cl::TokenizerCallback response_tokenizer(llvm::ArrayRef<const char*> args,
 
 Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flavor,
                   const std::vector<std::string>& selection, Error* error) {
-    llvm::SmallVector<const char*, 32> inputs;
-    for (size_t i = 0; i < options.argument_count; ++i) {
-        const auto* arg = options.arguments[i];
-        if (!nonempty(arg))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
-        inputs.push_back(arg);
-    }
+    llvm::SmallVector<const char*, 32> inputs(options.arguments, options.arguments + options.argument_count);
+    if (llvm::any_of(inputs, [](const char* arg) { return !nonempty(arg); }))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
     // Validate the flattened arguments and pass that same sequence to LLD.
     llvm::BumpPtrAllocator response_storage;
     llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, flavor));
@@ -815,11 +812,10 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
         !llvm::is_contained(inputs, llvm::StringRef("-static"))) {
         const std::string sysroot(static_sysroot);
         owned_static_args = {sysroot + "/crt1.o", sysroot + "/crti.o", "-L" + sysroot, sysroot + "/crtn.o"};
-        llvm::SmallVector<const char*, 32> rewritten;
-        for (const auto& arg : selection) rewritten.push_back(arg.c_str());
-        rewritten.append({"-Bstatic", "--no-dynamic-linker", "-z", "stack-size=8388608",
-                          owned_static_args[0].c_str(), owned_static_args[1].c_str(),
-                          owned_static_args[2].c_str()});
+        argv.resize(selection.size());
+        argv.append({"-Bstatic", "--no-dynamic-linker", "-z", "stack-size=33554432",
+                     owned_static_args[0].c_str(), owned_static_args[1].c_str(),
+                     owned_static_args[2].c_str()});
         for (size_t i = 0; i < inputs.size(); ++i) {
             const llvm::StringRef a(inputs[i]);
             if (a == "-pie" || a == "-lgcc" || a == "-ldl") continue;
@@ -828,10 +824,9 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
             const auto base = llvm::sys::path::filename(a);
             if (base == "Scrt1.o" || base == "crt1.o" || base == "crti.o" || base == "crtn.o")
                 continue;
-            rewritten.push_back(inputs[i]);
+            argv.push_back(inputs[i]);
         }
-        rewritten.append({"-lc", owned_static_args[3].c_str()});
-        argv = std::move(rewritten);
+        argv.append({"-lc", owned_static_args[3].c_str()});
     }
 
     // Isolate LLD exits and process-global state from the caller.
@@ -843,6 +838,11 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
     const auto status = run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
                                    KEEL_LLVM_BRIDGE_LINK_FAILED, error);
+#ifdef __APPLE__
+    if (status == KEEL_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
+        !keel_macho_stack(options.output_path, inputs.data(), inputs.size()))
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
+#endif
     if (status != KEEL_LLVM_BRIDGE_OK || !coff)
         return status;
     // Verify that LLD wrote a fresh PE at the requested path.

@@ -62,10 +62,10 @@ package kova_stage1
 import runtime_abi
 import llvm_ir_lower
 import driver_stdio
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(9223372036854775807)
+    let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
     defer arena.destroy()
     return with (mem: arena) { probe_main() }
 }

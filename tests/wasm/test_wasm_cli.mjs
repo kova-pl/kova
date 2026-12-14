@@ -179,11 +179,11 @@ async function standalonePruning(compiler, work, t) {
 async function mutableIsland(compiler, work, stage1) {
   const source = join(work, "island.kova")
   const output = join(work, "island.wasm")
-  await writeFile(source, `import std.mem.{${stage1 ? "ArenaMgr, " : ""}MutIsland}
+  await writeFile(source, `import std.mem.{${stage1 ? "ByteSize, ArenaMgr, " : ""}MutIsland}
 struct Box { value: i64 }
 
 fn main() -> i64 {
-    ${stage1 ? "let arena = ArenaMgr.create(65536)\n    defer arena.destroy()" : ""}
+    ${stage1 ? "let arena = ArenaMgr.create(ByteSize.b(65536))\n    defer arena.destroy()" : ""}
     let island = ${stage1 ? "MutIsland[Box].create_with_mgr(arena" :
       "MutIsland[Box].create(65536"}, Box { value: 19 })
     let result = island.with_mut(|box: ref mut Box| -> i64 {
@@ -584,12 +584,12 @@ async function nestedEagerImports(compiler, work, stage1) {
   const input = join(work, "main.kova")
   await writeFile(input, [
     "package nested_app",
-    `import std.mem.{${stage1 ? "ArenaMgr, " : ""}MutIsland}`,
+    `import std.mem.{${stage1 ? "ByteSize, ArenaMgr, " : ""}MutIsland}`,
     "import first",
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
     ...(stage1 ? [
-      "    let arena = ArenaMgr.create(65536)",
+      "    let arena = ArenaMgr.create(ByteSize.b(65536))",
       "    defer arena.destroy()",
       "    let island = MutIsland[Box].create_with_mgr(arena, Box { value: 1 })",
     ] : ["    let island = MutIsland[Box].create(65536, Box { value: 1 })"]),

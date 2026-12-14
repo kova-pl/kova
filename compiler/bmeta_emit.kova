@@ -12,7 +12,7 @@ import hir_facts.fact_wire
 import target_layout
 import stage1.hir_facts.fact_contract.{HirFunctionFacts, HirValueFacts, PrefixCleanupQuiescenceFact, StableLocalIdentity}
 import std.collections.{HashMap, HashSet, Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn bmeta_hex_digit(value: i64) -> i64 {
     if value < 10 {
@@ -82,10 +82,10 @@ fn bmeta_fact_cache() -> BmetaFactCache {
     return BmetaFactCache { types: frontend_hir_types(), values: HashMap[i64, HirValueFacts].create() }
 }
 
-fn bmeta_value_facts(st: CompilerState, cache: BmetaFactCache, ty: i64) -> HirValueFacts {
+fn bmeta_value_facts(st: CompilerState, mut cache: BmetaFactCache, ty: i64) -> HirValueFacts {
     if ty < 0 { return HirValueFacts {} }
     if let Some(facts) = cache.values.get(ty) { return facts }
-    let mut facts = frontend_query_value_facts(st, cache.types, ty)
+    let mut facts = frontend_query_value_facts(st, mut cache.types, ty)
     let kind = aggregate_kind(st, ty)
     // Reuse the compiler's target layout oracle. A generic, erased, or
     // unavailable representation keeps both metrics unknown.
@@ -909,8 +909,8 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
     } else {
         bmeta_insert(structs, record)
     }
-    if let Some(cache) = fact_cache {
-        let value = bmeta_value_facts(st, cache, ty)
+    if let Some(mut cache) = fact_cache {
+        let value = bmeta_value_facts(st, mut cache, ty)
         let key = bmeta_fact_decl_key(record, "type") catch { "" }
         bmeta_fact_insert(fact_rows, "type", key, bmeta_fact_value(value), HirFunctionFacts {})
     }
@@ -962,10 +962,10 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
             ",\"symbol\":" + bmeta_quote(symbol) + trait_field + "}"
     }
     bmeta_insert(exports, record)
-    if let Some(cache) = fact_cache {
+    if let Some(mut cache) = fact_cache {
         let key = bmeta_fact_decl_key(record, "fn") catch { "" }
         let values = svec_new()
-        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ivec_get(signature, 6))))
+        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, mut cache, ivec_get(signature, 6))))
         let params = ivec_get(signature, 0)
         let mut scoped = 0
         for param in 0..ivec_len(params) {
@@ -975,13 +975,13 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
             if (scoped_mut_cb_mask(st, ty) | syntax) != 0 {
                 scoped = if param >= 63 || scoped < 0 { -1 } else { scoped | (1 << param) }
             }
-            let mut value = bmeta_value_facts(st, cache, ty)
+            let mut value = bmeta_value_facts(st, mut cache, ty)
             if aggregate_kind(st, ty) == AGG_ARRAY && key != "" {
                 let local = StableLocalIdentity {
                     owner_item_key: package_name(st, pos) + "/" + key, scope_ordinal: 0,
                     decl_ordinal: builtin.truncate[u32](param), debug_name: "",
                 }
-                value.interval = hir_query_parameter_interval(cache.types.table, frontend_hir_type(st, cache.types, ty), local)
+                value.interval = hir_query_parameter_interval(cache.types.table, frontend_hir_type(st, mut cache.types, ty), local)
             }
             let _arg = svec_push(values, bmeta_fact_value(value))
         }
@@ -1213,7 +1213,7 @@ fn bmeta_body_digest_record(st: CompilerState, body: BmetaSharedBody) -> String 
 
 @allow(W1210, reason: "Digest scratch scales with one shared body and is released after hashing")
 fn bmeta_shared_body_digest(st: CompilerState, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
-    let scratch = ArenaMgr.create(9223372036854775807)
+    let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
     defer scratch.destroy()
     return with (mem: scratch) {
         scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))

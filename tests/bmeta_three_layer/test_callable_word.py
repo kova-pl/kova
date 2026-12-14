@@ -14,7 +14,7 @@ class CallableWord(unittest.TestCase):
         program = """import std.mem
 fn identity(cb: CALLBACK) -> CALLBACK { return cb }
 fn probe(cb: CALLBACK) -> CALLBACK {
-    let arena = ArenaMgr.create(4096)
+    let arena = ArenaMgr.create(ByteSize.b(4096))
     defer arena.destroy()
     with (mem: arena) { return identity(cb) }
 }

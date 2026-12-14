@@ -439,6 +439,7 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_blocking_foreign_call_requires_a_suspending_caller(self):
         path = self.source("""
+            import std.bytes.bytesize.{ByteSize}
             import std.fs.{OsFs}
 
             extern "C" fn sleep(seconds: u32) -> u32
@@ -458,7 +459,7 @@ fn assertion_test() { builtin.assert(true) }
             }
             @io
             pub fn reads_file(fs: OsFs) -> i64 {
-                let text = fs.read_to_string("input", 1024) catch { "" }
+                let text = fs.read_to_string("input", ByteSize.b(1024)) catch { "" }
                 let result = select { tick_ns(1) => 1, canceled => 2 }
                 return text.len() + result
             }
@@ -492,7 +493,7 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_loop_allocation_checks_pir_escape_and_managed_scope(self):
         path = self.source("""
-            import std.mem.{ArenaMgr}
+            import std.mem.{ByteSize, ArenaMgr}
             struct Node { id: i64 }
 
             pub fn unmanaged() -> i64 {
@@ -529,7 +530,7 @@ fn assertion_test() { builtin.assert(true) }
             }
             @io
             pub fn managed() -> i64 {
-                let arena = ArenaMgr.create(4096)
+                let arena = ArenaMgr.create(ByteSize.b(4096))
                 defer arena.destroy()
                 let mut total = 0
                 with (mem: arena) {

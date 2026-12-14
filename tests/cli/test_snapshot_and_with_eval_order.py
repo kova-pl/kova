@@ -51,7 +51,7 @@ fn main() {
 
     def test_nested_mem_none_and_allocation_sites(self):
         source = self.source('''package snapshot_order
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 extern "C" fn keel_str_concat(a: String, b: String) -> String
 fn allocations(arena: ArenaMgr) {
     with (mem: arena) {
@@ -96,12 +96,12 @@ fn main() {}
 
     def test_with_operands_checked_and_emitted_before_memory_binding(self):
         source = self.source('''package snapshot_order
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.collections.{Vec}
 import std.err.{AnyError}
 fn join(a: String, b: String) -> String { return a + b }
 fn main() {
-    let arena = ArenaMgr.create(4096)
+    let arena = ArenaMgr.create(ByteSize.b(4096))
     defer arena.destroy()
     let before = arena.used()
     with (mem: arena, budget: {
@@ -133,11 +133,11 @@ fn main() {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         source = self.source('''package snapshot_order
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.collections.{Vec}
 import std.err.{AnyError}
 fn main() {
-    let arena = ArenaMgr.create(4096)
+    let arena = ArenaMgr.create(ByteSize.b(4096))
     with (mem: arena, budget: 42) { let errors = Vec[AnyError].new() }
 }
 ''')
@@ -147,12 +147,12 @@ fn main() {
 
     def test_nested_blocks_and_explicit_manager_switches_at_runtime(self):
         source = self.source('''package snapshot_order
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 fn join(a: String, b: String) -> String { return a + b }
 fn main() {
-    let outer = ArenaMgr.create(65536)
+    let outer = ArenaMgr.create(ByteSize.b(65536))
     defer outer.destroy()
-    let inner = ArenaMgr.create(65536)
+    let inner = ArenaMgr.create(ByteSize.b(65536))
     defer inner.destroy()
     with (mem: outer) {
         let before = outer.used()

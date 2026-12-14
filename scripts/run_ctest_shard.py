@@ -35,7 +35,7 @@ def main():
     if not 1 <= args.shard <= args.count or args.jobs < 1:
         parser.error("shard must be between 1 and count, and jobs must be positive")
 
-    ctest = ["ctest", "--preset", args.preset]
+    ctest = ["ctest", "--preset", args.preset, "-LE", "release_bootstrap"]
     inventory = json.loads(subprocess.check_output([*ctest, "--show-only=json-v1"], text=True))
     names = assign_shards(inventory["tests"], args.count, args.jobs)[args.shard - 1]
     if not names:

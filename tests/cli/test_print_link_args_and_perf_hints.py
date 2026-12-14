@@ -52,7 +52,7 @@ class LinkArgsTest(CliTest):
             package = ["bash", ROOT / "scripts/package_release.sh"]
         log = work / "package.log"
         with log.open("w", encoding="utf-8") as stream:
-            proc = subprocess.run([*package, BUILD, "0.4.7"], cwd=work, env=package_env,
+            proc = subprocess.run([*package, BUILD, "0.5.0"], cwd=work, env=package_env,
                                   stdout=stream, stderr=subprocess.STDOUT, timeout=300)
         if proc.returncode:
             tail = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])

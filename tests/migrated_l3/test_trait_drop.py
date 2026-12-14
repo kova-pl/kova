@@ -377,7 +377,7 @@ fn main() {
     def test_manager_lifetime(self):
         self.use_bundled_sources()
         self.output("""
-import std.mem.{ArenaMgr, QuotaArenaMgr, MemPolicy, PolicyMgr}
+import std.mem.{ByteSize, ArenaMgr, QuotaArenaMgr, MemPolicy, PolicyMgr}
 struct Item { n: i64 }
 struct Allow { limit: i64 }
 impl MemPolicy for Allow {
@@ -385,9 +385,9 @@ impl MemPolicy for Allow {
     pub fn record(self, size: i64, align: i64, success: bool) {}
 }
 fn main() {
-    let arena = ArenaMgr.new(4096)
+    let arena = ArenaMgr.new(ByteSize.b(4096))
     defer arena.destroy()
-    let quota = QuotaArenaMgr.new(4096)
+    let quota = QuotaArenaMgr.new(ByteSize.b(4096))
     defer { unsafe { quota.destroy() } }
     let mgr = PolicyMgr.new(quota, Allow { limit: 4096 })
     for i in 0..2 {
