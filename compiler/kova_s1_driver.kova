@@ -167,7 +167,7 @@ fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan)
         }
     }
     if plan.command == "check" {
-        if (plan.json_diagnostics && !driver_has_option(plan, "--emit-sema-json")) ||
+        if plan.json_diagnostics ||
             driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") ||
             driver_has_option(plan, "--watch-cycles") || driver_has_option(plan, "--all-targets") || plan.inputs.len() > 1 {
             return stage1_check_report(frontend, plan)
@@ -327,6 +327,8 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
                 ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14))
             if format == 0 { print_timings(timings, true) }
             if result == 0 { result = timing_status }
+        } else if opts.check_json_buffer != 0 {
+            unsafe { keel_eprintln(stage1_timings_json(timings)) }
         } else { print_timings(timings, opts.json_diagnostics) }
     }
     if result == 0 && opts.depfile_path != "" {
@@ -485,10 +487,14 @@ fn stage1_check_project_sources(project: i64) -> Result[DriverSources, String] {
 fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
     let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
+    let inspect = opts.emit_sema_json || opts.emit_bmeta || opts.emit_llvm || opts.dump_ast ||
+        opts.dump_ir || opts.graph != "" || opts.wasm_chunks == "layered"
+    if opts.json_diagnostics && inspect {
+        return stage1_check_error(opts, "inspection output cannot be combined with JSON diagnostics", DRIVER_USAGE)
+    }
     if opts.target != "" && !wasm_target(opts.target) && !stage1_native_ir_check("check", opts) &&
        (unsafe { keel_llvm_bridge_is_host_target(opts.target) }) == 0 {
-        cli_error("unsupported target '" + opts.target + "'. Use the host or a supported WebAssembly target")
-        return DRIVER_USAGE
+        return stage1_check_error(opts, "unsupported target '" + opts.target + "'. Use the host or a supported WebAssembly target", DRIVER_USAGE)
     }
     let all_targets = driver_has_option(plan, "--all-targets")
     let project_input = plan.inputs.is_empty() || (plan.inputs.len() == 1 &&
@@ -502,18 +508,14 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
     defer host_close_project(project)
     let sources = (if project != 0 { stage1_check_project_sources(project) }
         else { driver_check_sources(plan.inputs, all_targets) }) catch error {
-        let _written = stage1_stderr("error: " + error + "\n")
-        return DRIVER_USAGE
+        return stage1_check_error(opts, error, DRIVER_USAGE)
     }
     defer driver_sources_destroy(sources)
     if opts.analysis_path != "" && sources.files.len() != 1 {
-        cli_error("--emit-analysis requires one checked input")
-        return DRIVER_USAGE
+        return stage1_check_error(opts, "--emit-analysis requires one checked input", DRIVER_USAGE)
     }
     let artifacts = opts.analysis_path != "" || opts.kir_path != "" || opts.header_path != "" || opts.emit_obj
-    if (opts.syntax_only && !opts.json_diagnostics) || opts.emit_sema_json || opts.emit_bmeta || opts.emit_llvm || opts.dump_ast ||
-        opts.dump_ir || opts.graph != "" || (artifacts && !opts.json_diagnostics) || opts.timings ||
-        opts.wasm_chunks == "layered" {
+    if !opts.json_diagnostics && (opts.syntax_only || inspect || artifacts || opts.timings) {
         let mut result = 0
         for path in sources.files {
             let mut target = opts
@@ -565,12 +567,22 @@ fn stage1_check_entry(path: String, opts: CliOptions, project: i64) -> Result[St
     let mut snapshot = Bytes.try_with_capacity(0) catch { return Err("cannot retain check snapshot") }
     defer snapshot.destroy()
     with (mem: arena) {
-        let check = || { return stage1_check_source_snapshot(path, opts, project) }
+        let timings = if opts.timings { timings_new() } else { 0 }
+        let check = || { return stage1_check_source_snapshot(path, opts, project, timings) }
         let report = if standard_input_path(path) || opts.verify_llvm || opts.syntax_only {
             check().0
         } else {
             let options = frontend_cache_options_key(if opts.json_diagnostics { "check-report" } else { "check-human" }, opts, project, path)
-            host_frontend_check(opts.frontend, project, path, options, true, check).report
+            let result = host_frontend_check(opts.frontend, project, path, options, true, check)
+            if timings != 0 && result.hit { ivec_set(timings, 16, 1) }
+            result.report
+        }
+        if timings != 0 {
+            capture_frontend_timings(opts.frontend, timings)
+            ivec_set(timings, 15, 1)
+            let now = unsafe { keel_monotonic_now_ns() }
+            ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+            unsafe { keel_eprintln(stage1_timings_json(timings)) }
         }
         snapshot.append_str(report) catch { return Err("cannot retain check snapshot") }
     }
@@ -579,14 +591,14 @@ fn stage1_check_entry(path: String, opts: CliOptions, project: i64) -> Result[St
 }
 
 @allow(W1210, reason: "Frontend storage retires once the verification plan has been copied")
-fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
+fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64, timings: i64) -> (String, bool) {
     let trace = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
     let frontend = ArenaMgr.create(9223372036854775807)
     let plans = Vec[CheckVerification].with_capacity(1)
     let mut options = opts
     options.check_verification = Some(plans)
     let snapshot = with (mem: frontend) {
-        let rows = stage1_check_source_frontend(path, options, project, trace)
+        let rows = stage1_check_source_frontend(path, options, project, trace, timings)
         // Evacuate both graphs recursively, including diagnostic traces, lint
         // hints and fix strings. No source records or AST handles escape.
         if let Some(plan) = plans.pop() { plans.push(frontend.evacuate(plan)) }
@@ -608,7 +620,7 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     return (report, snapshot.errors + error_count(verifier) == 0)
 }
 
-fn stage1_check_source_frontend(path: String, opts: CliOptions, project: i64, trace: bool) -> CheckDiagnosticSnapshot {
+fn stage1_check_source_frontend(path: String, opts: CliOptions, project: i64, trace: bool, timings: i64) -> CheckDiagnosticSnapshot {
     let mut st = st_new(false)
     st.trace_memory = trace
     st.reject_todo = opts.reject_todo
@@ -622,9 +634,10 @@ fn stage1_check_source_frontend(path: String, opts: CliOptions, project: i64, tr
     if !opts.syntax_only { st = hir_lint_enable(st) }
     let starts = ivec_new()
     if load_program(st, path, starts, project) && error_count(st) == 0 {
+        if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
         else {
-            let _checked = stage1_compile_check(st, starts, path, opts, 0, true)
+            let _checked = stage1_compile_check(st, starts, path, opts, timings, true)
         }
     }
     let verify = if let Some(plans) = opts.check_verification { !plans.is_empty() } else { false }

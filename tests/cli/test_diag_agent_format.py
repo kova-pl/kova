@@ -445,7 +445,7 @@ def test_watch_and_driver_failures(kova):
     kova.source("collection/valid.kova", "fn f() -> i64 { return 0 }\n")
     inputs = ("--target=unknown-unknown-unknown", "collection")
     legacy = kova.run("check", "--format=json", *inputs, status=2)
-    assert not legacy.stdout and b"unsupported target" in legacy.stderr, legacy
+    assert "unsupported target" in json.loads(legacy.stdout)["targets"][0]["diagnostics"][0]["message"], legacy
     for options in ((), ("--diagnostic-page=1",)):
         records, summary = ndjson(kova.run("check", "--format=agent", *options, *inputs, status=2))
         assert summary["ok"] is False and summary["total_errors"] == 1, summary

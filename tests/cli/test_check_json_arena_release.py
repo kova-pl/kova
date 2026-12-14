@@ -88,6 +88,26 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
                 self.assertEqual(target["status"], "pass")
         self.assertTrue((self.directory / "analysis.json").is_file())
 
+    def test_timed_check_keeps_one_report_on_stdout(self):
+        for source in (WARNING_SOURCE, "fn main() -> i64 { return missing }\n"):
+            plain = self.check("main.kova", source, "--format=json")
+            for flags in ((), ("--emit-kir=out.kir",)):
+                with self.subTest(source=source, flags=flags):
+                    timed = self.check("main.kova", source, "--format=json", "--timings", *flags)
+                    self.assertEqual(timed.returncode, plain.returncode, timed.stderr)
+                    self.assertEqual(json.loads(timed.stdout)["targets"][0]["status"],
+                                     json.loads(plain.stdout)["targets"][0]["status"])
+                    self.assertIn("total_us", json.loads(timed.stderr))
+
+    def test_json_rejects_inspection_output(self):
+        for flag in ("--dump-ir", "--dump-ast", "--emit-llvm", "--emit-sema-json", "--emit-bmeta"):
+            with self.subTest(flag=flag):
+                run = self.check("main.kova", WARNING_SOURCE, "--format=json", flag)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                target, = json.loads(run.stdout)["targets"]
+                self.assertEqual(target["status"], "fail")
+                self.assertEqual(target["diagnostics"][0]["severity"], "error")
+
     def test_warning_json_bytes(self):
         run = self.check("b.kova", WARNING_SOURCE, "--format=json")
         self.assert_envelope(run, "b.kova", 0, [{
