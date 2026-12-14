@@ -19,7 +19,8 @@ const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in s
 // expression IDs nor the CFG's loan slots have a wire representation.
 struct BmetaFactItem {
     identity: StableItemIdentity,
-    values: Vec[HirValueFacts],
+    first_value: i64,
+    value_count: i64,
     function: HirFunctionFacts,
 }
 
@@ -27,57 +28,61 @@ pub struct BmetaSemanticFacts {
     target: String,
     fingerprint: String,
     items: Vec[BmetaFactItem],
+    // Each item indexes its result and parameters in wire order.
+    values: Vec[HirValueFacts],
 }
 
 pub fn bmeta_fact_fingerprint(facts: BmetaSemanticFacts) -> String { return facts.fingerprint }
 
 pub fn bmeta_fact_layout_target(facts: BmetaSemanticFacts) -> String { return facts.target }
 
-pub fn bmeta_close_facts(facts: BmetaSemanticFacts) {
-    for item in facts.items { item.values.drop() }
-    facts.items.drop()
+pub fn bmeta_close_facts(move facts: BmetaSemanticFacts) {
+    let BmetaSemanticFacts { items: move items, values: move values, .. } = move facts
+    values.drop()
+    items.drop()
 }
 
 fn bmeta_fact_target_matches(facts: BmetaSemanticFacts, expected_target: String) -> bool {
     if expected_target != "" && facts.target == expected_target { return true }
-    for item in facts.items {
-        for value in item.values {
-            let layout = value.layout
-            if layout.size != None || layout.alignment != None || layout.in_bounds ||
-                layout.aligned || layout.bit_valid { return false }
-        }
+    for i in 0..facts.values.len() {
+        let layout = facts.values.index_get(i).layout
+        if layout.size != None || layout.alignment != None || layout.in_bounds ||
+            layout.aligned || layout.bit_valid { return false }
     }
     return true
 }
 
-fn bmeta_find_fact_item(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[BmetaFactItem] {
-    for item in facts.items {
-        let key = item.identity
-        if key.package_path == identity.package_path && key.item_kind == identity.item_kind &&
-            key.canonical_name == identity.canonical_name && key.signature_digest_hex == identity.signature_digest_hex &&
-            key.ir_schema_version == identity.ir_schema_version {
-            return Some(item)
+impl BmetaSemanticFacts {
+    fn find_item(self, identity: StableItemIdentity) -> Option[BmetaFactItem] {
+        for i in 0..self.items.len() {
+            let item = self.items.index_get(i)
+            let key = item.identity
+            if key.package_path == identity.package_path && key.item_kind == identity.item_kind &&
+                key.canonical_name == identity.canonical_name && key.signature_digest_hex == identity.signature_digest_hex &&
+                key.ir_schema_version == identity.ir_schema_version {
+                return Some(item)
+            }
         }
+        return None
     }
-    return None
 }
 
 pub fn bmeta_query_value_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity, parameter: Option[i64],
                                expected_target: String) -> Option[HirValueFacts] {
-    let item = bmeta_find_fact_item(facts, identity) ?? { return None }
+    let item = facts.find_item(identity) ?? { return None }
     let mut index = 0
     if let Some(ordinal) = parameter {
-        if ordinal < 0 || ordinal >= item.values.len() - 1 { return None }
+        if ordinal < 0 || ordinal >= item.value_count - 1 { return None }
         index = ordinal + 1
     }
-    let mut value = item.values.index_get(index)
+    let mut value = facts.values.index_get(item.first_value + index)
     if expected_target == "" || facts.target != expected_target { value.layout = LayoutWitnessFact {} }
     return Some(value)
 }
 
 pub fn bmeta_query_function_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[HirFunctionFacts] {
     if identity.item_kind != "fn" { return None }
-    let item = bmeta_find_fact_item(facts, identity) ?? { return None }
+    let item = facts.find_item(identity) ?? { return None }
     return Some(item.function)
 }
 
@@ -285,7 +290,7 @@ fn bmeta_read_function_facts(cursor: JsonCursor) -> Result[HirFunctionFacts, Jso
     })
 }
 
-fn bmeta_read_fact_item(cursor: JsonCursor, owner: String) -> Result[BmetaFactItem, JsonDecodeErr] {
+fn bmeta_read_fact_item(cursor: JsonCursor, owner: String, mut values: Vec[HirValueFacts]) -> Result[BmetaFactItem, JsonDecodeErr] {
     try cursor.expect_array_start()
     let kind = try bmeta_fact_text(cursor)
     let name = try bmeta_fact_text(cursor)
@@ -298,23 +303,21 @@ fn bmeta_read_fact_item(cursor: JsonCursor, owner: String) -> Result[BmetaFactIt
     }
     try bmeta_fact_next(cursor)
     try cursor.expect_array_start()
-    let values = Vec[HirValueFacts].new()
-    let mut complete = false
-    defer { if !complete { values.drop() } }
+    let first = values.len()
     while try cursor.next_array_elem() {
         // The first value is the result or nominal type. Parameters follow
         // in signature order so a frame slot can never be supplied here.
-        values.push(try bmeta_read_value_facts(cursor, identity, values.len() - 1))
+        values.push(try bmeta_read_value_facts(cursor, identity, values.len() - first - 1))
     }
-    if values.is_empty() || (kind == "type" && values.len() != 1) { return Err(JsonDecodeErr.InvalidSyntax) }
+    let count = values.len() - first
+    if count == 0 || (kind == "type" && count != 1) { return Err(JsonDecodeErr.InvalidSyntax) }
     try bmeta_fact_next(cursor)
     let function = try bmeta_read_function_facts(cursor)
     try bmeta_fact_end(cursor)
-    complete = true
-    return Ok(BmetaFactItem { identity: identity, values: values, function: function })
+    return Ok(BmetaFactItem { identity: identity, first_value: first, value_count: count, function: function })
 }
 
-fn bmeta_read_facts(input: String, owner: String, exports: HashMap[String, i64]) -> Result[BmetaSemanticFacts, JsonDecodeErr] {
+fn bmeta_read_facts(input: String, owner: String, mut exports: HashMap[String, i64]) -> Result[BmetaSemanticFacts, JsonDecodeErr] {
     let cursor = JsonCursor.create(input)
     try cursor.expect_array_start()
     if (try bmeta_fact_int(cursor, FACT_WIRE_VERSION)) != FACT_WIRE_VERSION || !bmeta_fact_name(owner) {
@@ -327,28 +330,34 @@ fn bmeta_read_facts(input: String, owner: String, exports: HashMap[String, i64])
     let rows = try cursor.read_raw_value()
     try bmeta_fact_end(cursor)
     try cursor.expect_eof()
+    if bmeta_fact_digest(owner, target, rows) != fingerprint { return Err(JsonDecodeErr.InvalidSyntax) }
+    let mut facts = BmetaSemanticFacts {
+        target: target, fingerprint: fingerprint, items: Vec[BmetaFactItem].new(), values: Vec[HirValueFacts].new(),
+    }
+    bmeta_read_rows(rows, owner, mut exports, mut facts) catch error {
+        bmeta_close_facts(move facts)
+        return Err(error)
+    }
+    return Ok(move facts)
+}
+
+fn bmeta_read_rows(rows: String, owner: String, mut exports: HashMap[String, i64],
+                   mut facts: BmetaSemanticFacts) -> Result[void, JsonDecodeErr] {
     let list = JsonCursor.create(rows)
     try list.expect_array_start()
-    let items = Vec[BmetaFactItem].new()
-    let facts = BmetaSemanticFacts { target: target, fingerprint: fingerprint, items: items }
-    let mut complete = false
-    defer { if !complete { bmeta_close_facts(facts) } }
     let mut previous = ""
     while try list.next_array_elem() {
-        let item = try bmeta_read_fact_item(list, owner)
-        items.push(item)
+        let item = try bmeta_read_fact_item(list, owner, mut facts.values)
         let identity = item.identity
         let key = identity.item_kind + "\n" + identity.canonical_name + "\n" + identity.signature_digest_hex
-        if exports.get(key) != Some(item.values.len()) ||
+        if !exports.contains(key) || exports.index_get(key) != item.value_count ||
             (previous != "" && !bmeta_fact_before(previous, key)) {
             return Err(JsonDecodeErr.InvalidSyntax)
         }
         previous = key
+        facts.items.push(item)
     }
-    try list.expect_eof()
-    if bmeta_fact_digest(owner, target, rows) != fingerprint { return Err(JsonDecodeErr.InvalidSyntax) }
-    complete = true
-    return Ok(facts)
+    return list.expect_eof()
 }
 
 // A method's receiver and trait arguments are part of the signature digest.
@@ -381,15 +390,19 @@ fn bmeta_fact_decl_key(record: String, kind: String) -> Result[String, String] {
     defer cursor.close()
     try cursor.expect_object_start()
     let dependent_effects = build_json_raw(canonical, "effects_of") != ""
-    let fields = Vec[String].new()
-    defer fields.drop()
+    let fields = build_buf_new()
+    build_buf_push_str(fields, "[")
+    let mut first = true
     while let Some(field) = (try cursor.next_object_field()) {
         let value = try cursor.read_raw_value()
         // The optional compile-time implementation is not part of the declaration.
         if field == "comptime_body" || (field == "param_names" && !dependent_effects) { continue }
-        fields.push(build_quote(field) + ":" + value)
+        if !first { build_buf_push_str(fields, ",") }
+        first = false
+        build_buf_push_str(fields, build_quote(field) + ":" + value)
     }
-    return Ok(kind + "\n" + name + "\n" + blake3_hex(build_json_list(fields)))
+    build_buf_push_str(fields, "]")
+    return Ok(kind + "\n" + name + "\n" + blake3_hex(build_buf_as_str(fields)))
 }
 
 fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> Result[Option[BmetaSemanticFacts], String] {
@@ -402,26 +415,27 @@ fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> 
         return Ok(None)
     }
     if build_json_text(summary, "package") != owner { return Err(FACT_WIRE_ID_ERROR) }
-    let exports = HashMap[String, i64].new()
+    let mut exports = HashMap[String, i64].new()
     defer exports.drop()
     for field in ["fns", "methods", "structs", "enums"] {
         let records = try build_json_array(build_json_raw(summary, field))
         defer records.drop()
         let kind = if field == "fns" || field == "methods" { "fn" } else { "type" }
-        for record in records {
+        for i in 0..records.len() {
+            let record = records.index_get(i)
             let key = try bmeta_fact_decl_key(record, kind)
             if key == "" { continue }
             let params = try build_json_array(build_json_raw(record, "params"))
             defer params.drop()
-            if exports.get(key) != None { return Err(FACT_WIRE_ID_ERROR) }
+            if exports.contains(key) { return Err(FACT_WIRE_ID_ERROR) }
             exports.insert(key, 1 + (if kind == "fn" { params.len() } else { 0 }))
         }
     }
-    let facts = bmeta_read_facts(input, owner, exports) catch { return Err(FACT_WIRE_ID_ERROR) }
-    return Ok(Some(facts))
+    let facts = bmeta_read_facts(input, owner, mut exports) catch { return Err(FACT_WIRE_ID_ERROR) }
+    return Ok(Some(move facts))
 }
 
 fn bmeta_validate_fact_section(summary: String, owner: String, required: bool) -> Result[void, String] {
-    if let Some(facts) = try bmeta_decode_fact_section(summary, owner, required) { bmeta_close_facts(facts) }
+    if let Some(move facts) = try bmeta_decode_fact_section(summary, owner, required) { bmeta_close_facts(move facts) }
     return Ok(void)
 }
