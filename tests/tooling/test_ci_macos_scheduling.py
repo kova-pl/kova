@@ -309,7 +309,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             test_step["run"],
         )
         self.assertIn(
-            'ctest --preset "$preset" --parallel 3 -E "$cgu" || rest_rc=$?',
+            'ctest --preset "$preset" --parallel 3 -LE release_bootstrap -E "$cgu" || rest_rc=$?',
             test_step["run"],
         )
 
@@ -318,7 +318,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         cgu = "^kova_cgu_codegen_tests$"
         self.assertEqual(calls, [
             ["--preset", "macos-arm64-release", "-R", cgu],
-            ["--preset", "macos-arm64-release", "--parallel", "3", "-E", cgu],
+            ["--preset", "macos-arm64-release", "--parallel", "3", "-LE", "release_bootstrap", "-E", cgu],
         ])
 
         non_cgu = ["alpha", "beta", "gamma", "delta", "epsilon"]
@@ -347,7 +347,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             ["--preset", "macos-arm64-release", "-R", "^kova_cgu_codegen_tests$"],
             [
                 "--preset", "macos-arm64-release",
-                "--parallel", "3", "-E", "^kova_cgu_codegen_tests$",
+                "--parallel", "3", "-LE", "release_bootstrap", "-E", "^kova_cgu_codegen_tests$",
             ],
         ])
 
@@ -426,7 +426,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             'if [[ "$SHARD" == 1 ]]; then\n'
             '  ctest --preset "$preset" -R "$cgu"\n'
             'else\n'
-            '  ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"\n'
+            '  ctest --preset "$preset" -LE release_bootstrap -E "$cgu" -I "$((SHARD - 1)),,2"\n'
             'fi',
             step["run"],
         )
@@ -543,6 +543,9 @@ class NightlyWorkflowSchedulingTests(unittest.TestCase):
                 self.assertEqual(len(ctest_steps), 1)
                 self.assertIn("ctest --test-dir", ctest_steps[0]["run"])
                 self.assertIn(parallel, ctest_steps[0]["run"])
+                self.assertIn("-LE release_bootstrap", ctest_steps[0]["run"])
+                gate = next(step for step in steps if step.get("name") == "Full stage 2/3 bootstrap reproducibility")
+                self.assertIn("-L release_bootstrap --no-tests=error", gate["run"])
                 self.assertIn("--output-on-failure", ctest_steps[0]["run"])
 
         conformance = [

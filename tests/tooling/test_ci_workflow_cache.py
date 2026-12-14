@@ -775,6 +775,7 @@ class WorkflowCacheTests(unittest.TestCase):
             ctest = Path(shutil.which("ctest")).as_posix()
             (build / "CTestTestfile.cmake").write_text(
                 "".join(f'add_test({name} "{ctest}" --version)\n' for name in names)
+                + f'add_test(heavy "{ctest}" --version)\nset_tests_properties(heavy PROPERTIES LABELS release_bootstrap)\n'
                 + "".join(f"set_tests_properties({name} PROPERTIES COST 240 PROCESSORS 4)\n"
                           for name in golden),
                 encoding="utf-8",
