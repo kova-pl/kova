@@ -36,6 +36,28 @@ class ProgressiveLintTests(CliTest):
     def git(self, *args):
         return self.run_command(["git", *args], cwd=self.work)
 
+    def test_unbounded_arena_budget(self):
+        for constructor, annotation, expected in (
+            ("default()", "", ["W0117"]),
+            ("new(ByteSize.b(4096))", "", []),
+            ("default()", '@allow(W0117, reason: "short-lived scratch process")', []),
+        ):
+            with self.subTest(constructor=constructor, annotation=annotation):
+                imports = "ArenaMgr, ByteSize" if "ByteSize" in constructor else "ArenaMgr"
+                path = self.source("arena.kova", f"""
+                    import std.mem.{{{imports}}}
+                    {annotation}
+                    fn main() {{
+                        let arena = ArenaMgr.{constructor}
+                        defer arena.destroy()
+                    }}
+                """)
+                report = self.lint(path, "--no-baseline")
+                self.assertEqual(report["errors"], [])
+                self.assertEqual([w["code"] for w in report["warnings"]], expected, report)
+                if expected:
+                    self.assertIn("ArenaMgr.new(ByteSize.b(", report["warnings"][0]["message"])
+
     def test_formatter_sorts_imports_and_diff_is_read_only(self):
         path = self.source("fmt.kova", """
             import zoo
