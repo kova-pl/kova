@@ -537,13 +537,20 @@ fn main() -> i64 {
 }
 `
 
-async function verifyFixture(work, compiler, name, imports) {
+async function verifyFixture(work, compiler, name, imports, wasmObserverStub = false) {
   const source = join(work, `${name}.kova`)
   const executable = join(work, name + suffix)
   run(compiler, ["build", source, "-o", executable], work)
   run(executable, [], work)
+  const linkFlags = []
+  if (wasmObserverStub) {
+    const clock = join(work, "observer_clock.o")
+    run(compiler, ["build", join(root, "tests/wasm/fixtures/observer_clock.kova"),
+      `--target=${wasmTarget}`, "--freestanding-archive=standalone", "--emit-obj", "-o", clock], work)
+    linkFlags.push(`--link-lib=${clock}`)
+  }
   const wasmPath = join(work, `${name}.wasm`)
-  run(compiler, ["build", source, `--target=${wasiTarget}`, "--wasm-chunks=single", "-o", wasmPath], work)
+  run(compiler, ["build", source, `--target=${wasiTarget}`, "--wasm-chunks=single", ...linkFlags, "-o", wasmPath], work)
   const {wasm, state} = await instantiateWasi(await loadModule(wasmPath, imports))
   assert.equal(wasm.keel_fn_main(), 0n, `${name} fixture`)
   return state
@@ -639,10 +646,12 @@ test("Tier 2 WebAssembly stdlib", async t => {
           .replace("(0.0).sin()", "unsafe { sin(0.0) }")
           .replace("(2.0).pow(10.0)", "unsafe { pow(2.0, 10.0) }"))
       await writeFile(join(fixtures, "services.kova"), isStage1 ? servicesFixture
+        .replace("let random = Csprng.bytes(10)", "let mut random = Csprng.bytes(10)")
+        .replace("Csprng.fill(random)", "Csprng.fill(mut random)")
         : servicesFixture.replace(
           "let Some(future) = instant.checked_add_ns(3000000000) else { return 1 }",
           "let future = instant.checked_add_ns(3000000000) orelse { return 1 }"))
-      await verifyFixture(fixtures, compiler, "pure", [])
+      await verifyFixture(fixtures, compiler, "pure", [], isStage1)
       const state = await verifyFixture(fixtures, compiler, "services", [monotonicImport, wallImport, randomImport])
       assert.deepEqual(state.lengths, [10, 10, 8])
     })
