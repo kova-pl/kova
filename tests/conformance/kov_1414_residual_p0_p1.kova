@@ -6,25 +6,24 @@ import std.collections.inline_vec.array_vec.{ArrayVec}
 import std.collections.btree.{BTreeKey, BTreeSet}
 
 @no_alloc
-@no_suspend
-fn inline_capacity(empty: ArrayVec[i64, 0], values: ArrayVec[i64, 17]) -> i64 {
+fn inline_capacity(mut empty: ArrayVec[i64, 0], mut values: ArrayVec[i64, 17]) -> i64 {
     return values.capacity() - empty.capacity()
 }
 
 @test("ArrayVec capacity is available to allocation-free callers")
 fn arrayvec_capacity_no_alloc() {
-    let empty = ArrayVec[i64, 0].new()
-    let values = ArrayVec[i64, 17].new()
-    assert_eq(inline_capacity(empty, values), 17)
+    let mut empty = ArrayVec[i64, 0].new()
+    let mut values = ArrayVec[i64, 17].new()
+    assert_eq(inline_capacity(mut empty, mut values), 17)
 }
 
 struct ResidualSlotTag {}
 
 @test("same-tag SlotMaps reject foreign handles without removing either value")
 fn tagged_slotmap_instance_provenance() {
-    let first = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
+    let mut first = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
     defer first.drop()
-    let second = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
+    let mut second = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
     defer second.drop()
 
     let a = first.insert(17)
@@ -44,10 +43,10 @@ fn tagged_slotmap_instance_provenance() {
 
 @test("destroyed SlotMap handles cannot remove from a later incarnation")
 fn tagged_slotmap_destroyed_instance() {
-    let first = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
+    let mut first = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
     let stale = first.insert(11)
     first.drop()
-    let second = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
+    let mut second = TaggedSlotMap[ResidualSlotTag, i64].with_capacity(1)
     defer second.drop()
     let current = second.insert(29)
     assert(stale.idx == current.idx && stale.generation == current.generation)
@@ -72,7 +71,7 @@ impl BTreeKey for CountedSetKey {
     }
 }
 
-fn check_sorted_set_keys(set: BTreeSet[CountedSetKey], count: i64, operation: i64) {
+fn check_sorted_set_keys(mut set: BTreeSet[CountedSetKey], count: i64, operation: i64) {
     assert(set.validate())
     let keys = set.keys()
     defer keys.drop()
@@ -90,35 +89,44 @@ fn check_sorted_set_keys(set: BTreeSet[CountedSetKey], count: i64, operation: i6
     assert_eq(keys.len(), offset)
 }
 
+fn merge_operand(count: i64, comparisons: i64) -> BTreeSet[CountedSetKey] {
+    let mut set = BTreeSet[CountedSetKey].new()
+    for i in 0..count {
+        assert(set.insert(CountedSetKey { value: 4 * (i / 2) + 1 + i % 2, comparisons: comparisons }))
+    }
+    return move set
+}
+
 fn check_set_merge_comparisons(count: i64) {
     let comparisons = __alloc_state(sizeof[i64]())
     defer { __free_state(comparisons) }
     unsafe { ptr_store[i64](comparisons, 0, 0) }
     let mut a = BTreeSet[CountedSetKey].new()
-    let mut b = BTreeSet[CountedSetKey].new()
-    defer { a.drop(); b.drop() }
+    defer a.drop()
     for i in 0..count {
         assert(a.insert(CountedSetKey { value: 2 * i, comparisons: comparisons }))
-        assert(b.insert(CountedSetKey { value: 4 * (i / 2) + 1 + i % 2, comparisons: comparisons }))
     }
 
+    let rhs = merge_operand(count, comparisons)
     unsafe { ptr_store[i64](comparisons, 0, 0) }
-    let mut union = a.union(b)
+    let mut union = a.union(move rhs)
     defer union.drop()
-    assert(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count)
-    check_sorted_set_keys(union, count, 0)
+    assert_msg(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count, "BTreeSet merge exceeded linear comparison budget")
+    check_sorted_set_keys(mut union, count, 0)
 
+    let rhs = merge_operand(count, comparisons)
     unsafe { ptr_store[i64](comparisons, 0, 0) }
-    let mut overlap = a.intersection(b)
+    let mut overlap = a.intersection(move rhs)
     defer overlap.drop()
-    assert(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count)
-    check_sorted_set_keys(overlap, count, 1)
+    assert_msg(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count, "BTreeSet merge exceeded linear comparison budget")
+    check_sorted_set_keys(mut overlap, count, 1)
 
+    let rhs = merge_operand(count, comparisons)
     unsafe { ptr_store[i64](comparisons, 0, 0) }
-    let mut nonoverlap = a.difference(b)
+    let mut nonoverlap = a.difference(move rhs)
     defer nonoverlap.drop()
-    assert(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count)
-    check_sorted_set_keys(nonoverlap, count, 2)
+    assert_msg(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count, "BTreeSet merge exceeded linear comparison budget")
+    check_sorted_set_keys(mut nonoverlap, count, 2)
 
     let key = CountedSetKey { value: 1, comparisons: comparisons }
     assert(union.remove(key))
