@@ -230,7 +230,27 @@ fn main() {
         self.assertTrue(any(d["code"] == "E0905" for d in diagnostics), diagnostics)
 
     def test_pod_owned_and_evacuated_values_survive_destroy(self):
-        source = ROOT / "tests/conformance/bounded_evacuation_uaf.kova"
+        source = self.source('''
+struct Pod { count: i64, ready: bool }
+fn main() -> i64 {
+    let owned = Bytes.from_str("owned bytes") catch { return 1 }
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
+    let pod = with (mem: scratch) { Pod { count: 42, ready: true } }
+    let copied = with (mem: scratch) {
+        let values = BoundedVec[i64].with_capacity(1)
+        assert(values.try_push(42))
+        scratch.evacuate(values)
+    }
+    scratch.destroy()
+    assert_eq(pod.count, 42)
+    assert(pod.ready)
+    assert_eq(copied.iter_get(0), 42)
+    assert_eq(owned.to_str() catch { return 2 }, "owned bytes")
+    copied.destroy()
+    owned.drop()
+    return 0
+}
+''')
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
 
