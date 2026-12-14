@@ -61,7 +61,7 @@ class Kov1433Tests(unittest.TestCase):
                     time.sleep(delay)
         directory.cleanup()
 
-    def run_command(self, *args, status=0, env=None, cwd=None):
+    def run_command(self, *args, status=0, env=None, cwd=None, expected_stderr=None):
         # Keep complete output available for IR/JSON assertions and report
         # only the tail when a command fails.
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
@@ -77,6 +77,11 @@ class Kov1433Tests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, tail)
         else:
             self.assertEqual(result.returncode, status, tail)
+        if expected_stderr is not None:
+            message = None
+            if os.name == "nt":
+                message = f"returncode={result.returncode} (0x{result.returncode & 0xFFFFFFFF:08X})"
+            self.assertIn(expected_stderr, stderr, message)
         return stdout, stderr
 
     def source(self, code, name="probe.kova"):
@@ -535,6 +540,20 @@ fn store(data: *mut i64, index: i64, value: i64) {
 }
 """)
         driver = self.source(harness, "driver.c")
+        env = {**os.environ, "ASAN_OPTIONS": "halt_on_error=1", "TSAN_OPTIONS": "halt_on_error=1"}
+        if os.name == "nt" and sanitizer == "address":
+            # The Windows loader needs Clang's ASan DLL even with the static CRT.
+            resource, _ = self.run_command(clang, "-print-resource-dir")
+            runtime_dir = Path(resource.strip()) / "lib" / "windows"
+            dll = "clang_rt.asan_dynamic-x86_64.dll"
+            if not (runtime_dir / dll).is_file():
+                filename, _ = self.run_command(clang, f"--print-file-name={dll}")
+                if Path(filename.strip()).is_file():
+                    runtime_dir = Path(filename.strip()).parent
+            if (runtime_dir / dll).is_file():
+                env["PATH"] = os.pathsep.join((str(runtime_dir), env.get("PATH", "")))
+            elif not (runtime_dir / "clang_rt.asan-x86_64.lib").is_file() and not shutil.which(dll):
+                self.skipTest(f"{clang} lacks the Windows ASan runtime in {runtime_dir}")
         for opt in ("-O0", "-O2"):
             with self.subTest(sanitizer=sanitizer, opt=opt):
                 obj = self.work / "probe.o"
@@ -546,9 +565,7 @@ fn store(data: *mut i64, index: i64, value: i64) {
                 self.run_command(
                     clang, f"-fsanitize={sanitizer}", *THREAD_FLAGS, driver, obj, "-o", executable,
                 )
-                env = {**os.environ, "ASAN_OPTIONS": "halt_on_error=1", "TSAN_OPTIONS": "halt_on_error=1"}
-                _, stderr = self.run_command(executable, status=None, env=env)
-                self.assertIn(report, stderr)
+                self.run_command(executable, status=None, env=env, expected_stderr=report)
 
 
 if __name__ == "__main__":
