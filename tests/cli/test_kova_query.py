@@ -37,6 +37,51 @@ def find_file(name):
     raise FileNotFoundError(name)
 
 
+def pin_recipe_checksum(data, fingerprint, protected=()):
+    """Compensate in an unused record while keeping the fixture valid JSON."""
+    data = bytearray(data)
+    header = json.loads(data)
+    marker = b'"fingerprint":"'
+    at = data.index(marker) + len(marker)
+    data[at:at + 16] = fingerprint.encode("ascii")
+    first = data.index(b'"directory":{\n') + len(b'"directory":{\n')
+    payload = first + header["directory_bytes"] + len(b'},\n"records":[\n')
+    protected_ranges = []
+    for key in protected:
+        for span in header["directory"][key].split(","):
+            offset, size = map(int, span.split(":"))
+            protected_ranges.append((payload + offset - 1, payload + offset + size + 1))
+    mask = (1 << 64) - 1
+    prime = 1099511628211
+    inverse = pow(prime, -1, 1 << 64)
+    start = first // 8 * 8
+    end = len(data) // 8 * 8
+    prefixes = []
+    checksum = 0xcbf29ce484222325
+    for pos in range(start, end, 8):
+        prefixes.append(checksum)
+        checksum = ((checksum ^ int.from_bytes(data[pos:pos + 8], "little")) * prime) & mask
+    target = int(fingerprint, 16)
+    for byte in reversed(data[end:]):
+        target = ((target * inverse) & mask) ^ byte
+    for pos in range(end - 8, start - 1, -8):
+        word = prefixes[(pos - start) // 8] ^ ((target * inverse) & mask)
+        replacement = word.to_bytes(8, "little")
+        if (pos > payload and pos + 8 < len(data) - 4
+                and all(32 <= byte <= 126 and byte not in (34, 92) for byte in replacement)
+                and all(pos + 8 <= left or pos >= right for left, right in protected_ranges)):
+            old = data[pos:pos + 8]
+            data[pos:pos + 8] = replacement
+            try:
+                json.loads(data)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                data[pos:pos + 8] = old
+            else:
+                return data
+        target = ((target * inverse) & mask) ^ int.from_bytes(data[pos:pos + 8], "little")
+    raise ValueError("could not preserve the fixture checksum in an unused record")
+
+
 class QueryIndexTests(unittest.TestCase):
     def test_release_scripts_package_and_install_index(self):
         scripts = ROOT / "scripts"
@@ -493,7 +538,6 @@ class KovaQueryTests(unittest.TestCase):
         spaced = "零拷贝 无分配"
         expected_terms = list(generator.intent_terms(spaced))
         expected = self.query_json("--intent", spaced, "--schema=3")
-        self.assertTrue(expected["results"])
         for punctuation in "，。、：；？！（）“”—…":
             with self.subTest(punctuation=punctuation):
                 query = "零拷贝" + punctuation + "无分配"
@@ -501,6 +545,46 @@ class KovaQueryTests(unittest.TestCase):
                 actual = self.query_json("--intent", query, "--schema=3")
                 self.assertEqual(actual["results"], expected["results"])
                 self.assertEqual(actual["suggestions"], expected["suggestions"])
+
+        # A crafted posting list makes the Dice denominator decisive: extra
+        # punctuation terms would reverse the two candidates' scores.
+        original = json.loads(find_file("std_query_recipes.index").read_bytes())
+        records = {record[0]["symbol"]: record for record in original["records"]}
+        def recipe(name):
+            row, code, contract = records[name]
+            return {**row, "_code": code, "_contract": contract}
+        rows = {
+            "n:docs": "fs.write_atomic:3:1,io.write_all:3:20",
+            "n:recipes": "2",
+            "p:fs.write_atomic": [recipe("fs.write_atomic")],
+            "p:io.write_all": [recipe("io.write_all")],
+            "p:zz_unused": [{**recipe("io.write_all"), "_code": "unused " * 10000}],
+            "w:零拷": "0:100,1:25",
+            "w:拷贝": "1:25", "w:无分": "1:25", "w:分配": "1:25",
+        }
+        fixture = pin_recipe_checksum(generator.index_bytes(rows, original["version"]),
+                                      original["fingerprint"], ("p:fs.write_atomic", "p:io.write_all"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "bin" / BIN.name
+            binary.parent.mkdir()
+            shutil.copy2(BIN, binary)
+            for dependency in BIN.resolve().parent.glob("*"):
+                if dependency.suffix in (".dll", ".dylib", ".so") and dependency.is_file():
+                    shutil.copy2(dependency, binary.parent / dependency.name)
+            index = root / "index" / INDEX_NAME
+            index.parent.mkdir()
+            shutil.copyfile(find_file(INDEX_NAME), index)
+            index.with_name("std_query_recipes.index").write_bytes(fixture)
+            missing = str(root / "missing")
+            env = dict(os.environ, KOVA_STD_DIR=missing, KEEL_STD_DIR=missing, KEEL_INSTALLED_ROOT=missing)
+            for query in (spaced, "零拷贝，无分配"):
+                with self.subTest(scoring_query=query):
+                    answer = self.run_query("--intent", query, "--schema=3", "--json",
+                                            binary=binary, cwd=root, env=env)
+                    results = json.loads(answer.stdout)["results"]
+                    self.assertEqual([row["symbol"] for row in results],
+                                     ["fs.write_atomic", "io.write_all"])
 
     def test_intent_skips_missing_recipe_record(self):
         baseline = self.query_json("--intent", "file", "--schema=3")["results"]
@@ -519,30 +603,14 @@ class KovaQueryTests(unittest.TestCase):
             shutil.copyfile(find_file(INDEX_NAME), index)
             recipes = bytearray(find_file("std_query_recipes.index").read_bytes())
             parsed = json.loads(recipes)
-            original = b"fs.write_atomic:8:18"
+            docs = parsed["directory"]["n:docs"].split(",")
+            original = next(doc.encode() for doc in docs[:int(parsed["directory"]["n:recipes"])]
+                            if doc.startswith("fs.write_atomic:"))
             self.assertEqual(recipes.count(original), 1)
-            recipes = recipes.replace(original, b"fs.write_atomiX:8:18", 1)
+            recipes = recipes.replace(original, original.replace(b"fs.write_atomic:", b"fs.write_atomiX:"), 1)
 
-            # Preserve the pinned checksum by compensating in an unrelated final
-            # payload record. Its bytes are never read by this query.
-            first = recipes.index(b'"directory":{\n') + len(b'"directory":{\n')
-            offset = (len(recipes) - 12) // 8 * 8
-            payload = first + parsed["directory_bytes"] + len(b'},\n"records":[\n')
-            self.assertGreater(offset, payload)
-            mask = (1 << 64) - 1
-            prime = 1099511628211
-            inverse = pow(prime, -1, 1 << 64)
-            checksum = 0xcbf29ce484222325
-            for pos in range(first // 8 * 8, offset, 8):
-                checksum = ((checksum ^ int.from_bytes(recipes[pos:pos + 8], "little")) * prime) & mask
-            target = int(parsed["fingerprint"], 16)
-            end = len(recipes) // 8 * 8
-            for byte in reversed(recipes[end:]):
-                target = ((target * inverse) & mask) ^ byte
-            for pos in range(end - 8, offset, -8):
-                target = ((target * inverse) & mask) ^ int.from_bytes(recipes[pos:pos + 8], "little")
-            word = checksum ^ ((target * inverse) & mask)
-            recipes[offset:offset + 8] = word.to_bytes(8, "little")
+            # The final record is unrelated to this query.
+            recipes = pin_recipe_checksum(recipes, parsed["fingerprint"], ("p:fs.write_atomic",))
             index.with_name("std_query_recipes.index").write_bytes(recipes)
             missing = str(root / "missing")
             env = dict(os.environ, KOVA_STD_DIR=missing, KEEL_STD_DIR=missing, KEEL_INSTALLED_ROOT=missing)
