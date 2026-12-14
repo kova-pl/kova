@@ -380,7 +380,7 @@ fn json_read_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, path: Stri
     }
     let element = json_vec_element(st, ty)
     if element >= 0 {
-        derive_emit(out, "({ let mut __json_vec = @.create()\n", [DeriveArg.Type(ty)])
+        derive_emit(out, "({ let mut __json_vec = @.new()\n", [DeriveArg.Type(ty)])
         json_read_checked(out, "cursor.expect_array_start()", path)
         derive_emit(out, "\nwhile ", [])
         json_read_checked(out, "cursor.next_array_elem()", path)
@@ -550,6 +550,31 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: Vec[DerivePiece
     derive_emit(out, "return Err(@)\n", [DeriveArg.Text(name + ": unknown JSON variant")])
 }
 
+// Vec.push can reach the collection observer's clock during growth.
+// Propagate that effect through nested readers, leaving scalar codecs unchanged.
+fn json_reader_grows_vec(st: CompilerState, ty: i64, seen: i64) -> bool {
+    if ty < first_aggregate_type() || wire_decoder(st, ty) != "" { return false }
+    if json_vec_element(st, ty) >= 0 { return true }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION { return json_reader_grows_vec(st, type_component(st, ty, 0), seen) }
+    if !wire_is_nominal(st, ty) || wire_secret_string(st, ty) { return false }
+    let key = i64_text(ty)
+    if sym_index_find(seen, key) >= 0 { return false }
+    sym_index_insert(seen, key, 0)
+    for i in 0..svec_len(member_names(st, ty)) {
+        if kind == AGG_ENUM {
+            let payload = ivec_get(member_types(st, ty), i)
+            for j in 0..ivec_len(payload) {
+                if json_reader_grows_vec(st, ivec_get(payload, j), seen) { return true }
+            }
+        } else {
+            let field = wire_member(st, ty, i, WIRE_READ)
+            if !field.skipped && field.decoder == "" && json_reader_grows_vec(st, field.ty, seen) { return true }
+        }
+    }
+    return false
+}
+
 fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, out: Vec[DerivePiece], methods: i64) {
     if !json_validate_shape(st, ty, pos, WIRE_WRITE) || !json_validate_shape(st, ty, pos, WIRE_READ) { return }
     if !recipe_method(st, ty, pos, "to_json", methods) || !recipe_method(st, ty, pos, "from_json", methods) ||
@@ -557,6 +582,8 @@ fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, out: Vec[DerivePiece
     let owner = DeriveArg.Type(ty)
     let name = if aggregate_arguments(st, ty) == 0 { aggregate_name(st, ty) } else { aggregate_base_name(st, ty) }
     json_recipe_write(st, ty, out)
+    let grows_vec = json_reader_grows_vec(st, ty, sym_index_new())
+    if grows_vec { derive_piece(out, -1, "@io\n", 0, 0) }
     derive_emit(out, "pub fn __keel_json_read(cursor: JsonCursor) -> Result[@, String] {\n", [owner])
     let decoder = wire_decoder(st, ty)
     if decoder != "" {
@@ -565,7 +592,9 @@ fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, out: Vec[DerivePiece
         derive_emit(out, ")\n", [])
     } else if aggregate_kind(st, ty) == AGG_ENUM { json_read_enum(st, ty, name, out) }
     else { json_read_struct(st, ty, name, out) }
-    derive_emit(out, "}\npub fn from_json(raw: String) -> Result[@, String] {\n" +
+    derive_emit(out, "}\n", [])
+    if grows_vec { derive_piece(out, -1, "@io\n", 0, 0) }
+    derive_emit(out, "pub fn from_json(raw: String) -> Result[@, String] {\n" +
         "let cursor = JsonCursor.create(raw)\nlet value = try @.__keel_json_read(cursor)\n", [owner, owner])
     json_read_checked(out, "cursor.expect_eof()", name)
     derive_emit(out, "\nreturn Ok(value)\n}\n", [])
