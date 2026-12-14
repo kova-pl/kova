@@ -21,13 +21,17 @@ keel_io_err_t keel_path_validate(keel_path_view_t pv);
 bool keel_path_has_traversal(keel_path_view_t pv);
 
 /* Built-in Fs backends honor the execution's FS_READ and FS_WRITE capability.
- * Operations report KEEL_IO_PERMISSION_DENIED when that capability is absent. */
+ * Operations report KEEL_IO_PERMISSION_DENIED when that capability is absent.
+ * Callbacks borrow path_ptr[0..path_len) as scalars. Win64 passes a by-value
+ * PathView indirectly, while Kova closure entry points use two words. */
 typedef struct keel_fs {
     void* ctx;
     bool read_only;
-    keel_io_err_t (*read_bounded)(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len);
-    keel_io_err_t (*write_atomic)(void* ctx, bool read_only, keel_path_view_t path, const uint8_t* data, size_t len);
-    keel_io_err_t (*remove_file)(void* ctx, bool read_only, keel_path_view_t path);
+    keel_io_err_t (*read_bounded)(void* ctx, const char* path_ptr, size_t path_len,
+                                  uint8_t* out_buf, size_t max_bytes, size_t* out_len);
+    keel_io_err_t (*write_atomic)(void* ctx, bool read_only, const char* path_ptr, size_t path_len,
+                                  const uint8_t* data, size_t len);
+    keel_io_err_t (*remove_file)(void* ctx, bool read_only, const char* path_ptr, size_t path_len);
 } keel_fs_t;
 
 /* Return a narrowed view whose mutation callbacks always reject writes. */

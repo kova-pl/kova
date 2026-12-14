@@ -107,8 +107,9 @@ static keel_io_err_t seed_read_at(keel_osfs_t *fs, keel_path_view_t path, uint64
     return (keel_io_err_t)status;
 }
 
-static keel_io_err_t seed_read_bounded(void *ctx, keel_path_view_t path, uint8_t *out,
+static keel_io_err_t seed_read_bounded(void *ctx, const char *path_ptr, size_t path_len, uint8_t *out,
                                        size_t capacity, size_t *size) {
+    keel_path_view_t path = {path_ptr, path_len};
     if (out) {
         size_t actual;
         keel_io_err_t status = seed_read_at(ctx, path, 0, NULL, capacity, &actual);
@@ -116,13 +117,13 @@ static keel_io_err_t seed_read_bounded(void *ctx, keel_path_view_t path, uint8_t
     }
     return seed_read_at(ctx, path, 0, out, capacity, size);
 }
-static keel_io_err_t write_unavailable(void *ctx, bool ro, keel_path_view_t path,
+static keel_io_err_t write_unavailable(void *ctx, bool ro, const char *path_ptr, size_t path_len,
                                        const uint8_t *data, size_t size) {
-    (void)ctx; (void)ro; (void)path; (void)data; (void)size;
+    (void)ctx; (void)ro; (void)path_ptr; (void)path_len; (void)data; (void)size;
     return KEEL_IO_CLOSED;
 }
-static keel_io_err_t remove_unavailable(void *ctx, bool ro, keel_path_view_t path) {
-    (void)ctx; (void)ro; (void)path;
+static keel_io_err_t remove_unavailable(void *ctx, bool ro, const char *path_ptr, size_t path_len) {
+    (void)ctx; (void)ro; (void)path_ptr; (void)path_len;
     return KEEL_IO_CLOSED;
 }
 
