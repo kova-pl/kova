@@ -34,6 +34,7 @@ class ImportRecord:
 class SourceFacts:
     imports: tuple
     has_declarations: bool
+    is_main: bool
 
 
 def read_text(path):
@@ -231,12 +232,10 @@ def source_facts(text):
         elif depth == 0 and token.text in DECLARATION_KEYWORDS:
             has_declarations = True
             break
-    return SourceFacts(tuple(imports), has_declarations)
-
-
-def import_records(path):
-    for record in source_facts(read_text(path)).imports:
-        yield record.name, record.line
+    is_main = [token.text for token in tokens[:2]] == ["package", "main"] and (
+        len(tokens) == 2 or tokens[2].text != "."
+    )
+    return SourceFacts(tuple(imports), has_declarations, is_main)
 
 
 def keel_files(base):
@@ -497,12 +496,16 @@ def layering_violations(root):
     )
     for layer, base in source_layers:
         for path in keel_files(base):
-            for name, line in import_records(path):
+            facts = source_facts(read_text(path))
+            # Query recipes are standalone programs that exercise public APIs.
+            recipe = path.parent == root / "std/recipes" and facts.is_main
+            for record in facts.imports:
+                name, line = record.name, record.line
                 reason = None
                 package = ".".join(name.split(".")[:2])
                 if packages and package.startswith(("std.", "x.")) and package not in packages:
                     reason = "unclassified package"
-                elif layer == "std" and in_namespace(name, "x"):
+                elif layer == "std" and not recipe and in_namespace(name, "x"):
                     reason = "standard library imports extension"
                 elif layer == "std" and in_namespace(name, "rt"):
                     reason = "imports rt namespace"
