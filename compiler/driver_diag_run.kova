@@ -9,7 +9,7 @@ import runtime_abi
 import sema_json.{AGENT_TRACE_ENV}
 import std.collections.{Vec}
 import std.process.{Cmd}
-import std.text.{split_once, trim}
+import std.text.{parse_i64, split_once, split_vec, starts_with, trim}
 
 fn agent_cli_error(message: String, write: fn(String) -> bool, status: i64) -> i64 {
     let line = "{\"code\":\"E0000\",\"loc\":\"<cli>:1:1\",\"msg\":" + bmeta_quote(agent_message(message)) + "}\n"
@@ -26,6 +26,30 @@ fn agent_add_driver_failure(mut diagnostics: Vec[AgentDiagnostic], message: Stri
         ",\"file\":\"<cli>\",\"offset\":0,\"length\":0,\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1}"
     diagnostics.push(AgentDiagnostic { original: original, code: "E0000", file: "<cli>", line: 1, col: 1,
         message: message, trace: "", warning: false, order: diagnostics.len(), cascade: false })
+}
+
+fn agent_test_failure(stderr: String, mut diagnostics: Vec[AgentDiagnostic]) -> bool {
+    let lines = split_vec(stderr, "\n")
+    defer lines.destroy()
+    let mut name = ""
+    for line in lines {
+        if starts_with(line, "[kova-test] ") {
+            let (_, display) = split_once(line, "] ") ?? ("", "")
+            name = display
+            continue
+        }
+        if name == "" || !starts_with(line, "keel runtime trap: [kova-assert] ") { continue }
+        let (_, site) = split_once(line, "] ") ?? ("", "")
+        let (row, rest) = split_once(site, ":") ?? ("", "")
+        let (column, detail) = split_once(rest, ":") ?? ("", "")
+        let (file, message) = split_once(detail, "\t") ?? ("", "")
+        if file == "" { continue }
+        diagnostics.push(AgentDiagnostic { original: "", code: "E0000", file: file,
+            line: parse_i64(row) ?? 1, col: parse_i64(column) ?? 1, message: name + ": " + message,
+            trace: "", warning: false, order: diagnostics.len(), cascade: false })
+        return true
+    }
+    return false
 }
 
 // Test executables inherit stdout. Read their compiler's envelopes from a
@@ -85,8 +109,10 @@ pub fn driver_agent_run(plan: DriverCommandPlan, compiler: String, write: fn(Str
     if status != 0 && errors == 0 {
         let stderr = trim(result.stderr_str() catch { "" })
         let (first, _) = split_once(stderr, "\n") ?? (stderr, "")
-        failure = if first != "" { trim(first) } else { f"kova {plan.command} exited with status {status}" }
-        agent_add_driver_failure(mut diagnostics, failure)
+        if !testing || !agent_test_failure(stderr, mut diagnostics) {
+            failure = if first != "" { trim(first) } else { f"kova {plan.command} exited with status {status}" }
+            agent_add_driver_failure(mut diagnostics, failure)
+        }
         errors += 1
     }
     let ok = status == 0 && errors == 0

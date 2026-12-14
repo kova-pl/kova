@@ -370,17 +370,47 @@ def test_entry_points(kova):
 fn passes() { assert(true) }
 """)
     failed_test = kova.source("failed_test.kova", """
-@test("fails")
-fn fails() { assert(false) }
+fn helper() {
+    assert(true)
+    assert(false)
+}
+@test("first case")
+fn first() { assert(true) }
+@test("fails in helper")
+fn fails() { helper() }
 """)
     for command, source in (("check", valid), ("build", valid), ("test", tests)):
         assert kova.run(command, "--format=agent", source).stdout == SUCCESS
         records, summary = ndjson(kova.run(command, "--format=agent", invalid, status=1))
         assert records[0]["code"] == "E0201" and summary["total_errors"] == 1, (records, summary)
 
+    for path, status in [(tests, 0), (invalid, 1), (failed_test, None)]:
+        result = kova.run("test", "--json", path, status=status)
+        report = json.loads(result.stdout)
+        assert report["data"]["exit_code"] == result.returncode
+        assert report["success"] is (path == tests), report
+        assert (report["status"] == "ok") == (path == tests), report
+        if path == invalid:
+            diagnostic, = report["data"]["diagnostics"]
+            assert diagnostic["code"] == "E0201" and diagnostic["line"] == 1, diagnostic
+            assert Path(diagnostic["file"]).name == invalid and "missing" in diagnostic["message"]
+        else:
+            assert not report["data"]["diagnostics"], report
+
     legacy = kova.run("test", "--format=json", failed_test, status=None)
+    assert legacy.returncode != 0
     records, summary = ndjson(kova.run("test", "--format=agent", failed_test, status=legacy.returncode))
     assert records[0]["code"] == "E0000" and summary["total_errors"] == 1, (records, summary)
+
+    assert "fails in helper" in records[0]["msg"] and "assertion failed" in records[0]["msg"], records
+    assert records[0]["loc"].endswith("failed_test.kova:4:5"), records
+
+    for assertion, message in [('assert_msg(false, "custom failure")', "custom failure"),
+                               ("assert_eq(1, 2)", "assertion failed")]:
+        path = kova.source("assert_test.kova", f'@test("named case")\nfn example() {{\n    {assertion}\n}}\n')
+        records, _ = ndjson(kova.run("test", "--format=agent", path, status=legacy.returncode))
+        assert records[0]["loc"].endswith("assert_test.kova:3:5"), records
+        assert "named case" in records[0]["msg"] and message in records[0]["msg"], records
 
     envelope = json.dumps({
         "file": "fixture.kova", "error_count": 1, "diagnostics": [{
@@ -395,6 +425,8 @@ fn print_fixture() {{ println({json.dumps(envelope)}) }}
     legacy = kova.run("test", "--format=json", printing_test)
     assert envelope.encode() in legacy.stdout, legacy.stdout
     assert kova.run("test", "--format=agent", printing_test).stdout == SUCCESS
+    data = json.loads(kova.run("test", "--json", printing_test).stdout)["data"]
+    assert envelope in data["output"] and not data["diagnostics"], data
 
     doc = kova.source("sample_doc.kova", "/// ```keel,no_run\n/// assert_eq(1, 1)\n/// ```\nfn documented() {}\n")
     assert kova.run("test", "--format=agent", "--doc", doc).stdout == SUCCESS

@@ -5,6 +5,7 @@ import host_platform
 import host_cache_gc
 import host_project_build
 import driver_cli
+import driver_diag_agent
 import driver_main
 import host_platform_services
 import driver_fmt_lint
@@ -111,9 +112,11 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let start = unsafe { keel_monotonic_now_ns() }
     let directory = unsafe { keel_make_temp_dir("keel-test-json-") }
     if directory == "" { return 1 }
+    let sink = host_path_join(directory, "diagnostics.jsonl")
     let ids = host_path_join(directory, "build-ids")
     let evidence = host_path_join(directory, "evidence.jsonl")
     defer {
+        let _sink = unsafe { keel_remove_file(sink) }
         let _ids = unsafe { keel_remove_file(ids) }
         let _evidence = unsafe { keel_remove_file(evidence) }
         let _directory = unsafe { keel_remove_dir(directory) }
@@ -125,8 +128,10 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     driver_env_set(saved, "KEEL_TEST_EVIDENCE_OUT", evidence) catch { return 1 }
     let limit = 1048576
     let mut child = Cmd.new(compiler) catch { return 1 }
+    // Keep compiler envelopes separate from arbitrary output of the test program.
+    child = child.arg("test").arg("--format=json").arg("--internal-agent-test-diagnostics=" + sink)
     let mut options = true
-    for i in 1..argv.len() {
+    for i in 2..argv.len() {
         let arg = argv.index_get(i)
         if arg == "--" { options = false }
         if !options || arg != "--json" { child = child.arg(arg) }
@@ -136,6 +141,11 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let error = result.stderr_str() catch { "" }
     if error != "" { let _written = stage1_stderr(error) }
     let output = result.stdout_str() catch { "" }
+    let mut diagnostics = Vec[AgentDiagnostic].new()
+    defer diagnostics.destroy()
+    agent_read_output(host_read_source(sink), mut diagnostics)
+    let entries = svec_new()
+    for diagnostic in diagnostics { let _entry = svec_push(entries, diagnostic.original) }
     let ids_text = host_read_source(ids)
     let raw_ids = split_vec(ids_text, "\n")
     defer raw_ids.destroy()
@@ -168,10 +178,12 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let status = if result.signaled && result.exit_code == 0 { 128 + result.signal_num } else { result.exit_code }
     let envelope = "{\"schema_version\":1,\"build_id\":" +
         (if digests.len() == 1 { bmeta_quote(digests.index_get(0)) } else { "null" }) +
-        ",\"status\":" + (if missing.is_empty() { "\"ok\"" } else { "\"partial\"" }) +
+        ",\"success\":" + bmeta_bool(status == 0) +
+        ",\"status\":" + (if status != 0 { "\"failed\"" } else if missing.is_empty() { "\"ok\"" } else { "\"partial\"" }) +
         ",\"coverage\":{\"window\":{\"start_mono_ns\":" + i64_text(start) + ",\"end_mono_ns\":" +
         i64_text(stop) + "},\"dropped\":" + i64_text(dropped) + ",\"missing\":" + hps_json_array(missing) +
         "},\"data\":{\"exit_code\":" + i64_text(status) + ",\"build_ids\":" + hps_json_array(digests) +
+        ",\"diagnostics\":[" + bmeta_join(entries, ",") + "],\"stderr\":" + bmeta_quote(error) +
         ",\"output\":" + bmeta_quote(str_slice(output, 0, if str_len(output) > limit { limit } else { str_len(output) })) +
         (if record_json == "" { "" } else { ",\"evidence\":[" + record_json + "]" }) + "}}"
     println(envelope)
