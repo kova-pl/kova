@@ -64,6 +64,19 @@ class ArenaEscapeTests(unittest.TestCase):
         self.assertTrue(errors, diagnostics)
         self.assertTrue(any("evacuate" in d["message"] and "owned" in d["message"] for d in errors), errors)
 
+    def test_arena_rejects_raw_byte_count(self):
+        source = self.source("""import std.mem.{ArenaMgr}
+fn main() {
+    let arena = ArenaMgr.new(4096)
+    defer arena.destroy()
+}
+""", imports=False)
+        result = self.invoke("check", "--format=json", source)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        self.assertTrue(any(d["code"] == "E0202" and "ByteSize" in d["message"]
+                            for d in diagnostics), diagnostics)
+
     def test_callee_returns_cannot_escape_scratch_lifetime(self):
         cases = [
             ("Vec[i64]", "let x = Vec[i64].new(); x.push(42); return x"),
