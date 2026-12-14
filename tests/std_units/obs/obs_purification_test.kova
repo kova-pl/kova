@@ -1,0 +1,304 @@
+package tests.std_units.obs.obs_purification_test
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
+import std.obs.{
+    Counter, Gauge, Histogram, LogFields, Logger, LogLevel, MetricLabel,
+    MetricsRegistry, OBS_LOG_RING_CAPACITY, ObsErr, ObsEvent, OtlpMetrics,
+    OtlpMetricsExporter, Span, dropped_logs, emit, emit_bounded, poll_event,
+    set_log_manual_polling, with_log_fields,
+}
+import std.task.{TaskMgr}
+import std.text.{contains}
+import std.time.{Deadline}
+
+fn with_test_arena(check: fn() -> void) {
+    let arena = ArenaMgr.create(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) { check() }
+}
+
+@test("standalone Counter, Gauge, and Histogram enforce type safety and rendering")
+fn test_standalone_metrics() { with_test_arena(assert_standalone_metrics) }
+
+fn assert_standalone_metrics() {
+    let Ok(mut counter) = Counter.create("http_requests_total") else { assert(false); return }
+    counter = counter.add(5) catch { assert(false); return }
+    counter = counter.inc() catch { assert(false); return }
+    assert(counter.value() == 6)
+    assert(counter.add(-1).is_err())
+    assert(counter.render_openmetrics() ==
+        "# TYPE http_requests counter\nhttp_requests_total 6\n# EOF\n")
+    assert(counter.render_prometheus() ==
+        "# TYPE http_requests_total counter\nhttp_requests_total 6\n")
+
+    let Ok(mut gauge) = Gauge.create("active_conns") else { assert(false); return }
+    gauge = gauge.set(10)
+    gauge = gauge.inc() catch { assert(false); return }
+    gauge = gauge.dec() catch { assert(false); return }
+    gauge = gauge.add(-14) catch { assert(false); return }
+    assert(gauge.value() == -4)
+    assert(gauge.render_prometheus() == "# TYPE active_conns gauge\nactive_conns -4\n")
+
+    let Ok(mut hist) = Histogram.with_bounds("req_latency_ms", 1, 5, 25, 100) else { assert(false); return }
+    hist = hist.observe(1) catch { assert(false); return }
+    hist = hist.observe(12) catch { assert(false); return }
+    hist = hist.observe(250) catch { assert(false); return }
+    assert(hist.count() == 3)
+    assert(hist.sum() == 263)
+    assert(Histogram.with_bounds("bad_hist", 5, 5, 10, 20).is_err())
+}
+
+@test("registry metrics enforce series limits, label canonicalization, and gauge set/add")
+fn test_registry_metrics_contract() { with_test_arena(assert_registry_metrics_contract) }
+
+fn assert_registry_metrics_contract() {
+    let registry = MetricsRegistry.create_with_series_limit(2) catch { assert(false); return }
+    defer registry.destroy()
+
+    let mut labels = Vec[MetricLabel].with_capacity(2)
+    defer labels.drop()
+    labels.push(MetricLabel.create("route", "/v1"))
+    labels.push(MetricLabel.create("method", "GET"))
+
+    let mut c1 = registry.counter("api_requests", "API requests", mut labels) catch { assert(false); return }
+    assert(c1.add(4).is_ok())
+    assert(c1.add(-1).is_err())
+
+    // Reordered labels must map to the exact same sharded CounterSeries.
+    let mut reordered = Vec[MetricLabel].with_capacity(2)
+    defer reordered.drop()
+    reordered.push(MetricLabel.create("method", "GET"))
+    reordered.push(MetricLabel.create("route", "/v1"))
+    let mut c2 = registry.counter("api_requests_total", "API requests", mut reordered) catch { assert(false); return }
+    assert(c2.inc().is_ok())
+    assert(c1.value() == 5 && c2.value() == 5)
+
+    // Gauge set + sharded add/inc/dec consistency.
+    let mut g = registry.gauge("inflight", "Inflight requests", mut labels) catch { assert(false); return }
+    assert(g.add(10).is_ok())
+    let _ = g.set(42)
+    assert(g.value() == 42)
+    assert(g.inc().is_ok())
+    assert(g.dec().is_ok())
+    assert(g.add(-12).is_ok())
+    assert(g.value() == 30)
+
+    // Conflicting metric kind must be rejected.
+    assert(registry.gauge("api_requests_total", "API requests", mut labels).is_err())
+
+    // Series limit enforcement.
+    assert(labels.set(0, MetricLabel.create("route", "/v2")))
+    assert(registry.counter("api_requests", "API requests", mut labels).is_ok())
+    assert(labels.set(0, MetricLabel.create("route", "/v3")))
+    match registry.counter("api_requests", "API requests", mut labels) {
+        Err(ObsErr.SeriesLimitExceeded) => {},
+        _ => assert(false),
+    }
+}
+
+fn worker_observe_sharded(mut counter: Counter, mut gauge: Gauge, mut hist: Histogram) -> void {
+    let mut i = 0
+    while i < 200 {
+        assert(counter.add(3).is_ok())
+        assert(gauge.add(5).is_ok())
+        assert(gauge.add(-2).is_ok())
+        if i < 100 {
+            assert(hist.observe(-3).is_ok())
+            assert(hist.observe(5).is_ok())
+            assert(hist.observe(31).is_ok())
+        }
+        i += 1
+    }
+}
+
+struct ConcurrentOtlpVerifier {}
+
+impl OtlpMetricsExporter for ConcurrentOtlpVerifier {
+    fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr] {
+        assert(payload.time_unix_nano > 0)
+        assert(payload.metrics.len() == 3)
+        return Ok(void)
+    }
+}
+
+@test("lock-free sharded Counter, Gauge, and Histogram aggregate accurately under concurrency")
+fn test_concurrent_sharded_aggregation() { with_test_arena(assert_concurrent_sharded_aggregation) }
+
+fn assert_concurrent_sharded_aggregation() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+
+    let mut labels = Vec[MetricLabel].with_capacity(1)
+    defer labels.drop()
+    labels.push(MetricLabel.create("svc", "edge"))
+
+    let mut bounds = Vec[i64].with_capacity(5)
+    defer bounds.drop()
+    for b in [-3, 0, 5, 9, 30] { bounds.push(b) }
+
+    let Ok(counter) = registry.counter("edge_ops", "Edge operations", mut labels) else { assert(false); return }
+    let Ok(gauge) = registry.gauge("edge_delta", "Edge net delta", mut labels) else { assert(false); return }
+    let Ok(hist) = registry.histogram("edge_size", "Edge payload size", mut labels, mut bounds) else { assert(false); return }
+
+    let manager = TaskMgr.isolated(4, 8)
+    defer manager.destroy()
+    let mut w = 0
+    while w < 8 {
+        assert(manager.spawn(move || { worker_observe_sharded(counter, gauge, hist) }).is_ok())
+        w += 1
+    }
+    assert(manager.join(Deadline.none()))
+
+    // 8 workers * 200 * 3 = 4800
+    assert(counter.value() == 4800)
+    // 8 workers * 200 * (5 - 2) = 4800
+    assert(gauge.value() == 4800)
+    // 8 workers * 100 * 3 observations = 2400; sum = 8 * 100 * (-3 + 5 + 31) = 26400
+    assert(hist.count() == 2400)
+    assert(hist.sum() == 26400)
+
+    let prom = registry.render_prometheus()
+    assert(contains(prom, "edge_ops_total{svc=\"edge\"} 4800\n"))
+    assert(contains(prom, "edge_delta{svc=\"edge\"} 4800\n"))
+    assert(contains(prom, "edge_size_bucket{svc=\"edge\",le=\"-3\"} 800\n"))
+    assert(contains(prom, "edge_size_bucket{svc=\"edge\",le=\"5\"} 1600\n"))
+    assert(contains(prom, "edge_size_bucket{svc=\"edge\",le=\"+Inf\"} 2400\n"))
+    assert(contains(prom, "edge_size_sum{svc=\"edge\"} 26400\n"))
+    assert(contains(prom, "edge_size_count{svc=\"edge\"} 2400\n"))
+    assert(registry.export_otlp(ConcurrentOtlpVerifier {}).is_ok())
+}
+
+@test("RAII @unique Span auto-closes on scope exit, prevents double close, and includes parent_id")
+fn test_raii_span_and_parent_id() { with_test_arena(assert_raii_span_and_parent_id) }
+
+fn assert_raii_span_and_parent_id() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+    let mut labels = Vec[MetricLabel].with_capacity(1)
+    defer labels.drop()
+    labels.push(MetricLabel.create("op", "db"))
+    let mut bounds = Vec[i64].with_capacity(3)
+    defer bounds.drop()
+    for b in [1000, 1000000, 1000000000] { bounds.push(b) }
+    let Ok(hist) = registry.histogram("span_dur_ns", "Span duration ns", mut labels, mut bounds) else { assert(false); return }
+
+    // 1. Implicit RAII drop at lexical scope exit records duration into Histogram.
+    {
+        let _scoped = Span.scoped("db.query", "trace-1", "span-1", hist)
+        assert(hist.count() == 0)
+    }
+    assert(hist.count() == 1)
+    assert(hist.sum() >= 0)
+
+    // 2. Explicit close() consumes @unique Span once without double-recording on drop.
+    {
+        let early = Span.scoped("db.commit", "trace-1", "span-2", hist)
+        let elapsed = (move early).close()
+        assert(elapsed >= 0)
+    }
+    assert(hist.count() == 2)
+
+    // 3. Nested RAII emit-on-close spans + Bug #6 parent_id verification.
+    {
+        let mut parent = Span.scoped_emit("http.handle", "trace-raii", "span-root")
+        let root_line = Logger.create(LogLevel.Info).with_span(mut parent).info_line("enter", LogFields.empty())
+        assert(contains(root_line, "\"trace_id\":\"trace-raii\""))
+        assert(contains(root_line, "\"span_id\":\"span-root\""))
+        assert(!contains(root_line, "\"parent_id\""))
+
+        {
+            let mut child = parent.child("sql.exec", "span-child")
+            let child_line = Logger.create(LogLevel.Info).with_span(mut child).info_line("query", LogFields.empty())
+            assert(contains(child_line, "\"trace_id\":\"trace-raii\""))
+            assert(contains(child_line, "\"span_id\":\"span-child\""))
+            assert(contains(child_line, "\"span\":\"sql.exec\""))
+            assert(contains(child_line, "\"parent_id\":\"span-root\""))
+        }
+        // Child dropped before parent.
+    }
+
+    let Some(first) = poll_event() else { assert(false); return }
+    assert(first.name == "span.close")
+    assert((first.fields.get_str("span") ?? "") == "sql.exec")
+    assert((first.fields.get_str("trace_id") ?? "") == "trace-raii")
+    assert((first.fields.get_str("span_id") ?? "") == "span-child")
+    assert((first.fields.get_str("parent_id") ?? "") == "span-root")
+    assert((first.fields.get_int("elapsed_ns") ?? -1) >= 0)
+
+    let Some(second) = poll_event() else { assert(false); return }
+    assert(second.name == "span.close")
+    assert((second.fields.get_str("span") ?? "") == "http.handle")
+    assert((second.fields.get_str("trace_id") ?? "") == "trace-raii")
+    assert((second.fields.get_str("span_id") ?? "") == "span-root")
+    assert(!second.fields.has_key("parent_id"))
+    assert((second.fields.get_int("elapsed_ns") ?? -1) >= 0)
+    assert(poll_event().is_none())
+}
+
+@test("obs.emit(ev) submits structured events to bounded log ring with drop accounting")
+fn test_obs_emit_and_bounded_ring() { with_test_arena(assert_obs_emit_and_bounded_ring) }
+
+fn assert_obs_emit_and_bounded_ring() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    // 1. Structured event emission with fields + scoped task fields + span parent_id.
+    with_log_fields(LogFields.empty().str("env", "staging"), || {
+        let parent = Span.start("pipeline", "trace-ev", "span-p")
+        let mut child = parent.child("stage", "span-c")
+        let ev = ObsEvent.new("job.completed")
+            .with_level(LogLevel.Warn)
+            .with_site(77)
+            .str("unit", "kova-core")
+            .int("count", 3)
+            .bool_val("fast", true)
+            .with_span(mut child)
+        let receipt = emit(ev)
+        assert(receipt.admitted)
+        assert(receipt.log_seq > 0)
+        assert(receipt.queue_depth >= 1)
+    })
+
+    let Some(rec) = poll_event() else { assert(false); return }
+    assert(rec.name == "job.completed")
+    assert(rec.level == LogLevel.Warn)
+    assert(rec.site_id == 77)
+    assert((rec.fields.get_str("unit") ?? "") == "kova-core")
+    assert((rec.fields.get_int("count") ?? 0) == 3)
+    assert((rec.fields.get_bool("fast") ?? false) == true)
+    assert((rec.fields.get_str("env") ?? "") == "staging")
+    assert((rec.fields.get_str("parent_id") ?? "") == "span-p")
+    assert(poll_event().is_none())
+
+    // 2. Custom bounded capacity drop accounting.
+    let before_cap = dropped_logs()
+    let mut k: u32 = 0
+    while k < 6 {
+        let r = emit_bounded(ObsEvent.new("cap.test").int("idx", builtin.to[i64](k)), 4)
+        if k < 4 { assert(r.admitted) } else { assert(!r.admitted) }
+        k += 1
+    }
+    assert(dropped_logs() == before_cap + 2)
+    let mut drained_cap: u32 = 0
+    while poll_event().is_some() { drained_cap += 1 }
+    assert(drained_cap == 4)
+
+    // 3. Full ring capacity overflow drop accounting.
+    let before_full = dropped_logs()
+    let mut n: u32 = 0
+    while n < OBS_LOG_RING_CAPACITY + 9 {
+        let r = emit(ObsEvent.new("ring.fill").int("seq", builtin.to[i64](n)))
+        if n < OBS_LOG_RING_CAPACITY { assert(r.admitted) } else { assert(!r.admitted) }
+        n += 1
+    }
+    assert(dropped_logs() == before_full + 9)
+    let mut drained_full: u32 = 0
+    while poll_event().is_some() { drained_full += 1 }
+    assert(drained_full == OBS_LOG_RING_CAPACITY)
+}
