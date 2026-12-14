@@ -1,6 +1,7 @@
 """End-to-end regressions for progressive lint on typed HIR, CFG and PIR."""
 
-from collections import Counter
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -660,12 +661,33 @@ fn assertion_test() { builtin.assert(true) }
         self.assertEqual(len({item["id"] for item in findings}), 32)
 
     def test_agent_preset_stays_quiet_on_std(self):
-        standard = ROOT / "std"
-        report = json.loads(self.invoke(standard, "--preset=agent", status=1, timeout=900))
-        self.assertEqual(report["errors"], [])
-        targets = [path for path in standard.rglob("*.kova") if path.name != "mod.kova"]
-        self.assertEqual(report["checked"], len(targets))
-        phase_two = [item for item in report["warnings"] if item["code"] in PHASE_TWO]
+        # Each entry rebuilds its import graph. Keep siblings in one invocation
+        # so package diagnostics are deduplicated by the lint driver.
+        groups = defaultdict(list)
+        for path in sorted((ROOT / "std").rglob("*.kova")):
+            if path.name != "mod.kova":
+                groups[path.parent].append(path)
+
+        def lint_group(paths):
+            proc = subprocess.run(
+                [COMPILER, "lint", "--format=json", "--no-baseline", "--preset=agent", *paths],
+                cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=240,
+            )
+            self.assertIn(proc.returncode, (0, 1), (paths, proc.stderr[-12000:]))
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["errors"], [], paths)
+            self.assertEqual(report["checked"], len(paths))
+            self.assertCountEqual([Path(item["path"]) for item in report["targets"]], paths)
+            denied = any(w["denied"] and w["ack_status"] == "unacked" for w in report["warnings"])
+            self.assertEqual(proc.returncode, int(denied), paths)
+            return proc.returncode, report["warnings"]
+
+        # Start large packages first and bound concurrent compiler memory.
+        batches = sorted(groups.values(), key=len, reverse=True)
+        with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+            results = list(pool.map(lint_group, batches))
+        self.assertIn(1, [status for status, _ in results])
+        phase_two = [item for _, warnings in results for item in warnings if item["code"] in PHASE_TWO]
         self.assertFalse([item["code"] for item in phase_two if item["denied"]])
-        self.assertLessEqual(len(phase_two), report["checked"] // 10,
+        self.assertLessEqual(len(phase_two), sum(map(len, batches)) // 10,
                              Counter(item["code"] for item in phase_two))
