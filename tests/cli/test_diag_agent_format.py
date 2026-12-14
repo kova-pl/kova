@@ -432,6 +432,33 @@ fn print_fixture() {{ println({json.dumps(envelope)}) }}
     assert kova.run("test", "--format=agent", "--doc", doc).stdout == SUCCESS
 
 
+def test_structured_project_tests(kova):
+    project = kova.directory / "multi"
+    (project / "tests").mkdir(parents=True)
+    kova.source("multi/mod.kova", 'Mod { name: "multi", }\n')
+    kova.source("multi/tests/a_test.kova", """package a_test
+@deprecated(note: "use fresh")
+fn old() -> bool { return true }
+@test("warns")
+fn warns() { assert(old()) }
+""")
+    kova.source("multi/tests/b_test.kova", """package b_test
+@test("second case")
+fn fails() {
+    assert(false)
+}
+""")
+    result = kova.run("test", "--json", project, status=None)
+    report = json.loads(result.stdout)
+    assert not report["success"] and report["data"]["exit_code"] == result.returncode, report
+    assert any(d["code"] == "W0110" and d["file"].endswith("a_test.kova")
+               for d in report["data"]["diagnostics"]), report
+    records, summary = ndjson(kova.run("test", "--format=agent", project, status=None))
+    assert summary["warning_count"] == 1 and summary["total_errors"] == 1, (records, summary)
+    error, = [r for r in records if r["code"] == "E0000"]
+    assert "second case" in error["msg"] and error["loc"].endswith("b_test.kova:4:5"), error
+
+
 def test_watch_and_driver_failures(kova):
     source = kova.source("watch.kova", "fn f() -> i64 { return missing }\n")
     records, summary = ndjson(kova.run("check", "--format=agent", "--watch", source, status=2))
@@ -549,6 +576,7 @@ if __name__ == "__main__":
         test_reason_and_origin(kova)
         test_check_json_bytes(kova)
         test_entry_points(kova)
+        test_structured_project_tests(kova)
         test_watch_and_driver_failures(kova)
         test_hir_notes(kova)
         test_explain_and_trace(kova)
