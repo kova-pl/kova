@@ -22,6 +22,10 @@ TRACE_LINE = re.compile(
     re.MULTILINE,
 )
 MB = 1_000_000
+# Darwin's allocator retains more memory between lint batches: CI has observed
+# 46–52 MB after warmup. Keep headroom for that variance while still bounding
+# growth. Windows is skipped below because this probe relies on POSIX wait4.
+LINT_WARM_GROWTH = (65 if sys.platform == "darwin" else 40) * MB
 
 
 @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "requires POSIX peak RSS")
@@ -215,7 +219,7 @@ pub fn main() -> i64 {{
                 peaks.append(peak)
         if len(peaks) == 3:
             self.assertLess(peaks[2] - peaks[0], 80 * MB, f"lint peak RSS for 2, 8 and 24 files: {peaks}")
-            self.assertLess(peaks[2] - peaks[1], 40 * MB, f"lint peak RSS after warmup: {peaks}")
+            self.assertLess(peaks[2] - peaks[1], LINT_WARM_GROWTH, f"lint peak RSS after warmup: {peaks}")
 
     def test_same_package_directory_lint_shares_source_checks_and_semantic_hints(self):
         (self.directory / "mod.kova").write_text('Mod {name: "package_batch"}\n', encoding="utf-8")
