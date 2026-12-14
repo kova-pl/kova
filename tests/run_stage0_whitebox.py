@@ -17,14 +17,6 @@ def main():
         root = Path(directory) / "sources"
         staged_compiler, env = stage_whitebox(compiler, root)
         entry = stage_fixture(root, fixture)
-        # The bootstrap atomic shim omits the pure model used by observation tests.
-        # Copy its definitions from the checkout, keeping production runtime untouched.
-        atomic = (ROOT / "runtime" / "atomic.kova").read_text(encoding="utf-8")
-        cell = atomic[atomic.index("@repr(.c)\n@align(8)\npub struct AtomicU64"):atomic.index("@repr(.c)\npub struct AtomicUsize")]
-        result = atomic[atomic.index("@repr(.c)\npub struct CmpXchgU64Result"):atomic.index("@pure\n@no_alloc\n@no_suspend\npub fn memory_order_code")]
-        model = atomic[atomic.index("@pure\n@no_alloc\n@no_suspend\npub fn model_claim_hit_budget"):]
-        with (root / "runtime" / "atomic.kova").open("a", encoding="utf-8") as output:
-            output.write("\n" + cell + result + model)
         models = root / "tests" / "models"
         shutil.copytree(ROOT / "tests" / "models", models)
         for path in models.rglob("*.kova"):
