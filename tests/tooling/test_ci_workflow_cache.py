@@ -200,11 +200,17 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn(REGULAR_CI, steps[name]["if"])
         self.assertNotIn("if", steps["Test LLVM bridge ABI"])
 
-    def test_release_smoke_runs_for_ready_main_pull_requests_and_manual_dispatch(self):
+    def test_pull_request_workflows_target_main_and_dev_branches(self):
+        for name in ("ci.yml", "cpp-loc-guard.yml", "release-smoke.yml"):
+            with self.subTest(workflow=name):
+                workflow = load_workflow(WORKFLOWS / name)
+                self.assertEqual(workflow["on"]["pull_request"]["branches"], ["main", "dev/*"])
+
+    def test_release_smoke_runs_for_ready_pull_requests_and_manual_dispatch(self):
         workflow = load_workflow(WORKFLOWS / "release-smoke.yml")
         self.assertEqual(set(workflow["on"]), {"pull_request", "workflow_dispatch"})
         self.assertEqual(workflow["on"]["pull_request"], {
-            "branches": ["main"],
+            "branches": ["main", "dev/*"],
             "types": ["opened", "reopened", "synchronize", "ready_for_review"],
             "paths": [
                 "scripts/install.sh",
