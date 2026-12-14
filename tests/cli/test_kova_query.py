@@ -489,6 +489,19 @@ class KovaQueryTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual([d["code"] for d in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["E0925"])
 
+    def test_intent_cjk_punctuation_breaks_han_runs(self):
+        spaced = "零拷贝 无分配"
+        expected_terms = list(generator.intent_terms(spaced))
+        expected = self.query_json("--intent", spaced, "--schema=3")
+        self.assertTrue(expected["results"])
+        for punctuation in "，。、：；？！（）“”—…":
+            with self.subTest(punctuation=punctuation):
+                query = "零拷贝" + punctuation + "无分配"
+                self.assertEqual(list(generator.intent_terms(query)), expected_terms)
+                actual = self.query_json("--intent", query, "--schema=3")
+                self.assertEqual(actual["results"], expected["results"])
+                self.assertEqual(actual["suggestions"], expected["suggestions"])
+
     def test_recipe_and_intent_protocol(self):
         for selector in ("--how", "--problem", "--intent"):
             answer = self.query_json(selector, "指数退避", "--schema=3")
