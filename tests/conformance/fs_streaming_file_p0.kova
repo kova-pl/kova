@@ -1,5 +1,6 @@
 package tests.conformance.fs_streaming_file_p0
 
+import std.bytes.bytesize.{ByteSize}
 import std.io.{Reader, Writer}
 import std.bytes.{Bytes}
 import std.fs.{File, FsErr, OsFs}
@@ -35,7 +36,7 @@ fn write_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
     let src: []u8 = [65, 0]
     assert((file.write(src) catch { return Err(FsErr.Other) }) == 2)
     assert_eq(try file.write_buffer(mut second), 2)
-    assert_chunk(try file.pread(1, 2), 0, 0)
+    assert_chunk(try file.pread(1, ByteSize.b(2)), 0, 0)
     assert_eq(try file.pwrite(0, mut second), 2)
     assert_eq(try file.write_buffer(mut first), 2)
     try file.fdatasync()
@@ -58,9 +59,9 @@ fn append_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
     assert_eq(try file.write_buffer(mut tail), 2)
     assert_eq(try file.pwrite(2, mut tail), 2)
     try file.fsync()
-    assert_chunk(try file.read_bytes(2), 0, 255)
-    assert_chunk(try file.pread(6, 2), 128, 0)
-    assert_chunk(try file.read_bytes(2), 128, 0)
+    assert_chunk(try file.read_bytes(ByteSize.b(2)), 0, 255)
+    assert_chunk(try file.pread(6, ByteSize.b(2)), 128, 0)
+    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
     return Ok(void)
 }
 
@@ -70,18 +71,23 @@ fn check_contents(fs: OsFs, path: String) -> Result[void, FsErr] {
     let dst: []mut u8 = [1, 1]
     assert((file.read(dst) catch { return Err(FsErr.Other) }) == 2)
     assert(dst[0] == 0 && dst[1] == 255)
-    assert_chunk(try file.read_bytes(2), 128, 0)
-    assert_chunk(try file.read_bytes(2), 65, 0)
-    assert_chunk(try file.read_bytes(2), 128, 0)
-    assert_chunk(try file.read_bytes(2), 128, 0)
-    let mut eof = try file.read_bytes(2)
+    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
+    assert_chunk(try file.read_bytes(ByteSize.b(2)), 65, 0)
+    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
+    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
+    let mut eof = try file.read_bytes(ByteSize.b(2))
     defer eof.drop()
     assert(eof.is_empty())
     match file.write_buffer(mut eof) {
         Err(FsErr.PermissionDenied) => {},
         _ => assert_msg(false, "read-only handle permitted a write"),
     }
-    match file.pread(9223372036854775808, 1) {
+    match file.read_bytes(ByteSize.b(9223372036854775808)) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(move bytes) => { bytes.drop(); assert_msg(false, "unrepresentable read size accepted") },
+        Err(_) => assert_msg(false, "wrong error for unrepresentable read size"),
+    }
+    match file.pread(9223372036854775808, ByteSize.b(1)) {
         Err(FsErr.LimitExceeded) => {},
         Ok(move bytes) => { bytes.drop(); assert_msg(false, "unrepresentable offset accepted") },
         Err(_) => assert_msg(false, "wrong error for unrepresentable offset"),

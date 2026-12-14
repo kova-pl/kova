@@ -129,6 +129,7 @@ import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir, lkp_to_pir_lowered}
 import stage1.pir.pir_model.{PIR_NONE, PirError}
 import std.collections.{HashSet}
+import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 import std.io.{eprintln}
 import std.process.{env_get}
@@ -137,7 +138,7 @@ import std.process.{env_get}
 fn main() -> i64 {
     let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
     defer fs.destroy()
-    let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
+    let kir = fs.read_to_string("slice.kir", ByteSize.b(32768)) catch { return 3 }
     let action = env_get("KOVA_PIR_DIFF_ACTION") ?? ""
     let target = env_get("KOVA_PIR_DIFF_TARGET") ?? ""
     if action == "kpir" || action == "roundtrip" || action == "abi-mismatch" ||
@@ -182,7 +183,7 @@ fn main() -> i64 {
             return 27
         }
         if action == "abi-mismatch" {
-            let abi_kir = fs.read_to_string("abi.kir", 32768) catch { return 15 }
+            let abi_kir = fs.read_to_string("abi.kir", ByteSize.b(32768)) catch { return 15 }
             let abi = lkp_parse_kir(abi_kir) catch message {
                 eprintln(message)
                 return 16
@@ -230,6 +231,7 @@ LLVM_DRIVER = """package direct_pir_llvm_reference
 
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_module_to_ll}
 import stage1.target_abi.{lil_c_native_data_layout}
+import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 import std.io.{eprintln}
 import std.process.{env_get}
@@ -238,7 +240,7 @@ import std.process.{env_get}
 fn main() -> i64 {
     let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
     defer fs.destroy()
-    let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
+    let kir = fs.read_to_string("slice.kir", ByteSize.b(32768)) catch { return 3 }
     let target = env_get("KOVA_PIR_DIFF_TARGET") ?? ""
     let layout = if target == "x86_64-apple-darwin" {
         "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"

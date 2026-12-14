@@ -2,6 +2,7 @@
 
 package tests.dwu.d035_gzip
 
+import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.compress.bounded_stream.gzip_stream.{BoundedError, BoundedLimits,
     GzipMemberPolicy, GzipReader, GzipWriter,
@@ -12,18 +13,8 @@ import std.mem.{ArenaMgr}
 extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
 extern "C" fn keel_rt_audit_oom_disarm() -> void
 
-fn gcd_buffer() -> Bytes {
-    return match Bytes.owned_with_capacity(0) {
-        Ok(value) => value,
-        Err(_) => {
-            assert_msg(false, "test buffer allocation failed")
-            gcd_buffer()
-        },
-    }
-}
-
-fn gcd_hex(input: Bytes) -> String {
-    return hex_encode_bytes(ByteString.from_bytes(input))
+fn gcd_hex(input: []u8) -> String {
+    return hex_encode_bytes(ByteString.from_slice(input))
 }
 
 fn gcd_write_chunks(
@@ -31,12 +22,9 @@ fn gcd_write_chunks(
     data: ByteString,
     chunk_bytes: i64,
 ) -> Result[GzipWriter, BoundedError] {
-    let all = match data.to_bytes() {
-        Ok(value) => value,
-        Err(_) => {
-            writer.close()
-            return Err(BoundedError.AllocationFailed)
-        },
+    let all = data.to_bytes() catch {
+        writer.close()
+        return Err(BoundedError.AllocationFailed)
     }
     defer all.drop()
     let mut offset = 0
@@ -46,12 +34,8 @@ fn gcd_write_chunks(
         } else {
             chunk_bytes
         }
-        let chunk = all.slice(offset, offset + count) catch {
-            writer.close()
-            return Err(BoundedError.InvalidArgument)
-        }
-        let written = writer.write(ByteString.from_bytes(chunk))
-        chunk.drop()
+        let chunk = all.as_slice()[offset..offset + count]
+        let written = writer.write(ByteString.from_slice(chunk))
         match written {
             Ok(_) => {},
             Err(error) => {
@@ -66,7 +50,7 @@ fn gcd_write_chunks(
 
 fn gcd_feed_chunks(
     move mut reader: GzipReader,
-    data: Bytes,
+    data: []u8,
     chunk_bytes: i64,
 ) -> Result[GzipReader, BoundedError] {
     let mut offset = 0
@@ -76,12 +60,8 @@ fn gcd_feed_chunks(
         } else {
             chunk_bytes
         }
-        let chunk = data.slice(offset, offset + count) catch {
-            reader.close()
-            return Err(BoundedError.InvalidArgument)
-        }
-        let fed = reader.feed(ByteString.from_bytes(chunk))
-        chunk.drop()
+        let chunk = data[offset..offset + count]
+        let fed = reader.feed(ByteString.from_slice(chunk))
         match fed {
             Ok(_) => {},
             Err(error) => {
@@ -99,9 +79,9 @@ fn gcd_drain_writer(
     chunk_bytes: i64,
 ) -> Result[Bytes, BoundedError] {
     defer writer.close()
-    let output = gcd_buffer()
+    let mut output = Bytes.new()
     while true {
-        match writer.read(output, chunk_bytes) {
+        match writer.read(mut output, ByteSize.b(builtin.lossy_to[u64](chunk_bytes))) {
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
@@ -118,9 +98,9 @@ fn gcd_drain_reader(
     chunk_bytes: i64,
 ) -> Result[Bytes, BoundedError] {
     defer reader.close()
-    let output = gcd_buffer()
+    let mut output = Bytes.new()
     while true {
-        match reader.read(output, chunk_bytes) {
+        match reader.read(mut output, ByteSize.b(builtin.lossy_to[u64](chunk_bytes))) {
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
@@ -134,8 +114,8 @@ fn gcd_drain_reader(
 
 fn gcd_compress(input: ByteString, limits: BoundedLimits, chunk_bytes: i64)
 -> Result[Bytes, BoundedError] {
-    let writer = try GzipWriter.create(limits)
-    let mut writer = try gcd_write_chunks(move writer, input, chunk_bytes)
+    let initial_writer = try GzipWriter.create(limits)
+    let mut writer = try gcd_write_chunks(move initial_writer, input, chunk_bytes)
     writer.finish() catch error {
         writer.close()
         return Err(error)
@@ -144,13 +124,13 @@ fn gcd_compress(input: ByteString, limits: BoundedLimits, chunk_bytes: i64)
 }
 
 fn gcd_decompress(
-    input: Bytes,
+    input: []u8,
     limits: BoundedLimits,
     policy: GzipMemberPolicy,
     chunk_bytes: i64,
 ) -> Result[Bytes, BoundedError] {
-    let reader = try GzipReader.create_with_policy(limits, policy)
-    let mut reader = try gcd_feed_chunks(move reader, input, chunk_bytes)
+    let initial_reader = try GzipReader.create_with_policy(limits, policy)
+    let mut reader = try gcd_feed_chunks(move initial_reader, input, chunk_bytes)
     reader.finish_input() catch error {
         reader.close()
         return Err(error)
@@ -163,13 +143,13 @@ fn gcd_roundtrip(input: ByteString, write_chunk: i64, read_chunk: i64) -> bool {
     let wire = gcd_compress(input, limits, write_chunk) catch { return false }
     defer wire.drop()
     let expanded = gcd_decompress(
-        wire,
+        wire.as_slice(),
         limits,
         GzipMemberPolicy.SingleMember,
         read_chunk,
     ) catch { return false }
     defer expanded.drop()
-    return gcd_hex(expanded) == hex_encode_bytes(input)
+    return gcd_hex(expanded.as_slice()) == hex_encode_bytes(input)
 }
 
 @test("gzip chunked round trip and multi-block input")
@@ -199,13 +179,13 @@ fn gzip_concatenated_members_and_trailing_data_policy() -> void {
         return
     }
     defer second.drop()
-    let joined = gcd_buffer()
+    let mut joined = Bytes.new()
     defer joined.drop()
-    joined.append_bytes(first) catch {}
-    joined.append_bytes(second) catch {}
+    joined.append_bytes(first.as_slice()) catch {}
+    joined.append_bytes(second.as_slice()) catch {}
 
     let mut single = GzipReader.create(limits) catch { return }
-    single = gcd_feed_chunks(move single, joined, 1) catch { return }
+    single = gcd_feed_chunks(move single, joined.as_slice(), 1) catch { return }
     assert(match single.finish_input() {
         Err(BoundedError.MultiMemberUnsupported) => true,
         _ => false,
@@ -221,7 +201,7 @@ fn gzip_concatenated_members_and_trailing_data_policy() -> void {
         assert_msg(false, "concatenated reader create failed")
         return
     }
-    concatenated = gcd_feed_chunks(move concatenated, joined, 2) catch { return }
+    concatenated = gcd_feed_chunks(move concatenated, joined.as_slice(), 2) catch { return }
     assert(match concatenated.finish_input() {
         Ok(_) => true,
         Err(_) => false,
@@ -232,7 +212,7 @@ fn gzip_concatenated_members_and_trailing_data_policy() -> void {
         return
     }
     defer combined.drop()
-    assert_eq(gcd_hex(combined), hex_encode_bytes(ByteString.from_str("hello world")))
+    assert_eq(gcd_hex(combined.as_slice()), hex_encode_bytes(ByteString.from_str("hello world")))
 
     let mut one_member = BoundedLimits.new()
     one_member.max_members = 1
@@ -240,19 +220,19 @@ fn gzip_concatenated_members_and_trailing_data_policy() -> void {
         one_member,
         GzipMemberPolicy.Concatenated,
     ) catch { return }
-    limited = gcd_feed_chunks(move limited, joined, 7) catch { return }
+    limited = gcd_feed_chunks(move limited, joined.as_slice(), 7) catch { return }
     assert(match limited.finish_input() {
         Err(BoundedError.MemberLimitExceeded) => true,
         _ => false,
     })
     limited.close()
 
-    let trailing = gcd_buffer()
+    let mut trailing = Bytes.new()
     defer trailing.drop()
-    trailing.append_bytes(first) catch {}
+    trailing.append_bytes(first.as_slice()) catch {}
     trailing.push_byte(0) catch {}
     let mut garbage = GzipReader.create(limits) catch { return }
-    garbage = gcd_feed_chunks(move garbage, trailing, 2) catch { return }
+    garbage = gcd_feed_chunks(move garbage, trailing.as_slice(), 2) catch { return }
     assert(match garbage.finish_input() {
         Err(BoundedError.TrailingData) => true,
         _ => false,
@@ -265,7 +245,7 @@ fn gzip_concatenated_members_and_trailing_data_policy() -> void {
         ceiling_limits,
         GzipMemberPolicy.Concatenated,
     ) catch { return }
-    trailing_ceiling = gcd_feed_chunks(move trailing_ceiling, trailing, 2) catch { return }
+    trailing_ceiling = gcd_feed_chunks(move trailing_ceiling, trailing.as_slice(), 2) catch { return }
     assert(match trailing_ceiling.finish_input() {
         Err(BoundedError.TrailingData) => true,
         _ => false,
@@ -282,7 +262,7 @@ fn gzip_concatenated_reader_reports_a_lone_second_member_magic_byte_as_truncated
         return
     }
     defer wire.drop()
-    let prefix = gcd_buffer()
+    let mut prefix = Bytes.new()
     defer prefix.drop()
     prefix.push_byte(0x1f) catch { assert_msg(false, "second header setup failed") }
     let mut reader = GzipReader.create_with_policy(
@@ -293,10 +273,10 @@ fn gzip_concatenated_reader_reports_a_lone_second_member_magic_byte_as_truncated
         return
     }
     defer reader.close()
-    reader.feed(ByteString.from_bytes(wire)) catch {
+    reader.feed(ByteString.from_slice(wire.as_slice())) catch {
         assert_msg(false, "first member feed failed")
     }
-    reader.feed(ByteString.from_bytes(prefix)) catch {
+    reader.feed(ByteString.from_slice(prefix.as_slice())) catch {
         assert_msg(false, "second header feed failed")
     }
     let truncated = match reader.finish_input() {
@@ -320,7 +300,7 @@ fn gzip_truncation_and_trailer_corruption() -> void {
     defer wire.drop()
     assert(wire.len() > 20)
 
-    let empty = gcd_buffer()
+    let mut empty = Bytes.new()
     defer empty.drop()
     let mut empty_reader = GzipReader.create(limits) catch { return }
     assert(match empty_reader.finish_input() {
@@ -329,46 +309,46 @@ fn gzip_truncation_and_trailer_corruption() -> void {
     })
     empty_reader.close()
 
-    let header_only = wire.slice(0, 11) catch { return }
+    let header_only = wire.slice_copy(0, 11) catch { return }
     defer header_only.drop()
     let mut body_reader = GzipReader.create(limits) catch { return }
-    body_reader = gcd_feed_chunks(move body_reader, header_only, 1) catch { return }
+    body_reader = gcd_feed_chunks(move body_reader, header_only.as_slice(), 1) catch { return }
     assert(match body_reader.finish_input() {
         Err(BoundedError.Truncated) => true,
         _ => false,
     })
     body_reader.close()
 
-    let truncated = wire.slice(0, wire.len() - 1) catch { return }
+    let truncated = wire.slice_copy(0, wire.len() - 1) catch { return }
     defer truncated.drop()
     let mut reading = GzipReader.create(limits) catch { return }
-    reading = gcd_feed_chunks(move reading, truncated, 1) catch { return }
+    reading = gcd_feed_chunks(move reading, truncated.as_slice(), 1) catch { return }
     assert(match reading.finish_input() {
         Err(BoundedError.Truncated) => true,
         _ => false,
     })
     reading.close()
 
-    let bad_crc = wire.slice(0, wire.len()) catch { return }
+    let mut bad_crc = wire.slice_copy(0, wire.len()) catch { return }
     defer bad_crc.drop()
     let crc_index = bad_crc.len() - 8
     let crc_value = (bad_crc.at(crc_index) ?? 0) ^ 1
     bad_crc.set(crc_index, crc_value) catch {}
     let mut crc_reader = GzipReader.create(limits) catch { return }
-    crc_reader = gcd_feed_chunks(move crc_reader, bad_crc, 2) catch { return }
+    crc_reader = gcd_feed_chunks(move crc_reader, bad_crc.as_slice(), 2) catch { return }
     assert(match crc_reader.finish_input() {
         Err(BoundedError.Crc32Mismatch) => true,
         _ => false,
     })
     crc_reader.close()
 
-    let bad_size = wire.slice(0, wire.len()) catch { return }
+    let mut bad_size = wire.slice_copy(0, wire.len()) catch { return }
     defer bad_size.drop()
     let size_index = bad_size.len() - 4
     let size_value = (bad_size.at(size_index) ?? 0) ^ 1
     bad_size.set(size_index, size_value) catch {}
     let mut size_reader = GzipReader.create(limits) catch { return }
-    size_reader = gcd_feed_chunks(move size_reader, bad_size, 2) catch { return }
+    size_reader = gcd_feed_chunks(move size_reader, bad_size.as_slice(), 2) catch { return }
     assert(match size_reader.finish_input() {
         Err(BoundedError.IsizeMismatch) => true,
         _ => false,
@@ -388,7 +368,7 @@ fn gzip_independent_quotas() -> void {
     let mut compressed_limits = BoundedLimits.new()
     compressed_limits.max_compressed_bytes = 5
     let mut too_small = GzipReader.create(compressed_limits) catch { return }
-    assert(match too_small.feed(ByteString.from_bytes(wire)) {
+    assert(match too_small.feed(ByteString.from_slice(wire.as_slice())) {
         Err(BoundedError.CompressedLimitExceeded) => true,
         _ => false,
     })
@@ -401,7 +381,7 @@ fn gzip_independent_quotas() -> void {
     let mut chunk_limits = BoundedLimits.new()
     chunk_limits.max_chunk_bytes = 2
     let mut chunk_reader = GzipReader.create(chunk_limits) catch { return }
-    assert(match chunk_reader.feed(ByteString.from_bytes(wire)) {
+    assert(match chunk_reader.feed(ByteString.from_slice(wire.as_slice())) {
         Err(BoundedError.ChunkLimitExceeded) => true,
         _ => false,
     })
@@ -411,7 +391,7 @@ fn gzip_independent_quotas() -> void {
     expanded_limits.max_expanded_bytes = 3
     expanded_limits.max_expansion_ratio = 0
     let mut expanded_reader = GzipReader.create(expanded_limits) catch { return }
-    expanded_reader = gcd_feed_chunks(move expanded_reader, wire, 1) catch { return }
+    expanded_reader = gcd_feed_chunks(move expanded_reader, wire.as_slice(), 1) catch { return }
     assert(match expanded_reader.finish_input() {
         Err(BoundedError.ExpandedLimitExceeded) => true,
         _ => false,
@@ -450,16 +430,17 @@ fn gzip_quotas_preflight_and_read_allocation_errors_are_preserved() -> void {
     }
     defer wire.drop()
     let mut reader = GzipReader.create(normal) catch { return }
-    reader = gcd_feed_chunks(move reader, wire, 2) catch { return }
+    reader = gcd_feed_chunks(move reader, wire.as_slice(), 2) catch { return }
     reader.finish_input() catch {
         reader.close()
         return
     }
-    let output = gcd_buffer()
+    // The arena cannot fit the first output allocation.
+    let arena = ArenaMgr.create(8)
+    defer arena.destroy()
+    let mut output = Bytes.new_in(arena)
     defer output.drop()
-    unsafe { keel_rt_audit_oom_arm(0) }
-    let read_result = reader.read(output, 1)
-    unsafe { keel_rt_audit_oom_disarm() }
+    let read_result = reader.read(mut output, ByteSize.b(1))
     assert(match read_result {
         Err(BoundedError.AllocationFailed) => true,
         _ => false,
@@ -525,7 +506,7 @@ fn gzip_finalized_output_survives_arena_teardown() -> void {
     let mut reader = GzipReader.create(limits) catch { return }
     let reader_arena = ArenaMgr.create(65536)
     with (mem: reader_arena) {
-        reader.feed(ByteString.from_bytes(wire)) catch {}
+        reader.feed(ByteString.from_slice(wire.as_slice())) catch {}
         reader.finish_input() catch {}
     }
     reader_arena.destroy()
@@ -534,7 +515,7 @@ fn gzip_finalized_output_survives_arena_teardown() -> void {
         return
     }
     defer expanded.drop()
-    assert_eq(gcd_hex(expanded), hex_encode_bytes(ByteString.from_str("arena-owned gzip output")))
+    assert_eq(gcd_hex(expanded.as_slice()), hex_encode_bytes(ByteString.from_str("arena-owned gzip output")))
 }
 
 @test("gzip one-byte reads leave the active arena unchanged")
@@ -558,13 +539,13 @@ fn gzip_one_byte_reads_leave_the_active_arena_unchanged() -> void {
         return
     }
     let before = arena.used()
-    let wire = gcd_buffer()
+    let mut wire = Bytes.new()
     defer wire.drop()
     with (mem: arena) {
         while wire.len() < writer.compressed_bytes() {
-            assert(match writer.read(wire, 1) { Ok(1) => true, _ => false })
+            assert(match writer.read(mut wire, ByteSize.b(1)) { Ok(1) => true, _ => false })
         }
-        assert(match writer.read(wire, 1) { Ok(0) => true, _ => false })
+        assert(match writer.read(mut wire, ByteSize.b(1)) { Ok(0) => true, _ => false })
     }
     writer.close()
     assert_eq(arena.used(), before)
@@ -574,7 +555,7 @@ fn gzip_one_byte_reads_leave_the_active_arena_unchanged() -> void {
         return
     }
     defer reader.close()
-    reader.feed(ByteString.from_bytes(wire)) catch {
+    reader.feed(ByteString.from_slice(wire.as_slice())) catch {
         assert_msg(false, "reader feed failed")
         return
     }
@@ -582,21 +563,21 @@ fn gzip_one_byte_reads_leave_the_active_arena_unchanged() -> void {
         assert_msg(false, "reader finish failed")
         return
     }
-    let expanded = gcd_buffer()
+    let mut expanded = Bytes.new()
     defer expanded.drop()
     with (mem: arena) {
         while expanded.len() < source.len() {
-            assert(match reader.read(expanded, 1) { Ok(1) => true, _ => false })
+            assert(match reader.read(mut expanded, ByteSize.b(1)) { Ok(1) => true, _ => false })
         }
-        assert(match reader.read(expanded, 1) { Ok(0) => true, _ => false })
+        assert(match reader.read(mut expanded, ByteSize.b(1)) { Ok(0) => true, _ => false })
     }
     assert_eq(arena.used(), before)
-    assert_eq(gcd_hex(expanded), hex_encode_bytes(source))
+    assert_eq(gcd_hex(expanded.as_slice()), hex_encode_bytes(source))
 }
 
 @test("repeated gzip finalization and close leave the caller's arena unchanged")
 fn repeated_gzip_finalization_and_close_leave_the_caller_s_arena_unchanged() -> void {
-    let input = gcd_buffer()
+    let mut input = Bytes.new()
     defer input.drop()
     while input.len() < 8192 {
         input.append_str("gzip repeated finalization payload") catch {
@@ -604,7 +585,7 @@ fn repeated_gzip_finalization_and_close_leave_the_caller_s_arena_unchanged() -> 
             return
         }
     }
-    let source = ByteString.from_bytes(input)
+    let source = ByteString.from_slice(input.as_slice())
     let limits = BoundedLimits.new()
     let wire = gcd_compress(source, limits, 1024) catch {
         assert_msg(false, "test member compression failed")
@@ -614,6 +595,7 @@ fn repeated_gzip_finalization_and_close_leave_the_caller_s_arena_unchanged() -> 
 
     let arena = ArenaMgr.create(1048576)
     defer arena.destroy()
+    let wire_input = ByteString.from_slice(wire.as_slice())
     let before = arena.used()
     with (mem: arena) {
         let mut iteration = 0
@@ -632,7 +614,7 @@ fn repeated_gzip_finalization_and_close_leave_the_caller_s_arena_unchanged() -> 
                 assert_msg(false, "reader create failed")
                 return
             }
-            reader.feed(ByteString.from_bytes(wire)) catch {
+            reader.feed(wire_input) catch {
                 assert_msg(false, "reader feed failed")
             }
             reader.finish_input() catch { assert_msg(false, "reader finish failed") }
@@ -642,10 +624,7 @@ fn repeated_gzip_finalization_and_close_leave_the_caller_s_arena_unchanged() -> 
             iteration += 1
         }
         assert_eq(arena.used(), before)
-        let probe = Bytes.with_capacity(64) catch {
-            assert_msg(false, "arena probe allocation failed")
-            return
-        }
+        let probe = Bytes.with_capacity_in(64, arena)
         defer probe.drop()
         assert(probe.is_arena_backed())
         assert(arena.used() > before)

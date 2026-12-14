@@ -17,6 +17,7 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 
 PROGRAM = """\
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.time.{Deadline, Instant}
 import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
@@ -69,10 +70,10 @@ fn channels() -> void {
 
     let bytes = ByteBoundedChannel[i64].new(8)
     defer bytes.destroy()
-    let first: Result[void, ByteChanErr] = bytes.try_send(8, 31)
+    let first: Result[void, ByteChanErr] = bytes.try_send(ByteSize.b(8), 31)
     first catch { assert(false); return }
     assert_eq(bytes.recv() catch { -1 }, 31)
-    let second: Result[void, ByteChanErr] = bytes.send_sized(8, 42)
+    let second: Result[void, ByteChanErr] = bytes.send_sized(ByteSize.b(8), 42)
     second catch { assert(false); return }
     assert_eq(bytes.recv() catch { -1 }, 42)
 }

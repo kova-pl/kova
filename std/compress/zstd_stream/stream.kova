@@ -2,6 +2,7 @@
 
 package std.compress.zstd_stream
 
+import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
@@ -71,17 +72,19 @@ pub struct ZstdLimits {
 }
 
 impl ZstdLimits {
-    pub fn create(max_window_bytes: i64, max_compressed_bytes: i64, max_output_bytes: i64,
+    pub fn create(max_window_bytes: ByteSize, max_compressed_bytes: ByteSize, max_output_bytes: ByteSize,
         max_expansion_ratio: i64,
     ) -> Result[ZstdLimits, ZstdErr] {
-        if max_window_bytes < 1 || max_compressed_bytes < 0 || max_output_bytes < 0 ||
-        max_expansion_ratio < 0 {
+        let window = try zstd_byte_count(max_window_bytes)
+        let compressed = try zstd_byte_count(max_compressed_bytes)
+        let output = try zstd_byte_count(max_output_bytes)
+        if window == 0 || max_expansion_ratio < 0 {
             return Err(ZstdErr.InvalidLimit)
         }
         return Ok(ZstdLimits {
-            max_window_bytes: max_window_bytes,
-            max_compressed_bytes: max_compressed_bytes,
-            max_output_bytes: max_output_bytes,
+            max_window_bytes: window,
+            max_compressed_bytes: compressed,
+            max_output_bytes: output,
             max_expansion_ratio: max_expansion_ratio,
         })
     }
@@ -104,15 +107,16 @@ pub struct ZstdOptions {
 }
 
 impl ZstdOptions {
-    pub fn create(content_checksum: bool, block_size: i64,
+    pub fn create(content_checksum: bool, block_size: ByteSize,
         trailing: ZstdTrailingPolicy,
     ) -> Result[ZstdOptions, ZstdErr] {
-        if block_size < 1 || block_size > ZSTD_BLOCK_MAX {
+        let block = try zstd_byte_count(block_size)
+        if block == 0 || block > ZSTD_BLOCK_MAX {
             return Err(ZstdErr.InvalidLimit)
         }
         return Ok(ZstdOptions {
             content_checksum: content_checksum,
-            block_size: block_size,
+            block_size: block,
             trailing: trailing,
         })
     }
@@ -124,6 +128,11 @@ impl ZstdOptions {
             trailing: ZstdTrailingPolicy.Reject,
         }
     }
+}
+
+fn zstd_byte_count(size: ByteSize) -> Result[i64, ZstdErr] {
+    let Some(count) = builtin.try_to[i64](size.as_bytes()) else { return Err(ZstdErr.InvalidLimit) }
+    return Ok(count)
 }
 
 fn zstd_min(left: i64, right: i64) -> i64 {
@@ -381,12 +390,11 @@ impl ZstdEncoder {
         return self.output.len() - self.output_cursor
     }
 
-    pub fn read(mut self, max_bytes: i64) -> Result[Bytes, ZstdErr] {
+    pub fn read(mut self, max_bytes: ByteSize) -> Result[Bytes, ZstdErr] {
         if let Some(error) = self.sticky_error() {
             return Err(error)
         }
-        let available = self.available()
-        let count = if max_bytes < 0 { 0 } else { zstd_min(max_bytes, available) }
+        let count = zstd_min(try zstd_byte_count(max_bytes), self.available())
         let mut result = Bytes.try_with_capacity(count) catch { return Err(self.record_failure(ZstdErr.OutOfMemory)) }
         let mut index = 0
         while index < count {
@@ -404,7 +412,7 @@ impl ZstdEncoder {
         return Ok(result)
     }
 
-    pub fn read_chunk(mut self, max_bytes: i64) -> Result[Bytes, ZstdErr] {
+    pub fn read_chunk(mut self, max_bytes: ByteSize) -> Result[Bytes, ZstdErr] {
         return self.read(max_bytes)
     }
 
@@ -427,7 +435,7 @@ pub fn encode_all(data: ByteString, limits: ZstdLimits,
     defer encoder.close()
     try encoder.write(data)
     try encoder.finish()
-    return encoder.read(encoder.available())
+    return encoder.read(ByteSize.b(builtin.lossy_to[u64](encoder.available())))
 }
 
 // Stream buffers always use the global heap. Detach before freeing the
@@ -1265,11 +1273,11 @@ impl ZstdDecoder {
         return self.output.len() - self.output_cursor
     }
 
-    pub fn read(mut self, max_bytes: i64) -> Result[Bytes, ZstdErr] {
+    pub fn read(mut self, max_bytes: ByteSize) -> Result[Bytes, ZstdErr] {
         if let Some(error) = self.sticky_error() {
             return Err(error)
         }
-        let count = if max_bytes < 0 { 0 } else { zstd_min(max_bytes, self.available()) }
+        let count = zstd_min(try zstd_byte_count(max_bytes), self.available())
         let mut result = Bytes.try_with_capacity(count) catch {
             return Err(self.record_failure(ZstdErr.OutOfMemory))
         }
@@ -1285,7 +1293,7 @@ impl ZstdDecoder {
         return Ok(result)
     }
 
-    pub fn read_chunk(mut self, max_bytes: i64) -> Result[Bytes, ZstdErr] {
+    pub fn read_chunk(mut self, max_bytes: ByteSize) -> Result[Bytes, ZstdErr] {
         return self.read(max_bytes)
     }
 
@@ -1314,5 +1322,5 @@ pub fn decode_all(data: ByteString, limits: ZstdLimits,
     defer decoder.close()
     try decoder.write(data)
     try decoder.finish()
-    return decoder.read(decoder.available())
+    return decoder.read(ByteSize.b(builtin.lossy_to[u64](decoder.available())))
 }
