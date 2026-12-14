@@ -908,6 +908,26 @@ static void test_fs_os_scalars_and_scoped_strings(void) {
     keel_mem_pop(); keel_arena_destroy(arena); CHECK(!keel_chunk_validate(entries_ref)); const char* cwd = keel_os_cwd(); CHECK(cwd && *cwd && strlen(cwd) > 1); free((char*)cwd);
     CHECK(keel_os_pid() > 0 && keel_wall_now_ns() > INT64_C(1700000000000000000)); CHECK(keel_os_args_count() >= 0); keel_fs_os_destroy(fs); fs_fixture_destroy(&fixture);
 }
+static void test_osfs_callback_abi(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    keel_fs_t disk = keel_osfs_as_fs(&fixture.os);
+    const char path[] = "probe/ignored";
+    const size_t len = sizeof("probe") - 1;
+    const uint8_t bytes[] = {42, 0, 17};
+    CHECK(disk.write_atomic(disk.ctx, false, path, len, bytes, sizeof(bytes)) == KEEL_IO_OK);
+
+    /* Match osfs_read_string's size probe. On Win64 out_len is argument six. */
+    size_t n = SIZE_MAX;
+    CHECK(disk.read_bounded(disk.ctx, path, len, NULL, 64, &n) == KEEL_IO_OK && n == sizeof(bytes));
+    uint8_t out[sizeof(bytes)] = {0};
+    n = SIZE_MAX;
+    CHECK(disk.read_bounded(disk.ctx, path, len, out, sizeof(out), &n) == KEEL_IO_OK);
+    CHECK(n == sizeof(bytes) && memcmp(out, bytes, sizeof(bytes)) == 0);
+    CHECK(disk.remove_file(disk.ctx, false, path, len) == KEEL_IO_OK);
+    CHECK(disk.read_bounded(disk.ctx, path, len, NULL, 64, &n) == KEEL_IO_NOT_FOUND && n == 0);
+    fs_fixture_destroy(&fixture);
+}
 static void test_osfs_and_mounts(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); keel_osfs_t* os = &fixture.os; keel_fs_t disk = keel_osfs_as_fs(os); const keel_path_view_t file = path_view("nested/child/state");
     CHECK(keel_osfs_mkdir_all(os, path_view("nested/./child//")) == KEEL_IO_OK && keel_osfs_mkdir_all(os, path_view("nested/child")) == KEEL_IO_OK);
@@ -1157,7 +1177,7 @@ int main(void) {
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
     test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
-    test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+    test_fs_attenuation(); test_osfs_callback_abi(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(_WIN32)
     test_osfs_windows_delete_type();
 #endif
