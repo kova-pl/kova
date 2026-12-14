@@ -26,6 +26,13 @@ def stage_whitebox(compiler, root, checkout=ROOT):
 def stage_fixture(root, fixture):
     entry = root / "compiler" / fixture.name
     text = seed_compiler_source(fixture.name, fixture.read_text(encoding="utf-8"))
+    # The pinned collection API exposes handles instead of borrowed slices.
+    if fixture.name == "pir_roundtrip_and_hash.kova":
+        text = text.replace("ByteString.from_slice(raw.as_slice())", "ByteString.from_bytes(raw)")
+    elif fixture.name == "mem_v051_support_matrix.kova":
+        text = re.sub(r"receipt\.providers\.as_slice\(\)\[(\d+)\]", r"receipt.providers.index_get(\1)", text)
+    elif fixture.name == "live_provider_adapter.kova":
+        text = re.sub(r"Vec\[(\w+)\]\.new_in\(arena\)", r"with (mem: arena) { Vec[\1].new() }", text)
     entry.write_text(text, encoding="utf-8", newline="\n")
     return entry
 
