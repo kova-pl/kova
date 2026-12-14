@@ -295,8 +295,8 @@ fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
 fn construct() -> AnyError { return AnyError.msg("cold") }
 fn construct_caller() -> AnyError { return construct() }
 fn construct_coded() -> AnyError { return AnyError.coded("CODE", "cold") }
-fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
-fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
+fn with_context(move err: AnyError) -> AnyError { return err.context("cold") }
+fn with_field(move err: AnyError) -> AnyError { return err.with_field("key", "value") }
 fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
