@@ -936,7 +936,7 @@ class CacheCliTests(Case):
                           f"--global-cache-dir={global_cache}",
                           f"--local-cache-dir={self.work / 'local-cache'}"])
         info = json.loads(result.stdout)
-        self.assertEqual(info["global_cache"], str(global_cache))
+        self.assertEqual(Path(info["global_cache"]), global_cache)
         self.assertEqual(info["cas_count"], 1)
         self.assertEqual(info["ac_count"], 1)
         self.assertGreater(info["cas_bytes"], 0)
@@ -994,8 +994,8 @@ class CacheCliTests(Case):
                "KEEL_LOCAL_CACHE_DIR": str(env_local)}
         result = self.ok(["cache", "info", "--format=json"], env=env)
         info = json.loads(result.stdout)
-        self.assertEqual(info["global_cache"], str(env_global))
-        self.assertEqual(info["local_cache"], str(env_local))
+        self.assertEqual(Path(info["global_cache"]), env_global)
+        self.assertEqual(Path(info["local_cache"]), env_local)
         self.assertEqual(info["cache_source"], "KEEL_GLOBAL_CACHE_DIR")
         explicit = self.work / "explicit-global"
         explicit_local = self.work / "explicit-local"
@@ -1003,8 +1003,8 @@ class CacheCliTests(Case):
                           f"--global-cache-dir={explicit}",
                           f"--local-cache-dir={explicit_local}"], env=env)
         info = json.loads(result.stdout)
-        self.assertEqual(info["global_cache"], str(explicit))
-        self.assertEqual(info["local_cache"], str(explicit_local))
+        self.assertEqual(Path(info["global_cache"]), explicit)
+        self.assertEqual(Path(info["local_cache"]), explicit_local)
         self.assertEqual(info["cache_source"], "explicit")
         env = {**self.env}
         env.pop("KEEL_GLOBAL_CACHE_DIR", None)

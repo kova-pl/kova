@@ -275,7 +275,7 @@ class GlobalCacheCase(unittest.TestCase):
             ["cache", "info", "--format=json", f"--global-cache-dir={self.cache}"],
             env=self.env,
         )
-        self.assertEqual(json.loads(result.stdout)["global_cache"], str(self.cache),
+        self.assertEqual(Path(json.loads(result.stdout)["global_cache"]), self.cache,
                          transcript(result))
 
     def make_worktree(self, name: str) -> Path:
