@@ -638,6 +638,7 @@ static FILE* open_test_file(const char* path, bool for_write) {
 static void remove_tree(const char* path) {
     wchar_t wide[test_path_capacity]; path_wide(path, wide, ARRAY_COUNT(wide)); DWORD attributes = GetFileAttributesW(wide); CHECK(attributes != INVALID_FILE_ATTRIBUTES);
     if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (attributes & FILE_ATTRIBUTE_READONLY) CHECK(SetFileAttributesW(wide, attributes & ~FILE_ATTRIBUTE_READONLY));
         CHECK(DeleteFileW(wide)); return;
     }
     if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -651,6 +652,7 @@ static void remove_tree(const char* path) {
                 test_path_t name; path_utf8(entry.cFileName, name.text, sizeof(name.text)); test_path_t child = join_path(path, name.text); remove_tree(child.text);
             } while (FindNextFileW(search, &entry)); CHECK(GetLastError() == ERROR_NO_MORE_FILES && FindClose(search));
         }
+        if (attributes & FILE_ATTRIBUTE_READONLY) CHECK(SetFileAttributesW(wide, attributes & ~FILE_ATTRIBUTE_READONLY));
     }
     CHECK(RemoveDirectoryW(wide));
 }
