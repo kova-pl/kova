@@ -266,7 +266,7 @@ fn syntactically_broken() { let x = }
     warning = kova.source("warning.kova", f'''
 @deprecated(note: "{'é' * 150}")
 fn old() -> i64 {{ return 1 }}
-fn call() -> i64 {{ return old() }}
+pub fn call() -> i64 {{ return old() }}
 ''')
     records, summary = ndjson(kova.run("check", "--format=agent", warning))
     assert summary["warning_count"] == 1 and summary["ok"] is True and summary["total_errors"] == 0 and len(records) == 1, (records, summary)
@@ -275,6 +275,19 @@ fn call() -> i64 {{ return old() }}
     assert len(records[0]["msg"].encode()) <= 96, records
     records, _ = ndjson(kova.run("check", "--format=agent", warning, inputs[0], status=1))
     assert [r.get("sev", "error") for r in records] == ["error", "error", "warn"], records
+
+
+def test_lint_warnings(kova):
+    source = kova.source("unused.kova", "pub fn main() -> i64 { let unused = 1; return 0 }")
+    for command in ("lint", "check"):
+        records, summary = ndjson(kova.run(command, "--format=agent", source))
+        assert summary["warning_count"] == 1 and not summary["clean"], summary
+        assert summary["total_errors"] == 0 and summary["ok"], summary
+        warning, = records
+        assert warning["code"] == "W0102" and warning["sev"] == "warn", warning
+    expected, = json.loads(kova.run("check", "--format=json", source).stdout)["targets"][0]["lints"]
+    records, _ = ndjson(kova.run("check", "--format=agent", "--diagnostic-page=1", source))
+    assert expected.items() <= records[0].items(), records
 
 
 def test_reason_groups(kova):
@@ -572,6 +585,7 @@ if __name__ == "__main__":
         test_capping_and_pages(kova)
         test_exact_deduplication(kova)
         test_selection_and_warnings(kova)
+        test_lint_warnings(kova)
         test_reason_groups(kova)
         test_reason_and_origin(kova)
         test_check_json_bytes(kova)

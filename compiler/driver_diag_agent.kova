@@ -25,7 +25,8 @@ struct AgentDiagnostic {
     cascade: bool,
 }
 
-fn agent_read_entry(entry: String, governance: bool, mut diagnostics: Vec[AgentDiagnostic]) {
+fn agent_read_entry(entry: String, governance: bool, lint: bool, mut seen: HashSet[String],
+                    mut diagnostics: Vec[AgentDiagnostic]) {
     let cursor = JsonCursor.create(entry)
     cursor.expect_object_start() catch { return }
     let mut d = AgentDiagnostic {
@@ -44,21 +45,29 @@ fn agent_read_entry(entry: String, governance: bool, mut diagnostics: Vec[AgentD
         else if key == "line" { d.line = cursor.read_i64() catch { return } }
         else if key == "col" { d.col = cursor.read_i64() catch { return } }
         else if key == "message" { d.message = cursor.read_string() catch { return } }
+        else if key == "hint" { d.hint = cursor.read_string() catch { return } }
         else if key == "trace" { d.trace = cursor.read_string() catch { return } }
         else { cursor.skip_value() catch { return } }
     }
     if d.code == "" || (severity != "error" && severity != "warning") { return }
     d.warning = severity == "warning"
-    diagnostics.push(d)
+    let site = agent_quote(d.file) + f":{d.line}:{d.col}:" + severity + ":" + d.code
+    let fresh = seen.insert(site)
+    if !lint || fresh { diagnostics.push(d) }
 }
 
 fn agent_read_envelope(text: String, nested: bool, mut diagnostics: Vec[AgentDiagnostic]) {
     let cursor = JsonCursor.create(text)
     cursor.expect_object_start() catch { return }
+    // Prefer compiler diagnostics (e.g. W0110 with its deprecation note)
+    // over lints at the same site, regardless of JSON field order.
+    let mut seen = HashSet[String].create()
+    let mut lints = Vec[String].new()
+    defer { seen.destroy(); lints.destroy() }
     while true {
         let field = cursor.next_object_field() catch { return }
         let Some(key) = field else { break }
-        if key != "diagnostics" && key != "findings" && (nested || key != "targets") {
+        if key != "diagnostics" && key != "lints" && key != "findings" && (nested || key != "targets") {
             cursor.skip_value() catch { return }
             continue
         }
@@ -66,8 +75,12 @@ fn agent_read_envelope(text: String, nested: bool, mut diagnostics: Vec[AgentDia
         while cursor.next_array_elem() catch { return } {
             let entry = cursor.read_raw_value() catch { return }
             if key == "targets" { agent_read_envelope(entry, true, mut diagnostics) }
-            else { agent_read_entry(entry, key == "findings", mut diagnostics) }
+            else if key == "lints" { lints.push(entry) }
+            else { agent_read_entry(entry, key == "findings", false, mut seen, mut diagnostics) }
         }
+    }
+    for i in 0..lints.len() {
+        agent_read_entry(lints.index_get(i), false, true, mut seen, mut diagnostics)
     }
 }
 
@@ -337,7 +350,7 @@ fn agent_expanded(d: AgentDiagnostic) -> String {
     defer json.close()
     cursor.expect_object_start() catch { return d.original }
     json.begin_object()
-    let repair = agent_repair(d.code, d.reason)
+    let repair = if d.hint != "" { d.hint } else { agent_repair(d.code, d.reason) }
     while true {
         let field = cursor.next_object_field() catch { return d.original }
         let Some(key) = field else { break }
