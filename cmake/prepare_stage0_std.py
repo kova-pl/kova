@@ -66,6 +66,10 @@ def seed_compiler_source(name, text):
     # The pinned Stage-0 memory module takes integer arena budgets.
     text = re.sub(r"(ArenaMgr\.(?:create|try_create)\()ByteSize\.b\((\w+)\)\)", r"\1\2)", text)
     text = text.replace("import std.mem.{ByteSize, ArenaMgr", "import std.mem.{ArenaMgr")
+    if name.startswith("v2_"):
+        text = text.replace("limit: ByteSize", "limit: i64")
+        text = text.replace("import std.mem.{ByteSize}\n", "")
+        text = re.sub(r"ByteSize\.b\(([0-9_]+)\)", r"\1", text)
     # The pinned TCP framing API also uses an integer byte limit.
     if name == "persistent_test_host.kova":
         text = text.replace("let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))",
