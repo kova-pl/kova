@@ -531,6 +531,51 @@ class KovaPatchCasTest(unittest.TestCase):
             chk = run_kova(["check", str(src)])
             self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
 
+    def test_const_preserves_trailing_comments_and_adjacent_declaration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "const_comments.kova"
+            declaration = 'const LABEL: String =\n    "left" +\n    "right"'
+            replacement = 'const LABEL: String = "updated"'
+            for comment in ("  // comment for LABEL", "  /* comment for LABEL */"):
+                with self.subTest(comment=comment):
+                    original = ("package main\n\n" + declaration + comment +
+                                "\nfn main() -> i64 { return 0 }\n")
+                    src.write_text(original, encoding="utf-8")
+                    ent = self.inspect_symbol(src, "LABEL")
+                    self.assertEqual(ent["span"]["end_byte"], original.index(comment))
+                    proc = run_kova([
+                        "patch", str(src), "--symbol", "LABEL",
+                        "--expected-body-hash", ent["body_hash"],
+                        "--replacement", replacement,
+                    ])
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(src.read_text(encoding="utf-8"),
+                                     original.replace(declaration, replacement))
+
+    def test_zero_indent_method_and_signature_anchor_survive_recheck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "signature.kova"
+            original = ("package main\n\nstruct Counter { value: i64 }\n"
+                        "impl Counter {\n"
+                        "fn choose(self) -> i64 { return self.value + 1 }\n"
+                        "fn adjacent(self) -> i64 { return self.value }\n"
+                        "}\n"
+                        "fn choose(x: i64) -> i64 { return x }\n"
+                        "fn main() -> i64 { return choose(0) }\n")
+            src.write_text(original, encoding="utf-8")
+            ent = self.inspect_symbol(src, "Counter.choose")
+            proc = run_kova([
+                "patch", str(src), "--symbol", "choose", "--signature", "(self)",
+                "--expected-body-hash", ent["body_hash"],
+                "--body", "{ return self.value + 2 }",
+            ])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = parse_json_stdout(proc)
+            self.assertEqual(result["new_entity"]["qualified_name"], "Counter.choose")
+            self.assertEqual(result["new_entity"]["contract_hash"], ent["contract_hash"])
+            self.assertEqual(src.read_text(encoding="utf-8"),
+                             original.replace("self.value + 1", "self.value + 2"))
+
     def test_impl_method_json_request_and_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "methods.kova"

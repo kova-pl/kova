@@ -233,6 +233,7 @@ fn patch_scan_brace_block(source: String, open_pos: i64, allow_col0_recovery: bo
     let n = str_len(source)
     if open_pos >= n || str_at(source, open_pos) != 123 { return (open_pos, true) }
     let mut depth = 1
+    let mut recovery = -1
     let mut i = open_pos + 1
     while i < n && depth > 0 {
         let ch = str_at(source, i)
@@ -258,15 +259,12 @@ fn patch_scan_brace_block(source: String, open_pos: i64, allow_col0_recovery: bo
             i += 1
             continue
         }
-        if allow_col0_recovery && ch == 10 && i + 1 < n && depth > 0 {
-            let line_start = i + 1
-            if patch_is_top_decl_start(source, line_start) {
-                return (i, true)
-            }
+        if allow_col0_recovery && recovery < 0 && ch == 10 && patch_is_top_decl_start(source, i + 1) {
+            recovery = i
         }
         i += 1
     }
-    if depth != 0 { return (n, true) }
+    if depth != 0 { return (if recovery >= 0 { recovery } else { n }, true) }
     return (i, false)
 }
 
@@ -288,29 +286,56 @@ fn patch_scan_balanced_paren(source: String, open_pos: i64) -> i64 {
     return i
 }
 
-fn patch_scan_statement_end(source: String, start: i64) -> i64 {
+fn patch_scan_statement(source: String, start: i64, multiline: bool) -> (i64, i64) {
     let n = str_len(source)
     let mut i = start
+    let mut token_end = start
+    let mut equals = -1
     let mut paren = 0
     let mut bracket = 0
     let mut brace = 0
     while i < n {
         let ch = str_at(source, i)
-        if ch == 34 || ch == 39 { i = patch_skip_string(source, i); continue }
+        let outer = paren == 0 && bracket == 0 && brace == 0
+        if outer && (ch == 59 || ch == 125 || (!multiline && ch == 10)) { break }
+        if patch_is_space(ch) { i += 1; continue }
         if ch == 47 && i + 1 < n && str_at(source, i + 1) == 47 { i = patch_skip_line_comment(source, i); continue }
         if ch == 47 && i + 1 < n && str_at(source, i + 1) == 42 { i = patch_skip_block_comment(source, i); continue }
-        if ch == 40 { paren += 1; i += 1; continue }
-        if ch == 41 && paren > 0 { paren -= 1; i += 1; continue }
-        if ch == 91 { bracket += 1; i += 1; continue }
-        if ch == 93 && bracket > 0 { bracket -= 1; i += 1; continue }
-        if ch == 123 { brace += 1; i += 1; continue }
-        if ch == 125 && brace > 0 { brace -= 1; i += 1; continue }
-        if paren == 0 && bracket == 0 && brace == 0 {
-            if ch == 10 || ch == 59 { return i }
+        if outer && patch_is_top_decl_start(source, i) {
+            let (word, after_word) = patch_read_word(source, i)
+            let next = patch_skip_ws_and_comments(source, after_word)
+            // A function type can occur in an alias target or an initializer cast.
+            if word == "fn" {
+                if next < n && patch_is_ident_start(str_at(source, next)) { break }
+            } else if word == "extern" || word == "async" {
+                let fn_pos = if next < n && str_at(source, next) == 34 {
+                    patch_skip_ws_and_comments(source, patch_skip_string(source, next))
+                } else { next }
+                let (fn_word, after_fn) = patch_read_word(source, fn_pos)
+                let name_pos = patch_skip_ws_and_comments(source, after_fn)
+                if fn_word == "fn" && name_pos < n && patch_is_ident_start(str_at(source, name_pos)) { break }
+            } else {
+                break
+            }
         }
-        i += 1
+        if outer && ch == 61 && equals < 0 { equals = i }
+        if ch == 40 { paren += 1 }
+        if ch == 41 && paren > 0 { paren -= 1 }
+        if ch == 91 { bracket += 1 }
+        if ch == 93 && bracket > 0 { bracket -= 1 }
+        if ch == 123 { brace += 1 }
+        if ch == 125 && brace > 0 { brace -= 1 }
+        if ch == 34 || ch == 39 {
+            i = patch_skip_string(source, i)
+        } else if patch_is_ident_start(ch) {
+            let (_word, next) = patch_read_word(source, i)
+            i = next
+        } else {
+            i += 1
+        }
+        token_end = i
     }
-    return n
+    return (token_end, equals)
 }
 
 // Find `{` for a function/struct/enum/trait/impl header, stopping on `;` or top-level newline for extern/unit decls.
@@ -533,7 +558,7 @@ fn patch_scan_region(source: String, start: i64, end: i64, owner: String, out: V
                     i = block_end
                     continue
                 } else {
-                    let stmt_end = patch_scan_statement_end(source, after_name)
+                    let (stmt_end, _eq) = patch_scan_statement(source, after_name, false)
                     if decl_name != "" {
                         out.push(patch_make_entity(source, kw, decl_name, owner, eff_doc, eff_decl, stmt_end, stmt_end, false))
                     }
@@ -544,10 +569,8 @@ fn patch_scan_region(source: String, start: i64, end: i64, owner: String, out: V
             if kw == "const" || kw == "type" {
                 let name_pos = patch_skip_ws_and_comments(source, after_kw)
                 let (decl_name, after_name) = patch_read_word(source, name_pos)
-                let stmt_end = patch_scan_statement_end(source, after_name)
-                let mut eq_pos = after_name
-                while eq_pos < stmt_end && str_at(source, eq_pos) != 61 { eq_pos += 1 }
-                let body_pos = if eq_pos < stmt_end { eq_pos } else { stmt_end }
+                let (stmt_end, eq_pos) = patch_scan_statement(source, after_name, true)
+                let body_pos = if eq_pos >= 0 { eq_pos } else { stmt_end }
                 if decl_name != "" {
                     out.push(patch_make_entity(source, kw, decl_name, owner, eff_doc, eff_decl, body_pos, stmt_end, false))
                 }
@@ -1053,12 +1076,15 @@ pub fn patch_apply_in_memory(source: String, req: PatchRequest,
     let new_entities = patch_scan_entities(candidate)
     defer new_entities.drop()
     let mut located_new: Option[PatchEntitySpan] = None
-    if let Ok(ent) = patch_locate_entity(new_entities, req.symbol, req.kind, "") {
+    for ent in new_entities {
+        if ent.kind != target.kind || ent.name != target.name || ent.owner != target.owner { continue }
+        if req.mode == "body" && ent.signature != target.signature { continue }
         let start = if req.mode == "body" { ent.body_start } else { ent.decl_start }
         let end = if req.mode == "body" { ent.body_end } else { ent.decl_end }
         if !ent.unbalanced && start == replacement_start + first_token && end <= replacement_end &&
             trim(str_slice(candidate, end, replacement_end)) == "" {
             located_new = Some(ent)
+            break
         }
     }
     if located_new.is_none() {
