@@ -3,7 +3,7 @@ package kova_stage1
 import v2_contracts
 import v2_memory
 import std.collections.{Vec}
-import std.mem.{ByteSize}
+import std.mem.{ByteSize, ArenaMgr}
 import std.json.{JsonBuilder}
 
 // Owns the independently allocated site table and its strings. The caller
@@ -15,6 +15,20 @@ struct V2AnalysisSnapshot {
     sites: Vec[V2SemanticSite],
 }
 
+// The caller transfers this arena together with the returned site table.
+fn v2_copy_analysis_sites(arena: ArenaMgr, source: Vec[V2SemanticSite]) -> Vec[V2SemanticSite] {
+    // String concatenation materializes each string in the active manager;
+    // retaining a site from the frontend would leave a dangling borrow.
+    return with (mem: arena) {
+        let copy = Vec[V2SemanticSite].new()
+        for site in source {
+            copy.push(V2SemanticSite { path: site.path + "", start: site.start, end: site.end,
+                symbol: site.symbol + "", type_name: site.type_name + "", kind: site.kind + "" })
+        }
+        copy
+    }
+}
+
 fn v2_freeze_analysis(hir: V2TypedHir, revision: i64) -> Result[V2AnalysisSnapshot, String] {
     for site in hir.sites {
         if site.path == "" || site.start < 0 || site.end <= site.start {
@@ -22,16 +36,7 @@ fn v2_freeze_analysis(hir: V2TypedHir, revision: i64) -> Result[V2AnalysisSnapsh
         }
     }
     let manager = try v2_open_analysis(ByteSize.b(268435456))
-    // String concatenation materializes each string in the active manager;
-    // retaining a site from the frontend would leave a dangling borrow.
-    let sites = with (mem: manager.arena) {
-        let copy = Vec[V2SemanticSite].new()
-        for site in hir.sites {
-            copy.push(V2SemanticSite { path: site.path + "", start: site.start, end: site.end,
-                symbol: site.symbol + "", type_name: site.type_name + "", kind: site.kind + "" })
-        }
-        copy
-    }
+    let sites = v2_copy_analysis_sites(manager.arena, hir.sites)
     // HIR completeness covers the accepted program, not the breadth of the
     // IDE index. This first adapter has no reference/target index yet.
     return Ok(V2AnalysisSnapshot { manager: manager, revision: revision, complete: false, sites: sites })
