@@ -14,8 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
 
 
-def run_kova(args, cwd=None):
+def run_kova(args, cwd=None, temp_dir=None):
     env = os.environ.copy()
+    if temp_dir is not None:
+        env.update(TMPDIR=str(temp_dir), TEMP=str(temp_dir), TMP=str(temp_dir))
     return subprocess.run(
         [str(KOVA), *args],
         cwd=str(cwd) if cwd else None,
@@ -205,6 +207,10 @@ class KovaPatchCasTest(unittest.TestCase):
 
     def test_dual_agent_concurrent_disjoint_and_same_entity(self):
         with tempfile.TemporaryDirectory() as tmp:
+            temp_dirs = [Path(tmp) / name for name in ("agent-a", "agent-b")]
+            for temp_dir in temp_dirs:
+                temp_dir.mkdir()
+
             # 1. Disjoint concurrent patches (3 rounds)
             src = Path(tmp) / "concurrent_disjoint.kova"
             for round_idx in range(3):
@@ -225,23 +231,23 @@ class KovaPatchCasTest(unittest.TestCase):
                 ent_r = self.inspect_symbol(src, "right_fn")
                 barrier = threading.Barrier(2)
 
-                def apply_one(sym, h, body):
+                def apply_one(sym, h, body, temp_dir):
                     barrier.wait()
                     return run_kova([
                         "patch", str(src),
                         "--symbol", sym,
                         "--expected-body-hash", h,
                         "--body", body,
-                    ])
+                    ], temp_dir=temp_dir)
 
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     f1 = pool.submit(
                         apply_one, "left_fn", ent_l["body_hash"],
-                        f"{{\n    let v = x + {10 + round_idx}\n    return v\n}}",
+                        f"{{\n    let v = x + {10 + round_idx}\n    return v\n}}", temp_dirs[0],
                     )
                     f2 = pool.submit(
                         apply_one, "right_fn", ent_r["body_hash"],
-                        f"{{\n    let w = y + {20 + round_idx}\n    return w\n}}",
+                        f"{{\n    let w = y + {20 + round_idx}\n    return w\n}}", temp_dirs[1],
                     )
                     p1, p2 = f1.result(), f2.result()
 
@@ -269,18 +275,18 @@ class KovaPatchCasTest(unittest.TestCase):
                 ent = self.inspect_symbol(src_race, "shared")
                 barrier = threading.Barrier(2)
 
-                def race_one(val):
+                def race_one(val, temp_dir):
                     barrier.wait()
                     return run_kova([
                         "patch", str(src_race),
                         "--symbol", "shared",
                         "--expected-body-hash", ent["body_hash"],
                         "--body", f"{{\n    return x + {val}\n}}",
-                    ])
+                    ], temp_dir=temp_dir)
 
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    f1 = pool.submit(race_one, 111)
-                    f2 = pool.submit(race_one, 222)
+                    f1 = pool.submit(race_one, 111, temp_dirs[0])
+                    f2 = pool.submit(race_one, 222, temp_dirs[1])
                     p1, p2 = f1.result(), f2.result()
 
                 r1 = parse_json_stdout(p1, f"race round {round_idx} p1")

@@ -2,12 +2,9 @@ package kova_stage1
 
 import runtime_abi
 import driver_cli
-import host_platform
 import patch_engine
 import std.collections.{Vec}
-import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
-import std.process.{env_get}
 import std.text.{starts_with, ends_with, contains, trim, find_byte_offset, parse_i64}
 
 pub const PATCH_USAGE: String =
@@ -37,50 +34,7 @@ pub const PATCH_USAGE: String =
     "  --request <file.json>           Read structured JSON patch request from file\n" +
     "  --json                          Emit structured JSON output (default)\n"
 
-// --- Cross-Platform OS File Locking (Pure Kova, 0 C/C++ additions) ---
-
-extern "C" fn fileno(file: i64) -> i32
-extern "C" fn flock(fd: i32, operation: i32) -> i32
-extern "C" fn keel_rt_host_errno() -> i32
-
-fn patch_lock_path(canonical_path: String) -> String {
-    let dir = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
-    let base = if dir == "" { "/tmp" } else { dir }
-    let key = sha256_hex(canonical_path)
-    return host_path_join(base, "kova-patch-" + key + ".lock")
-}
-
-fn patch_acquire_os_lock(canonical_path: String) -> Result[i64, String] {
-    if host_os() == "windows" { return Ok(1) }
-    let lock_file = patch_lock_path(canonical_path)
-    let fp = unsafe { fopen(lock_file, "ab") }
-    if fp == 0 {
-        return Err("cannot open OS lock file `" + lock_file + "`")
-    }
-    let fd = unsafe { fileno(fp) }
-    if fd < 0 {
-        let _closed = unsafe { fclose(fp) }
-        return Err("cannot resolve file descriptor for OS lock `" + lock_file + "`")
-    }
-    while true {
-        if unsafe { flock(fd, 2) } == 0 { // LOCK_EX = 2
-            return Ok(fp)
-        }
-        if unsafe { keel_rt_host_errno() } != 4 { // EINTR = 4
-            let _closed = unsafe { fclose(fp) }
-            return Err("cannot acquire exclusive OS flock on `" + lock_file + "`")
-        }
-    }
-    let _closed = unsafe { fclose(fp) }
-    return Err("cannot acquire exclusive OS flock on `" + lock_file + "`")
-}
-
-fn patch_release_os_lock(handle: i64) {
-    if host_os() == "windows" { return }
-    if handle != 0 {
-        let _closed = unsafe { fclose(handle) }
-    }
-}
+extern "C" fn keel_rt_host_lock_file(path: String) -> i64
 
 // --- JSON Serialization Helpers ---
 
@@ -335,9 +289,16 @@ pub fn patch_execute_file(req: PatchRequest,
     let canon = canonical_file(req.file)
     let eff_path = if canon == "" { req.file } else { canon }
 
-    let lock_handle = patch_acquire_os_lock(eff_path) catch err {
+    // Atomic publication replaces the source inode. Keep a separate lock file
+    // beside the canonical source and leave its inode in place between writers.
+    let lock_path = canon + ".patch.lock"
+    let lock_handle = if canon == "" { 0 } else { unsafe { keel_rt_host_lock_file(lock_path) } }
+    if lock_handle == 0 {
+        let err = if canon == "" { "cannot resolve source file `" + req.file + "`" }
+            else { "cannot acquire source lock `" + lock_path + "`" }
         return PatchApplyResult {
-            status: "error", error_code: "LOCK_ERROR", message: err, file: eff_path,
+            status: "error", error_code: if canon == "" { "IO_ERROR" } else { "LOCK_ERROR" },
+            message: err, file: eff_path,
             entity: None, new_entity: None, relocated: false, line_delta: 0,
             expected_body_hash: req.expected_body_hash, actual_body_hash: "",
             expected_contract_hash: req.expected_contract_hash, actual_contract_hash: "",
@@ -346,7 +307,7 @@ pub fn patch_execute_file(req: PatchRequest,
             ignored_sibling_errors: Vec[PatchValidationDiag].new(),
         }
     }
-    defer patch_release_os_lock(lock_handle)
+    defer { unsafe { keel_rt_host_unlock_file(lock_handle) } }
 
     let source = driver_tool_read(eff_path) catch err {
         return PatchApplyResult {
