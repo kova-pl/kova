@@ -1,0 +1,417 @@
+//! SV-01 Proof-Carrying Contract IR & HIR Fact Types (anchored to KOV-1621 ADR).
+//!
+//! Pure-Kova module (zero C/C++, zero Python) extending `stage1.hir_facts` with:
+//! - Proof-carrying fact types (`ProvedNoOverflowFact`, `ProvedInBoundsFact`, `HirProofFlags`)
+//! - Frozen native contract IR nodes (`@requires`, `@ensures`, `@invariant`, `@loop_invariant`,
+//!   `@decreases`, `@model_invariant`)
+//! - Fail-closed conservative unknown arbitration (`UnknownConservative`)
+//! - Stable, arena-free proof site identities (`StableProofSiteId`)
+
+package stage1.hir_facts
+
+import stage1.hir_facts.fact_contract.{
+    FactCoverageStatus, StableItemIdentity, StableLocalIdentity,
+}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+
+pub const SV01_PROOF_FACT_SCHEMA_V1: u32 = 1
+pub const SV01_PROOF_WIRE_FORMAT_V1: String = "kova.sv01.proof_facts.v1"
+
+// Bitmask flags for compact proof-carrying HIR facts consumed by lowering / verifier passes.
+// Any bit absent from `known_mask` is treated as `UnknownConservative` (fail-closed).
+pub const PROOF_FLAG_NO_OVERFLOW: i64 = 1
+pub const PROOF_FLAG_IN_BOUNDS: i64 = 2
+pub const PROOF_FLAG_NON_ZERO_DIVISOR: i64 = 4
+pub const PROOF_FLAG_VALID_SHIFT: i64 = 8
+pub const PROOF_FLAG_CONTRACT_DISCHARGED: i64 = 16
+pub const PROOF_FLAG_ALL_DEFINED: i64 = 31
+
+pub enum Sv01DiagCode {
+    Ok,
+    UnknownConservative,
+    ResultOutsideEnsures,
+    OldOutsideEnsures,
+    ImpureContractExpr,
+    LoopClauseMissingTarget,
+    InvalidExprIndex,
+    InvalidStableIdentity,
+    TrustedWithoutReason,
+    WireSchemaMismatch,
+    WireDigestMismatch,
+    WireMalformed,
+}
+
+pub enum ProofDischargeKind {
+    UnprovedConservative,
+    IntervalAbstractDomain,
+    SmtZ3QfBv,
+    SmtZ3QfAbv,
+    ContractAssumed,
+    TrustedAxiom,
+}
+
+pub enum ProofStatus {
+    Proved,
+    Refuted,
+    UnknownConservative,
+    BudgetExceeded,
+}
+
+pub enum IntWidthKind {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+pub enum ArithmeticOpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    Neg,
+}
+
+pub enum ContractClauseKind {
+    Requires,
+    Ensures,
+    Invariant,
+    LoopInvariant,
+    Decreases,
+    ModelInvariant,
+}
+
+pub enum ContractExprKind {
+    BoolLit,
+    IntLit,
+    VarRef,
+    ResultRef,
+    OldRef,
+    LenOf,
+    UnaryNot,
+    UnaryNeg,
+    BinAdd,
+    BinSub,
+    BinMul,
+    CmpEq,
+    CmpNe,
+    CmpLt,
+    CmpLe,
+    CmpGt,
+    CmpGe,
+    LogicAnd,
+    LogicOr,
+    LogicImplies,
+}
+
+/// Stable, arena-independent identifier for a verification obligation site in HIR.
+/// Never carries transient pointer addresses or arena slot indices.
+pub struct StableProofSiteId {
+    pub owner_item_key: String,
+    pub scope_ordinal: u32,
+    pub site_ordinal: u32,
+    pub ir_kind: String,
+}
+
+/// Closed integer interval `[lo, hi]` with explicit lattice bottom (unreachable) and top (unknown).
+pub struct IntInterval {
+    pub lo: i64 = 0,
+    pub hi: i64 = 0,
+    pub is_bottom: bool = false,
+    pub is_top: bool = true,
+}
+
+/// Machine-checkable witness metadata attached to a proof-carrying fact.
+pub struct ProofWitness {
+    pub status: ProofStatus = ProofStatus.UnknownConservative,
+    pub discharge_kind: ProofDischargeKind = ProofDischargeKind.UnprovedConservative,
+    pub proof_digest_hex: String = "",
+    pub solver_steps: i64 = 0,
+    pub is_sound_for_codegen: bool = false,
+}
+
+/// Proof-carrying arithmetic overflow fact (`proved_no_overflow`).
+pub struct ProvedNoOverflowFact {
+    pub site_id: StableProofSiteId,
+    pub op: ArithmeticOpKind,
+    pub width: IntWidthKind,
+    pub lhs_interval: IntInterval,
+    pub rhs_interval: IntInterval,
+    pub result_interval: IntInterval,
+    pub proved_no_overflow: bool,
+    pub witness: ProofWitness,
+}
+
+/// Proof-carrying indexing / slice bounds fact (`proved_in_bounds`).
+pub struct ProvedInBoundsFact {
+    pub site_id: StableProofSiteId,
+    pub buffer_root: StableLocalIdentity,
+    pub index_interval: IntInterval,
+    pub length_interval: IntInterval,
+    pub proved_in_bounds: bool,
+    pub witness: ProofWitness,
+}
+
+/// Compact summary of proof-carrying facts at an HIR site for codegen / verifier consumers.
+pub struct HirProofFlags {
+    pub proved_no_overflow: bool = false,
+    pub proved_in_bounds: bool = false,
+    pub known_mask: i64 = 0,
+    pub proved_mask: i64 = 0,
+    pub coverage: FactCoverageStatus = FactCoverageStatus.UnknownConservative,
+}
+
+/// Flat-pool expression node for typed contract IR (`@requires`, `@ensures`, `@invariant`, etc.).
+pub struct ContractExprNode {
+    pub kind: ContractExprKind,
+    pub int_val: i64 = 0,
+    pub bool_val: bool = false,
+    pub name: String = "",
+    pub lhs: i64 = -1,
+    pub rhs: i64 = -1,
+}
+
+/// One typed contract clause attached to a function, loop, or nominal type.
+pub struct ContractClauseIr {
+    pub clause_id: u32,
+    pub kind: ContractClauseKind,
+    pub root_expr: i64,
+    pub source_text: String,
+    pub loop_ordinal: i64 = -1,
+    pub uses_result: bool = false,
+    pub uses_old: bool = false,
+    pub is_pure: bool = true,
+    pub status: ProofStatus = ProofStatus.UnknownConservative,
+}
+
+/// Function-level contract bundle bound to a `StableItemIdentity`.
+pub struct FunctionContractIr {
+    pub item: StableItemIdentity,
+    pub clauses: Vec[ContractClauseIr],
+    pub exprs: Vec[ContractExprNode],
+    pub is_trusted: bool = false,
+    pub trusted_reason: String = "",
+}
+
+@pure
+@no_suspend
+pub fn stable_proof_site_valid(site: StableProofSiteId) -> bool {
+    return site.owner_item_key != "" && site.ir_kind != ""
+}
+
+@pure
+@no_suspend
+pub fn stable_proof_site_eq(left: StableProofSiteId, right: StableProofSiteId) -> bool {
+    return left.owner_item_key == right.owner_item_key &&
+        left.scope_ordinal == right.scope_ordinal &&
+        left.site_ordinal == right.site_ordinal &&
+        left.ir_kind == right.ir_kind
+}
+
+pub fn stable_proof_site_key(site: StableProofSiteId) -> String {
+    let scope_i64 = builtin.to[i64](site.scope_ordinal)
+    let site_i64 = builtin.to[i64](site.site_ordinal)
+    return site.owner_item_key + "#" + fmt_i64(scope_i64) + ":" + fmt_i64(site_i64) + "@" + site.ir_kind
+}
+
+@pure
+@no_suspend
+pub fn stable_item_identity_valid(item: StableItemIdentity) -> bool {
+    return item.package_path != "" && item.item_kind != "" &&
+        item.canonical_name != "" && item.signature_digest_hex != ""
+}
+
+@pure
+@no_suspend
+pub fn stable_item_identity_eq(left: StableItemIdentity, right: StableItemIdentity) -> bool {
+    return left.package_path == right.package_path &&
+        left.item_kind == right.item_kind &&
+        left.canonical_name == right.canonical_name &&
+        left.signature_digest_hex == right.signature_digest_hex &&
+        left.ir_schema_version == right.ir_schema_version
+}
+
+/// Fail-closed capability gate for proof-carrying flags.
+/// Only `required_mask == 0` passes unconditionally; negative values, undefined bits,
+/// and any unknown required bit fail closed with `Err(UnknownConservative)`.
+@pure
+@no_suspend
+pub fn proof_flag_grant(flags: HirProofFlags, required_mask: i64) -> Result[bool, Sv01DiagCode] {
+    if required_mask == 0 {
+        return Ok(true)
+    }
+    if required_mask < 0 || (required_mask & PROOF_FLAG_ALL_DEFINED) != required_mask {
+        return Err(Sv01DiagCode.UnknownConservative)
+    }
+    let is_unknown = match flags.coverage {
+        .CoveredExact => false,
+        .UnknownConservative => true,
+    }
+    if is_unknown {
+        return Err(Sv01DiagCode.UnknownConservative)
+    }
+    if (required_mask & flags.known_mask) != required_mask {
+        return Err(Sv01DiagCode.UnknownConservative)
+    }
+    return Ok((required_mask & flags.proved_mask) == required_mask)
+}
+
+@pure
+@no_suspend
+pub fn int_width_bits(width: IntWidthKind) -> i64 {
+    return match width {
+        .I8 => 8,
+        .I16 => 16,
+        .I32 => 32,
+        .I64 => 64,
+        .U8 => 8,
+        .U16 => 16,
+        .U32 => 32,
+        .U64 => 64,
+    }
+}
+
+@pure
+@no_suspend
+pub fn int_width_signed(width: IntWidthKind) -> bool {
+    return match width {
+        .I8 => true,
+        .I16 => true,
+        .I32 => true,
+        .I64 => true,
+        .U8 => false,
+        .U16 => false,
+        .U32 => false,
+        .U64 => false,
+    }
+}
+
+@pure
+@no_suspend
+pub fn int_width_tag(width: IntWidthKind) -> String {
+    return match width {
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+    }
+}
+
+@pure
+@no_suspend
+pub fn arith_op_tag(op: ArithmeticOpKind) -> String {
+    return match op {
+        .Add => "add",
+        .Sub => "sub",
+        .Mul => "mul",
+        .Div => "div",
+        .Rem => "rem",
+        .Shl => "shl",
+        .Shr => "shr",
+        .Neg => "neg",
+    }
+}
+
+@pure
+@no_suspend
+pub fn contract_clause_tag(kind: ContractClauseKind) -> String {
+    return match kind {
+        .Requires => "requires",
+        .Ensures => "ensures",
+        .Invariant => "invariant",
+        .LoopInvariant => "loop_invariant",
+        .Decreases => "decreases",
+        .ModelInvariant => "model_invariant",
+    }
+}
+
+@pure
+@no_suspend
+pub fn proof_status_tag(status: ProofStatus) -> String {
+    return match status {
+        .Proved => "proved",
+        .Refuted => "refuted",
+        .UnknownConservative => "unknown_conservative",
+        .BudgetExceeded => "budget_exceeded",
+    }
+}
+
+@pure
+@no_suspend
+pub fn discharge_kind_tag(kind: ProofDischargeKind) -> String {
+    return match kind {
+        .UnprovedConservative => "unproved_conservative",
+        .IntervalAbstractDomain => "interval_abstract_domain",
+        .SmtZ3QfBv => "smt_z3_qf_bv",
+        .SmtZ3QfAbv => "smt_z3_qf_abv",
+        .ContractAssumed => "contract_assumed",
+        .TrustedAxiom => "trusted_axiom",
+    }
+}
+
+/// Validates a single typed contract clause against KOV-1621 frozen contract semantics.
+@pure
+@no_suspend
+pub fn validate_contract_clause(clause: ContractClauseIr, expr_count: i64) -> Sv01DiagCode {
+    if !clause.is_pure {
+        return Sv01DiagCode.ImpureContractExpr
+    }
+    if clause.root_expr < 0 || clause.root_expr >= expr_count {
+        return Sv01DiagCode.InvalidExprIndex
+    }
+    let is_ensures = match clause.kind {
+        .Ensures => true,
+        _ => false,
+    }
+    if clause.uses_result && !is_ensures {
+        return Sv01DiagCode.ResultOutsideEnsures
+    }
+    if clause.uses_old && !is_ensures {
+        return Sv01DiagCode.OldOutsideEnsures
+    }
+    let needs_loop = match clause.kind {
+        .LoopInvariant => true,
+        .Decreases => true,
+        _ => false,
+    }
+    if needs_loop && clause.loop_ordinal < 0 {
+        return Sv01DiagCode.LoopClauseMissingTarget
+    }
+    return Sv01DiagCode.Ok
+}
+
+/// Validates an entire function contract bundle including its stable identity and all clauses.
+pub fn validate_function_contract(contract: FunctionContractIr) -> Sv01DiagCode {
+    if !stable_item_identity_valid(contract.item) {
+        return Sv01DiagCode.InvalidStableIdentity
+    }
+    if contract.is_trusted && contract.trusted_reason == "" {
+        return Sv01DiagCode.TrustedWithoutReason
+    }
+    let expr_count = contract.exprs.len()
+    let mut i = 0
+    while i < contract.clauses.len() {
+        let diag = validate_contract_clause(contract.clauses.index_get(i), expr_count)
+        let is_ok = match diag {
+            .Ok => true,
+            _ => false,
+        }
+        if !is_ok {
+            return diag
+        }
+        i += 1
+    }
+    return Sv01DiagCode.Ok
+}
