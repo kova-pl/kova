@@ -94,17 +94,28 @@ fn http_io_error(error: HttpErr) -> IoErr {
     }
 }
 
+// A single nonblocking read on a plain HTTP socket. Never bypass TLS.
+@no_suspend
+extern "C" fn kova_pal_http_recv(fd: i64, data: usize, size: i32) -> i64
+@no_suspend
+extern "C" fn kova_pal_http_shutdown_write(fd: i64) -> void
+
 struct HttpSocketTag {}
 
 struct HttpSocket {
     handle: OpaqueHandle[HttpSocketTag],
     limits: HttpLimits,
     managed: bool,
+    // Borrowed only while the owning wire is live.
+    plain_fd: i64 = -1,
 }
 
 impl HttpSocket {
     fn open(stream: TcpStream, tls: i64, host: String) -> HttpSocket {
-        return HttpSocket.from_handle(unsafe { keel_http_wire_open(stream.__borrow_fd(), tls, host) })
+        let fd = stream.__borrow_fd()
+        let mut socket = HttpSocket.from_handle(unsafe { keel_http_wire_open(fd, tls, host) })
+        if tls == 0 { socket.plain_fd = fd }
+        return socket
     }
 
     fn try_open(stream: TcpStream, tls: i64, host: String) -> Result[HttpSocket, HttpErr] {
@@ -118,10 +129,11 @@ impl HttpSocket {
     }
 
     fn open_peer(peer: i64, tls: i64) -> Result[HttpKeepAliveConn, HttpErr] {
-        let stream = unsafe { TcpStream.__from_fd()(keel_http_peer_fd(peer)) }
-        let remote = http_peer_addr(stream)
+        let fd = unsafe { keel_http_peer_fd(peer) }
+        let remote = http_peer_addr(unsafe { TcpStream.__from_fd()(fd) })
         let handle = unsafe { keel_http_wire_open_peer(peer, tls) }
-        let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle), limits: HttpLimits.defaults(), managed: true }
+        let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle),
+            limits: HttpLimits.defaults(), managed: true, plain_fd: if tls == 0 { fd } else { -1 } }
         socket.check()?
         return Ok(HttpKeepAliveConn { socket: socket, peer: remote })
     }
@@ -174,6 +186,13 @@ impl HttpSocket {
     }
 
     fn receive_head(self, request: bool) -> Result[Option[WireHead], HttpErr] {
+        let Some(raw) = try self.receive_raw_head(request) else { return Ok(None) }
+        return Ok(Some(try split_head(raw)))
+    }
+
+    // Keep the bounded scan separate from parsing Content-Length. Both can
+    // report MessageTooLarge, but only a scan overflow is a header limit.
+    fn receive_raw_head(self, request: bool) -> Result[Option[String], HttpErr] {
         let handle = self.handle.raw()
         let limit = max_head_bytes()
         let used = unsafe { keel_http_wire_scan_begin(handle, if request { 1 } else { 0 }, limit) }
@@ -193,6 +212,31 @@ impl HttpSocket {
         let _ = http_wire_read(handle, mut head_bytes, pos)?
         let raw = head_bytes.to_str() catch { return Err(HttpErr.Malformed) }
         return Ok(Some(split_head(raw)?))
+    }
+
+    fn reject_request(self, error: HttpErr, headers: bool) -> void {
+        let reply = http_request_error_response(error, headers)
+        if reply != "" {
+            self.send_text(reply) catch { self.disconnect(); return }
+            self.shutdown_write_and_drain()
+        }
+        self.disconnect()
+    }
+
+    // Finish the response before closing. A write-side shutdown makes the
+    // bounded read drain safe for large rejected request payloads.
+    fn shutdown_write_and_drain(self) -> void {
+        if self.plain_fd < 0 || !self.is_open() { return }
+        unsafe { kova_pal_http_shutdown_write(self.plain_fd) }
+        let mut scratch = Bytes.try_with_capacity(4096) catch { return }
+        defer scratch.drop()
+        let address = builtin.addr(scratch.as_mut_ptr())
+        let mut reads = 0
+        while reads < 16 {
+            if unsafe { kova_pal_http_recv(self.plain_fd, address, 4096) } <= 0 { break }
+            reads += 1
+        }
+    }
     }
 
     fn read_block(self, dst: usize, max_bytes: ByteSize) -> Result[i64, HttpErr] {
@@ -227,6 +271,8 @@ pub struct HttpBodyReader {
     budget: i64,
     chunked: bool,
     chunk_end: bool,
+    request: bool = false,
+    trailers: bool = false,
     close_delimited: bool,
     close_after: bool,
     done: bool,
@@ -282,6 +328,7 @@ impl HttpBodyReader {
             self.chunk_end = true
             return Ok(void)
         }
+        self.trailers = true
         let mut trailers = 0
         while true {
             self.read_chunk_line(mut line)?
@@ -335,7 +382,8 @@ impl HttpBodyReader {
 
     fn read_span(mut self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
         return Ok(self.read_checked(dst, max_bytes) catch error {
-            self.socket.disconnect()
+            if self.request { self.socket.reject_request(error, self.trailers) }
+            else { self.socket.disconnect() }
             return Err(error)
         })
     }
@@ -469,23 +517,43 @@ impl HttpKeepAliveConn {
 
     fn open_request(self) -> Result[Option[HttpIncomingRequest], HttpErr] {
         if self.socket.handle.raw() == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+<<<<<<< HEAD
         let Some(head) = self.socket.receive_head(true)? else {
             self.socket.disconnect()
             return Ok(None)
         }
         let line = parse_request_line(head)?
         let body = HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)?
+=======
+        let next = self.socket.receive_raw_head(true) catch error {
+            self.socket.reject_request(error, true)
+            return Err(error)
+        }
+        let Some(raw) = next else {
+            self.socket.disconnect()
+            return Ok(None)
+        }
+        let incoming = self.parse_request(raw) catch error {
+            self.socket.reject_request(error, false)
+            return Err(error)
+        }
+        return Ok(Some(incoming))
+    }
+
+    fn parse_request(self, raw: String) -> Result[HttpIncomingRequest, HttpErr] {
+        let head = try split_head(raw)
+        let line = try parse_request_line(head)
+        let mut body = try HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)
+        body.request = true
+>>>>>>> 9f11fe2a8 (fix(http): send terminal request errors before disconnecting (KOV-1745))
         self.socket.set_request(!head.fields.close_connection, line.method == "HEAD")
-        return Ok(Some(HttpIncomingRequest {
+        return Ok(HttpIncomingRequest {
             method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body, peer: self.peer,
-        }))
+        })
     }
 
     pub fn next_request_stream(self) -> Result[Option[HttpIncomingRequest], HttpErr] {
-        let next = self.open_request() catch error {
-            self.socket.disconnect()
-            return Err(error)
-        }
+        let next = try self.open_request()
         let Some(incoming) = next else { return Ok(None) }
         if !self.socket.admit() {
             self.socket.disconnect()
@@ -495,6 +563,7 @@ impl HttpKeepAliveConn {
     }
 
     pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
+<<<<<<< HEAD
         return self.__next_request_in(None)
     }
 
@@ -505,6 +574,9 @@ impl HttpKeepAliveConn {
             self.socket.disconnect()
             return Err(error)
         }
+=======
+        let next = try self.open_request()
+>>>>>>> 9f11fe2a8 (fix(http): send terminal request errors before disconnecting (KOV-1745))
         let Some(mut incoming) = next else { return Ok(None) }
         let body = incoming.body.collect(arena)?
         if !self.socket.admit() {

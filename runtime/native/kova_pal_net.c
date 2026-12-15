@@ -119,6 +119,10 @@ void* kova_pal_http_cache_cell(void (*destroy)(void*)) {
     return &cache;
 }
 
+void kova_pal_http_shutdown_write(int64_t fd) {
+    shutdown((keel_socket_t)fd, KOVA_SHUT_WR);
+}
+
 void kova_pal_http_interrupt(int64_t fd, bool both) {
     shutdown((keel_socket_t)fd, both ? KOVA_SHUT_BOTH : KOVA_SHUT_READ);
 }
