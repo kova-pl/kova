@@ -91,9 +91,15 @@ class FetchSeedsTests(unittest.TestCase):
         (self.assets / "kova_rt_seed.bc").write_bytes(data)
         with self.manifest.open("a") as stream:
             stream.write(metadata("rt_bitcode", "kova_rt_seed.bc", data))
-        self.run_fetch("--seed-dir", str(self.assets), "--verify-only")
+        paths = json.loads(self.run_fetch("--seed-dir", str(self.assets), "--verify-only", "--format", "json").stdout)
+        self.assertEqual(paths["rt_bitcode"], str((self.assets / "kova_rt_seed.bc").resolve()))
+        snapshot = self.root / "build" / "verified-rt.bc"
+        self.run_fetch("--verify-file", str(self.assets / "kova_rt_seed.bc"), "--kind", "rt_bitcode", "--output", str(snapshot))
+        self.assertEqual(snapshot.read_bytes(), data)
         (self.assets / "kova_rt_seed.bc").write_bytes(b"bad")
         self.run_fetch("--seed-dir", str(self.assets), "--verify-only", ok=False)
+        self.run_fetch("--verify-file", str(self.assets / "kova_rt_seed.bc"), "--kind", "rt_bitcode", "--output", str(snapshot), ok=False)
+        self.assertFalse(snapshot.exists())
 
     def test_renamed_manifest_assets_are_returned(self):
         for old, new in (("stage1_seed.kir", "renamed.kir"), ("stage1_seed.bc", "renamed.bc")):
