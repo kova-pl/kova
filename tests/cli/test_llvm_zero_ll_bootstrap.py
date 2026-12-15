@@ -101,6 +101,9 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
                         self.command(clang, f"--target={triple}", "-x", "ir", "-c", assembly, "-o", output)
                         artifacts.append(output.read_bytes())
                 self.assertTrue(artifacts[0].startswith(magic))
+                if triple == "x86_64-pc-windows-msvc":
+                    # Clang can stamp each COFF header with a different Unix second.
+                    artifacts = [obj[:4] + b"\0" * 4 + obj[8:] for obj in artifacts]
                 self.assertEqual(*artifacts)
                 info = self.command(readobj, "--file-headers", "--symbols", output, read=True)
                 self.assertIn(machine, info)
