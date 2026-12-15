@@ -970,7 +970,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_capturing_callback.kova E0729
     verify_stage1_v02_case check v02_neg_closure_arena_escape.kova E0707
     verify_stage1_v02_case check v02_neg_indexed_vec_closure_escape.kova E0707
-    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.kova E0712
     verify_stage1_v02_case check v02_neg_method_receiver_closure_escape.kova E0707
     verify_stage1_v02_case check v02_neg_method_push_closure_escape.kova E0707
     verify_stage1_v02_case run v02_pos_closure_arena_placement.kova
