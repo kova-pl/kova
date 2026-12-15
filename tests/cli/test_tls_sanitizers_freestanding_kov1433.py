@@ -96,6 +96,10 @@ class Kov1433Tests(unittest.TestCase):
         self.assertIn(expected, [item["code"] for item in diagnostics], diagnostics)
 
     def tool(self, name):
+        if name == "wasm-ld":
+            override = os.environ.get("KEEL_WASM_LD") or os.environ.get("WASM_LD")
+            if override:
+                return override
         path = shutil.which(name)
         if not path:
             self.skipTest(f"{name} is required")
