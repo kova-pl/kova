@@ -1,0 +1,254 @@
+//! Kubernetes health probe state machine & HTTP adapter (`/startupz`, `/readyz`, `/livez`).
+//!
+//! Design invariants (anti-storm & anti-cascade):
+//! 1. `/startupz`: 503 during boot initialization; permanently 200 after `mark_started()`.
+//! 2. `/readyz`: bound to admission control capacity AND `Draining` lifecycle state.
+//!    Transitions to 503 immediately on `begin_drain()` or admission saturation so K8s
+//!    stops routing new traffic while allowing in-flight requests to drain with zero drops.
+//! 3. `/livez`: bound strictly to local scheduler progress heartbeat (`std.obs.ProgressProvider`),
+//!    NEVER to downstream I/O or overload state. Prevents K8s restart storms and cascading avalanches.
+
+package x.otel
+
+import std.http.{HttpRequest, HttpResponse}
+import std.json.{JsonBuilder}
+import std.obs.{ProgressProvider}
+
+pub enum LifecyclePhase {
+    Starting,
+    Serving,
+    Draining,
+    Stopped,
+}
+
+pub struct ProbeOutcome {
+    pub healthy: bool,
+    pub http_status: i64,
+    pub reason: String,
+}
+
+pub struct ProbeStateMachine {
+    pub phase: LifecyclePhase,
+    pub started: bool,
+    pub active_inflight: i64,
+    pub max_inflight: i64,
+    pub admission_open: bool,
+    pub overload_shedding: bool,
+    pub downstream_degraded: bool,
+    pub drain_started_mono_ns: u64,
+    pub last_heartbeat_mono_ns: u64,
+    pub heartbeat_timeout_ns: u64,
+    pub scheduler_ticks: u64,
+    pub progress: ProgressProvider,
+    pub scheduler_stalled: bool,
+    pub total_admitted: i64,
+    pub total_completed: i64,
+    pub total_rejected: i64,
+}
+
+impl ProbeStateMachine {
+    pub fn new(
+        max_inflight: i64,
+        max_stall_streak: i64,
+        heartbeat_timeout_ns: u64,
+        init_mono_ns: u64,
+    ) -> ProbeStateMachine {
+        let limit = if max_inflight > 0 { max_inflight } else { 1024 }
+        let timeout = if heartbeat_timeout_ns > 0 { heartbeat_timeout_ns } else { 15000000000 }
+        return ProbeStateMachine {
+            phase: LifecyclePhase.Starting,
+            started: false,
+            active_inflight: 0,
+            max_inflight: limit,
+            admission_open: true,
+            overload_shedding: false,
+            downstream_degraded: false,
+            drain_started_mono_ns: 0,
+            last_heartbeat_mono_ns: init_mono_ns,
+            heartbeat_timeout_ns: timeout,
+            scheduler_ticks: 0,
+            progress: ProgressProvider.new(max_stall_streak),
+            scheduler_stalled: false,
+            total_admitted: 0,
+            total_completed: 0,
+            total_rejected: 0,
+        }
+    }
+
+    /// Complete startup initialization and transition to `Serving`.
+    pub fn mark_started(mut self, now_mono_ns: u64) -> void {
+        self.started = true
+        self.phase = LifecyclePhase.Serving
+        self.last_heartbeat_mono_ns = now_mono_ns
+        self.scheduler_ticks += 1
+        let _ = self.progress.observe(self.scheduler_ticks, 0, 0)
+        self.scheduler_stalled = false
+    }
+
+    /// Record a scheduler progress heartbeat. Advances the monotonic tick sequence
+    /// so `/livez` knows the runtime scheduler is making forward progress.
+    pub fn record_scheduler_heartbeat(
+        mut self,
+        completed_seq: u64,
+        pending_work: i64,
+        oldest_age_ns: u64,
+        now_mono_ns: u64,
+    ) -> void {
+        let snap = self.progress.observe(completed_seq, pending_work, oldest_age_ns)
+        if completed_seq > self.scheduler_ticks || pending_work == 0 {
+            self.scheduler_ticks = completed_seq
+            self.last_heartbeat_mono_ns = now_mono_ns
+        }
+        self.scheduler_stalled = snap.circuit_tripped
+    }
+
+    /// Mark downstream dependency health (intentionally decoupled from `/livez`).
+    pub fn set_downstream_degraded(mut self, degraded: bool) -> void {
+        self.downstream_degraded = degraded
+    }
+
+    /// Toggle admission overload shedding (affects `/readyz`, never `/livez`).
+    pub fn set_overload_shedding(mut self, shedding: bool) -> void {
+        self.overload_shedding = shedding
+    }
+
+    /// Enter graceful `Draining` state (e.g. on SIGTERM / preStop).
+    /// Immediately flips `/readyz` to 503 while preserving `/livez` 200 and
+    /// allowing all `active_inflight` requests to finish cleanly.
+    pub fn begin_drain(mut self, now_mono_ns: u64) -> void {
+        self.phase = LifecyclePhase.Draining
+        self.admission_open = false
+        self.drain_started_mono_ns = now_mono_ns
+    }
+
+    /// Try to admit a new incoming request. Rejects when not `Serving`, when
+    /// `Draining`, when shedding overload, or at `max_inflight`.
+    pub fn try_admit_request(mut self) -> bool {
+        let is_serving = match self.phase {
+            LifecyclePhase.Serving => true,
+            _ => false,
+        }
+        if !is_serving || !self.admission_open || self.overload_shedding || self.active_inflight >= self.max_inflight {
+            self.total_rejected += 1
+            return false
+        }
+        self.active_inflight += 1
+        self.total_admitted += 1
+        return true
+    }
+
+    /// Mark one in-flight request completed.
+    pub fn complete_request(mut self) -> void {
+        if self.active_inflight > 0 {
+            self.active_inflight -= 1
+        }
+        self.total_completed += 1
+        let is_draining = match self.phase {
+            LifecyclePhase.Draining => true,
+            _ => false,
+        }
+        if is_draining && self.active_inflight == 0 {
+            self.phase = LifecyclePhase.Stopped
+        }
+    }
+
+    /// Returns true once `begin_drain` was called and all in-flight work reached 0.
+    pub fn is_drain_complete(self) -> bool {
+        return match self.phase {
+            LifecyclePhase.Stopped => self.active_inflight == 0,
+            LifecyclePhase.Draining => self.active_inflight == 0,
+            _ => false,
+        }
+    }
+
+    /// Evaluate `/startupz`.
+    pub fn check_startupz(self) -> ProbeOutcome {
+        if self.started {
+            return ProbeOutcome { healthy: true, http_status: 200, reason: "started" }
+        }
+        return ProbeOutcome { healthy: false, http_status: 503, reason: "starting" }
+    }
+
+    /// Evaluate `/readyz` (admission control + Draining gate).
+    pub fn check_readyz(self) -> ProbeOutcome {
+        match self.phase {
+            LifecyclePhase.Starting => {
+                return ProbeOutcome { healthy: false, http_status: 503, reason: "starting" }
+            }
+            LifecyclePhase.Draining => {
+                return ProbeOutcome { healthy: false, http_status: 503, reason: "draining" }
+            }
+            LifecyclePhase.Stopped => {
+                return ProbeOutcome { healthy: false, http_status: 503, reason: "stopped" }
+            }
+            LifecyclePhase.Serving => {}
+        }
+        if !self.admission_open {
+            return ProbeOutcome { healthy: false, http_status: 503, reason: "admission_closed" }
+        }
+        if self.overload_shedding {
+            return ProbeOutcome { healthy: false, http_status: 503, reason: "overload_shedding" }
+        }
+        if self.active_inflight >= self.max_inflight {
+            return ProbeOutcome { healthy: false, http_status: 503, reason: "admission_saturated" }
+        }
+        return ProbeOutcome { healthy: true, http_status: 200, reason: "ready" }
+    }
+
+    /// Evaluate `/livez` (strictly bound to scheduler progress heartbeat, never downstream I/O).
+    pub fn check_livez(self, now_mono_ns: u64) -> ProbeOutcome {
+        if self.scheduler_stalled {
+            return ProbeOutcome { healthy: false, http_status: 503, reason: "scheduler_stalled" }
+        }
+        if now_mono_ns > self.last_heartbeat_mono_ns &&
+            (now_mono_ns - self.last_heartbeat_mono_ns) > self.heartbeat_timeout_ns {
+            return ProbeOutcome { healthy: false, http_status: 503, reason: "scheduler_heartbeat_timeout" }
+        }
+        return ProbeOutcome { healthy: true, http_status: 200, reason: "alive" }
+    }
+}
+
+fn phase_name(phase: LifecyclePhase) -> String {
+    return match phase {
+        LifecyclePhase.Starting => "starting",
+        LifecyclePhase.Serving => "serving",
+        LifecyclePhase.Draining => "draining",
+        LifecyclePhase.Stopped => "stopped",
+    }
+}
+
+@io
+fn build_probe_http_response(probe_name: String, outcome: ProbeOutcome, state: ProbeStateMachine) -> HttpResponse {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("probe", probe_name)
+    b.field_bool("healthy", outcome.healthy)
+    b.field_str("reason", outcome.reason)
+    b.field_str("phase", phase_name(state.phase))
+    b.field_i64("active_inflight", state.active_inflight)
+    b.field_i64("max_inflight", state.max_inflight)
+    b.field_bool("downstream_degraded", state.downstream_degraded)
+    b.end_object()
+    let resp = HttpResponse.json_with_status(outcome.http_status, b.finish())
+    return resp.with_header("Cache-Control", "no-store")
+}
+
+/// Pure-Kova HTTP adapter for Kubernetes `/startupz`, `/readyz`, and `/livez`.
+/// Returns `Some(HttpResponse)` if `req.path` matches a probe endpoint, else `None`.
+@io
+pub fn handle_k8s_probe_http(
+    state: ProbeStateMachine,
+    req: HttpRequest,
+    now_mono_ns: u64,
+) -> Option[HttpResponse] {
+    if req.path == "/startupz" {
+        return Some(build_probe_http_response("startupz", state.check_startupz(), state))
+    }
+    if req.path == "/readyz" {
+        return Some(build_probe_http_response("readyz", state.check_readyz(), state))
+    }
+    if req.path == "/livez" {
+        return Some(build_probe_http_response("livez", state.check_livez(now_mono_ns), state))
+    }
+    return None
+}
