@@ -1,0 +1,107 @@
+package kova_stage1
+
+import v2_contracts
+import hir
+import state
+import pir_abi_image
+import kir_verify_borrow
+import stage1.pir.pir_model.{PirDigest}
+import std.collections.{HashMap, Vec}
+import std.text.{byte_len}
+
+// This initial producer accepts only one source-level shape. The token gate
+// rejects declarations and annotations the image cannot yet represent; all
+// executable facts still come from the completed semantic/HIR tables.
+fn v2_single_main_tokens(input_scope: InputScope, path: String) -> bool {
+    let tokens = token_buffer_of(input_scope)
+    let expected = ["fn", "main", "(", ")", "->", "i64", "{", "return", "", "}"]
+    let mut n = 0
+    for i in 0..ivec_len(tokens.tok_kinds) {
+        if svec_get(tokens.tok_files, i) != path { continue }
+        let kind = ivec_get(tokens.tok_kinds, i)
+        if kind == 0 { continue }
+        if n >= 10 { return false }
+        if n == 8 {
+            if kind != 2 { return false }
+        } else if token_text(tokens, i) != expected[n] { return false }
+        n += 1
+    }
+    return n == 10
+}
+
+fn v2_primitive_types() -> Vec[PirAbiType] {
+    let types = Vec[PirAbiType].new()
+    let names = ["void", "bool", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize", "f32", "f64", "char", "String", "bytes", "mem", "internal_error", "unknown"]
+    for name in names {
+        types.push(PirAbiType {
+            kind: name, name: name, abi_slot: types.len(),
+            fields: Vec[PirAbiField].new(), cases: Vec[PirAbiSignature].new(), members: Vec[i64].new(),
+        })
+    }
+    return types
+}
+
+// Bodies, reads and digest maps remain owned by the frontend request. The
+// returned ABI, sites and effects are owned by this result.
+fn v2_capture_typed_hir(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
+                        eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope,
+                        request_scope: RequestScope) -> Result[V2TypedHir, String] {
+    if error_count(report_scope) != 0 { return Err("unsupported: frontend has errors") }
+    let Some(bodies) = st_hir_frontend_bodies(request_scope) else { return Err("unsupported: typed body capture unavailable") }
+    let Some(reads) = st_kpir_read_capture(request_scope) else { return Err("unsupported: declaration read capture unavailable") }
+    if !st_thread_local_order(eval_scope).is_empty() { return Err("unsupported: thread locals") }
+    let id = lookup_fn(decl_table_of(decl_scope), "main")
+    if id < 0 { return Err("unsupported: missing main") }
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    if pos < 0 { return Err("unsupported: synthetic main") }
+    let tokens = token_buffer_of(input_scope)
+    let path = svec_get(tokens.tok_files, pos)
+    if !v2_single_main_tokens(input_scope, path) { return Err("unsupported: source exceeds single main subset") }
+    if ivec_len(fn_param_types(decl_scope, id)) != 0 ||
+        ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, fn_ret(decl_table_of(decl_scope), id)) != "i64" {
+        return Err("unsupported: main signature")
+    }
+    let mut found = false
+    for body in bodies {
+        if body.symbol != "main" { continue }
+        if found || body.result_type != "i64" || body.statements.len() != 1 ||
+            !body.arguments.is_empty() || !body.inline_blocks.is_empty() || !body.match_arms.is_empty() {
+            return Err("unsupported: main body shape")
+        }
+        let stmt = body.statements.index_get(0)
+        if stmt.opcode != "RET" || stmt.place != -1 || stmt.value < 0 || stmt.value >= body.expressions.len() {
+            return Err("unsupported: main return")
+        }
+        let expr = body.expressions.index_get(stmt.value)
+        if expr.type_name != "i64" { return Err("unsupported: return type") }
+        if let HirFrontendValue.Integer(_) = expr.value { found = true }
+        else { return Err("unsupported: nonliteral return") }
+    }
+    if !found { return Err("unsupported: missing typed main body") }
+
+    let path_copy = path + ""
+    let mut image = PirAbiImage {
+        version: 2, package_name: package_name(input_scope, pos) + "", global_text: "", cleanup_push_compat: false,
+        types: v2_primitive_types(), functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(),
+        files: HashMap[i64, String].new(), cgu_contracts: HashMap[String, String].new(), cgu_owners: HashMap[String, String].new(),
+    }
+    let _file = image.files.insert(0, path_copy)
+    image.functions.push(PirAbiFunc {
+        signature: PirAbiSignature { name: "main", result: 5, params: Vec[PirAbiField].new() },
+        is_extern: false, location: PirAbiLocation { file_id: 0, line: token_line(tokens, pos), column: ivec_get(tokens.tok_cols, pos) },
+        source_file: path_copy, locations: Vec[PirAbiLocation].new(),
+    })
+    let sites = Vec[V2SemanticSite].new()
+    let start = ivec_get(tokens.tok_offsets, pos)
+    sites.push(V2SemanticSite { path: path_copy, start: start, end: start + byte_len(token_text(tokens, pos)),
+        symbol: "main", type_name: "i64", kind: "definition" })
+    let effects = stage1_pir_contracts(input_scope, decl_scope, frame_scope, request_scope)
+    return Ok(V2TypedHir { declarations: image, bodies: bodies, thread_local: false, digests: reads.digests,
+        sites: sites, complete: true, reads: Some(reads.rows), effects: Some(effects) })
+}
+
+fn v2_drop_typed_hir(hir: V2TypedHir) {
+    pir_drop_abi(hir.declarations)
+    hir.sites.drop()
+    if let Some(effects) = hir.effects { effects.drop() }
+}
