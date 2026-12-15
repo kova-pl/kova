@@ -145,7 +145,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     let name = peek_text(st)
     advance(st)
-    if name == "own" && ivec_get(st.tok_kinds, pos + 1) == TOK_IDENT {
+    if name == "own" && ivec_get(st_slot(st, ST_TOK_KINDS), pos + 1) == TOK_IDENT {
         report_syntax_migration(st, pos, "own")
         return parse_primary_type(st)
     }
@@ -163,9 +163,9 @@ fn parse_primary_type(st: CompilerState) -> i64 {
             return -1
         }
     }
-    let trait_ty = read_state_cell(st.active_trait)
+    let trait_ty = st_slot(st, ST_ACTIVE_TRAIT)
     if trait_ty >= 0 && str_eq(name, "Self") {
-        let implementation = read_state_cell(st.active_impl)
+        let implementation = st_slot(st, ST_ACTIVE_IMPL)
         if consume_kind(st, TOK_DOT) {
             let member_pos = cur_pos(st)
             let member = peek_text(st)
@@ -184,13 +184,13 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         }
         return trait_projection(st, pos, trait_ty, -1)
     }
-    let impl_owner = read_state_cell(st.active_impl_owner)
+    let impl_owner = st_slot(st, ST_ACTIVE_IMPL_OWNER)
     if impl_owner >= 0 && str_eq(name, "Self") {
         return impl_owner
     }
-    let parameter = type_parameter_index(st, read_state_cell(st.active_type_params), name)
+    let parameter = type_parameter_index(st, st_slot(st, ST_ACTIVE_TYPE_PARAMS), name)
     if parameter >= 0 {
-        if const_parameter_type(st, ivec_get(read_state_cell(st.active_type_params), parameter)) >= 0 {
+        if const_parameter_type(st, ivec_get(st_slot(st, ST_ACTIVE_TYPE_PARAMS), parameter)) >= 0 {
             report_error_at(st, pos, "E0872", "a const parameter is a value, not a type")
             return -1
         }
@@ -222,7 +222,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         let before = ivec_len(aggregate_table(st))
         let slot = intern_type(st, pos, AGG_MAYBE_UNINIT, parts)
         if ivec_len(aggregate_table(st)) > before {
-            let _decl = svec_push(st.closure_structs, maybe_uninit_declaration(st, slot))
+            let _decl = svec_push(st_slot(st, ST_CLOSURE_STRUCTS), maybe_uninit_declaration(st, slot))
         }
         return slot
     }
@@ -314,28 +314,28 @@ fn scoped_mut_callback_mismatch(st: CompilerState, pos: i64) {
 // Type spans are also reparsed for generic specialization and metadata
 // stubs. Recognize their enclosing named parameter list in the token stream.
 fn scoped_mut_parameter_type(st: CompilerState, pos: i64) -> bool {
-    if pos < 3 || ivec_get(st.tok_kinds, pos - 1) != TOK_COLON { return false }
+    if pos < 3 || ivec_get(st_slot(st, ST_TOK_KINDS), pos - 1) != TOK_COLON { return false }
     let mut cursor = pos - 3
     let mut depth = 0
     while cursor >= 0 {
-        let kind = ivec_get(st.tok_kinds, cursor)
+        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), cursor)
         if kind == TOK_LBRACE || kind == TOK_RBRACE { return false }
         if kind == TOK_RPAREN || kind == TOK_RBRACKET { depth += 1 }
         if kind == TOK_LPAREN || kind == TOK_LBRACKET {
             if depth == 0 {
                 if kind != TOK_LPAREN || cursor < 2 { return false }
                 cursor -= 1
-                if ivec_get(st.tok_kinds, cursor) == TOK_RBRACKET {
+                if ivec_get(st_slot(st, ST_TOK_KINDS), cursor) == TOK_RBRACKET {
                     depth = 1
                     cursor -= 1
                     while cursor >= 0 && depth > 0 {
-                        let bracket = ivec_get(st.tok_kinds, cursor)
+                        let bracket = ivec_get(st_slot(st, ST_TOK_KINDS), cursor)
                         if bracket == TOK_RBRACKET { depth += 1 }
                         if bracket == TOK_LBRACKET { depth -= 1 }
                         cursor -= 1
                     }
                 }
-                return cursor > 0 && ivec_get(st.tok_kinds, cursor) == TOK_IDENT &&
+                return cursor > 0 && ivec_get(st_slot(st, ST_TOK_KINDS), cursor) == TOK_IDENT &&
                     token_text(st, cursor - 1) == "fn"
             }
             depth -= 1
@@ -352,21 +352,21 @@ const SCOPED_MUT_INFER_RETURN: i64 = 32
 fn scoped_mut_type_syntax(st: CompilerState, start: i64) -> (i64, i64) {
     if start < 0 { return (0, -1) }
     let mut i = start
-    if ivec_get(st.tok_kinds, i) == TOK_AT {
-        while ivec_get(st.tok_kinds, i) == TOK_AT && ivec_get(st.tok_kinds, i + 1) == TOK_IDENT {
+    if ivec_get(st_slot(st, ST_TOK_KINDS), i) == TOK_AT {
+        while ivec_get(st_slot(st, ST_TOK_KINDS), i) == TOK_AT && ivec_get(st_slot(st, ST_TOK_KINDS), i + 1) == TOK_IDENT {
             i += 2
         }
     }
-    if token_text(st, i) != "fn" || ivec_get(st.tok_kinds, i + 1) != TOK_LPAREN { return (0, -1) }
+    if token_text(st, i) != "fn" || ivec_get(st_slot(st, ST_TOK_KINDS), i + 1) != TOK_LPAREN { return (0, -1) }
     i += 2
     let mut depth = 0
     let mut param = 0
     let mut first = true
     let mut mask = 0
-    while ivec_get(st.tok_kinds, i) != TOK_EOF {
-        let kind = ivec_get(st.tok_kinds, i)
+    while ivec_get(st_slot(st, ST_TOK_KINDS), i) != TOK_EOF {
+        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), i)
         if depth == 0 && kind == TOK_RPAREN {
-            return (mask, if ivec_get(st.tok_kinds, i + 1) == TOK_ARROW { i + 2 } else { -1 })
+            return (mask, if ivec_get(st_slot(st, ST_TOK_KINDS), i + 1) == TOK_ARROW { i + 2 } else { -1 })
         }
         if depth == 0 && first {
             if param < 55 && token_text(st, i) == "mut" { mask = mask | (1 << param) }
@@ -514,14 +514,14 @@ fn record_trait_bounds(st: CompilerState, pos: i64, parameters: i64, args: i64) 
             let _site = ivec_push(check, pos)
             let _bound = ivec_push(check, parameter + 2)
             let _argument = ivec_push(check, ivec_get(args, i))
-            let _check = ivec_push(st.pending_trait_bounds, check)
+            let _check = ivec_push(st_slot(st, ST_PENDING_TRAIT_BOUNDS), check)
         }
         i += 1
     }
 }
 
 fn validate_trait_bounds(st: CompilerState) {
-    let pending = st.pending_trait_bounds
+    let pending = st_slot(st, ST_PENDING_TRAIT_BOUNDS)
     let mut i = 0
     while i < ivec_len(pending) {
         let check = ivec_get(pending, i)
@@ -567,9 +567,9 @@ struct TypeAliasRhsList {
 // stack lets nested arguments, tuples, arrays, and callbacks expose their type
 // names without nesting calls to parse_type or crossing into the next item.
 fn collect_type_alias_dependencies(st: CompilerState, alias: i64, mut work: Vec[TypeAliasDependency]) {
-    let suppression = read_state_cell(st.suppress_diagnostics)
-    write_state_cell(st.suppress_diagnostics, 1)
-    defer write_state_cell(st.suppress_diagnostics, suppression)
+    let suppression = st_slot(st, ST_SUPPRESS_DIAGNOSTICS)
+    st_set_slot(st, ST_SUPPRESS_DIAGNOSTICS, 1)
+    defer st_set_slot(st, ST_SUPPRESS_DIAGNOSTICS, suppression)
     let lists = Vec[TypeAliasRhsList].new()
     defer lists.drop()
     let first_edge = work.len()
@@ -650,8 +650,8 @@ fn collect_type_alias_dependencies(st: CompilerState, alias: i64, mut work: Vec[
             let name = peek_text(st)
             if consume_kind(st, TOK_DERIVE_TYPE) { need_type = false; continue }
             if !consume_kind(st, TOK_IDENT) { break }
-            let trait_ty = read_state_cell(st.active_trait)
-            if name == "Self" && (trait_ty >= 0 || read_state_cell(st.active_impl_owner) >= 0) {
+            let trait_ty = st_slot(st, ST_ACTIVE_TRAIT)
+            if name == "Self" && (trait_ty >= 0 || st_slot(st, ST_ACTIVE_IMPL_OWNER) >= 0) {
                 if consume_kind(st, TOK_DOT) { let _member = consume_kind(st, TOK_IDENT) }
             } else if type_parameter_index(st, parameters, name) < 0 &&
                 (trait_ty < 0 || find_member_name(trait_assoc_names(st, trait_ty), name) < 0) {
@@ -710,11 +710,11 @@ fn parse_parameter_arguments(st: CompilerState, parameters: i64, offset: i64) ->
 }
 
 fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -> i64 {
-    if let Some(arena) = st.contract_declaration_arena {
-        let mut declaration = st
-        declaration.contract_declaration_arena = None
+    if let Some(arena) = st_contract_declaration_arena(st) {
+        st_set_contract_declaration_arena(st, None)
+        defer st_set_contract_declaration_arena(st, Some(arena))
         return with (mem: arena) {
-            instantiate_aggregate(declaration, pos, name, copy_number_row(args))
+            instantiate_aggregate(st, pos, name, copy_number_row(args))
         }
     }
     let template = lookup_aggregate_template(st, name)
@@ -756,7 +756,7 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
     if existing >= 0 {
         return existing
     }
-    let depth = read_state_cell(st.aggregate_specialization_depth)
+    let depth = st_slot(st, ST_AGGREGATE_SPECIALIZATION_DEPTH)
     if depth == MAX_AGGREGATE_SPECIALIZATION_DEPTH {
         report_error_at(st, pos, "E0202", "aggregate specialization is recursively expanding")
         return -1
@@ -768,20 +768,20 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
     }
     record_trait_bounds(st, pos, parameters, args)
     let saved = cur_pos(st)
-    let old_parameters = read_state_cell(st.active_type_params)
-    let old_args = read_state_cell(st.active_type_args)
-    let request = read_state_cell(st.alias_request)
-    write_state_cell(st.alias_request, -1)
-    write_state_cell(st.active_type_params, parameters)
-    write_state_cell(st.active_type_args, args)
-    write_state_cell(st.aggregate_specialization_depth, depth + 1)
+    let old_parameters = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
+    let old_args = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let request = st_slot(st, ST_ALIAS_REQUEST)
+    st_set_slot(st, ST_ALIAS_REQUEST, -1)
+    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
+    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, args)
+    st_set_slot(st, ST_AGGREGATE_SPECIALIZATION_DEPTH, depth + 1)
     set_pos(st, ivec_get(template, 3))
     let _ok = parse_aggregate_body(st, aggregate_entry(st, ty), true)
     set_pos(st, saved)
-    write_state_cell(st.active_type_params, old_parameters)
-    write_state_cell(st.active_type_args, old_args)
-    write_state_cell(st.aggregate_specialization_depth, depth)
-    write_state_cell(st.alias_request, request)
+    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_parameters)
+    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    st_set_slot(st, ST_AGGREGATE_SPECIALIZATION_DEPTH, depth)
+    st_set_slot(st, ST_ALIAS_REQUEST, request)
     if depth == 0 && _ok { synthesize_pending_generic_derives(st) }
     return ty
 }
@@ -827,17 +827,17 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
     if start < 0 { return true }
     let mut i = start
     while i < end {
-        if ivec_get(st.tok_kinds, i) == TOK_INC {
+        if ivec_get(st_slot(st, ST_TOK_KINDS), i) == TOK_INC {
             report_error_at(st, pos, "E0804", "struct field default must be a pure compile-time constant")
             return false
         }
         i += 1
     }
     let saved = cur_pos(st)
-    let saved_diagnostics = read_state_cell(st.suppress_diagnostics)
+    let saved_diagnostics = st_slot(st, ST_SUPPRESS_DIAGNOSTICS)
     let errors = error_count(st)
     if saved_diagnostics == 0 {
-        write_state_cell(st.suppress_diagnostics, DIAGNOSTICS_CYCLES_ONLY)
+        st_set_slot(st, ST_SUPPRESS_DIAGNOSTICS, DIAGNOSTICS_CYCLES_ONLY)
     }
     set_pos(st, start)
     // Preserve the field default's direct concatenation restriction without
@@ -854,7 +854,7 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
         coerced = read_state_cell(vm.failed) == 0
         if coerced { actual = checked.ty }
     }
-    write_state_cell(st.suppress_diagnostics, saved_diagnostics)
+    st_set_slot(st, ST_SUPPRESS_DIAGNOSTICS, saved_diagnostics)
     set_pos(st, saved)
     // A dependency cycle is already diagnosed at the edge that closed it.
     if error_count(st) != errors { return false }
@@ -873,8 +873,8 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
 fn record_pending_struct_default(st: CompilerState, pos: i64, field_ty: i64,
                                  start: i64, end: i64) {
     let mut i = 0
-    while i < ivec_len(st.pending_struct_defaults) {
-        let entry = ivec_get(st.pending_struct_defaults, i)
+    while i < ivec_len(st_slot(st, ST_PENDING_STRUCT_DEFAULTS)) {
+        let entry = ivec_get(st_slot(st, ST_PENDING_STRUCT_DEFAULTS), i)
         if ivec_get(entry, 1) == field_ty && ivec_get(entry, 2) == start && ivec_get(entry, 3) == end {
             return
         }
@@ -885,14 +885,14 @@ fn record_pending_struct_default(st: CompilerState, pos: i64, field_ty: i64,
     let _type = ivec_push(entry, field_ty)
     let _start = ivec_push(entry, start)
     let _end = ivec_push(entry, end)
-    let _entry = ivec_push(st.pending_struct_defaults, entry)
+    let _entry = ivec_push(st_slot(st, ST_PENDING_STRUCT_DEFAULTS), entry)
 }
 
 fn validate_pending_struct_defaults(st: CompilerState) {
-    write_state_cell(st.struct_defaults_sealed, 1)
+    st_set_slot(st, ST_STRUCT_DEFAULTS_SEALED, 1)
     let mut i = 0
-    while i < ivec_len(st.pending_struct_defaults) {
-        let entry = ivec_get(st.pending_struct_defaults, i)
+    while i < ivec_len(st_slot(st, ST_PENDING_STRUCT_DEFAULTS)) {
+        let entry = ivec_get(st_slot(st, ST_PENDING_STRUCT_DEFAULTS), i)
         let _valid = validate_struct_field_default(st, ivec_get(entry, 0), ivec_get(entry, 1),
             ivec_get(entry, 2), ivec_get(entry, 3))
         i += 1
@@ -935,7 +935,7 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         if consume_kind(st, TOK_EQ) {
             default_start = cur_pos(st)
             default_end = comptime_expression_end(st, true)
-            if read_state_cell(st.struct_defaults_sealed) == 0 {
+            if st_slot(st, ST_STRUCT_DEFAULTS_SEALED) == 0 {
                 record_pending_struct_default(st, field_pos, field_ty, default_start, default_end)
             } else {
                 let _valid_default = validate_struct_field_default(st, field_pos, field_ty, default_start, default_end)

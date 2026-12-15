@@ -318,7 +318,7 @@ fn bmeta_read_struct(st: CompilerState, meta: CompilerState, out: i64, node: i64
     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(meta, bmeta_field(meta, node, "invariant_sealed")) || bmeta_record_invariant(meta, node) {
-        sym_index_insert(st.bmeta_invariant_types, package_symbol(owner, name), 0)
+        sym_index_insert(st_slot(st, ST_BMETA_INVARIANT_TYPES), package_symbol(owner, name), 0)
     }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     if bmeta_flag(meta, bmeta_field(meta, node, "view")) { buf_push_str(out, "@view ") }
@@ -593,8 +593,8 @@ fn bmeta_read_const(meta: CompilerState, out: i64, node: i64) {
 
 fn imported_impl(st: CompilerState, trait_name: String, receiver: String) -> i64 {
     let mut i = 0
-    while i < ivec_len(st.imported_impls) {
-        let entry = ivec_get(st.imported_impls, i)
+    while i < ivec_len(st_slot(st, ST_IMPORTED_IMPLS)) {
+        let entry = ivec_get(st_slot(st, ST_IMPORTED_IMPLS), i)
         if str_eq(svec_get(entry, 0), trait_name) && metadata_patterns_overlap(st, svec_get(entry, 1), receiver) {
             return entry
         }
@@ -896,13 +896,13 @@ fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: Str
     let _trait = svec_push(entry, trait_name)
     let _receiver = svec_push(entry, receiver)
     let _owner = svec_push(entry, owner)
-    let _entry = ivec_push(st.imported_impls, entry)
+    let _entry = ivec_push(st_slot(st, ST_IMPORTED_IMPLS), entry)
 }
 
 fn bmeta_source_has_word(source: CompilerState, word: String) -> bool {
     let mut i = 0
-    while i < ivec_len(source.tok_kinds) {
-        if ivec_get(source.tok_kinds, i) == TOK_IDENT && str_eq(token_text(source, i), word) {
+    while i < ivec_len(st_slot(source, ST_TOK_KINDS)) {
+        if ivec_get(st_slot(source, ST_TOK_KINDS), i) == TOK_IDENT && str_eq(token_text(source, i), word) {
             return true
         }
         i += 1
@@ -913,6 +913,7 @@ fn bmeta_source_has_word(source: CompilerState, word: String) -> bool {
 fn bmeta_valid_private_source(text: String, declaration: String) -> bool {
     if str_eq(text, "") { return false }
     let source: CompilerState = st_new(false)
+    defer st_free(source)
     lex_source(source, text, "<private comptime metadata>")
     if error_count(source) != 0 { return false }
     return bmeta_source_has_word(source, declaration) && !bmeta_source_has_word(source, "pub")
@@ -945,6 +946,7 @@ fn bmeta_read_private_list(st: CompilerState, meta: CompilerState, out: i64, sum
 fn bmeta_module_source(st: CompilerState, data: String, file: String,
                       logical_name: String, imports: String) -> String {
     let meta: CompilerState = st_new(false)
+    defer st_free(meta)
     lex_source(meta, data, file)
     let document = bmeta_json_value(meta, 0)
     if ivec_get(document, 0) != TOK_LBRACE || peek_kind(meta) != TOK_EOF ||
@@ -1022,8 +1024,8 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
                 if qualified {
                     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                     let identity = bmeta_string(meta, bmeta_field(meta, node, "canonical_id"))
-                    let index = svec_push(st.bmeta_alias_identities, identity)
-                    sym_index_insert(st.bmeta_alias_index, package_symbol(owner, name), index)
+                    let index = svec_push(st_slot(st, ST_BMETA_ALIAS_IDENTITIES), identity)
+                    sym_index_insert(st_slot(st, ST_BMETA_ALIAS_INDEX), package_symbol(owner, name), index)
                 }
                 bmeta_read_alias(meta, out, node)
             } else if category == 1 {
@@ -1048,7 +1050,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
                     let mask = bmeta_number(meta, bmeta_field(meta, node, "drop_body_effects"))
                     let symbol = bmeta_string(meta, bmeta_field(meta, node, "symbol"))
                     if mask >= 0 && (mask & ~BODY_EFFECT_ALL) == 0 && symbol != "" {
-                        sym_index_insert(st.bmeta_drop_effects, symbol, mask)
+                        sym_index_insert(st_slot(st, ST_BMETA_DROP_EFFECTS), symbol, mask)
                     }
                 }
                 bmeta_read_method(meta, out, node, qualified)
@@ -1083,7 +1085,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             }
             if !qualified {
                 let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
-                sym_index_insert(st.bmeta_private_layouts, package_symbol(owner, name), 0)
+                sym_index_insert(st_slot(st, ST_BMETA_PRIVATE_LAYOUTS), package_symbol(owner, name), 0)
             }
             if kind == "enum" { bmeta_read_enum(meta, out, node) }
             else { bmeta_read_struct(st, meta, out, node, owner) }
@@ -1103,17 +1105,17 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     }
     let fingerprint = bmeta_string(meta, bmeta_field(meta, document, "fingerprint"))
     if !str_eq(fingerprint, "") {
-        if read_state_cell(st.bmeta_contracts) == 0 { write_state_cell(st.bmeta_contracts, sym_index_new()) }
-        let index = svec_push(st.bmeta_contract_hashes, fingerprint)
-        sym_index_insert(read_state_cell(st.bmeta_contracts), owner, index)
+        if st_slot(st, ST_BMETA_CONTRACTS) == 0 { st_set_slot(st, ST_BMETA_CONTRACTS, sym_index_new()) }
+        let index = svec_push(st_slot(st, ST_BMETA_CONTRACT_HASHES), fingerprint)
+        sym_index_insert(st_slot(st, ST_BMETA_CONTRACTS), owner, index)
     }
     return buf_as_str(out)
 }
 
 fn bmeta_package_experimental(st: CompilerState, owner: String) -> String {
-    let marker = sym_index_find(st.experimental_packages, owner)
+    let marker = sym_index_find(st_slot(st, ST_EXPERIMENTAL_PACKAGES), owner)
     if marker <= 0 { return "" }
-    return ",\"experimental\":" + bmeta_quote(svec_get(st.experimental_reasons, marker - 1))
+    return ",\"experimental\":" + bmeta_quote(svec_get(st_slot(st, ST_EXPERIMENTAL_REASONS), marker - 1))
 }
 
 fn bmeta_experimental(marker: i64, st: CompilerState) -> String {
@@ -1268,9 +1270,9 @@ fn bmeta_target_extension(st: CompilerState, owner: i64) -> String {
             if scoped { features = features + "," }
             features = features + "\"target_layout\""
             layout = ",\"target_layout\":{" +
-                "\"pointer_width\":" + svec_get(st.target_config, 2) +
-                ",\"target_arch\":" + bmeta_quote(svec_get(st.target_config, 1)) +
-                ",\"target_os\":" + bmeta_quote(svec_get(st.target_config, 0)) + "}"
+                "\"pointer_width\":" + svec_get(st_slot(st, ST_TARGET_CONFIG), 2) +
+                ",\"target_arch\":" + bmeta_quote(svec_get(st_slot(st, ST_TARGET_CONFIG), 1)) +
+                ",\"target_os\":" + bmeta_quote(svec_get(st_slot(st, ST_TARGET_CONFIG), 0)) + "}"
             break
         }
         ty += 1
@@ -1293,16 +1295,16 @@ fn bmeta_signature_has_scoped_mut(st: CompilerState, signature: i64) -> bool {
 
 fn bmeta_scoped_mut_package(st: CompilerState, owner: i64) -> bool {
     let mut i = 0
-    while i < ivec_len(st.declarations) {
-        let entry = ivec_get(st.declarations, i)
+    while i < ivec_len(st_slot(st, ST_DECLARATIONS)) {
+        let entry = ivec_get(st_slot(st, ST_DECLARATIONS), i)
         let id = ivec_get(entry, 0)
-        if bmeta_is_export(st, owner, ivec_get(st.fn_positions, id), ivec_get(st.fn_flags, id)) &&
+        if bmeta_is_export(st, owner, ivec_get(st_slot(st, ST_FN_POSITIONS), id), ivec_get(st_slot(st, ST_FN_FLAGS), id)) &&
             bmeta_signature_has_scoped_mut(st, ivec_get(entry, 1)) { return true }
         i += 1
     }
     i = 0
-    while i < ivec_len(st.fn_templates) {
-        let entry = ivec_get(st.fn_templates, i)
+    while i < ivec_len(st_slot(st, ST_FN_TEMPLATES)) {
+        let entry = ivec_get(st_slot(st, ST_FN_TEMPLATES), i)
         if bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 6)) &&
             bmeta_signature_has_scoped_mut(st, ivec_get(entry, 3)) { return true }
         i += 1
@@ -1440,6 +1442,7 @@ fn bmeta_read_schema(meta: CompilerState, out: i64, schema: i64) {
 fn bmeta_valid_comptime_body(body: String) -> bool {
     if !str_starts_with(body, "{") { return false }
     let source: CompilerState = st_new(false)
+    defer st_free(source)
     lex_source(source, body, "<comptime metadata>")
     if error_count(source) != 0 { return false }
     return skip_braced_body(source) && peek_kind(source) == 0
@@ -1480,9 +1483,9 @@ fn bmeta_check_requirements(st: CompilerState, meta: CompilerState, record: i64,
     let arch = bmeta_field(meta, layout, "target_arch")
     let width = bmeta_field(meta, layout, "pointer_width")
     if ivec_get(layout, 0) != TOK_LBRACE ||
-        (os != 0 && !str_eq(bmeta_string(meta, os), svec_get(st.target_config, 0))) ||
-        (arch != 0 && !str_eq(bmeta_string(meta, arch), svec_get(st.target_config, 1))) ||
-        (width != 0 && !str_eq(i64_text(bmeta_number(meta, width)), svec_get(st.target_config, 2))) {
+        (os != 0 && !str_eq(bmeta_string(meta, os), svec_get(st_slot(st, ST_TARGET_CONFIG), 0))) ||
+        (arch != 0 && !str_eq(bmeta_string(meta, arch), svec_get(st_slot(st, ST_TARGET_CONFIG), 1))) ||
+        (width != 0 && !str_eq(i64_text(bmeta_number(meta, width)), svec_get(st_slot(st, ST_TARGET_CONFIG), 2))) {
         report_error(st, "E0891", file, 1, 1, "imported metadata uses an incompatible target layout")
         return false
     }
@@ -1589,6 +1592,7 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64, v3: bool) -> bool {
         let mut mask = 0
         if suspend_contains(ty, "fn(") && suspend_contains(ty, "mut ") {
             let source = st_new(false)
+            defer st_free(source)
             lex_source(source, ty, "<metadata callback type>")
             let (actual, _) = scoped_mut_type_syntax(source, 0)
             mask = actual

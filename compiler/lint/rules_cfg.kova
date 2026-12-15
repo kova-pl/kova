@@ -21,11 +21,11 @@ const LINT_FLOW_STRING_RESET: i64 = 26
 const LINT_FLOW_STRING_GROW: i64 = 27
 
 fn lint_flow_active(st: CompilerState) -> bool {
-    return st.hir_lint_findings.is_some() && read_state_cell(st.move_flow) != 0
+    return st_hir_lint_findings(st).is_some() && st_slot(st, ST_MOVE_FLOW) != 0
 }
 
 fn lint_flow_event(st: CompilerState, kind: i64, binding: i64, pos: i64) -> i64 {
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     let node = flow_node(graph, kind, binding, pos)
     flow_step(st, node)
     return ivec_get(ivec_get(graph, 0), node)
@@ -34,18 +34,18 @@ fn lint_flow_event(st: CompilerState, kind: i64, binding: i64, pos: i64) -> i64 
 fn lint_flow_binding_event(st: CompilerState, kind: i64, binding: i64, pos: i64) {
     if binding < 0 || !lint_flow_active(st) { return }
     if kind != LINT_FLOW_WRITE && !lint_resource(st, var_type(st, binding)) { return }
-    let _event = lint_flow_event(st, kind, ivec_get(st.var_positions, binding), pos)
+    let _event = lint_flow_event(st, kind, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding), pos)
 }
 
 fn lint_legacy_close(st: CompilerState, pos: i64, owner: i64, id: i64, receiver: String) {
     if !lint_flow_active(st) || !has_receiver(st, id) ||
         ivec_get(fn_param_types(st, id), 0) != owner { return }
-    let method = token_text(st, ivec_get(st.fn_positions, id))
+    let method = token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id))
     if method != "destroy" && method != "close" { return }
     // A consuming receiver is handled by its ownership event. For legacy
     // handles, by-value close is the cleanup endpoint only if the owner
     // does not declare a distinct destructor.
-    if ivec_get(ivec_get(st.fn_moves, id), 0) == 0 &&
+    if ivec_get(ivec_get(st_slot(st, ST_FN_MOVES), id), 0) == 0 &&
         (method == "destroy" || !lint_resource_method(st, owner, "destroy")) {
         lint_flow_binding_event(st, LINT_FLOW_RELEASE, operand_binding(st, receiver, false), pos)
     }
@@ -61,9 +61,9 @@ fn hir_lint_local(st: CompilerState, id: i64, param: bool, mut_self: bool) {
     if !lint_flow_active(st) { return }
     let ty = var_type(st, id)
     if !var_mutable(st, id) && (param || !lint_resource(st, ty)) { return }
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     let bindings = ivec_get(graph, 14)
-    let pos = ivec_get(st.var_positions, id)
+    let pos = ivec_get(st_slot(st, ST_VAR_POSITIONS), id)
     let _pos = ivec_push(bindings, pos)
     let _ty = ivec_push(bindings, ty)
     let _mut = ivec_push(bindings, flag(var_mutable(st, id)))
@@ -286,23 +286,23 @@ fn lint_check_mutability(st: CompilerState, output: Vec[DriverToolDiagnostic], l
     let pos = local.span_pos
     if !local.is_mut || local.is_param || local.is_mut_self || writes.contains(pos) || pos <= 0 ||
         token_text(st, pos - 1) != "mut" || token_text(st, pos - 2) != "let" { return }
-    let file = svec_get(st.tok_files, pos)
+    let file = svec_get(st_slot(st, ST_TOK_FILES), pos)
     let source = lint_source(st, file)
     let start = token_offset(st, pos - 1)
     let mut end = start + 3
     while end < token_offset(st, pos) && (str_at(source, end) == 32 || str_at(source, end) == 9) { end += 1 }
     lint_push(st, output, "W0103", "variable `" + local.name + "` does not need to be mutable",
-        file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(local.name), "Remove `mut`", start, end, "")
+        file, token_line(st, pos), ivec_get(st_slot(st, ST_TOK_COLS), pos), str_len(local.name), "Remove `mut`", start, end, "")
 }
 
 // Analyze a per-function typed binding table while frontend type identities
 // and the corresponding CFG are still available.
 fn hir_lint_finish_flow(st: CompilerState, graph: i64) {
-    let Some(output) = st.hir_lint_findings else { return }
+    let Some(output) = st_hir_lint_findings(st) else { return }
     if graph == 0 || error_count(st) != 0 { return }
-    let id = read_state_cell(st.current_fn_id)
-    let pos = if id >= 0 { ivec_get(st.fn_positions, id) } else { -1 }
-    if pos >= 0 && lint_bundled_file(st, pos, svec_get(st.tok_files, pos)) { return }
+    let id = st_slot(st, ST_CURRENT_FN_ID)
+    let pos = if id >= 0 { ivec_get(st_slot(st, ST_FN_POSITIONS), id) } else { -1 }
+    if pos >= 0 && lint_bundled_file(st, pos, svec_get(st_slot(st, ST_TOK_FILES), pos)) { return }
     let cfg = lint_project_cfg(graph)
     defer lint_destroy_cfg(cfg)
     let seen = lint_cfg_reachable(cfg)

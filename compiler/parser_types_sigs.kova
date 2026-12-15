@@ -34,7 +34,7 @@ fn parse_closure_parameters(st: CompilerState, expected: i64, positions: i64, pa
             if scoped { ty = raw_pointer_type(st, pos, ty, true) }
         } else if aggregate_kind(st, expected) == 12 && index < ivec_len(types) {
             ty = ivec_get(types, index)
-        } else if read_state_cell(st.select_handler) != 0 {
+        } else if st_slot(st, ST_SELECT_HANDLER) != 0 {
             ty = 0
         } else {
             report_error_at(st, pos, "E0202", "cannot infer the type of closure parameter `" +
@@ -57,8 +57,8 @@ fn parameter_use(moves: i64, index: i64) -> i64 {
 
 fn mutable_value_parameter(st: CompilerState, id: i64, index: i64) -> bool {
     return (!has_receiver(st, id) || index != 0) &&
-        ivec_get(ivec_get(st.fn_param_mut, id), index) != 0 &&
-        ivec_get(ivec_get(st.fn_moves, id), index) == 0
+        ivec_get(ivec_get(st_slot(st, ST_FN_PARAM_MUT), id), index) != 0 &&
+        ivec_get(ivec_get(st_slot(st, ST_FN_MOVES), id), index) == 0
 }
 
 // Match the seed's two private bootstrap signatures exactly. Both still
@@ -76,8 +76,8 @@ fn bootstrap_ffi_record(st: CompilerState, ty: i64, pkg: String, name: String, f
 }
 
 fn bootstrap_foreign_signature(st: CompilerState, id: i64) -> bool {
-    let pos: i64 = ivec_get(st.fn_positions, id)
-    if has_decl_flag(ivec_get(st.fn_flags, id), 16) || metadata_declaration(st, pos) { return false }
+    let pos: i64 = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
+    if has_decl_flag(ivec_get(st_slot(st, ST_FN_FLAGS), id), 16) || metadata_declaration(st, pos) { return false }
     let pkg: String = package_name(st, pos)
     let name: String = token_text(st, pos)
     let params: i64 = fn_param_types(st, id)
@@ -214,10 +214,10 @@ fn lookup_trait_method_function(st: CompilerState, pos: i64, owner: i64, method:
         return concrete_trait_method(st, lookup_trait_impl(st, bound, owner), owner, method)
     }
     let mut found: i64 = -1
-    let count: i64 = ivec_len(st.trait_implementations)
+    let count: i64 = ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS))
     let mut i: i64 = 0
     while i < count {
-        let entry: i64 = ivec_get(st.trait_implementations, i)
+        let entry: i64 = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), i)
         let exact: bool = ivec_get(entry, 2) == owner && ivec_get(entry, 5) == 0
         let generic: bool = ivec_get(entry, 5) != 0 && unify_impl_patterns(st, ivec_new(), ivec_get(entry, 2), owner)
         if exact || generic {
@@ -243,10 +243,10 @@ fn lookup_trait_method_template_name(st: CompilerState, pos: i64, owner: i64, me
         return ""
     }
     let mut found: String = ""
-    let count: i64 = ivec_len(st.trait_implementations)
+    let count: i64 = ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS))
     let mut i: i64 = 0
     while i < count {
-        let entry: i64 = ivec_get(st.trait_implementations, i)
+        let entry: i64 = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), i)
         let exact: bool = ivec_get(entry, 2) == owner && ivec_get(entry, 5) == 0
         let generic: bool = ivec_get(entry, 5) != 0 && unify_impl_patterns(st, ivec_new(), ivec_get(entry, 2), owner)
         if (exact || generic) && lookup_member(st, ivec_get(entry, 1), method) >= 0 {
@@ -273,10 +273,10 @@ fn inherent_drop_conflict(st: CompilerState, owner: i64) -> bool {
     let root = package_declaration_name(st, declaration)
     if lookup_function_template(st, impl_template_name(root, "drop")) != 0 { return true }
     if !is_impl_pattern(st, owner) { return false }
-    for i in 0..ivec_len(st.declarations) {
-        let decl = ivec_get(st.declarations, i)
+    for i in 0..ivec_len(st_slot(st, ST_DECLARATIONS)) {
+        let decl = ivec_get(st_slot(st, ST_DECLARATIONS), i)
         let id = ivec_get(decl, 0)
-        if ivec_get(decl, 5) == 0 && token_text(st, ivec_get(st.fn_positions, id)) == "drop" {
+        if ivec_get(decl, 5) == 0 && token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)) == "drop" {
             let ty = ivec_get(ivec_get(decl, 1), 10)
             if ty >= 0 && unify_impl_patterns(st, ivec_new(), owner, ty) { return true }
         }
@@ -352,8 +352,8 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
 
 fn process_trait_impls(st: CompilerState, emit: bool) {
     let mut i: i64 = 0
-    while i < ivec_len(st.trait_implementations) {
-        let implementation = ivec_get(st.trait_implementations, i)
+    while i < ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS)) {
+        let implementation = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), i)
         // Metadata restores the public dispatch entries of a checked
         // implementation. Its body and associated-type layout stay upstream.
         if !metadata_declaration(st, ivec_get(implementation, 0)) ||
@@ -365,10 +365,10 @@ fn process_trait_impls(st: CompilerState, emit: bool) {
 }
 
 fn instantiate_trait_impl(st: CompilerState, template: i64, owner: i64) -> i64 {
-    if let Some(arena) = st.contract_declaration_arena {
-        let mut declaration = st
-        declaration.contract_declaration_arena = None
-        return with (mem: arena) { instantiate_trait_impl(declaration, template, owner) }
+    if let Some(arena) = st_contract_declaration_arena(st) {
+        st_set_contract_declaration_arena(st, None)
+        defer st_set_contract_declaration_arena(st, Some(arena))
+        return with (mem: arena) { instantiate_trait_impl(st, template, owner) }
     }
     let parameters: i64 = ivec_get(template, 5)
     if parameters == 0 {
@@ -376,8 +376,8 @@ fn instantiate_trait_impl(st: CompilerState, template: i64, owner: i64) -> i64 {
     }
     let trait_ty: i64 = ivec_get(template, 1)
     let mut i: i64 = 0
-    while i < ivec_len(st.trait_implementations) {
-        let entry: i64 = ivec_get(st.trait_implementations, i)
+    while i < ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS)) {
+        let entry: i64 = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), i)
         if ivec_get(entry, 8) == template && ivec_get(entry, 2) == owner {
             return entry
         }
@@ -403,15 +403,15 @@ fn instantiate_trait_impl(st: CompilerState, template: i64, owner: i64) -> i64 {
     let body: i64 = ivec_get(template, 7)
     let instance: i64 = new_trait_impl(st, pos, trait_ty, owner, 0, body, template)
     let saved: i64 = cur_pos(st)
-    let old_params: i64 = read_state_cell(st.active_type_params)
-    let old_args: i64 = read_state_cell(st.active_type_args)
-    let old_trait: i64 = read_state_cell(st.active_trait)
-    let old_impl: i64 = read_state_cell(st.active_impl)
+    let old_params: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
+    let old_args: i64 = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let old_trait: i64 = st_slot(st, ST_ACTIVE_TRAIT)
+    let old_impl: i64 = st_slot(st, ST_ACTIVE_IMPL)
     set_pos(st, body)
-    write_state_cell(st.active_type_params, parameters)
-    write_state_cell(st.active_type_args, args)
-    write_state_cell(st.active_trait, trait_ty)
-    write_state_cell(st.active_impl, instance)
+    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
+    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, args)
+    st_set_slot(st, ST_ACTIVE_TRAIT, trait_ty)
+    st_set_slot(st, ST_ACTIVE_IMPL, instance)
     if collect_impl_associated_types(st, instance) {
         let methods: i64 = ivec_get(template, 6)
         i = 0
@@ -427,10 +427,10 @@ fn instantiate_trait_impl(st: CompilerState, template: i64, owner: i64) -> i64 {
             i += 1
         }
     }
-    write_state_cell(st.active_impl, old_impl)
-    write_state_cell(st.active_trait, old_trait)
-    write_state_cell(st.active_type_args, old_args)
-    write_state_cell(st.active_type_params, old_params)
+    st_set_slot(st, ST_ACTIVE_IMPL, old_impl)
+    st_set_slot(st, ST_ACTIVE_TRAIT, old_trait)
+    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_params)
     set_pos(st, saved)
     validate_impl(st, instance, false)
     return instance
