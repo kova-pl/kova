@@ -1158,6 +1158,14 @@ verify_v1() {
                 fi
                 continue
                 ;;
+            v1_hardening_s1_storage_slice_e0906.kova)
+                verify check "$source" 1 E0712 "" "" true
+                continue
+                ;;
+            v1_hardening_s1_buffer_escape_e0908.kova)
+                verify check "$source" 1 E0908 "" "" true
+                continue
+                ;;
             v1_hardening_s1_*_e[0-9][0-9][0-9][0-9].kova)
                 code=${name%.kova}
                 code=$(printf '%s' "${code##*_}" | tr e E)
