@@ -62,6 +62,7 @@ import driver_main
 import driver_cli
 import driver_check
 import driver_fmt_lint
+import driver_patch
 import driver_c_bindgen
 import driver_effect_reports
 import driver_lsp
@@ -662,6 +663,9 @@ fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> b
 }
 
 fn stage1_special(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    if plan.command == "patch" {
+        return host_patch_cli(plan.program_args, stage1_patch_validate, stage1_stdout, stage1_stderr)
+    }
     if plan.command == "explain" || plan.command == "diff" {
         return driver_effect_report(plan)
     }
@@ -720,6 +724,25 @@ fn stage1_analysis_with_flags(path: String, flags: i64) -> Result[String, String
         snapshot.append_str(stage1_analyze_snapshot(path, 0, flags)) catch { return Err("cannot retain semantic snapshot") }
     }
     let text = snapshot.to_str() catch { return Err("invalid semantic snapshot") }
+    return Ok(text)
+}
+
+@allow(W1210, reason: "Scoped patch validation runs in an isolated arena that retires on return")
+fn stage1_patch_validate(path: String, source: String) -> Result[String, String] {
+    let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
+    defer arena.destroy()
+    let mut out = Bytes.try_with_capacity(0) catch { return Err("cannot retain patch validation snapshot") }
+    defer out.drop()
+    with (mem: arena) {
+        let project = try host_open_analysis_project(path, driver_find_project_root(path), "")
+        defer host_close_project(project)
+        let _entry = host_project_input(project, 0)
+        let overlay = host_overlay_new()
+        if !host_overlay_insert(overlay, path, source) { return Err("cannot prepare patch validation overlay") }
+        let snapshot = stage1_analyze_project(path, project, overlay, 2, false, None)
+        out.append_str(snapshot) catch { return Err("cannot retain patch validation snapshot") }
+    }
+    let text = out.to_str() catch { return Err("invalid patch validation snapshot") }
     return Ok(text)
 }
 

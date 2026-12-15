@@ -1,0 +1,1155 @@
+package kova_stage1
+
+import runtime_abi
+import driver_cli
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonCursor}
+import std.text.{starts_with, ends_with, contains, trim, replace_all}
+
+// Entity-level CAS patch engine (KOV-1589):
+// 1. Lexer-aware entity scanner & span relocator (tolerates sibling line shifts & broken siblings)
+// 2. Deterministic SHA-256 body_hash and contract_hash CAS verification
+// 3. Comment- and formatting-preserving byte-exact splicing
+// 4. Bounded escape hatch (policy-gated private helpers & controlled imports)
+// 5. Scoped validation with in-memory sibling stubbing so broken siblings never block valid patches
+
+pub struct PatchEntitySpan {
+    kind: String,
+    name: String,
+    owner: String,
+    qualified_name: String,
+    signature: String,
+    doc_start: i64,
+    decl_start: i64,
+    body_start: i64,
+    body_end: i64,
+    decl_end: i64,
+    start_line: i64,
+    end_line: i64,
+    body_start_line: i64,
+    body_end_line: i64,
+    body_hash: String,
+    contract_hash: String,
+    unbalanced: bool,
+}
+
+pub struct PatchPolicy {
+    allow_imports: bool = false,
+    max_imports: i64 = 4,
+    allow_helpers: bool = false,
+    max_helpers: i64 = 4,
+    max_helper_bytes: i64 = 8192,
+    max_helper_lines: i64 = 120,
+}
+
+pub struct PatchRequest {
+    file: String,
+    symbol: String,
+    kind: String = "",
+    signature_anchor: String = "",
+    expected_body_hash: String = "",
+    expected_contract_hash: String = "",
+    replacement: String = "",
+    mode: String = "entity",
+    add_imports: Vec[String],
+    add_helpers: Vec[String],
+    policy: PatchPolicy,
+    dry_run: bool = false,
+    hint_start_line: i64 = 0,
+}
+
+pub struct PatchValidationDiag {
+    file: String,
+    code: String,
+    severity: String,
+    message: String,
+    line: i64,
+    col: i64,
+    offset: i64,
+    length: i64,
+}
+
+pub struct PatchApplyResult {
+    status: String,
+    error_code: String,
+    message: String,
+    file: String,
+    entity: Option[PatchEntitySpan],
+    new_entity: Option[PatchEntitySpan],
+    relocated: bool,
+    line_delta: i64,
+    expected_body_hash: String,
+    actual_body_hash: String,
+    expected_contract_hash: String,
+    actual_contract_hash: String,
+    patched_source: String,
+    added_imports: i64,
+    added_helpers: i64,
+    sibling_stubs_used: i64,
+    validation_errors: Vec[PatchValidationDiag],
+    ignored_sibling_errors: Vec[PatchValidationDiag],
+}
+
+pub fn patch_result_destroy(res: PatchApplyResult) {
+    let errs = res.validation_errors
+    let ign = res.ignored_sibling_errors
+    errs.drop()
+    ign.drop()
+}
+
+pub fn patch_request_destroy(req: PatchRequest) {
+    let imps = req.add_imports
+    let helpers = req.add_helpers
+    imps.drop()
+    helpers.drop()
+}
+
+fn patch_is_space(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 13 || ch == 10
+}
+
+fn patch_is_hspace(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 13
+}
+
+fn patch_is_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn patch_is_ident_part(ch: i64) -> bool {
+    return patch_is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+pub fn patch_line_at(source: String, offset: i64) -> i64 {
+    let limit = if offset < 0 { 0 } else if offset > str_len(source) { str_len(source) } else { offset }
+    let mut line = 1
+    let mut i = 0
+    while i < limit {
+        if str_at(source, i) == 10 { line += 1 }
+        i += 1
+    }
+    return line
+}
+
+fn patch_count_lines(text: String) -> i64 {
+    if text == "" { return 0 }
+    let mut count = 1
+    let n = str_len(text)
+    let mut i = 0
+    while i < n {
+        if str_at(text, i) == 10 { count += 1 }
+        i += 1
+    }
+    if n > 0 && str_at(text, n - 1) == 10 { count -= 1 }
+    return count
+}
+
+fn patch_skip_string(source: String, start: i64) -> i64 {
+    let n = str_len(source)
+    let quote = str_at(source, start)
+    let mut i = start + 1
+    while i < n {
+        let ch = str_at(source, i)
+        if ch == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        i += 1
+        if ch == quote { break }
+        if quote == 39 && ch == 10 { break }
+    }
+    return i
+}
+
+fn patch_skip_block_comment(source: String, start: i64) -> i64 {
+    let n = str_len(source)
+    let mut depth = 1
+    let mut i = start + 2
+    while i < n && depth > 0 {
+        if i + 1 < n && str_at(source, i) == 47 && str_at(source, i + 1) == 42 {
+            depth += 1
+            i += 2
+        } else if i + 1 < n && str_at(source, i) == 42 && str_at(source, i + 1) == 47 {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return i
+}
+
+fn patch_skip_line_comment(source: String, start: i64) -> i64 {
+    let n = str_len(source)
+    let mut i = start + 2
+    while i < n && str_at(source, i) != 10 { i += 1 }
+    return i
+}
+
+fn patch_skip_ws_and_comments(source: String, start: i64) -> i64 {
+    let n = str_len(source)
+    let mut i = start
+    while i < n {
+        let ch = str_at(source, i)
+        if patch_is_space(ch) {
+            i += 1
+        } else if ch == 47 && i + 1 < n && str_at(source, i + 1) == 47 {
+            i = patch_skip_line_comment(source, i)
+        } else if ch == 47 && i + 1 < n && str_at(source, i + 1) == 42 {
+            i = patch_skip_block_comment(source, i)
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+fn patch_read_word(source: String, start: i64) -> (String, i64) {
+    let n = str_len(source)
+    if start >= n || !patch_is_ident_start(str_at(source, start)) { return ("", start) }
+    let mut i = start + 1
+    while i < n && patch_is_ident_part(str_at(source, i)) { i += 1 }
+    return (str_slice(source, start, i), i)
+}
+
+fn patch_is_top_decl_start(source: String, pos: i64) -> bool {
+    let n = str_len(source)
+    if pos >= n { return false }
+    if str_at(source, pos) == 64 { return true }
+    if pos + 2 < n && str_at(source, pos) == 47 && str_at(source, pos + 1) == 47 && str_at(source, pos + 2) == 47 {
+        return true
+    }
+    let (word, _next) = patch_read_word(source, pos)
+    return word == "pub" || word == "fn" || word == "async" || word == "extern" ||
+        word == "struct" || word == "enum" || word == "trait" || word == "impl" ||
+        word == "const" || word == "type"
+}
+
+// Scan balanced `{ ... }` block starting at `{`.
+// If a broken sibling has an unclosed `{` and we hit a top-level declaration at column 0,
+// recover cleanly and report `unbalanced = true` so subsequent entities are still located.
+fn patch_scan_brace_block(source: String, open_pos: i64, allow_col0_recovery: bool) -> (i64, bool) {
+    let n = str_len(source)
+    if open_pos >= n || str_at(source, open_pos) != 123 { return (open_pos, true) }
+    let mut depth = 1
+    let mut i = open_pos + 1
+    while i < n && depth > 0 {
+        let ch = str_at(source, i)
+        if ch == 34 || ch == 39 {
+            i = patch_skip_string(source, i)
+            continue
+        }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 47 {
+            i = patch_skip_line_comment(source, i)
+            continue
+        }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 42 {
+            i = patch_skip_block_comment(source, i)
+            continue
+        }
+        if ch == 123 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == 125 {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if allow_col0_recovery && ch == 10 && i + 1 < n && depth > 0 {
+            let line_start = i + 1
+            if patch_is_top_decl_start(source, line_start) {
+                return (i, true)
+            }
+        }
+        i += 1
+    }
+    if depth != 0 { return (n, true) }
+    return (i, false)
+}
+
+fn patch_scan_balanced_paren(source: String, open_pos: i64) -> i64 {
+    let n = str_len(source)
+    let open_ch = str_at(source, open_pos)
+    let close_ch = if open_ch == 40 { 41 } else if open_ch == 91 { 93 } else { 125 }
+    let mut depth = 1
+    let mut i = open_pos + 1
+    while i < n && depth > 0 {
+        let ch = str_at(source, i)
+        if ch == 34 || ch == 39 { i = patch_skip_string(source, i); continue }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 47 { i = patch_skip_line_comment(source, i); continue }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 42 { i = patch_skip_block_comment(source, i); continue }
+        if ch == open_ch { depth += 1 }
+        else if ch == close_ch { depth -= 1 }
+        i += 1
+    }
+    return i
+}
+
+fn patch_scan_statement_end(source: String, start: i64) -> i64 {
+    let n = str_len(source)
+    let mut i = start
+    let mut paren = 0
+    let mut bracket = 0
+    let mut brace = 0
+    while i < n {
+        let ch = str_at(source, i)
+        if ch == 34 || ch == 39 { i = patch_skip_string(source, i); continue }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 47 { i = patch_skip_line_comment(source, i); continue }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 42 { i = patch_skip_block_comment(source, i); continue }
+        if ch == 40 { paren += 1; i += 1; continue }
+        if ch == 41 && paren > 0 { paren -= 1; i += 1; continue }
+        if ch == 91 { bracket += 1; i += 1; continue }
+        if ch == 93 && bracket > 0 { bracket -= 1; i += 1; continue }
+        if ch == 123 { brace += 1; i += 1; continue }
+        if ch == 125 && brace > 0 { brace -= 1; i += 1; continue }
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if ch == 10 || ch == 59 { return i }
+        }
+        i += 1
+    }
+    return n
+}
+
+// Find `{` for a function/struct/enum/trait/impl header, stopping on `;` or top-level newline for extern/unit decls.
+fn patch_find_decl_body(source: String, start: i64, stop_on_newline: bool) -> (i64, bool) {
+    let n = str_len(source)
+    let mut i = start
+    let mut paren = 0
+    let mut bracket = 0
+    while i < n {
+        let ch = str_at(source, i)
+        if ch == 34 || ch == 39 { i = patch_skip_string(source, i); continue }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 47 { i = patch_skip_line_comment(source, i); continue }
+        if ch == 47 && i + 1 < n && str_at(source, i + 1) == 42 { i = patch_skip_block_comment(source, i); continue }
+        if ch == 40 { paren += 1; i += 1; continue }
+        if ch == 41 && paren > 0 { paren -= 1; i += 1; continue }
+        if ch == 91 { bracket += 1; i += 1; continue }
+        if ch == 93 && bracket > 0 { bracket -= 1; i += 1; continue }
+        if paren == 0 && bracket == 0 {
+            if ch == 123 { return (i, true) }
+            if ch == 59 { return (i + 1, false) }
+            if stop_on_newline && ch == 10 { return (i, false) }
+        }
+        i += 1
+    }
+    return (n, false)
+}
+
+fn patch_extract_impl_owner(header: String) -> String {
+    // Handle `impl Foo`, `impl[T] Foo[T]`, `impl Trait for Foo`, `impl[T] Trait[T] for Foo[T]`.
+    let n = str_len(header)
+    let mut i = 0
+    let mut last_name = ""
+    let mut saw_for = false
+    while i < n {
+        let ch = str_at(header, i)
+        if ch == 91 {
+            i = patch_scan_balanced_paren(header, i)
+            continue
+        }
+        if patch_is_ident_start(ch) {
+            let (word, next) = patch_read_word(header, i)
+            i = next
+            if word == "impl" || word == "pub" || word == "unsafe" { continue }
+            if word == "for" { saw_for = true; last_name = ""; continue }
+            if word == "where" { break }
+            if saw_for && last_name == "" { last_name = word }
+            else if !saw_for { last_name = word }
+            continue
+        }
+        i += 1
+    }
+    return last_name
+}
+
+fn patch_make_entity(source: String, kind: String, name: String, owner: String,
+                     doc_start: i64, decl_start: i64, body_start: i64, body_end: i64,
+                     unbalanced: bool) -> PatchEntitySpan {
+    let eff_doc = if doc_start >= 0 && doc_start <= decl_start { doc_start } else { decl_start }
+    let qualified = if owner == "" { name } else { owner + "." + name }
+    let sig_raw = trim(str_slice(source, decl_start, body_start))
+    let contract_raw = trim(str_slice(source, eff_doc, body_start))
+    let body_raw = str_slice(source, body_start, body_end)
+    let end_line_pos = if body_end > eff_doc { body_end - 1 } else { eff_doc }
+    let body_end_line_pos = if body_end > body_start { body_end - 1 } else { body_start }
+    return PatchEntitySpan {
+        kind: kind,
+        name: name,
+        owner: owner,
+        qualified_name: qualified,
+        signature: sig_raw,
+        doc_start: eff_doc,
+        decl_start: decl_start,
+        body_start: body_start,
+        body_end: body_end,
+        decl_end: body_end,
+        start_line: patch_line_at(source, eff_doc),
+        end_line: patch_line_at(source, end_line_pos),
+        body_start_line: patch_line_at(source, body_start),
+        body_end_line: patch_line_at(source, body_end_line_pos),
+        body_hash: sha256_hex(body_raw),
+        contract_hash: sha256_hex(contract_raw),
+        unbalanced: unbalanced,
+    }
+}
+
+fn patch_scan_region(source: String, start: i64, end: i64, owner: String, out: Vec[PatchEntitySpan]) {
+    let mut i = start
+    let mut doc_start = -1
+    let mut pending_decl_start = -1
+    let mut blank_lines = 0
+    while i < end {
+        let ch = str_at(source, i)
+        if patch_is_hspace(ch) {
+            i += 1
+            continue
+        }
+        if ch == 10 {
+            blank_lines += 1
+            if blank_lines >= 2 {
+                doc_start = -1
+                pending_decl_start = -1
+            }
+            i += 1
+            continue
+        }
+        // Line comment
+        if ch == 47 && i + 1 < end && str_at(source, i + 1) == 47 {
+            let line_end = patch_skip_line_comment(source, i)
+            let is_outer_doc = i + 2 < end && str_at(source, i + 2) == 47
+            if is_outer_doc {
+                if doc_start < 0 { doc_start = i }
+                blank_lines = 0
+            } else {
+                // Non-doc comment breaks doc attachment
+                doc_start = -1
+                pending_decl_start = -1
+                blank_lines = 0
+            }
+            i = line_end
+            continue
+        }
+        // Block comment
+        if ch == 47 && i + 1 < end && str_at(source, i + 1) == 42 {
+            i = patch_skip_block_comment(source, i)
+            doc_start = -1
+            pending_decl_start = -1
+            blank_lines = 0
+            continue
+        }
+        // Annotation `@name` or `@name(...)`
+        if ch == 64 {
+            if doc_start < 0 { doc_start = i }
+            if pending_decl_start < 0 { pending_decl_start = i }
+            blank_lines = 0
+            i += 1
+            let (_ann, after_name) = patch_read_word(source, i)
+            i = after_name
+            while i < end && patch_is_hspace(str_at(source, i)) { i += 1 }
+            if i < end && str_at(source, i) == 40 {
+                i = patch_scan_balanced_paren(source, i)
+            }
+            continue
+        }
+
+        // Check for declaration modifiers & keywords
+        let decl_begin = i
+        let mut cursor = i
+        let mut is_extern = false
+        while cursor < end {
+            let (word, next) = patch_read_word(source, cursor)
+            if word == "pub" || word == "async" || word == "unsafe" {
+                cursor = patch_skip_ws_and_comments(source, next)
+                continue
+            }
+            if word == "extern" {
+                is_extern = true
+                cursor = patch_skip_ws_and_comments(source, next)
+                if cursor < end && str_at(source, cursor) == 34 {
+                    cursor = patch_skip_ws_and_comments(source, patch_skip_string(source, cursor))
+                }
+                continue
+            }
+            break
+        }
+        let (kw, after_kw) = patch_read_word(source, cursor)
+        if kw == "fn" || kw == "struct" || kw == "enum" || kw == "trait" || kw == "impl" || kw == "const" || kw == "type" {
+            let eff_doc = if doc_start >= 0 { doc_start } else { decl_begin }
+            let eff_decl = decl_begin
+            doc_start = -1
+            pending_decl_start = -1
+            blank_lines = 0
+
+            if kw == "fn" {
+                let name_pos = patch_skip_ws_and_comments(source, after_kw)
+                let (fn_name, after_name) = patch_read_word(source, name_pos)
+                let (body_pos, has_brace) = patch_find_decl_body(source, after_name, is_extern)
+                if has_brace && body_pos < end {
+                    let (block_end, unbal) = patch_scan_brace_block(source, body_pos, owner == "")
+                    let kind = if owner == "" { "fn" } else { "method" }
+                    if fn_name != "" {
+                        out.push(patch_make_entity(source, kind, fn_name, owner, eff_doc, eff_decl, body_pos, block_end, unbal))
+                    }
+                    i = block_end
+                    continue
+                } else {
+                    let kind = if owner == "" { "fn" } else { "method" }
+                    if fn_name != "" {
+                        out.push(patch_make_entity(source, kind, fn_name, owner, eff_doc, eff_decl, body_pos, body_pos, false))
+                    }
+                    i = body_pos
+                    continue
+                }
+            }
+            if kw == "impl" {
+                let (body_pos, has_brace) = patch_find_decl_body(source, after_kw, false)
+                if has_brace && body_pos < end {
+                    let (block_end, unbal) = patch_scan_brace_block(source, body_pos, owner == "")
+                    let header = str_slice(source, eff_decl, body_pos)
+                    let impl_owner = patch_extract_impl_owner(header)
+                    if impl_owner != "" {
+                        out.push(patch_make_entity(source, "impl", impl_owner, "", eff_doc, eff_decl, body_pos, block_end, unbal))
+                        let inner_end = if block_end > body_pos + 1 && !unbal { block_end - 1 } else { block_end }
+                        patch_scan_region(source, body_pos + 1, inner_end, impl_owner, out)
+                    }
+                    i = block_end
+                    continue
+                }
+                i = body_pos
+                continue
+            }
+            if kw == "struct" || kw == "enum" || kw == "trait" {
+                let name_pos = patch_skip_ws_and_comments(source, after_kw)
+                let (decl_name, after_name) = patch_read_word(source, name_pos)
+                let (body_pos, has_brace) = patch_find_decl_body(source, after_name, kw == "struct")
+                if has_brace && body_pos < end {
+                    let (block_end, unbal) = patch_scan_brace_block(source, body_pos, owner == "")
+                    if decl_name != "" {
+                        out.push(patch_make_entity(source, kw, decl_name, owner, eff_doc, eff_decl, body_pos, block_end, unbal))
+                    }
+                    i = block_end
+                    continue
+                } else {
+                    let stmt_end = patch_scan_statement_end(source, after_name)
+                    if decl_name != "" {
+                        out.push(patch_make_entity(source, kw, decl_name, owner, eff_doc, eff_decl, stmt_end, stmt_end, false))
+                    }
+                    i = stmt_end
+                    continue
+                }
+            }
+            if kw == "const" || kw == "type" {
+                let name_pos = patch_skip_ws_and_comments(source, after_kw)
+                let (decl_name, after_name) = patch_read_word(source, name_pos)
+                let stmt_end = patch_scan_statement_end(source, after_name)
+                let mut eq_pos = after_name
+                while eq_pos < stmt_end && str_at(source, eq_pos) != 61 { eq_pos += 1 }
+                let body_pos = if eq_pos < stmt_end { eq_pos } else { stmt_end }
+                if decl_name != "" {
+                    out.push(patch_make_entity(source, kw, decl_name, owner, eff_doc, eff_decl, body_pos, stmt_end, false))
+                }
+                i = stmt_end
+                continue
+            }
+        }
+
+        // Non-declaration top-level token (e.g. `package`, `import`, or stray token): advance to end of line
+        doc_start = -1
+        pending_decl_start = -1
+        blank_lines = 0
+        if ch == 123 {
+            let (block_end, _u) = patch_scan_brace_block(source, i, false)
+            i = block_end
+        } else {
+            while i < end && str_at(source, i) != 10 {
+                let c = str_at(source, i)
+                if c == 34 || c == 39 { i = patch_skip_string(source, i); continue }
+                if c == 47 && i + 1 < end && str_at(source, i + 1) == 47 { i = patch_skip_line_comment(source, i); continue }
+                if c == 47 && i + 1 < end && str_at(source, i + 1) == 42 { i = patch_skip_block_comment(source, i); continue }
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn patch_scan_entities(source: String) -> Vec[PatchEntitySpan] {
+    let out = Vec[PatchEntitySpan].new()
+    patch_scan_region(source, 0, str_len(source), "", out)
+    return out
+}
+
+fn patch_normalize_symbol(symbol: String) -> String {
+    return replace_all(trim(symbol), "::", ".")
+}
+
+pub fn patch_locate_entity(entities: Vec[PatchEntitySpan], symbol: String,
+                           kind: String, signature_anchor: String) -> Result[PatchEntitySpan, String] {
+    let norm = patch_normalize_symbol(symbol)
+    let matches = Vec[PatchEntitySpan].new()
+    defer matches.drop()
+    for entity in entities {
+        if kind != "" && entity.kind != kind { continue }
+        let name_ok = entity.qualified_name == norm || entity.name == norm
+        if !name_ok { continue }
+        if signature_anchor != "" && !contains(entity.signature, signature_anchor) { continue }
+        matches.push(entity)
+    }
+    if matches.is_empty() {
+        return Err("ENTITY_NOT_FOUND:no entity matches symbol `" + symbol + "`")
+    }
+    if matches.len() > 1 {
+        let mut names = ""
+        for idx in 0..matches.len() {
+            let m = matches.index_get(idx)
+            if idx > 0 { names = names + ", " }
+            names = names + m.kind + " " + m.qualified_name + "@" + i64_text(m.start_line)
+        }
+        return Err("ENTITY_AMBIGUOUS:multiple entities match `" + symbol + "`: " + names)
+    }
+    return Ok(matches.index_get(0))
+}
+
+// Find byte offset to insert new imports (after last existing import, or after package line, or 0).
+fn patch_find_import_insert_offset(source: String) -> (i64, Vec[String]) {
+    let existing = Vec[String].new()
+    let n = str_len(source)
+    let mut i = 0
+    let mut last_import_end = -1
+    let mut package_end = -1
+    while i < n {
+        let line_start = i
+        while i < n && str_at(source, i) != 10 { i += 1 }
+        let line_end = if i < n { i + 1 } else { i }
+        let trimmed = trim(str_slice(source, line_start, i))
+        if starts_with(trimmed, "package ") && package_end < 0 {
+            package_end = line_end
+        } else if starts_with(trimmed, "import ") {
+            last_import_end = line_end
+            existing.push(trimmed)
+        } else if trimmed != "" && !starts_with(trimmed, "//") {
+            if last_import_end >= 0 || package_end >= 0 { break }
+        }
+        i = line_end
+    }
+    let insert_at = if last_import_end >= 0 { last_import_end } else if package_end >= 0 { package_end } else { 0 }
+    return (insert_at, existing)
+}
+
+fn patch_vec_contains(items: Vec[String], needle: String) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    return false
+}
+
+fn patch_validate_import_stmt(stmt: String) -> Result[String, String] {
+    let trimmed = trim(stmt)
+    if trimmed == "" { return Err("empty import statement") }
+    if contains(trimmed, "\n") || contains(trimmed, "\r") || contains(trimmed, ";") {
+        return Err("import statement must be a single line without `;`: " + trimmed)
+    }
+    if !starts_with(trimmed, "import ") {
+        return Err("escape-hatch import must start with `import `: " + trimmed)
+    }
+    if contains(trimmed, " fn ") || contains(trimmed, " struct ") || starts_with(trimmed, "pub ") {
+        return Err("escape-hatch import must not contain declarations: " + trimmed)
+    }
+    return Ok(trimmed)
+}
+
+fn patch_validate_helper_fn(helper: String) -> Result[String, String] {
+    let trimmed = trim(helper)
+    if trimmed == "" { return Err("empty helper function") }
+    // Strip leading doc comments and annotations to verify the helper is strictly private (no `pub`).
+    let n = str_len(trimmed)
+    let mut i = 0
+    while i < n {
+        let ch = str_at(trimmed, i)
+        if patch_is_space(ch) { i += 1; continue }
+        if ch == 47 && i + 1 < n && str_at(trimmed, i + 1) == 47 {
+            i = patch_skip_line_comment(trimmed, i)
+            continue
+        }
+        if ch == 64 {
+            i += 1
+            let (_ann, after_name) = patch_read_word(trimmed, i)
+            i = after_name
+            if i < n && str_at(trimmed, i) == 40 { i = patch_scan_balanced_paren(trimmed, i) }
+            continue
+        }
+        break
+    }
+    let (first_word, _after) = patch_read_word(trimmed, i)
+    if first_word == "pub" {
+        return Err("escape-hatch helper must be private (`pub` is forbidden)")
+    }
+    let scanned = patch_scan_entities(trimmed)
+    defer scanned.drop()
+    if scanned.len() != 1 {
+        return Err("escape-hatch helper must define exactly one private `fn` (found " + i64_text(scanned.len()) + ")")
+    }
+    let ent = scanned.index_get(0)
+    if ent.kind != "fn" || ent.unbalanced {
+        return Err("escape-hatch helper must be a syntactically balanced private `fn`")
+    }
+    return Ok(trimmed)
+}
+
+fn patch_parse_diagnostics(snapshot: String) -> Vec[PatchValidationDiag] {
+    let out = Vec[PatchValidationDiag].new()
+    let cursor = JsonCursor.create(snapshot)
+    cursor.expect_object_start() catch { return out }
+    while true {
+        let Some(key) = (cursor.next_object_field() catch { return out }) else { break }
+        if key == "diagnostics" {
+            cursor.expect_array_start() catch { return out }
+            while cursor.next_array_elem() catch { return out } {
+                cursor.expect_object_start() catch { return out }
+                let mut d = PatchValidationDiag {
+                    file: "", code: "", severity: "error", message: "",
+                    line: 0, col: 0, offset: 0, length: 0,
+                }
+                while true {
+                    let Some(fk) = (cursor.next_object_field() catch { return out }) else { break }
+                    if fk == "file" { d.file = cursor.read_string() catch { "" } }
+                    else if fk == "code" { d.code = cursor.read_string() catch { "" } }
+                    else if fk == "severity" { d.severity = cursor.read_string() catch { "" } }
+                    else if fk == "message" { d.message = cursor.read_string() catch { "" } }
+                    else if fk == "line" { d.line = cursor.read_i64() catch { 0 } }
+                    else if fk == "col" { d.col = cursor.read_i64() catch { 0 } }
+                    else if fk == "offset" { d.offset = cursor.read_i64() catch { 0 } }
+                    else if fk == "length" { d.length = cursor.read_i64() catch { 0 } }
+                    else { cursor.skip_value() catch { return out } }
+                }
+                out.push(d)
+            }
+        } else {
+            cursor.skip_value() catch { return out }
+        }
+    }
+    return out
+}
+
+fn patch_is_error_diag(d: PatchValidationDiag) -> bool {
+    return d.severity == "error" || starts_with(d.code, "E")
+}
+
+fn patch_line_in_range(line: i64, start_line: i64, end_line: i64) -> bool {
+    return start_line > 0 && line >= start_line && line <= end_line
+}
+
+fn patch_diag_in_sibling(line: i64, entities: Vec[PatchEntitySpan],
+                         target_start_line: i64, target_end_line: i64,
+                         helper_start_line: i64, helper_end_line: i64) -> bool {
+    if line <= 0 { return false }
+    if patch_line_in_range(line, target_start_line, target_end_line) { return false }
+    if patch_line_in_range(line, helper_start_line, helper_end_line) { return false }
+    for ent in entities {
+        if ent.kind == "impl" { continue }
+        if patch_line_in_range(line, ent.start_line, ent.end_line) { return true }
+    }
+    return false
+}
+
+fn patch_make_line_preserving_stub(body_text: String) -> String {
+    let mut newlines = 0
+    let n = str_len(body_text)
+    let mut i = 0
+    while i < n {
+        if str_at(body_text, i) == 10 { newlines += 1 }
+        i += 1
+    }
+    let mut pad = ""
+    let mut k = 0
+    while k < newlines {
+        pad = pad + "\n"
+        k += 1
+    }
+    return "{ std.todo(\"kova_patch_sibling_stub\")" + pad + " }"
+}
+
+// Build an in-memory validation overlay where error-bearing or unbalanced sibling fn/method bodies
+// are replaced with line-count-preserving `{ std.todo(...) }` stubs.
+// This allows the real compiler frontend to parse & type-check the target entity even when a
+// sibling function has broken syntax or type errors!
+fn patch_build_sanitized_overlay(candidate: String, entities: Vec[PatchEntitySpan],
+                                 sibling_errors: Vec[PatchValidationDiag],
+                                 target_start_line: i64, target_end_line: i64,
+                                 helper_start_line: i64, helper_end_line: i64) -> (String, i64) {
+    let stub_indices = Vec[i64].new()
+    defer stub_indices.drop()
+    for idx in 0..entities.len() {
+        let ent = entities.index_get(idx)
+        if ent.kind != "fn" && ent.kind != "method" { continue }
+        if ent.body_start >= ent.body_end { continue }
+        if patch_line_in_range(ent.start_line, target_start_line, target_end_line) { continue }
+        if patch_line_in_range(ent.start_line, helper_start_line, helper_end_line) { continue }
+        let mut needs_stub = ent.unbalanced
+        if !needs_stub {
+            for diag in sibling_errors {
+                if patch_line_in_range(diag.line, ent.start_line, ent.end_line) {
+                    needs_stub = true
+                    break
+                }
+            }
+        }
+        if needs_stub { stub_indices.push(idx) }
+    }
+    if stub_indices.is_empty() { return (candidate, 0) }
+    let mut out = ""
+    let mut cursor = 0
+    let mut stubs = 0
+    for idx in stub_indices {
+        let ent = entities.index_get(idx)
+        if ent.body_start < cursor { continue }
+        out = out + str_slice(candidate, cursor, ent.body_start)
+        let orig_body = str_slice(candidate, ent.body_start, ent.body_end)
+        out = out + patch_make_line_preserving_stub(orig_body)
+        cursor = ent.body_end
+        stubs += 1
+    }
+    out = out + str_slice(candidate, cursor, str_len(candidate))
+    return (out, stubs)
+}
+
+fn patch_error_result(status: String, error_code: String, message: String, file: String) -> PatchApplyResult {
+    return PatchApplyResult {
+        status: status,
+        error_code: error_code,
+        message: message,
+        file: file,
+        entity: None,
+        new_entity: None,
+        relocated: false,
+        line_delta: 0,
+        expected_body_hash: "",
+        actual_body_hash: "",
+        expected_contract_hash: "",
+        actual_contract_hash: "",
+        patched_source: "",
+        added_imports: 0,
+        added_helpers: 0,
+        sibling_stubs_used: 0,
+        validation_errors: Vec[PatchValidationDiag].new(),
+        ignored_sibling_errors: Vec[PatchValidationDiag].new(),
+    }
+}
+
+// Core in-memory patch application:
+// relocate -> CAS verify -> escape hatch policy -> splice -> scoped validation.
+pub fn patch_apply_in_memory(source: String, req: PatchRequest,
+                             analyze: fn(String, String) -> Result[String, String]) -> PatchApplyResult {
+    let entities = patch_scan_entities(source)
+    defer entities.drop()
+
+    let target = patch_locate_entity(entities, req.symbol, req.kind, req.signature_anchor) catch err {
+        let code = if starts_with(err, "ENTITY_AMBIGUOUS:") { "ENTITY_AMBIGUOUS" } else { "ENTITY_NOT_FOUND" }
+        return patch_error_result("error", code, err, req.file)
+    }
+
+    let relocated = req.hint_start_line > 0 && target.start_line != req.hint_start_line
+    let line_delta = if req.hint_start_line > 0 { target.start_line - req.hint_start_line } else { 0 }
+
+    // 1. CAS Hash Verification
+    if req.expected_body_hash != "" && target.body_hash != req.expected_body_hash {
+        let mut res = patch_error_result("conflict", "CAS_BODY_HASH_MISMATCH",
+            "expected_body_hash mismatch for `" + target.qualified_name + "`", req.file)
+        res.entity = Some(target)
+        res.relocated = relocated
+        res.line_delta = line_delta
+        res.expected_body_hash = req.expected_body_hash
+        res.actual_body_hash = target.body_hash
+        res.expected_contract_hash = req.expected_contract_hash
+        res.actual_contract_hash = target.contract_hash
+        return res
+    }
+    if req.expected_contract_hash != "" && target.contract_hash != req.expected_contract_hash {
+        let mut res = patch_error_result("conflict", "CAS_CONTRACT_HASH_MISMATCH",
+            "expected_contract_hash mismatch for `" + target.qualified_name + "`", req.file)
+        res.entity = Some(target)
+        res.relocated = relocated
+        res.line_delta = line_delta
+        res.expected_body_hash = req.expected_body_hash
+        res.actual_body_hash = target.body_hash
+        res.expected_contract_hash = req.expected_contract_hash
+        res.actual_contract_hash = target.contract_hash
+        return res
+    }
+
+    // 2. Bounded Escape Hatch Policy Check
+    let imports_to_add = Vec[String].new()
+    defer imports_to_add.drop()
+    let (import_insert_offset, existing_imports) = patch_find_import_insert_offset(source)
+    defer existing_imports.drop()
+
+    if !req.add_imports.is_empty() {
+        if !req.policy.allow_imports {
+            let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION",
+                "adding imports is disallowed by policy (pass --allow-imports)", req.file)
+            res.entity = Some(target)
+            return res
+        }
+        if req.add_imports.len() > req.policy.max_imports {
+            let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION",
+                "add_imports count exceeds policy max_imports (" + i64_text(req.policy.max_imports) + ")", req.file)
+            res.entity = Some(target)
+            return res
+        }
+        for raw_imp in req.add_imports {
+            let valid_imp = patch_validate_import_stmt(raw_imp) catch err {
+                let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION", err, req.file)
+                res.entity = Some(target)
+                return res
+            }
+            if !patch_vec_contains(existing_imports, valid_imp) && !patch_vec_contains(imports_to_add, valid_imp) {
+                imports_to_add.push(valid_imp)
+            }
+        }
+    }
+
+    let helpers_to_add = Vec[String].new()
+    defer helpers_to_add.drop()
+    if !req.add_helpers.is_empty() {
+        if !req.policy.allow_helpers {
+            let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION",
+                "adding private helpers is disallowed by policy (pass --allow-helpers)", req.file)
+            res.entity = Some(target)
+            return res
+        }
+        if req.add_helpers.len() > req.policy.max_helpers {
+            let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION",
+                "add_helpers count exceeds policy max_helpers (" + i64_text(req.policy.max_helpers) + ")", req.file)
+            res.entity = Some(target)
+            return res
+        }
+        let mut total_helper_bytes = 0
+        let mut total_helper_lines = 0
+        for raw_helper in req.add_helpers {
+            let valid_helper = patch_validate_helper_fn(raw_helper) catch err {
+                let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION", err, req.file)
+                res.entity = Some(target)
+                return res
+            }
+            total_helper_bytes += str_len(valid_helper)
+            total_helper_lines += patch_count_lines(valid_helper)
+            if total_helper_bytes > req.policy.max_helper_bytes {
+                let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION",
+                    "add_helpers exceeds policy max_helper_bytes (" + i64_text(req.policy.max_helper_bytes) + ")", req.file)
+                res.entity = Some(target)
+                return res
+            }
+            if total_helper_lines > req.policy.max_helper_lines {
+                let mut res = patch_error_result("policy_rejected", "ESCAPE_HATCH_POLICY_VIOLATION",
+                    "add_helpers exceeds policy max_helper_lines (" + i64_text(req.policy.max_helper_lines) + ")", req.file)
+                res.entity = Some(target)
+                return res
+            }
+            helpers_to_add.push(valid_helper)
+        }
+    }
+
+    // 3. Exact Byte Splicing (Preserving All Surrounding Comments & Formatting)
+    let trimmed_repl = trim(req.replacement)
+    if trimmed_repl == "" {
+        let mut res = patch_error_result("error", "INVALID_REPLACEMENT", "replacement text cannot be empty", req.file)
+        res.entity = Some(target)
+        return res
+    }
+    let replace_start = if req.mode == "body" {
+        target.body_start
+    } else if starts_with(trimmed_repl, "///") || starts_with(trimmed_repl, "@") {
+        target.doc_start
+    } else {
+        target.decl_start
+    }
+    let replace_end = if req.mode == "body" { target.body_end } else { target.decl_end }
+
+    let mut import_block = ""
+    for imp in imports_to_add {
+        import_block = import_block + imp + "\n"
+    }
+    let mut helper_block = ""
+    for h in helpers_to_add {
+        helper_block = helper_block + "\n\n" + h
+    }
+
+    let mut candidate = ""
+    let mut imp_start_line = 0
+    let mut imp_end_line = 0
+    let mut target_new_start_byte = 0
+    let mut target_new_end_byte = 0
+    let mut helper_new_start_byte = 0
+    let mut helper_new_end_byte = 0
+
+    if import_block != "" && import_insert_offset <= replace_start {
+        let prefix = str_slice(source, 0, import_insert_offset)
+        imp_start_line = patch_line_at(source, import_insert_offset)
+        imp_end_line = imp_start_line + imports_to_add.len() - 1
+        let mid = str_slice(source, import_insert_offset, replace_start)
+        target_new_start_byte = str_len(prefix) + str_len(import_block) + str_len(mid)
+        target_new_end_byte = target_new_start_byte + str_len(req.replacement)
+        helper_new_start_byte = target_new_end_byte
+        helper_new_end_byte = helper_new_start_byte + str_len(helper_block)
+        let suffix = str_slice(source, replace_end, str_len(source))
+        candidate = prefix + import_block + mid + req.replacement + helper_block + suffix
+    } else {
+        let prefix = str_slice(source, 0, replace_start)
+        target_new_start_byte = str_len(prefix)
+        target_new_end_byte = target_new_start_byte + str_len(req.replacement)
+        helper_new_start_byte = target_new_end_byte
+        helper_new_end_byte = helper_new_start_byte + str_len(helper_block)
+        let suffix = str_slice(source, replace_end, str_len(source))
+        candidate = prefix + req.replacement + helper_block + suffix
+    }
+
+    let target_new_start_line = patch_line_at(candidate, target_new_start_byte)
+    let target_new_end_line = patch_line_at(candidate, if target_new_end_byte > target_new_start_byte { target_new_end_byte - 1 } else { target_new_start_byte })
+    let helper_start_line = if helper_block != "" { patch_line_at(candidate, helper_new_start_byte + 2) } else { 0 }
+    let helper_end_line = if helper_block != "" { patch_line_at(candidate, helper_new_end_byte - 1) } else { 0 }
+
+    // Re-scan candidate to locate the patched entity and all sibling spans
+    let new_entities = patch_scan_entities(candidate)
+    defer new_entities.drop()
+    let mut located_new: Option[PatchEntitySpan] = None
+    if let Ok(ent) = patch_locate_entity(new_entities, req.symbol, req.kind, "") {
+        located_new = Some(ent)
+    }
+
+    // 4. Scoped Validation (with sibling error isolation & syntax-error sibling stubbing)
+    let val_errors = Vec[PatchValidationDiag].new()
+    let ign_errors = Vec[PatchValidationDiag].new()
+    let mut stubs_used = 0
+
+    // Check if the patched entity itself became unbalanced / unlocatable
+    if let Some(new_ent) = located_new {
+        if new_ent.unbalanced {
+            val_errors.push(PatchValidationDiag {
+                file: req.file, code: "E0001", severity: "error",
+                message: "patched entity `" + req.symbol + "` has unbalanced braces",
+                line: target_new_start_line, col: 1, offset: target_new_start_byte, length: 1,
+            })
+        }
+    } else {
+        val_errors.push(PatchValidationDiag {
+            file: req.file, code: "E0001", severity: "error",
+            message: "patched replacement did not produce a valid entity `" + req.symbol + "`",
+            line: target_new_start_line, col: 1, offset: target_new_start_byte, length: 1,
+        })
+    }
+
+    if val_errors.is_empty() {
+        let eff_target_start_line = if let Some(ne) = located_new { ne.start_line } else { target_new_start_line }
+        let eff_target_end_line = if let Some(ne) = located_new { ne.end_line } else { target_new_end_line }
+
+        let snapshot = analyze(req.file, candidate) catch err {
+            val_errors.push(PatchValidationDiag {
+                file: req.file, code: "E0000", severity: "error", message: "validation error: " + err,
+                line: eff_target_start_line, col: 1, offset: target_new_start_byte, length: 0,
+            })
+            ""
+        }
+        if snapshot != "" {
+            let diags = patch_parse_diagnostics(snapshot)
+            defer diags.drop()
+            let mut has_unbalanced_sibling = false
+            for ent in new_entities {
+                if ent.unbalanced && !patch_line_in_range(ent.start_line, eff_target_start_line, eff_target_end_line) {
+                    has_unbalanced_sibling = true
+                    break
+                }
+            }
+            for d in diags {
+                if !patch_is_error_diag(d) { continue }
+                let in_target = patch_line_in_range(d.line, eff_target_start_line, eff_target_end_line) ||
+                    patch_line_in_range(d.line, imp_start_line, imp_end_line) ||
+                    patch_line_in_range(d.line, helper_start_line, helper_end_line)
+                if in_target {
+                    val_errors.push(d)
+                } else if patch_diag_in_sibling(d.line, new_entities, eff_target_start_line, eff_target_end_line, helper_start_line, helper_end_line) {
+                    ign_errors.push(d)
+                } else {
+                    val_errors.push(d)
+                }
+            }
+
+            // If any sibling had errors or unbalanced syntax, run a sanitized validation overlay
+            // so a sibling syntax error can never mask a real error inside our target entity!
+            if !ign_errors.is_empty() || has_unbalanced_sibling {
+                let (sanitized, stub_count) = patch_build_sanitized_overlay(
+                    candidate, new_entities, ign_errors,
+                    eff_target_start_line, eff_target_end_line, helper_start_line, helper_end_line)
+                if stub_count > 0 {
+                    stubs_used = stub_count
+                    val_errors.clear()
+                    let san_snap = analyze(req.file, sanitized) catch err {
+                        val_errors.push(PatchValidationDiag {
+                            file: req.file, code: "E0000", severity: "error", message: "sanitized validation error: " + err,
+                            line: eff_target_start_line, col: 1, offset: target_new_start_byte, length: 0,
+                        })
+                        ""
+                    }
+                    if san_snap != "" {
+                        let san_diags = patch_parse_diagnostics(san_snap)
+                        defer san_diags.drop()
+                        for d in san_diags {
+                            if !patch_is_error_diag(d) { continue }
+                            let in_target = patch_line_in_range(d.line, eff_target_start_line, eff_target_end_line) ||
+                                patch_line_in_range(d.line, imp_start_line, imp_end_line) ||
+                                patch_line_in_range(d.line, helper_start_line, helper_end_line)
+                            if in_target || !patch_diag_in_sibling(d.line, new_entities, eff_target_start_line, eff_target_end_line, helper_start_line, helper_end_line) {
+                                val_errors.push(d)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !val_errors.is_empty() {
+        return PatchApplyResult {
+            status: "validation_failed",
+            error_code: "SCOPED_VALIDATION_FAILED",
+            message: "scoped validation failed for `" + target.qualified_name + "`",
+            file: req.file,
+            entity: Some(target),
+            new_entity: located_new,
+            relocated: relocated,
+            line_delta: line_delta,
+            expected_body_hash: req.expected_body_hash,
+            actual_body_hash: target.body_hash,
+            expected_contract_hash: req.expected_contract_hash,
+            actual_contract_hash: target.contract_hash,
+            patched_source: "",
+            added_imports: imports_to_add.len(),
+            added_helpers: helpers_to_add.len(),
+            sibling_stubs_used: stubs_used,
+            validation_errors: val_errors,
+            ignored_sibling_errors: ign_errors,
+        }
+    }
+
+    return PatchApplyResult {
+        status: if req.dry_run { "dry_run" } else { "applied" },
+        error_code: "",
+        message: if req.dry_run { "dry-run validation succeeded" } else { "patch applied" },
+        file: req.file,
+        entity: Some(target),
+        new_entity: located_new,
+        relocated: relocated,
+        line_delta: line_delta,
+        expected_body_hash: req.expected_body_hash,
+        actual_body_hash: target.body_hash,
+        expected_contract_hash: req.expected_contract_hash,
+        actual_contract_hash: target.contract_hash,
+        patched_source: candidate,
+        added_imports: imports_to_add.len(),
+        added_helpers: helpers_to_add.len(),
+        sibling_stubs_used: stubs_used,
+        validation_errors: val_errors,
+        ignored_sibling_errors: ign_errors,
+    }
+}

@@ -1,0 +1,544 @@
+package kova_stage1
+
+import runtime_abi
+import driver_cli
+import host_platform
+import patch_engine
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor}
+import std.process.{env_get}
+import std.text.{starts_with, ends_with, contains, trim, find_byte_offset, parse_i64}
+
+pub const PATCH_USAGE: String =
+    "Usage: kova patch <file.kova> --symbol <name> --expected-body-hash <sha256> [options]\n" +
+    "       kova patch --inspect <file.kova> [--symbol <name>]\n" +
+    "       kova patch --request <patch.json>\n\n" +
+    "  --symbol <name>                 Target entity name or Owner.method\n" +
+    "  --kind <kind>                   Optional kind anchor (fn|method|struct|enum|trait|impl|const|type)\n" +
+    "  --signature <anchor>            Optional signature substring anchor\n" +
+    "  --expected-body-hash <sha256>   CAS expected SHA-256 hash of entity body\n" +
+    "  --expected-contract-hash <hash> Optional CAS expected SHA-256 hash of entity contract\n" +
+    "  --mode <entity|body>            Replace full declaration (default) or body `{ ... }` only\n" +
+    "  --replacement <text>            Replacement source text\n" +
+    "  --replacement-file <path>       Read replacement source text from file\n" +
+    "  --body <text>                   Shorthand for --mode=body --replacement=<text>\n" +
+    "  --body-file <path>              Shorthand for --mode=body --replacement-file=<path>\n" +
+    "  --hint-line <N>                 Optional prior line number to report relocation delta\n" +
+    "  --allow-imports                 Enable escape hatch for adding controlled imports\n" +
+    "  --add-import <stmt>             Add an `import ...` line (repeatable)\n" +
+    "  --max-imports <N>               Max imports allowed by escape hatch (default 4)\n" +
+    "  --allow-helpers                 Enable escape hatch for adding private helper functions\n" +
+    "  --add-helper <code_text>        Add a private helper function (repeatable)\n" +
+    "  --add-helper-file <path>        Read a private helper function from file (repeatable)\n" +
+    "  --max-helpers <N>               Max helpers allowed by escape hatch (default 4)\n" +
+    "  --dry-run                       Validate and report JSON without writing to disk\n" +
+    "  --inspect                       Inspect entity spans and CAS hashes without modifying file\n" +
+    "  --request <file.json>           Read structured JSON patch request from file\n" +
+    "  --json                          Emit structured JSON output (default)\n"
+
+// --- Cross-Platform OS File Locking (Pure Kova, 0 C/C++ additions) ---
+
+extern "C" fn fileno(file: i64) -> i32
+extern "C" fn flock(fd: i32, operation: i32) -> i32
+extern "C" fn keel_rt_host_errno() -> i32
+
+fn patch_lock_path(canonical_path: String) -> String {
+    let dir = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
+    let base = if dir == "" { "/tmp" } else { dir }
+    let key = sha256_hex(canonical_path)
+    return host_path_join(base, "kova-patch-" + key + ".lock")
+}
+
+fn patch_acquire_os_lock(canonical_path: String) -> Result[i64, String] {
+    if host_os() == "windows" { return Ok(1) }
+    let lock_file = patch_lock_path(canonical_path)
+    let fp = unsafe { fopen(lock_file, "ab") }
+    if fp == 0 {
+        return Err("cannot open OS lock file `" + lock_file + "`")
+    }
+    let fd = unsafe { fileno(fp) }
+    if fd < 0 {
+        let _closed = unsafe { fclose(fp) }
+        return Err("cannot resolve file descriptor for OS lock `" + lock_file + "`")
+    }
+    while true {
+        if unsafe { flock(fd, 2) } == 0 { // LOCK_EX = 2
+            return Ok(fp)
+        }
+        if unsafe { keel_rt_host_errno() } != 4 { // EINTR = 4
+            let _closed = unsafe { fclose(fp) }
+            return Err("cannot acquire exclusive OS flock on `" + lock_file + "`")
+        }
+    }
+    let _closed = unsafe { fclose(fp) }
+    return Err("cannot acquire exclusive OS flock on `" + lock_file + "`")
+}
+
+fn patch_release_os_lock(handle: i64) {
+    if host_os() == "windows" { return }
+    if handle != 0 {
+        let _closed = unsafe { fclose(handle) }
+    }
+}
+
+// --- JSON Serialization Helpers ---
+
+fn patch_write_entity_json(mut json: JsonBuilder, ent: PatchEntitySpan) {
+    json.begin_object()
+    json.field_str("kind", ent.kind)
+    json.field_str("name", ent.name)
+    json.field_str("owner", ent.owner)
+    json.field_str("qualified_name", ent.qualified_name)
+    json.field_str("signature", ent.signature)
+    json.field_str("body_hash", ent.body_hash)
+    json.field_str("contract_hash", ent.contract_hash)
+    json.begin_field_object("span")
+    json.field_i64("doc_start", ent.doc_start)
+    json.field_i64("start_byte", ent.decl_start)
+    json.field_i64("end_byte", ent.decl_end)
+    json.field_i64("body_start_byte", ent.body_start)
+    json.field_i64("body_end_byte", ent.body_end)
+    json.field_i64("start_line", ent.start_line)
+    json.field_i64("end_line", ent.end_line)
+    json.field_i64("body_start_line", ent.body_start_line)
+    json.field_i64("body_end_line", ent.body_end_line)
+    json.field_bool("unbalanced", ent.unbalanced)
+    json.end_object()
+    json.end_object()
+}
+
+fn patch_write_diag_list_json(mut json: JsonBuilder, key: String, items: Vec[PatchValidationDiag]) {
+    json.begin_field_array(key)
+    for d in items {
+        json.begin_object()
+        json.field_str("file", d.file)
+        json.field_str("code", d.code)
+        json.field_str("severity", d.severity)
+        json.field_str("message", d.message)
+        json.field_i64("line", d.line)
+        json.field_i64("col", d.col)
+        json.field_i64("offset", d.offset)
+        json.field_i64("length", d.length)
+        json.end_object()
+    }
+    json.end_array()
+}
+
+pub fn patch_result_to_json(res: PatchApplyResult) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_i64("schema_version", 1)
+    json.field_str("command", "patch")
+    json.field_str("status", res.status)
+    json.field_str("error_code", res.error_code)
+    json.field_str("message", res.message)
+    json.field_str("file", res.file)
+    json.field_bool("relocated", res.relocated)
+    json.field_i64("line_delta", res.line_delta)
+    json.field_str("expected_body_hash", res.expected_body_hash)
+    json.field_str("actual_body_hash", res.actual_body_hash)
+    json.field_str("expected_contract_hash", res.expected_contract_hash)
+    json.field_str("actual_contract_hash", res.actual_contract_hash)
+    json.field_i64("added_imports", res.added_imports)
+    json.field_i64("added_helpers", res.added_helpers)
+    json.field_i64("sibling_stubs_used", res.sibling_stubs_used)
+    if let Some(ent) = res.entity {
+        json.begin_field_object("entity")
+        json.field_str("kind", ent.kind)
+        json.field_str("name", ent.name)
+        json.field_str("owner", ent.owner)
+        json.field_str("qualified_name", ent.qualified_name)
+        json.field_str("signature", ent.signature)
+        json.field_str("body_hash", ent.body_hash)
+        json.field_str("contract_hash", ent.contract_hash)
+        json.end_object()
+        json.begin_field_object("current_span")
+        json.field_i64("doc_start", ent.doc_start)
+        json.field_i64("start_byte", ent.decl_start)
+        json.field_i64("end_byte", ent.decl_end)
+        json.field_i64("body_start_byte", ent.body_start)
+        json.field_i64("body_end_byte", ent.body_end)
+        json.field_i64("start_line", ent.start_line)
+        json.field_i64("end_line", ent.end_line)
+        json.field_i64("body_start_line", ent.body_start_line)
+        json.field_i64("body_end_line", ent.body_end_line)
+        json.end_object()
+    }
+    if let Some(ne) = res.new_entity {
+        json.begin_field_object("new_entity")
+        json.field_str("kind", ne.kind)
+        json.field_str("name", ne.name)
+        json.field_str("owner", ne.owner)
+        json.field_str("qualified_name", ne.qualified_name)
+        json.field_str("signature", ne.signature)
+        json.field_str("body_hash", ne.body_hash)
+        json.field_str("contract_hash", ne.contract_hash)
+        json.field_i64("start_line", ne.start_line)
+        json.field_i64("end_line", ne.end_line)
+        json.field_i64("start_byte", ne.decl_start)
+        json.field_i64("end_byte", ne.decl_end)
+        json.end_object()
+    }
+    patch_write_diag_list_json(json, "validation_errors", res.validation_errors)
+    patch_write_diag_list_json(json, "ignored_sibling_errors", res.ignored_sibling_errors)
+    json.end_object()
+    return json.finish() + "\n"
+}
+
+fn patch_parse_json_request(text: String) -> Result[PatchRequest, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid JSON patch request") }
+    let mut req = PatchRequest {
+        file: "",
+        symbol: "",
+        kind: "",
+        signature_anchor: "",
+        expected_body_hash: "",
+        expected_contract_hash: "",
+        replacement: "",
+        mode: "entity",
+        add_imports: Vec[String].new(),
+        add_helpers: Vec[String].new(),
+        policy: PatchPolicy {},
+        dry_run: false,
+        hint_start_line: 0,
+    }
+    while true {
+        let Some(key) = (cursor.next_object_field() catch { patch_request_destroy(req); return Err("invalid JSON field") }) else { break }
+        if key == "file" { req.file = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `file`") } }
+        else if key == "symbol" { req.symbol = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `symbol`") } }
+        else if key == "kind" { req.kind = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `kind`") } }
+        else if key == "signature" || key == "signature_anchor" {
+            req.signature_anchor = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `signature_anchor`") }
+        }
+        else if key == "expected_body_hash" { req.expected_body_hash = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `expected_body_hash`") } }
+        else if key == "expected_contract_hash" { req.expected_contract_hash = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `expected_contract_hash`") } }
+        else if key == "replacement" { req.replacement = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `replacement`") } }
+        else if key == "body" {
+            req.mode = "body"
+            req.replacement = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `body`") }
+        }
+        else if key == "mode" { req.mode = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `mode`") } }
+        else if key == "dry_run" { req.dry_run = cursor.read_bool() catch { patch_request_destroy(req); return Err("invalid `dry_run`") } }
+        else if key == "hint_start_line" || key == "hint_line" {
+            req.hint_start_line = cursor.read_i64() catch { patch_request_destroy(req); return Err("invalid `hint_start_line`") }
+        }
+        else if key == "allow_imports" { req.policy.allow_imports = cursor.read_bool() catch { patch_request_destroy(req); return Err("invalid `allow_imports`") } }
+        else if key == "max_imports" { req.policy.max_imports = cursor.read_i64() catch { patch_request_destroy(req); return Err("invalid `max_imports`") } }
+        else if key == "allow_helpers" { req.policy.allow_helpers = cursor.read_bool() catch { patch_request_destroy(req); return Err("invalid `allow_helpers`") } }
+        else if key == "max_helpers" { req.policy.max_helpers = cursor.read_i64() catch { patch_request_destroy(req); return Err("invalid `max_helpers`") } }
+        else if key == "max_helper_bytes" { req.policy.max_helper_bytes = cursor.read_i64() catch { patch_request_destroy(req); return Err("invalid `max_helper_bytes`") } }
+        else if key == "max_helper_lines" { req.policy.max_helper_lines = cursor.read_i64() catch { patch_request_destroy(req); return Err("invalid `max_helper_lines`") } }
+        else if key == "add_imports" {
+            cursor.expect_array_start() catch { patch_request_destroy(req); return Err("invalid `add_imports` array") }
+            while cursor.next_array_elem() catch { patch_request_destroy(req); return Err("invalid `add_imports` item") } {
+                let item = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `add_imports` string") }
+                req.add_imports.push(item)
+            }
+        }
+        else if key == "add_helpers" {
+            cursor.expect_array_start() catch { patch_request_destroy(req); return Err("invalid `add_helpers` array") }
+            while cursor.next_array_elem() catch { patch_request_destroy(req); return Err("invalid `add_helpers` item") } {
+                let item = cursor.read_string() catch { patch_request_destroy(req); return Err("invalid `add_helpers` string") }
+                req.add_helpers.push(item)
+            }
+        }
+        else {
+            cursor.skip_value() catch { patch_request_destroy(req); return Err("invalid JSON value for `" + key + "`") }
+        }
+    }
+    cursor.expect_eof() catch { patch_request_destroy(req); return Err("trailing content after JSON request") }
+    return Ok(req)
+}
+
+fn patch_run_inspect(file_arg: String, symbol: String, kind: String, sig_anchor: String,
+                     out: fn(String) -> bool) -> i64 {
+    let path = canonical_file(file_arg)
+    let eff_path = if path == "" { file_arg } else { path }
+    let source = driver_tool_read(eff_path) catch err {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object()
+        json.field_i64("schema_version", 1)
+        json.field_str("command", "patch.inspect")
+        json.field_str("status", "error")
+        json.field_str("error_code", "IO_ERROR")
+        json.field_str("message", err)
+        json.field_str("file", eff_path)
+        json.end_object()
+        return driver_write(json.finish() + "\n", out, DRIVER_FAILURE)
+    }
+    let entities = patch_scan_entities(source)
+    defer entities.drop()
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    if symbol != "" {
+        let found = patch_locate_entity(entities, symbol, kind, sig_anchor) catch err {
+            let code = if starts_with(err, "ENTITY_AMBIGUOUS:") { "ENTITY_AMBIGUOUS" } else { "ENTITY_NOT_FOUND" }
+            json.begin_object()
+            json.field_i64("schema_version", 1)
+            json.field_str("command", "patch.inspect")
+            json.field_str("status", "error")
+            json.field_str("error_code", code)
+            json.field_str("message", err)
+            json.field_str("file", eff_path)
+            json.end_object()
+            return driver_write(json.finish() + "\n", out, DRIVER_FAILURE)
+        }
+        json.begin_object()
+        json.field_i64("schema_version", 1)
+        json.field_str("command", "patch.inspect")
+        json.field_str("status", "ok")
+        json.field_str("file", eff_path)
+        json.begin_field_object("entity")
+        json.field_str("kind", found.kind)
+        json.field_str("name", found.name)
+        json.field_str("owner", found.owner)
+        json.field_str("qualified_name", found.qualified_name)
+        json.field_str("signature", found.signature)
+        json.field_str("body_hash", found.body_hash)
+        json.field_str("contract_hash", found.contract_hash)
+        json.begin_field_object("span")
+        json.field_i64("doc_start", found.doc_start)
+        json.field_i64("start_byte", found.decl_start)
+        json.field_i64("end_byte", found.decl_end)
+        json.field_i64("body_start_byte", found.body_start)
+        json.field_i64("body_end_byte", found.body_end)
+        json.field_i64("start_line", found.start_line)
+        json.field_i64("end_line", found.end_line)
+        json.field_i64("body_start_line", found.body_start_line)
+        json.field_i64("body_end_line", found.body_end_line)
+        json.field_bool("unbalanced", found.unbalanced)
+        json.end_object()
+        json.end_object()
+        json.end_object()
+        return driver_write(json.finish() + "\n", out, DRIVER_SUCCESS)
+    }
+    json.begin_object()
+    json.field_i64("schema_version", 1)
+    json.field_str("command", "patch.inspect")
+    json.field_str("status", "ok")
+    json.field_str("file", eff_path)
+    json.begin_field_array("entities")
+    for ent in entities {
+        patch_write_entity_json(json, ent)
+    }
+    json.end_array()
+    json.end_object()
+    return driver_write(json.finish() + "\n", out, DRIVER_SUCCESS)
+}
+
+// Execute an entity-level CAS patch with OS file locking and atomic fsync+rename commit.
+pub fn patch_execute_file(req: PatchRequest,
+                          analyze: fn(String, String) -> Result[String, String]) -> PatchApplyResult {
+    let canon = canonical_file(req.file)
+    let eff_path = if canon == "" { req.file } else { canon }
+
+    let lock_handle = patch_acquire_os_lock(eff_path) catch err {
+        return PatchApplyResult {
+            status: "error", error_code: "LOCK_ERROR", message: err, file: eff_path,
+            entity: None, new_entity: None, relocated: false, line_delta: 0,
+            expected_body_hash: req.expected_body_hash, actual_body_hash: "",
+            expected_contract_hash: req.expected_contract_hash, actual_contract_hash: "",
+            patched_source: "", added_imports: 0, added_helpers: 0, sibling_stubs_used: 0,
+            validation_errors: Vec[PatchValidationDiag].new(),
+            ignored_sibling_errors: Vec[PatchValidationDiag].new(),
+        }
+    }
+    defer patch_release_os_lock(lock_handle)
+
+    let source = driver_tool_read(eff_path) catch err {
+        return PatchApplyResult {
+            status: "error", error_code: "IO_ERROR", message: err, file: eff_path,
+            entity: None, new_entity: None, relocated: false, line_delta: 0,
+            expected_body_hash: req.expected_body_hash, actual_body_hash: "",
+            expected_contract_hash: req.expected_contract_hash, actual_contract_hash: "",
+            patched_source: "", added_imports: 0, added_helpers: 0, sibling_stubs_used: 0,
+            validation_errors: Vec[PatchValidationDiag].new(),
+            ignored_sibling_errors: Vec[PatchValidationDiag].new(),
+        }
+    }
+
+    let mut eff_req = req
+    eff_req.file = eff_path
+    let mut res = patch_apply_in_memory(source, eff_req, analyze)
+    if res.status == "applied" && !eff_req.dry_run {
+        driver_tool_write(eff_path, res.patched_source) catch err {
+            res.status = "error"
+            res.error_code = "IO_ERROR"
+            res.message = "atomic write failed: " + err
+            return res
+        }
+    }
+    return res
+}
+
+pub fn host_patch_cli(args: Vec[String],
+                      analyze: fn(String, String) -> Result[String, String],
+                      out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut inspect_mode = false
+    let mut request_file = ""
+    let mut file_arg = ""
+    let mut symbol = ""
+    let mut kind = ""
+    let mut sig_anchor = ""
+    let mut expected_body_hash = ""
+    let mut expected_contract_hash = ""
+    let mut replacement = ""
+    let mut replacement_file = ""
+    let mut mode = "entity"
+    let mut dry_run = false
+    let mut hint_line = 0
+    let mut policy = PatchPolicy {}
+    let add_imports = Vec[String].new()
+    let add_helpers = Vec[String].new()
+    defer add_imports.drop()
+    defer add_helpers.drop()
+
+    let mut i = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            return driver_write(PATCH_USAGE, out, DRIVER_SUCCESS)
+        }
+        if arg == "--inspect" { inspect_mode = true; continue }
+        if arg == "--dry-run" { dry_run = true; continue }
+        if arg == "--json" { continue }
+        if arg == "--allow-imports" { policy.allow_imports = true; continue }
+        if arg == "--allow-helpers" { policy.allow_helpers = true; continue }
+        if !starts_with(arg, "-") {
+            if file_arg != "" {
+                return driver_write("error: patch accepts one target source file\n", err, DRIVER_USAGE)
+            }
+            file_arg = arg
+            continue
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let key = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        let val = if eq >= 0 {
+            str_slice(arg, eq + 1, str_len(arg))
+        } else {
+            let next = args.get(i) ?? {
+                return driver_write("error: missing value for " + key + "\n", err, DRIVER_USAGE)
+            }
+            i += 1
+            next
+        }
+        if key == "--request" { request_file = val }
+        else if key == "--symbol" { symbol = val }
+        else if key == "--kind" { kind = val }
+        else if key == "--signature" { sig_anchor = val }
+        else if key == "--expected-body-hash" { expected_body_hash = val }
+        else if key == "--expected-contract-hash" { expected_contract_hash = val }
+        else if key == "--mode" { mode = val }
+        else if key == "--replacement" { replacement = val }
+        else if key == "--replacement-file" { replacement_file = val }
+        else if key == "--body" { mode = "body"; replacement = val }
+        else if key == "--body-file" { mode = "body"; replacement_file = val }
+        else if key == "--add-import" { add_imports.push(val) }
+        else if key == "--add-helper" { add_helpers.push(val) }
+        else if key == "--add-helper-file" {
+            let htext = driver_tool_read(val) catch rerr {
+                return driver_write("error: " + rerr + "\n", err, DRIVER_FAILURE)
+            }
+            add_helpers.push(htext)
+        }
+        else if key == "--hint-line" {
+            hint_line = parse_i64(val) ?? {
+                return driver_write("error: invalid integer for --hint-line\n", err, DRIVER_USAGE)
+            }
+        }
+        else if key == "--max-imports" {
+            policy.max_imports = parse_i64(val) ?? {
+                return driver_write("error: invalid integer for --max-imports\n", err, DRIVER_USAGE)
+            }
+        }
+        else if key == "--max-helpers" {
+            policy.max_helpers = parse_i64(val) ?? {
+                return driver_write("error: invalid integer for --max-helpers\n", err, DRIVER_USAGE)
+            }
+        }
+        else if key == "--max-helper-bytes" {
+            policy.max_helper_bytes = parse_i64(val) ?? {
+                return driver_write("error: invalid integer for --max-helper-bytes\n", err, DRIVER_USAGE)
+            }
+        }
+        else if key == "--max-helper-lines" {
+            policy.max_helper_lines = parse_i64(val) ?? {
+                return driver_write("error: invalid integer for --max-helper-lines\n", err, DRIVER_USAGE)
+            }
+        }
+        else if key == "--format" && val == "json" { continue }
+        else {
+            return driver_write("error: unknown patch option " + key + "\n", err, DRIVER_USAGE)
+        }
+    }
+
+    if inspect_mode {
+        if file_arg == "" {
+            return driver_write("error: kova patch --inspect requires a .kova source file\n", err, DRIVER_USAGE)
+        }
+        return patch_run_inspect(file_arg, symbol, kind, sig_anchor, out)
+    }
+
+    if request_file != "" {
+        let json_text = driver_tool_read(request_file) catch rerr {
+            return driver_write("error: " + rerr + "\n", err, DRIVER_FAILURE)
+        }
+        let mut req = patch_parse_json_request(json_text) catch perr {
+            return driver_write("error: " + perr + "\n", err, DRIVER_USAGE)
+        }
+        defer patch_request_destroy(req)
+        if dry_run { req.dry_run = true }
+        if req.file == "" || req.symbol == "" {
+            return driver_write("error: JSON patch request requires `file` and `symbol`\n", err, DRIVER_USAGE)
+        }
+        let res = patch_execute_file(req, analyze)
+        defer patch_result_destroy(res)
+        let code = if res.status == "applied" || res.status == "dry_run" { DRIVER_SUCCESS } else { DRIVER_FAILURE }
+        return driver_write(patch_result_to_json(res), out, code)
+    }
+
+    if file_arg == "" || symbol == "" {
+        return driver_write("error: kova patch requires <file.kova> and --symbol <name>\n", err, DRIVER_USAGE)
+    }
+    if mode != "entity" && mode != "body" {
+        return driver_write("error: --mode must be `entity` or `body`\n", err, DRIVER_USAGE)
+    }
+    if replacement_file != "" {
+        replacement = driver_tool_read(replacement_file) catch rerr {
+            return driver_write("error: " + rerr + "\n", err, DRIVER_FAILURE)
+        }
+    }
+    if replacement == "" {
+        return driver_write("error: kova patch requires --replacement, --replacement-file, --body, or --body-file\n", err, DRIVER_USAGE)
+    }
+
+    let req_imports = Vec[String].new()
+    for imp in add_imports { req_imports.push(imp) }
+    let req_helpers = Vec[String].new()
+    for h in add_helpers { req_helpers.push(h) }
+    let req = PatchRequest {
+        file: file_arg,
+        symbol: symbol,
+        kind: kind,
+        signature_anchor: sig_anchor,
+        expected_body_hash: expected_body_hash,
+        expected_contract_hash: expected_contract_hash,
+        replacement: replacement,
+        mode: mode,
+        add_imports: req_imports,
+        add_helpers: req_helpers,
+        policy: policy,
+        dry_run: dry_run,
+        hint_start_line: hint_line,
+    }
+    defer patch_request_destroy(req)
+
+    let res = patch_execute_file(req, analyze)
+    defer patch_result_destroy(res)
+    let status_code = if res.status == "applied" || res.status == "dry_run" { DRIVER_SUCCESS } else { DRIVER_FAILURE }
+    return driver_write(patch_result_to_json(res), out, status_code)
+}
