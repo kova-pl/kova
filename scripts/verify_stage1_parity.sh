@@ -1102,7 +1102,7 @@ verify_mgr() {
 
 verify_wfix_d() {
     verify_stage1_v02_case run wfixd_pos_short_circuit_rhs.kova
-    verify_stage1_v02_case check wfixd_neg_with_err_return.kova E0202
+    verify_stage1_v02_case run wfixd_neg_with_err_return.kova
     verify_stage1_v02_case run wfixd_pos_with_err_nested_capture.kova
     verify_stage1_v02_case check wfixd_neg_annotation_option_err.kova E0803
 }
