@@ -3,20 +3,18 @@
 
 package stage1.rts.cli_runner
 
-import stage1.pir.pir_model.{PirDigest}
-import stage1.rts.sidecars.{RtsSidecarV1}
+import stage1.rts.sidecars.{RtsDigest, RtsNodeDigest}
 import stage1.rts.test_cas.{
+    IoManifestDigestEntry,
     SHADOW_GATE_GRADUATION_SKIPS,
     ShadowTestOutcome,
     TestCasStore,
     evaluate_shadow_gate,
-    plan_affected_tests,
     rts_affected_plan_json,
     rts_verify_report_json,
 }
-import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
-import std.text.{starts_with}
+import std.text.{byte_slice, starts_with}
 
 pub struct RtsCliOptions {
     pub affected: bool,
@@ -27,9 +25,14 @@ pub struct RtsCliOptions {
     pub change_group: String,
 }
 
+pub struct RtsCliResult {
+    pub exit_code: i64,
+    pub output: String,
+}
+
 /// Parses `kova test` RTS/TIA CLI flags (`--affected`, `--dry-run`,
 /// `--verify-rts`, `--json`, `--change-group=<name>`).
-pub fn rts_parse_test_cli_args(args: Vec[String]) -> Result[RtsCliOptions, String] {
+pub fn rts_parse_test_cli_args(args: []String) -> Result[RtsCliOptions, String] {
     let mut opts = RtsCliOptions {
         affected: false,
         dry_run: false,
@@ -40,7 +43,7 @@ pub fn rts_parse_test_cli_args(args: Vec[String]) -> Result[RtsCliOptions, Strin
     }
     let mut i = 0
     while i < args.len() {
-        let arg = args.index_get(i)
+        let arg = args[i]
         if arg == "test" && i == 0 {
             i += 1
             continue
@@ -54,7 +57,7 @@ pub fn rts_parse_test_cli_args(args: Vec[String]) -> Result[RtsCliOptions, Strin
         } else if arg == "--json" || arg == "--format=json" {
             opts.json = true
         } else if starts_with(arg, "--change-group=") && arg.len() > 15 {
-            opts.change_group = arg.slice(15, arg.len())
+            opts.change_group = byte_slice(arg, 15, arg.len())
         } else if !starts_with(arg, "-") && opts.target == "" {
             opts.target = arg
         }
@@ -67,25 +70,27 @@ pub fn rts_parse_test_cli_args(args: Vec[String]) -> Result[RtsCliOptions, Strin
 }
 
 /// Executes RTS/TIA CLI mode (`--affected --dry-run --json` or `--verify-rts --json`)
-/// and returns `(exit_code, rendered_output)`.
+/// and returns `RtsCliResult { exit_code, output }`.
 /// Exit code is `0` on pass, `1` when `--verify-rts` detects any false negative.
+@io
 pub fn rts_execute_cli_plan(
     opts: RtsCliOptions,
-    rts: RtsSidecarV1,
+    module_name: String,
+    rts_nodes: []RtsNodeDigest,
     cas: TestCasStore,
-    io_digests: HashMap[String, PirDigest],
-    toolchain_digest: PirDigest,
-    shadow_outcomes: Vec[ShadowTestOutcome],
+    io_digests: []IoManifestDigestEntry,
+    toolchain_digest: RtsDigest,
+    shadow_outcomes: []ShadowTestOutcome,
     prior_groups: i64,
     prior_skips: i64,
     prior_fn: i64,
-) -> Result[(i64, String), String] {
-    let plan = plan_affected_tests(rts, cas, io_digests, toolchain_digest) catch {
+) -> Result[RtsCliResult, String] {
+    let plan = cas.plan_affected(module_name, rts_nodes, io_digests, toolchain_digest) catch {
         return Err("failed to compute RTS affected test plan")
     }
     if opts.verify_rts {
         let report = evaluate_shadow_gate(
-            plan,
+            move plan,
             shadow_outcomes,
             opts.change_group,
             prior_groups,
@@ -95,21 +100,21 @@ pub fn rts_execute_cli_plan(
         )
         let exit_code = if report.gate_passed { 0 } else { 1 }
         if opts.json {
-            return Ok((exit_code, rts_verify_report_json(report)))
+            return Ok(RtsCliResult { exit_code: exit_code, output: rts_verify_report_json(move report) })
         }
         let summary = "verify-rts: gate_passed=" + (if report.gate_passed { "true" } else { "false" }) +
             " predicted_skips=" + fmt_i64(report.predicted_skips) +
             " false_negatives=" + fmt_i64(report.false_negatives) +
             " cumulative_verified_skips=" + fmt_i64(report.cumulative_verified_skips) +
             " promotion_ready=" + (if report.promotion_ready { "true" } else { "false" })
-        return Ok((exit_code, summary))
+        return Ok(RtsCliResult { exit_code: exit_code, output: summary })
     }
     if opts.json {
-        return Ok((0, rts_affected_plan_json(plan, opts.dry_run)))
+        return Ok(RtsCliResult { exit_code: 0, output: rts_affected_plan_json(move plan, opts.dry_run) })
     }
     let summary = "affected: total=" + fmt_i64(plan.total_tests) +
         " run=" + fmt_i64(plan.selected_runs.len()) +
         " skip=" + fmt_i64(plan.predicted_skips.len()) +
         " uncacheable_forced=" + fmt_i64(plan.uncacheable_forced.len())
-    return Ok((0, summary))
+    return Ok(RtsCliResult { exit_code: 0, output: summary })
 }

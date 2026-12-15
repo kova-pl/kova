@@ -11,26 +11,27 @@
 
 package stage1.rts.test_cas
 
-import stage1.pir.pir_bytes.{pir_blake3}
-import stage1.pir.pir_model.{PirDigest, pir_digest_eq, pir_empty_digest}
 import stage1.rts.sidecars.{
     RECEIPT_STATUS_PASS,
+    RtsDigest,
     RtsNodeDigest,
     RtsSidecarV1,
-    SCHEMA_TEST_RECEIPT_V1,
-    SIDECAR_VERSION_1,
     SidecarError,
     TAINT_NONE,
     TestReceiptV1,
     decode_test_receipt_v1,
     digest_to_hex,
     encode_test_receipt_v1,
-    str_lt,
+    rts_blake3_slice,
+    rts_digest_eq,
+    rts_empty_digest,
+    rts_str_lt,
     taint_reason,
 }
-import std.bytes.{Bytes}
+import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.fmt.{fmt_i64}
+import std.text.{byte_slice}
 
 pub const SHADOW_GATE_GRADUATION_SKIPS: i64 = 10000
 
@@ -41,7 +42,7 @@ pub struct TestDecision {
     pub test_symbol: String,
     pub decision: u8,
     pub reason: String,
-    pub h_trans: PirDigest,
+    pub h_trans: RtsDigest,
     pub taint_flags: u32,
 }
 
@@ -52,6 +53,11 @@ pub struct AffectedTestPlan {
     pub predicted_skips: Vec[String],
     pub uncacheable_forced: Vec[String],
     pub decisions: Vec[TestDecision],
+}
+
+pub struct IoManifestDigestEntry {
+    pub test_symbol: String,
+    pub digest: RtsDigest,
 }
 
 pub struct ShadowTestOutcome {
@@ -78,16 +84,12 @@ pub struct ShadowGateReport {
 }
 
 pub struct TestCasStore {
-    receipts: HashMap[String, Bytes],
+    receipts: HashMap[String, ByteString],
 }
 
 impl TestCasStore {
     pub fn new() -> TestCasStore {
-        return TestCasStore { receipts: HashMap[String, Bytes].new() }
-    }
-
-    pub fn drop(self) -> void {
-        self.receipts.drop()
+        return TestCasStore { receipts: HashMap[String, ByteString].new() }
     }
 
     pub fn len(self) -> i64 {
@@ -96,156 +98,255 @@ impl TestCasStore {
 
     /// Stores a test receipt in `kova.test-receipt.v1` format.
     /// HARD INVARIANT: Refuses to cache any non-PASS or uncacheable receipt.
-    pub fn store_receipt(self, receipt: TestReceiptV1) -> Result[void, SidecarError] {
+    @io
+    pub fn store_receipt(mut self, receipt: TestReceiptV1) -> Result[void, SidecarError] {
         if receipt.status != RECEIPT_STATUS_PASS || !receipt.cacheable {
             return Err(SidecarError.UncacheableFailure)
         }
+        let key = receipt.test_symbol + ""
         let encoded = try encode_test_receipt_v1(receipt)
-        let _ = self.receipts.insert(receipt.test_symbol, encoded)
+        let bs = ByteString.from_bytes(move encoded)
+        let _ = self.receipts.insert(key, bs)
         return Ok(void)
     }
 
     /// Looks up a previously cached PASS receipt and verifies that `h_trans`,
     /// `io_manifest_digest`, and `toolchain_digest` all match.
+    @io
     pub fn lookup_pass(
         self,
         test_symbol: String,
-        h_trans: PirDigest,
-        io_manifest_digest: PirDigest,
-        toolchain_digest: PirDigest,
-    ) -> Result[Option[TestReceiptV1], SidecarError] {
-        let Some(encoded) = self.receipts.get(test_symbol) else { return Ok(None) }
-        let receipt = try decode_test_receipt_v1(encoded)
+        h_trans: RtsDigest,
+        io_manifest_digest: RtsDigest,
+        toolchain_digest: RtsDigest,
+    ) -> Result[bool, SidecarError] {
+        let Some(encoded_view) = self.receipts.get(test_symbol) else { return Ok(false) }
+        let bs = encoded_view[0]
+        let raw = bs.to_bytes() catch { return Err(SidecarError.OutOfMemory) }
+        defer raw.drop()
+        let receipt = try decode_test_receipt_v1(raw.as_slice())
         if receipt.status != RECEIPT_STATUS_PASS || !receipt.cacheable {
-            return Ok(None)
+            return Ok(false)
         }
-        if !pir_digest_eq(receipt.h_trans, h_trans) { return Ok(None) }
-        if !pir_digest_eq(receipt.io_manifest_digest, io_manifest_digest) { return Ok(None) }
-        if !pir_digest_eq(receipt.toolchain_digest, toolchain_digest) { return Ok(None) }
-        return Ok(Some(receipt))
+        if !rts_digest_eq(receipt.h_trans, h_trans) { return Ok(false) }
+        if !rts_digest_eq(receipt.io_manifest_digest, io_manifest_digest) { return Ok(false) }
+        if !rts_digest_eq(receipt.toolchain_digest, toolchain_digest) { return Ok(false) }
+        return Ok(true)
     }
 
     /// Returns whether any receipt (possibly stale) exists for `test_symbol`.
     pub fn has_any_receipt(self, test_symbol: String) -> bool {
         return self.receipts.get(test_symbol).is_some()
     }
+
+    /// Computes the deterministic RTS/TIA affected test selection plan.
+    @io
+    pub fn plan_affected(
+        self,
+        module_name: String,
+        rts_nodes: []RtsNodeDigest,
+        io_digests: []IoManifestDigestEntry,
+        toolchain_digest: RtsDigest,
+    ) -> Result[AffectedTestPlan, SidecarError] {
+        let mut io_map = HashMap[String, RtsDigest].new()
+        defer io_map.drop()
+        let mut ii = 0
+        while ii < io_digests.len() {
+            let sym = io_digests[ii].test_symbol
+            let dig = io_digests[ii].digest
+            let _ = io_map.insert(sym + "", dig)
+            ii += 1
+        }
+        let test_nodes = tc_sort_test_nodes(rts_nodes)
+        defer test_nodes.drop()
+
+        let mut selected_runs = Vec[String].new()
+        let mut predicted_skips = Vec[String].new()
+        let mut uncacheable_forced = Vec[String].new()
+        let mut decisions = Vec[TestDecision].new()
+
+        let mut ti = 0
+        while ti < test_nodes.len() {
+            let node = test_nodes.index_get(ti)
+            let sym = node.symbol
+            let ht = node.h_trans
+            let tf = node.taint_flags
+            if tf != TAINT_NONE {
+                let reason = "UNCACHEABLE_IO:" + taint_reason(tf)
+                selected_runs.push(sym + "")
+                uncacheable_forced.push(sym + "")
+                decisions.push(TestDecision {
+                    test_symbol: sym + "",
+                    decision: DECISION_RUN,
+                    reason: reason,
+                    h_trans: ht,
+                    taint_flags: tf,
+                })
+                ti += 1
+                continue
+            }
+            let io_d = if let Some(v) = io_map.get(sym) { v[0] } else { rts_empty_digest() }
+            let hit = try self.lookup_pass(sym, ht, io_d, toolchain_digest)
+            if hit {
+                predicted_skips.push(sym + "")
+                decisions.push(TestDecision {
+                    test_symbol: sym + "",
+                    decision: DECISION_SKIP,
+                    reason: "cas_pass_hit",
+                    h_trans: ht,
+                    taint_flags: TAINT_NONE,
+                })
+            } else {
+                let reason = if self.has_any_receipt(sym) { "digest_or_io_changed" } else { "no_cached_pass" }
+                selected_runs.push(sym + "")
+                decisions.push(TestDecision {
+                    test_symbol: sym + "",
+                    decision: DECISION_RUN,
+                    reason: reason,
+                    h_trans: ht,
+                    taint_flags: TAINT_NONE,
+                })
+            }
+            ti += 1
+        }
+
+        return Ok(AffectedTestPlan {
+            module_name: module_name,
+            total_tests: test_nodes.len(),
+            selected_runs: move selected_runs,
+            predicted_skips: move predicted_skips,
+            uncacheable_forced: move uncacheable_forced,
+            decisions: move decisions,
+        })
+    }
 }
 
-pub fn hash_io_manifest_text(canonical_text: String) -> PirDigest {
-    let bytes = Bytes.from_str(canonical_text) catch { return pir_empty_digest() }
+@io
+pub fn hash_io_manifest_text(canonical_text: String) -> RtsDigest {
+    let bytes = Bytes.from_str(canonical_text) catch { return rts_empty_digest() }
     defer bytes.drop()
-    return pir_blake3(bytes) catch { return pir_empty_digest() }
+    return rts_blake3_slice(bytes.as_slice()) catch { return rts_empty_digest() }
 }
 
-pub fn hash_toolchain_id(toolchain_version: String) -> PirDigest {
-    let bytes = Bytes.from_str("kova.toolchain.v1\n" + toolchain_version) catch { return pir_empty_digest() }
+@io
+pub fn hash_toolchain_id(toolchain_version: String) -> RtsDigest {
+    let bytes = Bytes.from_str("kova.toolchain.v1\n" + toolchain_version) catch { return rts_empty_digest() }
     defer bytes.drop()
-    return pir_blake3(bytes) catch { return pir_empty_digest() }
+    return rts_blake3_slice(bytes.as_slice()) catch { return rts_empty_digest() }
 }
 
-fn sort_strings(src: Vec[String]) -> Vec[String] {
-    let out = Vec[String].new()
+fn tc_sort_strings(src: []String) -> Vec[String] {
+    let mut out = Vec[String].new()
     let mut i = 0
     while i < src.len() {
-        out.push(src.index_get(i))
+        out.push(src[i] + "")
         i += 1
     }
     let mut j = 1
     while j < out.len() {
         let cur = out.index_get(j)
         let mut k = j
-        while k > 0 && str_lt(cur, out.index_get(k - 1)) {
+        while k > 0 && rts_str_lt(cur, out.index_get(k - 1)) {
             let _ = out.set(k, out.index_get(k - 1))
             k -= 1
         }
-        let _ = out.set(k, cur)
+        let _ = out.set(k, cur + "")
         j += 1
     }
-    return out
+    return move out
 }
 
-fn sort_test_nodes(src: Vec[RtsNodeDigest]) -> Vec[RtsNodeDigest] {
-    let out = Vec[RtsNodeDigest].new()
+fn tc_sort_test_nodes(src: []RtsNodeDigest) -> Vec[RtsNodeDigest] {
+    let mut out = Vec[RtsNodeDigest].new()
     let mut i = 0
     while i < src.len() {
-        let n = src.index_get(i)
-        if n.is_test { out.push(n) }
+        if src[i].is_test {
+            out.push(src[i])
+        }
         i += 1
     }
     let mut j = 1
     while j < out.len() {
         let cur = out.index_get(j)
         let mut k = j
-        while k > 0 && str_lt(cur.symbol, out.index_get(k - 1).symbol) {
+        while k > 0 && rts_str_lt(cur.symbol, out.index_get(k - 1).symbol) {
             let _ = out.set(k, out.index_get(k - 1))
             k -= 1
         }
         let _ = out.set(k, cur)
         j += 1
     }
-    return out
+    return move out
 }
 
 /// Computes the deterministic RTS/TIA affected test selection plan.
+@io
 pub fn plan_affected_tests(
     rts: RtsSidecarV1,
     cas: TestCasStore,
-    io_manifest_digests: HashMap[String, PirDigest],
-    toolchain_digest: PirDigest,
+    io_manifest_digests: HashMap[String, RtsDigest],
+    toolchain_digest: RtsDigest,
 ) -> Result[AffectedTestPlan, SidecarError] {
-    let test_nodes = sort_test_nodes(rts.nodes)
+    let test_nodes = tc_sort_test_nodes(rts.nodes.as_slice())
     defer test_nodes.drop()
 
-    let selected_runs = Vec[String].new()
-    let predicted_skips = Vec[String].new()
-    let uncacheable_forced = Vec[String].new()
-    let decisions = Vec[TestDecision].new()
+    let mut selected_runs = Vec[String].new()
+    let mut predicted_skips = Vec[String].new()
+    let mut uncacheable_forced = Vec[String].new()
+    let mut decisions = Vec[TestDecision].new()
 
-    for node in test_nodes {
-        if node.taint_flags != TAINT_NONE {
-            let reason = "UNCACHEABLE_IO:" + taint_reason(node.taint_flags)
-            selected_runs.push(node.symbol)
-            uncacheable_forced.push(node.symbol)
+    let mut ti = 0
+    while ti < test_nodes.len() {
+        let node = test_nodes.index_get(ti)
+        let sym = node.symbol
+        let ht = node.h_trans
+        let tf = node.taint_flags
+        if tf != TAINT_NONE {
+            let reason = "UNCACHEABLE_IO:" + taint_reason(tf)
+            selected_runs.push(sym + "")
+            uncacheable_forced.push(sym + "")
             decisions.push(TestDecision {
-                test_symbol: node.symbol,
+                test_symbol: sym + "",
                 decision: DECISION_RUN,
                 reason: reason,
-                h_trans: node.h_trans,
-                taint_flags: node.taint_flags,
+                h_trans: ht,
+                taint_flags: tf,
             })
+            ti += 1
             continue
         }
-        let io_d = io_manifest_digests.get(node.symbol) ?? pir_empty_digest()
-        let hit = try cas.lookup_pass(node.symbol, node.h_trans, io_d, toolchain_digest)
-        if hit.is_some() {
-            predicted_skips.push(node.symbol)
+        let io_d = if let Some(v) = io_manifest_digests.get(sym) { v[0] } else { rts_empty_digest() }
+        let hit = try cas.lookup_pass(sym, ht, io_d, toolchain_digest)
+        if hit {
+            predicted_skips.push(sym + "")
             decisions.push(TestDecision {
-                test_symbol: node.symbol,
+                test_symbol: sym + "",
                 decision: DECISION_SKIP,
                 reason: "cas_pass_hit",
-                h_trans: node.h_trans,
+                h_trans: ht,
                 taint_flags: TAINT_NONE,
             })
         } else {
-            let reason = if cas.has_any_receipt(node.symbol) { "digest_or_io_changed" } else { "no_cached_pass" }
-            selected_runs.push(node.symbol)
+            let reason = if cas.has_any_receipt(sym) { "digest_or_io_changed" } else { "no_cached_pass" }
+            selected_runs.push(sym + "")
             decisions.push(TestDecision {
-                test_symbol: node.symbol,
+                test_symbol: sym + "",
                 decision: DECISION_RUN,
                 reason: reason,
-                h_trans: node.h_trans,
+                h_trans: ht,
                 taint_flags: TAINT_NONE,
             })
         }
+        ti += 1
     }
 
     return Ok(AffectedTestPlan {
         module_name: rts.module_name,
         total_tests: test_nodes.len(),
-        selected_runs: selected_runs,
-        predicted_skips: predicted_skips,
-        uncacheable_forced: uncacheable_forced,
-        decisions: decisions,
+        selected_runs: move selected_runs,
+        predicted_skips: move predicted_skips,
+        uncacheable_forced: move uncacheable_forced,
+        decisions: move decisions,
     })
 }
 
@@ -255,50 +356,63 @@ pub fn plan_affected_tests(
 /// A false negative occurs whenever a test in `S_skip` actually fails
 /// (`actual_passed == false`). Any false negative immediately fails the gate
 /// and blocks promotion.
+@io
 pub fn evaluate_shadow_gate(
     plan: AffectedTestPlan,
-    actual_outcomes: Vec[ShadowTestOutcome],
+    actual_outcomes: []ShadowTestOutcome,
     change_group: String,
     prior_change_groups: i64,
     prior_verified_skips: i64,
     prior_false_negatives: i64,
     graduation_threshold: i64,
 ) -> ShadowGateReport {
-    let outcome_map = HashMap[String, bool].new()
+    let mut outcome_map = HashMap[String, bool].new()
     defer outcome_map.drop()
-    for o in actual_outcomes {
-        let _ = outcome_map.insert(o.test_symbol, o.actual_passed)
+    let mut oi = 0
+    while oi < actual_outcomes.len() {
+        let _ = outcome_map.insert(actual_outcomes[oi].test_symbol + "", actual_outcomes[oi].actual_passed)
+        oi += 1
     }
 
-    let skip_set = HashSet[String].new()
+    let mut skip_set = HashSet[String].new()
     defer skip_set.drop()
-    for s in plan.predicted_skips {
-        let _ = skip_set.insert(s)
+    let skips = plan.predicted_skips.as_slice()
+    let mut si = 0
+    while si < skips.len() {
+        let _ = skip_set.insert(skips[si] + "")
+        si += 1
     }
 
-    let fn_tests = Vec[String].new()
+    let mut fn_tests = Vec[String].new()
     let mut fn_count: i64 = 0
-    for s in plan.predicted_skips {
-        let passed = outcome_map.get(s) ?? false
+    let mut sj = 0
+    while sj < skips.len() {
+        let s = skips[sj]
+        let passed = if let Some(v) = outcome_map.get(s) { v[0] } else { false }
         if !passed {
             fn_count += 1
-            fn_tests.push(s)
+            fn_tests.push(s + "")
         }
+        sj += 1
     }
 
     let mut fp_count: i64 = 0
-    for r in plan.selected_runs {
-        let passed = outcome_map.get(r) ?? true
+    let runs = plan.selected_runs.as_slice()
+    let mut rj = 0
+    while rj < runs.len() {
+        let r = runs[rj]
+        let passed = if let Some(v) = outcome_map.get(r) { v[0] } else { true }
         if passed {
             fp_count += 1
         }
+        rj += 1
     }
 
-    let sorted_fn = sort_strings(fn_tests)
+    let sorted_fn = tc_sort_strings(fn_tests.as_slice())
     fn_tests.drop()
 
     let total_fn = prior_false_negatives + fn_count
-    let total_skips = prior_verified_skips + plan.predicted_skips.len()
+    let total_skips = prior_verified_skips + skips.len()
     let total_groups = prior_change_groups + 1
     let threshold = if graduation_threshold > 0 { graduation_threshold } else { SHADOW_GATE_GRADUATION_SKIPS }
     let passed = total_fn == 0
@@ -309,12 +423,12 @@ pub fn evaluate_shadow_gate(
         module_name: plan.module_name,
         change_group: change_group,
         total_tests: plan.total_tests,
-        predicted_runs: plan.selected_runs.len(),
-        predicted_skips: plan.predicted_skips.len(),
+        predicted_runs: runs.len(),
+        predicted_skips: skips.len(),
         uncacheable_forced: plan.uncacheable_forced.len(),
         change_groups_verified: total_groups,
         false_negatives: total_fn,
-        false_negative_tests: sorted_fn,
+        false_negative_tests: move sorted_fn,
         false_positives: fp_count,
         gate_passed: passed,
         cumulative_verified_skips: total_skips,
@@ -323,7 +437,7 @@ pub fn evaluate_shadow_gate(
     }
 }
 
-fn json_escape(text: String) -> String {
+fn tc_json_escape(text: String) -> String {
     let raw = text.as_bytes()
     let mut out = ""
     let mut i = 0
@@ -334,18 +448,18 @@ fn json_escape(text: String) -> String {
         else if b == 10 { out = out + "\\n" }
         else if b == 13 { out = out + "\\r" }
         else if b == 9 { out = out + "\\t" }
-        else { out = out + text.slice(i, i + 1) }
+        else { out = out + byte_slice(text, i, i + 1) }
         i += 1
     }
     return out
 }
 
-fn json_str_array(items: Vec[String]) -> String {
+fn tc_json_str_array(items: []String) -> String {
     let mut out = "["
     let mut i = 0
     while i < items.len() {
         if i > 0 { out = out + "," }
-        out = out + "\"" + json_escape(items.index_get(i)) + "\""
+        out = out + "\"" + tc_json_escape(items[i]) + "\""
         i += 1
     }
     return out + "]"
@@ -360,9 +474,9 @@ pub fn rts_affected_plan_json(plan: AffectedTestPlan, dry_run: bool) -> String {
         let d = plan.decisions.index_get(i)
         let action = if d.decision == DECISION_SKIP { "skip" } else { "run" }
         decisions_json = decisions_json +
-            "{\"test\":\"" + json_escape(d.test_symbol) +
+            "{\"test\":\"" + tc_json_escape(d.test_symbol) +
             "\",\"action\":\"" + action +
-            "\",\"reason\":\"" + json_escape(d.reason) +
+            "\",\"reason\":\"" + tc_json_escape(d.reason) +
             "\",\"h_trans\":\"" + digest_to_hex(d.h_trans) +
             "\",\"uncacheable_io\":" + (if d.taint_flags != TAINT_NONE { "true" } else { "false" }) + "}"
         i += 1
@@ -371,15 +485,15 @@ pub fn rts_affected_plan_json(plan: AffectedTestPlan, dry_run: bool) -> String {
 
     return "{" +
         "\"schema\":\"kova.rts.affected.v1\"," +
-        "\"module\":\"" + json_escape(plan.module_name) + "\"," +
+        "\"module\":\"" + tc_json_escape(plan.module_name) + "\"," +
         "\"dry_run\":" + (if dry_run { "true" } else { "false" }) + "," +
         "\"total_tests\":" + fmt_i64(plan.total_tests) + "," +
         "\"selected_run_count\":" + fmt_i64(plan.selected_runs.len()) + "," +
         "\"predicted_skip_count\":" + fmt_i64(plan.predicted_skips.len()) + "," +
         "\"uncacheable_forced_count\":" + fmt_i64(plan.uncacheable_forced.len()) + "," +
-        "\"selected_runs\":" + json_str_array(plan.selected_runs) + "," +
-        "\"predicted_skips\":" + json_str_array(plan.predicted_skips) + "," +
-        "\"uncacheable_forced\":" + json_str_array(plan.uncacheable_forced) + "," +
+        "\"selected_runs\":" + tc_json_str_array(plan.selected_runs.as_slice()) + "," +
+        "\"predicted_skips\":" + tc_json_str_array(plan.predicted_skips.as_slice()) + "," +
+        "\"uncacheable_forced\":" + tc_json_str_array(plan.uncacheable_forced.as_slice()) + "," +
         "\"decisions\":" + decisions_json +
         "}"
 }
@@ -387,16 +501,16 @@ pub fn rts_affected_plan_json(plan: AffectedTestPlan, dry_run: bool) -> String {
 /// Formats `kova test --verify-rts --json` output.
 pub fn rts_verify_report_json(report: ShadowGateReport) -> String {
     return "{" +
-        "\"schema\":\"" + json_escape(report.schema) + "\"," +
-        "\"module\":\"" + json_escape(report.module_name) + "\"," +
-        "\"change_group\":\"" + json_escape(report.change_group) + "\"," +
+        "\"schema\":\"" + tc_json_escape(report.schema) + "\"," +
+        "\"module\":\"" + tc_json_escape(report.module_name) + "\"," +
+        "\"change_group\":\"" + tc_json_escape(report.change_group) + "\"," +
         "\"total_tests\":" + fmt_i64(report.total_tests) + "," +
         "\"predicted_runs\":" + fmt_i64(report.predicted_runs) + "," +
         "\"predicted_skips\":" + fmt_i64(report.predicted_skips) + "," +
         "\"uncacheable_forced\":" + fmt_i64(report.uncacheable_forced) + "," +
         "\"change_groups_verified\":" + fmt_i64(report.change_groups_verified) + "," +
         "\"false_negatives\":" + fmt_i64(report.false_negatives) + "," +
-        "\"false_negative_tests\":" + json_str_array(report.false_negative_tests) + "," +
+        "\"false_negative_tests\":" + tc_json_str_array(report.false_negative_tests.as_slice()) + "," +
         "\"false_positives\":" + fmt_i64(report.false_positives) + "," +
         "\"gate_passed\":" + (if report.gate_passed { "true" } else { "false" }) + "," +
         "\"cumulative_verified_skips\":" + fmt_i64(report.cumulative_verified_skips) + "," +

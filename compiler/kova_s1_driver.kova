@@ -16,10 +16,9 @@ import host_project_build
 import host_obs_cli
 import host_hotpatch_uds
 import host_driver_tools
-import stage1.pir.pir_model.{PirDigest}
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_args}
-import stage1.rts.sidecars.{RtsDepEdge, RtsNodeDigest, RtsSidecarV1, SCHEMA_RTS_V1, SIDECAR_VERSION_1}
-import stage1.rts.test_cas.{ShadowTestOutcome, TestCasStore, hash_toolchain_id}
+import stage1.rts.sidecars.{RtsNodeDigest}
+import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id}
 import host_test_runner.{
     TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
     host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
@@ -695,30 +694,25 @@ fn stage1_special(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
     }
     if plan.command == "test" {
         if driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts") {
-            let opts = rts_parse_test_cli_args(plan.program_args) catch err {
+            let opts = rts_parse_test_cli_args(plan.program_args.as_slice()) catch err {
                 cli_error(err)
                 return DRIVER_USAGE
             }
-            let rts = RtsSidecarV1 {
-                schema: SCHEMA_RTS_V1,
-                version: SIDECAR_VERSION_1,
-                module_name: if opts.target != "" { opts.target } else { "workspace" },
-                nodes: Vec[RtsNodeDigest].new(),
-                edges: Vec[RtsDepEdge].new(),
-            }
+            let mod_name = if opts.target != "" { opts.target } else { "workspace" }
+            let nodes = Vec[RtsNodeDigest].new()
+            defer nodes.drop()
             let cas = TestCasStore.new()
-            defer cas.drop()
-            let io_digests = HashMap[String, PirDigest].new()
+            let io_digests = Vec[IoManifestDigestEntry].new()
             defer io_digests.drop()
             let outcomes = Vec[ShadowTestOutcome].new()
             defer outcomes.drop()
             let tc = hash_toolchain_id(COMPILER_VERSION)
-            let (rc, rendered) = rts_execute_cli_plan(opts, rts, cas, io_digests, tc, outcomes, 0, 0, 0) catch err {
+            let res = rts_execute_cli_plan(opts, mod_name, nodes.as_slice(), cas, io_digests.as_slice(), tc, outcomes.as_slice(), 0, 0, 0) catch err {
                 cli_error(err)
                 return 1
             }
-            println(rendered)
-            return rc
+            println(res.output)
+            return res.exit_code
         }
         let argv = hps_argv(0)
         defer argv.drop()
