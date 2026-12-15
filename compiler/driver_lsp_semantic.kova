@@ -304,11 +304,17 @@ struct LspReference {
     ty: String,
 }
 
+struct LspImport {
+    source: String,
+    target: String,
+}
+
 struct LspSemantic {
     state: CompilerState,
     project: i64,
     symbols: Vec[LspSymbol],
     references: Vec[LspReference],
+    imports: Vec[LspImport],
 }
 
 fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
@@ -368,7 +374,16 @@ fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], p
         })
         i += 8
     }
-    return LspSemantic { state: st, project: project, symbols: symbols, references: references }
+    let imports = Vec[LspImport].new()
+    let files = st_slot(st, ST_SNAPSHOT_FILES)
+    let records = st_slot(st, ST_SNAPSHOT_FILE_RECORDS)
+    for file_index in 0..svec_len(files) {
+        let resolved = ivec_get(ivec_get(records, file_index), 4)
+        for import_index in 0..svec_len(resolved) {
+            imports.push(LspImport { source: svec_get(files, file_index), target: svec_get(resolved, import_index) })
+        }
+    }
+    return LspSemantic { state: st, project: project, symbols: symbols, references: references, imports: imports }
 }
 
 fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
@@ -403,6 +418,7 @@ fn lsp_semantic_destroy(semantic: LspSemantic) {
     host_close_project(semantic.project)
     let symbols = semantic.symbols; symbols.drop()
     let references = semantic.references; references.drop()
+    let imports = semantic.imports; imports.drop()
     let st = semantic.state
     drop_lazy_imports(st)
     let sites = st_analysis_sites(st); sites.drop()
@@ -811,7 +827,7 @@ fn lsp_completion(semantic: LspSemantic, path: String, source: String, cursor: i
     }
     for symbol in semantic.symbols {
         if symbol.owner == "" && symbol.kind != "local" && symbol.kind != "param" && symbol.kind != "impl" &&
-            (symbol.file == path || (symbol.public && lsp_direct_import(semantic.state, path, symbol.file))) {
+            (symbol.file == path || (symbol.public && lsp_direct_import(semantic, path, symbol.file))) {
             lsp_completion_add(output, seen, symbol.name, lsp_completion_kind(symbol), symbol.signature, symbol.doc)
         }
     }
@@ -825,11 +841,9 @@ fn lsp_completion(semantic: LspSemantic, path: String, source: String, cursor: i
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn lsp_direct_import(st: CompilerState, source: String, target: String) -> bool {
-    let record = snapshot_record(st, source)
-    let resolved = ivec_get(record, 4)
-    for i in 0..svec_len(resolved) {
-        if svec_get(resolved, i) == target { return true }
+fn lsp_direct_import(semantic: LspSemantic, source: String, target: String) -> bool {
+    for item in semantic.imports {
+        if item.source == source && item.target == target { return true }
     }
     return false
 }
