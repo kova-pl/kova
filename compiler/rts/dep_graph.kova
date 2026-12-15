@@ -1,0 +1,746 @@
+//! KOV-1601: Two-layer dependency collection & Tarjan H_trans transitive digest.
+//!
+//! Layer 1 (Pre-folding): collects `$const`, `$layout`, and `$comptime`
+//! declaration reads recorded in `PirReadPools.decl_reads` via `kpir_record_read`.
+//! Layer 2 (Post-monomorphization): collects concrete PIR `PIR_CALL_RESOLVED`,
+//! `PIR_CALL`, `PIR_ADDRESS_OF` (`$fnptr`), and RTA-lite (`$trait_slot` / `$global`)
+//! edges, classifies static `UNCACHEABLE_IO` taints, and computes deterministic
+//! Tarjan SCC-condensed transitive digests (`H_trans`) reusing
+//! `stage1.opt.scc_batch_switch.scc_dependency_batches` and untouched
+//! `stage1.pir.pir_hash.pir_body_blake3`.
+
+package stage1.rts.dep_graph
+
+import stage1.opt.scc_batch_switch.{scc_dependency_batches}
+import stage1.pir.kpir_incremental.{kpir_declaration_name}
+import stage1.pir.pir_bytes.{pir_append_digest, pir_append_u32, pir_append_word, pir_blake3}
+import stage1.pir.pir_grammar.{PIR_ADDRESS_OF, PIR_CALL, PIR_CALL_RESOLVED, PIR_LOAD, PIR_STORE}
+import stage1.pir.pir_hash.{pir_body_blake3}
+import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PirDigest, PirError, PirModule, PirReadPools, pir_empty_digest}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.rts.sidecars.{
+    EDGE_CALL,
+    EDGE_CALL_RESOLVED,
+    EDGE_DECL_COMPTIME,
+    EDGE_DECL_CONST,
+    EDGE_DECL_LAYOUT,
+    EDGE_FNPTR,
+    EDGE_GLOBAL,
+    EDGE_TRAIT_SLOT,
+    RtsDepEdge,
+    RtsNodeDigest,
+    RtsSidecarV1,
+    SCHEMA_RTS_V1,
+    SCHEMA_SYMBOLS_V1,
+    SIDECAR_VERSION_1,
+    SYM_KIND_COMPTIME,
+    SYM_KIND_CONST,
+    SYM_KIND_FN,
+    SYM_KIND_GLOBAL,
+    SYM_KIND_LAYOUT,
+    SYM_KIND_TEST,
+    SYM_KIND_TRAIT_SLOT,
+    SymbolRecord,
+    SymbolsSidecarV1,
+    TAINT_AMBIENT_CLOCK,
+    TAINT_EXTERN_C,
+    TAINT_NETWORK,
+    TAINT_NONE,
+    str_lt,
+}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, HashSet, Vec}
+import std.text.{contains, starts_with}
+
+/// RTA-lite mapping from an instantiated trait dispatch slot (e.g.
+/// `$trait_slot:Display.fmt`) to a concrete monomorphized implementation symbol.
+pub struct RtaTraitImpl {
+    pub trait_slot: String,
+    pub impl_symbol: String,
+}
+
+/// Optional global symbol digest binding for `$global:` references.
+pub struct RtaGlobalBinding {
+    pub global_symbol: String,
+    pub digest: PirDigest,
+    pub initializer_symbol: String,
+}
+
+pub struct RtsAnalysisConfig {
+    pub module_name: String,
+    pub test_symbols: Vec[String],
+    pub trait_impls: Vec[RtaTraitImpl],
+    pub globals: Vec[RtaGlobalBinding],
+    pub extra_taints: Vec[(String, u32)],
+}
+
+pub struct RtsAnalysisOutput {
+    pub symbols: SymbolsSidecarV1,
+    pub rts: RtsSidecarV1,
+}
+
+struct DeclReadItem {
+    declaration: String,
+    kind: u8,
+    digest: PirDigest,
+}
+
+struct ExtEdgeItem {
+    target: String,
+    kind: u8,
+    digest: PirDigest,
+}
+
+fn append_str_len(mut out: Bytes, text: String) -> Result[void, PirError] {
+    let raw = text.as_bytes()
+    try pir_append_u32(mut out, builtin.truncate[u32](raw.len()))
+    out.append_bytes(raw) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+pub fn classify_decl_read_kind(declaration: String) -> u8 {
+    if starts_with(declaration, "$const:") || starts_with(declaration, "const ") {
+        return EDGE_DECL_CONST
+    }
+    if starts_with(declaration, "$layout:") || starts_with(declaration, "layout ") {
+        return EDGE_DECL_LAYOUT
+    }
+    if starts_with(declaration, "$comptime:") || starts_with(declaration, "comptime ") {
+        return EDGE_DECL_COMPTIME
+    }
+    return EDGE_DECL_CONST
+}
+
+fn decl_symbol_kind(edge_kind: u8) -> u8 {
+    if edge_kind == EDGE_DECL_LAYOUT { return SYM_KIND_LAYOUT }
+    if edge_kind == EDGE_DECL_COMPTIME { return SYM_KIND_COMPTIME }
+    return SYM_KIND_CONST
+}
+
+fn is_known_pure_or_modeled_external(name: String) -> bool {
+    // Pure compiler intrinsics, allocation, and modeled stdlib/manifested I/O
+    // primitives that do not trigger UNCACHEABLE_IO.
+    if name == "NEW" || name == "new" || name == "NEW_IN" || name == "new_in" ||
+        name == "TYPED_ALLOC" || name == "arena_create" ||
+        name == "keel_mem_alloc" || name == "keel_arena_create" ||
+        name == "keel_arena_alloc" || name == "keel_mem_cell_alloc" ||
+        name == "keel_chunk_mgr_alloc" || name == "println" || name == "print_str" ||
+        name == "keel_println" || name == "keel_print_str" ||
+        name == "keel_fs_os_open" || name == "keel_fs_os_read_string" ||
+        name == "keel_osfs_read_at_bytes" || name == "keel_fs_os_exists" ||
+        name == "keel_fs_os_is_file" || name == "keel_fs_os_is_dir" ||
+        name == "keel_fs_os_write_bytes_atomic" || name == "keel_fs_os_mkdir_all" ||
+        name == "keel_fs_os_remove" || name == "keel_fs_os_destroy" ||
+        name == "keel_task_local_push" || name == "keel_task_local_get" ||
+        name == "keel_task_local_pop" || name == "keel_task_local_create" ||
+        name == "keel_os_cwd" || name == "getenv" ||
+        name == "dyn_call" || name == "INVOKE" ||
+        starts_with(name, "$trait_slot:") || starts_with(name, "$global:") ||
+        starts_with(name, "std.testing.") || starts_with(name, "std.math.") ||
+        starts_with(name, "std.bytes.") || starts_with(name, "std.collections.") ||
+        starts_with(name, "std.crypto.") || starts_with(name, "std.fs.") ||
+        starts_with(name, "std.process.") || starts_with(name, "keel_str_") ||
+        starts_with(name, "keel_buf_") || starts_with(name, "keel_bytes_") ||
+        starts_with(name, "keel_vec_") {
+        return true
+    }
+    return false
+}
+
+/// Static UNCACHEABLE_IO taint classifier for external symbols.
+/// Marks:
+/// - Network primitives (`TAINT_NETWORK`)
+/// - Ambient clock / wall-time reads (`TAINT_AMBIENT_CLOCK`)
+/// - Unmodeled `extern "C"` calls (`TAINT_EXTERN_C`)
+pub fn classify_external_taint(name: String) -> u32 {
+    let mut flags: u32 = TAINT_NONE
+    if starts_with(name, "std.net.") || starts_with(name, "keel_net_") ||
+        starts_with(name, "keel_tls_") || starts_with(name, "http_") ||
+        starts_with(name, "tcp_") || starts_with(name, "udp_") ||
+        name == "socket" || name == "connect" || name == "bind" ||
+        name == "listen" || name == "accept" || name == "sendto" || name == "recvfrom" ||
+        contains(name, "net_connect") || contains(name, "http_get") || contains(name, "dns_resolve") {
+        flags = flags | TAINT_NETWORK
+    }
+    if name == "wall_now" || name == "system_time" || name == "unix_timestamp" ||
+        name == "keel_time_now" || name == "keel_wall_clock" ||
+        name == "keel_monotonic_now_ns" || name == "clock_gettime" ||
+        name == "gettimeofday" || name == "time" ||
+        starts_with(name, "std.time.wall_") || starts_with(name, "std.time.system_") ||
+        contains(name, "ambient_clock") {
+        flags = flags | TAINT_AMBIENT_CLOCK
+    }
+    if flags == TAINT_NONE && !is_known_pure_or_modeled_external(name) {
+        if starts_with(name, "extern_c:") || starts_with(name, "c_") ||
+            starts_with(name, "ffi_") || !contains(name, ".") {
+            flags = flags | TAINT_EXTERN_C
+        }
+    }
+    return flags
+}
+
+fn sort_decl_reads(src: Vec[DeclReadItem]) -> Vec[DeclReadItem] {
+    let out = Vec[DeclReadItem].new()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let mut k = j
+        while k > 0 && str_lt(cur.declaration, out.index_get(k - 1).declaration) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    return out
+}
+
+fn ext_edge_lt(a: ExtEdgeItem, b: ExtEdgeItem) -> bool {
+    if a.target != b.target { return str_lt(a.target, b.target) }
+    return a.kind < b.kind
+}
+
+fn sort_ext_edges(src: Vec[ExtEdgeItem]) -> Vec[ExtEdgeItem] {
+    let out = Vec[ExtEdgeItem].new()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let mut k = j
+        while k > 0 && ext_edge_lt(cur, out.index_get(k - 1)) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    return out
+}
+
+fn sort_indices_by_symbol(indices: Vec[i64], symbols: Vec[String]) -> Vec[i64] {
+    let out = Vec[i64].new()
+    let mut i = 0
+    while i < indices.len() {
+        out.push(indices.index_get(i))
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let cur_sym = symbols.index_get(cur)
+        let mut k = j
+        while k > 0 && str_lt(cur_sym, symbols.index_get(out.index_get(k - 1))) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    return out
+}
+
+fn hash_str_domain(domain: String, text: String) -> Result[PirDigest, PirError] {
+    let mut out = Bytes.try_with_capacity(domain.len() + text.len() + 8) catch { return Err(PirError.OutOfMemory) }
+    defer out.drop()
+    try append_str_len(mut out, domain)
+    try append_str_len(mut out, text)
+    return pir_blake3(out)
+}
+
+fn operand_is_symbol(pools: PirReadPools, id: u32) -> bool {
+    if id == PIR_NONE { return false }
+    let Some(op) = pools.operands.get(builtin.to[i64](id)) else { return false }
+    return op.kind == PIR_SYMBOL
+}
+
+/// Runs two-layer dependency collection + Tarjan SCC `H_trans` computation on a
+/// `PirModule`, returning both `kova.symbols.v1` and `kova.rts.v1` sidecars.
+pub fn analyze_pir_rts(module: PirModule, config: RtsAnalysisConfig) -> Result[RtsAnalysisOutput, PirError] {
+    let pools = module.read_pools()
+    let pod_count = pools.pods.len()
+
+    let pod_symbols = Vec[String].with_capacity(pod_count)
+    let sym_to_pod = HashMap[String, i64].with_capacity(pod_count)
+    let op_to_pod = HashMap[u32, i64].with_capacity(pod_count)
+    let body_digests = Vec[PirDigest].with_capacity(pod_count)
+    let sig_digests = Vec[PirDigest].with_capacity(pod_count)
+    let test_set = HashSet[String].new()
+    let extra_taint_map = HashMap[String, u32].new()
+    let global_map = HashMap[String, RtaGlobalBinding].new()
+
+    defer {
+        pod_symbols.drop()
+        sym_to_pod.drop()
+        op_to_pod.drop()
+        body_digests.drop()
+        sig_digests.drop()
+        test_set.drop()
+        extra_taint_map.drop()
+        global_map.drop()
+    }
+
+    for ts in config.test_symbols {
+        let _ = test_set.insert(ts)
+    }
+    for pair in config.extra_taints {
+        let prev = extra_taint_map.get(pair.0) ?? TAINT_NONE
+        let _ = extra_taint_map.insert(pair.0, prev | pair.1)
+    }
+    for g in config.globals {
+        let _ = global_map.insert(g.global_symbol, g)
+    }
+
+    // Index all pods and compute untouched `kova.pir.body.v1` body digests.
+    for i in 0..pod_count {
+        let pod = pools.pods.index_get(i)
+        let sym = try pir_symbol(pools, pod.symbol_id)
+        pod_symbols.push(sym)
+        let _ = sym_to_pod.insert(sym, i)
+        let _ = op_to_pod.insert(pod.symbol_id, i)
+        let bd = try pir_body_blake3(module, pod)
+        body_digests.push(bd)
+        let sig_text = try pir_symbol(pools, pod.symbol_id)
+        sig_digests.push(try hash_str_domain("kova.symbols.sig.v1", sig_text))
+    }
+
+    // Per-pod Layer 1 declaration reads ($const / $layout / $comptime)
+    let pod_decls = Vec[Vec[DeclReadItem]].with_capacity(pod_count)
+    // Per-pod Layer 2 internal pod dependencies (for Tarjan SCC)
+    let pod_deps = Vec[Vec[i64]].with_capacity(pod_count)
+    // Per-pod Layer 2 external/global/trait-slot edges
+    let pod_exts = Vec[Vec[ExtEdgeItem]].with_capacity(pod_count)
+    // Per-pod static UNCACHEABLE_IO taint flags
+    let pod_taints = Vec[u32].with_capacity(pod_count)
+    // All emitted RTS edges
+    let all_edges = Vec[RtsDepEdge].new()
+    // Extra non-pod symbols (declarations, trait slots, globals)
+    let extra_symbols = HashMap[String, SymbolRecord].new()
+
+    defer {
+        for d in pod_decls { d.drop() }
+        pod_decls.drop()
+        for e in pod_deps { e.drop() }
+        pod_deps.drop()
+        for x in pod_exts { x.drop() }
+        pod_exts.drop()
+        pod_taints.drop()
+        extra_symbols.drop()
+    }
+
+    for i in 0..pod_count {
+        pod_decls.push(Vec[DeclReadItem].new())
+        pod_deps.push(Vec[i64].new())
+        pod_exts.push(Vec[ExtEdgeItem].new())
+        let sym = pod_symbols.index_get(i)
+        pod_taints.push(extra_taint_map.get(sym) ?? TAINT_NONE)
+    }
+
+    // Layer 1: Pre-folding declaration reads (`PirDeclRead` via `kpir_record_read`)
+    for read in pools.decl_reads {
+        let pod_idx = builtin.to[i64](read.pod)
+        if pod_idx < 0 || pod_idx >= pod_count { continue }
+        let decl_name = try kpir_declaration_name(pools, read)
+        let kind = classify_decl_read_kind(decl_name)
+        let from_sym = pod_symbols.index_get(pod_idx)
+        pod_decls.index_get(pod_idx).push(DeclReadItem {
+            declaration: decl_name,
+            kind: kind,
+            digest: read.digest,
+        })
+        all_edges.push(RtsDepEdge {
+            from_symbol: from_sym,
+            to_symbol: decl_name,
+            kind: kind,
+        })
+        let _ = extra_symbols.insert(decl_name, SymbolRecord {
+            symbol: decl_name,
+            kind: decl_symbol_kind(kind),
+            body_digest: read.digest,
+            signature_digest: read.digest,
+            taint_flags: TAINT_NONE,
+        })
+    }
+
+    // Layer 2: Post-monomorphization concrete PIR instructions
+    for i in 0..pod_count {
+        let pod = pools.pods.index_get(i)
+        let from_sym = pod_symbols.index_get(i)
+        let deps = pod_deps.index_get(i)
+        let exts = pod_exts.index_get(i)
+        let mut taint = pod_taints.index_get(i)
+
+        let start = builtin.to[i64](pod.insts_start)
+        let end = start + builtin.to[i64](pod.insts_len)
+        for at in start..end {
+            let row = pools.insts.index_get(at)
+
+            // 2a. Direct resolved call (`PIR_CALL_RESOLVED`)
+            if row.opcode == PIR_CALL_RESOLVED {
+                if let Some(callee_idx) = op_to_pod.get(row.op2) {
+                    deps.push(callee_idx)
+                    all_edges.push(RtsDepEdge {
+                        from_symbol: from_sym,
+                        to_symbol: pod_symbols.index_get(callee_idx),
+                        kind: EDGE_CALL_RESOLVED,
+                    })
+                } else if operand_is_symbol(pools, row.op2) {
+                    let target_name = try pir_symbol(pools, row.op2)
+                    taint = taint | classify_external_taint(target_name) | (extra_taint_map.get(target_name) ?? TAINT_NONE)
+                    let ext_d = try hash_str_domain("kova.rts.ext.v1", target_name)
+                    exts.push(ExtEdgeItem { target: target_name, kind: EDGE_CALL_RESOLVED, digest: ext_d })
+                    all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_CALL_RESOLVED })
+                }
+                continue
+            }
+
+            // 2b. Call (`PIR_CALL`) — direct, external, RTA-lite trait slot, or global
+            if row.opcode == PIR_CALL {
+                if row.op1 > 0 {
+                    let callee_op = pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
+                    if operand_is_symbol(pools, callee_op) {
+                        let target_name = try pir_symbol(pools, callee_op)
+                        if let Some(callee_idx) = op_to_pod.get(callee_op) {
+                            deps.push(callee_idx)
+                            all_edges.push(RtsDepEdge {
+                                from_symbol: from_sym,
+                                to_symbol: pod_symbols.index_get(callee_idx),
+                                kind: EDGE_CALL,
+                            })
+                        } else if let Some(callee_idx) = sym_to_pod.get(target_name) {
+                            deps.push(callee_idx)
+                            all_edges.push(RtsDepEdge {
+                                from_symbol: from_sym,
+                                to_symbol: target_name,
+                                kind: EDGE_CALL,
+                            })
+                        } else if starts_with(target_name, "$trait_slot:") || target_name == "dyn_call" || target_name == "INVOKE" {
+                            // RTA-lite trait slot expansion to all instantiated impls
+                            let slot_digest = try hash_str_domain("kova.rts.trait_slot.v1", target_name)
+                            exts.push(ExtEdgeItem { target: target_name, kind: EDGE_TRAIT_SLOT, digest: slot_digest })
+                            all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_TRAIT_SLOT })
+                            let _ = extra_symbols.insert(target_name, SymbolRecord {
+                                symbol: target_name,
+                                kind: SYM_KIND_TRAIT_SLOT,
+                                body_digest: slot_digest,
+                                signature_digest: slot_digest,
+                                taint_flags: TAINT_NONE,
+                            })
+                            for impl_rec in config.trait_impls {
+                                if impl_rec.trait_slot == target_name {
+                                    all_edges.push(RtsDepEdge {
+                                        from_symbol: from_sym,
+                                        to_symbol: impl_rec.impl_symbol,
+                                        kind: EDGE_TRAIT_SLOT,
+                                    })
+                                    if let Some(impl_idx) = sym_to_pod.get(impl_rec.impl_symbol) {
+                                        deps.push(impl_idx)
+                                    } else {
+                                        let id = try hash_str_domain("kova.rts.trait_impl.v1", impl_rec.impl_symbol)
+                                        exts.push(ExtEdgeItem { target: impl_rec.impl_symbol, kind: EDGE_TRAIT_SLOT, digest: id })
+                                    }
+                                }
+                            }
+                        } else if starts_with(target_name, "$global:") {
+                            let gd = if let Some(gb) = global_map.get(target_name) {
+                                if gb.initializer_symbol != "" {
+                                    if let Some(init_idx) = sym_to_pod.get(gb.initializer_symbol) {
+                                        deps.push(init_idx)
+                                    }
+                                }
+                                gb.digest
+                            } else {
+                                try hash_str_domain("kova.rts.global.v1", target_name)
+                            }
+                            exts.push(ExtEdgeItem { target: target_name, kind: EDGE_GLOBAL, digest: gd })
+                            all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_GLOBAL })
+                            let _ = extra_symbols.insert(target_name, SymbolRecord {
+                                symbol: target_name,
+                                kind: SYM_KIND_GLOBAL,
+                                body_digest: gd,
+                                signature_digest: gd,
+                                taint_flags: TAINT_NONE,
+                            })
+                        } else {
+                            taint = taint | classify_external_taint(target_name) | (extra_taint_map.get(target_name) ?? TAINT_NONE)
+                            let ext_d = try hash_str_domain("kova.rts.ext.v1", target_name)
+                            exts.push(ExtEdgeItem { target: target_name, kind: EDGE_CALL, digest: ext_d })
+                            all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_CALL })
+                        }
+                    }
+                }
+                continue
+            }
+
+            // 2c. Function pointer / address-of (`PIR_ADDRESS_OF` -> `$fnptr` or `$global`)
+            if row.opcode == PIR_ADDRESS_OF {
+                let target_op = if operand_is_symbol(pools, row.op0) { row.op0 } else { row.op1 }
+                if operand_is_symbol(pools, target_op) {
+                    let target_name = try pir_symbol(pools, target_op)
+                    if starts_with(target_name, "$global:") {
+                        let gd = if let Some(gb) = global_map.get(target_name) {
+                            if gb.initializer_symbol != "" {
+                                if let Some(init_idx) = sym_to_pod.get(gb.initializer_symbol) {
+                                    deps.push(init_idx)
+                                }
+                            }
+                            gb.digest
+                        } else {
+                            try hash_str_domain("kova.rts.global.v1", target_name)
+                        }
+                        exts.push(ExtEdgeItem { target: target_name, kind: EDGE_GLOBAL, digest: gd })
+                        all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_GLOBAL })
+                        let _ = extra_symbols.insert(target_name, SymbolRecord {
+                            symbol: target_name,
+                            kind: SYM_KIND_GLOBAL,
+                            body_digest: gd,
+                            signature_digest: gd,
+                            taint_flags: TAINT_NONE,
+                        })
+                    } else {
+                        all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_FNPTR })
+                        if let Some(target_idx) = sym_to_pod.get(target_name) {
+                            deps.push(target_idx)
+                        } else {
+                            taint = taint | classify_external_taint(target_name) | (extra_taint_map.get(target_name) ?? TAINT_NONE)
+                            let fd = try hash_str_domain("kova.rts.fnptr.v1", target_name)
+                            exts.push(ExtEdgeItem { target: target_name, kind: EDGE_FNPTR, digest: fd })
+                        }
+                    }
+                }
+                continue
+            }
+
+            // 2d. Direct global load/store (`PIR_LOAD` / `PIR_STORE` referencing `$global:`)
+            if row.opcode == PIR_LOAD || row.opcode == PIR_STORE {
+                let sym_op = if operand_is_symbol(pools, row.op0) { row.op0 } else if operand_is_symbol(pools, row.op1) { row.op1 } else { PIR_NONE }
+                if sym_op != PIR_NONE {
+                    let target_name = try pir_symbol(pools, sym_op)
+                    if starts_with(target_name, "$global:") {
+                        let gd = if let Some(gb) = global_map.get(target_name) {
+                            if gb.initializer_symbol != "" {
+                                if let Some(init_idx) = sym_to_pod.get(gb.initializer_symbol) {
+                                    deps.push(init_idx)
+                                }
+                            }
+                            gb.digest
+                        } else {
+                            try hash_str_domain("kova.rts.global.v1", target_name)
+                        }
+                        exts.push(ExtEdgeItem { target: target_name, kind: EDGE_GLOBAL, digest: gd })
+                        all_edges.push(RtsDepEdge { from_symbol: from_sym, to_symbol: target_name, kind: EDGE_GLOBAL })
+                        let _ = extra_symbols.insert(target_name, SymbolRecord {
+                            symbol: target_name,
+                            kind: SYM_KIND_GLOBAL,
+                            body_digest: gd,
+                            signature_digest: gd,
+                            taint_flags: TAINT_NONE,
+                        })
+                    }
+                }
+            }
+        }
+        let _ = pod_taints.set(i, taint)
+    }
+
+    // Compute per-pod local digests (body_digest + sorted decl_reads + sorted external edges).
+    let local_digests = Vec[PirDigest].with_capacity(pod_count)
+    defer local_digests.drop()
+    for i in 0..pod_count {
+        let mut buf = Bytes.try_with_capacity(128) catch { return Err(PirError.OutOfMemory) }
+        defer buf.drop()
+        try append_str_len(mut buf, "kova.rts.local.v1")
+        try append_str_len(mut buf, pod_symbols.index_get(i))
+        try pir_append_digest(mut buf, body_digests.index_get(i))
+        let sorted_decls = sort_decl_reads(pod_decls.index_get(i))
+        defer sorted_decls.drop()
+        try pir_append_u32(mut buf, builtin.truncate[u32](sorted_decls.len()))
+        for d in sorted_decls {
+            try append_str_len(mut buf, d.declaration)
+            try pir_append_word(mut buf, builtin.to[u64](d.kind), 1)
+            try pir_append_digest(mut buf, d.digest)
+        }
+        let sorted_exts = sort_ext_edges(pod_exts.index_get(i))
+        defer sorted_exts.drop()
+        try pir_append_u32(mut buf, builtin.truncate[u32](sorted_exts.len()))
+        for x in sorted_exts {
+            try append_str_len(mut buf, x.target)
+            try pir_append_word(mut buf, builtin.to[u64](x.kind), 1)
+            try pir_append_digest(mut buf, x.digest)
+        }
+        local_digests.push(try pir_blake3(buf))
+    }
+
+    // Tarjan SCC condensation in topological dependency order (callees before callers).
+    // Sort roots by symbol name so traversal order is deterministic regardless of pod order.
+    let raw_roots = Vec[i64].with_capacity(pod_count)
+    defer raw_roots.drop()
+    for i in 0..pod_count { raw_roots.push(i) }
+    let roots = sort_indices_by_symbol(raw_roots, pod_symbols)
+    defer roots.drop()
+
+    // Also sort each pod's adjacency list by callee symbol for complete determinism.
+    let sorted_deps = Vec[Vec[i64]].with_capacity(pod_count)
+    defer {
+        for sd in sorted_deps { sd.drop() }
+        sorted_deps.drop()
+    }
+    for i in 0..pod_count {
+        sorted_deps.push(sort_indices_by_symbol(pod_deps.index_get(i), pod_symbols))
+    }
+
+    let components = scc_dependency_batches(sorted_deps, roots) catch { return Err(PirError.InvalidRecord) }
+    defer {
+        for c in components { c.drop() }
+        components.drop()
+    }
+
+    let h_trans_list = Vec[PirDigest].with_capacity(pod_count)
+    let scc_ids = Vec[u32].with_capacity(pod_count)
+    let final_taints = Vec[u32].with_capacity(pod_count)
+    defer {
+        h_trans_list.drop()
+        scc_ids.drop()
+        final_taints.drop()
+    }
+    for i in 0..pod_count {
+        h_trans_list.push(pir_empty_digest())
+        scc_ids.push(0)
+        final_taints.push(pod_taints.index_get(i))
+    }
+
+    let mut comp_idx: u32 = 0
+    for members in components {
+        let sorted_members = sort_indices_by_symbol(members, pod_symbols)
+        defer sorted_members.drop()
+        let member_set = HashSet[i64].new()
+        defer member_set.drop()
+        for m in sorted_members {
+            let _ = member_set.insert(m)
+        }
+
+        // Propagate static taint across SCC members and all outgoing dependencies.
+        let mut scc_taint: u32 = TAINT_NONE
+        for m in sorted_members {
+            scc_taint = scc_taint | final_taints.index_get(m)
+            for callee in sorted_deps.index_get(m) {
+                scc_taint = scc_taint | final_taints.index_get(callee)
+            }
+        }
+        for m in sorted_members {
+            let _ = final_taints.set(m, scc_taint)
+        }
+
+        // Hash SCC deterministically: domain + sorted members(symbol, local_digest, internal_edges)
+        // + sorted cross-SCC outgoing edges(callee_symbol, callee_h_trans) + scc_taint.
+        let mut scc_buf = Bytes.try_with_capacity(256) catch { return Err(PirError.OutOfMemory) }
+        defer scc_buf.drop()
+        try append_str_len(mut scc_buf, "kova.rts.h_trans.scc.v1")
+        try pir_append_u32(mut scc_buf, scc_taint)
+        try pir_append_u32(mut scc_buf, builtin.truncate[u32](sorted_members.len()))
+
+        let ext_callees = Vec[i64].new()
+        let ext_seen = HashSet[i64].new()
+        defer { ext_callees.drop(); ext_seen.drop() }
+
+        for m in sorted_members {
+            try append_str_len(mut scc_buf, pod_symbols.index_get(m))
+            try pir_append_digest(mut scc_buf, local_digests.index_get(m))
+            let internal_edges = Vec[i64].new()
+            let internal_seen = HashSet[i64].new()
+            defer { internal_edges.drop(); internal_seen.drop() }
+            for callee in sorted_deps.index_get(m) {
+                if member_set.contains(callee) {
+                    if internal_seen.insert(callee) {
+                        internal_edges.push(callee)
+                    }
+                } else {
+                    if ext_seen.insert(callee) {
+                        ext_callees.push(callee)
+                    }
+                }
+            }
+            let sorted_internal = sort_indices_by_symbol(internal_edges, pod_symbols)
+            defer sorted_internal.drop()
+            try pir_append_u32(mut scc_buf, builtin.truncate[u32](sorted_internal.len()))
+            for ic in sorted_internal {
+                try append_str_len(mut scc_buf, pod_symbols.index_get(ic))
+            }
+        }
+
+        let sorted_ext_callees = sort_indices_by_symbol(ext_callees, pod_symbols)
+        defer sorted_ext_callees.drop()
+        try pir_append_u32(mut scc_buf, builtin.truncate[u32](sorted_ext_callees.len()))
+        for ec in sorted_ext_callees {
+            try append_str_len(mut scc_buf, pod_symbols.index_get(ec))
+            try pir_append_digest(mut scc_buf, h_trans_list.index_get(ec))
+        }
+
+        let scc_digest = try pir_blake3(scc_buf)
+        for m in sorted_members {
+            let mut node_buf = Bytes.try_with_capacity(96) catch { return Err(PirError.OutOfMemory) }
+            defer node_buf.drop()
+            try append_str_len(mut node_buf, "kova.rts.h_trans.node.v1")
+            try append_str_len(mut node_buf, pod_symbols.index_get(m))
+            try pir_append_digest(mut node_buf, scc_digest)
+            let node_h_trans = try pir_blake3(node_buf)
+            let _ = h_trans_list.set(m, node_h_trans)
+            let _ = scc_ids.set(m, comp_idx)
+        }
+        comp_idx += 1
+    }
+
+    // Build `kova.symbols.v1` and `kova.rts.v1` sidecar payloads.
+    let sym_records = Vec[SymbolRecord].new()
+    let rts_nodes = Vec[RtsNodeDigest].new()
+    for i in 0..pod_count {
+        let sym = pod_symbols.index_get(i)
+        let is_test = test_set.contains(sym) || starts_with(sym, "test_") || starts_with(sym, "test.")
+        sym_records.push(SymbolRecord {
+            symbol: sym,
+            kind: if is_test { SYM_KIND_TEST } else { SYM_KIND_FN },
+            body_digest: body_digests.index_get(i),
+            signature_digest: sig_digests.index_get(i),
+            taint_flags: final_taints.index_get(i),
+        })
+        rts_nodes.push(RtsNodeDigest {
+            symbol: sym,
+            scc_id: scc_ids.index_get(i),
+            is_test: is_test,
+            body_digest: body_digests.index_get(i),
+            h_trans: h_trans_list.index_get(i),
+            taint_flags: final_taints.index_get(i),
+        })
+    }
+    let extra_keys = extra_symbols.keys()
+    defer extra_keys.drop()
+    for k in extra_keys {
+        if let Some(rec) = extra_symbols.get(k) {
+            sym_records.push(rec)
+        }
+    }
+
+    return Ok(RtsAnalysisOutput {
+        symbols: SymbolsSidecarV1 {
+            schema: SCHEMA_SYMBOLS_V1,
+            version: SIDECAR_VERSION_1,
+            module_name: config.module_name,
+            symbols: sym_records,
+        },
+        rts: RtsSidecarV1 {
+            schema: SCHEMA_RTS_V1,
+            version: SIDECAR_VERSION_1,
+            module_name: config.module_name,
+            nodes: rts_nodes,
+            edges: all_edges,
+        },
+    })
+}

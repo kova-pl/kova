@@ -1,0 +1,706 @@
+package tests.conformance.rts_tia_shadow_gate_test
+
+import stage1.llvm_kir_parse.{lkp_free_module, lkp_parse_kir}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.kpir_incremental.{kpir_declaration_digest, kpir_record_read}
+import stage1.pir.lkp_to_pir.{lkp_to_pir_lowered}
+import stage1.pir.pir_hash.{pir_body_blake3}
+import stage1.pir.pir_model.{PirDigest, PirError, pir_digest_eq, pir_empty_digest}
+import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_args}
+import stage1.rts.dep_graph.{RtaGlobalBinding, RtaTraitImpl, RtsAnalysisConfig, analyze_pir_rts, classify_external_taint}
+import stage1.rts.sidecars.{
+    EDGE_CALL,
+    EDGE_CALL_RESOLVED,
+    EDGE_DECL_COMPTIME,
+    EDGE_DECL_CONST,
+    EDGE_DECL_LAYOUT,
+    EDGE_FNPTR,
+    EDGE_GLOBAL,
+    EDGE_TRAIT_SLOT,
+    RECEIPT_STATUS_ERROR,
+    RECEIPT_STATUS_FAIL,
+    RECEIPT_STATUS_PASS,
+    RtsDepEdge,
+    RtsNodeDigest,
+    RtsSidecarV1,
+    SCHEMA_RTS_V1,
+    SCHEMA_SYMBOLS_V1,
+    SCHEMA_TEST_RECEIPT_V1,
+    SIDECAR_VERSION_1,
+    SYM_KIND_FN,
+    SYM_KIND_TEST,
+    SidecarError,
+    SymbolRecord,
+    SymbolsSidecarV1,
+    TAINT_AMBIENT_CLOCK,
+    TAINT_EXTERN_C,
+    TAINT_NETWORK,
+    TAINT_NONE,
+    TestReceiptV1,
+    decode_rts_v1,
+    decode_symbols_v1,
+    decode_test_receipt_v1,
+    encode_rts_v1,
+    encode_symbols_v1,
+    encode_test_receipt_v1,
+    new_pass_receipt,
+}
+import stage1.rts.test_cas.{
+    DECISION_RUN,
+    DECISION_SKIP,
+    SHADOW_GATE_GRADUATION_SKIPS,
+    ShadowTestOutcome,
+    TestCasStore,
+    evaluate_shadow_gate,
+    hash_io_manifest_text,
+    hash_toolchain_id,
+    plan_affected_tests,
+    rts_affected_plan_json,
+    rts_verify_report_json,
+}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{HashMap, Vec}
+import std.fs.{OsFs, path_join}
+import std.fs.capability.{FsErr}
+import std.process.{current_dir, env_get}
+import std.testing.{format_io_manifest, io_path_within_fence, with_io_manifest, with_temp_write_fence}
+import std.text.{contains}
+
+fn find_node(rts: RtsSidecarV1, symbol: String) -> Option[RtsNodeDigest] {
+    let mut i = 0
+    while i < rts.nodes.len() {
+        let n = rts.nodes.index_get(i)
+        if n.symbol == symbol { return Some(n) }
+        i += 1
+    }
+    return None
+}
+
+fn has_edge(rts: RtsSidecarV1, from_sym: String, to_sym: String, kind: u8) -> bool {
+    let mut i = 0
+    while i < rts.edges.len() {
+        let e = rts.edges.index_get(i)
+        if e.from_symbol == from_sym && e.to_symbol == to_sym && e.kind == kind {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn bytes_eq(a: Bytes, b: Bytes) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0
+    while i < a.len() {
+        if (a.get(i) ?? 0) != (b.get(i) ?? 0) { return false }
+        i += 1
+    }
+    return true
+}
+
+// ============================================================================
+// 1. Independent Versioned Sidecars (kova.symbols.v1, kova.rts.v1, kova.test-receipt.v1)
+// ============================================================================
+
+@test
+fn sidecars_v1_roundtrip_determinism_and_negative_validation() -> Result[void, SidecarError] {
+    let d1 = kpir_declaration_digest("body-alpha") catch { return Err(SidecarError.InvalidRecord) }
+    let d2 = kpir_declaration_digest("body-beta") catch { return Err(SidecarError.InvalidRecord) }
+    let h1 = kpir_declaration_digest("htrans-alpha") catch { return Err(SidecarError.InvalidRecord) }
+    let h2 = kpir_declaration_digest("htrans-beta") catch { return Err(SidecarError.InvalidRecord) }
+
+    // 1a. kova.symbols.v1 deterministic encoding regardless of input order
+    let syms_a = Vec[SymbolRecord].new()
+    syms_a.push(SymbolRecord { symbol: "pkg.z_fn", kind: SYM_KIND_FN, body_digest: d2, signature_digest: d2, taint_flags: TAINT_NONE })
+    syms_a.push(SymbolRecord { symbol: "pkg.test_a", kind: SYM_KIND_TEST, body_digest: d1, signature_digest: d1, taint_flags: TAINT_NETWORK })
+    let syms_b = Vec[SymbolRecord].new()
+    syms_b.push(SymbolRecord { symbol: "pkg.test_a", kind: SYM_KIND_TEST, body_digest: d1, signature_digest: d1, taint_flags: TAINT_NETWORK })
+    syms_b.push(SymbolRecord { symbol: "pkg.z_fn", kind: SYM_KIND_FN, body_digest: d2, signature_digest: d2, taint_flags: TAINT_NONE })
+
+    let enc_a = try encode_symbols_v1(SymbolsSidecarV1 {
+        schema: SCHEMA_SYMBOLS_V1, version: SIDECAR_VERSION_1, module_name: "demo", symbols: syms_a,
+    })
+    let enc_b = try encode_symbols_v1(SymbolsSidecarV1 {
+        schema: SCHEMA_SYMBOLS_V1, version: SIDECAR_VERSION_1, module_name: "demo", symbols: syms_b,
+    })
+    defer { enc_a.drop(); enc_b.drop() }
+    assert(bytes_eq(enc_a, enc_b))
+
+    let dec_syms = try decode_symbols_v1(enc_a)
+    assert(dec_syms.schema == SCHEMA_SYMBOLS_V1)
+    assert(dec_syms.version == SIDECAR_VERSION_1)
+    assert(dec_syms.symbols.len() == 2)
+    assert(dec_syms.symbols.index_get(0).symbol == "pkg.test_a")
+    assert(dec_syms.symbols.index_get(0).taint_flags == TAINT_NETWORK)
+    assert(dec_syms.symbols.index_get(1).symbol == "pkg.z_fn")
+
+    // Negative: corrupted byte triggers ChecksumMismatch
+    let mut tampered = Bytes.try_with_capacity(enc_a.len()) catch { return Err(SidecarError.OutOfMemory) }
+    defer tampered.drop()
+    for i in 0..enc_a.len() {
+        let mut byte = enc_a.get(i) ?? 0
+        if i == 10 { byte = byte ^ 1 }
+        tampered.push_byte(byte) catch { return Err(SidecarError.OutOfMemory) }
+    }
+    assert(decode_symbols_v1(tampered).is_err())
+
+    // Negative: wrong schema / unsupported version rejected on encode
+    let empty_syms = Vec[SymbolRecord].new()
+    assert(encode_symbols_v1(SymbolsSidecarV1 {
+        schema: "kova.symbols.v99", version: SIDECAR_VERSION_1, module_name: "demo", symbols: empty_syms,
+    }).is_err())
+    assert(encode_symbols_v1(SymbolsSidecarV1 {
+        schema: SCHEMA_SYMBOLS_V1, version: 2, module_name: "demo", symbols: empty_syms,
+    }).is_err())
+
+    // 1b. kova.rts.v1 roundtrip & edge deduplication
+    let nodes = Vec[RtsNodeDigest].new()
+    nodes.push(RtsNodeDigest { symbol: "pkg.test_a", scc_id: 1, is_test: true, body_digest: d1, h_trans: h1, taint_flags: TAINT_NONE })
+    nodes.push(RtsNodeDigest { symbol: "pkg.helper", scc_id: 0, is_test: false, body_digest: d2, h_trans: h2, taint_flags: TAINT_NONE })
+    let edges = Vec[RtsDepEdge].new()
+    edges.push(RtsDepEdge { from_symbol: "pkg.test_a", to_symbol: "pkg.helper", kind: EDGE_CALL_RESOLVED })
+    edges.push(RtsDepEdge { from_symbol: "pkg.test_a", to_symbol: "pkg.helper", kind: EDGE_CALL_RESOLVED })
+    let rts_bytes = try encode_rts_v1(RtsSidecarV1 {
+        schema: SCHEMA_RTS_V1, version: SIDECAR_VERSION_1, module_name: "demo", nodes: nodes, edges: edges,
+    })
+    defer rts_bytes.drop()
+    let dec_rts = try decode_rts_v1(rts_bytes)
+    assert(dec_rts.nodes.len() == 2)
+    assert(dec_rts.edges.len() == 1)
+    assert(pir_digest_eq(dec_rts.nodes.index_get(1).h_trans, h1))
+
+    // Negative: cross-decoding symbols bytes as rts fails BadMagic
+    assert(decode_rts_v1(enc_a).is_err())
+
+    // 1c. kova.test-receipt.v1 PASS-only invariant
+    let tc = hash_toolchain_id("kova 0.5.0-breaking")
+    let io_d = hash_io_manifest_text("kova.io-manifest.v1\n")
+    let pass_r = new_pass_receipt("pkg.test_a", h1, io_d, tc, 42)
+    let pass_bytes = try encode_test_receipt_v1(pass_r)
+    defer pass_bytes.drop()
+    let dec_r = try decode_test_receipt_v1(pass_bytes)
+    assert(dec_r.test_symbol == "pkg.test_a")
+    assert(dec_r.status == RECEIPT_STATUS_PASS)
+    assert(dec_r.duration_ms == 42)
+
+    // Negative: FAIL / ERROR / uncacheable receipts MUST be rejected
+    let fail_r = TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1, version: SIDECAR_VERSION_1,
+        test_symbol: "pkg.test_a", h_trans: h1, io_manifest_digest: io_d, toolchain_digest: tc,
+        status: RECEIPT_STATUS_FAIL, cacheable: true, uncacheable_reason: "", duration_ms: 10,
+    }
+    assert(encode_test_receipt_v1(fail_r).is_err())
+    let err_r = TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1, version: SIDECAR_VERSION_1,
+        test_symbol: "pkg.test_a", h_trans: h1, io_manifest_digest: io_d, toolchain_digest: tc,
+        status: RECEIPT_STATUS_ERROR, cacheable: true, uncacheable_reason: "", duration_ms: 10,
+    }
+    assert(encode_test_receipt_v1(err_r).is_err())
+    return Ok(void)
+}
+
+// ============================================================================
+// 2. Two-Layer Dependency Collection ($const/$layout/$comptime + PIR_CALL_RESOLVED/
+//    PIR_CALL/PIR_ADDRESS_OF/$fnptr + RTA-lite $trait_slot/$global) & kpir_codec untouched
+// ============================================================================
+
+@test
+fn two_layer_dependency_collection_and_kpir_compat() -> Result[void, PirError] {
+    let kir = "KIR 2\n" +
+        "FN pkg.impl_fmt i64\n" +
+        "RET (int 7)\n" +
+        "ENDFN\n" +
+        "FN pkg.cb_target i64\n" +
+        "RET (int 9)\n" +
+        "ENDFN\n" +
+        "FN pkg.helper i64\n" +
+        "LET f (fnptr:(()):(i64)) (FN_ADDR (fnptr:(()):(i64)) pkg.cb_target)\n" +
+        "LET t i64 (call $trait_slot:Display.fmt)\n" +
+        "LET g i64 (call $global:pkg.CONFIG)\n" +
+        "RET (var t)\n" +
+        "ENDFN\n" +
+        "FN pkg.test_feature i64\n" +
+        "LET v i64 (call pkg.helper)\n" +
+        "RET (var v)\n" +
+        "ENDFN\n"
+
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let module = try lkp_to_pir_lowered(parsed, "feature.kova")
+    defer module.destroy()
+
+    // Record pre-folding Layer 1 reads ($const, $layout, $comptime) on pkg.helper (pod 2)
+    let mut pools = module.pools()
+    let d_const_v1 = try kpir_declaration_digest("MAX_SIZE=64")
+    let d_layout_v1 = try kpir_declaration_digest("struct Packet { a: i64, b: i64 }")
+    let d_comptime_v1 = try kpir_declaration_digest("schema_version=1")
+    try kpir_record_read(mut pools, 2, "$const:pkg.MAX_SIZE", d_const_v1)
+    try kpir_record_read(mut pools, 2, "$layout:pkg.Packet", d_layout_v1)
+    try kpir_record_read(mut pools, 2, "$comptime:pkg.SCHEMA", d_comptime_v1)
+
+    // Verify kpir_codec & kova.pir.body.v1 remain 100% compatible and untouched
+    let orig_body_digest = try pir_body_blake3(module, module.read_pools().pods.index_get(2))
+    let encoded_pir = try kpir_encode(module)
+    defer encoded_pir.drop()
+    let decoded_pir = try kpir_decode(encoded_pir)
+    defer decoded_pir.destroy()
+    assert(pir_digest_eq(orig_body_digest, try pir_body_blake3(decoded_pir, decoded_pir.read_pools().pods.index_get(2))))
+
+    let tests = Vec[String].new()
+    tests.push("pkg.test_feature")
+    let traits = Vec[RtaTraitImpl].new()
+    traits.push(RtaTraitImpl { trait_slot: "$trait_slot:Display.fmt", impl_symbol: "pkg.impl_fmt" })
+    let globals = Vec[RtaGlobalBinding].new()
+    globals.push(RtaGlobalBinding {
+        global_symbol: "$global:pkg.CONFIG",
+        digest: try kpir_declaration_digest("timeout=30"),
+        initializer_symbol: "",
+    })
+
+    let out1 = try analyze_pir_rts(decoded_pir, RtsAnalysisConfig {
+        module_name: "feature",
+        test_symbols: tests,
+        trait_impls: traits,
+        globals: globals,
+        extra_taints: Vec[(String, u32)].new(),
+    })
+
+    // Verify all edge kinds were collected
+    assert(has_edge(out1.rts, "pkg.test_feature", "pkg.helper", EDGE_CALL_RESOLVED) ||
+           has_edge(out1.rts, "pkg.test_feature", "pkg.helper", EDGE_CALL))
+    assert(has_edge(out1.rts, "pkg.helper", "pkg.cb_target", EDGE_FNPTR))
+    assert(has_edge(out1.rts, "pkg.helper", "$trait_slot:Display.fmt", EDGE_TRAIT_SLOT))
+    assert(has_edge(out1.rts, "pkg.helper", "pkg.impl_fmt", EDGE_TRAIT_SLOT))
+    assert(has_edge(out1.rts, "pkg.helper", "$global:pkg.CONFIG", EDGE_GLOBAL))
+    assert(has_edge(out1.rts, "pkg.helper", "$const:pkg.MAX_SIZE", EDGE_DECL_CONST))
+    assert(has_edge(out1.rts, "pkg.helper", "$layout:pkg.Packet", EDGE_DECL_LAYOUT))
+    assert(has_edge(out1.rts, "pkg.helper", "$comptime:pkg.SCHEMA", EDGE_DECL_COMPTIME))
+
+    let Some(test_node1) = find_node(out1.rts, "pkg.test_feature") else {
+        assert_msg(false, "missing pkg.test_feature node")
+        return Err(PirError.InvalidRecord)
+    }
+
+    // Mutate $comptime declaration digest -> transitive H_trans of pkg.test_feature MUST change
+    let module2 = try lkp_to_pir_lowered(parsed, "feature.kova")
+    defer module2.destroy()
+    let mut pools2 = module2.pools()
+    try kpir_record_read(mut pools2, 2, "$const:pkg.MAX_SIZE", d_const_v1)
+    try kpir_record_read(mut pools2, 2, "$layout:pkg.Packet", d_layout_v1)
+    try kpir_record_read(mut pools2, 2, "$comptime:pkg.SCHEMA", try kpir_declaration_digest("schema_version=2"))
+    let out2 = try analyze_pir_rts(module2, RtsAnalysisConfig {
+        module_name: "feature",
+        test_symbols: tests,
+        trait_impls: traits,
+        globals: globals,
+        extra_taints: Vec[(String, u32)].new(),
+    })
+    let Some(test_node2) = find_node(out2.rts, "pkg.test_feature") else { return Err(PirError.InvalidRecord) }
+    assert(!pir_digest_eq(test_node1.h_trans, test_node2.h_trans))
+
+    // Mutate $global binding digest -> transitive H_trans of pkg.test_feature MUST change
+    let globals2 = Vec[RtaGlobalBinding].new()
+    globals2.push(RtaGlobalBinding {
+        global_symbol: "$global:pkg.CONFIG",
+        digest: try kpir_declaration_digest("timeout=60"),
+        initializer_symbol: "",
+    })
+    let out3 = try analyze_pir_rts(decoded_pir, RtsAnalysisConfig {
+        module_name: "feature",
+        test_symbols: tests,
+        trait_impls: traits,
+        globals: globals2,
+        extra_taints: Vec[(String, u32)].new(),
+    })
+    let Some(test_node3) = find_node(out3.rts, "pkg.test_feature") else { return Err(PirError.InvalidRecord) }
+    assert(!pir_digest_eq(test_node1.h_trans, test_node3.h_trans))
+    return Ok(void)
+}
+
+// ============================================================================
+// 3. Tarjan SCC Cyclic Dependency H_trans Determinism
+// ============================================================================
+
+@test
+fn tarjan_scc_cycle_h_trans_is_order_independent_and_sensitive() -> Result[void, PirError] {
+    // Order 1: A then B (mutually recursive cycle A <-> B) + test_cycle -> A + test_isolated
+    let kir_ab = "KIR 2\n" +
+        "FN cyc.a i64\n" +
+        "LET x i64 (call cyc.b)\n" +
+        "RET (var x)\n" +
+        "ENDFN\n" +
+        "FN cyc.b i64\n" +
+        "LET y i64 (call cyc.a)\n" +
+        "RET (var y)\n" +
+        "ENDFN\n" +
+        "FN cyc.test_cycle i64\n" +
+        "LET z i64 (call cyc.a)\n" +
+        "RET (var z)\n" +
+        "ENDFN\n" +
+        "FN cyc.test_isolated i64\n" +
+        "RET (int 100)\n" +
+        "ENDFN\n"
+
+    // Order 2: B then A (reordered pod declarations — MUST yield identical H_trans!)
+    let kir_ba = "KIR 2\n" +
+        "FN cyc.test_isolated i64\n" +
+        "RET (int 100)\n" +
+        "ENDFN\n" +
+        "FN cyc.b i64\n" +
+        "LET y i64 (call cyc.a)\n" +
+        "RET (var y)\n" +
+        "ENDFN\n" +
+        "FN cyc.a i64\n" +
+        "LET x i64 (call cyc.b)\n" +
+        "RET (var x)\n" +
+        "ENDFN\n" +
+        "FN cyc.test_cycle i64\n" +
+        "LET z i64 (call cyc.a)\n" +
+        "RET (var z)\n" +
+        "ENDFN\n"
+
+    // Order 3: Mutate cyc.b body -> cyc.a and cyc.test_cycle H_trans MUST change,
+    // while cyc.test_isolated H_trans MUST remain identical!
+    let kir_mut = "KIR 2\n" +
+        "FN cyc.a i64\n" +
+        "LET x i64 (call cyc.b)\n" +
+        "RET (var x)\n" +
+        "ENDFN\n" +
+        "FN cyc.b i64\n" +
+        "LET y i64 (call cyc.a)\n" +
+        "RET (int 999)\n" +
+        "ENDFN\n" +
+        "FN cyc.test_cycle i64\n" +
+        "LET z i64 (call cyc.a)\n" +
+        "RET (var z)\n" +
+        "ENDFN\n" +
+        "FN cyc.test_isolated i64\n" +
+        "RET (int 100)\n" +
+        "ENDFN\n"
+
+    let p1 = lkp_parse_kir(kir_ab) catch { return Err(PirError.InvalidRecord) }
+    let p2 = lkp_parse_kir(kir_ba) catch { return Err(PirError.InvalidRecord) }
+    let p3 = lkp_parse_kir(kir_mut) catch { return Err(PirError.InvalidRecord) }
+    defer { lkp_free_module(p1); lkp_free_module(p2); lkp_free_module(p3) }
+
+    let m1 = try lkp_to_pir_lowered(p1, "cyc.kova")
+    let m2 = try lkp_to_pir_lowered(p2, "cyc.kova")
+    let m3 = try lkp_to_pir_lowered(p3, "cyc.kova")
+    defer { m1.destroy(); m2.destroy(); m3.destroy() }
+
+    let tests = Vec[String].new()
+    tests.push("cyc.test_cycle")
+    tests.push("cyc.test_isolated")
+
+    let o1 = try analyze_pir_rts(m1, RtsAnalysisConfig {
+        module_name: "cyc", test_symbols: tests, trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(), extra_taints: Vec[(String, u32)].new(),
+    })
+    let o2 = try analyze_pir_rts(m2, RtsAnalysisConfig {
+        module_name: "cyc", test_symbols: tests, trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(), extra_taints: Vec[(String, u32)].new(),
+    })
+    let o3 = try analyze_pir_rts(m3, RtsAnalysisConfig {
+        module_name: "cyc", test_symbols: tests, trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(), extra_taints: Vec[(String, u32)].new(),
+    })
+
+    let Some(a1) = find_node(o1.rts, "cyc.a") else { return Err(PirError.InvalidRecord) }
+    let Some(b1) = find_node(o1.rts, "cyc.b") else { return Err(PirError.InvalidRecord) }
+    let Some(tc1) = find_node(o1.rts, "cyc.test_cycle") else { return Err(PirError.InvalidRecord) }
+    let Some(ti1) = find_node(o1.rts, "cyc.test_isolated") else { return Err(PirError.InvalidRecord) }
+
+    let Some(a2) = find_node(o2.rts, "cyc.a") else { return Err(PirError.InvalidRecord) }
+    let Some(b2) = find_node(o2.rts, "cyc.b") else { return Err(PirError.InvalidRecord) }
+    let Some(tc2) = find_node(o2.rts, "cyc.test_cycle") else { return Err(PirError.InvalidRecord) }
+    let Some(ti2) = find_node(o2.rts, "cyc.test_isolated") else { return Err(PirError.InvalidRecord) }
+
+    let Some(a3) = find_node(o3.rts, "cyc.a") else { return Err(PirError.InvalidRecord) }
+    let Some(tc3) = find_node(o3.rts, "cyc.test_cycle") else { return Err(PirError.InvalidRecord) }
+    let Some(ti3) = find_node(o3.rts, "cyc.test_isolated") else { return Err(PirError.InvalidRecord) }
+
+    // Same SCC for mutually recursive A and B
+    assert(a1.scc_id == b1.scc_id)
+    assert(a2.scc_id == b2.scc_id)
+    // Order-independent deterministic H_trans across reordered pods
+    assert(pir_digest_eq(a1.h_trans, a2.h_trans))
+    assert(pir_digest_eq(b1.h_trans, b2.h_trans))
+    assert(pir_digest_eq(tc1.h_trans, tc2.h_trans))
+    assert(pir_digest_eq(ti1.h_trans, ti2.h_trans))
+    // Mutating cyc.b invalidates cyc.a and cyc.test_cycle, NOT cyc.test_isolated
+    assert(!pir_digest_eq(a1.h_trans, a3.h_trans))
+    assert(!pir_digest_eq(tc1.h_trans, tc3.h_trans))
+    assert(pir_digest_eq(ti1.h_trans, ti3.h_trans))
+    return Ok(void)
+}
+
+// ============================================================================
+// 4. Zero-Runtime-LOC IoReadManifest & Temp-Dir Write Fence
+// ============================================================================
+
+@test
+fn zero_runtime_loc_io_read_manifest_and_temp_write_fence() -> Result[void, FsErr] {
+    let base_fs = try OsFs.open("/tmp")
+    defer base_fs.destroy()
+    let sandbox_rel = try base_fs.temp_dir()
+    let sandbox_root = path_join("/tmp", sandbox_rel)
+    let outside_rel = try base_fs.temp_dir()
+    let outside_root = path_join("/tmp", outside_rel)
+
+    // Pre-create a fixture file inside outside_root so we can test reading outside & blocking writes outside
+    let out_fs = try OsFs.open(outside_root)
+    defer out_fs.destroy()
+    try out_fs.write_all("fixture.txt", "hello-fixture")
+
+    let (_ok, snap) = with_temp_write_fence(sandbox_root, || -> bool {
+        // 1. Allowed write inside temp dir fence
+        let sb = OsFs.open(sandbox_root) catch { return false }
+        defer sb.destroy()
+        sb.write_all("allowed.txt", "ok") catch { return false }
+
+        // 2. Read fixture file & stat
+        let ext = OsFs.open(outside_root) catch { return false }
+        defer ext.destroy()
+        let content = ext.read_to_string("fixture.txt", ByteSize.b(1024)) catch { return false }
+        assert(content == "hello-fixture")
+        assert(ext.exists("fixture.txt"))
+
+        // 3. Process env & cwd reads recorded in IoReadManifest
+        let _ = env_get("KOV_1601_TEST_NONEXISTENT_ENV")
+        let _ = current_dir()
+
+        // 4. Negative: write OUTSIDE temp dir fence MUST be blocked with FsErr.PathEscape!
+        let blocked_res = ext.write_all("escaped.txt", "nope")
+        assert(blocked_res.is_err())
+        assert(!ext.exists("escaped.txt"))
+        return true
+    })
+
+    // Cleanup temp dirs outside fence
+    let _ = out_fs.remove("fixture.txt")
+    let sb_clean = try OsFs.open(sandbox_root)
+    defer sb_clean.destroy()
+    let _ = sb_clean.remove("allowed.txt")
+
+    assert(snap.fence_enforced)
+    assert(snap.blocked_write_count == 1)
+    let text = format_io_manifest(snap)
+    assert(contains(text, "fs_read\t" + path_join(outside_root, "fixture.txt")))
+    assert(contains(text, "fs_stat\t" + path_join(outside_root, "fixture.txt")))
+    assert(contains(text, "env_read\tKOV_1601_TEST_NONEXISTENT_ENV\tunset"))
+    assert(contains(text, "cwd_read\t"))
+    assert(contains(text, "write_allowed\t" + path_join(sandbox_root, "allowed.txt")))
+    assert(contains(text, "write_blocked\t" + path_join(outside_root, "escaped.txt")))
+    assert(io_path_within_fence(sandbox_root + "/sub/a.txt", sandbox_root))
+    assert(!io_path_within_fence(sandbox_root + "/../outside.txt", sandbox_root))
+    return Ok(void)
+}
+
+// ============================================================================
+// 5. Conservative TestCas (PASS-only) + UNCACHEABLE_IO (extern "C"/network/clock)
+// ============================================================================
+
+@test
+fn conservative_test_cas_and_uncacheable_io_force_rerun() -> Result[void, PirError] {
+    // Verify static taint classifier directly
+    assert((classify_external_taint("c_custom_ffi") & TAINT_EXTERN_C) != 0)
+    assert((classify_external_taint("std.net.tcp_connect") & TAINT_NETWORK) != 0)
+    assert((classify_external_taint("wall_now") & TAINT_AMBIENT_CLOCK) != 0)
+    assert(classify_external_taint("std.math.sin") == TAINT_NONE)
+
+    let kir = "KIR 2\n" +
+        "FN suite.test_pure i64\n" +
+        "RET (int 1)\n" +
+        "ENDFN\n" +
+        "FN suite.test_extern_c i64\n" +
+        "LET r i64 (call c_unmodeled_ffi)\n" +
+        "RET (var r)\n" +
+        "ENDFN\n" +
+        "FN suite.test_network i64\n" +
+        "LET r i64 (call std.net.tcp_connect)\n" +
+        "RET (var r)\n" +
+        "ENDFN\n" +
+        "FN suite.test_clock i64\n" +
+        "LET r i64 (call wall_now)\n" +
+        "RET (var r)\n" +
+        "ENDFN\n"
+
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let module = try lkp_to_pir_lowered(parsed, "suite.kova")
+    defer module.destroy()
+
+    let tests = Vec[String].new()
+    tests.push("suite.test_pure")
+    tests.push("suite.test_extern_c")
+    tests.push("suite.test_network")
+    tests.push("suite.test_clock")
+
+    let analysis = try analyze_pir_rts(module, RtsAnalysisConfig {
+        module_name: "suite", test_symbols: tests, trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(), extra_taints: Vec[(String, u32)].new(),
+    })
+
+    let tc = hash_toolchain_id("kova 0.5.0-breaking")
+    let io_empty = hash_io_manifest_text("kova.io-manifest.v1\n")
+    let io_map = HashMap[String, PirDigest].new()
+    defer io_map.drop()
+    let cas = TestCasStore.new()
+    defer cas.drop()
+
+    // Populate CAS with PASS receipts for ALL 4 tests (even if someone tries to
+    // seed receipts for tainted tests, planner MUST still force re-run!).
+    for node in analysis.rts.nodes {
+        let _ = io_map.insert(node.symbol, io_empty)
+        let _ = cas.store_receipt(new_pass_receipt(node.symbol, node.h_trans, io_empty, tc, 5))
+    }
+
+    // Negative: TestCas MUST refuse to cache a FAIL receipt
+    let Some(pure_node) = find_node(analysis.rts, "suite.test_pure") else { return Err(PirError.InvalidRecord) }
+    let fail_store = cas.store_receipt(TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1, version: SIDECAR_VERSION_1,
+        test_symbol: "suite.test_pure", h_trans: pure_node.h_trans,
+        io_manifest_digest: io_empty, toolchain_digest: tc,
+        status: RECEIPT_STATUS_FAIL, cacheable: true, uncacheable_reason: "", duration_ms: 3,
+    })
+    assert(fail_store.is_err())
+
+    // Plan affected tests:
+    // - suite.test_pure -> SKIP (CAS PASS hit)
+    // - suite.test_extern_c, suite.test_network, suite.test_clock -> RUN (UNCACHEABLE_IO forced)
+    let plan = plan_affected_tests(analysis.rts, cas, io_map, tc) catch { return Err(PirError.InvalidRecord) }
+    assert(plan.total_tests == 4)
+    assert(plan.predicted_skips.len() == 1)
+    assert(plan.predicted_skips.index_get(0) == "suite.test_pure")
+    assert(plan.selected_runs.len() == 3)
+    assert(plan.uncacheable_forced.len() == 3)
+
+    // Mutate IO manifest for suite.test_pure -> MUST invalidate CAS hit and force RUN
+    let _ = io_map.insert("suite.test_pure", hash_io_manifest_text("kova.io-manifest.v1\nfs_read\t/tmp/changed\t\n"))
+    let plan2 = plan_affected_tests(analysis.rts, cas, io_map, tc) catch { return Err(PirError.InvalidRecord) }
+    assert(plan2.predicted_skips.len() == 0)
+    assert(plan2.selected_runs.len() == 4)
+    return Ok(void)
+}
+
+// ============================================================================
+// 6. Mandatory `--verify-rts` Shadow Gate & CLI `--affected --dry-run --json`
+// ============================================================================
+
+@test
+fn verify_rts_shadow_gate_positive_graduation_and_negative_false_negative() -> Result[void, PirError] {
+    let kir = "KIR 2\n" +
+        "FN gate.test_a i64\n" +
+        "RET (int 1)\n" +
+        "ENDFN\n" +
+        "FN gate.test_b i64\n" +
+        "RET (int 2)\n" +
+        "ENDFN\n" +
+        "FN gate.test_c i64\n" +
+        "RET (int 3)\n" +
+        "ENDFN\n"
+
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let module = try lkp_to_pir_lowered(parsed, "gate.kova")
+    defer module.destroy()
+
+    let tests = Vec[String].new()
+    tests.push("gate.test_a")
+    tests.push("gate.test_b")
+    tests.push("gate.test_c")
+
+    let analysis = try analyze_pir_rts(module, RtsAnalysisConfig {
+        module_name: "gate", test_symbols: tests, trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(), extra_taints: Vec[(String, u32)].new(),
+    })
+
+    let tc = hash_toolchain_id("kova 0.5.0-breaking")
+    let io_empty = hash_io_manifest_text("kova.io-manifest.v1\n")
+    let io_map = HashMap[String, PirDigest].new()
+    defer io_map.drop()
+    let cas = TestCasStore.new()
+    defer cas.drop()
+
+    // Cache PASS receipts for test_a and test_b (predicted skip set S_skip = {test_a, test_b}),
+    // leave test_c uncached (predicted run = {test_c}).
+    for node in analysis.rts.nodes {
+        let _ = io_map.insert(node.symbol, io_empty)
+        if node.symbol != "gate.test_c" {
+            let _ = cas.store_receipt(new_pass_receipt(node.symbol, node.h_trans, io_empty, tc, 2))
+        }
+    }
+
+    // 6a. CLI: `kova test --affected --dry-run --json`
+    let cli_aff_args = Vec[String].new()
+    cli_aff_args.push("test")
+    cli_aff_args.push("--affected")
+    cli_aff_args.push("--dry-run")
+    cli_aff_args.push("--json")
+    let aff_opts = rts_parse_test_cli_args(cli_aff_args) catch { return Err(PirError.InvalidRecord) }
+    assert(aff_opts.affected && aff_opts.dry_run && aff_opts.json)
+    let (aff_rc, aff_json) = rts_execute_cli_plan(
+        aff_opts, analysis.rts, cas, io_map, tc, Vec[ShadowTestOutcome].new(), 0, 0, 0
+    ) catch { return Err(PirError.InvalidRecord) }
+    assert(aff_rc == 0)
+    assert(contains(aff_json, "\"schema\":\"kova.rts.affected.v1\""))
+    assert(contains(aff_json, "\"dry_run\":true"))
+    assert(contains(aff_json, "\"predicted_skip_count\":2"))
+    assert(contains(aff_json, "\"selected_run_count\":1"))
+
+    // Negative CLI: `--dry-run` without `--affected`/`--verify-rts` rejected
+    let bad_args = Vec[String].new()
+    bad_args.push("test")
+    bad_args.push("--dry-run")
+    assert(rts_parse_test_cli_args(bad_args).is_err())
+
+    // 6b. Positive `--verify-rts --json`: 0 false negatives, below graduation (< 10,000)
+    let outcomes_ok = Vec[ShadowTestOutcome].new()
+    outcomes_ok.push(ShadowTestOutcome { test_symbol: "gate.test_a", actual_passed: true })
+    outcomes_ok.push(ShadowTestOutcome { test_symbol: "gate.test_b", actual_passed: true })
+    outcomes_ok.push(ShadowTestOutcome { test_symbol: "gate.test_c", actual_passed: true })
+
+    let cli_ver_args = Vec[String].new()
+    cli_ver_args.push("test")
+    cli_ver_args.push("--verify-rts")
+    cli_ver_args.push("--json")
+    cli_ver_args.push("--change-group=pr-1601")
+    let ver_opts = rts_parse_test_cli_args(cli_ver_args) catch { return Err(PirError.InvalidRecord) }
+
+    let (rc_pre, json_pre) = rts_execute_cli_plan(
+        ver_opts, analysis.rts, cas, io_map, tc, outcomes_ok, 10, 9997, 0
+    ) catch { return Err(PirError.InvalidRecord) }
+    assert(rc_pre == 0)
+    assert(contains(json_pre, "\"gate_passed\":true"))
+    assert(contains(json_pre, "\"false_negatives\":0"))
+    assert(contains(json_pre, "\"cumulative_verified_skips\":9999"))
+    assert(contains(json_pre, "\"promotion_ready\":false"))
+
+    // 6c. Positive graduation threshold: >= 10,000 verified predicted skips with 0 false negatives
+    let (rc_grad, json_grad) = rts_execute_cli_plan(
+        ver_opts, analysis.rts, cas, io_map, tc, outcomes_ok, 11, 9998, 0
+    ) catch { return Err(PirError.InvalidRecord) }
+    assert(rc_grad == 0)
+    assert(contains(json_grad, "\"gate_passed\":true"))
+    assert(contains(json_grad, "\"cumulative_verified_skips\":10000"))
+    assert(contains(json_grad, "\"graduation_threshold\":10000"))
+    assert(contains(json_grad, "\"promotion_ready\":true"))
+
+    // 6d. Negative `--verify-rts`: a test in S_skip (`gate.test_b`) actually FAILS!
+    // Shadow gate MUST detect false_negatives == 1, return exit code 1, and block promotion!
+    let outcomes_fn = Vec[ShadowTestOutcome].new()
+    outcomes_fn.push(ShadowTestOutcome { test_symbol: "gate.test_a", actual_passed: true })
+    outcomes_fn.push(ShadowTestOutcome { test_symbol: "gate.test_b", actual_passed: false })
+    outcomes_fn.push(ShadowTestOutcome { test_symbol: "gate.test_c", actual_passed: true })
+
+    let (rc_fn, json_fn) = rts_execute_cli_plan(
+        ver_opts, analysis.rts, cas, io_map, tc, outcomes_fn, 50, 20000, 0
+    ) catch { return Err(PirError.InvalidRecord) }
+    assert(rc_fn == 1)
+    assert(contains(json_fn, "\"gate_passed\":false"))
+    assert(contains(json_fn, "\"false_negatives\":1"))
+    assert(contains(json_fn, "\"false_negative_tests\":[\"gate.test_b\"]"))
+    assert(contains(json_fn, "\"promotion_ready\":false"))
+    return Ok(void)
+}

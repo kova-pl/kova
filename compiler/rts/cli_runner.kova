@@ -1,0 +1,115 @@
+//! KOV-1601: CLI option parsing & JSON report execution for
+//! `kova test --affected --dry-run --json` and `kova test --verify-rts --json`.
+
+package stage1.rts.cli_runner
+
+import stage1.pir.pir_model.{PirDigest}
+import stage1.rts.sidecars.{RtsSidecarV1}
+import stage1.rts.test_cas.{
+    SHADOW_GATE_GRADUATION_SKIPS,
+    ShadowTestOutcome,
+    TestCasStore,
+    evaluate_shadow_gate,
+    plan_affected_tests,
+    rts_affected_plan_json,
+    rts_verify_report_json,
+}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{starts_with}
+
+pub struct RtsCliOptions {
+    pub affected: bool,
+    pub dry_run: bool,
+    pub verify_rts: bool,
+    pub json: bool,
+    pub target: String,
+    pub change_group: String,
+}
+
+/// Parses `kova test` RTS/TIA CLI flags (`--affected`, `--dry-run`,
+/// `--verify-rts`, `--json`, `--change-group=<name>`).
+pub fn rts_parse_test_cli_args(args: Vec[String]) -> Result[RtsCliOptions, String] {
+    let mut opts = RtsCliOptions {
+        affected: false,
+        dry_run: false,
+        verify_rts: false,
+        json: false,
+        target: "",
+        change_group: "default",
+    }
+    let mut i = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if arg == "test" && i == 0 {
+            i += 1
+            continue
+        }
+        if arg == "--affected" {
+            opts.affected = true
+        } else if arg == "--dry-run" {
+            opts.dry_run = true
+        } else if arg == "--verify-rts" {
+            opts.verify_rts = true
+        } else if arg == "--json" || arg == "--format=json" {
+            opts.json = true
+        } else if starts_with(arg, "--change-group=") && arg.len() > 15 {
+            opts.change_group = arg.slice(15, arg.len())
+        } else if !starts_with(arg, "-") && opts.target == "" {
+            opts.target = arg
+        }
+        i += 1
+    }
+    if opts.dry_run && !opts.affected && !opts.verify_rts {
+        return Err("--dry-run for `kova test` requires --affected or --verify-rts")
+    }
+    return Ok(opts)
+}
+
+/// Executes RTS/TIA CLI mode (`--affected --dry-run --json` or `--verify-rts --json`)
+/// and returns `(exit_code, rendered_output)`.
+/// Exit code is `0` on pass, `1` when `--verify-rts` detects any false negative.
+pub fn rts_execute_cli_plan(
+    opts: RtsCliOptions,
+    rts: RtsSidecarV1,
+    cas: TestCasStore,
+    io_digests: HashMap[String, PirDigest],
+    toolchain_digest: PirDigest,
+    shadow_outcomes: Vec[ShadowTestOutcome],
+    prior_groups: i64,
+    prior_skips: i64,
+    prior_fn: i64,
+) -> Result[(i64, String), String] {
+    let plan = plan_affected_tests(rts, cas, io_digests, toolchain_digest) catch {
+        return Err("failed to compute RTS affected test plan")
+    }
+    if opts.verify_rts {
+        let report = evaluate_shadow_gate(
+            plan,
+            shadow_outcomes,
+            opts.change_group,
+            prior_groups,
+            prior_skips,
+            prior_fn,
+            SHADOW_GATE_GRADUATION_SKIPS,
+        )
+        let exit_code = if report.gate_passed { 0 } else { 1 }
+        if opts.json {
+            return Ok((exit_code, rts_verify_report_json(report)))
+        }
+        let summary = "verify-rts: gate_passed=" + (if report.gate_passed { "true" } else { "false" }) +
+            " predicted_skips=" + fmt_i64(report.predicted_skips) +
+            " false_negatives=" + fmt_i64(report.false_negatives) +
+            " cumulative_verified_skips=" + fmt_i64(report.cumulative_verified_skips) +
+            " promotion_ready=" + (if report.promotion_ready { "true" } else { "false" })
+        return Ok((exit_code, summary))
+    }
+    if opts.json {
+        return Ok((0, rts_affected_plan_json(plan, opts.dry_run)))
+    }
+    let summary = "affected: total=" + fmt_i64(plan.total_tests) +
+        " run=" + fmt_i64(plan.selected_runs.len()) +
+        " skip=" + fmt_i64(plan.predicted_skips.len()) +
+        " uncacheable_forced=" + fmt_i64(plan.uncacheable_forced.len())
+    return Ok((0, summary))
+}

@@ -1,0 +1,299 @@
+//! Zero-runtime-LOC task-local I/O read manifest & temp-dir write fence.
+//!
+//! Uses the existing `keel_task_local_*` runtime primitives via negative
+//! reserved slot IDs (-1601, -1602) so `runtime/` incurs 0 net LOC changes.
+
+package std.internal.io_manifest
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_task_local_pop}
+import std.mem.{__alloc_state, __free_state}
+import std.text.{parse_i64, starts_with}
+
+@no_suspend
+extern "C" fn keel_task_local_push(id: i64, value_address: i64) -> i64
+@no_suspend
+extern "C" fn keel_task_local_get(id: i64, out_address: i64) -> bool
+
+// Negative reserved IDs never collide with std.task reserved slots (1..6)
+// or dynamic slots allocated by keel_task_local_create() (>= 7).
+const IO_MANIFEST_RECORDER_SLOT: i64 = -1601
+const IO_MANIFEST_FENCE_SLOT: i64 = -1602
+
+pub const IO_KIND_FS_READ: String = "fs_read"
+pub const IO_KIND_FS_STAT: String = "fs_stat"
+pub const IO_KIND_FS_READDIR: String = "fs_readdir"
+pub const IO_KIND_ENV_READ: String = "env_read"
+pub const IO_KIND_CWD_READ: String = "cwd_read"
+pub const IO_KIND_WRITE_ALLOWED: String = "write_allowed"
+pub const IO_KIND_WRITE_BLOCKED: String = "write_blocked"
+
+pub struct IoManifestEntry {
+    pub kind: String,
+    pub target: String,
+    pub detail: String,
+}
+
+pub struct IoReadManifestSnapshot {
+    pub entries: Vec[IoManifestEntry],
+    pub fence_root: String,
+    pub fence_enforced: bool,
+    pub blocked_write_count: i64,
+}
+
+struct IoManifestState {
+    entries: Vec[IoManifestEntry],
+    fence_root: String,
+    fence_enforced: bool,
+}
+
+fn slot_get_string(slot_id: i64) -> Option[String] {
+    let address = __alloc_state(sizeof[String]())
+    if address == 0 { return None }
+    defer __free_state(address)
+    if !unsafe { keel_task_local_get(slot_id, address) } { return None }
+    let value = unsafe { ptr_load[String](address, 0) }
+    return Some(value)
+}
+
+fn slot_push_string(slot_id: i64, value: String) -> i64 {
+    let address = __alloc_state(sizeof[String]())
+    assert_msg(address != 0, "cannot allocate task-local io manifest slot")
+    unsafe { ptr_store[String](address, 0, value) }
+    let binding = unsafe { keel_task_local_push(slot_id, address) }
+    __free_state(address)
+    return binding
+}
+
+fn current_state_addr() -> i64 {
+    let Some(raw) = slot_get_string(IO_MANIFEST_RECORDER_SLOT) else { return 0 }
+    return parse_i64(raw) ?? 0
+}
+
+pub fn io_manifest_active() -> bool {
+    return current_state_addr() != 0
+}
+
+pub fn io_fence_root() -> String {
+    return slot_get_string(IO_MANIFEST_FENCE_SLOT) ?? ""
+}
+
+fn normalize_path(path: String) -> String {
+    let raw = path.as_bytes()
+    let len = raw.len()
+    if len == 0 { return "" }
+    let abs = raw[0] == 47 || raw[0] == 92
+    let parts = Vec[String].new()
+    defer parts.drop()
+    let mut start = 0
+    let mut i = 0
+    while i <= len {
+        let sep = i == len || raw[i] == 47 || raw[i] == 92
+        if sep {
+            if i > start {
+                let seg = path.slice(start, i)
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if parts.len() > 0 && parts.index_get(parts.len() - 1) != ".." {
+                        let _ = parts.pop()
+                    } else if !abs {
+                        parts.push("..")
+                    }
+                } else {
+                    parts.push(seg)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let mut out = if abs { "/" } else { "" }
+    let mut idx = 0
+    while idx < parts.len() {
+        if idx > 0 { out = out + "/" }
+        out = out + parts.index_get(idx)
+        idx += 1
+    }
+    if out == "" { return if abs { "/" } else { "." } }
+    return out
+}
+
+pub fn io_manifest_path_within(path: String, root: String) -> bool {
+    if root == "" { return true }
+    let norm_root = normalize_path(root)
+    let norm_path = normalize_path(path)
+    if norm_root == "" || norm_path == "" { return false }
+    if norm_path == norm_root { return true }
+    if norm_root == "/" { return starts_with(norm_path, "/") }
+    return starts_with(norm_path, norm_root + "/")
+}
+
+fn record_entry(kind: String, target: String, detail: String) -> void {
+    let addr = current_state_addr()
+    if addr == 0 { return }
+    let state = unsafe { ptr_load[IoManifestState](addr, 0) }
+    state.entries.push(IoManifestEntry {
+        kind: kind,
+        target: target,
+        detail: detail,
+    })
+}
+
+pub fn io_manifest_record_fs_read(path: String) -> void {
+    if !io_manifest_active() { return }
+    record_entry(IO_KIND_FS_READ, normalize_path(path), "")
+}
+
+pub fn io_manifest_record_fs_stat(path: String, detail: String) -> void {
+    if !io_manifest_active() { return }
+    record_entry(IO_KIND_FS_STAT, normalize_path(path), detail)
+}
+
+pub fn io_manifest_record_fs_readdir(path: String) -> void {
+    if !io_manifest_active() { return }
+    record_entry(IO_KIND_FS_READDIR, normalize_path(path), "")
+}
+
+pub fn io_manifest_record_env_read(key: String, present: bool) -> void {
+    if !io_manifest_active() { return }
+    record_entry(IO_KIND_ENV_READ, key, if present { "set" } else { "unset" })
+}
+
+pub fn io_manifest_record_cwd_read(cwd: String) -> void {
+    if !io_manifest_active() { return }
+    record_entry(IO_KIND_CWD_READ, normalize_path(cwd), "")
+}
+
+/// Checks whether writing to `full_path` is permitted under the active temp-dir
+/// write fence. Returns `true` when allowed (or when no fence is active), and
+/// `false` when the write escapes the fenced temp directory.
+pub fn io_manifest_check_write_fence(full_path: String) -> bool {
+    let fence = io_fence_root()
+    let norm_path = normalize_path(full_path)
+    if fence == "" {
+        if io_manifest_active() {
+            record_entry(IO_KIND_WRITE_ALLOWED, norm_path, "")
+        }
+        return true
+    }
+    if io_manifest_path_within(norm_path, fence) {
+        if io_manifest_active() {
+            record_entry(IO_KIND_WRITE_ALLOWED, norm_path, fence)
+        }
+        return true
+    }
+    if io_manifest_active() {
+        record_entry(IO_KIND_WRITE_BLOCKED, norm_path, fence)
+    }
+    return false
+}
+
+fn entry_key(e: IoManifestEntry) -> String {
+    return e.kind + "\t" + e.target + "\t" + e.detail
+}
+
+fn str_lt(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let mut i = 0
+    while i < limit {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+        i += 1
+    }
+    return ab.len() < bb.len()
+}
+
+fn canonicalize_entries(raw: Vec[IoManifestEntry]) -> Vec[IoManifestEntry] {
+    let out = Vec[IoManifestEntry].new()
+    let mut i = 0
+    while i < raw.len() {
+        let item = raw.index_get(i)
+        out.push(item)
+        i += 1
+    }
+    // Insertion sort for deterministic canonical ordering.
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let cur_key = entry_key(cur)
+        let mut k = j
+        while k > 0 && str_lt(cur_key, entry_key(out.index_get(k - 1))) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    // Deduplicate identical consecutive entries.
+    let dedup = Vec[IoManifestEntry].new()
+    let mut m = 0
+    while m < out.len() {
+        let cur = out.index_get(m)
+        if dedup.len() == 0 || entry_key(dedup.index_get(dedup.len() - 1)) != entry_key(cur) {
+            dedup.push(cur)
+        }
+        m += 1
+    }
+    out.drop()
+    return dedup
+}
+
+/// Runs `body` inside a task-local `IoReadManifest` recording scope with an
+/// optional temporary-directory write fence. Child tasks inherit both slots
+/// automatically via `keel_task_local_push`.
+pub fn io_manifest_with_scope[R](temp_dir_fence: String, enforce_fence: bool, body: fn() -> R) -> (R, IoReadManifestSnapshot) {
+    let norm_fence = if enforce_fence && temp_dir_fence != "" { normalize_path(temp_dir_fence) } else { "" }
+    let state = IoManifestState {
+        entries: Vec[IoManifestEntry].new(),
+        fence_root: norm_fence,
+        fence_enforced: enforce_fence && norm_fence != "",
+    }
+    let state_addr = __alloc_state(sizeof[IoManifestState]())
+    assert_msg(state_addr != 0, "cannot allocate IoManifestState")
+    unsafe { ptr_store[IoManifestState](state_addr, 0, state) }
+
+    let rec_binding = slot_push_string(IO_MANIFEST_RECORDER_SLOT, fmt_i64(state_addr))
+    let fence_binding = slot_push_string(IO_MANIFEST_FENCE_SLOT, norm_fence)
+
+    let result = body()
+
+    unsafe { keel_task_local_pop(fence_binding) }
+    unsafe { keel_task_local_pop(rec_binding) }
+
+    let final_state = unsafe { ptr_load[IoManifestState](state_addr, 0) }
+    __free_state(state_addr)
+
+    let mut blocked: i64 = 0
+    let mut idx = 0
+    while idx < final_state.entries.len() {
+        if final_state.entries.index_get(idx).kind == IO_KIND_WRITE_BLOCKED {
+            blocked += 1
+        }
+        idx += 1
+    }
+    let canonical = canonicalize_entries(final_state.entries)
+    final_state.entries.drop()
+
+    return (result, IoReadManifestSnapshot {
+        entries: canonical,
+        fence_root: norm_fence,
+        fence_enforced: final_state.fence_enforced,
+        blocked_write_count: blocked,
+    })
+}
+
+/// Serializes an `IoReadManifestSnapshot` into a canonical newline-delimited
+/// representation suitable for hashing into `kova.test-receipt.v1`.
+pub fn io_manifest_canonical_text(snapshot: IoReadManifestSnapshot) -> String {
+    let mut out = "kova.io-manifest.v1\n"
+    let mut i = 0
+    while i < snapshot.entries.len() {
+        let e = snapshot.entries.index_get(i)
+        out = out + e.kind + "\t" + e.target + "\t" + e.detail + "\n"
+        i += 1
+    }
+    return out
+}
