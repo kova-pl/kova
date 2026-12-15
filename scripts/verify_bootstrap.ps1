@@ -42,10 +42,25 @@ function Assert-FixedPoint {
 }
 
 function Build-Stage {
-    param([string] $Compiler, [string] $Kir)
+    param([string] $Kir)
 
-    $report = Invoke-CheckedNative $Compiler @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
+    $priorRtLib = $env:KEEL_RT_LIB
+    Push-Location -LiteralPath $rootDir
+    try {
+        $env:KEEL_INSTALLED_ROOT = $sources
+        $env:KOVA_STD_DIR = Join-Path $sources 'std'
+        $env:KEEL_STD_DIR = $env:KOVA_STD_DIR
+        $env:KEEL_RT_LIB = $rtLib
+        $report = Invoke-CheckedNative $stagedCompiler @('build', $stagedSource, '-o', $linkOutput,
+            "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
+    }
+    finally {
+        $env:KEEL_INSTALLED_ROOT = $settings.KEEL_INSTALLED_ROOT
+        $env:KOVA_STD_DIR = $settings.KOVA_STD_DIR
+        $env:KEEL_STD_DIR = $settings.KEEL_STD_DIR
+        $env:KEEL_RT_LIB = $priorRtLib
+        Pop-Location
+    }
     $timings = @($report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
         Where-Object { $null -ne $_.cgu_total })
     if ($timings.Count -ne 1) {
@@ -101,7 +116,6 @@ try {
     $kir3 = Join-Path $BuildDir 'stage3.kir'
     $archive2 = Join-Path $BuildDir 'stage2.a'
     $archive3 = Join-Path $BuildDir 'stage3.a'
-    $compilerSource = Join-Path $rootDir 'compiler/kova_s1.kova'
     $hello = Join-Path $rootDir 'examples/hello.kova'
 
     $optFlag = '--release'
@@ -142,6 +156,11 @@ try {
     $settings = @{
         TMP = $workDir
         TEMP = $workDir
+        KEEL_SOURCE_ROOT = $rootDir
+        KEEL_INSTALLED_ROOT = $null
+        KOVA_STD_DIR = Join-Path $rootDir 'std'
+        KEEL_STD_DIR = Join-Path $rootDir 'std'
+        KEEL_BACKEND_RSP = Join-Path $BuildDir 'keel_backend_libs.rsp'
         KEEL_CGU_COUNT = $cguCount
         KEEL_KEEP_SELF_LINK_ARCHIVE = '1'
         KEEL_CGU_CACHE = '0'
@@ -172,13 +191,45 @@ try {
         }
         Assert-Hello $stage1 $hello
 
+        # The compiler still uses handle-backed stage0-std. Keep both self-builds
+        # in one distribution so they see identical compiler and source paths.
+        $sources = Join-Path $workDir 'sources'
+        $stagedCompiler = Join-Path $sources 'bin/kova.exe'
+        $stagedSource = Join-Path $sources 'compiler/kova_s1.kova'
+        $rtLib = Join-Path $BuildDir 'keel_rt.lib'
+        if (-not (Test-Path -LiteralPath $rtLib -PathType Leaf)) {
+            $rtLib = Join-Path $BuildDir 'libkeel_rt.a'
+        }
+        $pythonArgs = @('-B', (Join-Path $rootDir 'tests/stage_stage1_test_harness.py'),
+            '--stage1-compiler', $stage1, '--keep-main', $sources)
+        # A Windows app execution alias can exist without a Python installation.
+        $launcher = $null
+        foreach ($python in 'python', 'py', 'python3') {
+            if (-not (Get-Command $python -CommandType Application -ErrorAction SilentlyContinue)) {
+                continue
+            }
+            $prefix = @()
+            if ($python -eq 'py') { $prefix = @('-3') }
+            $version = & $python @prefix --version 2>$null
+            if ($LASTEXITCODE -eq 0 -and $version -match '^Python 3\.') {
+                $launcher = $python
+                break
+            }
+        }
+        if (-not $launcher) {
+            throw 'Python 3 is required to stage the bootstrap compiler.'
+        }
+        Invoke-CheckedNative $launcher ($prefix + $pythonArgs)
+
         Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
-        Build-Stage $stage1 $kir2
+        Build-Stage $kir2
         Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
         Move-Item -LiteralPath $linkArchive -Destination $archive2 -Force
 
+        Copy-Item -LiteralPath $stage2 -Destination "$stagedCompiler.next"
+        Move-Item -LiteralPath "$stagedCompiler.next" -Destination $stagedCompiler -Force
         Write-Host '[4/5] kova-stage2 -> kova-stage3'
-        Build-Stage $stage2 $kir3
+        Build-Stage $kir3
         Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
         Assert-Hello $stage3 $hello
 
@@ -192,7 +243,17 @@ try {
         foreach ($name in $priorSettings.Keys) {
             [Environment]::SetEnvironmentVariable($name, $priorSettings[$name])
         }
-        Remove-Item -LiteralPath $workDir -Recurse -Force
+        # Defender can briefly hold a newly executed compiler open.
+        for ($retry = 0; ; $retry++) {
+            try {
+                Remove-Item -LiteralPath $workDir -Recurse -Force
+                break
+            }
+            catch {
+                if ($retry -ge 5) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
     }
 
     Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical'
