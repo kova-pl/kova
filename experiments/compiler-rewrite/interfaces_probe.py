@@ -64,6 +64,16 @@ def main():
         from prepare_stage0_std import seed_compiler_source
         fixture = Path(__file__).with_name("v2_handoff_probe.kova")
         tests = {"v2_consumer.kova": PROGRAM, fixture.name: fixture.read_text(encoding="utf-8")}
+        fixtures = ROOT / "tests/stage1_conformance"
+        tests["v2_ide_test.kova"] = (fixtures / "v2_ide_test.kova").read_text(encoding="utf-8")
+        memory = (fixtures / "v2_memory_test.kova").read_text(encoding="utf-8")
+        tests["v2_memory_test.kova"] = memory + """
+fn main() -> i64 {
+    v2_memory_owned_and_borrowed_lifetimes()
+    v2_memory_bounded_allocation_failure()
+    return 0
+}
+"""
         env = dict(os.environ, KEEL_INSTALLED_ROOT=str(seed), KOVA_STD_DIR=str(seed / "std"),
                    KEEL_STD_DIR=str(seed / "std"), KEEL_RT_LIB=str(BUILD / "libkeel_rt.a"),
                    KEEL_CGU_COUNT="1", KEEL_NO_CACHE="1", KEEL_CGU_CACHE="0")
