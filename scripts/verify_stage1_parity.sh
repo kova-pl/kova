@@ -60,7 +60,12 @@ fi
 
 work_dir="$(mktemp -d "$build_dir/keel-stage1-parity.XXXXXXXX")"
 export TMPDIR="$work_dir"
-trap 'rm -rf -- "$work_dir"' EXIT
+staged_fixtures=
+cleanup_parity() {
+    rm -rf -- "$work_dir"
+    if [[ -n $staged_fixtures ]]; then rm -rf -- "$staged_fixtures"; fi
+}
+trap cleanup_parity EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cd -- "$work_dir"
@@ -143,6 +148,18 @@ verify_stage1() {
         return
     fi
 
+    # Internal imports require a canonical conformance path in the compiler's
+    # checkout. Stage only those inputs, keeping labels and goldens local.
+    local distribution_fixtures="$build_dir/../tests/stage1_conformance"
+    if [[ $source == "$fixtures"/v05_*.kova && -d $distribution_fixtures &&
+          ! $distribution_fixtures -ef $fixtures ]] &&
+        grep -Eq '^import std\.(sys|contracts)\.' "$source"; then
+        if [[ -z $staged_fixtures ]]; then
+            staged_fixtures=$(mktemp -d "$distribution_fixtures/.parity.XXXXXXXX")
+        fi
+        command_line[2]="$staged_fixtures/${source##*/}"
+        cp -- "$source" "${command_line[2]}"
+    fi
     "${command_line[@]}" >stage1.stdout 2>stage1.stderr || status=$?
     if [[ -n $skip_status && $status == "$skip_status" ]]; then
         total=$((total - 1))
