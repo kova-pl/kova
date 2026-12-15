@@ -8,9 +8,10 @@ root = Path(__file__).resolve().parents[2]/"compiler"
 source = (root/"state_core.kova").read_text()
 for file in root.rglob("*.kova"):
     text = file.read_text()
-    assert "st_package_imports(" not in text, file
+    for name in ("st_package_imports", "st_lazy_imports", "st_bind_locals", "st_test_todos"):
+        assert name + "(" not in text, file
     if file.name != "state_core.kova":
-        assert ".package_imports" not in text, file
+        assert ".package_imports" not in text and "st_sub_imports(" not in text, file
 
 
 def block(name):
@@ -21,24 +22,45 @@ def block(name):
 program = "package table_probe\n\nimport std.collections.{Vec}\n"
 program += block("struct PackageImport {")
 program += block("struct PackageImportTable {")
-program += block("fn record_package_import(")
+program += block("struct LazyImport {")
+program += "struct TestTodoCase { index: i64, }\n"
+program += block("struct ImportSubState {")
+program += """
+extern "C" fn calloc(count: i64, width: i64) -> i64
+extern "C" fn free(ptr: i64)
+struct CompilerState { imports: *mut ImportSubState, }
+fn st_sub_imports(st: CompilerState) -> *mut ImportSubState { return st.imports }
+"""
+for operation in ("package_import_count", "package_import_at", "append_package_import",
+                  "lazy_import_count", "lazy_import_at", "append_lazy_import", "drop_lazy_imports",
+                  "append_test_todo", "test_todo_count", "test_todo_at"):
+    program += block("fn " + operation + "(")
 program += """
 fn main() -> i64 {
-    let mut table = PackageImportTable { rows: Vec[PackageImport].new() }
+    let raw = unsafe { calloc(1, sizeof[ImportSubState]()) }
+    let address = unsafe { ptr.from_addr[*mut ImportSubState](builtin.lossy_to[usize](raw)) }
+    unsafe { *address = ImportSubState {
+        lazy_imports: Vec[LazyImport].new(),
+        package_imports: PackageImportTable { rows: Vec[PackageImport].new() },
+        bind_locals: Vec[String].new(), test_todos: Vec[TestTodoCase].new(),
+    } }
+    let st = CompilerState { imports: address }
     let mut i: i64 = 0
     while i < 257 {
-        let id = record_package_import(mut table, PackageImport {
+        append_lazy_import(st, LazyImport { module: i, path: "p", binding: "q", item: "" })
+        append_test_todo(st, TestTodoCase { index: i })
+        let id = append_package_import(st, PackageImport {
             module: 4, position: i, end: i + 1, owner: "p", path: "p",
             binding: "q", item: "q", compat_module: -1, distribution: false,
         })
         assert_eq(id, i)
-        assert_eq(table.rows.len(), i + 1)
+        assert_eq(package_import_count(st), i + 1)
         i += 1
     }
-    let initial = table.rows.len()
+    let initial = package_import_count(st)
     for j in 0..initial {
-        let binding = table.rows.index_get(j)
-        let new_id = record_package_import(mut table, PackageImport {
+        let binding = package_import_at(st, j)
+        let new_id = append_package_import(st, PackageImport {
             module: 5, position: binding.position, end: binding.end,
             owner: binding.owner, path: binding.path, binding: binding.binding,
             item: binding.item, compat_module: binding.compat_module,
@@ -46,13 +68,22 @@ fn main() -> i64 {
         })
         assert_eq(new_id, initial + j)
     }
-    assert_eq(table.rows.len(), 514)
+    assert_eq(package_import_count(st), 514)
+    assert_eq(lazy_import_count(st), initial)
+    assert_eq(test_todo_count(st), initial)
     for k in 0..initial {
-        assert_eq(table.rows.index_get(k).position, k)
-        assert_eq(table.rows.index_get(k).module, 4)
-        assert_eq(table.rows.index_get(initial + k).position, k)
-        assert_eq(table.rows.index_get(initial + k).module, 5)
+        assert_eq(lazy_import_at(st, k).module, k)
+        assert_eq(test_todo_at(st, k).index, k)
+        assert_eq(package_import_at(st, k).position, k)
+        assert_eq(package_import_at(st, k).module, 4)
+        assert_eq(package_import_at(st, initial + k).position, k)
+        assert_eq(package_import_at(st, initial + k).module, 5)
     }
+    drop_lazy_imports(st)
+    unsafe { (*address).package_imports.rows.drop() }
+    unsafe { (*address).bind_locals.drop() }
+    unsafe { (*address).test_todos.drop() }
+    unsafe { free(raw) }
     return 0
 }
 """

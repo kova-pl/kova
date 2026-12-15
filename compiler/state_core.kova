@@ -134,12 +134,6 @@ struct PackageImportTable {
     rows: Vec[PackageImport],
 }
 
-fn record_package_import(mut table: PackageImportTable, item: PackageImport) -> i64 {
-    let index = table.rows.len()
-    table.rows.push(item)
-    return index
-}
-
 struct ImportSubState {
     lazy_imports: Vec[LazyImport],
     package_imports: PackageImportTable,
@@ -523,9 +517,23 @@ fn st_suspend_edges(st: CompilerState) -> Vec[SuspendEdge] {
 fn st_suspend_sites(st: CompilerState) -> Vec[LegacySuspendSite] {
     return unsafe { (*st_sub_effects(st)).suspend_sites }
 }
-fn st_lazy_imports(st: CompilerState) -> Vec[LazyImport] {
-    return unsafe { (*st_sub_imports(st)).lazy_imports }
+// Keep the seed pointer private. Never copy a substate back over its siblings.
+fn lazy_import_count(st: CompilerState) -> i64 {
+    return unsafe { (*st_sub_imports(st)).lazy_imports.len() }
 }
+
+fn lazy_import_at(st: CompilerState, index: i64) -> LazyImport {
+    return unsafe { (*st_sub_imports(st)).lazy_imports.index_get(index) }
+}
+
+fn append_lazy_import(st: CompilerState, item: LazyImport) {
+    unsafe { (*st_sub_imports(st)).lazy_imports.push(item) }
+}
+
+fn drop_lazy_imports(st: CompilerState) {
+    unsafe { (*st_sub_imports(st)).lazy_imports.drop() }
+}
+
 fn package_import_count(st: CompilerState) -> i64 {
     return unsafe { (*st_sub_imports(st)).package_imports.rows.len() }
 }
@@ -534,24 +542,32 @@ fn package_import_at(st: CompilerState, index: i64) -> PackageImport {
     return unsafe { (*st_sub_imports(st)).package_imports.rows.index_get(index) }
 }
 
-// The seed represents Vec as a shared buffer handle. Keep this adaptation in
-// the state module until the owning table is passed directly by the driver.
 fn append_package_import(st: CompilerState, item: PackageImport) -> i64 {
-    let address = st_sub_imports(st)
-    let mut state = unsafe { *address }
-    let mut table = state.package_imports
-    let index = record_package_import(mut table, item)
-    state.package_imports = table
-    unsafe { *address = state }
+    let index = package_import_count(st)
+    unsafe { (*st_sub_imports(st)).package_imports.rows.push(item) }
     return index
 }
 
-fn st_bind_locals(st: CompilerState) -> Vec[String] {
-    return unsafe { (*st_sub_imports(st)).bind_locals }
+fn append_bind_local(st: CompilerState, name: String) {
+    unsafe { (*st_sub_imports(st)).bind_locals.push(name) }
 }
-fn st_test_todos(st: CompilerState) -> Vec[TestTodoCase] {
-    return unsafe { (*st_sub_imports(st)).test_todos }
+
+fn clear_bind_locals(st: CompilerState) {
+    unsafe { (*st_sub_imports(st)).bind_locals.clear() }
 }
+
+fn append_test_todo(st: CompilerState, item: TestTodoCase) {
+    unsafe { (*st_sub_imports(st)).test_todos.push(item) }
+}
+
+fn test_todo_count(st: CompilerState) -> i64 {
+    return unsafe { (*st_sub_imports(st)).test_todos.len() }
+}
+
+fn test_todo_at(st: CompilerState, index: i64) -> TestTodoCase {
+    return unsafe { (*st_sub_imports(st)).test_todos.index_get(index) }
+}
+
 fn st_diagnostic_identities(st: CompilerState) -> Vec[DiagnosticIdentity] {
     return unsafe { (*st_sub_diags(st)).diagnostic_identities }
 }
@@ -1546,8 +1562,8 @@ fn validate_call_effects(st: CompilerState, pos: i64, name: String, callee: i64)
 
 fn is_bind_local_kir(st: CompilerState, expr: String) -> bool {
     let mut i: i64 = 0
-    while i < st_bind_locals(st).len() {
-        if str_eq(st_bind_locals(st).index_get(i), expr) {
+    while i < unsafe { (*st_sub_imports(st)).bind_locals.len() } {
+        if str_eq(unsafe { (*st_sub_imports(st)).bind_locals.index_get(i) }, expr) {
             return true
         }
         i += 1

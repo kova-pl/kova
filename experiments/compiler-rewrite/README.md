@@ -40,10 +40,10 @@ inputs are byte classes, not Unicode display columns.
 
 ## Import ownership pilot
 
-Run `KOVA=/absolute/path/to/kova python3 imports.py` to compile the
-extracted table, append 257 source bindings, copy them into a generated
-module, and verify order and indices after growth. The check also rejects
-remaining st_package_imports calls or access to the package_imports field
-outside state_core. The adapter still reads and writes an ImportSubState
-through a seed pointer. It is not a general solution for move-only values.
-The symbol index and duplicate diagnostics remain in their existing phases.
+Run `KOVA=/absolute/path/to/kova python3 imports.py` to exercise the
+production table operations on a test allocation with a typed pointer.
+The probe interleaves 257 source bindings, lazy imports and test cases,
+then appends 257 generated bindings and checks their order. It replaces
+the slab lookup and reduces TestTodoCase to its index. The production
+adapter mutates individual fields in place. The existing LSP cleanup
+and caller-owned test manifest retain their original lifetimes.
