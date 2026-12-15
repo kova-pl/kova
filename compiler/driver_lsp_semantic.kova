@@ -304,6 +304,13 @@ struct LspReference {
     ty: String,
 }
 
+struct LspToken {
+    file: String,
+    offset: i64,
+    kind: i64,
+    text: String,
+}
+
 struct LspImport {
     source: String,
     target: String,
@@ -315,6 +322,7 @@ struct LspSemantic {
     symbols: Vec[LspSymbol],
     references: Vec[LspReference],
     imports: Vec[LspImport],
+    tokens: Vec[LspToken],
 }
 
 fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
@@ -383,7 +391,13 @@ fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], p
             imports.push(LspImport { source: svec_get(files, file_index), target: svec_get(resolved, import_index) })
         }
     }
-    return LspSemantic { state: st, project: project, symbols: symbols, references: references, imports: imports }
+    let tokens = Vec[LspToken].new()
+    for token in 0..ivec_len(token_buffer_of(st).tok_kinds) {
+        let kind = ivec_get(token_buffer_of(st).tok_kinds, token)
+        tokens.push(LspToken { file: svec_get(token_buffer_of(st).tok_files, token), offset: token_offset(st, token),
+            kind: kind, text: token_text(st, token) })
+    }
+    return LspSemantic { state: st, project: project, symbols: symbols, references: references, imports: imports, tokens: tokens }
 }
 
 fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
@@ -419,6 +433,7 @@ fn lsp_semantic_destroy(semantic: LspSemantic) {
     let symbols = semantic.symbols; symbols.drop()
     let references = semantic.references; references.drop()
     let imports = semantic.imports; imports.drop()
+    let tokens = semantic.tokens; tokens.drop()
     let st = semantic.state
     drop_lazy_imports(st)
     let sites = st_analysis_sites(st); sites.drop()
@@ -659,19 +674,34 @@ fn lsp_outline_item(symbol: LspSymbol, text: String, children: String) -> String
         ",\"selectionRange\":" + lsp_range_json(text, symbol.offset, symbol.length) + ",\"children\":" + children + "}"
 }
 
+fn lsp_token_body_end(semantic: LspSemantic, first: i64) -> i64 {
+    let mut depth = 0
+    let mut i = first
+    while i < semantic.tokens.len() {
+        let kind = semantic.tokens.index_get(i).kind
+        if kind == TOK_EOF { break }
+        if kind == TOK_LBRACE { depth += 1 }
+        if kind == TOK_RBRACE {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return first
+}
+
 fn lsp_outline_variants(semantic: LspSemantic, symbol: LspSymbol, source: String) -> String {
-    let st = semantic.state
     let output = svec_new()
     let last = lsp_symbol_end(symbol, source)
     let mut nesting = 0
     let mut next_variant = false
     let mut i = 0
-    while i < ivec_len(token_buffer_of(st).tok_kinds) {
-        if svec_get(token_buffer_of(st).tok_files, i) != symbol.file { i += 1; continue }
-        let offset = token_offset(st, i)
+    while i < semantic.tokens.len() {
+        if semantic.tokens.index_get(i).file != symbol.file { i += 1; continue }
+        let offset = semantic.tokens.index_get(i).offset
         if offset <= symbol.offset { i += 1; continue }
         if offset >= last { break }
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
+        let kind = semantic.tokens.index_get(i).kind
         if kind == TOK_LBRACE || kind == TOK_LPAREN || kind == TOK_LBRACKET {
             nesting += 1
             if nesting == 1 && kind == TOK_LBRACE { next_variant = true }
@@ -681,7 +711,7 @@ fn lsp_outline_variants(semantic: LspSemantic, symbol: LspSymbol, source: String
             next_variant = true
         } else if nesting == 1 && next_variant && kind == TOK_IDENT {
             next_variant = false
-            let name = token_text(st, i)
+            let name = semantic.tokens.index_get(i).text
             let owner = symbol.name + "." + name
             let children = svec_new()
             for field in semantic.symbols {
@@ -690,10 +720,10 @@ fn lsp_outline_variants(semantic: LspSemantic, symbol: LspSymbol, source: String
                 }
             }
             let mut end = offset + byte_len(name)
-            let following = ivec_get(token_buffer_of(st).tok_kinds, i + 1)
+            let following = if i + 1 < semantic.tokens.len() { semantic.tokens.index_get(i + 1).kind } else { TOK_EOF }
             if following == TOK_LBRACE {
-                let close = analysis_body_end(st, i + 1)
-                end = token_offset(st, close) + 1
+                let close = lsp_token_body_end(semantic, i + 1)
+                end = semantic.tokens.index_get(close).offset + 1
             } else {
                 for field in semantic.symbols {
                     if field.file == symbol.file && field.kind == "field" && field.owner == owner &&
@@ -762,7 +792,6 @@ fn lsp_completion_kind(symbol: LspSymbol) -> i64 {
 
 fn lsp_local_in_scope(semantic: LspSemantic, symbol: LspSymbol, source: String, cursor: i64) -> bool {
     if symbol.offset >= cursor { return false }
-    let st = semantic.state
     if symbol.kind == "param" {
         for candidate in semantic.symbols {
             if candidate.file == symbol.file && candidate.kind == "fn" && candidate.offset < symbol.offset &&
@@ -776,10 +805,10 @@ fn lsp_local_in_scope(semantic: LspSemantic, symbol: LspSymbol, source: String, 
     let stack = ivec_new()
     let mut active = 0
     let mut i = 0
-    while i < ivec_len(token_buffer_of(st).tok_kinds) {
-        if svec_get(token_buffer_of(st).tok_files, i) != symbol.file { i += 1; continue }
-        if token_offset(st, i) >= symbol.offset { break }
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
+    while i < semantic.tokens.len() {
+        if semantic.tokens.index_get(i).file != symbol.file { i += 1; continue }
+        if semantic.tokens.index_get(i).offset >= symbol.offset { break }
+        let kind = semantic.tokens.index_get(i).kind
         if kind == TOK_LBRACE {
             if active == ivec_len(stack) { let _slot = ivec_push(stack, i) }
             else { ivec_set(stack, active, i) }
@@ -790,8 +819,8 @@ fn lsp_local_in_scope(semantic: LspSemantic, symbol: LspSymbol, source: String, 
     if active == 0 { return false }
     let opening = ivec_get(stack, active - 1)
     // An unfinished block can still contain in-scope symbols.
-    let end = analysis_body_end(st, opening)
-    return end == opening || cursor <= token_offset(st, end)
+    let end = lsp_token_body_end(semantic, opening)
+    return end == opening || cursor <= semantic.tokens.index_get(end).offset
 }
 
 fn lsp_completion(semantic: LspSemantic, path: String, source: String, cursor: i64) -> String {
