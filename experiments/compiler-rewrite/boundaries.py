@@ -121,6 +121,7 @@ class V2Interfaces(unittest.TestCase):
                 code = re.sub(r"//[^\n]*", "", source)
                 self.assertNotRegex(code, r"\b(?:CliOptions|FrontendOwners|\w+Scope|st_\w+|llvm_forms)\b")
                 self.assertNotRegex(code, r"\b(?:forms|kir_lines|lil_project_compat_forms)\b")
+                self.assertNotRegex(code, r"(?m)^import (?:v2_frontend|state|parser|lexer)\b")
                 if name not in {"llvm", "direct"}:
                     self.assertNotRegex(code, r"\b(?:Lkp\w*|lkp_\w*|lil_project_compat_forms)\b")
                 if name not in {"lower", "ide"}:
