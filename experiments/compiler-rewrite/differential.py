@@ -63,10 +63,22 @@ fn scan_at(_src: String, word: i64, offset: i64) -> i64 {
 struct CliOptions {
     backend: String,
     output_ok: bool,
+    emit_obj: bool = false,
+    hotpatch_socket: String = "",
     kir_path: String,
     probe: String,
     hotpatch: bool,
     cache: String,
+}
+// This parity matrix covers non-object requests. The production
+// object planner is exercised separately by test_direct_backend.py.
+enum Stage1BackendOperation { Object }
+enum Stage1BackendRoute { DirectX86 }
+struct Stage1BackendPlan { route: Stage1BackendRoute, }
+fn stage1_backend_plan(opts: CliOptions, op: Stage1BackendOperation, inspect: bool,
+                       obj: String, libs: String, archive: bool, shared: bool, tls: bool, metadata: bool) -> Stage1BackendPlan {
+    assert_msg(false, "non-object input reached object planning")
+    return Stage1BackendPlan { route: Stage1BackendRoute.DirectX86 }
 }
 fn frontend_cache_outputs_eligible(opts: CliOptions) -> bool { return opts.output_ok }
 """
