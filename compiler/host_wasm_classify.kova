@@ -620,9 +620,9 @@ pub struct HwsSourceImport {
 
 pub struct HwsSourceImports { pub package: String, pub imports: Vec[HwsSourceImport] }
 
-fn hws_import_ident(st: CompilerState, at: i64) -> bool {
-    if ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_IDENT { return false }
-    let word = token_text(token_buffer_of(st), at)
+fn hws_import_ident(input_scope: InputScope, at: i64) -> bool {
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_IDENT { return false }
+    let word = token_text(token_buffer_of(input_scope), at)
     return keyword_kind(word) == TOK_IDENT && word != "test" && word != "fuzz" && word != "bench"
 }
 
@@ -632,59 +632,59 @@ fn hws_skip_semis(domain: FrontendTokenBuffer, start: i64) -> i64 {
     return at
 }
 
-fn hws_skip_annotations(st: CompilerState, start: i64) -> i64 {
+fn hws_skip_annotations(input_scope: InputScope, start: i64) -> i64 {
     let mut at = start
-    while ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_AT {
+    while ivec_get(token_buffer_of(input_scope).tok_kinds, at) == TOK_AT {
         at += 1
-        if !hws_import_ident(st, at) { return -1 }
+        if !hws_import_ident(input_scope, at) { return -1 }
         at += 1
-        if ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_LPAREN {
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, at) == TOK_LPAREN {
             let mut depth = 1
             at += 1
             while depth != 0 {
-                let kind = ivec_get(token_buffer_of(st).tok_kinds, at)
+                let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, at)
                 if kind == TOK_EOF { return -1 }
                 if kind == TOK_LPAREN { depth += 1 }
                 if kind == TOK_RPAREN { depth -= 1 }
                 at += 1
             }
         }
-        at = hws_skip_semis(token_buffer_of(st), at)
+        at = hws_skip_semis(token_buffer_of(input_scope), at)
     }
     return at
 }
 
 struct HwsImportPath { name: String, next: i64 }
 
-fn hws_import_path(st: CompilerState, start: i64, allow_selection: bool) -> Option[HwsImportPath] {
+fn hws_import_path(input_scope: InputScope, start: i64, allow_selection: bool) -> Option[HwsImportPath] {
     let mut at = start
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     while true {
-        if !hws_import_ident(st, at) { return None }
+        if !hws_import_ident(input_scope, at) { return None }
         if at != start { buf_push_str(out, ".") }
-        buf_push_str(out, token_text(token_buffer_of(st), at))
+        buf_push_str(out, token_text(token_buffer_of(input_scope), at))
         at += 1
-        if ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_DOT { break }
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_DOT { break }
         at += 1
-        if allow_selection && ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_LBRACE {
+        if allow_selection && ivec_get(token_buffer_of(input_scope).tok_kinds, at) == TOK_LBRACE {
             at += 1
-            while hws_import_ident(st, at) {
+            while hws_import_ident(input_scope, at) {
                 at += 1
-                if token_text(token_buffer_of(st), at) == "as" {
-                    if !hws_import_ident(st, at + 1) { return None }
+                if token_text(token_buffer_of(input_scope), at) == "as" {
+                    if !hws_import_ident(input_scope, at + 1) { return None }
                     at += 2
                 }
-                if ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_COMMA { break }
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_COMMA { break }
                 at += 1
             }
-            if ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_RBRACE { return None }
+            if ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_RBRACE { return None }
             at += 1
             break
         }
     }
-    if allow_selection && token_text(token_buffer_of(st), at) == "as" {
-        if !hws_import_ident(st, at + 1) { return None }
+    if allow_selection && token_text(token_buffer_of(input_scope), at) == "as" {
+        if !hws_import_ident(input_scope, at + 1) { return None }
         at += 2
     }
     return Some(HwsImportPath { name: buf_as_str(out) + "", next: at })
@@ -717,31 +717,31 @@ fn hws_lazy_start(src: String, offset: i64) -> i64 {
     return start - 4
 }
 
-fn hws_scan_import_tokens(st: CompilerState, src: String, imports: Vec[HwsSourceImport]) -> Option[String] {
-    let mut at = hws_skip_semis(token_buffer_of(st), 0)
-    let annotated = hws_skip_annotations(st, at)
+fn hws_scan_import_tokens(input_scope: InputScope, src: String, imports: Vec[HwsSourceImport]) -> Option[String] {
+    let mut at = hws_skip_semis(token_buffer_of(input_scope), 0)
+    let annotated = hws_skip_annotations(input_scope, at)
     if annotated < 0 { return None }
-    if token_text(token_buffer_of(st), annotated) == "package" { at = annotated }
+    if token_text(token_buffer_of(input_scope), annotated) == "package" { at = annotated }
     let mut package = ""
-    if token_text(token_buffer_of(st), at) == "package" {
-        let Some(path) = hws_import_path(st, at + 1, false) else { return None }
+    if token_text(token_buffer_of(input_scope), at) == "package" {
+        let Some(path) = hws_import_path(input_scope, at + 1, false) else { return None }
         package = path.name
-        at = hws_skip_semis(token_buffer_of(st), path.next)
+        at = hws_skip_semis(token_buffer_of(input_scope), path.next)
     }
     let mut lazy_at = 0
-    while token_text(token_buffer_of(st), at) == "import" {
-        let Some(path) = hws_import_path(st, at + 1, true) else { return None }
-        let import_offset = ivec_get(token_buffer_of(st).tok_offsets, at)
-        let is_lazy = lazy_at < ivec_len(token_buffer_of(st).lazy_import_positions) && ivec_get(token_buffer_of(st).lazy_import_positions, lazy_at) == at
+    while token_text(token_buffer_of(input_scope), at) == "import" {
+        let Some(path) = hws_import_path(input_scope, at + 1, true) else { return None }
+        let import_offset = ivec_get(token_buffer_of(input_scope).tok_offsets, at)
+        let is_lazy = lazy_at < ivec_len(token_buffer_of(input_scope).lazy_import_positions) && ivec_get(token_buffer_of(input_scope).lazy_import_positions, lazy_at) == at
         if is_lazy { lazy_at += 1 }
         imports.push(HwsSourceImport {
             target: path.name, start: if is_lazy { hws_lazy_start(src, import_offset) } else { import_offset },
-            end: ivec_get(token_buffer_of(st).tok_offsets, path.next - 1) + token_text(token_buffer_of(st), path.next - 1).len(),
-            import_offset: import_offset, line: token_line(token_buffer_of(st), at),
+            end: ivec_get(token_buffer_of(input_scope).tok_offsets, path.next - 1) + token_text(token_buffer_of(input_scope), path.next - 1).len(),
+            import_offset: import_offset, line: token_line(token_buffer_of(input_scope), at),
         })
-        at = hws_skip_semis(token_buffer_of(st), path.next)
+        at = hws_skip_semis(token_buffer_of(input_scope), path.next)
     }
-    if !hws_balanced(token_buffer_of(st), at) { return None }
+    if !hws_balanced(token_buffer_of(input_scope), at) { return None }
     return Some(package)
 }
 
@@ -759,11 +759,11 @@ pub fn hws_scan_source_imports(source: String, file: String) -> Result[HwsSource
     with (mem: arena) {
         let st = st_new(false)
         defer st_free(st)
-        state_set_json_diagnostics(st, 1)
-        lex_source(st, source, file)
+        state_set_json_diagnostics(st.request_scope, 1)
+        lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, source, file)
         let imports = Vec[HwsSourceImport].new()
-        let package = hws_scan_import_tokens(st, source, imports)
-        if error_count(st) != 0 || package.is_none() { return Err(invalid_source) }
+        let package = hws_scan_import_tokens(st.input_scope, source, imports)
+        if error_count(st.report_scope) != 0 || package.is_none() { return Err(invalid_source) }
         let out = buf_new()
         buf_push_str(out, (package ?? { "" }) + "\n")
         for site in imports {

@@ -21,35 +21,35 @@ fn queue_schema_application(domain: FrontendAnnotationTable, record: i64, schema
 // `Option[T]` annotation fields accept a bare `T` value as `Some(value)` and a
 // bare `None` as the empty option, so schema authors can write
 // `@orm(col: "user_id")` without spelling `Some(...)` at every site.
-fn schema_option_value(st: CompilerState, vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> ComptimeValue {
+fn schema_option_value(decl_scope: DeclScope, vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> ComptimeValue {
     if value.result == 2 {
         comptime_fail(vm, pos, "E0814", "`Option` cannot hold an `Err` value")
         return comptime_void()
     }
     if value.result != 0 { return comptime_coerce(vm, pos, ty, value) }
-    let payload_ty = type_component(st, ty, 0)
+    let payload_ty = type_component(decl_scope, ty, 0)
     let payload: ComptimeValue = comptime_coerce(vm, pos, payload_ty, value)
     if read_state_cell(vm.failed) != 0 { return comptime_void() }
     return ComptimeValue { ty: ty, bits: payload.bits, text: payload.text, result: 1,
         node: payload.node, payload: payload_ty }
 }
 
-fn schema_value(st: CompilerState, ty: i64, first: i64, end: i64) -> bool {
+fn schema_value(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, first: i64, end: i64) -> bool {
     if first < 0 || first >= end { return false }
-    if aggregate_kind(st, ty) == AGG_SLICE {
-        return !slice_is_mutable(st, ty) && schema_array_value(st, type_component(st, ty, 0), first, end)
+    if aggregate_kind(decl_scope, ty) == AGG_SLICE {
+        return !slice_is_mutable(decl_scope, ty) && schema_array_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), first, end)
     }
-    let saved = cur_pos(st)
-    let previous = diagnostic_scope_of(st).diagnostic_context
-    state_set_diagnostic_context(st, 3)
-    set_pos(st, first)
-    let vm: ComptimeVM = comptime_vm(st)
+    let saved = cur_pos(frame_scope)
+    let previous = diagnostic_scope_of(report_scope).diagnostic_context
+    state_set_diagnostic_context(report_scope, 3)
+    set_pos(frame_scope, first)
+    let vm: ComptimeVM = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     let value: ComptimeValue = comptime_evaluate_span(vm, end, 0)
-    let consumed = cur_pos(st) == end
-    set_pos(st, saved)
+    let consumed = cur_pos(frame_scope) == end
+    set_pos(frame_scope, saved)
     let mut compatible = value.result == 0 && ty == value.ty
-    if read_state_cell(vm.failed) == 0 && aggregate_kind(st, ty) == AGG_OPTION {
-        let option: ComptimeValue = schema_option_value(st, vm, first, ty, value)
+    if read_state_cell(vm.failed) == 0 && aggregate_kind(decl_scope, ty) == AGG_OPTION {
+        let option: ComptimeValue = schema_option_value(decl_scope, vm, first, ty, value)
         compatible = read_state_cell(vm.failed) == 0 && option.ty == ty
     }
     if read_state_cell(vm.failed) == 0 && value.result == 0 {
@@ -61,19 +61,19 @@ fn schema_value(st: CompilerState, ty: i64, first: i64, end: i64) -> bool {
                 compatible = coerced.ty == ty
             }
         }
-        if aggregate_kind(st, ty) == AGG_ENUM && value.ty < 0 && str_starts_with(value.text, ".") {
+        if aggregate_kind(decl_scope, ty) == AGG_ENUM && value.ty < 0 && str_starts_with(value.text, ".") {
             let variant = str_slice(value.text, 1, str_len(value.text))
-            let slot = lookup_member(st, ty, variant)
-            compatible = slot >= 0 && ivec_len(ivec_get(member_types(st, ty), slot)) == 0
+            let slot = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, variant)
+            compatible = slot >= 0 && ivec_len(ivec_get(member_types(decl_scope, ty), slot)) == 0
         }
     }
-    state_set_diagnostic_context(st, previous)
+    state_set_diagnostic_context(report_scope, previous)
     return consumed && compatible && read_state_cell(vm.failed) == 0
 }
 
-fn schema_array_value(st: CompilerState, element: i64, first: i64, end: i64) -> bool {
-    if ivec_get(token_buffer_of(st).tok_kinds, first) != TOK_LBRACKET ||
-        ivec_get(token_buffer_of(st).tok_kinds, end - 1) != TOK_RBRACKET {
+fn schema_array_value(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, element: i64, first: i64, end: i64) -> bool {
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, first) != TOK_LBRACKET ||
+        ivec_get(token_buffer_of(input_scope).tok_kinds, end - 1) != TOK_RBRACKET {
         return false
     }
     let mut pos = first + 1
@@ -81,61 +81,61 @@ fn schema_array_value(st: CompilerState, element: i64, first: i64, end: i64) -> 
         let mut stop = pos
         let mut depth = 0
         while stop < end - 1 {
-            let kind = ivec_get(token_buffer_of(st).tok_kinds, stop)
+            let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, stop)
             if depth == 0 && kind == TOK_COMMA { break }
             if kind == TOK_LBRACKET || kind == TOK_LPAREN || kind == TOK_LBRACE { depth += 1 }
             if kind == TOK_RBRACKET || kind == TOK_RPAREN || kind == TOK_RBRACE { depth -= 1 }
             stop += 1
         }
-        if !schema_value(st, element, pos, stop) { return false }
+        if !schema_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, element, pos, stop) { return false }
         pos = stop + 1
     }
     return true
 }
 
-fn schema_field_names_valid(st: CompilerState, ty: i64) {
-    let entry = aggregate_entry(st, ty)
+fn schema_field_names_valid(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) {
+    let entry = aggregate_entry(decl_scope, ty)
     let fields = ivec_get(entry, 12)
     let types = ivec_get(entry, 3)
     let mut i = 0
     while i < ivec_len(fields) {
         let info = ivec_get(fields, i)
         let field_ty = ivec_get(types, i)
-        let kind = aggregate_kind(st, field_ty)
+        let kind = aggregate_kind(decl_scope, field_ty)
         let pos = ivec_get(info, 0)
-        if type_is_unique(st, field_ty) || type_contains_view(st, field_ty) ||
+        if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty) || type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty) ||
             (kind >= AGG_TRAIT && kind <= AGG_CLOSURE) {
-            report_error_at(st, pos, "E0804", "annotation schema fields must contain pure values")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0804", "annotation schema fields must contain pure values")
         }
         if ivec_get(info, 1) >= 0 {
-            let errors = error_count(st)
-            if !schema_value(st, field_ty, ivec_get(info, 1), ivec_get(info, 2)) && error_count(st) == errors {
-                report_error_at(st, pos, "E0803", "invalid compile-time annotation field default")
+            let errors = error_count(report_scope)
+            if !schema_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field_ty, ivec_get(info, 1), ivec_get(info, 2)) && error_count(report_scope) == errors {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "invalid compile-time annotation field default")
             }
         }
         i += 1
     }
 }
 
-fn validate_schema_fields(st: CompilerState) {
+fn validate_schema_fields(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut ty = first_aggregate_type()
-    while ty < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
-        if is_struct_type(st, ty) {
-            let pos = ivec_get(aggregate_entry(st, ty), 0)
-            if pos >= 0 && annotation_named(st, pos - 1, "annotation") != 0 {
-                schema_field_names_valid(st, ty)
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope))) {
+        if is_struct_type(decl_scope, ty) {
+            let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+            if pos >= 0 && annotation_named(decl_scope, pos - 1, "annotation") != 0 {
+                schema_field_names_valid(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
             }
         }
         ty += 1
     }
 }
 
-fn validate_schema_construction(st: CompilerState, record: i64, ty: i64) {
-    let names = member_names(st, ty)
-    let types = member_types(st, ty)
-    let fields = ivec_get(aggregate_entry(st, ty), 12)
+fn validate_schema_construction(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, record: i64, ty: i64) {
+    let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let types = member_types(decl_scope, ty)
+    let fields = ivec_get(aggregate_entry(decl_scope, ty), 12)
     let initialized = ivec_new()
-    let args = annotation_arguments(token_buffer_of(st), record)
+    let args = annotation_arguments(token_buffer_of(input_scope), record)
     let pos = ivec_get(record, 0)
     let mut i = 0
     let mut next = 0
@@ -144,21 +144,21 @@ fn validate_schema_construction(st: CompilerState, record: i64, ty: i64) {
         let label = ivec_get(arg, 0)
         let mut field = -1
         if label >= 0 {
-            field = lookup_member(st, ty, token_text(token_buffer_of(st), label))
+            field = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, token_text(token_buffer_of(input_scope), label))
         } else {
             while contains_number(initialized, next) { next += 1 }
             field = next
             next += 1
         }
         if field < 0 || field >= svec_len(names) || contains_number(initialized, field) {
-            report_error_at(st, pos, "E0803", "unknown or duplicate field in annotation `@" + annotation_name(record) + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "unknown or duplicate field in annotation `@" + annotation_name(record) + "`")
             return
         }
         let field_ty = ivec_get(types, field)
-        let errors = error_count(st)
-        if !schema_value(st, field_ty, ivec_get(arg, 1), ivec_get(arg, 2)) {
-            if error_count(st) == errors {
-                report_error_at(st, pos, "E0803", "invalid value for annotation field `" + svec_get(names, field) + "`")
+        let errors = error_count(report_scope)
+        if !schema_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field_ty, ivec_get(arg, 1), ivec_get(arg, 2)) {
+            if error_count(report_scope) == errors {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "invalid value for annotation field `" + svec_get(names, field) + "`")
             }
             return
         }
@@ -169,19 +169,19 @@ fn validate_schema_construction(st: CompilerState, record: i64, ty: i64) {
     while i < svec_len(names) {
         let info = ivec_get(fields, i)
         if !contains_number(initialized, i) && (info == 0 || ivec_get(info, 1) < 0) {
-            report_error_at(st, pos, "E0803", "missing required annotation field `" + svec_get(names, i) + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "missing required annotation field `" + svec_get(names, i) + "`")
             return
         }
         i += 1
     }
 }
 
-fn validate_schema_applications(st: CompilerState) {
-    let mut i = annotation_table_of(st).checked_applications
-    while i < ivec_len(annotation_table_of(st).schema_applications) {
-        let pending = ivec_get(annotation_table_of(st).schema_applications, i)
-        validate_schema_construction(st, ivec_get(pending, 0), ivec_get(pending, 1))
+fn validate_schema_applications(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let mut i = annotation_table_of(decl_scope).checked_applications
+    while i < ivec_len(annotation_table_of(decl_scope).schema_applications) {
+        let pending = ivec_get(annotation_table_of(decl_scope).schema_applications, i)
+        validate_schema_construction(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(pending, 0), ivec_get(pending, 1))
         i += 1
     }
-    state_set_checked_applications(st, i)
+    state_set_checked_applications(decl_scope, i)
 }

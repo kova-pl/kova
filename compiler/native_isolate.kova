@@ -21,45 +21,45 @@ fn typed_trap_kir_symbol() -> String {
     return buf_as_str(name)
 }
 
-fn isolate_symbol_length(st: CompilerState, pos: i64) -> i64 {
-    let name = token_text(token_buffer_of(st), pos)
-    if str_eq(name, "std") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == TOK_DOT &&
-        str_eq(token_text(token_buffer_of(st), pos + 2), "err") && ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == TOK_DOT &&
-        str_eq(token_text(token_buffer_of(st), pos + 4), "isolate") { return 5 }
+fn isolate_symbol_length(input_scope: InputScope, pos: i64) -> i64 {
+    let name = token_text(token_buffer_of(input_scope), pos)
+    if str_eq(name, "std") && ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1) == TOK_DOT &&
+        str_eq(token_text(token_buffer_of(input_scope), pos + 2), "err") && ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 3) == TOK_DOT &&
+        str_eq(token_text(token_buffer_of(input_scope), pos + 4), "isolate") { return 5 }
     if str_eq(name, "isolate") { return 1 }
     let mut i = 0
-    while i < svec_len(import_table_of(st).isolate_alias_names) {
-        if str_eq(name, svec_get(import_table_of(st).isolate_alias_names, i)) &&
-            token_package(source_snapshot_of(st), pos) == ivec_get(import_table_of(st).isolate_alias_modules, i) { return 1 }
+    while i < svec_len(import_table_of(input_scope).isolate_alias_names) {
+        if str_eq(name, svec_get(import_table_of(input_scope).isolate_alias_names, i)) &&
+            token_package(source_snapshot_of(input_scope), pos) == ivec_get(import_table_of(input_scope).isolate_alias_modules, i) { return 1 }
         i += 1
     }
     return 0
 }
 
-fn isolate_call_prefix(st: CompilerState, pos: i64) -> i64 {
-    if str_eq(token_text(token_buffer_of(st), pos - 1), "fn") { return 0 }
-    let length = isolate_symbol_length(st, pos)
-    let suffix = ivec_get(token_buffer_of(st).tok_kinds, pos + length)
+fn isolate_call_prefix(input_scope: InputScope, pos: i64) -> i64 {
+    if str_eq(token_text(token_buffer_of(input_scope), pos - 1), "fn") { return 0 }
+    let length = isolate_symbol_length(input_scope, pos)
+    let suffix = ivec_get(token_buffer_of(input_scope).tok_kinds, pos + length)
     if suffix == TOK_LPAREN || suffix == TOK_LBRACKET { return length }
     return 0
 }
 
-fn resolve_isolate_symbol(st: CompilerState, pos: i64, name: String) -> i64 {
-    let length = isolate_symbol_length(st, pos)
+fn resolve_isolate_symbol(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64, name: String) -> i64 {
+    let length = isolate_symbol_length(input_scope, pos)
     if length != 1 { return length }
-    if lookup_var(st, name) >= 0 || lookup_fn(decl_table_of(st), name) >= 0 { return 0 }
-    let template = lookup_function_template(specialization_queue_of(st), name)
-    if template != 0 && !str_eq(package_name(st, ivec_get(template, 0)), "std.err") { return 0 }
+    if lookup_var(decl_scope, frame_scope, name) >= 0 || lookup_fn(decl_table_of(decl_scope), name) >= 0 { return 0 }
+    let template = lookup_function_template(specialization_queue_of(decl_scope), name)
+    if template != 0 && !str_eq(package_name(input_scope, ivec_get(template, 0)), "std.err") { return 0 }
     return length
 }
 
-fn install_trap_types(st: CompilerState, starts: i64) {
-    if lookup_aggregate(st, "TrapInfo") >= 0 { return }
+fn install_trap_types(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64) {
+    if lookup_aggregate(decl_scope, "TrapInfo") >= 0 { return }
     let mut pos = 0
-    let end = ivec_len(token_buffer_of(st).tok_kinds)
+    let end = ivec_len(token_buffer_of(input_scope).tok_kinds)
     while pos < end {
-        if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT &&
-            (isolate_call_prefix(st, pos) > 0 || str_eq(token_text(token_buffer_of(st), pos), "TrapInfo")) {
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_IDENT &&
+            (isolate_call_prefix(input_scope, pos) > 0 || str_eq(token_text(token_buffer_of(input_scope), pos), "TrapInfo")) {
             // The compiler and standard library share this public layout. The
             // fallback supplies it when compiling against the legacy std.err.
             let source = buf_new()
@@ -69,8 +69,8 @@ fn install_trap_types(st: CompilerState, starts: i64) {
             buf_push_str(source, "pub pc_count: u32, pub holding_shared_lock: bool }\n")
             buf_push_str(source, "pub enum TrapDecision { IsolateTask, AbortProcess, PoisonAndAbort }\n")
             buf_push_str(source, "pub trait ErrorManager {\n@no_suspend\npub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision\n}\n")
-            let start = recipe_module(st, buf_as_str(source), "<built-in trap types>", "std.err", 1)
-            collect_aggregate_names(st, start)
+            let start = recipe_module(input_scope, decl_scope, frame_scope, report_scope, request_scope, buf_as_str(source), "<built-in trap types>", "std.err", 1)
+            collect_aggregate_names(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, start)
             let _start = ivec_push(starts, start)
             return
         }
@@ -78,15 +78,15 @@ fn install_trap_types(st: CompilerState, starts: i64) {
     }
 }
 
-fn check_error_manager_decide(st: CompilerState, trait_ty: i64, pos: i64, flags: i64) {
-    if trait_ty < 0 || !str_eq(token_text(token_buffer_of(st), pos), "decide") { return }
-    let name = aggregate_base_name(st, trait_ty)
+fn check_error_manager_decide(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64, pos: i64, flags: i64) {
+    if trait_ty < 0 || !str_eq(token_text(token_buffer_of(input_scope), pos), "decide") { return }
+    let name = aggregate_base_name(input_scope, decl_scope, trait_ty)
     if str_eq(name, "ErrorManager") && !has_decl_flag(flags, 128) {
-        report_error_at(st, pos, "E0912", "ErrorManager.decide requires an explicit `@no_suspend` contract")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0912", "ErrorManager.decide requires an explicit `@no_suspend` contract")
     }
 }
 
-fn isolate_trap_kind(st: CompilerState, ty: i64, code: String) -> String {
+fn isolate_trap_kind(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, code: String) -> String {
     let variants = svec_new()
     let _quota = svec_push(variants, "QuotaExceeded")
     let _bounds = svec_push(variants, "BoundsOutOfRange")
@@ -96,22 +96,22 @@ fn isolate_trap_kind(st: CompilerState, ty: i64, code: String) -> String {
     let _iterator = svec_push(variants, "ReentrantIter")
     let _island = svec_push(variants, "IslandViolation")
     let _panic = svec_push(variants, "ExplicitPanic")
-    let name = aggregate_name(st, ty)
+    let name = aggregate_name(decl_scope, ty)
     let fallback = buf_new()
     buf_push_str(fallback, "(enum ")
     buf_push_str(fallback, name)
     buf_push_str(fallback, " RuntimeTrap ")
-    buf_push_decimal_i64(fallback, lookup_member(st, ty, "RuntimeTrap"))
+    buf_push_decimal_i64(fallback, lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, "RuntimeTrap"))
     buf_push_str(fallback, ")")
     let mut value = buf_as_str(fallback)
     let mut i = svec_len(variants)
     while i > 0 {
         i -= 1
         let variant = svec_get(variants, i)
-        let tag = lookup_member(st, ty, variant)
+        let tag = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, variant)
         let branch = buf_new()
         buf_push_str(branch, "(ifexpr ")
-        buf_push_str(branch, ty_to_kir(st, ty))
+        buf_push_str(branch, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
         buf_push_str(branch, " (bin == ")
         buf_push_str(branch, code)
         buf_push_str(branch, " (scalar i32 ")
@@ -130,13 +130,13 @@ fn isolate_trap_kind(st: CompilerState, ty: i64, code: String) -> String {
     return value
 }
 
-fn isolate_trap_info(st: CompilerState, ty: i64, trap: String, copy_message: bool) -> String {
+fn isolate_trap_info(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, trap: String, copy_message: bool) -> String {
     let info_buf = buf_new()
     buf_push_str(info_buf, "(var ")
     buf_push_str(info_buf, trap)
     buf_push_str(info_buf, ")")
     let info = buf_as_str(info_buf)
-    let kind = type_component(st, ty, lookup_member(st, ty, "kind"))
+    let kind = type_component(decl_scope, ty, lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, "kind"))
     let message = buf_new()
     if copy_message { buf_push_str(message, "(bin ++ (str \"\") ") }
     buf_push_str(message, "(field ")
@@ -149,9 +149,9 @@ fn isolate_trap_info(st: CompilerState, ty: i64, trap: String, copy_message: boo
     buf_push_str(kind_code, " kind 0)")
     let out = buf_new()
     buf_push_str(out, "(struct ")
-    buf_push_str(out, aggregate_name(st, ty))
+    buf_push_str(out, aggregate_name(decl_scope, ty))
     buf_push_str(out, " kind=")
-    buf_push_str(out, isolate_trap_kind(st, kind, buf_as_str(kind_code)))
+    buf_push_str(out, isolate_trap_kind(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, kind, buf_as_str(kind_code)))
     buf_push_str(out, " message=")
     buf_push_str(out, buf_as_str(message))
     buf_push_str(out, " pcs=(field ")
@@ -164,27 +164,27 @@ fn isolate_trap_info(st: CompilerState, ty: i64, trap: String, copy_message: boo
     return buf_as_str(out)
 }
 
-fn emit_isolate_runtime(st: CompilerState) {
-    let trap_ty = region_facts_of(st).isolate_trap_ty
+fn emit_isolate_runtime(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let trap_ty = region_facts_of(frame_scope).isolate_trap_ty
     if trap_ty < 0 { return }
-    let pcs = type_component(st, trap_ty, lookup_member(st, trap_ty, "pcs"))
+    let pcs = type_component(decl_scope, trap_ty, lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trap_ty, "pcs"))
     let layout = buf_new()
     buf_push_str(layout, "STRUCT_C $isolate.native_trap [ kind:i32 message:str pcs:")
-    buf_push_str(layout, ty_to_kir(st, pcs))
+    buf_push_str(layout, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pcs))
     buf_push_str(layout, " pc_count:u32 holding_shared_lock:bool ]")
-    emit_line(st, buf_as_str(layout))
-    if lookup_fn(decl_table_of(st), "keel_rt_isolate_call") < 0 {
-        emit_line(st, "EXT keel_rt_isolate_call bool (fnptr:((i64)):(i64)) i64 i64 i64 i64 i64")
+    emit_line(emit_scope, report_scope, buf_as_str(layout))
+    if lookup_fn(decl_table_of(decl_scope), "keel_rt_isolate_call") < 0 {
+        emit_line(emit_scope, report_scope, "EXT keel_rt_isolate_call bool (fnptr:((i64)):(i64)) i64 i64 i64 i64 i64")
     }
 }
 
-fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_ty: i64, output_ty: i64, output_slot: String) {
-    let captured = aggregate_kind(st, body_ty) == AGG_CLOSURE
+fn emit_isolate_entry(decl_scope: DeclScope, emit_scope: EmitScope, entry: String, env_type: String, body_ty: i64, output_ty: i64, output_slot: String) {
+    let captured = aggregate_kind(decl_scope, body_ty) == AGG_CLOSURE
     let invoke = buf_new()
     if captured {
-        let captures = member_types(st, body_ty)
+        let captures = member_types(decl_scope, body_ty)
         buf_push_str(invoke, "(call ")
-        buf_push_str(invoke, closure_function_name(type_component(st, body_ty, 1)))
+        buf_push_str(invoke, closure_function_name(type_component(decl_scope, body_ty, 1)))
         let mut i = 2
         while i < ivec_len(captures) {
             let index = i64_text(i - 2)
@@ -220,97 +220,97 @@ fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_t
         buf_push_str(code, "))")
     }
     buf_push_str(code, "\nRET (int 0)\nENDFN")
-    let _entry = svec_push(closure_table_of(st).closure_functions, buf_as_str(code))
+    let _entry = svec_push(closure_table_of(emit_scope).closure_functions, buf_as_str(code))
 }
 
-fn parse_isolate(st: CompilerState, pos: i64) -> String {
-    let errors = error_count(st)
+fn parse_isolate(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) -> String {
+    let errors = error_count(report_scope)
     let mut explicit = -1
-    if peek_kind(st) == TOK_LBRACKET {
-        let arguments = parse_type_arguments(st)
+    if peek_kind(input_scope, frame_scope) == TOK_LBRACKET {
+        let arguments = parse_type_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
         if ivec_len(arguments) != 1 {
-            report_error_at(st, pos, "E0202", "isolate requires one result type argument")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "isolate requires one result type argument")
         } else {
             explicit = ivec_get(arguments, 0)
         }
     }
-    if peek_kind(st) != TOK_LPAREN {
-        report_error_at(st, pos, "E0911", "isolate must be called directly")
-        set_last_ty(st, -1)
+    if peek_kind(input_scope, frame_scope) != TOK_LPAREN {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0911", "isolate must be called directly")
+        set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    let _open = expect_kind(st, TOK_LPAREN, "`(` before the isolated callback")
-    let closure = peek_kind(st) == TOK_OROR || peek_kind(st) == TOK_PIPE
-    let named = peek_kind(st) == TOK_IDENT && lookup_var(st, peek_text(st)) < 0 &&
-        lookup_fn(decl_table_of(st), peek_text(st)) >= 0 && (peek_kind_at(st, 1) == TOK_RPAREN || peek_kind_at(st, 1) == TOK_COMMA)
+    let _open = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_LPAREN, "`(` before the isolated callback")
+    let closure = peek_kind(input_scope, frame_scope) == TOK_OROR || peek_kind(input_scope, frame_scope) == TOK_PIPE
+    let named = peek_kind(input_scope, frame_scope) == TOK_IDENT && lookup_var(decl_scope, frame_scope, peek_text(input_scope, frame_scope)) < 0 &&
+        lookup_fn(decl_table_of(decl_scope), peek_text(input_scope, frame_scope)) >= 0 && (peek_kind_at(input_scope, frame_scope, 1) == TOK_RPAREN || peek_kind_at(input_scope, frame_scope, 1) == TOK_COMMA)
     if !closure && !named {
-        report_error_at(st, pos, "E0911", "isolate requires an inline closure or a named function")
-        let _args = collect_arguments(st, "isolate", 0, 0, operand_list(), false)
-        set_last_ty(st, -1)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0911", "isolate requires an inline closure or a named function")
+        let _args = collect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, "isolate", 0, 0, operand_list(), false)
+        set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    check_no_alloc(st, pos, "retain the message from a recovered trap")
-    let expected = body_frame_of(st).expected_expr_ty
-    let trap_ty = lookup_aggregate(st, "TrapInfo")
+    check_no_alloc(input_scope, frame_scope, report_scope, request_scope, pos, "retain the message from a recovered trap")
+    let expected = body_frame_of(frame_scope).expected_expr_ty
+    let trap_ty = lookup_aggregate(decl_scope, "TrapInfo")
     let signature = if explicit >= 0 {
-        function_type(st, pos, ivec_new(), explicit, 0)
-    } else if aggregate_kind(st, expected) == AGG_RESULT && type_component(st, expected, 1) == trap_ty {
-        function_type(st, pos, ivec_new(), type_component(st, expected, 0), 0)
+        function_type(decl_scope, eval_scope, pos, ivec_new(), explicit, 0)
+    } else if aggregate_kind(decl_scope, expected) == AGG_RESULT && type_component(decl_scope, expected, 1) == trap_ty {
+        function_type(decl_scope, eval_scope, pos, ivec_new(), type_component(decl_scope, expected, 0), 0)
     } else {
         -1
     }
-    state_set_expected_expr_ty(st, signature)
-    let body = if closure { parse_closure_with_policy(st, false, true, false) } else { parse_expected(st, signature) }
-    let body_ty = get_last_ty(body_frame_of(st))
-    state_set_expected_expr_ty(st, expected)
-    let _comma = consume_kind(st, TOK_COMMA)
-    let _close = expect_kind(st, TOK_RPAREN, "`)` after the isolated callback")
-    let body_signature = if aggregate_kind(st, body_ty) == AGG_CLOSURE { type_component(st, body_ty, 0) } else { body_ty }
-    let output_ty = type_component(st, body_signature, 0)
-    if aggregate_kind(st, body_signature) != AGG_FN || ivec_len(member_types(st, body_signature)) != 2 ||
-        c_function_pointer(st, body_signature) {
-        report_error_at(st, pos, "E0911", "isolate requires a zero-argument callback")
+    state_set_expected_expr_ty(frame_scope, signature)
+    let body = if closure { parse_closure_with_policy(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, true, false) } else { parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature) }
+    let body_ty = get_last_ty(body_frame_of(frame_scope))
+    state_set_expected_expr_ty(frame_scope, expected)
+    let _comma = consume_kind(input_scope, frame_scope, TOK_COMMA)
+    let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after the isolated callback")
+    let body_signature = if aggregate_kind(decl_scope, body_ty) == AGG_CLOSURE { type_component(decl_scope, body_ty, 0) } else { body_ty }
+    let output_ty = type_component(decl_scope, body_signature, 0)
+    if aggregate_kind(decl_scope, body_signature) != AGG_FN || ivec_len(member_types(decl_scope, body_signature)) != 2 ||
+        c_function_pointer(decl_scope, body_signature) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0911", "isolate requires a zero-argument callback")
     }
     if explicit >= 0 && output_ty >= 0 {
-        let _matches = require_type(st, pos, explicit, output_ty, "isolate result")
+        let _matches = require_type(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, explicit, output_ty, "isolate result")
     }
-    if output_ty >= 0 && !hir_modal_type_can_cross(frontend_hir_type_facts(st, output_ty)) {
-        report_error_at(st, pos, "E0911", "isolate result must satisfy ModeCrossing")
+    if output_ty >= 0 && !hir_modal_type_can_cross(frontend_hir_type_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output_ty)) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0911", "isolate result must satisfy ModeCrossing")
     }
-    if error_count(st) != errors || output_ty < 0 || trap_ty < 0 {
-        set_last_ty(st, -1)
+    if error_count(report_scope) != errors || output_ty < 0 || trap_ty < 0 {
+        set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    check_indirect_call_effects(st, pos, "isolated callback", body, function_effects(st, body_signature))
-    state_set_isolate_trap_ty(st, trap_ty)
-    let result_ty = result_type(st, pos, output_ty, trap_ty)
-    let result_kir = ty_to_kir(st, result_ty)
-    let output_slot = if output_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, output_ty)) }
-    let slot = new_temporary(st)
-    let raw_trap = new_temporary(st)
-    let native_trap = new_temporary(st)
-    let environment_slot = new_temporary(st)
+    check_indirect_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, "isolated callback", body, function_effects(decl_scope, body_signature))
+    state_set_isolate_trap_ty(frame_scope, trap_ty)
+    let result_ty = result_type(decl_scope, eval_scope, pos, output_ty, trap_ty)
+    let result_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_ty)
+    let output_slot = if output_ty == TY_VOID { "" } else { ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, option_type(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, output_ty)) }
+    let slot = new_temporary(frame_scope)
+    let raw_trap = new_temporary(frame_scope)
+    let native_trap = new_temporary(frame_scope)
+    let environment_slot = new_temporary(frame_scope)
     let entry_buf = buf_new()
     buf_push_str(entry_buf, "$isolate.entry.")
-    buf_push_str(entry_buf, new_temporary(st))
+    buf_push_str(entry_buf, new_temporary(frame_scope))
     let entry = buf_as_str(entry_buf)
     let env_buf = buf_new()
     buf_push_str(env_buf, "$isolate.env.")
-    buf_push_str(env_buf, new_temporary(st))
+    buf_push_str(env_buf, new_temporary(frame_scope))
     let env = buf_as_str(env_buf)
     let env_type_buf = buf_new()
     buf_push_str(env_type_buf, "struct:")
     buf_push_str(env_type_buf, env)
     let env_type = buf_as_str(env_type_buf)
-    let body_kir = ty_to_kir(st, body_ty)
+    let body_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, body_ty)
     let declaration = buf_new()
     buf_push_str(declaration, "STRUCT ")
     buf_push_str(declaration, env)
     buf_push_str(declaration, " body:")
     buf_push_str(declaration, body_kir)
     buf_push_str(declaration, " out:i64")
-    let _struct = svec_push(closure_table_of(st).closure_structs, buf_as_str(declaration))
-    emit_isolate_entry(st, entry, env_type, body_ty, output_ty, output_slot)
+    let _struct = svec_push(closure_table_of(emit_scope).closure_structs, buf_as_str(declaration))
+    emit_isolate_entry(decl_scope, emit_scope, entry, env_type, body_ty, output_ty, output_slot)
     let output_storage = if output_ty == TY_VOID { "(int 0)" } else {
         let name = buf_new()
         buf_push_str(name, "isolate_result:")
@@ -319,7 +319,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
         buf_push_str(empty, "(wrap none ")
         buf_push_str(empty, output_slot)
         buf_push_str(empty, ")")
-        stack_slot(st, pos, buf_as_str(name), buf_as_str(empty))
+        stack_slot(input_scope, decl_scope, frame_scope, pos, buf_as_str(name), buf_as_str(empty))
     }
     let success = buf_new()
     buf_push_str(success, "(wrap ok ")
@@ -332,7 +332,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
         buf_push_str(success, " (var ")
         buf_push_str(success, slot)
         buf_push_str(success, ") (int 0)) ")
-        buf_push_str(success, pattern_unreachable_value(pattern_frame_of(st), output_ty))
+        buf_push_str(success, pattern_unreachable_value(pattern_frame_of(frame_scope), output_ty))
         buf_push_str(success, "))")
     }
     let address = buf_new()
@@ -340,11 +340,11 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     buf_push_str(address, entry)
     buf_push_str(address, ")")
     let mut entry_ptr = buf_as_str(address)
-    let runtime = lookup_fn(decl_table_of(st), "keel_rt_isolate_call")
-    if runtime >= 0 && ivec_get(fn_param_types(st, runtime), 0) == 0 {
+    let runtime = lookup_fn(decl_table_of(decl_scope), "keel_rt_isolate_call")
+    if runtime >= 0 && ivec_get(fn_param_types(decl_scope, runtime), 0) == 0 {
         let load = buf_new()
         buf_push_str(load, "(PTR_LOAD i64 ")
-        buf_push_str(load, stack_slot(st, pos, "isolate_callback", entry_ptr))
+        buf_push_str(load, stack_slot(input_scope, decl_scope, frame_scope, pos, "isolate_callback", entry_ptr))
         buf_push_str(load, " (int 0))")
         entry_ptr = buf_as_str(load)
     }
@@ -364,7 +364,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     buf_push_str(failed, ") (int 0))) (tail (wrap err ")
     buf_push_str(failed, result_kir)
     buf_push_str(failed, " ")
-    buf_push_str(failed, isolate_trap_info(st, trap_ty, native_trap, true))
+    buf_push_str(failed, isolate_trap_info(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trap_ty, native_trap, true))
     buf_push_str(failed, ")))")
     let closure_value = buf_new()
     buf_push_str(closure_value, "(struct ")
@@ -382,16 +382,16 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     buf_push_str(init, ") (let ")
     buf_push_str(init, raw_trap)
     buf_push_str(init, " i64 ")
-    buf_push_str(init, stack_words(st, pos, "isolate_trap", 11))
+    buf_push_str(init, stack_words(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, "isolate_trap", 11))
     buf_push_str(init, ") (let ")
     buf_push_str(init, environment_slot)
     buf_push_str(init, " i64 ")
     let env_name = buf_new()
     buf_push_str(env_name, "isolate_env:")
     buf_push_str(env_name, env)
-    buf_push_str(init, stack_slot(st, pos, buf_as_str(env_name), buf_as_str(closure_value)))
+    buf_push_str(init, stack_slot(input_scope, decl_scope, frame_scope, pos, buf_as_str(env_name), buf_as_str(closure_value)))
     buf_push_str(init, ")")
-    set_last_ty(st, result_ty)
+    set_last_ty(frame_scope, result_ty)
     let out = buf_new()
     buf_push_str(out, "(with_expr ")
     buf_push_str(out, result_kir)

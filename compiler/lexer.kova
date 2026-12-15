@@ -67,7 +67,7 @@ fn lex_position_after(src: String, len: i64, start: i64, end: i64, line: i64, co
     return LexPosition { line: pos.line, col: pos.column }
 }
 
-fn lex_block_comment(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_block_comment(report_scope: ReportScope, request_scope: RequestScope, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     let mut depth = 1
     let mut i = start + 2
     while i < len {
@@ -84,7 +84,7 @@ fn lex_block_comment(st: CompilerState, src: String, len: i64, start: i64, file:
             i += 1
         }
     }
-    report_error(st, "E0001", file, line, col, "unterminated block comment")
+    report_error(report_scope, request_scope, "E0001", file, line, col, "unterminated block comment")
     return i
 }
 
@@ -174,7 +174,7 @@ fn span_has_byte(src: String, len: i64, start: i64, end: i64, byte: i64) -> bool
     return false
 }
 
-fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_number(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     if !(scan_at(src, len, start) == BYTE_0 && integer_base(scan_at(src, len, start + 1)) != 10) {
         let mut end = start
         while lexer_is_digit(scan_at(src, len, end)) || scan_at(src, len, end) == BYTE_UNDERSCORE {
@@ -183,7 +183,7 @@ fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String
         let suffix = scan_at(src, len, end)
         if suffix != BYTE_DOT && suffix != BYTE_LOWER_E && suffix != BYTE_UPPER_E &&
             !span_has_byte(src, len, start, end, BYTE_UNDERSCORE) {
-            push_tok(token_buffer_of(st), TOK_INT, str_slice(src, start, end), file, line, col, start)
+            push_tok(token_buffer_of(input_scope), TOK_INT, str_slice(src, start, end), file, line, col, start)
             return end
         }
     }
@@ -198,7 +198,7 @@ fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String
             }
             i += 1
         }
-        push_tok(token_buffer_of(st), TOK_INT, buf_as_str(number), file, line, col, start)
+        push_tok(token_buffer_of(input_scope), TOK_INT, buf_as_str(number), file, line, col, start)
         return i
     }
     let mut i = scan_digits(src, len, start, number)
@@ -218,11 +218,11 @@ fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String
             i += 1
         }
         if !lexer_is_digit(scan_at(src, len, i)) {
-            report_error(st, "E0001", file, line, col, "expected exponent digits")
+            report_error(report_scope, request_scope, "E0001", file, line, col, "expected exponent digits")
         }
         i = scan_digits(src, len, i, number)
     }
-    push_tok(token_buffer_of(st), kind, buf_as_str(number), file, line, col, start)
+    push_tok(token_buffer_of(input_scope), kind, buf_as_str(number), file, line, col, start)
     return i
 }
 
@@ -263,7 +263,7 @@ fn utf8_char_value(src: String, len: i64, start: i64, width: i64) -> i64 {
     return value
 }
 
-fn lex_char(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_char(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     let first = scan_at(src, len, start + 1)
     let mut end = start + 1
     let mut value = -1
@@ -278,10 +278,10 @@ fn lex_char(st: CompilerState, src: String, len: i64, start: i64, file: String, 
         }
     }
     if value >= 0 && scan_at(src, len, end) == BYTE_QUOTE {
-        push_tok(token_buffer_of(st), TOK_CHAR, i64_text(value), file, line, col, start)
+        push_tok(token_buffer_of(input_scope), TOK_CHAR, i64_text(value), file, line, col, start)
         return end + 1
     }
-    report_error(st, "E0003", file, line, col, "expected a single character or a valid escape in character literal")
+    report_error(report_scope, request_scope, "E0003", file, line, col, "expected a single character or a valid escape in character literal")
     end = start + 1
     while scan_at(src, len, end) >= 0 && !is_newline(scan_at(src, len, end)) {
         if scan_at(src, len, end) == BYTE_QUOTE { return end + 1 }
@@ -310,10 +310,10 @@ fn template_format_spec(spec: String) -> bool {
     return true
 }
 
-fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_template_hole(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     let delimiters = ivec_new()
     let mut depth = 0
-    let first = ivec_len(token_buffer_of(st).tok_kinds)
+    let first = ivec_len(token_buffer_of(input_scope).tok_kinds)
     let mut i = start
     let mut location = LexPosition { line: line, col: col }
     while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
@@ -321,8 +321,8 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
         if depth == 0 && (byte == BYTE_RBRACE ||
             (byte == BYTE_COLON && scan_at(src, len, i + 1) != BYTE_COLON)) {
             let boundary = i
-            if first == ivec_len(token_buffer_of(st).tok_kinds) {
-                report_error(st, "E0831", file, location.line, location.col, "empty interpolation hole")
+            if first == ivec_len(token_buffer_of(input_scope).tok_kinds) {
+                report_error(report_scope, request_scope, "E0831", file, location.line, location.col, "empty interpolation hole")
             }
             let mut spec = ""
             if byte == TOK_COLON {
@@ -334,11 +334,11 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
                 }
                 spec = str_slice(src, spec_start, i)
                 if scan_at(src, len, i) == BYTE_RBRACE && !template_format_spec(spec) {
-                    report_error(st, "E0832", file, location.line, location.col + 1, "invalid template format specifier")
+                    report_error(report_scope, request_scope, "E0832", file, location.line, location.col + 1, "invalid template format specifier")
                 }
             }
             if scan_at(src, len, i) == BYTE_RBRACE {
-                push_tok(token_buffer_of(st), TOK_TEMPLATE_HOLE_END, spec, file, location.line, location.col + i - boundary, i)
+                push_tok(token_buffer_of(input_scope), TOK_TEMPLATE_HOLE_END, spec, file, location.line, location.col + i - boundary, i)
                 return i + 1
             }
             break
@@ -354,37 +354,37 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
             depth += 1
         } else if byte == TOK_RPAREN || byte == TOK_RBRACKET || byte == BYTE_RBRACE {
             if depth == 0 || ivec_get(delimiters, depth - 1) != byte {
-                report_error(st, "E0831", file, location.line, location.col, "unbalanced delimiter in interpolation hole")
+                report_error(report_scope, request_scope, "E0831", file, location.line, location.col, "unbalanced delimiter in interpolation hole")
                 return i + 1
             }
             depth -= 1
         } else if byte == BYTE_DQUOTE && quoted_end(src, len, i) < 0 {
             break
         }
-        let end = lex_token(st, src, len, i, file, location.line, location.col)
+        let end = lex_token(input_scope, report_scope, request_scope, src, len, i, file, location.line, location.col)
         location = lex_position_after(src, len, i, end, location.line, location.col)
         i = end
     }
-    report_error(st, "E0830", file, line, col - 1, "unclosed interpolation hole")
+    report_error(report_scope, request_scope, "E0830", file, line, col - 1, "unclosed interpolation hole")
     return i
 }
 
-fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
+fn lex_template(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, src: String, len: i64, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
     // Existing template diagnostics are anchored at the opening quote.
-    push_tok(token_buffer_of(st), TOK_TEMPLATE_START, tag, file, line, col, quote - str_len(tag))
+    push_tok(token_buffer_of(input_scope), TOK_TEMPLATE_START, tag, file, line, col, quote - str_len(tag))
     let mut i = quote + 1
     let mut part = buf_new()
     let mut part_start = i
     let mut location = LexPosition { line: line, col: col + 1 }
     let mut part_location = location
-    let errors = error_count(st)
+    let errors = error_count(report_scope)
     while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
         let byte = scan_at(src, len, i)
         let next = scan_at(src, len, i + 1)
         let previous = i
         if byte == BYTE_DQUOTE {
-            push_tok(token_buffer_of(st), TOK_TEMPLATE_TEXT, buf_as_str(part), file, part_location.line, part_location.col, part_start)
-            push_tok(token_buffer_of(st), TOK_TEMPLATE_END, "", file, location.line, location.col, i)
+            push_tok(token_buffer_of(input_scope), TOK_TEMPLATE_TEXT, buf_as_str(part), file, part_location.line, part_location.col, part_start)
+            push_tok(token_buffer_of(input_scope), TOK_TEMPLATE_END, "", file, location.line, location.col, i)
             return i + 1
         } else if byte == BYTE_BACKSLASH && next >= 0 && !is_newline(next) {
             buf_push_byte(part, byte)
@@ -394,10 +394,10 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
             buf_push_byte(part, byte)
             i += 2
         } else if byte == BYTE_LBRACE {
-            push_tok(token_buffer_of(st), TOK_TEMPLATE_TEXT, buf_as_str(part), file, part_location.line, part_location.col, part_start)
-            push_tok(token_buffer_of(st), TOK_TEMPLATE_HOLE, "", file, location.line, location.col, i)
-            i = lex_template_hole(st, src, len, i + 1, file, location.line, location.col + 1)
-            if error_count(st) != errors {
+            push_tok(token_buffer_of(input_scope), TOK_TEMPLATE_TEXT, buf_as_str(part), file, part_location.line, part_location.col, part_start)
+            push_tok(token_buffer_of(input_scope), TOK_TEMPLATE_HOLE, "", file, location.line, location.col, i)
+            i = lex_template_hole(input_scope, report_scope, request_scope, src, len, i + 1, file, location.line, location.col + 1)
+            if error_count(report_scope) != errors {
                 while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
                     i += 1
                 }
@@ -407,7 +407,7 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
             part_start = i
             part_location = lex_position_after(src, len, previous, i, location.line, location.col)
         } else if byte == BYTE_RBRACE {
-            report_error(st, "E0830", file, location.line, location.col, "stray `}` in template")
+            report_error(report_scope, request_scope, "E0830", file, location.line, location.col, "stray `}` in template")
             i += 1
         } else {
             buf_push_byte(part, byte)
@@ -415,7 +415,7 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
         }
         location = lex_position_after(src, len, previous, i, location.line, location.col)
     }
-    report_error(st, "E0830", file, line, col, "unterminated template string")
+    report_error(report_scope, request_scope, "E0830", file, line, col, "unterminated template string")
     return i
 }
 
@@ -433,9 +433,9 @@ fn quoted_end(src: String, len: i64, start: i64) -> i64 {
 
 // These qualifiers are contextual so existing identifiers named frozen
 // continue to lex as identifiers.
-fn consume_ref_qualifier(st: CompilerState) -> i64 {
-    if consume_kw(st, "mut") { return HIR_REF_MUT }
-    if consume_kw(st, "frozen") { return HIR_REF_FROZEN }
+fn consume_ref_qualifier(input_scope: InputScope, frame_scope: FrameScope) -> i64 {
+    if consume_kw(input_scope, frame_scope, "mut") { return HIR_REF_MUT }
+    if consume_kw(input_scope, frame_scope, "frozen") { return HIR_REF_FROZEN }
     return HIR_REF_ANY
 }
 
@@ -455,7 +455,7 @@ fn lazy_import_keyword(src: String, end: i64) -> i64 {
     return -1
 }
 
-fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_token(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     let c = scan_at(src, len, start)
     let next = scan_at(src, len, start + 1)
     let mut i = start + 1
@@ -470,7 +470,7 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         return i
     }
     if c == BYTE_SLASH && next == BYTE_STAR {
-        return lex_block_comment(st, src, len, start, file, line, col)
+        return lex_block_comment(report_scope, request_scope, src, len, start, file, line, col)
     }
     if is_alpha(c) {
         while is_alnum(scan_at(src, len, i)) {
@@ -480,19 +480,19 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         if str_eq(word, "lazy") {
             let import_at = lazy_import_keyword(src, i)
             if import_at >= 0 {
-                report_error(st, "E0920", file, line, col, syntax_migration_message("lazy"))
+                report_error(report_scope, request_scope, "E0920", file, line, col, syntax_migration_message("lazy"))
                 return import_at
             }
         }
         let retired = retired_generator_syntax(word)
-        if !str_eq(retired, "") { report_error(st, "E0860", file, line, col, retired) }
+        if !str_eq(retired, "") { report_error(report_scope, request_scope, "E0860", file, line, col, retired) }
         if scan_at(src, len, i) == BYTE_DQUOTE {
             if template_tag(word) {
-                return lex_template(st, src, len, i, word, file, line, col + i - start)
+                return lex_template(input_scope, report_scope, request_scope, src, len, i, word, file, line, col + i - start)
             }
             let message = retired_template_message(word)
             if !str_eq(message, "") {
-                report_error(st, "E0920", file, line, col, message)
+                report_error(report_scope, request_scope, "E0920", file, line, col, message)
                 return i
             }
         }
@@ -505,47 +505,47 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         } else if keyword == TOK_KW_CATCH {
             kind = TOK_CATCH
         }
-        push_tok(token_buffer_of(st), kind, word, file, line, col, start)
+        push_tok(token_buffer_of(input_scope), kind, word, file, line, col, start)
     } else if lexer_is_digit(c) {
-        i = lex_number(st, src, len, start, file, line, col)
+        i = lex_number(input_scope, report_scope, request_scope, src, len, start, file, line, col)
     } else if c == BYTE_QUOTE {
-        i = lex_char(st, src, len, start, file, line, col)
+        i = lex_char(input_scope, report_scope, request_scope, src, len, start, file, line, col)
     } else if c == BYTE_DQUOTE {
         let end = quoted_end(src, len, start)
         if end < 0 {
-            report_error(st, "E0002", file, line, col, "unterminated string literal")
+            report_error(report_scope, request_scope, "E0002", file, line, col, "unterminated string literal")
             return -end
         }
         // Preserve escapes in the quoted text for KIR.
-        push_tok(token_buffer_of(st), TOK_STR, str_slice(src, start + 1, end), file, line, col, start)
+        push_tok(token_buffer_of(input_scope), TOK_STR, str_slice(src, start + 1, end), file, line, col, start)
         return end + 1
     } else if c < BYTE_SPACE {
-        report_error(st, "E0001", file, line, col, "invalid source character")
+        report_error(report_scope, request_scope, "E0001", file, line, col, "invalid source character")
     } else {
         let compound = compound_kind(c, next, scan_at(src, len, start + 2))
         if compound != TOK_EOF {
             i += 1
             if compound == TOK_SHL_EQ || compound == TOK_SHR_EQ { i += 1 }
-            push_tok(token_buffer_of(st), compound, str_slice(src, start, i), file, line, col, start)
+            push_tok(token_buffer_of(input_scope), compound, str_slice(src, start, i), file, line, col, start)
         } else {
-            push_tok(token_buffer_of(st), c, str_slice(src, start, i), file, line, col, start)
+            push_tok(token_buffer_of(input_scope), c, str_slice(src, start, i), file, line, col, start)
         }
     }
     return i
 }
 
-fn lex_source(st: CompilerState, src: String, file: String) {
-    lex_source_with_comments(st, src, file, None)
+fn lex_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, src: String, file: String) {
+    lex_source_with_comments(input_scope, decl_scope, frame_scope, report_scope, request_scope, src, file, None)
 }
 
-fn lex_source_with_comments(st: CompilerState, src: String, file: String, comments: Option[Vec[String]]) {
-    lex_module_source(st, src, file, comments, false)
+fn lex_source_with_comments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, src: String, file: String, comments: Option[Vec[String]]) {
+    lex_module_source(input_scope, decl_scope, frame_scope, report_scope, request_scope, src, file, comments, false)
 }
 
-fn lex_module_source(st: CompilerState, src: String, file: String,
+fn lex_module_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, src: String, file: String,
                      comments: Option[Vec[String]], bundled: bool) {
-    let first = ivec_len(token_buffer_of(st).tok_kinds)
-    let before = error_count(st)
+    let first = ivec_len(token_buffer_of(input_scope).tok_kinds)
+    let before = error_count(report_scope)
     let n = str_len(src)
     let mut i = 0
     let mut line = 1
@@ -570,7 +570,7 @@ fn lex_module_source(st: CompilerState, src: String, file: String,
             line += 1
             col = 1
         } else {
-            i = lex_token(st, src, n, i, file, line, col)
+            i = lex_token(input_scope, report_scope, request_scope, src, n, i, file, line, col)
             if c == BYTE_SLASH && scan_at(src, n, start + 1) == BYTE_SLASH {
                 if let Some(sink) = comments { sink.push(str_slice(src, start + 2, i)) }
             }
@@ -579,15 +579,15 @@ fn lex_module_source(st: CompilerState, src: String, file: String,
             col = location.col
         }
     }
-    push_tok(token_buffer_of(st), TOK_EOF, "", file, line, col, n)
-    check_migration_syntax(st, first, src, bundled)
-    if error_count(st) > before && build_plan_of(st).json_diagnostics != 0 &&
-        snapshot_file_record(analysis_index_of(st), file) == 0 {
+    push_tok(token_buffer_of(input_scope), TOK_EOF, "", file, line, col, n)
+    check_migration_syntax(input_scope, decl_scope, frame_scope, report_scope, request_scope, first, src, bundled)
+    if error_count(report_scope) > before && build_plan_of(request_scope).json_diagnostics != 0 &&
+        snapshot_file_record(analysis_index_of(report_scope), file) == 0 {
         // JSON diagnostics need line offsets even when loading stops before
         // the semantic snapshot pass. Retain only this failed source's record.
-        let checking = build_plan_of(st).check_only
-        state_set_check_only(st, 1)
-        let _source = snapshot_source(st, file, src, "", 0)
-        state_set_check_only(st, checking)
+        let checking = build_plan_of(request_scope).check_only
+        state_set_check_only(request_scope, 1)
+        let _source = snapshot_source(report_scope, request_scope, file, src, "", 0)
+        state_set_check_only(request_scope, checking)
     }
 }

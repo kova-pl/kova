@@ -48,12 +48,12 @@ fn annotation_arguments(domain: FrontendTokenBuffer, entry: i64) -> i64 {
     return result
 }
 
-fn annotation_argument_named(st: CompilerState, args: i64, name: String) -> i64 {
+fn annotation_argument_named(input_scope: InputScope, args: i64, name: String) -> i64 {
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
         let label = ivec_get(arg, 0)
-        if label >= 0 && str_eq(token_text(token_buffer_of(st), label), name) { return arg }
+        if label >= 0 && str_eq(token_text(token_buffer_of(input_scope), label), name) { return arg }
         i += 1
     }
     return 0
@@ -64,21 +64,21 @@ fn annotation_string_argument(domain: FrontendTokenBuffer, arg: i64) -> bool {
     return arg != 0 && first + 1 == ivec_get(arg, 2) && ivec_get(domain.tok_kinds, first) == TOK_STR
 }
 
-fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
+fn annotation_word_argument(input_scope: InputScope, arg: i64) -> String {
     if arg == 0 { return "" }
     let mut pos = ivec_get(arg, 1)
-    if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_DOT { pos += 1 }
-    let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_DOT { pos += 1 }
+    let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
     if pos + 1 == ivec_get(arg, 2) && (kind == TOK_IDENT || kind == TOK_STR) {
-        return token_text(token_buffer_of(st), pos)
+        return token_text(token_buffer_of(input_scope), pos)
     }
     return ""
 }
 
-fn annotation_policy_rule(st: CompilerState, entry: i64) -> String {
-    let first = ivec_get(annotation_arguments(token_buffer_of(st), entry), 0)
+fn annotation_policy_rule(input_scope: InputScope, entry: i64) -> String {
+    let first = ivec_get(annotation_arguments(token_buffer_of(input_scope), entry), 0)
     if first == 0 || ivec_get(first, 0) >= 0 { return "" }
-    let name = annotation_word_argument(st, first)
+    let name = annotation_word_argument(input_scope, first)
     let slug = driver_lint_rule(name)
     return if slug == "" { name } else { slug }
 }
@@ -93,8 +93,8 @@ fn hard_diagnostic_name(name: String) -> bool {
     return true
 }
 
-fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
-    let entries = annotations_at(annotation_table_of(st), subject)
+fn annotation_scope(decl_scope: DeclScope, subject: i64, parent: i64) -> i64 {
+    let entries = annotations_at(annotation_table_of(decl_scope), subject)
     let mut found = false
     let mut i = 0
     while i < ivec_len(entries) {
@@ -109,12 +109,12 @@ fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
     return scope
 }
 
-fn record_lint_policy_range(st: CompilerState, first: i64, last: i64) {
-    let scope = body_frame_of(st).policy_scope
-    if scope == 0 || build_plan_of(st).emit_lints == 0 { return }
-    let _first = ivec_push(lint_state_of(st).lint_policy_ranges, first)
-    let _last = ivec_push(lint_state_of(st).lint_policy_ranges, last)
-    let _scope = ivec_push(lint_state_of(st).lint_policy_ranges, scope)
+fn record_lint_policy_range(frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, first: i64, last: i64) {
+    let scope = body_frame_of(frame_scope).policy_scope
+    if scope == 0 || build_plan_of(request_scope).emit_lints == 0 { return }
+    let _first = ivec_push(lint_state_of(report_scope).lint_policy_ranges, first)
+    let _last = ivec_push(lint_state_of(report_scope).lint_policy_ranges, last)
+    let _scope = ivec_push(lint_state_of(report_scope).lint_policy_ranges, scope)
 }
 
 fn known_policy_rule(rule: String) -> bool {
@@ -132,21 +132,21 @@ fn register_expect_annotation(domain: FrontendLintState, entry: i64, rule: Strin
     let _f = ivec_push(domain.expect_fulfilled, 0)
 }
 
-fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> bool {
+fn fulfill_expect_in_records(input_scope: InputScope, report_scope: ReportScope, records: i64, rule: String) -> bool {
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let entry = ivec_get(records, i)
-        if str_eq(annotation_name(entry), "expect") && str_eq(annotation_policy_rule(st, entry), rule) {
+        if str_eq(annotation_name(entry), "expect") && str_eq(annotation_policy_rule(input_scope, entry), rule) {
             let mut j: i64 = 0
-            while j < ivec_len(lint_state_of(st).expect_entries) {
-                if ivec_get(ivec_get(lint_state_of(st).expect_entries, j), 0) == ivec_get(entry, 0) {
-                    ivec_set(lint_state_of(st).expect_fulfilled, j, 1)
+            while j < ivec_len(lint_state_of(report_scope).expect_entries) {
+                if ivec_get(ivec_get(lint_state_of(report_scope).expect_entries, j), 0) == ivec_get(entry, 0) {
+                    ivec_set(lint_state_of(report_scope).expect_fulfilled, j, 1)
                     return true
                 }
                 j += 1
             }
-            register_expect_annotation(lint_state_of(st), entry, rule)
-            ivec_set(lint_state_of(st).expect_fulfilled, ivec_len(lint_state_of(st).expect_fulfilled) - 1, 1)
+            register_expect_annotation(lint_state_of(report_scope), entry, rule)
+            ivec_set(lint_state_of(report_scope).expect_fulfilled, ivec_len(lint_state_of(report_scope).expect_fulfilled) - 1, 1)
             return true
         }
         i += 1
@@ -154,15 +154,15 @@ fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> b
     return false
 }
 
-fn fulfill_active_expect(st: CompilerState, pos: i64, rule: String) -> bool {
-    let mut scope = body_frame_of(st).policy_scope
+fn fulfill_active_expect(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, rule: String) -> bool {
+    let mut scope = body_frame_of(frame_scope).policy_scope
     while scope != 0 {
-        if fulfill_expect_in_records(st, ivec_get(scope, 0), rule) { return true }
+        if fulfill_expect_in_records(input_scope, report_scope, ivec_get(scope, 0), rule) { return true }
         scope = ivec_get(scope, 1)
     }
-    let module = token_package(source_snapshot_of(st), pos)
-    let package_token = ivec_get(source_snapshot_of(st).module_package_attributes, module)
-    return fulfill_expect_in_records(st, annotations_at(annotation_table_of(st), package_token), rule)
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    let package_token = ivec_get(source_snapshot_of(input_scope).module_package_attributes, module)
+    return fulfill_expect_in_records(input_scope, report_scope, annotations_at(annotation_table_of(decl_scope), package_token), rule)
 }
 
 // Both tokenizers supply the entire value span and the unquoted literal.
@@ -170,30 +170,30 @@ fn valid_policy_reason(width: i64, string_literal: bool, text: String) -> bool {
     return width == 1 && string_literal && !annotation_blank(text)
 }
 
-fn annotation_policy_has_reason(st: CompilerState, entry: i64) -> bool {
-    let args = annotation_arguments(token_buffer_of(st), entry)
-    let reason = annotation_argument_named(st, args, "reason")
+fn annotation_policy_has_reason(input_scope: InputScope, entry: i64) -> bool {
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
+    let reason = annotation_argument_named(input_scope, args, "reason")
     if reason == 0 || ivec_len(args) != 2 { return false }
     let first = ivec_get(reason, 1)
     return valid_policy_reason(ivec_get(reason, 2) - first,
-        ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_STR, token_text(token_buffer_of(st), first))
+        ivec_get(token_buffer_of(input_scope).tok_kinds, first) == TOK_STR, token_text(token_buffer_of(input_scope), first))
 }
 
-fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
+fn policy_in_records(input_scope: InputScope, records: i64, rule: String) -> i64 {
     let mut i = 0
     let mut result = POLICY_NONE
     while i < ivec_len(records) {
         let annotation = ivec_get(records, i)
         let name = annotation_name(annotation)
         if (str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid")) &&
-            str_eq(annotation_policy_rule(st, annotation), rule) {
+            str_eq(annotation_policy_rule(input_scope, annotation), rule) {
             if str_eq(name, "forbid") { return POLICY_FORBID }
             if str_eq(name, "expect") {
                 result = POLICY_EXPECT
             } else if str_eq(name, "deny") {
                 result = POLICY_DENY
             } else {
-                if rule == "experimental" && !annotation_policy_has_reason(st, annotation) {
+                if rule == "experimental" && !annotation_policy_has_reason(input_scope, annotation) {
                     i += 1
                     continue
                 }
@@ -205,111 +205,111 @@ fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
     return result
 }
 
-fn effective_policy(st: CompilerState, pos: i64, rule: String) -> i64 {
-    let mut scope = body_frame_of(st).policy_scope
+fn effective_policy(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64, rule: String) -> i64 {
+    let mut scope = body_frame_of(frame_scope).policy_scope
     let mut result = POLICY_NONE
     while scope != 0 {
-        let policy = policy_in_records(st, ivec_get(scope, 0), rule)
+        let policy = policy_in_records(input_scope, ivec_get(scope, 0), rule)
         if policy == POLICY_FORBID { return policy }
         if result == POLICY_NONE { result = policy }
         scope = ivec_get(scope, 1)
     }
-    let module = token_package(source_snapshot_of(st), pos)
-    let package_token = ivec_get(source_snapshot_of(st).module_package_attributes, module)
-    let policy = policy_in_records(st, annotations_at(annotation_table_of(st), package_token), rule)
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    let package_token = ivec_get(source_snapshot_of(input_scope).module_package_attributes, module)
+    let policy = policy_in_records(input_scope, annotations_at(annotation_table_of(decl_scope), package_token), rule)
     if policy == POLICY_FORBID || result == POLICY_NONE { return policy }
     return result
 }
 
-fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name: String) {
+fn validate_annotation_policy(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, records: i64, entry: i64, name: String) {
     let pos = ivec_get(entry, 0)
-    state_set_has_warning_policies(st, 1)
-    let rule = annotation_policy_rule(st, entry)
+    state_set_has_warning_policies(report_scope, 1)
+    let rule = annotation_policy_rule(input_scope, entry)
     if hard_diagnostic_name(rule) {
-        report_error_at(st, pos, "E0807", "policy cannot govern hard language error " + rule)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0807", "policy cannot govern hard language error " + rule)
     } else if !known_policy_rule(rule) {
-        report_error_at(st, pos, "E0808", "unknown policy rule `" + rule + "`")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0808", "unknown policy rule `" + rule + "`")
     } else if str_eq(name, "allow") || str_eq(name, "expect") {
-        if !annotation_policy_has_reason(st, entry) {
+        if !annotation_policy_has_reason(input_scope, entry) {
             if rule == "experimental" && name == "allow" {
-                if annotation_table_of(st).annotation_name_pass == 0 && !(lint_state_of(st).lint_package_unit != 0) && pair_index_find(package_policy_of(st).experimental_seen, pos, 0) == 0 {
-                    pair_index_insert(package_policy_of(st).experimental_seen, pos, 0, 1)
-                    warn_policy(st, pos, "W1205", "`@allow(experimental)` requires a nonblank reason")
+                if annotation_table_of(decl_scope).annotation_name_pass == 0 && !(lint_state_of(report_scope).lint_package_unit != 0) && pair_index_find(package_policy_of(input_scope).experimental_seen, pos, 0) == 0 {
+                    pair_index_insert(package_policy_of(input_scope).experimental_seen, pos, 0, 1)
+                    warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "W1205", "`@allow(experimental)` requires a nonblank reason")
                 }
                 return
             }
-            report_error_at(st, pos, "E0805", "`@" + name + "` requires a nonblank reason")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0805", "`@" + name + "` requires a nonblank reason")
         }
-        if effective_policy(st, pos, rule) == POLICY_FORBID ||
-            policy_in_records(st, records, rule) == POLICY_FORBID {
-            report_error_at(st, pos, "E0806", "cannot " + name + " forbidden rule `" + rule + "`")
+        if effective_policy(input_scope, decl_scope, frame_scope, pos, rule) == POLICY_FORBID ||
+            policy_in_records(input_scope, records, rule) == POLICY_FORBID {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0806", "cannot " + name + " forbidden rule `" + rule + "`")
         }
         if str_eq(name, "expect") {
-            register_expect_annotation(lint_state_of(st), entry, rule)
+            register_expect_annotation(lint_state_of(report_scope), entry, rule)
         }
     }
 }
 
-fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
-    let args = annotation_arguments(token_buffer_of(st), entry)
+fn validate_policy_arguments(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, name: String) {
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
     let pos = ivec_get(entry, 0)
     if str_eq(name, "must_use") {
         let arg = ivec_get(args, 0)
-        if ivec_len(args) != 1 || ivec_get(arg, 0) >= 0 || !annotation_string_argument(token_buffer_of(st), arg) {
-            report_error_at(st, pos, "E0803", "`@must_use` requires a reason string")
+        if ivec_len(args) != 1 || ivec_get(arg, 0) >= 0 || !annotation_string_argument(token_buffer_of(input_scope), arg) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@must_use` requires a reason string")
         }
         return
     }
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
-        let label = token_text(token_buffer_of(st), ivec_get(arg, 0))
+        let label = token_text(token_buffer_of(input_scope), ivec_get(arg, 0))
         if (!str_eq(label, "since") && !str_eq(label, "note") && !str_eq(label, "replace_with")) ||
-            !annotation_string_argument(token_buffer_of(st), arg) || annotation_argument_named(st, args, label) != arg {
-            report_error_at(st, pos, "E0803", "`@deprecated` accepts since, note, and replace_with strings")
+            !annotation_string_argument(token_buffer_of(input_scope), arg) || annotation_argument_named(input_scope, args, label) != arg {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@deprecated` accepts since, note, and replace_with strings")
             return
         }
         i += 1
     }
 }
 
-fn warn_policy(st: CompilerState, pos: i64, rule: String, message: String) {
-    emit_policy_warning(st, pos, rule, message, effective_policy(st, pos, rule))
+fn warn_policy(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, rule: String, message: String) {
+    emit_policy_warning(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, rule, message, effective_policy(input_scope, decl_scope, frame_scope, pos, rule))
 }
 
-fn emit_policy_warning(st: CompilerState, pos: i64, rule: String, message: String, policy: i64) {
+fn emit_policy_warning(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, rule: String, message: String, policy: i64) {
     if policy == POLICY_EXPECT {
-        let _ok = fulfill_active_expect(st, pos, rule)
+        let _ok = fulfill_active_expect(input_scope, decl_scope, frame_scope, report_scope, pos, rule)
         return
     }
     if policy >= POLICY_DENY {
-        report_error_at(st, pos, "E0809", message)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0809", message)
     } else if policy != POLICY_ALLOW {
         let code = lint_rule_spec(rule).code
-        save_diagnostic(st, "warning", code, svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos),
-            ivec_get(token_buffer_of(st).tok_cols, pos), str_len(token_text(token_buffer_of(st), pos)), message)
+        save_diagnostic(report_scope, request_scope, "warning", code, svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos),
+            ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(token_text(token_buffer_of(input_scope), pos)), message)
     }
 }
 
-fn function_subject(st: CompilerState, name_pos: i64) -> i64 {
+fn function_subject(input_scope: InputScope, name_pos: i64) -> i64 {
     if name_pos < 0 { return -1 }
-    if str_eq(token_text(token_buffer_of(st), name_pos - 2), "comptime") {
-        if str_eq(token_text(token_buffer_of(st), name_pos - 4), "extern") &&
-            ivec_get(token_buffer_of(st).tok_kinds, name_pos - 3) == TOK_STR {
+    if str_eq(token_text(token_buffer_of(input_scope), name_pos - 2), "comptime") {
+        if str_eq(token_text(token_buffer_of(input_scope), name_pos - 4), "extern") &&
+            ivec_get(token_buffer_of(input_scope).tok_kinds, name_pos - 3) == TOK_STR {
             return name_pos - 4
         }
         return name_pos - 2
     }
-    if str_eq(token_text(token_buffer_of(st), name_pos - 3), "extern") &&
-        ivec_get(token_buffer_of(st).tok_kinds, name_pos - 2) == TOK_STR {
+    if str_eq(token_text(token_buffer_of(input_scope), name_pos - 3), "extern") &&
+        ivec_get(token_buffer_of(input_scope).tok_kinds, name_pos - 2) == TOK_STR {
         return name_pos - 3
     }
     return name_pos - 1
 }
 
-fn function_annotation(st: CompilerState, id: i64, name: String) -> i64 {
+fn function_annotation(input_scope: InputScope, decl_scope: DeclScope, id: i64, name: String) -> i64 {
     if id < 0 { return 0 }
-    return annotation_named(st, function_subject(st, ivec_get(decl_table_of(st).fn_positions, id)), name)
+    return annotation_named(decl_scope, function_subject(input_scope, ivec_get(decl_table_of(decl_scope).fn_positions, id)), name)
 }
 
 const SIGNATURE_EFFECT_PARAM: i64 = 14
@@ -318,16 +318,16 @@ fn signature_effect_parameter(signature: i64) -> i64 {
     return ivec_get(signature, SIGNATURE_EFFECT_PARAM)
 }
 
-fn declared_callable_parameter(st: CompilerState, signature: i64, index: i64) -> bool {
+fn declared_callable_parameter(input_scope: InputScope, decl_scope: DeclScope, signature: i64, index: i64) -> bool {
     let ty = ivec_get(ivec_get(signature, 0), index)
-    if callable_type(st, ty) { return true }
+    if callable_type(decl_scope, ty) { return true }
     if ty >= 0 { return false }
     // A function type mentioning symbolic generic parameters resolves at specialization.
     let mut pos = ivec_get(ivec_get(signature, 4), index)
     let end = ivec_get(ivec_get(signature, 8), index)
     while pos >= 0 && pos < end {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
-        if kind == TOK_IDENT && str_eq(token_text(token_buffer_of(st), pos), "fn") { return true }
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
+        if kind == TOK_IDENT && str_eq(token_text(token_buffer_of(input_scope), pos), "fn") { return true }
         if kind != TOK_AT { return false }
         pos += 2
     }
@@ -346,9 +346,9 @@ fn effect_param_selected(mask: i64, index: i64) -> bool {
     return (mask & builtin.to[i64](effect_param_bit(index))) != 0
 }
 
-fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -> i64 {
-    let subject = function_subject(st, name_pos)
-    let records = annotations_at(annotation_table_of(st), subject)
+fn declared_effect_parameter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, name_pos: i64, signature: i64) -> i64 {
+    let subject = function_subject(input_scope, name_pos)
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     let positions = ivec_get(signature, 1)
     let mut mask: u16 = 0
     let mut r = 0
@@ -360,7 +360,7 @@ fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -
             let mut pos = start
             let mut found_any = false
             while pos < end {
-                let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
+                let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
                 if kind == TOK_COMMA {
                     pos += 1
                     continue
@@ -369,8 +369,8 @@ fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -
                 if kind == TOK_IDENT {
                     let mut i = 0
                     while i < ivec_len(positions) {
-                        if str_eq(token_text(token_buffer_of(st), ivec_get(positions, i)), token_text(token_buffer_of(st), pos)) &&
-                            declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
+                        if str_eq(token_text(token_buffer_of(input_scope), ivec_get(positions, i)), token_text(token_buffer_of(input_scope), pos)) &&
+                            declared_callable_parameter(input_scope, decl_scope, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
                             matched = i
                             break
                         }
@@ -381,12 +381,12 @@ fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -
                     mask = mask | effect_param_bit(matched)
                     found_any = true
                 } else {
-                    report_error_at(st, pos, "E0914", "`@effects_of` requires the name of a callable parameter (index < 16)")
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0914", "`@effects_of` requires the name of a callable parameter (index < 16)")
                 }
                 pos += 1
             }
             if !found_any {
-                report_error_at(st, ivec_get(entry, 0), "E0914", "`@effects_of` requires at least one callable parameter name")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0914", "`@effects_of` requires at least one callable parameter name")
             }
         }
         r += 1
@@ -403,56 +403,56 @@ fn call_effect_requirements(domain: FrontendBodyFrame) -> i64 {
     return if domain.guard_depth > 0 { add_decl_flag(effects, 1) } else { effects }
 }
 
-fn forwarded_effect_parameter(st: CompilerState, value: String) -> bool {
-    let id = body_frame_of(st).current_fn_id
-    let mask = effect_parameter_index(decl_table_of(st), id)
-    return mask != 0 && current_suspend_scope(body_frame_of(st)) == id &&
-        effect_param_selected(mask, operand_binding(st, value, false))
+fn forwarded_effect_parameter(decl_scope: DeclScope, frame_scope: FrameScope, value: String) -> bool {
+    let id = body_frame_of(frame_scope).current_fn_id
+    let mask = effect_parameter_index(decl_table_of(decl_scope), id)
+    return mask != 0 && current_suspend_scope(body_frame_of(frame_scope)) == id &&
+        effect_param_selected(mask, operand_binding(frame_scope, value, false))
 }
 
-fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
-    if forwarded_effect_parameter(st, value) {
-        return effects | declared_effect_mask(body_frame_of(st).current_fn_flags)
+fn conditional_callback_effects(decl_scope: DeclScope, frame_scope: FrameScope, value: String, effects: i64) -> i64 {
+    if forwarded_effect_parameter(decl_scope, frame_scope, value) {
+        return effects | declared_effect_mask(body_frame_of(frame_scope).current_fn_flags)
     }
     return effects
 }
 
 // KOV-1316: Anti-AppEnv god-object guard: `@composition_root` structs may only be
 // accepted by `main` or functions explicitly annotated with `@composition_root`.
-fn check_composition_root_leak(st: CompilerState, pos: i64, fn_name: String, fn_subject: i64, param_ty: i64) {
-    if str_eq(fn_name, "main") || annotation_named(st, fn_subject, "composition_root") != 0 {
+fn check_composition_root_leak(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, fn_name: String, fn_subject: i64, param_ty: i64) {
+    if str_eq(fn_name, "main") || annotation_named(decl_scope, fn_subject, "composition_root") != 0 {
         return
     }
-    if aggregate_kind(st, param_ty) == AGG_STRUCT {
-        let entry = aggregate_entry(st, param_ty)
-        if entry != 0 && annotation_named(st, ivec_get(entry, 0) - 1, "composition_root") != 0 {
-            report_error_at(st, pos, "E0806",
+    if aggregate_kind(decl_scope, param_ty) == AGG_STRUCT {
+        let entry = aggregate_entry(decl_scope, param_ty)
+        if entry != 0 && annotation_named(decl_scope, ivec_get(entry, 0) - 1, "composition_root") != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0806",
                 "`@composition_root` type cannot leak into non-root function `" + fn_name + "` (pass narrow capability handles instead)")
         }
     }
 }
 
-fn effect_callback_expectation(st: CompilerState, pos: i64, ty: i64, required: i64) -> i64 {
-    if aggregate_kind(st, ty) != AGG_FN { return ty }
-    let types = member_types(st, ty)
+fn effect_callback_expectation(decl_scope: DeclScope, eval_scope: EvalScope, pos: i64, ty: i64, required: i64) -> i64 {
+    if aggregate_kind(decl_scope, ty) != AGG_FN { return ty }
+    let types = member_types(decl_scope, ty)
     let params = ivec_new()
     let mut i = 2
     while i < ivec_len(types) {
         let _parameter = ivec_push(params, ivec_get(types, i))
         i += 1
     }
-    return function_type(st, pos, params, ivec_get(types, 0), function_effects(st, ty) | required)
+    return function_type(decl_scope, eval_scope, pos, params, ivec_get(types, 0), function_effects(decl_scope, ty) | required)
 }
 
-fn warn_deprecated_call(st: CompilerState, pos: i64, id: i64, name: String) {
-    let annotation = function_annotation(st, id, "deprecated")
+fn warn_deprecated_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64, name: String) {
+    let annotation = function_annotation(input_scope, decl_scope, id, "deprecated")
     if annotation == 0 { return }
-    let note = annotation_arg(st, annotation, "note")
-    let since = annotation_arg(st, annotation, "since")
+    let note = annotation_arg(input_scope, annotation, "note")
+    let since = annotation_arg(input_scope, annotation, "since")
     let mut message = "call to deprecated function `" + name + "`"
-    if since >= 0 { message = message + " (since " + template_text(token_text(token_buffer_of(st), since)) + ")" }
-    if note >= 0 { message = message + ": " + template_text(token_text(token_buffer_of(st), note)) }
-    warn_policy(st, pos, "deprecated", message)
+    if since >= 0 { message = message + " (since " + template_text(token_text(token_buffer_of(input_scope), since)) + ")" }
+    if note >= 0 { message = message + ": " + template_text(token_text(token_buffer_of(input_scope), note)) }
+    warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "deprecated", message)
 }
 
 fn kir_direct_target(value: String) -> String {
@@ -462,42 +462,42 @@ fn kir_direct_target(value: String) -> String {
     return str_slice(value, 6, end)
 }
 
-fn must_use_annotation(st: CompilerState, value: String, ty: i64) -> i64 {
+fn must_use_annotation(input_scope: InputScope, decl_scope: DeclScope, value: String, ty: i64) -> i64 {
     let name = kir_direct_target(value)
-    let id = lookup_fn(decl_table_of(st), name)
-    let mut annotation = function_annotation(st, id, "must_use")
-    if annotation == 0 && aggregate_kind(st, ty) >= AGG_STRUCT &&
-        aggregate_kind(st, ty) <= AGG_ENUM {
-        annotation = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "must_use")
+    let id = lookup_fn(decl_table_of(decl_scope), name)
+    let mut annotation = function_annotation(input_scope, decl_scope, id, "must_use")
+    if annotation == 0 && aggregate_kind(decl_scope, ty) >= AGG_STRUCT &&
+        aggregate_kind(decl_scope, ty) <= AGG_ENUM {
+        annotation = annotation_named(decl_scope, ivec_get(aggregate_entry(decl_scope, ty), 0) - 1, "must_use")
     }
     return annotation
 }
 
-fn check_must_use(st: CompilerState, pos: i64, annotation: i64) {
+fn check_must_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, annotation: i64) {
     if annotation == 0 { return }
-    let policy = effective_policy(st, pos, "must_use")
-    if build_plan_of(st).emit_lints == 0 || policy == POLICY_EXPECT || policy >= POLICY_DENY {
-        warn_policy(st, pos, "must_use", "unused value: " + template_text(token_text(token_buffer_of(st), ivec_get(annotation, 1))))
+    let policy = effective_policy(input_scope, decl_scope, frame_scope, pos, "must_use")
+    if build_plan_of(request_scope).emit_lints == 0 || policy == POLICY_EXPECT || policy >= POLICY_DENY {
+        warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "must_use", "unused value: " + template_text(token_text(token_buffer_of(input_scope), ivec_get(annotation, 1))))
     }
 }
 
-fn export_symbol(st: CompilerState, entry: i64, id: i64) -> String {
-    let symbol = annotation_arg(st, entry, "symbol")
-    if symbol >= 0 { return token_text(token_buffer_of(st), symbol) }
-    let name = annotation_arg(st, entry, "name")
-    if name >= 0 { return token_text(token_buffer_of(st), name) }
-    let args = annotation_arguments(token_buffer_of(st), entry)
+fn export_symbol(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, entry: i64, id: i64) -> String {
+    let symbol = annotation_arg(input_scope, entry, "symbol")
+    if symbol >= 0 { return token_text(token_buffer_of(input_scope), symbol) }
+    let name = annotation_arg(input_scope, entry, "name")
+    if name >= 0 { return token_text(token_buffer_of(input_scope), name) }
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
-        if ivec_get(arg, 0) < 0 && annotation_string_argument(token_buffer_of(st), arg) {
-            return token_text(token_buffer_of(st), ivec_get(arg, 1))
+        if ivec_get(arg, 0) < 0 && annotation_string_argument(token_buffer_of(input_scope), arg) {
+            return token_text(token_buffer_of(input_scope), ivec_get(arg, 1))
         }
         i += 1
     }
-    let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    return if qualified_package(st, token_package(source_snapshot_of(st), pos)) { token_text(token_buffer_of(st), pos) }
-        else { svec_get(decl_table_of(st).fn_names, id) }
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    return if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) { token_text(token_buffer_of(input_scope), pos) }
+        else { svec_get(decl_table_of(decl_scope).fn_names, id) }
 }
 
 fn valid_export_symbol(symbol: String) -> bool {
@@ -518,8 +518,8 @@ fn valid_export_symbol(symbol: String) -> bool {
     return true
 }
 
-fn validate_export_arguments(st: CompilerState, entry: i64) {
-    let args = annotation_arguments(token_buffer_of(st), entry)
+fn validate_export_arguments(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) {
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
     let pos = ivec_get(entry, 0)
     let mut positional = false
     let mut named_symbol = false
@@ -528,42 +528,42 @@ fn validate_export_arguments(st: CompilerState, entry: i64) {
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
         let label_pos = ivec_get(arg, 0)
-        let label = token_text(token_buffer_of(st), label_pos)
-        let symbol = token_text(token_buffer_of(st), ivec_get(arg, 1))
+        let label = token_text(token_buffer_of(input_scope), label_pos)
+        let symbol = token_text(token_buffer_of(input_scope), ivec_get(arg, 1))
         let mut valid = false
         if label_pos < 0 {
-            valid = !positional && annotation_string_argument(token_buffer_of(st), arg) && valid_export_symbol(symbol)
+            valid = !positional && annotation_string_argument(token_buffer_of(input_scope), arg) && valid_export_symbol(symbol)
             positional = true
         } else if str_eq(label, "abi") {
-            valid = str_eq(annotation_word_argument(st, arg), "c")
+            valid = str_eq(annotation_word_argument(input_scope, arg), "c")
         } else if str_eq(label, "symbol") || str_eq(label, "name") {
-            valid = annotation_string_argument(token_buffer_of(st), arg) && valid_export_symbol(symbol)
+            valid = annotation_string_argument(token_buffer_of(input_scope), arg) && valid_export_symbol(symbol)
             if str_eq(label, "symbol") { named_symbol = true }
             if str_eq(label, "name") { named_name = true }
         }
-        if !valid || (label_pos >= 0 && annotation_argument_named(st, args, label) != arg) {
-            report_error_at(st, pos, "E0817", "export requires C ABI and a valid symbol name")
+        if !valid || (label_pos >= 0 && annotation_argument_named(input_scope, args, label) != arg) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0817", "export requires C ABI and a valid symbol name")
             return
         }
         i += 1
     }
     if (named_symbol && named_name) || (positional && (named_symbol || named_name)) {
-        report_error_at(st, pos, "E0817", "export requires C ABI and a valid symbol name")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0817", "export requires C ABI and a valid symbol name")
     }
 }
 
-fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool) -> bool {
-    return aggregate_kind(st, ty) != AGG_ARRAY && c_layout_type(st, ty, allow_void, true, 0)
+fn c_abi_type(input_scope: InputScope, decl_scope: DeclScope, ty: i64, allow_void: bool) -> bool {
+    return aggregate_kind(decl_scope, ty) != AGG_ARRAY && c_layout_type(input_scope, decl_scope, ty, allow_void, true, 0)
 }
 
 // A fixed discriminant is the entire representation only for fieldless enums.
-fn c_discriminant_bytes(st: CompilerState, ty: i64) -> i64 {
-    if aggregate_kind(st, ty) != AGG_ENUM { return 0 }
-    let repr = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "repr")
+fn c_discriminant_bytes(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> i64 {
+    if aggregate_kind(decl_scope, ty) != AGG_ENUM { return 0 }
+    let repr = annotation_named(decl_scope, ivec_get(aggregate_entry(decl_scope, ty), 0) - 1, "repr")
     if repr == 0 { return 0 }
-    let mode = annotation_mode(st, repr)
+    let mode = annotation_mode(input_scope, repr)
     if mode != "c" && mode != "u8" && mode != "u16" && mode != "u32" && mode != "u64" { return 0 }
-    let variants = member_types(st, ty)
+    let variants = member_types(decl_scope, ty)
     for i in 0..ivec_len(variants) {
         if ivec_len(ivec_get(variants, i)) != 0 { return 0 }
     }
@@ -574,192 +574,192 @@ fn c_discriminant_bytes(st: CompilerState, ty: i64) -> i64 {
     return 4
 }
 
-fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, direct: bool, depth: i64) -> bool {
+fn c_layout_type(input_scope: InputScope, decl_scope: DeclScope, ty: i64, allow_void: bool, direct: bool, depth: i64) -> bool {
     if ty < 0 || depth > MAX_C_LAYOUT_DEPTH { return false }
     if ty == TY_VOID { return allow_void }
     // Only a direct String argument has a C string adapter. Embedded
     // strings retain Kova storage and cannot alias a C pointer field.
     if ty == TY_STRING { return direct }
-    if aggregate_kind(st, ty) == AGG_RAW_POINTER {
+    if aggregate_kind(decl_scope, ty) == AGG_RAW_POINTER {
         // Inspect a C pointee at the ABI boundary. Nested pointers break
         // layout cycles and their declarations are checked by validate_layout.
-        let element = type_component(st, ty, 0)
-        return depth != 0 || !direct || aggregate_kind(st, element) != AGG_C_STRUCT ||
-            c_layout_type(st, element, false, false, depth + 1)
+        let element = type_component(decl_scope, ty, 0)
+        return depth != 0 || !direct || aggregate_kind(decl_scope, element) != AGG_C_STRUCT ||
+            c_layout_type(input_scope, decl_scope, element, false, false, depth + 1)
     }
-    if c_discriminant_bytes(st, ty) > 0 { return true }
-    if (is_integer_type(ty) && configured_integer_bit_width(st, ty) <= 64) || is_float_type(ty) ||
+    if c_discriminant_bytes(input_scope, decl_scope, ty) > 0 { return true }
+    if (is_integer_type(ty) && configured_integer_bit_width(decl_scope, ty) <= 64) || is_float_type(ty) ||
         ty == TY_CHAR || ty == TY_BOOL { return true }
-    if c_function_pointer(st, ty) {
-        let types = member_types(st, ty)
-        if !c_layout_type(st, ivec_get(types, 0), true, true, depth + 1) { return false }
+    if c_function_pointer(decl_scope, ty) {
+        let types = member_types(decl_scope, ty)
+        if !c_layout_type(input_scope, decl_scope, ivec_get(types, 0), true, true, depth + 1) { return false }
         let mut i = 2
         while i < ivec_len(types) {
-            if !c_layout_type(st, ivec_get(types, i), false, true, depth + 1) { return false }
+            if !c_layout_type(input_scope, decl_scope, ivec_get(types, i), false, true, depth + 1) { return false }
             i += 1
         }
         return true
     }
-    if aggregate_kind(st, ty) == AGG_ARRAY {
-        return !direct && type_component(st, ty, 1) > 0 &&
-            c_layout_type(st, type_component(st, ty, 0), false, false, depth + 1)
+    if aggregate_kind(decl_scope, ty) == AGG_ARRAY {
+        return !direct && type_component(decl_scope, ty, 1) > 0 &&
+            c_layout_type(input_scope, decl_scope, type_component(decl_scope, ty, 0), false, false, depth + 1)
     }
-    if aggregate_kind(st, ty) != AGG_C_STRUCT { return false }
-    let entry = aggregate_entry(st, ty)
-    let fields = member_types(st, ty)
+    if aggregate_kind(decl_scope, ty) != AGG_C_STRUCT { return false }
+    let entry = aggregate_entry(decl_scope, ty)
+    let fields = member_types(decl_scope, ty)
     if ivec_len(fields) == 0 || has_decl_flag(ivec_get(entry, 7), 8) { return false }
     let mut i = 0
     while i < ivec_len(fields) {
-        if !c_layout_type(st, ivec_get(fields, i), false, false, depth + 1) { return false }
+        if !c_layout_type(input_scope, decl_scope, ivec_get(fields, i), false, false, depth + 1) { return false }
         i += 1
     }
     return true
 }
 
-fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
-    let name = svec_get(decl_table_of(st).fn_names, id)
-    let signature_name = kir_function_name(st, name)
+fn emit_function_attributes(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, external: bool) {
+    let name = svec_get(decl_table_of(decl_scope).fn_names, id)
+    let signature_name = kir_function_name(decl_scope, request_scope, name)
     let prefix = "ATTR fn " + signature_name + " "
-    let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    let defining_pkg = package_name(st, pos)
-    if qualified_package(st, token_package(source_snapshot_of(st), pos)) && has_decl_flag(flags, 16) && !is_extern_c(flags) {
-        emit_line(st, prefix + "package_abi")
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    let defining_pkg = package_name(input_scope, pos)
+    if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) && has_decl_flag(flags, 16) && !is_extern_c(flags) {
+        emit_line(emit_scope, report_scope, prefix + "package_abi")
     }
     if external && is_extern_c(flags) && str_eq(defining_pkg, "std.math") {
-        emit_line(st, prefix + "wasm_math_intrinsic")
+        emit_line(emit_scope, report_scope, prefix + "wasm_math_intrinsic")
     }
     if (has_decl_flag(flags, 128) && is_rt_package_name(defining_pkg)) ||
         (str_starts_with(name, "$impl.") && has_decl_flag(effect_mask(flags), 1)) {
-        emit_line(st, prefix + "no_suspend")
+        emit_line(emit_scope, report_scope, prefix + "no_suspend")
     }
-    let hint = function_annotation(st, id, "inline")
-    if function_annotation(st, id, "no_sanitize") != 0 {
-        emit_line(st, prefix + "no_sanitize")
+    let hint = function_annotation(input_scope, decl_scope, id, "inline")
+    if function_annotation(input_scope, decl_scope, id, "no_sanitize") != 0 {
+        emit_line(emit_scope, report_scope, prefix + "no_sanitize")
     } else if hint != 0 {
-        let mode = annotation_mode(st, hint)
+        let mode = annotation_mode(input_scope, hint)
         let mut attr = "inlinehint"
         if str_eq(mode, "always") { attr = "alwaysinline" }
         if str_eq(mode, "never") { attr = "noinline" }
-        emit_line(st, prefix + attr)
+        emit_line(emit_scope, report_scope, prefix + attr)
     } else if !external && (has_decl_flag(flags, 1) || has_decl_flag(flags, 64)) {
-        let ptypes = fn_param_types(st, id)
+        let ptypes = fn_param_types(decl_scope, id)
         let mut has_small_struct = false
         let mut pi: i64 = 0
         while pi < ivec_len(ptypes) {
             let pty = ivec_get(ptypes, pi)
-            if is_struct_type(st, pty) && estimate_static_type_bytes(st, pty, 0) <= 64 {
+            if is_struct_type(decl_scope, pty) && estimate_static_type_bytes(decl_scope, pty, 0) <= 64 {
                 has_small_struct = true
                 break
             }
             pi += 1
         }
-        if has_small_struct { emit_line(st, prefix + "inlinehint") }
+        if has_small_struct { emit_line(emit_scope, report_scope, prefix + "inlinehint") }
     }
-    if function_annotation(st, id, "cold") != 0 { emit_line(st, prefix + "cold") }
-    if function_annotation(st, id, "hot") != 0 { emit_line(st, prefix + "hot") }
-    let exporting = function_annotation(st, id, "export")
+    if function_annotation(input_scope, decl_scope, id, "cold") != 0 { emit_line(emit_scope, report_scope, prefix + "cold") }
+    if function_annotation(input_scope, decl_scope, id, "hot") != 0 { emit_line(emit_scope, report_scope, prefix + "hot") }
+    let exporting = function_annotation(input_scope, decl_scope, id, "export")
     if exporting == 0 { return }
     let pos = ivec_get(exporting, 0)
-    let types = fn_param_types(st, id)
-    let mut compatible = !external && !has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 1024) &&
-        !has_receiver(decl_table_of(st), id) && c_abi_type(st, fn_ret(decl_table_of(st), id), true)
+    let types = fn_param_types(decl_scope, id)
+    let mut compatible = !external && !has_decl_flag(ivec_get(decl_table_of(decl_scope).fn_flags, id), 1024) &&
+        !has_receiver(decl_table_of(decl_scope), id) && c_abi_type(input_scope, decl_scope, fn_ret(decl_table_of(decl_scope), id), true)
     let mut i = 0
     while compatible && i < ivec_len(types) {
         let param = ivec_get(types, i)
-        compatible = c_abi_type(st, param, false) &&
-            ivec_get(ivec_get(decl_table_of(st).fn_param_mut, id), i) == 0 && ivec_get(ivec_get(decl_table_of(st).fn_moves, id), i) == 0
+        compatible = c_abi_type(input_scope, decl_scope, param, false) &&
+            ivec_get(ivec_get(decl_table_of(decl_scope).fn_param_mut, id), i) == 0 && ivec_get(ivec_get(decl_table_of(decl_scope).fn_moves, id), i) == 0
         i += 1
     }
-    let symbol = export_symbol(st, exporting, id)
+    let symbol = export_symbol(input_scope, decl_scope, emit_scope, exporting, id)
     if !compatible || str_eq(name, "main") {
-        report_error_at(st, pos, "E0817", "export signature or symbol is incompatible with the C ABI")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0817", "export signature or symbol is incompatible with the C ABI")
         return
     }
-    if str_eq(symbol, "main") || str_starts_with(symbol, "keel_fn_") || pattern_keys_have(decl_table_of(st).export_symbols, symbol) {
-        report_error_at(st, pos, "E0818", "duplicate exported symbol `" + symbol + "`")
+    if str_eq(symbol, "main") || str_starts_with(symbol, "keel_fn_") || pattern_keys_have(decl_table_of(decl_scope).export_symbols, symbol) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0818", "duplicate exported symbol `" + symbol + "`")
         return
     }
     i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
         let other = ivec_get(declaration, 0)
-        if ivec_get(ivec_get(declaration, 1), 7) < 0 && str_eq(svec_get(decl_table_of(st).fn_names, other), symbol) {
-            report_error_at(st, pos, "E0818", "duplicate exported symbol `" + symbol + "`")
+        if ivec_get(ivec_get(declaration, 1), 7) < 0 && str_eq(svec_get(decl_table_of(decl_scope).fn_names, other), symbol) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0818", "duplicate exported symbol `" + symbol + "`")
             return
         }
         i += 1
     }
-    let _export = svec_push(decl_table_of(st).export_symbols, symbol)
-    emit_line(st, prefix + "export " + bmeta_quote(symbol))
+    let _export = svec_push(decl_table_of(decl_scope).export_symbols, symbol)
+    emit_line(emit_scope, report_scope, prefix + "export " + bmeta_quote(symbol))
 }
 
-fn must_tail_valid(st: CompilerState, value: String) -> bool {
-    let parent = body_frame_of(st).current_fn_id
-    let target = lookup_fn(decl_table_of(st), kir_direct_target(value))
-    return target >= 0 && parent >= 0 && flow_defer_count(st) == 0 &&
-        fn_ret(decl_table_of(st), parent) == fn_ret(decl_table_of(st), target) &&
-        same_numbers(fn_param_types(st, parent), fn_param_types(st, target))
+fn must_tail_valid(decl_scope: DeclScope, frame_scope: FrameScope, value: String) -> bool {
+    let parent = body_frame_of(frame_scope).current_fn_id
+    let target = lookup_fn(decl_table_of(decl_scope), kir_direct_target(value))
+    return target >= 0 && parent >= 0 && flow_defer_count(frame_scope) == 0 &&
+        fn_ret(decl_table_of(decl_scope), parent) == fn_ret(decl_table_of(decl_scope), target) &&
+        same_numbers(fn_param_types(decl_scope, parent), fn_param_types(decl_scope, target))
 }
 
-fn zero_sized_field(st: CompilerState, ty: i64, depth: i64) -> bool {
+fn zero_sized_field(decl_scope: DeclScope, ty: i64, depth: i64) -> bool {
     if ty == TY_VOID { return true }
-    if depth >= MAX_ZERO_SIZED_DEPTH || !is_struct_type(st, ty) { return false }
-    let types = member_types(st, ty)
+    if depth >= MAX_ZERO_SIZED_DEPTH || !is_struct_type(decl_scope, ty) { return false }
+    let types = member_types(decl_scope, ty)
     let mut i = 0
     while i < ivec_len(types) {
-        if !zero_sized_field(st, ivec_get(types, i), depth + 1) { return false }
+        if !zero_sized_field(decl_scope, ivec_get(types, i), depth + 1) { return false }
         i += 1
     }
     return true
 }
 
-fn type_layout_attributes(st: CompilerState, ty: i64, validate: bool) -> String {
-    let kind = aggregate_kind(st, ty)
+fn type_layout_attributes(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, validate: bool) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
     let out = buf_new()
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
-    let name = aggregate_name(st, ty)
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    let name = aggregate_name(decl_scope, ty)
     let mut prefix = "ATTR struct " + name
     if kind == AGG_ENUM { prefix = "ATTR enum " + name }
-    let repr = annotation_named(st, pos - 1, "repr")
+    let repr = annotation_named(decl_scope, pos - 1, "repr")
     if repr != 0 {
-        let mode = annotation_mode(st, repr)
+        let mode = annotation_mode(input_scope, repr)
         if validate && str_eq(mode, "transparent") {
-            let types = member_types(st, ty)
+            let types = member_types(decl_scope, ty)
             let mut nonzero = 0
             let mut i = 0
             while i < ivec_len(types) {
-                if !zero_sized_field(st, ivec_get(types, i), 0) { nonzero += 1 }
+                if !zero_sized_field(decl_scope, ivec_get(types, i), 0) { nonzero += 1 }
                 i += 1
             }
             if nonzero != 1 {
-                report_error_at(st, ivec_get(repr, 0), "E0815", "transparent representation requires exactly one non-zero-sized field")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(repr, 0), "E0815", "transparent representation requires exactly one non-zero-sized field")
             }
         }
         if validate && kind == AGG_ENUM {
-            let count = svec_len(member_names(st, ty))
+            let count = svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
             if (str_eq(mode, "u8") && count > MAX_ENUM_U8_VARIANTS) ||
                 (str_eq(mode, "u16") && count > MAX_ENUM_U16_VARIANTS) {
-                report_error_at(st, ivec_get(repr, 0), "E0815", "enum discriminant exceeds declared representation")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(repr, 0), "E0815", "enum discriminant exceeds declared representation")
             }
         }
         // The original STRUCT_C record already encodes repr(c).
         if kind != AGG_C_STRUCT || !str_eq(mode, "c") { buf_push_str(out, "\n" + prefix + " repr " + mode) }
     }
-    let align = annotation_named(st, pos - 1, "align")
+    let align = annotation_named(decl_scope, pos - 1, "align")
     if align != 0 {
-        buf_push_str(out, "\n" + prefix + " align " + i64_text(annotation_small_integer(st, ivec_get(align, 1))))
+        buf_push_str(out, "\n" + prefix + " align " + i64_text(annotation_small_integer(input_scope, ivec_get(align, 1))))
     }
     if kind != AGG_ENUM {
-        let fields = ivec_get(aggregate_entry(st, ty), 12)
+        let fields = ivec_get(aggregate_entry(decl_scope, ty), 12)
         let mut i = 0
         while i < ivec_len(fields) {
             let field = ivec_get(ivec_get(fields, i), 0)
-            let placement = annotation_named(st, field, "align")
+            let placement = annotation_named(decl_scope, field, "align")
             if placement != 0 {
-                let alignment = annotation_small_integer(st, ivec_get(placement, 1))
-                buf_push_str(out, "\nATTR field " + name + " " + svec_get(member_names(st, ty), i) + " align " + i64_text(alignment))
+                let alignment = annotation_small_integer(input_scope, ivec_get(placement, 1))
+                buf_push_str(out, "\nATTR field " + name + " " + svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), i) + " align " + i64_text(alignment))
             }
             i += 1
         }
@@ -779,16 +779,16 @@ fn cache_invariant_callee_allowed(callee_flags: i64, callee_effect_mask: i64) ->
 
 // W-Lock (KOV-1316-ext): Detect `@sync_lock_guard` structs and report local `@no_suspend`
 // violations with full suspending call-chain attribution (0 runtime cost).
-fn type_is_sync_lock_guard(st: CompilerState, ty: i64) -> bool {
-    if aggregate_kind(st, ty) != AGG_STRUCT { return false }
-    let entry = aggregate_entry(st, ty)
+fn type_is_sync_lock_guard(decl_scope: DeclScope, ty: i64) -> bool {
+    if aggregate_kind(decl_scope, ty) != AGG_STRUCT { return false }
+    let entry = aggregate_entry(decl_scope, ty)
     if entry == 0 { return false }
-    return annotation_named(st, ivec_get(entry, 0) - 1, "sync_lock_guard") != 0
+    return annotation_named(decl_scope, ivec_get(entry, 0) - 1, "sync_lock_guard") != 0
 }
 
-fn report_sync_lock_guard_suspend(st: CompilerState, call_pos: i64, guard_var: String,
+fn report_sync_lock_guard_suspend(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, call_pos: i64, guard_var: String,
                                   guard_type: String, suspend_chain: String) {
-    report_error_at(st, call_pos, "E0975",
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, call_pos, "E0975",
         "cannot suspend while `@sync_lock_guard` `" + guard_var + "` (" + guard_type +
         ") is live in lexical scope; suspend chain: " + suspend_chain)
 }
@@ -803,70 +803,70 @@ const BODY_EFFECT_IMPURE: i64 = 4
 const BODY_EFFECT_IO: i64 = 32
 const BODY_EFFECT_ALL: i64 = BODY_GUARANTEES | BODY_EFFECT_IO
 
-fn bundled_effect_declaration(st: CompilerState, pos: i64) -> bool {
-    return pos >= 0 && contains_number(source_snapshot_of(st).bundled_effect_modules, token_package(source_snapshot_of(st), pos))
+fn bundled_effect_declaration(input_scope: InputScope, pos: i64) -> bool {
+    return pos >= 0 && contains_number(source_snapshot_of(input_scope).bundled_effect_modules, token_package(source_snapshot_of(input_scope), pos))
 }
 
-fn add_effect_node(st: CompilerState, flags: i64, pos: i64, name: String) -> i64 {
-    st_effect_nodes(st).push(BodyEffectNode {
+fn add_effect_node(frame_scope: FrameScope, flags: i64, pos: i64, name: String) -> i64 {
+    st_effect_nodes(frame_scope).push(BodyEffectNode {
         flags: flags, pos: pos, name: name, edges: Vec[BodyEffectEdge].new(), mask: 0,
     })
-    return st_effect_nodes(st).len()
+    return st_effect_nodes(frame_scope).len()
 }
 
-fn function_effect_node(st: CompilerState, id: i64) -> i64 {
-    let existing = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
+fn function_effect_node(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, id: i64) -> i64 {
+    let existing = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id)
     if existing != 0 { return existing }
-    let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    let node = add_effect_node(st, ivec_get(decl_table_of(st).fn_flags, id), pos, token_text(token_buffer_of(st), pos))
-    ivec_set(effect_graph_of(st).fn_effect_nodes, id, node)
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    let node = add_effect_node(frame_scope, ivec_get(decl_table_of(decl_scope).fn_flags, id), pos, token_text(token_buffer_of(input_scope), pos))
+    ivec_set(effect_graph_of(frame_scope).fn_effect_nodes, id, node)
     return node
 }
 
-fn add_effect_edge(st: CompilerState, edge: BodyEffectEdge) {
-    let scope = body_frame_of(st).effect_scope
-    if scope != 0 && edge.mask != 0 && diagnostic_scope_of(st).suppress_diagnostics == 0 {
-        st_effect_nodes(st).index_get(scope - 1).edges.push(edge)
+fn add_effect_edge(frame_scope: FrameScope, report_scope: ReportScope, edge: BodyEffectEdge) {
+    let scope = body_frame_of(frame_scope).effect_scope
+    if scope != 0 && edge.mask != 0 && diagnostic_scope_of(report_scope).suppress_diagnostics == 0 {
+        st_effect_nodes(frame_scope).index_get(scope - 1).edges.push(edge)
     }
 }
 
-fn note_body_effect(st: CompilerState, pos: i64, name: String, mask: i64) {
-    add_effect_edge(st, BodyEffectEdge { target: 0, mask: mask, pos: pos, name: name })
+fn note_body_effect(frame_scope: FrameScope, report_scope: ReportScope, pos: i64, name: String, mask: i64) {
+    add_effect_edge(frame_scope, report_scope, BodyEffectEdge { target: 0, mask: mask, pos: pos, name: name })
 }
 
 // Drop inherits public visibility, but each implementation supplies its
 // own effects. Keep all edges so callers still inherit actual body effects.
-fn set_drop_effect_contract(st: CompilerState, node_id: i64) {
-    let mut node = st_effect_nodes(st).index_get(node_id - 1)
+fn set_drop_effect_contract(frame_scope: FrameScope, node_id: i64) {
+    let mut node = st_effect_nodes(frame_scope).index_get(node_id - 1)
     node.drop_impl = true
-    let _stored = st_effect_nodes(st).set(node_id - 1, node)
+    let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
 }
 
-fn set_body_effect_contract(st: CompilerState, node_id: i64, pure_closure: bool, trait_no_io: bool) {
-    let mut node = st_effect_nodes(st).index_get(node_id - 1)
+fn set_body_effect_contract(frame_scope: FrameScope, node_id: i64, pure_closure: bool, trait_no_io: bool) {
+    let mut node = st_effect_nodes(frame_scope).index_get(node_id - 1)
     node.pure_closure = pure_closure
     node.trait_no_io = trait_no_io
-    let _stored = st_effect_nodes(st).set(node_id - 1, node)
+    let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
 }
 
-fn body_effect_dependency(st: CompilerState, pos: i64, name: String, node: i64, mask: i64) {
+fn body_effect_dependency(frame_scope: FrameScope, report_scope: ReportScope, pos: i64, name: String, node: i64, mask: i64) {
     let edge = BodyEffectEdge { target: node, mask: mask, pos: pos, name: name }
-    add_effect_edge(st, edge)
-    let callback = body_frame_of(st).checking_effect_argument != 0
-    let required = (if callback { call_effect_requirements(body_frame_of(st)) }
-        else { declared_effect_mask(body_frame_of(st).current_fn_flags) }) & mask & BODY_GUARANTEES
-    if required != 0 && diagnostic_scope_of(st).suppress_diagnostics == 0 {
-        st_effect_checks(st).push(BodyEffectCheck {
-            edge: edge, required: required, template: body_frame_of(st).template_depth > 0, callback: callback,
+    add_effect_edge(frame_scope, report_scope, edge)
+    let callback = body_frame_of(frame_scope).checking_effect_argument != 0
+    let required = (if callback { call_effect_requirements(body_frame_of(frame_scope)) }
+        else { declared_effect_mask(body_frame_of(frame_scope).current_fn_flags) }) & mask & BODY_GUARANTEES
+    if required != 0 && diagnostic_scope_of(report_scope).suppress_diagnostics == 0 {
+        st_effect_checks(frame_scope).push(BodyEffectCheck {
+            edge: edge, required: required, template: body_frame_of(frame_scope).template_depth > 0, callback: callback,
         })
     }
 }
 
-fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
-    let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    if !bundled_effect_declaration(st, pos) { return false }
-    let owner = package_name(st, pos)
-    let name = token_text(token_buffer_of(st), pos)
+fn modeled_non_io_foreign(input_scope: InputScope, decl_scope: DeclScope, id: i64, flags: i64) -> bool {
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    if !bundled_effect_declaration(input_scope, pos) { return false }
+    let owner = package_name(input_scope, pos)
+    let name = token_text(token_buffer_of(input_scope), pos)
     if (owner == "core.atomic" || owner == "rt.atomic") && is_rt_atomic_intrinsic_symbol(name) {
         return true
     }
@@ -937,158 +937,158 @@ fn requires_public_io_annotation(flags: i64, name: String) -> bool {
     return has_decl_flag(flags, 16) && !str_eq(name, "main")
 }
 
-fn infer_local_body_effects(st: CompilerState, pos: i64, id: i64) -> bool {
-    let node = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
-    if node > 0 && st_effect_nodes(st).index_get(node - 1).drop_impl { return true }
-    let decl = ivec_get(decl_table_of(st).fn_positions, id)
-    let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(token_buffer_of(st), decl) &&
-        !requires_public_io_annotation(flags, token_text(token_buffer_of(st), decl)) &&
+fn infer_local_body_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64, id: i64) -> bool {
+    let node = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id)
+    if node > 0 && st_effect_nodes(frame_scope).index_get(node - 1).drop_impl { return true }
+    let decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(token_buffer_of(input_scope), decl) &&
+        !requires_public_io_annotation(flags, token_text(token_buffer_of(input_scope), decl)) &&
         !has_decl_flag(flags, DECL_EFFECTS_OF) &&
-        same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), decl))
+        same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), pos), token_package(source_snapshot_of(input_scope), decl))
 }
 
-fn bounded_diagnostic_entry(st: CompilerState, id: i64) -> bool {
-    let decl = ivec_get(decl_table_of(st).fn_positions, id)
-    if !bundled_effect_declaration(st, decl) || metadata_declaration(token_buffer_of(st), decl) { return false }
-    let package = package_name(st, decl)
-    let name = token_text(token_buffer_of(st), decl)
+fn bounded_diagnostic_entry(input_scope: InputScope, decl_scope: DeclScope, id: i64) -> bool {
+    let decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    if !bundled_effect_declaration(input_scope, decl) || metadata_declaration(token_buffer_of(input_scope), decl) { return false }
+    let package = package_name(input_scope, decl)
+    let name = token_text(token_buffer_of(input_scope), decl)
     if package == "core.obs.log_export" { return name == "export_log_submit_bounded" }
-    if package != "std.obs" || !has_receiver(decl_table_of(st), id) { return false }
-    let receiver = aggregate_base_name(st, ivec_get(fn_param_types(st, id), 0))
+    if package != "std.obs" || !has_receiver(decl_table_of(decl_scope), id) { return false }
+    let receiver = aggregate_base_name(input_scope, decl_scope, ivec_get(fn_param_types(decl_scope, id), 0))
     if receiver == "SelfBoundedLogger" { return name == "emit_bounded" }
     return receiver == "Logger" &&
         (name == "emit_at" || name == "debug" || name == "info" || name == "warn" || name == "error" ||
          name == "debug_msg" || name == "info_msg" || name == "warn_msg" || name == "error_msg")
 }
 
-fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: String, effects: i64, lazy: bool) {
-    let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    let decl = ivec_get(decl_table_of(st).fn_positions, id)
+fn check_resolved_call_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64, name: String, effects: i64, lazy: bool) {
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    let decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
     let explicit_io = has_decl_flag(flags, DECL_IO)
-    if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
-        note_body_effect(st, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+    if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags)) {
+        note_body_effect(frame_scope, report_scope, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
     }
-    if !lazy && body_frame_of(st).effect_scope != 0 && infer_local_body_effects(st, pos, id) {
-        let caller = body_frame_of(st).current_fn_id
+    if !lazy && body_frame_of(frame_scope).effect_scope != 0 && infer_local_body_effects(input_scope, decl_scope, frame_scope, pos, id) {
+        let caller = body_frame_of(frame_scope).current_fn_id
         // Scoped fields become part of the diagnostic record. Keep their
         // allocation, suspension and I/O effects visible to the log caller.
         let captures_log_fields = caller >= 0 && name == "scoped_log_fields" &&
-            package_name(st, decl) == "std.obs" && bundled_effect_declaration(st, decl) &&
-            bounded_diagnostic_entry(st, caller)
+            package_name(input_scope, decl) == "std.obs" && bundled_effect_declaration(input_scope, decl) &&
+            bounded_diagnostic_entry(input_scope, decl_scope, caller)
         let mask = if captures_log_fields { BODY_EFFECT_ALL & ~BODY_EFFECT_IMPURE } else { BODY_EFFECT_ALL }
-        body_effect_dependency(st, pos, name, function_effect_node(st, id), mask)
+        body_effect_dependency(frame_scope, report_scope, pos, name, function_effect_node(input_scope, decl_scope, frame_scope, id), mask)
         // Guard and lock checking still uses the point-of-call contract and
         // liveness. Inferred facts here only discharge function annotations.
         if !has_decl_flag(effects, 1) {
-            if body_frame_of(st).guard_depth > 0 {
-                report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
+            if body_frame_of(frame_scope).guard_depth > 0 {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
             }
-            check_live_sync_lock_guards(st, pos, name)
+            check_live_sync_lock_guards(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, name)
         }
         return
     }
-    if !explicit_io && !lazy && body_frame_of(st).effect_scope != 0 && bounded_diagnostic_entry(st, id) {
+    if !explicit_io && !lazy && body_frame_of(frame_scope).effect_scope != 0 && bounded_diagnostic_entry(input_scope, decl_scope, id) {
         // Follow the actual bounded logging path on this target. The caller's
         // operands and the callee's allocation and suspension checks still run.
-        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
-        check_call_effects(st, pos, name, effects | BODY_EFFECT_IMPURE)
+        body_effect_dependency(frame_scope, report_scope, pos, name, function_effect_node(input_scope, decl_scope, frame_scope, id), BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+        check_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects | BODY_EFFECT_IMPURE)
         return
     }
-    if !explicit_io { note_resolved_io_body(st, pos, id, name) }
-    check_call_effects(st, pos, name, effects)
+    if !explicit_io { note_resolved_io_body(input_scope, decl_scope, frame_scope, report_scope, pos, id, name) }
+    check_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects)
 }
 
-fn note_resolved_io_body(st: CompilerState, pos: i64, id: i64, name: String) {
-    let decl = ivec_get(decl_table_of(st).fn_positions, id)
-    let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    if body_frame_of(st).effect_scope != 0 && decl >= 0 && !is_extern_c(flags) &&
-        !metadata_declaration(token_buffer_of(st), decl) &&
-        (!requires_public_io_annotation(flags, token_text(token_buffer_of(st), decl)) || bundled_effect_declaration(st, decl)) {
-        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO)
+fn note_resolved_io_body(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, id: i64, name: String) {
+    let decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    if body_frame_of(frame_scope).effect_scope != 0 && decl >= 0 && !is_extern_c(flags) &&
+        !metadata_declaration(token_buffer_of(input_scope), decl) &&
+        (!requires_public_io_annotation(flags, token_text(token_buffer_of(input_scope), decl)) || bundled_effect_declaration(input_scope, decl)) {
+        body_effect_dependency(frame_scope, report_scope, pos, name, function_effect_node(input_scope, decl_scope, frame_scope, id), BODY_EFFECT_IO)
     }
 }
 
-fn remember_effect_callable(st: CompilerState, value: String, target: i64) -> String {
-    if target != 0 && (body_frame_of(st).effect_scope != 0 || contract_table_of(st).contract_context != 0) {
+fn remember_effect_callable(decl_scope: DeclScope, frame_scope: FrameScope, value: String, target: i64) -> String {
+    if target != 0 && (body_frame_of(frame_scope).effect_scope != 0 || contract_table_of(decl_scope).contract_context != 0) {
         let encoded = if target > 0 { target * 2 } else { -target * 2 + 1 }
-        sym_index_insert(effect_graph_of(st).callable_effect_index, value, encoded)
+        sym_index_insert(effect_graph_of(frame_scope).callable_effect_index, value, encoded)
     }
     return value
 }
 
-fn effect_callable(st: CompilerState, value: String) -> i64 {
+fn effect_callable(frame_scope: FrameScope, value: String) -> i64 {
     if str_starts_with(value, "(var ") && str_at(value, str_len(value) - 1) == 41 {
         let name = str_slice(value, 5, str_len(value) - 1)
-        let mut binding = var_count(st) - 1
+        let mut binding = var_count(frame_scope) - 1
         while binding >= 0 {
-            if str_eq(svec_get(local_table_of(st).var_kir_names, binding), name) {
-                return ivec_get(effect_graph_of(st).var_effect_nodes, binding)
+            if str_eq(svec_get(local_table_of(frame_scope).var_kir_names, binding), name) {
+                return ivec_get(effect_graph_of(frame_scope).var_effect_nodes, binding)
             }
             binding -= 1
         }
     }
-    let encoded = sym_index_find(effect_graph_of(st).callable_effect_index, value)
+    let encoded = sym_index_find(effect_graph_of(frame_scope).callable_effect_index, value)
     if encoded < 0 { return 0 }
     return if encoded % 2 == 0 { encoded / 2 } else { -(encoded / 2) }
 }
 
-fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
-    let target = effect_callable(st, value)
+fn check_indirect_call_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, value: String, effects: i64) {
+    let target = effect_callable(frame_scope, value)
     if target > 0 {
-        let decl = ivec_get(decl_table_of(st).fn_positions, target - 1)
-        let callee = if decl < 0 { svec_get(decl_table_of(st).fn_names, target - 1) } else { token_text(token_buffer_of(st), decl) }
-        check_resolved_call_effects(st, pos, target - 1, callee, effects, false)
-    } else if target < 0 && body_frame_of(st).effect_scope != 0 {
-        body_effect_dependency(st, pos, name, -target, BODY_EFFECT_ALL)
-        if !has_decl_flag(effects, 1) { check_live_sync_lock_guards(st, pos, name) }
-        if body_frame_of(st).guard_depth > 0 { validate_call_effects(st, pos, name, effects) }
+        let decl = ivec_get(decl_table_of(decl_scope).fn_positions, target - 1)
+        let callee = if decl < 0 { svec_get(decl_table_of(decl_scope).fn_names, target - 1) } else { token_text(token_buffer_of(input_scope), decl) }
+        check_resolved_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, target - 1, callee, effects, false)
+    } else if target < 0 && body_frame_of(frame_scope).effect_scope != 0 {
+        body_effect_dependency(frame_scope, report_scope, pos, name, -target, BODY_EFFECT_ALL)
+        if !has_decl_flag(effects, 1) { check_live_sync_lock_guards(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, name) }
+        if body_frame_of(frame_scope).guard_depth > 0 { validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects) }
     } else {
-        if !forwarded_effect_parameter(st, value) && (!has_decl_flag(effects, 4) || has_decl_flag(effects, FN_ABI_EXTERN_C)) {
-            note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
+        if !forwarded_effect_parameter(decl_scope, frame_scope, value) && (!has_decl_flag(effects, 4) || has_decl_flag(effects, FN_ABI_EXTERN_C)) {
+            note_body_effect(frame_scope, report_scope, pos, name + " (unknown callback)", BODY_EFFECT_IO)
         }
         // Selected arguments are charged to the call site, not the
         // unconditional body of a forwarding wrapper.
-        if forwarded_effect_parameter(st, value) { validate_call_effects(st, pos, name, effects) }
-        else { check_call_effects(st, pos, name, effects) }
+        if forwarded_effect_parameter(decl_scope, frame_scope, value) { validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects) }
+        else { check_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects) }
     }
 }
 
-fn note_indirect_io(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
-    if forwarded_effect_parameter(st, value) { return }
-    let target = effect_callable(st, value)
+fn note_indirect_io(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, name: String, value: String, effects: i64) {
+    if forwarded_effect_parameter(decl_scope, frame_scope, value) { return }
+    let target = effect_callable(frame_scope, value)
     if target > 0 {
         let id = target - 1
-        let flags = ivec_get(decl_table_of(st).fn_flags, id)
-        if has_decl_flag(flags, DECL_IO) || ivec_get(decl_table_of(st).fn_positions, id) < 0 ||
-            (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
-            note_body_effect(st, pos, name, BODY_EFFECT_IO)
+        let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        if has_decl_flag(flags, DECL_IO) || ivec_get(decl_table_of(decl_scope).fn_positions, id) < 0 ||
+            (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags)) {
+            note_body_effect(frame_scope, report_scope, pos, name, BODY_EFFECT_IO)
         } else {
-            note_resolved_io_body(st, pos, id, name)
+            note_resolved_io_body(input_scope, decl_scope, frame_scope, report_scope, pos, id, name)
         }
     } else if target < 0 {
-        body_effect_dependency(st, pos, name, -target, BODY_EFFECT_IO)
+        body_effect_dependency(frame_scope, report_scope, pos, name, -target, BODY_EFFECT_IO)
     } else if !has_decl_flag(effects, 4) || has_decl_flag(effects, FN_ABI_EXTERN_C) {
-        note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
+        note_body_effect(frame_scope, report_scope, pos, name + " (unknown callback)", BODY_EFFECT_IO)
     }
 }
 
-fn effect_edge_mask(st: CompilerState, edge: BodyEffectEdge) -> i64 {
+fn effect_edge_mask(frame_scope: FrameScope, edge: BodyEffectEdge) -> i64 {
     if edge.target == 0 { return edge.mask }
-    return edge.mask & st_effect_nodes(st).index_get(edge.target - 1).mask
+    return edge.mask & st_effect_nodes(frame_scope).index_get(edge.target - 1).mask
 }
 
-fn infer_effect_component(st: CompilerState, members: Vec[i64]) {
+fn infer_effect_component(frame_scope: FrameScope, members: Vec[i64]) {
     let mut changed = true
     while changed {
         changed = false
         for member in members {
-            let mut node = st_effect_nodes(st).index_get(member)
+            let mut node = st_effect_nodes(frame_scope).index_get(member)
             let mut mask = node.mask
-            for edge in node.edges { mask = mask | effect_edge_mask(st, edge) }
+            for edge in node.edges { mask = mask | effect_edge_mask(frame_scope, edge) }
             if mask != node.mask {
                 node.mask = mask
-                let _stored = st_effect_nodes(st).set(member, node)
+                let _stored = st_effect_nodes(frame_scope).set(member, node)
                 changed = true
             }
         }
@@ -1097,14 +1097,14 @@ fn infer_effect_component(st: CompilerState, members: Vec[i64]) {
 
 // Tarjan orders components after their dependencies. Masked edges can
 // carry different facts even inside one component, so solve each to a fixed point.
-fn infer_body_effects(st: CompilerState) {
-    let count = st_effect_nodes(st).len()
+fn infer_body_effects(frame_scope: FrameScope) {
+    let count = st_effect_nodes(frame_scope).len()
     let dependencies = Vec[Vec[i64]].with_capacity(count)
     let roots = Vec[i64].with_capacity(count)
     defer { dependencies.drop(); roots.drop() }
     for index in 0..count {
         let targets = Vec[i64].new()
-        for edge in st_effect_nodes(st).index_get(index).edges {
+        for edge in st_effect_nodes(frame_scope).index_get(index).edges {
             if edge.target != 0 { targets.push(edge.target - 1) }
         }
         dependencies.push(targets)
@@ -1112,25 +1112,25 @@ fn infer_body_effects(st: CompilerState) {
     }
     match scc_dependency_batches(dependencies, roots) {
         Ok(batches) => {
-            for members in batches { infer_effect_component(st, members); members.drop() }
+            for members in batches { infer_effect_component(frame_scope, members); members.drop() }
             batches.drop()
         },
         Err(_) => {
             // All graph edges are allocated by add_effect_node.
             // If this invariant fails, conservatively withhold every guarantee.
             for index in roots {
-                let mut node = st_effect_nodes(st).index_get(index)
+                let mut node = st_effect_nodes(frame_scope).index_get(index)
                 node.mask = BODY_EFFECT_ALL
-                let _stored = st_effect_nodes(st).set(index, node)
+                let _stored = st_effect_nodes(frame_scope).set(index, node)
             }
         },
     }
     for targets in dependencies { targets.drop() }
 }
 
-fn effect_trace(st: CompilerState, start: i64, mask: i64) -> String {
+fn effect_trace(frame_scope: FrameScope, start: i64, mask: i64) -> String {
     let seen = ivec_new()
-    for _ in 0..st_effect_nodes(st).len() { let _unused = ivec_push(seen, 0) }
+    for _ in 0..st_effect_nodes(frame_scope).len() { let _unused = ivec_push(seen, 0) }
     let queue = Vec[i64].new()
     let paths = Vec[String].new()
     defer { queue.drop(); paths.drop() }
@@ -1139,14 +1139,14 @@ fn effect_trace(st: CompilerState, start: i64, mask: i64) -> String {
     ivec_set(seen, start - 1, 1)
     let mut next: i64 = 0
     while next < queue.len() {
-        let node = st_effect_nodes(st).index_get(queue.index_get(next) - 1)
+        let node = st_effect_nodes(frame_scope).index_get(queue.index_get(next) - 1)
         let prefix = paths.index_get(next)
         for edge in node.edges {
-            if (effect_edge_mask(st, edge) & mask) == 0 { continue }
+            if (effect_edge_mask(frame_scope, edge) & mask) == 0 { continue }
             if edge.target == 0 { return prefix + edge.name }
             if ivec_get(seen, edge.target - 1) == 0 {
                 ivec_set(seen, edge.target - 1, 1)
-                let target = st_effect_nodes(st).index_get(edge.target - 1)
+                let target = st_effect_nodes(frame_scope).index_get(edge.target - 1)
                 queue.push(edge.target)
                 paths.push(prefix + target.name + " -> ")
             }
@@ -1156,13 +1156,13 @@ fn effect_trace(st: CompilerState, start: i64, mask: i64) -> String {
     return "unknown effect"
 }
 
-fn validate_body_effects(st: CompilerState) {
-    infer_body_effects(st)
-    for check in st_effect_checks(st) {
-        let missing = effect_edge_mask(st, check.edge) & check.required
+fn validate_body_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
+    infer_body_effects(frame_scope)
+    for check in st_effect_checks(frame_scope) {
+        let missing = effect_edge_mask(frame_scope, check.edge) & check.required
         if missing == 0 { continue }
         if check.scoped {
-            report_error_at(st, check.edge.pos, "E0943", "scoped mutable callback may suspend at `" + check.edge.name + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, "E0943", "scoped mutable callback may suspend at `" + check.edge.name + "`")
             continue
         }
         let effect = if (missing & BODY_EFFECT_SUSPEND) != 0 { BODY_EFFECT_SUSPEND }
@@ -1173,59 +1173,59 @@ fn validate_body_effects(st: CompilerState) {
             else if effect == BODY_EFFECT_ALLOC { "E0219" } else { "E0209" }
         let guarantee = if effect == BODY_EFFECT_SUSPEND { "@no_suspend" }
             else if effect == BODY_EFFECT_ALLOC { "@no_alloc" } else { "@pure" }
-        let node = st_effect_nodes(st).index_get(check.edge.target - 1)
-        report_error_at(st, check.edge.pos, code, "`" + guarantee + "` violation: " +
-            node.name + " -> " + effect_trace(st, check.edge.target, effect))
+        let node = st_effect_nodes(frame_scope).index_get(check.edge.target - 1)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, code, "`" + guarantee + "` violation: " +
+            node.name + " -> " + effect_trace(frame_scope, check.edge.target, effect))
     }
-    for index in 0..st_effect_nodes(st).len() {
-        let node = st_effect_nodes(st).index_get(index)
+    for index in 0..st_effect_nodes(frame_scope).len() {
+        let node = st_effect_nodes(frame_scope).index_get(index)
         if (node.mask & BODY_EFFECT_SUSPEND) != 0 && node.pos >= 0 &&
-            annotation_named(st, function_subject(st, node.pos), "no_sanitize") != 0 {
-            report_error_at(st, node.pos, "E0922", "`@no_sanitize` function may suspend: " +
-                node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_SUSPEND))
+            annotation_named(decl_scope, function_subject(input_scope, node.pos), "no_sanitize") != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0922", "`@no_sanitize` function may suspend: " +
+                node.name + " -> " + effect_trace(frame_scope, index + 1, BODY_EFFECT_SUSPEND))
         }
-        if bundled_effect_declaration(st, node.pos) { continue }
-        if node.generic_definition { validate_generic_body_effects(st, node, index + 1) }
+        if bundled_effect_declaration(input_scope, node.pos) { continue }
+        if node.generic_definition { validate_generic_body_effects(input_scope, frame_scope, report_scope, request_scope, node, index + 1) }
         if (node.mask & BODY_EFFECT_IO) == 0 { continue }
         if node.pure_closure {
-            report_error_at(st, node.pos, "E0209", "`@pure` closure may perform I/O: " +
-                effect_trace(st, index + 1, BODY_EFFECT_IO))
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0209", "`@pure` closure may perform I/O: " +
+                effect_trace(frame_scope, index + 1, BODY_EFFECT_IO))
         }
         let flags = node.flags
         if has_decl_flag(flags, DECL_IO) { continue }
         if node.trait_no_io {
-            report_error_at(st, node.pos, "E0238", "method `" + node.name +
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0238", "method `" + node.name +
                 "` may perform I/O through a non-`@io` trait contract: " +
-                node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_IO))
+                node.name + " -> " + effect_trace(frame_scope, index + 1, BODY_EFFECT_IO))
         } else if (!node.drop_impl && requires_public_io_annotation(flags, node.name)) || has_decl_flag(flags, 32) {
-            let io_trace = effect_trace(st, index + 1, BODY_EFFECT_IO)
-            report_error_at(st, node.pos, "E0238", "function `" + node.name +
+            let io_trace = effect_trace(frame_scope, index + 1, BODY_EFFECT_IO)
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0238", "function `" + node.name +
                 "` requires `@io`: " + node.name + " -> " + io_trace)
         }
     }
 }
 
-fn validate_generic_body_effects(st: CompilerState, node: BodyEffectNode, id: i64) {
+fn validate_generic_body_effects(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, node: BodyEffectNode, id: i64) {
     let missing = node.mask & declared_effect_mask(node.flags)
     if (missing & BODY_EFFECT_ALLOC) != 0 {
-        report_error_at(st, node.pos, "E0219", "`@no_alloc` violation: " +
-            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_ALLOC))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0219", "`@no_alloc` violation: " +
+            node.name + " -> " + effect_trace(frame_scope, id, BODY_EFFECT_ALLOC))
     }
     if (missing & BODY_EFFECT_SUSPEND) != 0 {
-        report_error_at(st, node.pos, "E0220", "`@no_suspend` violation: " +
-            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_SUSPEND))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0220", "`@no_suspend` violation: " +
+            node.name + " -> " + effect_trace(frame_scope, id, BODY_EFFECT_SUSPEND))
     }
     if (missing & BODY_EFFECT_IMPURE) != 0 && (node.mask & BODY_EFFECT_IO) == 0 {
-        report_error_at(st, node.pos, "E0209", "`@pure` violation: " +
-            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_IMPURE))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0209", "`@pure` violation: " +
+            node.name + " -> " + effect_trace(frame_scope, id, BODY_EFFECT_IMPURE))
     }
 }
 
-fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
-    let node = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
-    if node != 0 && (st_effect_nodes(st).index_get(node - 1).drop_impl ||
-        bundled_effect_declaration(st, ivec_get(decl_table_of(st).fn_positions, id))) {
-        let mask = st_effect_nodes(st).index_get(node - 1).mask
+fn body_effect_signature_flags(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, id: i64, flags: i64) -> i64 {
+    let node = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id)
+    if node != 0 && (st_effect_nodes(frame_scope).index_get(node - 1).drop_impl ||
+        bundled_effect_declaration(input_scope, ivec_get(decl_table_of(decl_scope).fn_positions, id))) {
+        let mask = st_effect_nodes(frame_scope).index_get(node - 1).mask
         if (mask & BODY_EFFECT_IO) != 0 {
             return add_decl_flag(flags & ~32, DECL_IO)
         }
@@ -1233,24 +1233,24 @@ fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
     return flags
 }
 
-fn validate_experimental(st: CompilerState, entry: i64, subject: i64, target: String) {
+fn validate_experimental(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, subject: i64, target: String) {
     let pos = ivec_get(entry, 0)
-    let owner = package_name(st, subject)
-    if !contains_number(source_snapshot_of(st).distribution_source_modules, token_package(source_snapshot_of(st), subject)) ||
+    let owner = package_name(input_scope, subject)
+    if !contains_number(source_snapshot_of(input_scope).distribution_source_modules, token_package(source_snapshot_of(input_scope), subject)) ||
         (!str_starts_with(owner, "std.") && !str_starts_with(owner, "x.")) {
-        report_error_at(st, pos, "E0920", "`@experimental` is reserved for bundled std and x packages")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0920", "`@experimental` is reserved for bundled std and x packages")
         return
     }
-    let args = annotation_arguments(token_buffer_of(st), entry)
-    let reason = annotation_argument_named(st, args, "reason")
-    if ivec_len(args) != 1 || !annotation_string_argument(token_buffer_of(st), reason) ||
-        annotation_blank(token_text(token_buffer_of(st), ivec_get(reason, 1))) {
-        report_error_at(st, pos, "E0803", "`@experimental` requires a nonblank reason string")
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
+    let reason = annotation_argument_named(input_scope, args, "reason")
+    if ivec_len(args) != 1 || !annotation_string_argument(token_buffer_of(input_scope), reason) ||
+        annotation_blank(token_text(token_buffer_of(input_scope), ivec_get(reason, 1))) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@experimental` requires a nonblank reason string")
         return
     }
-    let marker = svec_push(package_policy_of(st).experimental_reasons, template_text(token_text(token_buffer_of(st), ivec_get(reason, 1)))) + 1
-    if target == "package" { sym_index_insert(package_policy_of(st).experimental_packages, owner, marker) }
-    else { pair_index_insert(package_policy_of(st).experimental_items, subject, 0, marker) }
+    let marker = svec_push(package_policy_of(input_scope).experimental_reasons, template_text(token_text(token_buffer_of(input_scope), ivec_get(reason, 1)))) + 1
+    if target == "package" { sym_index_insert(package_policy_of(input_scope).experimental_packages, owner, marker) }
+    else { pair_index_insert(package_policy_of(input_scope).experimental_items, subject, 0, marker) }
 }
 
 // Resolve the entry project's manifest once. Imported files never change
@@ -1259,49 +1259,49 @@ fn initialize_experimental_policy(domain: FrontendPackagePolicy, root: String) {
     let _entry = svec_push(domain.experimental_roots, root)
 }
 
-fn experimental_opt_in(st: CompilerState, pos: i64, owner: String) -> bool {
-    if sym_index_find(package_policy_of(st).experimental_allowed, "") < 0 {
-        sym_index_insert(package_policy_of(st).experimental_allowed, "", 1)
-        if svec_len(package_policy_of(st).experimental_roots) == 0 { return false }
-        let root = svec_get(package_policy_of(st).experimental_roots, 0)
+fn experimental_opt_in(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: String) -> bool {
+    if sym_index_find(package_policy_of(input_scope).experimental_allowed, "") < 0 {
+        sym_index_insert(package_policy_of(input_scope).experimental_allowed, "", 1)
+        if svec_len(package_policy_of(input_scope).experimental_roots) == 0 { return false }
+        let root = svec_get(package_policy_of(input_scope).experimental_roots, 0)
         if root == "" || hpb_manifest_file(root) == "" { return false }
         let doc = hpb_read_mod_kova(root) catch error {
-            report_error_at(st, pos, "E0803", error)
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", error)
             return false
         }
         defer mod_kova_manifest_destroy(doc)
         if let Some(m) = doc.package {
-            for name in m.allow_experimental { sym_index_insert(package_policy_of(st).experimental_allowed, name, 1) }
+            for name in m.allow_experimental { sym_index_insert(package_policy_of(input_scope).experimental_allowed, name, 1) }
         }
     }
-    return sym_index_find(package_policy_of(st).experimental_allowed, owner) >= 0
+    return sym_index_find(package_policy_of(input_scope).experimental_allowed, owner) >= 0
 }
 
-fn experimental_use(st: CompilerState, pos: i64, owner: String, marker: i64, symbol: String) {
-    if pos < 0 || contains_number(source_snapshot_of(st).distribution_source_modules, token_package(source_snapshot_of(st), pos)) ||
-        experimental_opt_in(st, pos, owner) { return }
+fn experimental_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: String, marker: i64, symbol: String) {
+    if pos < 0 || contains_number(source_snapshot_of(input_scope).distribution_source_modules, token_package(source_snapshot_of(input_scope), pos)) ||
+        experimental_opt_in(input_scope, frame_scope, report_scope, request_scope, pos, owner) { return }
     // A single use can be checked during construction and again at every
     // projection. Keep distinct callers and nested policy scopes independent.
-    let caller = body_frame_of(st).current_fn_id
-    let scope = body_frame_of(st).policy_scope
+    let caller = body_frame_of(frame_scope).current_fn_id
+    let scope = body_frame_of(frame_scope).policy_scope
     let caller_scope = if scope != 0 { scope } else {
-        if caller >= 0 { caller * 2 + 1 } else { token_package(source_snapshot_of(st), pos) * 2 + 2 }
+        if caller >= 0 { caller * 2 + 1 } else { token_package(source_snapshot_of(input_scope), pos) * 2 + 2 }
     }
-    if pair_index_find(package_policy_of(st).experimental_seen, marker, caller_scope) != 0 { return }
-    pair_index_insert(package_policy_of(st).experimental_seen, marker, caller_scope, 1)
-    let reason = svec_get(package_policy_of(st).experimental_reasons, marker - 1)
+    if pair_index_find(package_policy_of(input_scope).experimental_seen, marker, caller_scope) != 0 { return }
+    pair_index_insert(package_policy_of(input_scope).experimental_seen, marker, caller_scope, 1)
+    let reason = svec_get(package_policy_of(input_scope).experimental_reasons, marker - 1)
     let message = "use of experimental `" + symbol + "`: " + reason
-    let _site = ivec_push(package_policy_of(st).experimental_sites, pos)
-    let _message = svec_push(package_policy_of(st).experimental_messages, message)
-    if !(lint_state_of(st).lint_package_unit != 0) { warn_policy(st, pos, "experimental", message) }
+    let _site = ivec_push(package_policy_of(input_scope).experimental_sites, pos)
+    let _message = svec_push(package_policy_of(input_scope).experimental_messages, message)
+    if !(lint_state_of(report_scope).lint_package_unit != 0) { warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "experimental", message) }
 }
 
-fn check_experimental_item(st: CompilerState, pos: i64, decl: i64) {
+fn check_experimental_item(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, decl: i64) {
     if decl < 1 || pos < 0 { return }
-    let marker = pair_index_find(package_policy_of(st).experimental_items, function_subject(st, decl), 0)
+    let marker = pair_index_find(package_policy_of(input_scope).experimental_items, function_subject(input_scope, decl), 0)
     if marker == 0 { return }
-    let owner = package_name(st, decl)
-    if sym_index_find(package_policy_of(st).experimental_packages, owner) < 0 {
-        experimental_use(st, pos, owner, marker, owner + "." + token_text(token_buffer_of(st), decl))
+    let owner = package_name(input_scope, decl)
+    if sym_index_find(package_policy_of(input_scope).experimental_packages, owner) < 0 {
+        experimental_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, owner, marker, owner + "." + token_text(token_buffer_of(input_scope), decl))
     }
 }

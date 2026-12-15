@@ -8,7 +8,7 @@ import opt.table_derive_json.{JsonField, TableDeriveJson, emit_json_table_from}
 import std.collections.{Vec}
 
 // Adapters used by the generated codecs in addition to the public JSON cursor.
-fn json_recipe_support(st: CompilerState) {
+fn json_recipe_support(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let source: String =
         "pub fn __keel_json_read_unsigned(cursor: JsonCursor) -> Result[u64, JsonDecodeErr] {\n" +
         "  let start = try cursor.value_start()\n" +
@@ -58,51 +58,51 @@ fn json_recipe_support(st: CompilerState) {
         "  }\n" +
         "  return path + \": \" + reason\n" +
         "}\n"
-    let start: i64 = recipe_module(st, source, "<JSON derive support>", "std.json", 1)
-    collect_signatures(st, start, ivec_new())
+    let start: i64 = recipe_module(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, "<JSON derive support>", "std.json", 1)
+    collect_signatures(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, start, ivec_new())
 }
 
-fn json_vec_element(st: CompilerState, ty: i64) -> i64 {
-    if aggregate_kind(st, ty) != 1 || !str_eq(aggregate_base_name(st, ty), "Vec") { return -1 }
-    let args: i64 = aggregate_arguments(st, ty)
+fn json_vec_element(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> i64 {
+    if aggregate_kind(decl_scope, ty) != 1 || !str_eq(aggregate_base_name(input_scope, decl_scope, ty), "Vec") { return -1 }
+    let args: i64 = aggregate_arguments(decl_scope, ty)
     if ivec_len(args) != 1 { return -1 }
     return ivec_get(args, 0)
 }
 
-fn json_recipe_type(st: CompilerState, ty: i64, direction: i64) -> bool {
+fn json_recipe_type(input_scope: InputScope, decl_scope: DeclScope, ty: i64, direction: i64) -> bool {
     if ty >= 0 && ty <= 4 && ty != 3 { return true }
     if ty >= 6 && ty <= 15 { return true }
-    if wire_secret_string(st, ty) || (direction == WIRE_WRITE && wire_sensitive_type(st, ty)) { return true }
-    let kind = aggregate_kind(st, ty)
-    if kind == AGG_OPTION { return json_recipe_type(st, type_component(st, ty, 0), direction) }
-    let element = json_vec_element(st, ty)
-    if element >= 0 { return json_recipe_type(st, element, direction) }
-    if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return true }
-    if wire_is_nominal(st, ty) && wire_derived_json(st, ty) { return true }
+    if wire_secret_string(input_scope, decl_scope, ty) || (direction == WIRE_WRITE && wire_sensitive_type(input_scope, decl_scope, ty)) { return true }
+    let kind = aggregate_kind(decl_scope, ty)
+    if kind == AGG_OPTION { return json_recipe_type(input_scope, decl_scope, type_component(decl_scope, ty, 0), direction) }
+    let element = json_vec_element(input_scope, decl_scope, ty)
+    if element >= 0 { return json_recipe_type(input_scope, decl_scope, element, direction) }
+    if direction == WIRE_READ && !str_eq(wire_decoder(input_scope, decl_scope, ty), "") { return true }
+    if wire_is_nominal(decl_scope, ty) && wire_derived_json(input_scope, decl_scope, ty) { return true }
     return false
 }
 
-fn json_wire_keys(st: CompilerState, owner: i64, direction: i64, keys: i64, depth: i64) -> bool {
+fn json_wire_keys(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, direction: i64, keys: i64, depth: i64) -> bool {
     if depth >= 64 { return false }
-    if metadata_declaration(token_buffer_of(st), ivec_get(aggregate_entry(st, owner), 0)) {
-        let indices = wire_member_indices(st, owner, direction)
-        let count = svec_len(member_names(st, owner))
+    if metadata_declaration(token_buffer_of(input_scope), ivec_get(aggregate_entry(decl_scope, owner), 0)) {
+        let indices = wire_member_indices(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, direction)
+        let count = svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner))
         if ivec_len(indices) != count { return false }
         let mut i = 0
         while i < ivec_len(indices) {
-            if !meta_field_is_pub(st, owner, ivec_get(indices, i)) { return false }
+            if !meta_field_is_pub(decl_scope, owner, ivec_get(indices, i)) { return false }
             i += 1
         }
     }
     let mut i = 0
-    while i < svec_len(member_names(st, owner)) {
-        let member = wire_member(st, owner, i, direction)
+    while i < svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner)) {
+        let member = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, i, direction)
         if !member.skipped {
             if member.flatten {
-                if !is_struct_type(st, member.ty) || wire_transparent(st, member.ty) ||
-                    member.sensitive || !str_eq(member.decoder, "") || !str_eq(wire_decoder(st, member.ty), "") ||
-                    !wire_derived_json(st, member.ty) ||
-                    !json_wire_keys(st, member.ty, direction, keys, depth + 1) { return false }
+                if !is_struct_type(decl_scope, member.ty) || wire_transparent(input_scope, decl_scope, member.ty) ||
+                    member.sensitive || !str_eq(member.decoder, "") || !str_eq(wire_decoder(input_scope, decl_scope, member.ty), "") ||
+                    !wire_derived_json(input_scope, decl_scope, member.ty) ||
+                    !json_wire_keys(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member.ty, direction, keys, depth + 1) { return false }
             } else {
                 if pattern_keys_have(keys, member.wire_name) { return false }
                 let _key = svec_push(keys, member.wire_name)
@@ -120,50 +120,50 @@ fn json_wire_keys(st: CompilerState, owner: i64, direction: i64, keys: i64, dept
     return true
 }
 
-fn json_validate_shape(st: CompilerState, ty: i64, pos: i64, direction: i64) -> bool {
-    if direction == WIRE_WRITE && wire_sensitive_type(st, ty) { return true }
-    if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return true }
-    let variant = aggregate_kind(st, ty) == AGG_ENUM
-    let codec_error = if aggregate_arguments(st, ty) == 0 { "E0827" } else { "E0724" }
-    let transparent = wire_transparent(st, ty)
-    if transparent && svec_len(member_names(st, ty)) != 1 {
-        report_error_at(st, pos, "E0827", "transparent JSON requires exactly one field")
+fn json_validate_shape(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, direction: i64) -> bool {
+    if direction == WIRE_WRITE && wire_sensitive_type(input_scope, decl_scope, ty) { return true }
+    if direction == WIRE_READ && !str_eq(wire_decoder(input_scope, decl_scope, ty), "") { return true }
+    let variant = aggregate_kind(decl_scope, ty) == AGG_ENUM
+    let codec_error = if aggregate_arguments(decl_scope, ty) == 0 { "E0827" } else { "E0724" }
+    let transparent = wire_transparent(input_scope, decl_scope, ty)
+    if transparent && svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) != 1 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "transparent JSON requires exactly one field")
         return false
     }
-    if !json_wire_keys(st, ty, direction, svec_new(), 0) {
-        report_error_at(st, pos, "E0827", "duplicate JSON wire name or invalid flattened field")
+    if !json_wire_keys(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, direction, svec_new(), 0) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "duplicate JSON wire name or invalid flattened field")
         return false
     }
     let mut i = 0
-    while i < svec_len(member_names(st, ty)) {
-        let field = wire_member(st, ty, i, direction)
+    while i < svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) {
+        let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, direction)
         if transparent && (field.skipped || field.flatten || field.omit_none) {
-            report_error_at(st, field.subject, "E0827", "transparent JSON fields cannot be skipped, flattened, or omitted")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, field.subject, "E0827", "transparent JSON fields cannot be skipped, flattened, or omitted")
             return false
         }
         if field.omit_none && !field.optional {
-            report_error_at(st, field.subject, "E0827", "omit_none requires an Option field")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, field.subject, "E0827", "omit_none requires an Option field")
             return false
         }
         if direction == WIRE_READ && field.skipped && !field.defaulted && !field.optional {
-            report_error_at(st, field.subject, "E0827", "a skipped JSON input field requires a default")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, field.subject, "E0827", "a skipped JSON input field requires a default")
             return false
         }
         if !field.skipped && !(direction == WIRE_WRITE && field.sensitive) &&
             (direction == WIRE_WRITE || str_eq(field.decoder, "")) {
             if variant {
-                let types = ivec_get(member_types(st, ty), i)
+                let types = ivec_get(member_types(decl_scope, ty), i)
                 let mut j = 0
                 while j < ivec_len(types) {
                     let item = ivec_get(types, j)
-                    if !json_recipe_type(st, item, direction) {
-                        report_error_at(st, pos, codec_error, "Json derive has no codec for " + bmeta_type(st, item))
+                    if !json_recipe_type(input_scope, decl_scope, item, direction) {
+                        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, codec_error, "Json derive has no codec for " + bmeta_type(input_scope, decl_scope, emit_scope, item))
                         return false
                     }
                     j += 1
                 }
-            } else if !json_recipe_type(st, field.ty, direction) {
-                report_error_at(st, pos, codec_error, "Json derive has no codec for " + bmeta_type(st, field.ty))
+            } else if !json_recipe_type(input_scope, decl_scope, field.ty, direction) {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, codec_error, "Json derive has no codec for " + bmeta_type(input_scope, decl_scope, emit_scope, field.ty))
                 return false
             }
         }
@@ -180,16 +180,16 @@ fn json_write_open(out: Vec[DerivePiece], key: String, method: String) {
     }
 }
 
-fn json_write_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, key: String, value: DeriveArg, depth: i64) {
-    let kind = aggregate_kind(st, ty)
-    let element = json_vec_element(st, ty)
-    if wire_sensitive_type(st, ty) {
+fn json_write_value(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, key: String, value: DeriveArg, depth: i64) {
+    let kind = aggregate_kind(decl_scope, ty)
+    let element = json_vec_element(input_scope, decl_scope, ty)
+    if wire_sensitive_type(input_scope, decl_scope, ty) {
         json_write_open(out, key, "str")
         derive_emit(out, "\"[REDACTED]\")\n", [])
     } else if kind == AGG_OPTION {
         let local = DeriveArg.Name("__json_item" + i64_text(depth))
         derive_emit(out, "match @ { Some(@) => {\n", [value, local])
-        json_write_value(st, out, type_component(st, ty, 0), key, local, depth + 1)
+        json_write_value(input_scope, decl_scope, out, type_component(decl_scope, ty, 0), key, local, depth + 1)
         derive_emit(out, "}, None => {\n", [])
         json_write_open(out, key, "raw")
         derive_emit(out, "\"null\")\n}, }\n", [])
@@ -202,7 +202,7 @@ fn json_write_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, key: Stri
         derive_emit(out, "({ let mut builder = JsonBuilder.create()\nbuilder.begin_array()\n" +
             "let mut @ = 0\nwhile @ < @.len() {\nlet @: @ = @.iter_get(@)\n",
             [index, index, value, item, DeriveArg.Type(element), value, index])
-        json_write_value(st, out, element, "", item, depth + 1)
+        json_write_value(input_scope, decl_scope, out, element, "", item, depth + 1)
         derive_emit(out, "@ += 1\n}\nbuilder.end_array()\nlet @ = builder.finish()\nbuilder.close()\n@ }))\n",
             [index, array, array])
     } else if ty == 1 || ty == 2 {
@@ -227,7 +227,7 @@ fn json_write_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, key: Stri
     }
 }
 
-fn json_write_field(st: CompilerState, out: Vec[DerivePiece], member: WireMember, key: String) {
+fn json_write_field(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], member: WireMember, key: String) {
     if member.skipped { return }
     let field = DeriveArg.Name(member.name)
     if member.flatten {
@@ -239,21 +239,21 @@ fn json_write_field(st: CompilerState, out: Vec[DerivePiece], member: WireMember
         json_write_open(out, key, "str")
         derive_emit(out, "\"[REDACTED]\")\n", [])
     } else if member.omit_none {
-        json_write_value(st, out, type_component(st, member.ty, 0), key, DeriveArg.Name("__json_present"), 0)
+        json_write_value(input_scope, decl_scope, out, type_component(decl_scope, member.ty, 0), key, DeriveArg.Name("__json_present"), 0)
     } else {
         let value = derive_expr("self.@", [field])
-        json_write_value(st, out, member.ty, key, DeriveArg.Code(value), 0)
+        json_write_value(input_scope, decl_scope, out, member.ty, key, DeriveArg.Code(value), 0)
         value.drop()
     }
     if member.omit_none { derive_emit(out, "}\n", []) }
 }
 
-fn json_write_field_table(st: CompilerState, ty: i64, out: Vec[DerivePiece]) -> bool {
-    let count = svec_len(member_names(st, ty))
+fn json_write_field_table(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, out: Vec[DerivePiece]) -> bool {
+    let count = svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
     if count > 65536 { return false }
     let members = Vec[WireMember].with_capacity(count)
     defer members.drop()
-    for i in 0..count { members.push(wire_member(st, ty, i, WIRE_WRITE)) }
+    for i in 0..count { members.push(wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_WRITE)) }
     let data = emit_json_table_from(count, |i: i64| {
         let member = members.index_get(i)
         // Code generation addresses declaration slots. Native layout is
@@ -267,24 +267,24 @@ fn json_write_field_table(st: CompilerState, ty: i64, out: Vec[DerivePiece]) -> 
     for i in 0..table.len() {
         let row = table.field(i) catch { return false }
         if row.field.flags == 0 {
-            json_write_field(st, generated, members.index_get(row.field.offset), row.field.name)
+            json_write_field(input_scope, decl_scope, generated, members.index_get(row.field.offset), row.field.name)
         }
     }
     derive_append(out, DeriveArg.Code(generated))
-    hfc_debug("JSON derive field table: " + aggregate_name(st, ty))
+    hfc_debug("JSON derive field table: " + aggregate_name(decl_scope, ty))
     return true
 }
 
-fn json_recipe_write(st: CompilerState, ty: i64, out: Vec[DerivePiece]) {
-    let fields = member_names(st, ty)
-    let types = member_types(st, ty)
+fn json_recipe_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, out: Vec[DerivePiece]) {
+    let fields = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let types = member_types(decl_scope, ty)
     derive_emit(out, "pub fn to_json(self) -> String {\nlet mut builder = JsonBuilder.create()\ndefer builder.close()\n", [])
-    if wire_sensitive_type(st, ty) {
+    if wire_sensitive_type(input_scope, decl_scope, ty) {
         derive_emit(out, "builder.elem_str(\"[REDACTED]\")\n", [])
-    } else if aggregate_kind(st, ty) == AGG_ENUM {
+    } else if aggregate_kind(decl_scope, ty) == AGG_ENUM {
         derive_emit(out, "match self {\n", [])
         for tag in 0..svec_len(fields) {
-            let variant = wire_member(st, ty, tag, WIRE_WRITE)
+            let variant = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, tag, WIRE_WRITE)
             let payload = ivec_get(types, tag)
             derive_emit(out, ".@", [DeriveArg.Name(variant.name)])
             if variant.sensitive {
@@ -301,20 +301,20 @@ fn json_recipe_write(st: CompilerState, ty: i64, out: Vec[DerivePiece]) {
                 derive_payload_bindings(out, payload)
                 derive_emit(out, " => {\nbuilder.begin_array()\nbuilder.elem_str(@)\n", [DeriveArg.Text(variant.wire_name)])
                 for i in 0..ivec_len(payload) {
-                    json_write_value(st, out, ivec_get(payload, i), "", DeriveArg.Name(recipe_payload_name(i)), 0)
+                    json_write_value(input_scope, decl_scope, out, ivec_get(payload, i), "", DeriveArg.Name(recipe_payload_name(i)), 0)
                 }
                 derive_emit(out, "builder.end_array()\n},\n", [])
             }
         }
         derive_emit(out, "}\n", [])
-    } else if wire_transparent(st, ty) {
-        json_write_field(st, out, wire_member(st, ty, 0, WIRE_WRITE), "")
+    } else if wire_transparent(input_scope, decl_scope, ty) {
+        json_write_field(input_scope, decl_scope, out, wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 0, WIRE_WRITE), "")
     } else {
         derive_emit(out, "builder.begin_object()\n", [])
-        if !json_write_field_table(st, ty, out) {
+        if !json_write_field_table(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, out) {
             for i in 0..svec_len(fields) {
-                let field = wire_member(st, ty, i, WIRE_WRITE)
-                json_write_field(st, out, field, field.wire_name)
+                let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_WRITE)
+                json_write_field(input_scope, decl_scope, out, field, field.wire_name)
             }
         }
         derive_emit(out, "builder.end_object()\n", [])
@@ -350,10 +350,10 @@ fn json_read_custom(out: Vec[DerivePiece], ty: i64, path: String, decoder: Strin
     derive_emit(out, ") catch _ { return Err(@) })", [DeriveArg.Text(path + ": custom JSON decoder rejected value")])
 }
 
-fn json_read_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, path: String) {
-    let decoder = wire_decoder(st, ty)
+fn json_read_value(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, path: String) {
+    let decoder = wire_decoder(input_scope, decl_scope, ty)
     if decoder != "" { json_read_custom(out, ty, path, decoder); return }
-    if wire_secret_string(st, ty) {
+    if wire_secret_string(input_scope, decl_scope, ty) {
         derive_emit(out, "SecretString.create(", [])
         json_read_checked(out, "cursor.read_string()", path)
         derive_emit(out, ")", [])
@@ -378,20 +378,20 @@ fn json_read_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, path: Stri
         derive_emit(out, ")", [])
         return
     }
-    let element = json_vec_element(st, ty)
+    let element = json_vec_element(input_scope, decl_scope, ty)
     if element >= 0 {
         derive_emit(out, "({ let mut __json_vec = @.create()\n", [DeriveArg.Type(ty)])
         json_read_checked(out, "cursor.expect_array_start()", path)
         derive_emit(out, "\nwhile ", [])
         json_read_checked(out, "cursor.next_array_elem()", path)
         derive_emit(out, " {\nlet __json_element: @ = ", [DeriveArg.Type(element)])
-        json_read_value(st, out, element, path + "[]")
+        json_read_value(input_scope, decl_scope, out, element, path + "[]")
         derive_emit(out, "\n__json_vec.push(__json_element)\n}\n__json_vec })", [])
-    } else if aggregate_kind(st, ty) == AGG_OPTION {
+    } else if aggregate_kind(decl_scope, ty) == AGG_OPTION {
         derive_emit(out, "(if cursor.is_null() {\n", [])
         json_read_checked(out, "cursor.read_null()", path)
         derive_emit(out, "\nNone\n} else {\nSome(", [])
-        json_read_value(st, out, type_component(st, ty, 0), path)
+        json_read_value(input_scope, decl_scope, out, type_component(decl_scope, ty, 0), path)
         derive_emit(out, ")\n})", [])
     } else {
         derive_emit(out, "(try @.__keel_json_read(cursor))", [DeriveArg.Type(ty)])
@@ -400,8 +400,8 @@ fn json_read_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, path: Stri
 
 fn json_field_local(index: i64) -> DeriveArg { return DeriveArg.Name("__json_field" + i64_text(index)) }
 
-fn json_read_member(st: CompilerState, out: Vec[DerivePiece], field: WireMember, path: String) {
-    if field.decoder == "" { json_read_value(st, out, field.ty, path) }
+fn json_read_member(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], field: WireMember, path: String) {
+    if field.decoder == "" { json_read_value(input_scope, decl_scope, out, field.ty, path) }
     else { json_read_custom(out, field.ty, path, field.decoder) }
 }
 
@@ -424,9 +424,9 @@ fn json_matches(out: Vec[DerivePiece], field: WireMember, local: DeriveArg) {
 fn json_flatten_local(index: i64) -> DeriveArg { return DeriveArg.Name("__json_flat" + i64_text(index)) }
 fn json_flatten_seen(index: i64) -> DeriveArg { return DeriveArg.Name("__json_flat" + i64_text(index) + "_seen") }
 
-fn json_read_default(st: CompilerState, out: Vec[DerivePiece], ty: i64, index: i64, field: WireMember, path: String) {
+fn json_read_default(decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, index: i64, field: WireMember, path: String) {
     if field.defaulted {
-        let info = meta_field_info(st, ty, index)
+        let info = meta_field_info(decl_scope, ty, index)
         derive_emit(out, "comptime (@)", [DeriveArg.Copy(ivec_get(info, 1), ivec_get(info, 2))])
     } else if field.optional {
         derive_emit(out, "None", [])
@@ -435,19 +435,19 @@ fn json_read_default(st: CompilerState, out: Vec[DerivePiece], ty: i64, index: i
     }
 }
 
-fn json_read_struct(st: CompilerState, ty: i64, name: String, out: Vec[DerivePiece]) {
-    if wire_transparent(st, ty) {
-        let field = wire_member(st, ty, 0, WIRE_READ)
+fn json_read_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String, out: Vec[DerivePiece]) {
+    if wire_transparent(input_scope, decl_scope, ty) {
+        let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 0, WIRE_READ)
         derive_emit(out, "return Ok(@ { @: ", [DeriveArg.Type(ty), DeriveArg.Name(field.name)])
-        json_read_member(st, out, field, name)
+        json_read_member(input_scope, decl_scope, out, field, name)
         derive_emit(out, " })\n", [])
         return
     }
-    let count = svec_len(member_names(st, ty))
+    let count = svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
     json_read_checked(out, "cursor.expect_object_start()", name)
     derive_emit(out, "\n", [])
     for i in 0..count {
-        let field = wire_member(st, ty, i, WIRE_READ)
+        let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.skipped { continue }
         if field.flatten {
             let local = json_flatten_local(i)
@@ -461,13 +461,13 @@ fn json_read_struct(st: CompilerState, ty: i64, name: String, out: Vec[DerivePie
     json_read_checked(out, "cursor.next_object_key()", name)
     derive_emit(out, " ?? { break }\n", [])
     for i in 0..count {
-        let field = wire_member(st, ty, i, WIRE_READ)
+        let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.skipped { continue }
         let path = name + "." + field.wire_name
         derive_emit(out, "if ", [])
         if field.flatten {
             let keys = svec_new()
-            let _valid = json_wire_keys(st, field.ty, WIRE_READ, keys, 0)
+            let _valid = json_wire_keys(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field.ty, WIRE_READ, keys, 0)
             json_matches_names(out, keys, DeriveArg.Name("key"))
             derive_emit(out, " {\n@.field_raw(key, ", [json_flatten_local(i)])
             json_read_checked(out, "__keel_json_read_raw(cursor)", path)
@@ -477,7 +477,7 @@ fn json_read_struct(st: CompilerState, ty: i64, name: String, out: Vec[DerivePie
             json_matches(out, field, DeriveArg.Name("key"))
             derive_emit(out, " {\nif let Some(_) = @ { return Err(@) }\n@ = Some(",
                 [local, DeriveArg.Text(path + ": duplicate JSON field"), local])
-            json_read_member(st, out, field, path)
+            json_read_member(input_scope, decl_scope, out, field, path)
             derive_emit(out, ")\n", [])
         }
         derive_emit(out, "continue\n}\n", [])
@@ -485,12 +485,12 @@ fn json_read_struct(st: CompilerState, ty: i64, name: String, out: Vec[DerivePie
     json_read_checked(out, "cursor.skip_value()", name)
     derive_emit(out, "\n}\n", [])
     for i in 0..count {
-        let field = wire_member(st, ty, i, WIRE_READ)
+        let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.flatten && !field.skipped { derive_emit(out, "@.end_object()\n", [json_flatten_local(i)]) }
     }
     derive_emit(out, "return Ok(@ {", [DeriveArg.Type(ty)])
     for i in 0..count {
-        let field = wire_member(st, ty, i, WIRE_READ)
+        let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.defaulted && field.skipped { continue }
         let path = name + "." + field.wire_name
         derive_emit(out, "\n@: ", [DeriveArg.Name(field.name)])
@@ -499,12 +499,12 @@ fn json_read_struct(st: CompilerState, ty: i64, name: String, out: Vec[DerivePie
             derive_emit(out, "try @.from_json(@.finish())", [DeriveArg.Type(field.ty), json_flatten_local(i)])
             if field.defaulted {
                 derive_emit(out, " } else { ", [])
-                json_read_default(st, out, ty, i, field, path)
+                json_read_default(decl_scope, out, ty, i, field, path)
                 derive_emit(out, " }", [])
             }
         } else if !field.skipped {
             derive_emit(out, "@ ?? ", [json_field_local(i)])
-            json_read_default(st, out, ty, i, field, path)
+            json_read_default(decl_scope, out, ty, i, field, path)
         } else {
             derive_emit(out, "None", [])
         }
@@ -513,9 +513,9 @@ fn json_read_struct(st: CompilerState, ty: i64, name: String, out: Vec[DerivePie
     derive_emit(out, "\n})\n", [])
 }
 
-fn json_read_enum(st: CompilerState, ty: i64, name: String, out: Vec[DerivePiece]) {
-    let variants = member_names(st, ty)
-    let types = member_types(st, ty)
+fn json_read_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String, out: Vec[DerivePiece]) {
+    let variants = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let types = member_types(decl_scope, ty)
     json_read_checked(out, "cursor.expect_array_start()", name)
     derive_emit(out, "\nif !", [])
     json_read_checked(out, "cursor.next_array_elem()", name)
@@ -523,7 +523,7 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: Vec[DerivePiece
     json_read_checked(out, "cursor.read_string()", name)
     derive_emit(out, "\n", [])
     for tag in 0..svec_len(variants) {
-        let variant = wire_member(st, ty, tag, WIRE_READ)
+        let variant = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, tag, WIRE_READ)
         let payload = ivec_get(types, tag)
         let path = name + "." + variant.wire_name
         derive_emit(out, "if ", [])
@@ -536,7 +536,7 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: Vec[DerivePiece
             json_read_checked(out, "cursor.next_array_elem()", item)
             derive_emit(out, " { return Err(@) }\nlet @: @ = ", [DeriveArg.Text(item + ": missing variant payload"),
                 DeriveArg.Name(recipe_payload_name(i)), DeriveArg.Type(field_ty)])
-            json_read_value(st, out, field_ty, item)
+            json_read_value(input_scope, decl_scope, out, field_ty, item)
             derive_emit(out, "\n", [])
         }
         derive_emit(out, "if ", [])
@@ -550,21 +550,21 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: Vec[DerivePiece
     derive_emit(out, "return Err(@)\n", [DeriveArg.Text(name + ": unknown JSON variant")])
 }
 
-fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, out: Vec[DerivePiece], methods: i64) {
-    if !json_validate_shape(st, ty, pos, WIRE_WRITE) || !json_validate_shape(st, ty, pos, WIRE_READ) { return }
-    if !recipe_method(st, ty, pos, "to_json", methods) || !recipe_method(st, ty, pos, "from_json", methods) ||
-        !recipe_method(st, ty, pos, "__keel_json_read", methods) { return }
+fn append_json_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, out: Vec[DerivePiece], methods: i64) {
+    if !json_validate_shape(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, WIRE_WRITE) || !json_validate_shape(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, WIRE_READ) { return }
+    if !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, "to_json", methods) || !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, "from_json", methods) ||
+        !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, "__keel_json_read", methods) { return }
     let owner = DeriveArg.Type(ty)
-    let name = if aggregate_arguments(st, ty) == 0 { aggregate_name(st, ty) } else { aggregate_base_name(st, ty) }
-    json_recipe_write(st, ty, out)
+    let name = if aggregate_arguments(decl_scope, ty) == 0 { aggregate_name(decl_scope, ty) } else { aggregate_base_name(input_scope, decl_scope, ty) }
+    json_recipe_write(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, out)
     derive_emit(out, "pub fn __keel_json_read(cursor: JsonCursor) -> Result[@, String] {\n", [owner])
-    let decoder = wire_decoder(st, ty)
+    let decoder = wire_decoder(input_scope, decl_scope, ty)
     if decoder != "" {
         derive_emit(out, "return Ok(", [])
         json_read_custom(out, ty, name, decoder)
         derive_emit(out, ")\n", [])
-    } else if aggregate_kind(st, ty) == AGG_ENUM { json_read_enum(st, ty, name, out) }
-    else { json_read_struct(st, ty, name, out) }
+    } else if aggregate_kind(decl_scope, ty) == AGG_ENUM { json_read_enum(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, name, out) }
+    else { json_read_struct(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, name, out) }
     derive_emit(out, "}\npub fn from_json(raw: String) -> Result[@, String] {\n" +
         "let cursor = JsonCursor.create(raw)\nlet value = try @.__keel_json_read(cursor)\n", [owner, owner])
     json_read_checked(out, "cursor.expect_eof()", name)

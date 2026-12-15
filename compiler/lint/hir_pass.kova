@@ -7,21 +7,21 @@ import driver_tool_inputs
 import driver_diag_explain
 import std.collections.{Vec}
 
-fn lint_source(st: CompilerState, file: String) -> String {
-    let record: i64 = snapshot_record(st, file)
+fn lint_source(report_scope: ReportScope, file: String) -> String {
+    let record: i64 = snapshot_record(report_scope, file)
     if record == 0 { return "" }
     return svec_get(ivec_get(record, 0), 0)
 }
 
 // A file can have several runs when compilation appends generated tokens.
-fn lint_file_tokens(st: CompilerState, file: String) -> i64 {
-    let index = lint_state_of(st).lint_token_ranges
-    let count = svec_len(token_buffer_of(st).tok_files)
+fn lint_file_tokens(input_scope: InputScope, report_scope: ReportScope, file: String) -> i64 {
+    let index = lint_state_of(report_scope).lint_token_ranges
+    let count = svec_len(token_buffer_of(input_scope).tok_files)
     let mut first = ivec_get(index, 2)
     while first < count {
-        let path = svec_get(token_buffer_of(st).tok_files, first)
+        let path = svec_get(token_buffer_of(input_scope).tok_files, first)
         let mut end = first + 1
-        while end < count && str_eq(svec_get(token_buffer_of(st).tok_files, end), path) { end += 1 }
+        while end < count && str_eq(svec_get(token_buffer_of(input_scope).tok_files, end), path) { end += 1 }
         let mut ranges = sym_index_find(index, path)
         if ranges < 0 {
             ranges = ivec_new()
@@ -41,14 +41,14 @@ fn lint_file_tokens(st: CompilerState, file: String) -> i64 {
     return if ranges < 0 { 0 } else { ranges }
 }
 
-fn lint_token_at(st: CompilerState, file: String, line: i64, col: i64) -> i64 {
-    let ranges = lint_file_tokens(st, file)
+fn lint_token_at(input_scope: InputScope, report_scope: ReportScope, file: String, line: i64, col: i64) -> i64 {
+    let ranges = lint_file_tokens(input_scope, report_scope, file)
     let mut range = 0
     while range < ivec_len(ranges) {
         let end = ivec_get(ranges, range + 1)
         let mut pos = ivec_get(ranges, range)
         while pos < end {
-            if token_line(token_buffer_of(st), pos) == line && ivec_get(token_buffer_of(st).tok_cols, pos) == col { return pos }
+            if token_line(token_buffer_of(input_scope), pos) == line && ivec_get(token_buffer_of(input_scope).tok_cols, pos) == col { return pos }
             pos += 1
         }
         range += 2
@@ -56,9 +56,9 @@ fn lint_token_at(st: CompilerState, file: String, line: i64, col: i64) -> i64 {
     return -1
 }
 
-fn lint_line_bounds(st: CompilerState, file: String, line: i64) -> i64 {
+fn lint_line_bounds(report_scope: ReportScope, file: String, line: i64) -> i64 {
     let bounds: i64 = ivec_new()
-    let record: i64 = snapshot_record(st, file)
+    let record: i64 = snapshot_record(report_scope, file)
     let lines: i64 = ivec_get(record, 2)
     let mut start: i64 = 0
     let mut end: i64 = 0
@@ -66,20 +66,20 @@ fn lint_line_bounds(st: CompilerState, file: String, line: i64) -> i64 {
     if line < ivec_len(lines) {
         end = ivec_get(lines, line)
     } else {
-        end = str_len(lint_source(st, file))
+        end = str_len(lint_source(report_scope, file))
     }
     let _start: i64 = ivec_push(bounds, start)
     let _end: i64 = ivec_push(bounds, end)
     return bounds
 }
 
-fn lint_should_emit(st: CompilerState, rule: String, file: String, line: i64, col: i64, message: String) -> bool {
-    if lint_state_of(st).has_warning_policies == 0 { return true }
-    let ranges = lint_state_of(st).lint_policy_ranges
-    let pos = lint_token_at(st, file, line, col)
+fn lint_should_emit(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, rule: String, file: String, line: i64, col: i64, message: String) -> bool {
+    if lint_state_of(report_scope).has_warning_policies == 0 { return true }
+    let ranges = lint_state_of(report_scope).lint_policy_ranges
+    let pos = lint_token_at(input_scope, report_scope, file, line, col)
     if pos < 0 { return true }
-    let mut width = svec_len(token_buffer_of(st).tok_files) + 1
-    let saved = body_frame_of(st).policy_scope
+    let mut width = svec_len(token_buffer_of(input_scope).tok_files) + 1
+    let saved = body_frame_of(frame_scope).policy_scope
     let mut scope = saved
     let mut i = 0
     while i < ivec_len(ranges) {
@@ -91,26 +91,26 @@ fn lint_should_emit(st: CompilerState, rule: String, file: String, line: i64, co
         }
         i += 3
     }
-    state_set_policy_scope(st, scope)
-    defer { state_set_policy_scope(st, saved) }
-    let policy = effective_policy(st, pos, rule)
+    state_set_policy_scope(frame_scope, scope)
+    defer { state_set_policy_scope(frame_scope, saved) }
+    let policy = effective_policy(input_scope, decl_scope, frame_scope, pos, rule)
     if policy == POLICY_EXPECT || policy >= POLICY_DENY {
-        emit_policy_warning(st, pos, rule, message, policy)
+        emit_policy_warning(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, rule, message, policy)
         return false
     }
     // The lint driver exposes reasoned allows as acknowledged findings.
-    return policy != POLICY_ALLOW || (lint_state_of(st).lint_package_unit != 0)
+    return policy != POLICY_ALLOW || (lint_state_of(report_scope).lint_package_unit != 0)
 }
 
-fn lint_push(st: CompilerState, output: Vec[DriverToolDiagnostic], code: String, message: String,
+fn lint_push(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], code: String, message: String,
              file: String, line: i64, col: i64, length: i64,
              fix_title: String, fix_start: i64, fix_end: i64, fix_replacement: String) {
-    let record: i64 = snapshot_record(st, file)
+    let record: i64 = snapshot_record(report_scope, file)
     if record == 0 || line < 1 { return }
     let lines: i64 = ivec_get(record, 2)
     if line > ivec_len(lines) { return }
     let rule = driver_lint_rule(code)
-    if !lint_should_emit(st, rule, file, line, col, message) { return }
+    if !lint_should_emit(input_scope, decl_scope, frame_scope, report_scope, request_scope, rule, file, line, col, message) { return }
     let offset: i64 = ivec_get(lines, line - 1) + col - 1
     output.push(DriverToolDiagnostic {
         rule: rule, code: code, severity: "warning", message: message,
@@ -120,29 +120,29 @@ fn lint_push(st: CompilerState, output: Vec[DriverToolDiagnostic], code: String,
     })
 }
 
-fn lint_at(st: CompilerState, output: Vec[DriverToolDiagnostic], code: String, message: String, pos: i64) {
+fn lint_at(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], code: String, message: String, pos: i64) {
     if pos < 0 { return }
-    lint_push(st, output, code, message, svec_get(token_buffer_of(st).tok_files, pos),
-        token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), str_len(token_text(token_buffer_of(st), pos)), "", 0, 0, "")
+    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, code, message, svec_get(token_buffer_of(input_scope).tok_files, pos),
+        token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
 }
 
-fn lint_reference_target_count(st: CompilerState, target: i64) -> i64 {
+fn lint_reference_target_count(input_scope: InputScope, report_scope: ReportScope, target: i64) -> i64 {
     if target < 0 { return 0 }
-    let key = snapshot_reference_location_key(svec_get(token_buffer_of(st).tok_files, target), token_offset(st, target))
-    let slot = sym_index_find(analysis_index_of(st).snapshot_ref_target_counts, key)
+    let key = snapshot_reference_location_key(svec_get(token_buffer_of(input_scope).tok_files, target), token_offset(input_scope, report_scope, target))
+    let slot = sym_index_find(analysis_index_of(report_scope).snapshot_ref_target_counts, key)
     if slot < 0 { return 0 }
-    return ivec_get(analysis_index_of(st).snapshot_ref_target_hits, slot)
+    return ivec_get(analysis_index_of(report_scope).snapshot_ref_target_hits, slot)
 }
 
-fn lint_local_used(st: CompilerState, target: i64) -> bool {
+fn lint_local_used(input_scope: InputScope, report_scope: ReportScope, target: i64) -> bool {
     if target < 0 { return false }
-    let target_file: String = svec_get(token_buffer_of(st).tok_files, target)
-    let target_offset: i64 = token_offset(st, target)
+    let target_file: String = svec_get(token_buffer_of(input_scope).tok_files, target)
+    let target_offset: i64 = token_offset(input_scope, report_scope, target)
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_references) {
-        if ivec_get(analysis_index_of(st).snapshot_references, i + 4) == target_offset &&
-            str_eq(svec_get(analysis_index_of(st).snapshot_reference_strings, i / 8 * 5 + 2), target_file) &&
-            str_eq(svec_get(analysis_index_of(st).snapshot_reference_strings, i / 8 * 5 + 4), "local") {
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
+        if ivec_get(analysis_index_of(report_scope).snapshot_references, i + 4) == target_offset &&
+            str_eq(svec_get(analysis_index_of(report_scope).snapshot_reference_strings, i / 8 * 5 + 2), target_file) &&
+            str_eq(svec_get(analysis_index_of(report_scope).snapshot_reference_strings, i / 8 * 5 + 4), "local") {
             return true
         }
         i += 8
@@ -200,12 +200,12 @@ fn lint_ends_with(s: String, suffix: String) -> bool {
     return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
 }
 
-fn lint_bundled_file(st: CompilerState, pos: i64, file: String) -> bool {
-    let module = token_package(source_snapshot_of(st), pos)
-    let package = package_name(st, pos)
+fn lint_bundled_file(input_scope: InputScope, pos: i64, file: String) -> bool {
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    let package = package_name(input_scope, pos)
     if (str_starts_with(package, "std.") || str_starts_with(package, "x.")) &&
-        (contains_number(source_snapshot_of(st).distribution_source_modules, module) ||
-         contains_number(source_snapshot_of(st).bundled_layout_modules, module)) { return true }
+        (contains_number(source_snapshot_of(input_scope).distribution_source_modules, module) ||
+         contains_number(source_snapshot_of(input_scope).bundled_layout_modules, module)) { return true }
     if str_starts_with(file, "std/") || lint_contains(file, "/std/") { return true }
     return (str_starts_with(file, "x/") || lint_contains(file, "/x/")) &&
         str_starts_with(package, "x.")
@@ -238,47 +238,47 @@ fn lint_shadowed(domain: FrontendAnalysisIndex, index: i64) -> bool {
     return false
 }
 
-fn lint_unused_imports(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_unused_imports(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut f: i64 = 0
-    while f < svec_len(analysis_index_of(st).snapshot_files) {
-        let file: String = svec_get(analysis_index_of(st).snapshot_files, f)
-        let record: i64 = ivec_get(analysis_index_of(st).snapshot_file_records, f)
+    while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let file: String = svec_get(analysis_index_of(report_scope).snapshot_files, f)
+        let record: i64 = ivec_get(analysis_index_of(report_scope).snapshot_file_records, f)
         let imports: i64 = ivec_get(record, 1)
         let mut i: i64 = 0
         while i < svec_len(imports) {
             let positions: i64 = ivec_get(record, 3)
             let resolved: String = svec_get(ivec_get(record, 4), i)
             let start: i64 = ivec_get(positions, i * 2)
-            let used: bool = lint_import_used(analysis_index_of(st), file, resolved)
+            let used: bool = lint_import_used(analysis_index_of(report_scope), file, resolved)
             let path: String = svec_get(imports, i)
             if str_eq(resolved, "") || str_eq(path, "std.io") || str_eq(path, "std.build") {
                 i += 1
                 continue
             }
             if !used {
-                let line: i64 = token_line(token_buffer_of(st), start)
-                let col: i64 = ivec_get(token_buffer_of(st).tok_cols, start)
-                let length: i64 = str_len(token_text(token_buffer_of(st), start))
-                let line_bounds: i64 = lint_line_bounds(st, file, line)
-                let source = lint_source(st, file)
+                let line: i64 = token_line(token_buffer_of(input_scope), start)
+                let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, start)
+                let length: i64 = str_len(token_text(token_buffer_of(input_scope), start))
+                let line_bounds: i64 = lint_line_bounds(report_scope, file, line)
+                let source = lint_source(report_scope, file)
                 let begin = ivec_get(line_bounds, 0)
                 let next_import = ivec_get(positions, i * 2 + 1)
                 let last = next_import - 1
-                let last_line = token_line(token_buffer_of(st), last)
-                let end = ivec_get(lint_line_bounds(st, file, last_line), 1)
-                let mut after = token_offset(st, last) + str_len(token_text(token_buffer_of(st), last))
+                let last_line = token_line(token_buffer_of(input_scope), last)
+                let end = ivec_get(lint_line_bounds(report_scope, file, last_line), 1)
+                let mut after = token_offset(input_scope, report_scope, last) + str_len(token_text(token_buffer_of(input_scope), last))
                 while after < end && (str_at(source, after) == 32 || str_at(source, after) == 9) { after += 1 }
                 let trailing_comment = str_at(source, after) == 47 &&
                     (str_at(source, after + 1) == 47 || str_at(source, after + 1) == 42)
                 let mut first = begin
                 while str_at(source, first) == 32 || str_at(source, first) == 9 { first += 1 }
                 let declaration = str_slice(source, first, after)
-                let safe = first == token_offset(st, start) && last >= start &&
+                let safe = first == token_offset(input_scope, report_scope, start) && last >= start &&
                     !lint_contains(declaration, "//") && !lint_contains(declaration, "/*") &&
                     (trailing_comment || str_at(source, after) == 10 || str_at(source, after) == 13 || after == end)
-                lint_push(st, output, "W0101", "unused import `" + path + "`",
+                lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0101", "unused import `" + path + "`",
                     file, line, col, length, if safe { "Remove unused import `" + path + "`" } else { "" },
-                    if trailing_comment { token_offset(st, start) } else { begin },
+                    if trailing_comment { token_offset(input_scope, report_scope, start) } else { begin },
                     if trailing_comment { after } else { end }, "")
             }
             i += 1
@@ -287,129 +287,129 @@ fn lint_unused_imports(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
     }
 }
 
-fn lint_name_in_file(st: CompilerState, file: String, name: String) -> bool {
+fn lint_name_in_file(input_scope: InputScope, file: String, name: String) -> bool {
     let mut pos = 0
-    while pos < svec_len(token_buffer_of(st).tok_texts) {
-        if str_eq(svec_get(token_buffer_of(st).tok_files, pos), file) && str_eq(token_text(token_buffer_of(st), pos), name) { return true }
+    while pos < svec_len(token_buffer_of(input_scope).tok_texts) {
+        if str_eq(svec_get(token_buffer_of(input_scope).tok_files, pos), file) && str_eq(token_text(token_buffer_of(input_scope), pos), name) { return true }
         pos += 1
     }
     return false
 }
 
-fn lint_unused_variables(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_unused_variables(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_locals) {
-        let pos: i64 = ivec_get(analysis_index_of(st).snapshot_locals, i)
-        let name: String = svec_get(analysis_index_of(st).snapshot_local_strings, i / 4 * 2)
-        let offset: i64 = token_offset(st, pos)
-        if !str_eq(name, "_") && !str_starts_with(name, "_") && !lint_local_used(st, pos) {
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
+        let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
+        let name: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2)
+        let offset: i64 = token_offset(input_scope, report_scope, pos)
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && !lint_local_used(input_scope, report_scope, pos) {
             let mut file: String = ""
-            if pos >= 0 { file = svec_get(token_buffer_of(st).tok_files, pos) }
-            let line: i64 = token_line(token_buffer_of(st), pos)
-            let col: i64 = ivec_get(token_buffer_of(st).tok_cols, pos)
+            if pos >= 0 { file = svec_get(token_buffer_of(input_scope).tok_files, pos) }
+            let line: i64 = token_line(token_buffer_of(input_scope), pos)
+            let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
             let length: i64 = str_len(name)
-            lint_push(st, output, "W0102", "unused variable `" + name + "`",
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0102", "unused variable `" + name + "`",
                 file, line, col, length,
-                if lint_resource(st, ivec_get(analysis_index_of(st).snapshot_locals, i + 1)) || lint_name_in_file(st, file, "_" + name) { "" } else { "Prefix unused variable with `_`" },
+                if lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(analysis_index_of(report_scope).snapshot_locals, i + 1)) || lint_name_in_file(input_scope, file, "_" + name) { "" } else { "Prefix unused variable with `_`" },
                 offset, offset, "_")
         }
         i += 4
     }
 }
 
-fn lint_dead_code(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_dead_code(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration: i64 = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration: i64 = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id: i64 = ivec_get(declaration, 0)
-        let name: String = svec_get(decl_table_of(st).fn_names, id)
-        let flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
-        let pos: i64 = ivec_get(decl_table_of(st).fn_positions, id)
+        let name: String = svec_get(decl_table_of(decl_scope).fn_names, id)
+        let flags: i64 = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        let pos: i64 = ivec_get(decl_table_of(decl_scope).fn_positions, id)
         let mut file: String = ""
-        if pos >= 0 { file = svec_get(token_buffer_of(st).tok_files, pos) }
-        if pos >= 0 && !lint_bundled_file(st, pos, file) && !has_decl_flag(flags, 16) && !is_extern_c(flags) && !str_eq(name, "main") &&
-            !lint_contains(name, "$") && function_annotation(st, id, "export") == 0 &&
-            lint_reference_target_count(st, pos) == 0 {
-            lint_push(st, output, "W0104", "function `" + name + "` is never used",
-                file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), str_len(name), "", 0, 0, "")
+        if pos >= 0 { file = svec_get(token_buffer_of(input_scope).tok_files, pos) }
+        if pos >= 0 && !lint_bundled_file(input_scope, pos, file) && !has_decl_flag(flags, 16) && !is_extern_c(flags) && !str_eq(name, "main") &&
+            !lint_contains(name, "$") && function_annotation(input_scope, decl_scope, id, "export") == 0 &&
+            lint_reference_target_count(input_scope, report_scope, pos) == 0 {
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0104", "function `" + name + "` is never used",
+                file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
         }
         i += 1
     }
     i = 0
-    let table: i64 = aggregate_table(type_store_of(st))
+    let table: i64 = aggregate_table(type_store_of(decl_scope))
     while i < ivec_len(table) {
         let entry: i64 = ivec_get(table, i)
         let kind: i64 = ivec_get(entry, 1)
         if kind >= 1 && kind <= 3 {
             let pos: i64 = ivec_get(entry, 0)
-            let name: String = token_text(token_buffer_of(st), pos)
-            let file: String = svec_get(token_buffer_of(st).tok_files, pos)
-            if pos >= 0 && !lint_bundled_file(st, pos, file) && !has_decl_flag(ivec_get(entry, 7), 16) && !lint_contains(name, "$") &&
-                lint_reference_target_count(st, pos) == 0 {
-                lint_push(st, output, "W0104", "type `" + name + "` is never used",
-                    file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), str_len(name), "", 0, 0, "")
+            let name: String = token_text(token_buffer_of(input_scope), pos)
+            let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+            if pos >= 0 && !lint_bundled_file(input_scope, pos, file) && !has_decl_flag(ivec_get(entry, 7), 16) && !lint_contains(name, "$") &&
+                lint_reference_target_count(input_scope, report_scope, pos) == 0 {
+                lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0104", "type `" + name + "` is never used",
+                    file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
             }
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(const_table_of(st).comptime_constants) {
-        let entry: i64 = ivec_get(const_table_of(st).comptime_constants, i)
+    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
+        let entry: i64 = ivec_get(const_table_of(decl_scope).comptime_constants, i)
         let pos: i64 = ivec_get(entry, 0)
-        let name: String = token_text(token_buffer_of(st), pos)
-        let file: String = svec_get(token_buffer_of(st).tok_files, pos)
-        if !lint_bundled_file(st, pos, file) && !has_decl_flag(ivec_get(entry, 6), 16) && lint_reference_target_count(st, pos) == 0 {
-            lint_push(st, output, "W0104", "constant `" + name + "` is never used",
-                file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), str_len(name), "", 0, 0, "")
+        let name: String = token_text(token_buffer_of(input_scope), pos)
+        let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+        if !lint_bundled_file(input_scope, pos, file) && !has_decl_flag(ivec_get(entry, 6), 16) && lint_reference_target_count(input_scope, report_scope, pos) == 0 {
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0104", "constant `" + name + "` is never used",
+                file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
         }
         i += 1
     }
 }
 
-fn lint_unreachable(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_unreachable(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i = 0
-    while i < ivec_len(lint_state_of(st).unreachable_sites) {
-        let pos = ivec_get(lint_state_of(st).unreachable_sites, i)
-        lint_push(st, output, "W0105", "unreachable statement",
-            svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
-            str_len(token_text(token_buffer_of(st), pos)), "", 0, 0, "")
+    while i < ivec_len(lint_state_of(report_scope).unreachable_sites) {
+        let pos = ivec_get(lint_state_of(report_scope).unreachable_sites, i)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0105", "unreachable statement",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
         i += 1
     }
 }
 
-fn lint_shadowed_bindings(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_shadowed_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_locals) {
-        let name: String = svec_get(analysis_index_of(st).snapshot_local_strings, i / 4 * 2)
-        if !str_eq(name, "_") && !str_starts_with(name, "_") && lint_shadowed(analysis_index_of(st), i) {
-            let pos: i64 = ivec_get(analysis_index_of(st).snapshot_locals, i)
-            let file: String = svec_get(token_buffer_of(st).tok_files, pos)
-            lint_push(st, output, "W0106", "binding `" + name + "` shadows an outer binding",
-                file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), str_len(name), "", 0, 0, "")
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
+        let name: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2)
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && lint_shadowed(analysis_index_of(report_scope), i) {
+            let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
+            let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0106", "binding `" + name + "` shadows an outer binding",
+                file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
         }
         i += 4
     }
 }
 
-fn lint_redundant_concat(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_redundant_concat(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut f: i64 = 0
-    while f < svec_len(analysis_index_of(st).snapshot_files) {
-        let file: String = svec_get(analysis_index_of(st).snapshot_files, f)
-        let ranges = lint_file_tokens(st, file)
+    while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let file: String = svec_get(analysis_index_of(report_scope).snapshot_files, f)
+        let ranges = lint_file_tokens(input_scope, report_scope, file)
         let mut range = 0
         while range < ivec_len(ranges) {
             let mut i = ivec_get(ranges, range)
             let end = ivec_get(ranges, range + 1)
             while i + 2 < end {
-                if ivec_get(token_buffer_of(st).tok_kinds, i) == 3 && str_eq(token_text(token_buffer_of(st), i), "") &&
-                    str_eq(token_text(token_buffer_of(st), i + 1), "+") {
-                    lint_push(st, output, "W0107", "redundant concatenation with an empty string",
-                        file, token_line(token_buffer_of(st), i), ivec_get(token_buffer_of(st).tok_cols, i), 2,
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, i) == 3 && str_eq(token_text(token_buffer_of(input_scope), i), "") &&
+                    str_eq(token_text(token_buffer_of(input_scope), i + 1), "+") {
+                    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0107", "redundant concatenation with an empty string",
+                        file, token_line(token_buffer_of(input_scope), i), ivec_get(token_buffer_of(input_scope).tok_cols, i), 2,
                         "", 0, 0, "")
-                } else if str_eq(token_text(token_buffer_of(st), i), "+") && ivec_get(token_buffer_of(st).tok_kinds, i + 1) == 3 &&
-                    str_eq(token_text(token_buffer_of(st), i + 1), "") {
-                    lint_push(st, output, "W0107", "redundant concatenation with an empty string",
-                        file, token_line(token_buffer_of(st), i), ivec_get(token_buffer_of(st).tok_cols, i), 2,
+                } else if str_eq(token_text(token_buffer_of(input_scope), i), "+") && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == 3 &&
+                    str_eq(token_text(token_buffer_of(input_scope), i + 1), "") {
+                    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0107", "redundant concatenation with an empty string",
+                        file, token_line(token_buffer_of(input_scope), i), ivec_get(token_buffer_of(input_scope).tok_cols, i), 2,
                         "", 0, 0, "")
                 }
                 i += 1
@@ -420,139 +420,138 @@ fn lint_redundant_concat(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
     }
 }
 
-fn lint_resource_method(st: CompilerState, owner: i64, name: String) -> bool {
-    let symbol = method_name(st, owner, name)
-    let id = lookup_fn(decl_table_of(st), symbol)
-    if id >= 0 && has_receiver(decl_table_of(st), id) { return true }
-    let exact = lookup_function_template(specialization_queue_of(st), symbol)
+fn lint_resource_method(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, owner: i64, name: String) -> bool {
+    let symbol = method_name(input_scope, decl_scope, owner, name)
+    let id = lookup_fn(decl_table_of(decl_scope), symbol)
+    if id >= 0 && has_receiver(decl_table_of(decl_scope), id) { return true }
+    let exact = lookup_function_template(specialization_queue_of(decl_scope), symbol)
     if exact != 0 && ivec_get(ivec_get(exact, 3), 3) != 0 { return true }
-    if aggregate_arguments(st, owner) == 0 { return false }
-    let declaration = ivec_get(aggregate_entry(st, owner), 0)
-    let generic = lookup_function_template(specialization_queue_of(st), impl_template_name(package_declaration_name(st, declaration), name))
+    if aggregate_arguments(decl_scope, owner) == 0 { return false }
+    let declaration = ivec_get(aggregate_entry(decl_scope, owner), 0)
+    let generic = lookup_function_template(specialization_queue_of(decl_scope), impl_template_name(package_declaration_name(input_scope, decl_scope, emit_scope, declaration), name))
     return generic != 0 && ivec_get(ivec_get(generic, 3), 3) != 0
 }
 
-fn lint_resource(st: CompilerState, ty: i64) -> bool {
-    let kind = aggregate_kind(st, ty)
-    return type_is_unique(st, ty) || (kind >= AGG_STRUCT && kind <= AGG_ENUM &&
-        (lint_resource_method(st, ty, "destroy") || lint_resource_method(st, ty, "close")))
+fn lint_resource(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> bool {
+    let kind = aggregate_kind(decl_scope, ty)
+    return type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) || (kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        (lint_resource_method(input_scope, decl_scope, emit_scope, ty, "destroy") || lint_resource_method(input_scope, decl_scope, emit_scope, ty, "close")))
 }
 
-fn lint_must_use(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_must_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
-    while i < ivec_len(lint_state_of(st).must_use_sites) {
-        let pos: i64 = ivec_get(lint_state_of(st).must_use_sites, i)
-        let name: String = token_text(token_buffer_of(st), pos)
-        lint_push(st, output, "W0109", "unused value produced by `" + name + "`",
-            svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
+    while i < ivec_len(lint_state_of(report_scope).must_use_sites) {
+        let pos: i64 = ivec_get(lint_state_of(report_scope).must_use_sites, i)
+        let name: String = token_text(token_buffer_of(input_scope), pos)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0109", "unused value produced by `" + name + "`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
             str_len(name), "", 0, 0, "")
         i += 1
     }
 }
 
-fn lint_deprecated(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_deprecated(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
-    while i < ivec_len(lint_state_of(st).deprecated_sites) {
-        let pos: i64 = ivec_get(lint_state_of(st).deprecated_sites, i)
-        let name: String = svec_get(lint_state_of(st).deprecated_names, i)
-        lint_push(st, output, "W0110", "call to deprecated function `" + name + "`",
-            svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
+    while i < ivec_len(lint_state_of(report_scope).deprecated_sites) {
+        let pos: i64 = ivec_get(lint_state_of(report_scope).deprecated_sites, i)
+        let name: String = svec_get(lint_state_of(report_scope).deprecated_names, i)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0110", "call to deprecated function `" + name + "`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
             str_len(name), "", 0, 0, "")
         i += 1
     }
 }
 
-fn lint_bare_anyerror_erasure(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_bare_anyerror_erasure(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i = 0
-    while i < ivec_len(lint_state_of(st).bare_anyerror_sites) {
-        let pos = ivec_get(lint_state_of(st).bare_anyerror_sites, i)
-        lint_push(st, output, "W0111",
+    while i < ivec_len(lint_state_of(report_scope).bare_anyerror_sites) {
+        let pos = ivec_get(lint_state_of(report_scope).bare_anyerror_sites, i)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0111",
             "bare propagation erases another package's error to AnyError at a public boundary; add `.context(...)` before `?`",
-            svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
-            str_len(token_text(token_buffer_of(st), pos)), "", 0, 0, "")
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
         i += 1
     }
 }
 
-fn lint_lossy_conversions(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_lossy_conversions(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
     let mut i = 0
-    while i < ivec_len(lint_state_of(st).lossy_conversion_sites) {
-        let pos = ivec_get(lint_state_of(st).lossy_conversion_sites, i)
-        let offset = token_offset(st, pos)
-        let qualified = str_eq(token_text(token_buffer_of(st), pos - 1), ".") && str_eq(token_text(token_buffer_of(st), pos - 2), "builtin")
-        lint_push(st, output, "W1101", "conversion is lossless; use `builtin.to`",
-            svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), 8,
+    while i < ivec_len(lint_state_of(report_scope).lossy_conversion_sites) {
+        let pos = ivec_get(lint_state_of(report_scope).lossy_conversion_sites, i)
+        let offset = token_offset(input_scope, report_scope, pos)
+        let qualified = str_eq(token_text(token_buffer_of(input_scope), pos - 1), ".") && str_eq(token_text(token_buffer_of(input_scope), pos - 2), "builtin")
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1101", "conversion is lossless; use `builtin.to`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), 8,
             "Use `builtin.to`", offset, offset + 8, if qualified { "to" } else { "builtin.to" })
         i += 1
     }
 }
 
-fn hir_lint_enable(mut st: CompilerState) -> CompilerState {
-    state_set_emit_lints(st, 1)
-    st_set_hir_lint_findings(st, Some(Vec[DriverToolDiagnostic].new()))
-    state_set_lint_token_ranges(st, sym_index_new())
-    return st
+fn hir_lint_enable(report_scope: ReportScope, request_scope: RequestScope) {
+    state_set_emit_lints(request_scope, 1)
+    st_set_hir_lint_findings(report_scope, Some(Vec[DriverToolDiagnostic].new()))
+    state_set_lint_token_ranges(report_scope, sym_index_new())
 }
 
-fn hir_lint_collect(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
-    if build_plan_of(st).emit_lints == 0 { return }
-    lint_unused_imports(st, output)
-    lint_unused_variables(st, output)
-    lint_dead_code(st, output)
-    if let Some(findings) = st_hir_lint_findings(st) {
+fn hir_lint_collect(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic]) {
+    if build_plan_of(request_scope).emit_lints == 0 { return }
+    lint_unused_imports(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_unused_variables(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output)
+    lint_dead_code(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    if let Some(findings) = st_hir_lint_findings(report_scope) {
         for finding in findings { output.push(finding) }
-        lint_fallback_edits(st, output)
-    } else { lint_unreachable(st, output) }
-    lint_shadowed_bindings(st, output)
-    lint_redundant_concat(st, output)
-    lint_must_use(st, output)
-    lint_deprecated(st, output)
+        lint_fallback_edits(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    } else { lint_unreachable(input_scope, decl_scope, frame_scope, report_scope, request_scope, output) }
+    lint_shadowed_bindings(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_redundant_concat(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_must_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_deprecated(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
     let mut site = 0
-    while (lint_state_of(st).lint_package_unit != 0) && site < ivec_len(package_policy_of(st).experimental_sites) {
-        let pos = ivec_get(package_policy_of(st).experimental_sites, site)
-        lint_push(st, output, "W0113", svec_get(package_policy_of(st).experimental_messages, site),
-            svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
-            str_len(token_text(token_buffer_of(st), pos)), "", 0, 0, "")
+    while (lint_state_of(report_scope).lint_package_unit != 0) && site < ivec_len(package_policy_of(input_scope).experimental_sites) {
+        let pos = ivec_get(package_policy_of(input_scope).experimental_sites, site)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0113", svec_get(package_policy_of(input_scope).experimental_messages, site),
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
         site += 1
     }
-    lint_bare_anyerror_erasure(st, output)
-    lint_lossy_conversions(st, output)
+    lint_bare_anyerror_erasure(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_lossy_conversions(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
 }
 
-fn lint_unfulfilled_expects(st: CompilerState) {
+fn lint_unfulfilled_expects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut i: i64 = 0
-    while i < ivec_len(lint_state_of(st).expect_entries) {
-        if ivec_get(lint_state_of(st).expect_fulfilled, i) == 0 {
-            let entry = ivec_get(lint_state_of(st).expect_entries, i)
+    while i < ivec_len(lint_state_of(report_scope).expect_entries) {
+        if ivec_get(lint_state_of(report_scope).expect_fulfilled, i) == 0 {
+            let entry = ivec_get(lint_state_of(report_scope).expect_entries, i)
             let pos = ivec_get(entry, 0)
-            let rule = svec_get(lint_state_of(st).expect_rules, i)
+            let rule = svec_get(lint_state_of(report_scope).expect_rules, i)
             let msg = "unfulfilled `@expect(" + rule + ")`: expected diagnostic did not occur; remove stale `@expect`"
             // Resolve policy by slug before emitting the registered warning code.
-            warn_policy(st, pos, "unfulfilled_expect", msg)
+            warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "unfulfilled_expect", msg)
         }
         i += 1
     }
 }
 
-fn lint_compiler_diagnostics(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
+fn lint_compiler_diagnostics(report_scope: ReportScope, output: Vec[DriverToolDiagnostic]) {
     let mut index = 0
-    while index < ivec_len(diagnostic_bag_of(st).diagnostic_spans) {
+    while index < ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) {
         let text = index / 3 * 4
-        let file = svec_get(diagnostic_bag_of(st).diagnostic_strings, text)
-        let code = svec_get(diagnostic_bag_of(st).diagnostic_strings, text + 1)
-        let severity = svec_get(diagnostic_bag_of(st).diagnostic_strings, text + 3)
-        let line = ivec_get(diagnostic_bag_of(st).diagnostic_spans, index)
-        let col = ivec_get(diagnostic_bag_of(st).diagnostic_spans, index + 1)
-        let length = ivec_get(diagnostic_bag_of(st).diagnostic_spans, index + 2)
-        let record = snapshot_record(st, file)
+        let file = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text)
+        let code = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 1)
+        let severity = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 3)
+        let line = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, index)
+        let col = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, index + 1)
+        let length = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, index + 2)
+        let record = snapshot_record(report_scope, file)
         let offset = ivec_get(ivec_get(record, 2), line - 1) + col - 1
         if severity == "warning" || severity == "error" {
-            let identity = st_diagnostic_identities(st).index_get(index / 3)
+            let identity = st_diagnostic_identities(report_scope).index_get(index / 3)
             output.push(DriverToolDiagnostic {
                 reason: identity.reason, origin_code: identity.origin_code, hint: d3_repair_hint(code, identity.reason),
                 file: file, code: code, rule: "", severity: severity, offset: offset, length: length,
                 line: line, col: col, end_line: line, end_col: col + length,
-                message: svec_get(diagnostic_bag_of(st).diagnostic_strings, text + 2),
+                message: svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 2),
             })
         }
         index += 3

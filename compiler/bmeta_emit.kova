@@ -82,18 +82,18 @@ fn bmeta_fact_cache() -> BmetaFactCache {
     return BmetaFactCache { types: frontend_hir_types(), values: HashMap[i64, HirValueFacts].create() }
 }
 
-fn bmeta_value_facts(st: CompilerState, mut cache: BmetaFactCache, ty: i64) -> HirValueFacts {
+fn bmeta_value_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, mut cache: BmetaFactCache, ty: i64) -> HirValueFacts {
     if ty < 0 { return HirValueFacts {} }
     if let Some(facts) = cache.values.get(ty) { return facts }
-    let mut facts = frontend_query_value_facts(st, mut cache.types, ty)
-    let kind = aggregate_kind(st, ty)
+    let mut facts = frontend_query_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache.types, ty)
+    let kind = aggregate_kind(decl_scope, ty)
     // Reuse the compiler's target layout oracle. A generic, erased, or
     // unavailable representation keeps both metrics unknown.
     if ty != TY_VOID && (ty < first_aggregate_type() || kind == AGG_ARRAY ||
         (kind >= AGG_STRUCT && kind <= AGG_ENUM && facts.layout.repr_c == Some(true))) {
         let types = ivec_new()
-        collect_layout_types(st, sym_index_new(), types, ty)
-        let layout = target_layout_get(st, target_layout_open(st, types), ty)
+        collect_layout_types(decl_scope, sym_index_new(), types, ty)
+        let layout = target_layout_get(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target_layout_open(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, types), ty)
         if ivec_len(layout) >= 2 && ivec_get(layout, 0) >= 0 && ivec_get(layout, 1) > 0 {
             facts.layout.size = Some(ivec_get(layout, 0))
             facts.layout.alignment = Some(ivec_get(layout, 1))
@@ -161,30 +161,30 @@ fn bmeta_fact_section(rows: i64, owner: String, target: String) -> String {
     return ",\"semantic_facts\":[3," + bmeta_quote(target) + "," + bmeta_quote(digest) + "," + payload + "]"
 }
 
-fn bmeta_nominal_type_name(st: CompilerState, ty: i64) -> String {
-    let name = aggregate_base_name(st, ty)
-    let dependencies = metadata_builder_of(st).bmeta_dependencies
+fn bmeta_nominal_type_name(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    let name = aggregate_base_name(input_scope, decl_scope, ty)
+    let dependencies = metadata_builder_of(decl_scope).bmeta_dependencies
     if dependencies == 0 { return name }
-    let owner = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+    let owner = package_name(input_scope, ivec_get(aggregate_entry(decl_scope, ty), 0))
     if owner == "" { return name }
     if find_member_name(dependencies, owner) < 0 { bmeta_insert(dependencies, owner) }
     return qualified_name(owner, name)
 }
 
-fn bmeta_type(st: CompilerState, ty: i64) -> String {
-    let kind = aggregate_kind(st, ty)
+fn bmeta_type(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if kind == AGG_TUPLE {
-        return "(" + bmeta_type(st, type_component(st, ty, 0)) + "," + bmeta_type(st, type_component(st, ty, 1)) + ")"
+        return "(" + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0)) + "," + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 1)) + ")"
     }
     if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-        let mut name = bmeta_nominal_type_name(st, ty)
-        if str_eq(name, "") { name = aggregate_name(st, ty) }
-        let args = aggregate_arguments(st, ty)
+        let mut name = bmeta_nominal_type_name(input_scope, decl_scope, ty)
+        if str_eq(name, "") { name = aggregate_name(decl_scope, ty) }
+        let args = aggregate_arguments(decl_scope, ty)
         if ivec_len(args) > 0 {
             let items = svec_new()
             let mut i = 0
             while i < ivec_len(args) {
-                let _arg = svec_push(items, bmeta_type(st, ivec_get(args, i)))
+                let _arg = svec_push(items, bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(args, i)))
                 i += 1
             }
             return name + "[" + bmeta_join(items, ",") + "]"
@@ -193,41 +193,41 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
     }
     if kind == AGG_SLICE {
         let mut prefix = "[]"
-        if slice_is_mutable(st, ty) { prefix = "[]mut " }
-        return prefix + bmeta_type(st, type_component(st, ty, 0))
+        if slice_is_mutable(decl_scope, ty) { prefix = "[]mut " }
+        return prefix + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0))
     }
     if kind == AGG_OPTION {
-        return "Option[" + bmeta_type(st, type_component(st, ty, 0)) + "]"
+        return "Option[" + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0)) + "]"
     }
     if kind == AGG_RESULT {
-        return "Result[" + bmeta_type(st, type_component(st, ty, 0)) + "," + bmeta_type(st, type_component(st, ty, 1)) + "]"
+        return "Result[" + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0)) + "," + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 1)) + "]"
     }
     if kind == AGG_ERROR_UNION {
-        let members = member_types(st, ty)
+        let members = member_types(decl_scope, ty)
         let items = svec_new()
         let mut i = 0
         while i < ivec_len(members) {
-            bmeta_insert(items, bmeta_type(st, ivec_get(members, i)))
+            bmeta_insert(items, bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(members, i)))
             i += 1
         }
         return bmeta_join(items, "|")
     }
     if kind == AGG_TRAIT {
         // The compiler recreates this identity without loading a package.
-        if ty == builtin_drop_trait(helper_needs_of(st)) { return "std.prelude.Drop" }
-        return if metadata_builder_of(st).bmeta_dependencies == 0 { aggregate_name(st, ty) }
-            else { bmeta_nominal_type_name(st, ty) }
+        if ty == builtin_drop_trait(helper_needs_of(emit_scope)) { return "std.prelude.Drop" }
+        return if metadata_builder_of(decl_scope).bmeta_dependencies == 0 { aggregate_name(decl_scope, ty) }
+            else { bmeta_nominal_type_name(input_scope, decl_scope, ty) }
     }
     if kind == AGG_DYN {
-        let trait_ty = type_component(st, ty, 0)
-        let prefix = "dyn " + bmeta_type(st, trait_ty)
-        let names = trait_assoc_names(st, trait_ty)
+        let trait_ty = type_component(decl_scope, ty, 0)
+        let prefix = "dyn " + bmeta_type(input_scope, decl_scope, emit_scope, trait_ty)
+        let names = trait_assoc_names(decl_scope, trait_ty)
         let bindings = svec_new()
         let mut slot = 0
         while slot < svec_len(names) {
-            let binding = dyn_binding(st, ty, slot)
+            let binding = dyn_binding(decl_scope, ty, slot)
             if binding >= 0 {
-                bmeta_insert(bindings, svec_get(names, slot) + "=" + bmeta_type(st, binding))
+                bmeta_insert(bindings, svec_get(names, slot) + "=" + bmeta_type(input_scope, decl_scope, emit_scope, binding))
             }
             slot += 1
         }
@@ -235,41 +235,41 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
         return prefix + "[" + bmeta_join(bindings, ",") + "]"
     }
     if kind == AGG_REF {
-        return managed_ref_prefix(managed_ref_kind(st, ty)) + bmeta_type(st, pointee_type(st, ty))
+        return managed_ref_prefix(managed_ref_kind(decl_scope, ty)) + bmeta_type(input_scope, decl_scope, emit_scope, pointee_type(decl_scope, ty))
     }
     if kind == AGG_FN {
-        let mask = function_effects(st, ty)
-        let scoped = scoped_mut_cb_mask(st, ty)
+        let mask = function_effects(decl_scope, ty)
+        let scoped = scoped_mut_cb_mask(decl_scope, ty)
         let out = buf_new()
         bmeta_write_annotations(out, mask)
-        if c_function_pointer(st, ty) { buf_push_str(out, "extern \"C\" ") }
+        if c_function_pointer(decl_scope, ty) { buf_push_str(out, "extern \"C\" ") }
         buf_push_str(out, "fn(")
-        let types = member_types(st, ty)
+        let types = member_types(decl_scope, ty)
         let mut i = 2
         while i < ivec_len(types) {
             if i > 2 { buf_push_byte(out, BYTE_COMMA) }
             let param = ivec_get(types, i)
             if scoped_mut_parameter(scoped, i - 2) {
-                buf_push_str(out, "mut " + bmeta_type(st, type_component(st, param, 0)))
+                buf_push_str(out, "mut " + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, param, 0)))
             } else {
-                buf_push_str(out, bmeta_type(st, param))
+                buf_push_str(out, bmeta_type(input_scope, decl_scope, emit_scope, param))
             }
             i += 1
         }
-        buf_push_str(out, ")->" + bmeta_type(st, ivec_get(types, 0)))
+        buf_push_str(out, ")->" + bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(types, 0)))
         return buf_as_str(out)
     }
     if kind == AGG_TRAIT_PROJECTION {
-        let slot = type_component(st, ty, 1)
+        let slot = type_component(decl_scope, ty, 1)
         if slot < 0 { return "Self" }
-        return "Self." + svec_get(trait_assoc_names(st, type_component(st, ty, 0)), slot)
+        return "Self." + svec_get(trait_assoc_names(decl_scope, type_component(decl_scope, ty, 0)), slot)
     }
     if kind == AGG_GENERIC_VAR {
-        return "$" + i64_text(type_component(st, ty, 1))
+        return "$" + i64_text(type_component(decl_scope, ty, 1))
     }
     if kind == AGG_CONST_ARG {
-        let scalar = type_component(st, ty, 0)
-        let bits = type_component(st, ty, 1)
+        let scalar = type_component(decl_scope, ty, 0)
+        let bits = type_component(decl_scope, ty, 1)
         if scalar == TY_BOOL {
             if bits == 0 { return "false" }
             return "true"
@@ -278,31 +278,31 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
         return unsigned_text(builtin.bitcast[u64](bits))
     }
     if kind == AGG_ARRAY {
-        return "[" + i64_text(type_component(st, ty, 1)) + "]" + bmeta_type(st, type_component(st, ty, 0))
+        return "[" + i64_text(type_component(decl_scope, ty, 1)) + "]" + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0))
     }
     if kind == AGG_RAW_POINTER {
         let mut prefix = "*const "
-        if raw_pointer_mutable(st, ty) { prefix = "*mut " }
-        return prefix + bmeta_type(st, type_component(st, ty, 0))
+        if raw_pointer_mutable(decl_scope, ty) { prefix = "*mut " }
+        return prefix + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0))
     }
-    return type_name(st, ty)
+    return type_name(input_scope, decl_scope, ty)
 }
 
 // An unbound type parameter has no concrete type ID. Keep its type
 // expression as a token sequence, with whitespace only between identifiers.
-fn bmeta_type_tokens(st: CompilerState, start: i64, end: i64) -> String {
+fn bmeta_type_tokens(input_scope: InputScope, start: i64, end: i64) -> String {
     let out = buf_new()
     let mut i = start
     let mut previous = 0
     while i < end {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, i)
         if previous == TOK_IDENT && kind == TOK_IDENT {
             buf_push_byte(out, BYTE_SPACE)
         }
         if kind == TOK_CHAR {
-            buf_push_str(out, source_char(const_decimal_bits(token_text(token_buffer_of(st), i))))
+            buf_push_str(out, source_char(const_decimal_bits(token_text(token_buffer_of(input_scope), i))))
         } else {
-            buf_push_str(out, token_text(token_buffer_of(st), i))
+            buf_push_str(out, token_text(token_buffer_of(input_scope), i))
         }
         previous = kind
         i += 1
@@ -322,13 +322,13 @@ fn bmeta_binary_operator(kind: i64) -> bool {
         kind == 60 || kind == 62 || kind == 94 || kind == 124 || kind >= 256
 }
 
-fn bmeta_expr_tokens(st: CompilerState, start: i64, end: i64) -> String {
+fn bmeta_expr_tokens(input_scope: InputScope, start: i64, end: i64) -> String {
     let out = buf_new()
     let mut i = start
     let mut previous = 0
     let mut previous_binary = false
     while i < end {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, i)
         let word = bmeta_word_token(kind)
         let binary = bmeta_binary_operator(kind) &&
             (bmeta_word_token(previous) || previous == TOK_RPAREN || previous == TOK_RBRACKET || previous == 125)
@@ -345,11 +345,11 @@ fn bmeta_expr_tokens(st: CompilerState, start: i64, end: i64) -> String {
             buf_push_byte(out, BYTE_SPACE)
         }
         if kind == TOK_STR {
-            buf_push_str(out, "\"" + token_text(token_buffer_of(st), i) + "\"")
+            buf_push_str(out, "\"" + token_text(token_buffer_of(input_scope), i) + "\"")
         } else if kind == TOK_CHAR {
-            buf_push_str(out, source_char(const_decimal_bits(token_text(token_buffer_of(st), i))))
+            buf_push_str(out, source_char(const_decimal_bits(token_text(token_buffer_of(input_scope), i))))
         } else {
-            buf_push_str(out, token_text(token_buffer_of(st), i))
+            buf_push_str(out, token_text(token_buffer_of(input_scope), i))
         }
         previous = kind
         previous_binary = binary
@@ -360,17 +360,17 @@ fn bmeta_expr_tokens(st: CompilerState, start: i64, end: i64) -> String {
 
 // The comptime String uses a C-string ABI. Follow literal aliases before
 // serialization so a source escape for NUL does not truncate the default.
-fn bmeta_string_const_source(st: CompilerState, start: i64, end: i64, depth: i64) -> String {
+fn bmeta_string_const_source(input_scope: InputScope, decl_scope: DeclScope, start: i64, end: i64, depth: i64) -> String {
     if end != start + 1 || depth >= MAX_COMPTIME_SOURCE_DEPTH { return "" }
-    let kind = ivec_get(token_buffer_of(st).tok_kinds, start)
+    let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, start)
     if kind == TOK_IDENT {
-        let entry = comptime_constant_named_at(st, token_text(token_buffer_of(st), start), start)
+        let entry = comptime_constant_named_at(input_scope, decl_scope, token_text(token_buffer_of(input_scope), start), start)
         if entry != 0 {
-            return bmeta_string_const_source(st, ivec_get(entry, 1), ivec_get(entry, 2), depth + 1)
+            return bmeta_string_const_source(input_scope, decl_scope, ivec_get(entry, 1), ivec_get(entry, 2), depth + 1)
         }
     }
     if kind != TOK_STR { return "" }
-    let text = token_text(token_buffer_of(st), start)
+    let text = token_text(token_buffer_of(input_scope), start)
     let mut i = 0
     while i + 1 < str_len(text) {
         if str_at(text, i) == BYTE_BACKSLASH {
@@ -382,53 +382,53 @@ fn bmeta_string_const_source(st: CompilerState, start: i64, end: i64, depth: i64
     return ""
 }
 
-fn bmeta_default_tokens(st: CompilerState, start: i64, end: i64) -> String {
+fn bmeta_default_tokens(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, start: i64, end: i64) -> String {
     let mut constant = false
     let mut i = start
     while i >= 0 && i < end {
-        if ivec_get(token_buffer_of(st).tok_kinds, i) == TOK_IDENT {
-            let word = token_text(token_buffer_of(st), i)
-            if str_eq(word, "as") { return bmeta_expr_tokens(st, start, end) }
-            if comptime_constant_named_at(st, word, i) != 0 { constant = true }
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, i) == TOK_IDENT {
+            let word = token_text(token_buffer_of(input_scope), i)
+            if str_eq(word, "as") { return bmeta_expr_tokens(input_scope, start, end) }
+            if comptime_constant_named_at(input_scope, decl_scope, word, i) != 0 { constant = true }
         }
         i += 1
     }
     if constant {
-        let saved = cur_pos(st)
-        let diagnostics = diagnostic_scope_of(st).suppress_diagnostics
-        state_set_suppress_diagnostics(st, 1)
-        set_pos(st, start)
-        let vm = comptime_vm(st)
+        let saved = cur_pos(frame_scope)
+        let diagnostics = diagnostic_scope_of(report_scope).suppress_diagnostics
+        state_set_suppress_diagnostics(report_scope, 1)
+        set_pos(frame_scope, start)
+        let vm = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
         let value = comptime_evaluate_span(vm, end, 0)
-        let folded = read_state_cell(vm.failed) == 0 && cur_pos(st) == end
-        set_pos(st, saved)
-        state_set_suppress_diagnostics(st, diagnostics)
+        let folded = read_state_cell(vm.failed) == 0 && cur_pos(frame_scope) == end
+        set_pos(frame_scope, saved)
+        state_set_suppress_diagnostics(report_scope, diagnostics)
         if folded && value.result == 0 {
             if is_float_type(value.ty) { return bmeta_float_source(value) }
             if value.ty == TY_STRING {
-                let literal = bmeta_string_const_source(st, start, end, 0)
+                let literal = bmeta_string_const_source(input_scope, decl_scope, start, end, 0)
                 if !str_eq(literal, "") { return literal }
             }
             if value.ty == TY_STRING || value.ty == TY_BOOL || is_integer_type(value.ty) {
-                let source = comptime_source_value(st, value.ty, value, 0)
+                let source = comptime_source_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value.ty, value, 0)
                 if !str_eq(source, "") { return source }
             }
         }
     }
-    return bmeta_expr_tokens(st, start, end)
+    return bmeta_expr_tokens(input_scope, start, end)
 }
 
-fn bmeta_type_or_tokens(st: CompilerState, ty: i64, start: i64, end: i64) -> String {
+fn bmeta_type_or_tokens(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64, start: i64, end: i64) -> String {
     if ty >= 0 {
-        return bmeta_quote(bmeta_type(st, ty))
+        return bmeta_quote(bmeta_type(input_scope, decl_scope, emit_scope, ty))
     }
     if start < 0 {
         return "\"Self\""
     }
-    return bmeta_quote(bmeta_type_tokens(st, start, end))
+    return bmeta_quote(bmeta_type_tokens(input_scope, start, end))
 }
 
-fn bmeta_type_parameters(st: CompilerState, parameters: i64) -> String {
+fn bmeta_type_parameters(input_scope: InputScope, parameters: i64) -> String {
     let items = svec_new()
     let mut i = 0
     while i < ivec_len(parameters) {
@@ -437,7 +437,7 @@ fn bmeta_type_parameters(st: CompilerState, parameters: i64) -> String {
         let mut depth = 0
         let mut scanning = true
         while scanning {
-            let kind = ivec_get(token_buffer_of(st).tok_kinds, end)
+            let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, end)
             if kind == TOK_EOF || (depth == 0 && (kind == TOK_COMMA || kind == TOK_RBRACKET)) {
                 scanning = false
             } else {
@@ -449,8 +449,8 @@ fn bmeta_type_parameters(st: CompilerState, parameters: i64) -> String {
                 end += 1
             }
         }
-        let mut declaration = bmeta_type_tokens(st, start, end)
-        if const_parameter_type(st, start) >= 0 { declaration = "const " + declaration }
+        let mut declaration = bmeta_type_tokens(input_scope, start, end)
+        if const_parameter_type(input_scope, start) >= 0 { declaration = "const " + declaration }
         let _param = svec_push(items, bmeta_quote(declaration))
         i += 1
     }
@@ -461,14 +461,14 @@ fn bmeta_identity(kind: String, symbol: String) -> String {
     return ",\"identity_kind\":" + bmeta_quote(kind) + ",\"canonical_id\":" + bmeta_quote(symbol)
 }
 
-fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> String {
+fn bmeta_nominal_fields(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, parameters: i64) -> String {
     let pos = ivec_get(entry, 0)
     let flags = ivec_get(entry, 7)
-    let name = token_text(token_buffer_of(st), pos)
-    let declaration = package_declaration_name(st, pos)
-    let unique = has_decl_flag(flags, 4) || (parameters == 0 && type_is_unique(st, lookup_aggregate(st, declaration)))
-    let owner = package_name(st, pos)
-    let identity = if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
+    let name = token_text(token_buffer_of(input_scope), pos)
+    let declaration = package_declaration_name(input_scope, decl_scope, emit_scope, pos)
+    let unique = has_decl_flag(flags, 4) || (parameters == 0 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, lookup_aggregate(decl_scope, declaration)))
+    let owner = package_name(input_scope, pos)
+    let identity = if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) {
         bmeta_identity("opaque", package_symbol(owner, name))
     } else { "" }
     return ",\"owner\":" + bmeta_quote(owner) + identity +
@@ -482,12 +482,12 @@ fn bmeta_internal(flags: i64) -> String {
     return if has_decl_flag(flags, DECL_INTERNAL) { ",\"internal\":true" } else { "" }
 }
 
-fn bmeta_explicit_annotations(st: CompilerState, subject: i64) -> String {
-    return bmeta_annotations(st, subject, false)
+fn bmeta_explicit_annotations(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> String {
+    return bmeta_annotations(input_scope, decl_scope, subject, false)
 }
 
-fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String {
-    let annotations = annotations_at(annotation_table_of(st), subject)
+fn bmeta_annotations(input_scope: InputScope, decl_scope: DeclScope, subject: i64, wire_only: bool) -> String {
+    let annotations = annotations_at(annotation_table_of(decl_scope), subject)
     if ivec_len(annotations) == 0 { return "" }
     let records = svec_new()
     let mut i = 0
@@ -503,11 +503,11 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
             let args = svec_new()
             let mut pos = ivec_get(entry, 1)
             let mut end = ivec_get(entry, 2)
-            if end > pos && ivec_get(token_buffer_of(st).tok_kinds, end - 1) == TOK_COMMA { end -= 1 }
+            if end > pos && ivec_get(token_buffer_of(input_scope).tok_kinds, end - 1) == TOK_COMMA { end -= 1 }
             while pos < end {
-                let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
+                let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
                 if kind != TOK_SEMI {
-                    let mut text = token_text(token_buffer_of(st), pos)
+                    let mut text = token_text(token_buffer_of(input_scope), pos)
                     if kind == TOK_STR { text = "\"" + text + "\"" }
                     if kind == TOK_CHAR { text = source_char(const_decimal_bits(text)) }
                     let _arg = svec_push(args, bmeta_quote(text))
@@ -525,20 +525,20 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
 
 // Fold embedded nominal declarations into the entry ABI. Reference and
 // pointer targets do not contribute their layout to the containing value.
-fn bmeta_append_embedded_layout(st: CompilerState, ty: i64, seen: i64, out: i64) {
-    let kind = aggregate_kind(st, ty)
+fn bmeta_append_embedded_layout(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, seen: i64, out: i64) {
+    let kind = aggregate_kind(decl_scope, ty)
     if (kind < AGG_STRUCT || kind > AGG_ENUM) && kind != AGG_OPTION && kind != AGG_RESULT &&
         kind != AGG_ERROR_UNION && kind != AGG_ARRAY && kind != AGG_TUPLE { return }
     let key = i64_text(ty)
     if sym_index_find(seen, key) >= 0 { return }
     sym_index_insert(seen, key, 0)
-    let members = member_types(st, ty)
+    let members = member_types(decl_scope, ty)
     if kind <= AGG_ENUM {
-        let entry = aggregate_entry(st, ty)
-        bmeta_insert(out, svec_get(ivec_get(entry, 4), 1) + type_layout_attributes(st, ty, false) + "\n")
+        let entry = aggregate_entry(decl_scope, ty)
+        bmeta_insert(out, svec_get(ivec_get(entry, 4), 1) + type_layout_attributes(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, false) + "\n")
     }
     if kind == AGG_ARRAY || kind == AGG_OPTION {
-        bmeta_append_embedded_layout(st, ivec_get(members, 0), seen, out)
+        bmeta_append_embedded_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(members, 0), seen, out)
         return
     }
     let mut i = 0
@@ -547,39 +547,39 @@ fn bmeta_append_embedded_layout(st: CompilerState, ty: i64, seen: i64, out: i64)
         if kind == AGG_ENUM {
             let mut j = 0
             while j < ivec_len(member) {
-                bmeta_append_embedded_layout(st, ivec_get(member, j), seen, out)
+                bmeta_append_embedded_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(member, j), seen, out)
                 j += 1
             }
         } else {
-            bmeta_append_embedded_layout(st, member, seen, out)
+            bmeta_append_embedded_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member, seen, out)
         }
         i += 1
     }
 }
 
-fn bmeta_embedded_layout_digest(st: CompilerState, types: i64) -> String {
+fn bmeta_embedded_layout_digest(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, types: i64) -> String {
     let seen = sym_index_new()
     let out = svec_new()
     let mut i = 0
     while i < ivec_len(types) {
-        bmeta_append_embedded_layout(st, ivec_get(types, i), seen, out)
+        bmeta_append_embedded_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(types, i), seen, out)
         i += 1
     }
     if svec_len(out) == 0 { return "" }
     return bmeta_fingerprint(bmeta_join(out, ""))
 }
 
-fn bmeta_generic_drop_owner(st: CompilerState, pos: i64) -> bool {
-    for i in 0..ivec_len(impl_index_of(st).trait_implementations) {
-        let entry = ivec_get(impl_index_of(st).trait_implementations, i)
-        if ivec_get(entry, 5) == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(st)) { continue }
+fn bmeta_generic_drop_owner(decl_scope: DeclScope, emit_scope: EmitScope, pos: i64) -> bool {
+    for i in 0..ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        let entry = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
+        if ivec_get(entry, 5) == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(emit_scope)) { continue }
         let receiver = ivec_get(entry, 2)
-        if is_struct_type(st, receiver) && ivec_get(aggregate_entry(st, receiver), 0) == pos { return true }
+        if is_struct_type(decl_scope, receiver) && ivec_get(aggregate_entry(decl_scope, receiver), 0) == pos { return true }
     }
     return false
 }
 
-fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, drop_types: i64) -> String {
+fn bmeta_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, parameters: i64, contracts: i64, drop_types: i64) -> String {
     let flags = ivec_get(entry, 7)
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
@@ -591,13 +591,13 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
     let public_indices = svec_new()
     let layout = svec_new()
     let pos = ivec_get(entry, 0)
-    let qualified = qualified_package(st, token_package(source_snapshot_of(st), pos))
-    let drop_layout = (parameters != 0 && bmeta_generic_drop_owner(st, pos)) ||
+    let qualified = qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos))
+    let drop_layout = (parameters != 0 && bmeta_generic_drop_owner(decl_scope, emit_scope, pos)) ||
         (drop_types != 0 && contains_number(drop_types, pos))
     let mut has_private = false
     let mut i = 0
     while i < svec_len(names) {
-        let field_type = bmeta_type_or_tokens(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        let field_type = bmeta_type_or_tokens(input_scope, decl_scope, emit_scope, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
         let _type = svec_push(field_types, field_type)
         let public = has_decl_flag(ivec_get(field_flags, i), 16)
         let info = ivec_get(field_infos, i)
@@ -605,9 +605,9 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
             let field = if public { ",\"name\":" + bmeta_quote(svec_get(names, i)) }
                 else if drop_layout { ",\"private_name\":" + bmeta_quote(svec_get(names, i)) }
                 else { "" }
-            let alignment = annotation_named(st, ivec_get(info, 0), "align")
+            let alignment = annotation_named(decl_scope, ivec_get(info, 0), "align")
             let align = if alignment == 0 { "" }
-                else { ",\"align\":" + token_text(token_buffer_of(st), ivec_get(alignment, 1)) }
+                else { ",\"align\":" + token_text(token_buffer_of(input_scope), ivec_get(alignment, 1)) }
             let _field = svec_push(layout, "{\"type\":" + field_type + field + align +
                 ",\"public\":" + bmeta_bool(public) + "}")
         }
@@ -616,31 +616,31 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
             let mut default_source = ""
             if info != 0 && ivec_get(info, 1) >= 0 {
                 default_source = ",\"default\":" +
-                    bmeta_quote(bmeta_default_tokens(st, ivec_get(info, 1), ivec_get(info, 2)))
+                    bmeta_quote(bmeta_default_tokens(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(info, 1), ivec_get(info, 2)))
             }
             let record = "{\"name\":" + bmeta_quote(svec_get(names, i)) +
-                ",\"type\":" + field_type + default_source + bmeta_explicit_annotations(st, ivec_get(info, 0)) + "}"
+                ",\"type\":" + field_type + default_source + bmeta_explicit_annotations(input_scope, decl_scope, ivec_get(info, 0)) + "}"
             let _field = svec_push(fields, record)
         } else {
             has_private = true
         }
         i += 1
     }
-    let head = "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), ivec_get(entry, 0))) +
+    let head = "{\"name\":" + bmeta_quote(token_text(token_buffer_of(input_scope), ivec_get(entry, 0))) +
         ",\"repr_c\":" + bmeta_bool(has_decl_flag(flags, 1)) +
-        bmeta_nominal_fields(st, entry, parameters) +
-        ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
+        bmeta_nominal_fields(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, parameters) +
+        ",\"type_params\":" + bmeta_type_parameters(input_scope, parameters) +
         ",\"has_private_fields\":" + bmeta_bool(has_private)
     let public_fields = ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]"
-    let full_layout = if drop_layout || (qualified && !bmeta_has_target_layout(st, entry)) { ",\"layout\":[" + bmeta_join(layout, ",") + "]" } else { "" }
-    let seal = if qualified && struct_has_invariant(st, pos) { ",\"invariant_sealed\":true" } else { "" }
-    let annotations = bmeta_layout_annotations(st, entry) +
-        bmeta_policy(st, ivec_get(entry, 0) - 1) + bmeta_internal(flags)
-    let explicit = bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1)
-    let schema = bmeta_schema_extensions(st, entry, parameters)
-    let contract_schema = if annotation_named(st, ivec_get(entry, 0) - 1, "annotation") != 0 { schema } else { "" }
+    let full_layout = if drop_layout || (qualified && !bmeta_has_target_layout(decl_scope, entry)) { ",\"layout\":[" + bmeta_join(layout, ",") + "]" } else { "" }
+    let seal = if qualified && struct_has_invariant(input_scope, decl_scope, pos) { ",\"invariant_sealed\":true" } else { "" }
+    let annotations = bmeta_layout_annotations(input_scope, decl_scope, entry) +
+        bmeta_policy(input_scope, decl_scope, ivec_get(entry, 0) - 1) + bmeta_internal(flags)
+    let explicit = bmeta_explicit_annotations(input_scope, decl_scope, ivec_get(entry, 0) - 1)
+    let schema = bmeta_schema_extensions(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, parameters)
+    let contract_schema = if annotation_named(decl_scope, ivec_get(entry, 0) - 1, "annotation") != 0 { schema } else { "" }
     bmeta_insert(contracts, head + public_fields + annotations + seal + contract_schema + explicit + "}")
-    let embedded_digest = bmeta_embedded_layout_digest(st, types)
+    let embedded_digest = bmeta_embedded_layout_digest(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, types)
     let embedded_layout = if embedded_digest == "" { "" }
         else { ",\"embedded_layout_fingerprint\":" + bmeta_quote(embedded_digest) }
     // Readers verify layout_fingerprint against the ordered field types.
@@ -652,7 +652,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
         embedded_layout + full_layout + public_slots + public_fields + annotations + seal + schema + explicit + "}"
 }
 
-fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64) -> String {
+fn bmeta_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, parameters: i64, layout_roots: i64) -> String {
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
     let variants = svec_new()
@@ -663,7 +663,7 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64)
         let variant = bmeta_quote(svec_get(names, i))
         let _variant = svec_push(variants, variant)
         let pos = ivec_get(ivec_get(ivec_get(entry, 12), i), 0)
-        let annotations = bmeta_annotations(st, pos, true)
+        let annotations = bmeta_annotations(input_scope, decl_scope, pos, true)
         if !str_eq(annotations, "") {
             let _wire = svec_push(wire_annotations, variant + ":{" + str_slice(annotations, 1, str_len(annotations)) + "}")
         }
@@ -674,7 +674,7 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64)
         while j < ivec_len(payload_types) {
             let ty = ivec_get(payload_types, j)
             let _root = ivec_push(layout_roots, ty)
-            let _type = svec_push(payload, bmeta_type_or_tokens(st, ty, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
+            let _type = svec_push(payload, bmeta_type_or_tokens(input_scope, decl_scope, emit_scope, ty, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
             j += 1
         }
         let _payload = svec_push(payloads, variant + ":[" + bmeta_join(payload, ",") + "]")
@@ -682,28 +682,28 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64)
     }
     let wire = if svec_len(wire_annotations) == 0 { "" }
         else { ",\"variant_wire_annotations\":{" + bmeta_join(wire_annotations, ",") + "}" }
-    return "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), ivec_get(entry, 0))) +
-        bmeta_nominal_fields(st, entry, parameters) +
-        ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
+    return "{\"name\":" + bmeta_quote(token_text(token_buffer_of(input_scope), ivec_get(entry, 0))) +
+        bmeta_nominal_fields(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, parameters) +
+        ",\"type_params\":" + bmeta_type_parameters(input_scope, parameters) +
         ",\"variants\":[" + bmeta_join(variants, ",") +
         "],\"variant_payloads\":{" + bmeta_join(payloads, ",") + "}" + wire +
-        bmeta_layout_annotations(st, entry) + bmeta_policy(st, ivec_get(entry, 0) - 1) +
-        bmeta_internal(ivec_get(entry, 7)) + bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) + "}"
+        bmeta_layout_annotations(input_scope, decl_scope, entry) + bmeta_policy(input_scope, decl_scope, ivec_get(entry, 0) - 1) +
+        bmeta_internal(ivec_get(entry, 7)) + bmeta_explicit_annotations(input_scope, decl_scope, ivec_get(entry, 0) - 1) + "}"
 }
 
-fn bmeta_param_names(st: CompilerState, signature: i64) -> String {
+fn bmeta_param_names(input_scope: InputScope, signature: i64) -> String {
     let positions = ivec_get(signature, 1)
     let names = svec_new()
     let mut i = 0
     while i < ivec_len(positions) {
-        let _name = svec_push(names, bmeta_quote(token_text(token_buffer_of(st), ivec_get(positions, i))))
+        let _name = svec_push(names, bmeta_quote(token_text(token_buffer_of(input_scope), ivec_get(positions, i))))
         i += 1
     }
     return ",\"param_names\":[" + bmeta_join(names, ",") + "]"
 }
 
-fn bmeta_effects_of(st: CompilerState, subject: i64, signature: i64) -> String {
-    let records = annotations_at(annotation_table_of(st), subject)
+fn bmeta_effects_of(input_scope: InputScope, decl_scope: DeclScope, subject: i64, signature: i64) -> String {
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     let params = svec_new()
     let mut i = 0
     while i < ivec_len(records) {
@@ -711,8 +711,8 @@ fn bmeta_effects_of(st: CompilerState, subject: i64, signature: i64) -> String {
         if str_eq(annotation_name(entry), "effects_of") {
             let mut pos = ivec_get(entry, 1)
             while pos < ivec_get(entry, 2) {
-                if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-                    let _param = svec_push(params, bmeta_quote(token_text(token_buffer_of(st), pos)))
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_IDENT {
+                    let _param = svec_push(params, bmeta_quote(token_text(token_buffer_of(input_scope), pos)))
                 }
                 pos += 1
             }
@@ -720,15 +720,15 @@ fn bmeta_effects_of(st: CompilerState, subject: i64, signature: i64) -> String {
         i += 1
     }
     if svec_len(params) == 0 { return "" }
-    return ",\"effects_of\":[" + bmeta_join(params, ",") + "]" + bmeta_param_names(st, signature)
+    return ",\"effects_of\":[" + bmeta_join(params, ",") + "]" + bmeta_param_names(input_scope, signature)
 }
 
 // Input union, including a possible receiver anchor at bit zero. Never
 // claim a borrowed result is independent when a template is unresolved.
-fn bmeta_return_borrows(st: CompilerState, signature: i64) -> i64 {
+fn bmeta_return_borrows(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, signature: i64) -> i64 {
     let result = ivec_get(signature, 6)
-    if result >= 0 && !type_contains_slice_or_ref(st, result) && !type_contains_view(st, result) &&
-        aggregate_kind(st, result) != AGG_TRAIT_PROJECTION && aggregate_kind(st, result) != AGG_GENERIC_VAR { return 0 }
+    if result >= 0 && !type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result) && !type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result) &&
+        aggregate_kind(decl_scope, result) != AGG_TRAIT_PROJECTION && aggregate_kind(decl_scope, result) != AGG_GENERIC_VAR { return 0 }
     let params = ivec_get(signature, 0)
     let mut mask = 0
     for i in 0..ivec_len(params) {
@@ -742,7 +742,7 @@ fn bmeta_return_borrows(st: CompilerState, signature: i64) -> i64 {
     return mask
 }
 
-fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, parameters: i64, pos: i64, implementation: bool) -> String {
+fn bmeta_signature(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name: String, signature: i64, flags: i64, parameters: i64, pos: i64, implementation: bool) -> String {
     let types = ivec_get(signature, 0)
     let params = svec_new()
     let mutability = svec_new()
@@ -755,20 +755,20 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
         let start = ivec_get(ivec_get(signature, 4), i)
         let end = ivec_get(ivec_get(signature, 8), i)
         let ty = ivec_get(types, i)
-        let mut spelling = bmeta_type_or_tokens(st, ty, start, end)
-        let (syntax_mask, _) = scoped_mut_type_syntax(st, start)
-        let mask = scoped_mut_cb_mask(st, ty) | syntax_mask
+        let mut spelling = bmeta_type_or_tokens(input_scope, decl_scope, emit_scope, ty, start, end)
+        let (syntax_mask, _) = scoped_mut_type_syntax(input_scope, start)
+        let mask = scoped_mut_cb_mask(decl_scope, ty) | syntax_mask
         if mask != 0 {
             has_scoped = true
             if ty < 0 {
-                let tokens = bmeta_type_tokens(st, start, end)
+                let tokens = bmeta_type_tokens(input_scope, start, end)
                 if !suspend_contains(tokens, "@no_suspend ") {
                     spelling = bmeta_quote("@no_suspend " + tokens)
                 }
             }
         }
         let _scoped = svec_push(scoped_masks, i64_text(mask))
-        if i == 0 && ivec_get(signature, 3) != 0 && aggregate_kind(st, ivec_get(signature, 10)) == 8 && start < 0 {
+        if i == 0 && ivec_get(signature, 3) != 0 && aggregate_kind(decl_scope, ivec_get(signature, 10)) == 8 && start < 0 {
             spelling = bmeta_quote("Self")
         }
         let _type = svec_push(params, spelling)
@@ -779,13 +779,13 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
         let _move = svec_push(moves, bmeta_bool(ivec_get(ivec_get(signature, 11), i) != 0))
         i += 1
     }
-    let ret = bmeta_type_or_tokens(st, ivec_get(signature, 6), ivec_get(signature, 5), ivec_get(signature, 9))
+    let ret = bmeta_type_or_tokens(input_scope, decl_scope, emit_scope, ivec_get(signature, 6), ivec_get(signature, 5), ivec_get(signature, 9))
     let mut abi: String = ""
     if is_extern_c(flags) { abi = ",\"extern_abi\":\"c\"" }
-    let subject = function_subject(st, pos)
-    let higher_order = bmeta_effects_of(st, subject, signature)
-    let stable_c = is_extern_c(flags) || annotation_named(st, subject, "export") != 0
-    let borrows = bmeta_return_borrows(st, signature)
+    let subject = function_subject(input_scope, pos)
+    let higher_order = bmeta_effects_of(input_scope, decl_scope, subject, signature)
+    let stable_c = is_extern_c(flags) || annotation_named(decl_scope, subject, "export") != 0
+    let borrows = bmeta_return_borrows(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, signature)
     let io = if has_decl_flag(flags, DECL_IO) { ",\"io\":true" } else { "" }
     let scoped = if has_scoped { ",\"scoped_mut_cb_mask\":[" + bmeta_join(scoped_masks, ",") + "]" } else { "" }
     let l3_abi_class = if has_decl_flag(effect_mask(flags), 1) { "direct_l1_no_suspend" }
@@ -802,162 +802,162 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
         ",\"l3_entry_abi\":" + bmeta_quote(l3_abi_class) +
         ",\"l3_abi_anchored_to_l1\":true" +
         ",\"receiver\":" + bmeta_bool(ivec_get(signature, 3) != 0) +
-        ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
+        ",\"type_params\":" + bmeta_type_parameters(input_scope, parameters) +
         ",\"params\":[" + bmeta_join(params, ",") +
         "],\"param_mut\":[" + bmeta_join(mutability, ",") +
         "],\"param_move\":[" + bmeta_join(moves, ",") +
-        "],\"ret\":" + ret + scoped + abi + bmeta_internal(flags) + bmeta_policy(st, subject) + higher_order +
-        bmeta_comptime_signature(st, signature, flags, implementation, str_eq(higher_order, "")) +
-        bmeta_explicit_annotations(st, subject) + "}"
+        "],\"ret\":" + ret + scoped + abi + bmeta_internal(flags) + bmeta_policy(input_scope, decl_scope, subject) + higher_order +
+        bmeta_comptime_signature(input_scope, frame_scope, report_scope, request_scope, signature, flags, implementation, str_eq(higher_order, "")) +
+        bmeta_explicit_annotations(input_scope, decl_scope, subject) + "}"
 }
 
-fn bmeta_trait(st: CompilerState, entry: i64) -> String {
+fn bmeta_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) -> String {
     let pos = ivec_get(entry, 0)
-    let name = token_text(token_buffer_of(st), pos)
-    let trait_ty = lookup_trait(st, package_declaration_name(st, pos))
+    let name = token_text(token_buffer_of(input_scope), pos)
+    let trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, package_declaration_name(input_scope, decl_scope, emit_scope, pos))
     let names = ivec_get(entry, 2)
     let signatures = ivec_get(entry, 3)
     let methods = svec_new()
     let associated = svec_new()
-    let assoc_names = trait_assoc_names(st, trait_ty)
-    let bounds = trait_assoc_bounds(st, trait_ty)
+    let assoc_names = trait_assoc_names(decl_scope, trait_ty)
+    let bounds = trait_assoc_bounds(decl_scope, trait_ty)
     let mut i = 0
     while i < svec_len(assoc_names) {
         let bound = ivec_get(bounds, i)
         let mut record = "{\"name\":" + bmeta_quote(svec_get(assoc_names, i)) + ",\"decl_index\":" + i64_text(i)
         if bound >= 0 {
-            record = record + ",\"bound\":" + bmeta_quote(bmeta_type(st, bound))
+            record = record + ",\"bound\":" + bmeta_quote(bmeta_type(input_scope, decl_scope, emit_scope, bound))
         }
         let _associated = svec_push(associated, record + "}")
         i += 1
     }
     i = 0
     while i < svec_len(names) {
-        let flags = trait_method_flags(st, trait_ty, i)
+        let flags = trait_method_flags(decl_scope, trait_ty, i)
         let signature = ivec_get(signatures, i)
-        let method = bmeta_signature(st, svec_get(names, i), signature, flags, ivec_get(signature, 12), ivec_get(signature, 13), false)
-        bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) + ",\"slot\":" + i64_text(dyn_metadata_slot(st, trait_ty, i)) + "}")
+        let method = bmeta_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, svec_get(names, i), signature, flags, ivec_get(signature, 12), ivec_get(signature, 13), false)
+        bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) + ",\"slot\":" + i64_text(dyn_metadata_slot(decl_scope, trait_ty, i)) + "}")
         i += 1
     }
-    let supers = trait_supertraits(st, trait_ty)
+    let supers = trait_supertraits(decl_scope, trait_ty)
     let bounds_text = svec_new()
     i = 0
     while i < ivec_len(supers) {
-        bmeta_insert(bounds_text, bmeta_quote(bmeta_type(st, ivec_get(supers, i))))
+        bmeta_insert(bounds_text, bmeta_quote(bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(supers, i))))
         i += 1
     }
     let mut supertraits: String = ""
     if svec_len(bounds_text) > 0 { supertraits = ",\"supertraits\":[" + bmeta_join(bounds_text, ",") + "]" }
-    let identity = if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
-        bmeta_identity("opaque", package_declaration_name(st, pos))
+    let identity = if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) {
+        bmeta_identity("opaque", package_declaration_name(input_scope, decl_scope, emit_scope, pos))
     } else { "" }
-    return "{\"name\":" + bmeta_quote(name) + ",\"owner\":" + bmeta_quote(package_name(st, pos)) + identity +
+    return "{\"name\":" + bmeta_quote(name) + ",\"owner\":" + bmeta_quote(package_name(input_scope, pos)) + identity +
         ",\"associated_types\":[" + bmeta_join(associated, ",") +
-        "],\"methods\":[" + bmeta_join(methods, ",") + "]" + supertraits + bmeta_policy(st, pos - 1) + bmeta_internal(ivec_get(entry, 7)) + bmeta_explicit_annotations(st, pos - 1) + "}"
+        "],\"methods\":[" + bmeta_join(methods, ",") + "]" + supertraits + bmeta_policy(input_scope, decl_scope, pos - 1) + bmeta_internal(ivec_get(entry, 7)) + bmeta_explicit_annotations(input_scope, decl_scope, pos - 1) + "}"
 }
 
-fn bmeta_is_export(st: CompilerState, owner: i64, pos: i64, flags: i64) -> bool {
-    return pos >= 0 && has_decl_flag(flags, 16) && same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos))
+fn bmeta_is_export(input_scope: InputScope, owner: i64, pos: i64, flags: i64) -> bool {
+    return pos >= 0 && has_decl_flag(flags, 16) && same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos))
 }
 
-fn bmeta_nominal_identity(st: CompilerState, ty: i64) -> String {
-    let kind = aggregate_kind(st, ty)
+fn bmeta_nominal_identity(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if (kind < AGG_STRUCT || kind > AGG_ENUM) && kind != AGG_TRAIT { return "" }
-    let declaration = ivec_get(aggregate_entry(st, ty), 0)
-    let name = package_symbol(package_name(st, declaration), aggregate_base_name(st, ty))
-    let args = aggregate_arguments(st, ty)
-    return if ivec_len(args) == 0 { name } else { specialized_name(st, name, args) }
+    let declaration = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    let name = package_symbol(package_name(input_scope, declaration), aggregate_base_name(input_scope, decl_scope, ty))
+    let args = aggregate_arguments(decl_scope, ty)
+    return if ivec_len(args) == 0 { name } else { specialized_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name, args) }
 }
 
-fn bmeta_collect_alias(st: CompilerState, owner: i64, alias: i64, aliases: i64) {
+fn bmeta_collect_alias(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, alias: i64, aliases: i64) {
     let pos = ivec_get(alias, 0)
-    if bmeta_is_export(st, owner, pos, ivec_get(alias, 3)) {
+    if bmeta_is_export(input_scope, owner, pos, ivec_get(alias, 3)) {
         let ty = ivec_get(alias, 5)
-        let target = bmeta_type_or_tokens(st, ty, ivec_get(alias, 2), ivec_get(alias, 6))
-        let identity = if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
-            bmeta_identity("transparent", bmeta_nominal_identity(st, ty))
+        let target = bmeta_type_or_tokens(input_scope, decl_scope, emit_scope, ty, ivec_get(alias, 2), ivec_get(alias, 6))
+        let identity = if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) {
+            bmeta_identity("transparent", bmeta_nominal_identity(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
         } else { "" }
-        bmeta_insert(aliases, "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), pos)) + identity +
-            ",\"type_params\":" + bmeta_type_parameters(st, ivec_get(alias, 1)) +
-            ",\"target\":" + target + bmeta_policy(st, pos - 1) + bmeta_internal(ivec_get(alias, 3)) + "}")
+        bmeta_insert(aliases, "{\"name\":" + bmeta_quote(token_text(token_buffer_of(input_scope), pos)) + identity +
+            ",\"type_params\":" + bmeta_type_parameters(input_scope, ivec_get(alias, 1)) +
+            ",\"target\":" + target + bmeta_policy(input_scope, decl_scope, pos - 1) + bmeta_internal(ivec_get(alias, 3)) + "}")
     }
 }
 
-fn bmeta_collect_aliases(st: CompilerState, owner: i64, aliases: i64) {
+fn bmeta_collect_aliases(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, aliases: i64) {
     let mut i = 0
-    while i < ivec_len(type_store_of(st).type_aliases) {
-        bmeta_collect_alias(st, owner, ivec_get(type_store_of(st).type_aliases, i), aliases)
+    while i < ivec_len(type_store_of(decl_scope).type_aliases) {
+        bmeta_collect_alias(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, ivec_get(type_store_of(decl_scope).type_aliases, i), aliases)
         i += 1
     }
 }
 
-fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64,
+fn bmeta_collect_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, entry: i64, parameters: i64, structs: i64,
                       contracts: i64, enums: i64, traits: i64, layout_roots: i64,
                       fact_rows: i64, fact_cache: Option[BmetaFactCache], ty: i64, drop_types: i64) {
-    if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
+    if !bmeta_is_export(input_scope, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
         return
     }
     let kind = ivec_get(entry, 1)
     if kind == AGG_TRAIT {
-        bmeta_insert(traits, bmeta_trait(st, entry))
+        bmeta_insert(traits, bmeta_trait(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry))
         return
     }
-    let record = if kind == AGG_ENUM { bmeta_enum(st, entry, parameters, layout_roots) }
-        else { bmeta_struct(st, entry, parameters, contracts, drop_types) }
+    let record = if kind == AGG_ENUM { bmeta_enum(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, parameters, layout_roots) }
+        else { bmeta_struct(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, parameters, contracts, drop_types) }
     if kind == AGG_ENUM {
         bmeta_insert(enums, record)
     } else {
         bmeta_insert(structs, record)
     }
     if let Some(mut cache) = fact_cache {
-        let value = bmeta_value_facts(st, mut cache, ty)
+        let value = bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache, ty)
         let key = bmeta_fact_decl_key(record, "type") catch { "" }
         bmeta_fact_insert(fact_rows, "type", key, bmeta_fact_value(value), HirFunctionFacts {})
     }
 }
 
-fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, id: i64, pos: i64,
+fn bmeta_collect_function(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, functions: i64, methods: i64, id: i64, pos: i64,
                           signature: i64, flags: i64, template: i64, trait_impl: i64,
                           implementation: bool, layout_roots: i64, fact_rows: i64, fact_cache: Option[BmetaFactCache]) {
-    if !bmeta_is_export(st, owner, pos, flags) || (trait_impl != 0 && !bmeta_public_impl(st, trait_impl)) {
+    if !bmeta_is_export(input_scope, owner, pos, flags) || (trait_impl != 0 && !bmeta_public_impl(decl_scope, trait_impl)) {
         return
     }
     let mut exports = functions
-    let mut name = token_text(token_buffer_of(st), pos)
+    let mut name = token_text(token_buffer_of(input_scope), pos)
     let mut parameters = 0
     let method_owner = ivec_get(signature, 10)
     if template != 0 {
         parameters = ivec_get(template, 1)
     }
     if method_owner >= 0 {
-        name = bmeta_type(st, method_owner) + "." + name
+        name = bmeta_type(input_scope, decl_scope, emit_scope, method_owner) + "." + name
         exports = methods
     } else if method_owner == -2 {
         let target = ivec_get(template, 4)
-        let saved = cur_pos(st)
-        set_pos(st, target + 1)
-        skip_type_arguments(st)
-        name = bmeta_type_tokens(st, target, cur_pos(st)) + "." + name
-        set_pos(st, saved)
+        let saved = cur_pos(frame_scope)
+        set_pos(frame_scope, target + 1)
+        skip_type_arguments(input_scope, frame_scope, report_scope, request_scope)
+        name = bmeta_type_tokens(input_scope, target, cur_pos(frame_scope)) + "." + name
+        set_pos(frame_scope, saved)
         exports = methods
     }
-    let mut record = bmeta_signature(st, name, signature, flags, parameters, pos, implementation)
+    let mut record = bmeta_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name, signature, flags, parameters, pos, implementation)
     let trait_ty = if trait_impl == 0 { -1 } else { ivec_get(trait_impl, 1) }
-    if qualified_package(st, token_package(source_snapshot_of(st), pos)) || (trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(st))) {
-        let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(st, trait_ty)) }
+    if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) || (trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(emit_scope))) {
+        let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(input_scope, decl_scope, emit_scope, trait_ty)) }
         // Keep declared guarantees and the entry ABI anchored to the provider.
         // Body effects are a separate input to the consumer's inference graph.
-        if id >= 0 && trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(st)) {
-            let node = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
+        if id >= 0 && trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(emit_scope)) {
+            let node = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id)
             if node > 0 {
                 record = str_slice(record, 0, str_len(record) - 1) +
-                    ",\"drop_body_effects\":" + i64_text(st_effect_nodes(st).index_get(node - 1).mask) + "}"
+                    ",\"drop_body_effects\":" + i64_text(st_effect_nodes(frame_scope).index_get(node - 1).mask) + "}"
             }
         }
-        let method = token_text(token_buffer_of(st), pos)
-        let symbol = if trait_ty >= 0 { trait_impl_method_name(st, trait_ty, method_owner, method) }
-            else if method_owner >= 0 { method_name(st, method_owner, method) }
-            else { top_level_function_name(st, pos, flags) }
+        let method = token_text(token_buffer_of(input_scope), pos)
+        let symbol = if trait_ty >= 0 { trait_impl_method_name(input_scope, decl_scope, trait_ty, method_owner, method) }
+            else if method_owner >= 0 { method_name(input_scope, decl_scope, method_owner, method) }
+            else { top_level_function_name(input_scope, decl_scope, emit_scope, pos, flags) }
         record = str_slice(record, 0, str_len(record) - 1) +
             ",\"symbol\":" + bmeta_quote(symbol) + trait_field + "}"
     }
@@ -965,29 +965,29 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
     if let Some(mut cache) = fact_cache {
         let key = bmeta_fact_decl_key(record, "fn") catch { "" }
         let values = svec_new()
-        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, mut cache, ivec_get(signature, 6))))
+        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache, ivec_get(signature, 6))))
         let params = ivec_get(signature, 0)
         let mut scoped = 0
         for param in 0..ivec_len(params) {
             let ty = ivec_get(params, param)
             let start = ivec_get(ivec_get(signature, 4), param)
-            let (syntax, _) = scoped_mut_type_syntax(st, start)
-            if (scoped_mut_cb_mask(st, ty) | syntax) != 0 {
+            let (syntax, _) = scoped_mut_type_syntax(input_scope, start)
+            if (scoped_mut_cb_mask(decl_scope, ty) | syntax) != 0 {
                 scoped = if param >= 63 || scoped < 0 { -1 } else { scoped | (1 << param) }
             }
-            let mut value = bmeta_value_facts(st, mut cache, ty)
-            if aggregate_kind(st, ty) == AGG_ARRAY && key != "" {
+            let mut value = bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache, ty)
+            if aggregate_kind(decl_scope, ty) == AGG_ARRAY && key != "" {
                 let local = StableLocalIdentity {
-                    owner_item_key: package_name(st, pos) + "/" + key, scope_ordinal: 0,
+                    owner_item_key: package_name(input_scope, pos) + "/" + key, scope_ordinal: 0,
                     decl_ordinal: builtin.truncate[u32](param), debug_name: "",
                 }
-                value.interval = hir_query_parameter_interval(cache.types.table, frontend_hir_type(st, mut cache.types, ty), local)
+                value.interval = hir_query_parameter_interval(cache.types.table, frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache.types, ty), local)
             }
             let _arg = svec_push(values, bmeta_fact_value(value))
         }
         let effects = hir_query_decl_effect_cost(effect_mask(flags), scoped)
-        let node = if id >= 0 { ivec_get(effect_graph_of(st).fn_effect_nodes, id) } else { 0 }
-        let edges: Option[i64] = if node > 0 { st_effect_nodes(st).index_get(node - 1).cleanup_edges } else { None }
+        let node = if id >= 0 { ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id) } else { 0 }
+        let edges: Option[i64] = if node > 0 { st_effect_nodes(frame_scope).index_get(node - 1).cleanup_edges } else { None }
         let facts = HirFunctionFacts { effects: effects, cleanup: PrefixCleanupQuiescenceFact { cleanup_edges: edges } }
         bmeta_fact_insert(fact_rows, "fn", key, bmeta_join(values, ","), facts)
     }
@@ -1000,46 +1000,46 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
     let _ret = ivec_push(layout_roots, ivec_get(signature, 6))
 }
 
-fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64,
+fn bmeta_collect_functions(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, functions: i64, methods: i64,
                            implementation: bool, layout_roots: i64, fact_rows: i64, fact_cache: Option[BmetaFactCache]) {
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            bmeta_collect_function(st, owner, functions, methods, id, ivec_get(decl_table_of(st).fn_positions, id),
-                                   ivec_get(declaration, 1), body_effect_signature_flags(st, id, ivec_get(decl_table_of(st).fn_flags, id)),
+            bmeta_collect_function(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, functions, methods, id, ivec_get(decl_table_of(decl_scope).fn_positions, id),
+                                   ivec_get(declaration, 1), body_effect_signature_flags(input_scope, decl_scope, frame_scope, id, ivec_get(decl_table_of(decl_scope).fn_flags, id)),
                                    0, ivec_get(declaration, 5), implementation, layout_roots, fact_rows, fact_cache)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).fn_templates) {
-        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
-        bmeta_collect_function(st, owner, functions, methods, -1, ivec_get(template, 0), ivec_get(template, 3),
+    while i < ivec_len(specialization_queue_of(decl_scope).fn_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).fn_templates, i)
+        bmeta_collect_function(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, functions, methods, -1, ivec_get(template, 0), ivec_get(template, 3),
                                ivec_get(template, 6), template, 0, implementation, layout_roots, fact_rows, fact_cache)
         i += 1
     }
 }
 
-fn bmeta_private_fn_id(st: CompilerState, reference: i64, owner: i64) -> i64 {
-    let id = lookup_fn(decl_table_of(st), package_declaration_name(st, reference))
+fn bmeta_private_fn_id(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, reference: i64, owner: i64) -> i64 {
+    let id = lookup_fn(decl_table_of(decl_scope), package_declaration_name(input_scope, decl_scope, emit_scope, reference))
     if id < 0 { return -1 }
-    let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    if pos < 0 || has_decl_flag(flags, 16) || !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    if pos < 0 || has_decl_flag(flags, 16) || !same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) {
         return -1
     }
     return id
 }
 
-fn bmeta_private_const_entry(st: CompilerState, name: String, owner: i64) -> i64 {
+fn bmeta_private_const_entry(input_scope: InputScope, decl_scope: DeclScope, name: String, owner: i64) -> i64 {
     let mut i = 0
-    while i < ivec_len(const_table_of(st).comptime_constants) {
-        let entry = ivec_get(const_table_of(st).comptime_constants, i)
+    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
+        let entry = ivec_get(const_table_of(decl_scope).comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        if str_eq(token_text(token_buffer_of(st), pos), name) && !has_decl_flag(ivec_get(entry, 6), 16) &&
-            same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
+        if str_eq(token_text(token_buffer_of(input_scope), pos), name) && !has_decl_flag(ivec_get(entry, 6), 16) &&
+            same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) {
             return i
         }
         i += 1
@@ -1047,14 +1047,14 @@ fn bmeta_private_const_entry(st: CompilerState, name: String, owner: i64) -> i64
     return -1
 }
 
-fn bmeta_fn_body_end(st: CompilerState, signature: i64) -> i64 {
+fn bmeta_fn_body_end(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, signature: i64) -> i64 {
     let start = ivec_get(signature, 7)
     if start < 0 { return start }
-    let saved = cur_pos(st)
-    set_pos(st, start)
-    let _body = skip_braced_body(st)
-    let end = cur_pos(st)
-    set_pos(st, saved)
+    let saved = cur_pos(frame_scope)
+    set_pos(frame_scope, start)
+    let _body = skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
+    let end = cur_pos(frame_scope)
+    set_pos(frame_scope, saved)
     return end
 }
 
@@ -1079,9 +1079,9 @@ fn bmeta_body_index() -> BmetaBodyIndex {
     }
 }
 
-fn bmeta_index_body(st: CompilerState, index: BmetaBodyIndex, pos: i64,
+fn bmeta_index_body(input_scope: InputScope, index: BmetaBodyIndex, pos: i64,
                     end: i64, symbol: String, shared: bool) {
-    let name = token_text(token_buffer_of(st), pos)
+    let name = token_text(token_buffer_of(input_scope), pos)
     let mut matches = sym_index_find(index.names, name)
     if matches < 0 {
         matches = ivec_new()
@@ -1093,10 +1093,10 @@ fn bmeta_index_body(st: CompilerState, index: BmetaBodyIndex, pos: i64,
     if shared { bmeta_queue_body(index, body) }
 }
 
-fn bmeta_shareable_body(st: CompilerState, pos: i64, flags: i64) -> bool {
+fn bmeta_shareable_body(input_scope: InputScope, decl_scope: DeclScope, pos: i64, flags: i64) -> bool {
     if !has_decl_flag(flags, 16) { return false }
-    let inline = annotation_named(st, function_subject(st, pos), "inline")
-    return has_decl_flag(flags, 1024) || (inline != 0 && !str_eq(annotation_mode(st, inline), "never"))
+    let inline = annotation_named(decl_scope, function_subject(input_scope, pos), "inline")
+    return has_decl_flag(flags, 1024) || (inline != 0 && !str_eq(annotation_mode(input_scope, inline), "never"))
 }
 
 fn bmeta_queue_body(index: BmetaBodyIndex, body: i64) {
@@ -1105,122 +1105,122 @@ fn bmeta_queue_body(index: BmetaBodyIndex, body: i64) {
     let _body = ivec_push(index.pending, body)
 }
 
-fn bmeta_index_function_body(st: CompilerState, index: BmetaBodyIndex, declaration: i64) {
+fn bmeta_index_function_body(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, index: BmetaBodyIndex, declaration: i64) {
     let id = ivec_get(declaration, 0)
-    let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
+    let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, ivec_get(declaration, 1))
     if end >= 0 {
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        let shared = bmeta_shareable_body(st, pos, ivec_get(decl_table_of(st).fn_flags, id))
-        bmeta_index_body(st, index, pos, end, svec_get(decl_table_of(st).fn_names, id), shared)
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        let shared = bmeta_shareable_body(input_scope, decl_scope, pos, ivec_get(decl_table_of(decl_scope).fn_flags, id))
+        bmeta_index_body(input_scope, index, pos, end, svec_get(decl_table_of(decl_scope).fn_names, id), shared)
     }
 }
 
-fn bmeta_index_template_body(st: CompilerState, index: BmetaBodyIndex, template_id: i64) {
-    let template = ivec_get(specialization_queue_of(st).fn_templates, template_id)
-    let end = bmeta_fn_body_end(st, ivec_get(template, 3))
+fn bmeta_index_template_body(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, index: BmetaBodyIndex, template_id: i64) {
+    let template = ivec_get(specialization_queue_of(decl_scope).fn_templates, template_id)
+    let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, ivec_get(template, 3))
     if end >= 0 {
         let shared = has_decl_flag(ivec_get(template, 6), 16)
-        bmeta_index_body(st, index, ivec_get(template, 0), end, svec_get(specialization_queue_of(st).fn_template_names, template_id), shared)
+        bmeta_index_body(input_scope, index, ivec_get(template, 0), end, svec_get(specialization_queue_of(decl_scope).fn_template_names, template_id), shared)
     }
 }
 
-fn bmeta_index_const_body(st: CompilerState, index: BmetaBodyIndex, entry: i64) {
+fn bmeta_index_const_body(input_scope: InputScope, index: BmetaBodyIndex, entry: i64) {
     if !has_decl_flag(ivec_get(entry, 6), 16) {
         let pos = ivec_get(entry, 0)
-        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(token_buffer_of(st), pos), false)
+        bmeta_index_body(input_scope, index, pos, ivec_get(entry, 2), "$const." + token_text(token_buffer_of(input_scope), pos), false)
     }
 }
 
-fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
+fn bmeta_body_summary_for(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64) -> String {
     let index = bmeta_body_index()
     defer index.bodies.drop()
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(declaration, 0)
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
-            bmeta_index_function_body(st, index, declaration)
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) {
+            bmeta_index_function_body(input_scope, decl_scope, frame_scope, report_scope, request_scope, index, declaration)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).fn_templates) {
-        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
+    while i < ivec_len(specialization_queue_of(decl_scope).fn_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).fn_templates, i)
         let pos = ivec_get(template, 0)
-        if same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
-            bmeta_index_template_body(st, index, i)
+        if same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) {
+            bmeta_index_template_body(input_scope, decl_scope, frame_scope, report_scope, request_scope, index, i)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(const_table_of(st).comptime_constants) {
-        let entry = ivec_get(const_table_of(st).comptime_constants, i)
+    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
+        let entry = ivec_get(const_table_of(decl_scope).comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        if same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
-            bmeta_index_const_body(st, index, entry)
+        if same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) {
+            bmeta_index_const_body(input_scope, index, entry)
         }
         i += 1
     }
 
-    for n in 0..ivec_len(impl_index_of(st).trait_implementations) {
-        let implementation = ivec_get(impl_index_of(st).trait_implementations, n)
-        if same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), ivec_get(implementation, 0))) {
-            bmeta_private_impl(st, implementation, index)
+    for n in 0..ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        let implementation = ivec_get(impl_index_of(decl_scope).trait_implementations, n)
+        if same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), ivec_get(implementation, 0))) {
+            bmeta_private_impl(input_scope, decl_scope, frame_scope, report_scope, request_scope, implementation, index)
         }
     }
-    return bmeta_body_summary(st, index)
+    return bmeta_body_summary(input_scope, index)
 }
 
-fn bmeta_codegen_body_index(st: CompilerState) -> BmetaBodyIndex {
+fn bmeta_codegen_body_index(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> BmetaBodyIndex {
     let index = bmeta_body_index()
-    if !(build_plan_of(st).emit_cgu_sources != 0) { return index }
+    if !(build_plan_of(request_scope).emit_cgu_sources != 0) { return index }
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(declaration, 0)
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, ivec_get(declaration, 1))
         if pos >= 0 && end >= 0 && ivec_get(declaration, 4) == 0 {
-            bmeta_index_body(st, index, pos, end, svec_get(decl_table_of(st).fn_names, id), false)
+            bmeta_index_body(input_scope, index, pos, end, svec_get(decl_table_of(decl_scope).fn_names, id), false)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).fn_templates) {
-        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
-        let end = bmeta_fn_body_end(st, ivec_get(template, 3))
+    while i < ivec_len(specialization_queue_of(decl_scope).fn_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).fn_templates, i)
+        let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, ivec_get(template, 3))
         if end >= 0 {
-            bmeta_index_body(st, index, ivec_get(template, 0), end, svec_get(specialization_queue_of(st).fn_template_names, i), false)
+            bmeta_index_body(input_scope, index, ivec_get(template, 0), end, svec_get(specialization_queue_of(decl_scope).fn_template_names, i), false)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(const_table_of(st).comptime_constants) {
-        let entry = ivec_get(const_table_of(st).comptime_constants, i)
+    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
+        let entry = ivec_get(const_table_of(decl_scope).comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(token_buffer_of(st), pos), false)
+        bmeta_index_body(input_scope, index, pos, ivec_get(entry, 2), "$const." + token_text(token_buffer_of(input_scope), pos), false)
         i += 1
     }
     return index
 }
 
-fn bmeta_body_digest_record(st: CompilerState, body: BmetaSharedBody) -> String {
-    let digest = bmeta_fingerprint(source_tokens(st, body.pos, body.end))
-    let identity = package_name(st, body.pos) + ":" + body.symbol
+fn bmeta_body_digest_record(input_scope: InputScope, body: BmetaSharedBody) -> String {
+    let digest = bmeta_fingerprint(source_tokens(input_scope, body.pos, body.end))
+    let identity = package_name(input_scope, body.pos) + ":" + body.symbol
     return bmeta_quote(identity + ":" + digest)
 }
 
 @allow(W1210, reason: "Digest scratch scales with one shared body and is released after hashing")
-fn bmeta_shared_body_digest(st: CompilerState, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
+fn bmeta_shared_body_digest(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
     let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
     defer scratch.destroy()
     return with (mem: scratch) {
-        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))
+        scratch.evacuate(bmeta_shared_body_digest_impl(input_scope, index, root))
     }
 }
 
-fn bmeta_shared_body_digest_impl(st: CompilerState, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
+fn bmeta_shared_body_digest_impl(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
     let pending = Vec[BmetaSharedBody].new()
     let seen = HashSet[i64].create()
     let summaries = Vec[String].new()
@@ -1232,17 +1232,17 @@ fn bmeta_shared_body_digest_impl(st: CompilerState, index: BmetaBodyIndex, root:
     let mut i = 0
     while i < pending.len() {
         let body = pending.index_get(i)
-        summaries.push(bmeta_body_digest_record(st, body))
+        summaries.push(bmeta_body_digest_record(input_scope, body))
         let mut pos = body.pos + 1
         while pos < body.end {
-            if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-                let matches = sym_index_find(index.names, token_text(token_buffer_of(st), pos))
+            if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_IDENT {
+                let matches = sym_index_find(index.names, token_text(token_buffer_of(input_scope), pos))
                 let mut j = 0
                 while matches >= 0 && j < ivec_len(matches) {
                     let mut dependency = index.bodies.index_get(ivec_get(matches, j))
                     // Specializations at the same declaration share a source body.
                     if seen.insert(dependency.pos) {
-                        dependency.symbol = token_text(token_buffer_of(st), dependency.pos)
+                        dependency.symbol = token_text(token_buffer_of(input_scope), dependency.pos)
                         pending.push(dependency)
                     }
                     j += 1
@@ -1263,7 +1263,7 @@ fn bmeta_shared_body_digest_impl(st: CompilerState, index: BmetaBodyIndex, root:
     return bmeta_fingerprint(buf_as_str(out))
 }
 
-fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
+fn bmeta_body_summary(input_scope: InputScope, index: BmetaBodyIndex) -> String {
     // An importing unit can observe shareable bodies and the declarations
     // they reference. Follow identifiers conservatively for overloaded
     // methods and unresolved generic calls. Registered symbols distinguish
@@ -1277,11 +1277,11 @@ fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
         let body = index.bodies.index_get(ivec_get(index.pending, i))
         let start = body.pos
         let end = body.end
-        bmeta_insert(summaries, bmeta_body_digest_record(st, body))
+        bmeta_insert(summaries, bmeta_body_digest_record(input_scope, body))
         let mut pos = start + 1
         while pos < end {
-            if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-                let referenced = sym_index_find(index.names, token_text(token_buffer_of(st), pos))
+            if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_IDENT {
+                let referenced = sym_index_find(index.names, token_text(token_buffer_of(input_scope), pos))
                 if referenced >= 0 {
                     let mut j = 0
                     while j < ivec_len(referenced) {
@@ -1297,26 +1297,26 @@ fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
     return bmeta_join(summaries, ",")
 }
 
-fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
+fn bmeta_trace_range(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, start: i64, end: i64, owner: i64,
     private_fns: i64, private_consts: i64) {
     let mut i = start
     while i < end {
-        if ivec_get(token_buffer_of(st).tok_kinds, i) == TOK_IDENT &&
-            (i == 0 || ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT) {
-            let name = token_text(token_buffer_of(st), i)
-            let fn_id = bmeta_private_fn_id(st, i, owner)
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, i) == TOK_IDENT &&
+            (i == 0 || ivec_get(token_buffer_of(input_scope).tok_kinds, i - 1) != TOK_DOT) {
+            let name = token_text(token_buffer_of(input_scope), i)
+            let fn_id = bmeta_private_fn_id(input_scope, decl_scope, emit_scope, i, owner)
             if fn_id >= 0 {
-                if has_decl_flag(ivec_get(decl_table_of(st).fn_flags, fn_id), 1024) {
+                if has_decl_flag(ivec_get(decl_table_of(decl_scope).fn_flags, fn_id), 1024) {
                     if !contains_number(private_fns, fn_id) {
                         let _id = ivec_push(private_fns, fn_id)
                     }
-                } else if i + 1 < end && ivec_get(token_buffer_of(st).tok_kinds, i + 1) == TOK_LPAREN {
-                    if error_count(st) == 0 {
-                        report_error_at(st, i, "E0811", "comptime cannot call non-comptime private function `" + name + "`")
+                } else if i + 1 < end && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == TOK_LPAREN {
+                    if error_count(report_scope) == 0 {
+                        report_error_at(input_scope, frame_scope, report_scope, request_scope, i, "E0811", "comptime cannot call non-comptime private function `" + name + "`")
                     }
                 }
             }
-            let const_id = bmeta_private_const_entry(st, name, owner)
+            let const_id = bmeta_private_const_entry(input_scope, decl_scope, name, owner)
             if const_id >= 0 && !contains_number(private_consts, const_id) {
                 let _id = ivec_push(private_consts, const_id)
             }
@@ -1325,32 +1325,32 @@ fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
     }
 }
 
-fn bmeta_collect_private_closure(st: CompilerState, owner: i64, private_fns: i64, private_consts: i64) {
+fn bmeta_collect_private_closure(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, private_fns: i64, private_consts: i64) {
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(declaration, 0)
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        let flags = ivec_get(decl_table_of(st).fn_flags, id)
-        if ivec_get(declaration, 4) == 0 && has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        if ivec_get(declaration, 4) == 0 && has_decl_flag(flags, 1024) && bmeta_is_export(input_scope, owner, pos, flags) {
             let signature = ivec_get(declaration, 1)
-            let end = bmeta_fn_body_end(st, signature)
+            let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, signature)
             if end >= 0 {
-                bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
+                bmeta_trace_range(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(signature, 7), end, owner, private_fns, private_consts)
             }
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).fn_templates) {
-        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
+    while i < ivec_len(specialization_queue_of(decl_scope).fn_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).fn_templates, i)
         let flags = ivec_get(template, 6)
         let pos = ivec_get(template, 0)
-        if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
+        if has_decl_flag(flags, 1024) && bmeta_is_export(input_scope, owner, pos, flags) {
             let signature = ivec_get(template, 3)
-            let end = bmeta_fn_body_end(st, signature)
+            let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, signature)
             if end >= 0 {
-                bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
+                bmeta_trace_range(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(signature, 7), end, owner, private_fns, private_consts)
             }
         }
         i += 1
@@ -1363,35 +1363,35 @@ fn bmeta_collect_private_closure(st: CompilerState, owner: i64, private_fns: i64
         while scanned_fns < ivec_len(private_fns) {
             let id = ivec_get(private_fns, scanned_fns)
             scanned_fns += 1
-            let signature = ivec_get(const_table_of(st).comptime_signatures, id)
+            let signature = ivec_get(const_table_of(decl_scope).comptime_signatures, id)
             if signature != 0 {
-                let end = bmeta_fn_body_end(st, signature)
+                let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, signature)
                 if end >= 0 {
-                    bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
+                    bmeta_trace_range(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(signature, 7), end, owner, private_fns, private_consts)
                 }
             }
             progress = true
         }
         while scanned_consts < ivec_len(private_consts) {
-            let entry = ivec_get(const_table_of(st).comptime_constants, ivec_get(private_consts, scanned_consts))
+            let entry = ivec_get(const_table_of(decl_scope).comptime_constants, ivec_get(private_consts, scanned_consts))
             scanned_consts += 1
-            bmeta_trace_range(st, ivec_get(entry, 1), ivec_get(entry, 2), owner, private_fns, private_consts)
+            bmeta_trace_range(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(entry, 1), ivec_get(entry, 2), owner, private_fns, private_consts)
             progress = true
         }
     }
 }
 
-fn bmeta_validate_private_comptime_calls(st: CompilerState) {
+fn bmeta_validate_private_comptime_calls(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let private_fns = ivec_new()
     let private_consts = ivec_new()
-    bmeta_collect_private_closure(st, 0, private_fns, private_consts)
+    bmeta_collect_private_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, private_fns, private_consts)
 }
 
-fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
-    let signature = ivec_get(const_table_of(st).comptime_signatures, id)
+fn bmeta_private_fn_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64) -> String {
+    let signature = ivec_get(const_table_of(decl_scope).comptime_signatures, id)
     if signature == 0 { return "" }
     let out = buf_new()
-    buf_push_str(out, "comptime fn " + token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, id)) + "(")
+    buf_push_str(out, "comptime fn " + token_text(token_buffer_of(input_scope), ivec_get(decl_table_of(decl_scope).fn_positions, id)) + "(")
     let types = ivec_get(signature, 0)
     let positions = ivec_get(signature, 1)
     let mutability = ivec_get(signature, 2)
@@ -1403,13 +1403,13 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
         if i > 0 { buf_push_str(out, ", ") }
         if ivec_get(moves, i) != 0 { buf_push_str(out, "move ") }
         if ivec_get(mutability, i) != 0 { buf_push_str(out, "mut ") }
-        buf_push_str(out, token_text(token_buffer_of(st), ivec_get(positions, i)) + ": ")
+        buf_push_str(out, token_text(token_buffer_of(input_scope), ivec_get(positions, i)) + ": ")
         let start = ivec_get(type_starts, i)
         let end = ivec_get(type_ends, i)
         if start >= 0 && end >= start {
-            buf_push_str(out, source_tokens(st, start, end))
+            buf_push_str(out, source_tokens(input_scope, start, end))
         } else {
-            buf_push_str(out, bmeta_type(st, ivec_get(types, i)))
+            buf_push_str(out, bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(types, i)))
         }
         i += 1
     }
@@ -1420,46 +1420,46 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
     if ret == TY_VOID {
         buf_push_str(out, "void")
     } else if ret_start >= 0 && ret_end >= ret_start {
-        buf_push_str(out, source_tokens(st, ret_start, ret_end))
+        buf_push_str(out, source_tokens(input_scope, ret_start, ret_end))
     } else {
-        buf_push_str(out, bmeta_type(st, ret))
+        buf_push_str(out, bmeta_type(input_scope, decl_scope, emit_scope, ret))
     }
     buf_push_str(out, " ")
     let start = ivec_get(signature, 7)
-    let end = bmeta_fn_body_end(st, signature)
-    buf_push_str(out, source_tokens(st, start, end))
+    let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, signature)
+    buf_push_str(out, source_tokens(input_scope, start, end))
     buf_push_str(out, "\n")
     return buf_as_str(out)
 }
 
-fn bmeta_private_const_source(st: CompilerState, entry: i64) -> String {
+fn bmeta_private_const_source(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, entry: i64) -> String {
     let out = buf_new()
-    buf_push_str(out, "const " + token_text(token_buffer_of(st), ivec_get(entry, 0)))
+    buf_push_str(out, "const " + token_text(token_buffer_of(input_scope), ivec_get(entry, 0)))
     let ty = ivec_get(entry, 3)
     if ty >= 0 {
-        buf_push_str(out, ": " + bmeta_type(st, ty))
+        buf_push_str(out, ": " + bmeta_type(input_scope, decl_scope, emit_scope, ty))
     }
-    buf_push_str(out, " = " + source_tokens(st, ivec_get(entry, 1), ivec_get(entry, 2)) + ";\n")
+    buf_push_str(out, " = " + source_tokens(input_scope, ivec_get(entry, 1), ivec_get(entry, 2)) + ";\n")
     return buf_as_str(out)
 }
 
-fn bmeta_collect_private_entries(st: CompilerState, owner: i64, fn_entries: i64, const_entries: i64) {
+fn bmeta_collect_private_entries(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, fn_entries: i64, const_entries: i64) {
     let private_fns = ivec_new()
     let private_constants = ivec_new()
-    bmeta_collect_private_closure(st, owner, private_fns, private_constants)
+    bmeta_collect_private_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, private_fns, private_constants)
     let mut i = 0
     while i < ivec_len(private_fns) {
         let id = ivec_get(private_fns, i)
-        let name = token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, id))
-        let source = bmeta_private_fn_source(st, id)
+        let name = token_text(token_buffer_of(input_scope), ivec_get(decl_table_of(decl_scope).fn_positions, id))
+        let source = bmeta_private_fn_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id)
         bmeta_insert(fn_entries, "{\"name\":" + bmeta_quote(name) + ",\"source\":" + bmeta_quote(source) + "}")
         i += 1
     }
     i = 0
     while i < ivec_len(private_constants) {
-        let entry = ivec_get(const_table_of(st).comptime_constants, ivec_get(private_constants, i))
-        let name = token_text(token_buffer_of(st), ivec_get(entry, 0))
-        let source = bmeta_private_const_source(st, entry)
+        let entry = ivec_get(const_table_of(decl_scope).comptime_constants, ivec_get(private_constants, i))
+        let name = token_text(token_buffer_of(input_scope), ivec_get(entry, 0))
+        let source = bmeta_private_const_source(input_scope, decl_scope, emit_scope, entry)
         bmeta_insert(const_entries, "{\"name\":" + bmeta_quote(name) + ",\"source\":" + bmeta_quote(source) + "}")
         i += 1
     }
@@ -1508,41 +1508,41 @@ fn bmeta_fingerprint(body: String) -> String {
     return buf_as_str(out)
 }
 
-fn bmeta_qualified_type(st: CompilerState, ty: i64) -> String {
-    let kind = aggregate_kind(st, ty)
+fn bmeta_qualified_type(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
-        let position = ivec_get(aggregate_entry(st, ty), 0)
-        if qualified_package(st, token_package(source_snapshot_of(st), position)) { return aggregate_name(st, ty) }
-        let owner = package_name(st, position)
-        if metadata_builder_of(st).bmeta_dependencies != 0 { return bmeta_type(st, ty) }
-        return qualified_name(owner, bmeta_type(st, ty))
+        let position = ivec_get(aggregate_entry(decl_scope, ty), 0)
+        if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), position)) { return aggregate_name(decl_scope, ty) }
+        let owner = package_name(input_scope, position)
+        if metadata_builder_of(decl_scope).bmeta_dependencies != 0 { return bmeta_type(input_scope, decl_scope, emit_scope, ty) }
+        return qualified_name(owner, bmeta_type(input_scope, decl_scope, emit_scope, ty))
     }
-    return bmeta_type(st, ty)
+    return bmeta_type(input_scope, decl_scope, emit_scope, ty)
 }
 
-fn bmeta_public_impl(st: CompilerState, entry: i64) -> bool {
-    let trait_decl = aggregate_entry(st, ivec_get(entry, 1))
+fn bmeta_public_impl(decl_scope: DeclScope, entry: i64) -> bool {
+    let trait_decl = aggregate_entry(decl_scope, ivec_get(entry, 1))
     if !has_decl_flag(ivec_get(trait_decl, 7), 16) { return false }
     let receiver = ivec_get(entry, 2)
-    let kind = aggregate_kind(st, receiver)
-    return kind < AGG_STRUCT || kind > AGG_ENUM || has_decl_flag(ivec_get(aggregate_entry(st, receiver), 7), 16)
+    let kind = aggregate_kind(decl_scope, receiver)
+    return kind < AGG_STRUCT || kind > AGG_ENUM || has_decl_flag(ivec_get(aggregate_entry(decl_scope, receiver), 7), 16)
 }
 
-fn bmeta_private_impl(st: CompilerState, entry: i64, index: BmetaBodyIndex) {
-    if ivec_get(entry, 8) != 0 || bmeta_public_impl(st, entry) { return }
+fn bmeta_private_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, index: BmetaBodyIndex) {
+    if ivec_get(entry, 8) != 0 || bmeta_public_impl(decl_scope, entry) { return }
     let first = ivec_get(entry, 0)
-    let saved = cur_pos(st)
-    set_pos(st, ivec_get(entry, 7) - 1)
-    if peek_kind(st) == TOK_LBRACE && skip_braced_body(st) {
-        bmeta_insert(index.private_impls, bmeta_quote("impl:" + bmeta_fingerprint(source_tokens(st, first, cur_pos(st)))))
+    let saved = cur_pos(frame_scope)
+    set_pos(frame_scope, ivec_get(entry, 7) - 1)
+    if peek_kind(input_scope, frame_scope) == TOK_LBRACE && skip_braced_body(input_scope, frame_scope, report_scope, request_scope) {
+        bmeta_insert(index.private_impls, bmeta_quote("impl:" + bmeta_fingerprint(source_tokens(input_scope, first, cur_pos(frame_scope)))))
     }
-    set_pos(st, saved)
+    set_pos(frame_scope, saved)
 }
 
-fn bmeta_type_owner(st: CompilerState, ty: i64) -> String {
-    let kind = aggregate_kind(st, ty)
+fn bmeta_type_owner(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if (kind < AGG_STRUCT || kind > AGG_ENUM) && kind != AGG_TRAIT { return "$builtin" }
-    return package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+    return package_name(input_scope, ivec_get(aggregate_entry(decl_scope, ty), 0))
 }
 
 // The variable numbering belongs to the receiver pattern, independent of
@@ -1553,15 +1553,15 @@ fn bmeta_impl_pattern(name: String, args: i64) -> String {
     return name + "[" + bmeta_join(args, ",") + "]"
 }
 
-fn bmeta_impl_identity(st: CompilerState, ty: i64) -> String {
-    if aggregate_kind(st, ty) == AGG_TRAIT {
-        return qualified_name(bmeta_type_owner(st, ty), aggregate_base_name(st, ty))
+fn bmeta_impl_identity(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64) -> String {
+    if aggregate_kind(decl_scope, ty) == AGG_TRAIT {
+        return qualified_name(bmeta_type_owner(input_scope, decl_scope, ty), aggregate_base_name(input_scope, decl_scope, ty))
     }
-    return bmeta_receiver_term(st, ty, ivec_new(), true)
+    return bmeta_receiver_term(input_scope, decl_scope, emit_scope, ty, ivec_new(), true)
 }
 
-fn bmeta_receiver_term(st: CompilerState, ty: i64, variables: i64, pattern: bool) -> String {
-    let kind = aggregate_kind(st, ty)
+fn bmeta_receiver_term(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64, variables: i64, pattern: bool) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if kind == AGG_GENERIC_VAR {
         let prefix = if pattern { "$" } else { "" }
         for i in 0..ivec_len(variables) {
@@ -1572,31 +1572,31 @@ fn bmeta_receiver_term(st: CompilerState, ty: i64, variables: i64, pattern: bool
     let mut constructor = ""
     let mut parts = 0
     if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-        let owner = bmeta_type_owner(st, ty)
-        let name = aggregate_base_name(st, ty)
+        let owner = bmeta_type_owner(input_scope, decl_scope, ty)
+        let name = aggregate_base_name(input_scope, decl_scope, ty)
         constructor = if pattern { qualified_name(owner, name) } else { package_symbol(owner, name) }
-        parts = aggregate_arguments(st, ty)
+        parts = aggregate_arguments(decl_scope, ty)
     } else if kind == AGG_OPTION {
         constructor = "Option"
         parts = ivec_new()
-        let _payload = ivec_push(parts, type_component(st, ty, 0))
+        let _payload = ivec_push(parts, type_component(decl_scope, ty, 0))
     } else if kind == AGG_RESULT || kind == AGG_ERROR_UNION {
         constructor = if kind == AGG_RESULT { "Result" } else { "error_union" }
-        parts = member_types(st, ty)
+        parts = member_types(decl_scope, ty)
     } else if kind == AGG_REF {
-        let prefix = managed_ref_prefix(managed_ref_kind(st, ty))
+        let prefix = managed_ref_prefix(managed_ref_kind(decl_scope, ty))
         constructor = str_slice(prefix, 0, str_len(prefix) - 1)
         parts = ivec_new()
-        let _pointee = ivec_push(parts, pointee_type(st, ty))
+        let _pointee = ivec_push(parts, pointee_type(decl_scope, ty))
     } else if kind == AGG_CONST_ARG {
-        let bits = unsigned_text(builtin.bitcast[u64](type_component(st, ty, 1)))
-        if pattern { return "const[" + bmeta_type(st, type_component(st, ty, 0)) + "," + bits + "]" }
-        return "[\"const\",[[" + bmeta_quote(bmeta_type(st, type_component(st, ty, 0))) +
+        let bits = unsigned_text(builtin.bitcast[u64](type_component(decl_scope, ty, 1)))
+        if pattern { return "const[" + bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0)) + "," + bits + "]" }
+        return "[\"const\",[[" + bmeta_quote(bmeta_type(input_scope, decl_scope, emit_scope, type_component(decl_scope, ty, 0))) +
             ",[]],[" + bmeta_quote(bits) + ",[]]]]"
-    } else { constructor = bmeta_type(st, ty) }
+    } else { constructor = bmeta_type(input_scope, decl_scope, emit_scope, ty) }
     let args = svec_new()
     for i in 0..ivec_len(parts) {
-        let _arg = svec_push(args, bmeta_receiver_term(st, ivec_get(parts, i), variables, pattern))
+        let _arg = svec_push(args, bmeta_receiver_term(input_scope, decl_scope, emit_scope, ivec_get(parts, i), variables, pattern))
     }
     if pattern { return bmeta_impl_pattern(constructor, args) }
     return "[" + bmeta_quote(constructor) + ",[" + bmeta_join(args, ",") + "]]"
@@ -1609,35 +1609,35 @@ struct BmetaDropHelper {
     template: i64,
 }
 
-fn bmeta_drop_prefix(st: CompilerState, pos: i64) -> String {
-    return "__bmeta_drop_" + bmeta_fingerprint(package_name(st, pos)) + "_"
+fn bmeta_drop_prefix(input_scope: InputScope, pos: i64) -> String {
+    return "__bmeta_drop_" + bmeta_fingerprint(package_name(input_scope, pos)) + "_"
 }
 
 // Narrow helper collection when the receiver has a type token. Only the
 // consumer knows the concrete receiver for every call in a generic body.
-fn bmeta_drop_receiver(st: CompilerState, helper: BmetaDropHelper, pos: i64) -> i64 {
-    if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT { return -1 }
-    let name = token_text(token_buffer_of(st), pos)
-    let previous = ivec_get(token_buffer_of(st).tok_kinds, pos - 1)
+fn bmeta_drop_receiver(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, helper: BmetaDropHelper, pos: i64) -> i64 {
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_IDENT { return -1 }
+    let name = token_text(token_buffer_of(input_scope), pos)
+    let previous = ivec_get(token_buffer_of(input_scope).tok_kinds, pos - 1)
     if previous == TOK_DOT || previous == PARAMETER_VALUE_DOT {
-        let base = bmeta_drop_receiver(st, helper, pos - 2)
+        let base = bmeta_drop_receiver(input_scope, decl_scope, emit_scope, helper, pos - 2)
         if base < 0 { return -1 }
-        let symbol = package_declaration_name(st, base)
-        let template = lookup_aggregate_template(st, symbol)
-        let ty = lookup_aggregate(st, symbol)
-        if template == 0 && !is_struct_type(st, ty) { return -1 }
-        let entry = if template != 0 { ivec_get(template, 5) } else { aggregate_entry(st, ty) }
+        let symbol = package_declaration_name(input_scope, decl_scope, emit_scope, base)
+        let template = lookup_aggregate_template(input_scope, decl_scope, emit_scope, symbol)
+        let ty = lookup_aggregate(decl_scope, symbol)
+        if template == 0 && !is_struct_type(decl_scope, ty) { return -1 }
+        let entry = if template != 0 { ivec_get(template, 5) } else { aggregate_entry(decl_scope, ty) }
         if ivec_get(entry, 1) != AGG_STRUCT { return -1 }
         let field = find_member_name(ivec_get(entry, 2), name)
         if field < 0 { return -1 }
-        return generic_definition_type_atom(st, ivec_get(ivec_get(entry, 9), field * 2))
+        return generic_definition_type_atom(input_scope, ivec_get(ivec_get(entry, 9), field * 2))
     }
     if name == "self" { return helper.receiver }
     let params = ivec_get(helper.signature, 1)
     for i in 0..ivec_len(params) {
-        if token_text(token_buffer_of(st), ivec_get(params, i)) == name {
+        if token_text(token_buffer_of(input_scope), ivec_get(params, i)) == name {
             let source = ivec_get(ivec_get(helper.signature, 4), i)
-            if source >= 0 { return generic_definition_type_atom(st, source) }
+            if source >= 0 { return generic_definition_type_atom(input_scope, source) }
         }
     }
     return -1
@@ -1645,24 +1645,24 @@ fn bmeta_drop_receiver(st: CompilerState, helper: BmetaDropHelper, pos: i64) -> 
 
 // Preserve the original impl parameters, bounds and target pattern, but
 // never copy sibling methods into the private helper record.
-fn bmeta_drop_impl_head(st: CompilerState, helper: BmetaDropHelper) -> String {
+fn bmeta_drop_impl_head(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, helper: BmetaDropHelper) -> String {
     if helper.template == 0 || ivec_get(helper.signature, 10) != -2 {
-        return "impl " + bmeta_type(st, ivec_get(helper.signature, 10)) + " {"
+        return "impl " + bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(helper.signature, 10)) + " {"
     }
     let target = ivec_get(helper.template, 4)
     let mut start = target
-    while start > 0 && token_text(token_buffer_of(st), start) != "impl" { start -= 1 }
-    let saved = cur_pos(st)
-    set_pos(st, target + 1)
-    skip_type_arguments(st)
-    let head = source_tokens(st, start, cur_pos(st))
-    set_pos(st, saved)
+    while start > 0 && token_text(token_buffer_of(input_scope), start) != "impl" { start -= 1 }
+    let saved = cur_pos(frame_scope)
+    set_pos(frame_scope, target + 1)
+    skip_type_arguments(input_scope, frame_scope, report_scope, request_scope)
+    let head = source_tokens(input_scope, start, cur_pos(frame_scope))
+    set_pos(frame_scope, saved)
     return head + " {"
 }
 
-fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i64,
+fn bmeta_drop_callee(input_scope: InputScope, decl_scope: DeclScope, owner: i64, symbol: String, receiver: i64,
                      pending: Vec[BmetaDropHelper], seen: i64) -> bool {
-    let template = lookup_function_template(specialization_queue_of(st), symbol)
+    let template = lookup_function_template(specialization_queue_of(decl_scope), symbol)
     let mut decl = -1
     let mut callee = 0
     let mut flags = 0
@@ -1671,17 +1671,17 @@ fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i6
         flags = ivec_get(template, 6)
         callee = ivec_get(template, 3)
     } else {
-        let id = lookup_fn(decl_table_of(st), symbol)
+        let id = lookup_fn(decl_table_of(decl_scope), symbol)
         if id < 0 { return false }
-        decl = ivec_get(decl_table_of(st).fn_positions, id)
-        flags = ivec_get(decl_table_of(st).fn_flags, id)
-        for j in 0..ivec_len(decl_table_of(st).declarations) {
-            let item = ivec_get(decl_table_of(st).declarations, j)
+        decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        for j in 0..ivec_len(decl_table_of(decl_scope).declarations) {
+            let item = ivec_get(decl_table_of(decl_scope).declarations, j)
             if ivec_get(item, 0) == id { callee = ivec_get(item, 1); break }
         }
     }
     if decl < 0 || has_decl_flag(flags, 16) || has_decl_flag(flags, 1024) ||
-        !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), decl)) || callee == 0 || ivec_get(callee, 7) < 0 { return false }
+        !same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), decl)) || callee == 0 || ivec_get(callee, 7) < 0 { return false }
     if seen != 0 && !contains_number(seen, decl) {
         let _seen = ivec_push(seen, decl)
         pending.push(BmetaDropHelper { decl: decl, signature: callee, receiver: receiver, template: template })
@@ -1689,80 +1689,80 @@ fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i6
     return true
 }
 
-fn bmeta_drop_method(st: CompilerState, pos: i64, receiver: i64, pending: Vec[BmetaDropHelper], seen: i64) -> bool {
-    let target = package_declaration_name(st, receiver)
-    let method = token_text(token_buffer_of(st), pos)
-    let owner = token_package(source_snapshot_of(st), pos)
-    if lookup_aggregate_template(st, target) != 0 {
-        return bmeta_drop_callee(st, owner, impl_template_name(target, method), receiver, pending, seen)
+fn bmeta_drop_method(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, pos: i64, receiver: i64, pending: Vec[BmetaDropHelper], seen: i64) -> bool {
+    let target = package_declaration_name(input_scope, decl_scope, emit_scope, receiver)
+    let method = token_text(token_buffer_of(input_scope), pos)
+    let owner = token_package(source_snapshot_of(input_scope), pos)
+    if lookup_aggregate_template(input_scope, decl_scope, emit_scope, target) != 0 {
+        return bmeta_drop_callee(input_scope, decl_scope, owner, impl_template_name(target, method), receiver, pending, seen)
     }
-    let ty = lookup_aggregate(st, target)
+    let ty = lookup_aggregate(decl_scope, target)
     if ty < first_aggregate_type() { return false }
-    return bmeta_drop_callee(st, owner, method_name(st, ty, method), receiver, pending, seen)
+    return bmeta_drop_callee(input_scope, decl_scope, owner, method_name(input_scope, decl_scope, ty, method), receiver, pending, seen)
 }
 
-fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[BmetaDropHelper], seen: i64) -> String {
+fn bmeta_drop_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, helper: BmetaDropHelper, pending: Vec[BmetaDropHelper], seen: i64) -> String {
     let signature = helper.signature
     let first = ivec_get(signature, 7)
-    let end = bmeta_fn_body_end(st, signature)
-    let owner = token_package(source_snapshot_of(st), first)
-    let prefix = bmeta_drop_prefix(st, first)
+    let end = bmeta_fn_body_end(input_scope, frame_scope, report_scope, request_scope, signature)
+    let owner = token_package(source_snapshot_of(input_scope), first)
+    let prefix = bmeta_drop_prefix(input_scope, first)
     let positions = ivec_new()
     let mut start = first
     if helper.decl >= 0 {
         let _name = ivec_push(positions, helper.decl)
-        let subject = function_subject(st, helper.decl)
-        let annotations = annotations_at(annotation_table_of(st), subject)
+        let subject = function_subject(input_scope, helper.decl)
+        let annotations = annotations_at(annotation_table_of(decl_scope), subject)
         start = if ivec_len(annotations) > 0 { ivec_get(ivec_get(annotations, 0), 0) - 1 } else { subject }
     }
     for pos in first..end {
-        if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT { continue }
-        let next = ivec_get(token_buffer_of(st).tok_kinds, pos + 1)
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_IDENT { continue }
+        let next = ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1)
         if next != TOK_LPAREN && next != TOK_LBRACKET { continue }
-        let previous = ivec_get(token_buffer_of(st).tok_kinds, pos - 1)
+        let previous = ivec_get(token_buffer_of(input_scope).tok_kinds, pos - 1)
         if previous == TOK_DOT || previous == PARAMETER_VALUE_DOT {
-            if seen == 0 || generic_definition_call_open(st, pos + 1) < 0 { continue }
-            let base = bmeta_drop_receiver(st, helper, pos - 2)
-            let receiver = if base < 0 { -1 } else { package_type_position(st, package_declaration_name(st, base)) }
+            if seen == 0 || generic_definition_call_open(input_scope, frame_scope, report_scope, request_scope, pos + 1) < 0 { continue }
+            let base = bmeta_drop_receiver(input_scope, decl_scope, emit_scope, helper, pos - 2)
+            let receiver = if base < 0 { -1 } else { package_type_position(input_scope, decl_scope, frame_scope, emit_scope, package_declaration_name(input_scope, decl_scope, emit_scope, base)) }
             if receiver >= 0 {
-                let _method = bmeta_drop_method(st, pos, receiver, pending, seen)
+                let _method = bmeta_drop_method(input_scope, decl_scope, emit_scope, pos, receiver, pending, seen)
             } else {
                 // Collect candidates for locals and call results without
                 // changing the spelling of any dotted call.
-                let entries = aggregate_table(type_store_of(st))
-                for i in 0..(ivec_len(entries) + ivec_len(specialization_queue_of(st).aggregate_templates)) {
+                let entries = aggregate_table(type_store_of(decl_scope))
+                for i in 0..(ivec_len(entries) + ivec_len(specialization_queue_of(decl_scope).aggregate_templates)) {
                     let entry = if i < ivec_len(entries) { ivec_get(entries, i) }
-                        else { ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i - ivec_len(entries)), 5) }
+                        else { ivec_get(ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i - ivec_len(entries)), 5) }
                     let target = ivec_get(entry, 0)
-                    if target < 0 || ivec_get(entry, 5) != 0 || !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), target)) { continue }
-                    let _method = bmeta_drop_method(st, pos, target, pending, seen)
+                    if target < 0 || ivec_get(entry, 5) != 0 || !same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), target)) { continue }
+                    let _method = bmeta_drop_method(input_scope, decl_scope, emit_scope, pos, target, pending, seen)
                 }
             }
-        } else if bmeta_drop_callee(st, owner, package_declaration_name(st, pos), -1, pending, seen) {
+        } else if bmeta_drop_callee(input_scope, decl_scope, owner, package_declaration_name(input_scope, decl_scope, emit_scope, pos), -1, pending, seen) {
             let _call = ivec_push(positions, pos)
         }
     }
-    let source = source_tokens_prefixed(st, start, end, prefix, positions)
+    let source = source_tokens_prefixed(input_scope, start, end, prefix, positions)
     if helper.decl >= 0 && helper.receiver >= 0 {
-        return bmeta_drop_impl_head(st, helper) + "\n" + source + "\n}"
+        return bmeta_drop_impl_head(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, helper) + "\n" + source + "\n}"
     }
     return source
 }
 
-fn bmeta_drop_root(st: CompilerState, entry: i64) -> BmetaDropHelper {
+fn bmeta_drop_root(decl_scope: DeclScope, entry: i64) -> BmetaDropHelper {
     let signature = ivec_get(ivec_get(ivec_get(entry, 6), 0), 2)
-    let receiver = ivec_get(aggregate_entry(st, ivec_get(entry, 2)), 0)
+    let receiver = ivec_get(aggregate_entry(decl_scope, ivec_get(entry, 2)), 0)
     return BmetaDropHelper { decl: -1, signature: signature, receiver: receiver, template: 0 }
 }
 
-fn bmeta_drop_helpers(st: CompilerState, owner: i64, drop_types: i64) -> String {
+fn bmeta_drop_helpers(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, drop_types: i64) -> String {
     let pending = Vec[BmetaDropHelper].new()
     let seen = ivec_new()
-    for i in 0..ivec_len(impl_index_of(st).trait_implementations) {
-        let entry = ivec_get(impl_index_of(st).trait_implementations, i)
-        if ivec_get(entry, 5) != 0 && ivec_get(entry, 1) == builtin_drop_trait(helper_needs_of(st)) &&
-            same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), ivec_get(entry, 0))) && bmeta_public_impl(st, entry) {
-            let _root = bmeta_drop_source(st, bmeta_drop_root(st, entry), pending, seen)
+    for i in 0..ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        let entry = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
+        if ivec_get(entry, 5) != 0 && ivec_get(entry, 1) == builtin_drop_trait(helper_needs_of(emit_scope)) &&
+            same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), ivec_get(entry, 0))) && bmeta_public_impl(decl_scope, entry) {
+            let _root = bmeta_drop_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bmeta_drop_root(decl_scope, entry), pending, seen)
         }
     }
     let records = svec_new()
@@ -1773,8 +1773,8 @@ fn bmeta_drop_helpers(st: CompilerState, owner: i64, drop_types: i64) -> String 
         if helper.receiver >= 0 && !contains_number(drop_types, helper.receiver) {
             let _receiver = ivec_push(drop_types, helper.receiver)
         }
-        let source = bmeta_drop_source(st, helper, pending, seen)
-        bmeta_insert(records, "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), helper.decl)) + ",\"source\":" + bmeta_quote(source) + "}")
+        let source = bmeta_drop_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, helper, pending, seen)
+        bmeta_insert(records, "{\"name\":" + bmeta_quote(token_text(token_buffer_of(input_scope), helper.decl)) + ",\"source\":" + bmeta_quote(source) + "}")
     }
     return if svec_len(records) == 0 { "" } else { ",\"drop_helpers\":[" + bmeta_join(records, ",") + "]" }
 }
@@ -1782,43 +1782,43 @@ fn bmeta_drop_helpers(st: CompilerState, owner: i64, drop_types: i64) -> String 
 // Symbolic trait methods have no object symbol until the consumer chooses
 // concrete arguments. Preserve the receiver syntax and bounds alongside the
 // canonical pattern and carry just the checked Drop body for specialization.
-fn bmeta_drop_template(st: CompilerState, entry: i64) -> String {
+fn bmeta_drop_template(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) -> String {
     let parameters = ivec_get(entry, 5)
-    if parameters == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(st)) { return "" }
+    if parameters == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(emit_scope)) { return "" }
     let method = ivec_get(ivec_get(entry, 6), 0)
     let flags = ivec_get(method, 1)
-    let body = bmeta_drop_source(st, bmeta_drop_root(st, entry), Vec[BmetaDropHelper].new(), 0)
+    let body = bmeta_drop_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bmeta_drop_root(decl_scope, entry), Vec[BmetaDropHelper].new(), 0)
     let end = ivec_get(entry, 7) - 1
     let mut start = ivec_get(entry, 0)
-    while start < end && token_text(token_buffer_of(st), start) != "for" { start += 1 }
-    let owner = bmeta_type_tokens(st, start + 1, end)
-    return ",\"drop_template\":{\"type_params\":" + bmeta_type_parameters(st, parameters) +
+    while start < end && token_text(token_buffer_of(input_scope), start) != "for" { start += 1 }
+    let owner = bmeta_type_tokens(input_scope, start + 1, end)
+    return ",\"drop_template\":{\"type_params\":" + bmeta_type_parameters(input_scope, parameters) +
         ",\"receiver\":" + bmeta_quote(owner) + ",\"body\":" + bmeta_quote(body) +
         ",\"effect_mask\":" + i64_text(declared_effect_mask(flags)) +
         ",\"io\":" + bmeta_bool(has_decl_flag(flags, DECL_IO)) + "}"
 }
 
-fn bmeta_collect_impl(st: CompilerState, owner: i64, entry: i64, impls: i64) {
+fn bmeta_collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, entry: i64, impls: i64) {
     let pos = ivec_get(entry, 0)
-    if ivec_get(entry, 8) != 0 || !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) || !bmeta_public_impl(st, entry) { return }
+    if ivec_get(entry, 8) != 0 || !same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) || !bmeta_public_impl(decl_scope, entry) { return }
     let tr = ivec_get(entry, 1)
     let ty = ivec_get(entry, 2)
-    let trait_name = bmeta_impl_identity(st, tr)
-    let receiver = bmeta_impl_identity(st, ty)
+    let trait_name = bmeta_impl_identity(input_scope, decl_scope, emit_scope, tr)
+    let receiver = bmeta_impl_identity(input_scope, decl_scope, emit_scope, ty)
     let head = "impl " + trait_name + " for " + receiver
-    let trait_pkg = bmeta_type_owner(st, tr)
-    let symbol = package_symbol(trait_pkg, aggregate_base_name(st, tr))
-    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(st, ty, ivec_new(), false) + "]"
+    let trait_pkg = bmeta_type_owner(input_scope, decl_scope, tr)
+    let symbol = package_symbol(trait_pkg, aggregate_base_name(input_scope, decl_scope, tr))
+    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(input_scope, decl_scope, emit_scope, ty, ivec_new(), false) + "]"
     bmeta_insert(impls, "{\"name\":" + bmeta_quote(head) + ",\"trait\":" + bmeta_quote(trait_name) +
         ",\"type\":" + bmeta_quote(receiver) + ",\"trait_pkg\":" + bmeta_quote(trait_pkg) +
-        ",\"type_pkg\":" + bmeta_quote(bmeta_type_owner(st, ty)) + ",\"impl_pkg\":" + bmeta_quote(package_name(st, pos)) +
-        ",\"canonical_key\":" + key + ",\"canonical_key_hash\":" + bmeta_quote(bmeta_fingerprint(key)) + bmeta_drop_template(st, entry) + "}")
+        ",\"type_pkg\":" + bmeta_quote(bmeta_type_owner(input_scope, decl_scope, ty)) + ",\"impl_pkg\":" + bmeta_quote(package_name(input_scope, pos)) +
+        ",\"canonical_key\":" + key + ",\"canonical_key_hash\":" + bmeta_quote(bmeta_fingerprint(key)) + bmeta_drop_template(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry) + "}")
 }
 
-fn bmeta_collect_impls(st: CompilerState, owner: i64, impls: i64) {
+fn bmeta_collect_impls(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, impls: i64) {
     let mut i = 0
-    while i < ivec_len(impl_index_of(st).trait_implementations) {
-        bmeta_collect_impl(st, owner, ivec_get(impl_index_of(st).trait_implementations, i), impls)
+    while i < ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        bmeta_collect_impl(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, ivec_get(impl_index_of(decl_scope).trait_implementations, i), impls)
         i += 1
     }
 }

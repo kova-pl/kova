@@ -45,8 +45,8 @@ fn unsigned_text(value: u64) -> String {
     return buf_as_str(out)
 }
 
-fn integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool) -> String {
-    return checked_integer_literal_text(st, pos, ty, negative, "E0202")
+fn integer_literal_text(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, negative: bool) -> String {
+    return checked_integer_literal_text(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty, negative, "E0202")
 }
 
 // Divide by a literal radix using 32-bit limbs. Each partial dividend fits
@@ -70,24 +70,24 @@ fn literal_divrem(value: u128, radix: u64) -> (u128, u128) {
     return (quotient, builtin.to[u128](carry))
 }
 
-fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool, code: String) -> String {
-    let (text, _) = checked_integer_literal(st, pos, ty, negative, code)
+fn checked_integer_literal_text(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, negative: bool, code: String) -> String {
+    let (text, _) = checked_integer_literal(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty, negative, code)
     return text
 }
 
-fn checked_integer_literal(st: CompilerState, pos: i64, ty: i64, negative: bool, code: String) -> (String, u64) {
-    let text: String = token_text(token_buffer_of(st), pos)
+fn checked_integer_literal(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, negative: bool, code: String) -> (String, u64) {
+    let text: String = token_text(token_buffer_of(input_scope), pos)
     let len: i64 = str_len(text)
     let base: u128 = builtin.lossy_to[u128](integer_base(str_at(text, 1)))
     let mut i: i64 = 0
     if base != 10 { i = 2 }
     let start: i64 = i
     if i == len {
-        report_error_at(st, pos, "E0001", "expected digits after the integer base prefix")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0001", "expected digits after the integer base prefix")
         return ("0", 0)
     }
     // Literal validation uses the selected target, including wasm32 usize/isize.
-    let width: i64 = integer_bit_width_for_target(ty, configured_pointer_width(target_info_of(st)))
+    let width: i64 = integer_bit_width_for_target(ty, configured_pointer_width(target_info_of(decl_scope)))
     let mut limit: u128 = builtin.lossy_to[u128](-1)
     if !is_unsigned_type(ty) { limit = limit >> 1 }
     limit = limit >> builtin.lossy_to[u128](128 - width)
@@ -98,7 +98,7 @@ fn checked_integer_literal(st: CompilerState, pos: i64, ty: i64, negative: bool,
     while i < len {
         let digit: i64 = digit_value(str_at(text, i))
         if digit < 0 || builtin.lossy_to[u128](digit) >= base {
-            report_error_at(st, pos, "E0001", "invalid digit in integer literal")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0001", "invalid digit in integer literal")
             return ("0", 0)
         }
         let part: u128 = builtin.lossy_to[u128](digit)
@@ -109,7 +109,7 @@ fn checked_integer_literal(st: CompilerState, pos: i64, ty: i64, negative: bool,
         i += 1
     }
     if too_large {
-        report_error_at(st, pos, code, "integer literal is out of range for " + type_name(st, ty))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, code, "integer literal is out of range for " + type_name(input_scope, decl_scope, ty))
         return ("0", 0)
     }
     let mut digits: String = ""
@@ -189,14 +189,14 @@ fn f32_literal_in_range(text: String) -> bool {
 // A concrete sibling or the enclosing value site supplies the type before
 // these expressions become KIR. The node stores its default type, operator
 // (0 for a literal, -1 for negation), source token and children.
-fn defer_numeric(st: CompilerState, fallback: i64, op: i64, pos: i64, left: i64, right: i64) -> String {
+fn defer_numeric(decl_scope: DeclScope, frame_scope: FrameScope, fallback: i64, op: i64, pos: i64, left: i64, right: i64) -> String {
     let node: i64 = ivec_new()
     let _type: i64 = ivec_push(node, fallback)
     let _op: i64 = ivec_push(node, op)
     let _pos: i64 = ivec_push(node, pos)
     let _left: i64 = ivec_push(node, left)
     let _right: i64 = ivec_push(node, right)
-    set_last_ty(st, FIRST_DEFERRED_NUMBER - ivec_push(type_store_of(st).numeric_nodes, node))
+    set_last_ty(frame_scope, FIRST_DEFERRED_NUMBER - ivec_push(type_store_of(decl_scope).numeric_nodes, node))
     return ""
 }
 
@@ -208,64 +208,64 @@ fn numeric_node(domain: FrontendTypeStore, id: i64) -> i64 {
     return ivec_get(domain.numeric_nodes, FIRST_DEFERRED_NUMBER - id)
 }
 
-fn numeric_fallback(st: CompilerState, id: i64) -> i64 {
-    return ivec_get(numeric_node(type_store_of(st), id), 0)
+fn numeric_fallback(decl_scope: DeclScope, id: i64) -> i64 {
+    return ivec_get(numeric_node(type_store_of(decl_scope), id), 0)
 }
 
-fn render_numeric(st: CompilerState, id: i64, ty: i64) -> String {
-    let node: i64 = numeric_node(type_store_of(st), id)
+fn render_numeric(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, ty: i64) -> String {
+    let node: i64 = numeric_node(type_store_of(decl_scope), id)
     let op: i64 = ivec_get(node, 1)
     let pos: i64 = ivec_get(node, 2)
     let left: i64 = ivec_get(node, 3)
     if op == 0 {
-        let mut value: String = token_text(token_buffer_of(st), pos)
+        let mut value: String = token_text(token_buffer_of(input_scope), pos)
         if is_integer_type(ty) {
-            let (digits, bits) = checked_integer_literal(st, pos, ty, left != 0, "E0202")
+            let (digits, bits) = checked_integer_literal(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty, left != 0, "E0202")
             value = digits
             if ty == 17 || ty == 18 { return wide_integer_literal(ty, value) }
-            return hir_frontend_record(st, "(scalar " + ty_to_kir(st, ty) + " " + value + ")", ty,
+            return hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(scalar " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + " " + value + ")", ty,
                 HirFrontendValue.Integer(bits))
         } else if ty == 15 && !f32_literal_in_range(value) {
-            report_error_at(st, pos, "E0202", "float literal is out of range for f32")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "float literal is out of range for f32")
         }
-        return "(scalar " + ty_to_kir(st, ty) + " " + value + ")"
+        return "(scalar " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + " " + value + ")"
     }
-    let lhs: String = render_numeric(st, left, ty)
+    let lhs: String = render_numeric(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, left, ty)
     if op == -1 {
-        return hir_frontend_unary(st, "(un - " + lhs + ")", ty, "-", lhs)
+        return hir_frontend_unary(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(un - " + lhs + ")", ty, "-", lhs)
     }
     if op == 126 {
-        return hir_frontend_unary(st, "(un ~ " + lhs + ")", ty, "~", lhs)
+        return hir_frontend_unary(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(un ~ " + lhs + ")", ty, "~", lhs)
     }
-    let rhs: String = render_numeric(st, ivec_get(node, 4), ty)
-    let operator = token_text(token_buffer_of(st), pos)
-    return hir_frontend_binary(st, "(bin " + operator + " " + lhs + " " + rhs + ")", ty, operator, lhs, rhs)
+    let rhs: String = render_numeric(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(node, 4), ty)
+    let operator = token_text(token_buffer_of(input_scope), pos)
+    return hir_frontend_binary(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(bin " + operator + " " + lhs + " " + rhs + ")", ty, operator, lhs, rhs)
 }
 
-fn resolve_numeric(st: CompilerState, value: String, expected: i64) -> String {
-    let node: i64 = get_last_ty(body_frame_of(st))
+fn resolve_numeric(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, expected: i64) -> String {
+    let node: i64 = get_last_ty(body_frame_of(frame_scope))
     if !deferred_numeric(node) {
         return value
     }
-    let mut ty: i64 = numeric_fallback(st, node)
+    let mut ty: i64 = numeric_fallback(decl_scope, node)
     if (ty == 0 && is_integer_type(expected)) || (ty == 4 && is_float_type(expected)) {
         ty = expected
     }
-    set_last_ty(st, ty)
-    return render_numeric(st, node, ty)
+    set_last_ty(frame_scope, ty)
+    return render_numeric(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, node, ty)
 }
 
 // Read a resolved scalar or unary negation. Use a wider accumulator so both
 // u64::MAX and the magnitude of i64::MIN can be represented during evaluation.
-fn scalar_integer_constant(st: CompilerState, value: String, ty: i64) -> Option[i128] {
-    let width = integer_bit_width_for_target(ty, configured_pointer_width(target_info_of(st)))
+fn scalar_integer_constant(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, ty: i64) -> Option[i128] {
+    let width = integer_bit_width_for_target(ty, configured_pointer_width(target_info_of(decl_scope)))
     if !is_integer_type(ty) || width <= 0 || width > 64 ||
         !(str_starts_with(value, "(scalar ") || str_starts_with(value, "(un - ")) { return None }
     let form = snapshot_form(value)
     if !form.valid { return None }
     let mut start = 0
     while body_token(form, start + 1) == "un" && body_token(form, start + 2) == "-" { start += 3 }
-    if body_token(form, start + 1) != "scalar" || body_token(form, start + 2) != ty_to_kir(st, ty) {
+    if body_token(form, start + 1) != "scalar" || body_token(form, start + 2) != ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         return None
     }
     let raw = body_token(form, start + 3)

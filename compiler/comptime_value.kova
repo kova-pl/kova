@@ -26,10 +26,10 @@ const COMPTIME_STORAGE_LIMIT: i64 = 34 * 1024 * 1024
 
 // Charge retained arena storage per compilation, including vector headers and
 // growth. Pooled frame capacity is charged once and reused by later calls.
-fn comptime_reserve_storage(st: CompilerState, bytes: i64) -> bool {
-    let used = eval_frame_of(st).comptime_storage_bytes
+fn comptime_reserve_storage(eval_scope: EvalScope, bytes: i64) -> bool {
+    let used = eval_frame_of(eval_scope).comptime_storage_bytes
     if bytes > COMPTIME_STORAGE_LIMIT - used { return false }
-    state_set_comptime_storage_bytes(st, used + bytes)
+    state_set_comptime_storage_bytes(eval_scope, used + bytes)
     return true
 }
 
@@ -38,72 +38,72 @@ fn comptime_node_handle(domain: FrontendConstTable, id: i64) -> i64 {
     return ivec_get(domain.comptime_nodes, id)
 }
 
-fn comptime_node_kind(st: CompilerState, id: i64) -> i64 {
-    let node: i64 = comptime_node_handle(const_table_of(st), id)
+fn comptime_node_kind(decl_scope: DeclScope, id: i64) -> i64 {
+    let node: i64 = comptime_node_handle(const_table_of(decl_scope), id)
     if node < 0 { return 0 }
     return ivec_get(node, 0)
 }
 
-fn comptime_node_ty(st: CompilerState, id: i64) -> i64 {
-    let node: i64 = comptime_node_handle(const_table_of(st), id)
+fn comptime_node_ty(decl_scope: DeclScope, id: i64) -> i64 {
+    let node: i64 = comptime_node_handle(const_table_of(decl_scope), id)
     if node < 0 { return -1 }
     return ivec_get(node, 1)
 }
 
-fn comptime_node_tag(st: CompilerState, id: i64) -> i64 {
-    let node: i64 = comptime_node_handle(const_table_of(st), id)
+fn comptime_node_tag(decl_scope: DeclScope, id: i64) -> i64 {
+    let node: i64 = comptime_node_handle(const_table_of(decl_scope), id)
     if node < 0 { return 0 }
     return ivec_get(node, 2)
 }
 
 // A tagged value keeps the wrapper type but points at the payload node, so any
 // unwrapped view must take its type from the node itself.
-fn comptime_node_value(st: CompilerState, value: ComptimeValue) -> ComptimeValue {
+fn comptime_node_value(decl_scope: DeclScope, value: ComptimeValue) -> ComptimeValue {
     let mut ty: i64 = value.ty
     if value.node >= 0 {
-        let node_ty: i64 = comptime_node_ty(st, value.node)
+        let node_ty: i64 = comptime_node_ty(decl_scope, value.node)
         if node_ty >= 0 { ty = node_ty }
     }
     return comptime_plain(ty, value.bits, value.text, value.node)
 }
 
-fn comptime_node_len(st: CompilerState, id: i64) -> i64 {
-    let node: i64 = comptime_node_handle(const_table_of(st), id)
+fn comptime_node_len(decl_scope: DeclScope, id: i64) -> i64 {
+    let node: i64 = comptime_node_handle(const_table_of(decl_scope), id)
     if node < 0 { return 0 }
     return ivec_len(node) - 3
 }
 
-fn comptime_node_elem(st: CompilerState, id: i64, index: i64) -> i64 {
+fn comptime_node_elem(decl_scope: DeclScope, id: i64, index: i64) -> i64 {
     let address = ComptimeAddress { alloc_id: id, offset: index }
-    let node = comptime_node_handle(const_table_of(st), address.alloc_id)
-    if node < 0 || !comptime_address_valid(address, ivec_len(const_table_of(st).comptime_nodes), ivec_len(node) - 3) { return -1 }
+    let node = comptime_node_handle(const_table_of(decl_scope), address.alloc_id)
+    if node < 0 || !comptime_address_valid(address, ivec_len(const_table_of(decl_scope).comptime_nodes), ivec_len(node) - 3) { return -1 }
     return ivec_get(node, address.offset + 3)
 }
 
-fn comptime_elem_get(st: CompilerState, id: i64, index: i64) -> ComptimeValue {
-    let slot: i64 = comptime_node_elem(st, id, index)
+fn comptime_elem_get(decl_scope: DeclScope, eval_scope: EvalScope, id: i64, index: i64) -> ComptimeValue {
+    let slot: i64 = comptime_node_elem(decl_scope, id, index)
     if slot < 0 { return comptime_void() }
-    return comptime_load(st, slot)
+    return comptime_load(eval_scope, slot)
 }
 
-fn comptime_elem_set(st: CompilerState, id: i64, index: i64, value: ComptimeValue) {
-    let slot: i64 = comptime_node_elem(st, id, index)
-    if slot >= 0 { comptime_store(st, slot, value) }
+fn comptime_elem_set(decl_scope: DeclScope, eval_scope: EvalScope, id: i64, index: i64, value: ComptimeValue) {
+    let slot: i64 = comptime_node_elem(decl_scope, id, index)
+    if slot >= 0 { comptime_store(eval_scope, slot, value) }
 }
 
 fn comptime_alloc(vm: ComptimeVM, pos: i64, kind: i64, ty: i64, tag: i64, count: i64) -> i64 {
     if read_state_cell(vm.failed) != 0 { return -1 }
-    let used = eval_frame_of(vm.st).comptime_composite_slots
-    if ivec_len(const_table_of(vm.st).comptime_nodes) >= COMPTIME_NODE_LIMIT ||
+    let used = eval_frame_of(vm.eval_scope).comptime_composite_slots
+    if ivec_len(const_table_of(vm.decl_scope).comptime_nodes) >= COMPTIME_NODE_LIMIT ||
         count < 0 || count > COMPTIME_COMPOSITE_SLOT_LIMIT - used {
         comptime_fail(vm, pos, "E0813", "comptime composite quota exceeded")
         return -1
     }
-    if !comptime_reserve_storage(vm.st, 256 + count * 256) {
+    if !comptime_reserve_storage(vm.eval_scope, 256 + count * 256) {
         comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
         return -1
     }
-    state_set_comptime_composite_slots(vm.st, used + count)
+    state_set_comptime_composite_slots(vm.eval_scope, used + count)
     let node: i64 = ivec_new()
     let _kind: i64 = ivec_push(node, kind)
     let _ty: i64 = ivec_push(node, ty)
@@ -113,20 +113,20 @@ fn comptime_alloc(vm: ComptimeVM, pos: i64, kind: i64, ty: i64, tag: i64, count:
         let _slot: i64 = ivec_push(node, comptime_slot())
         i += 1
     }
-    return ivec_push(const_table_of(vm.st).comptime_nodes, node)
+    return ivec_push(const_table_of(vm.decl_scope).comptime_nodes, node)
 }
 
 fn comptime_reserve_string(vm: ComptimeVM, pos: i64, length: i64) -> bool {
-    let used = eval_frame_of(vm.st).comptime_text_bytes
+    let used = eval_frame_of(vm.eval_scope).comptime_text_bytes
     if length > 16777216 - used {
         comptime_fail(vm, pos, "E0813", "comptime string memory quota exceeded")
         return false
     }
-    if !comptime_reserve_storage(vm.st, 128 + length * 2) {
+    if !comptime_reserve_storage(vm.eval_scope, 128 + length * 2) {
         comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
         return false
     }
-    state_set_comptime_text_bytes(vm.st, used + length)
+    state_set_comptime_text_bytes(vm.eval_scope, used + length)
     return true
 }
 
@@ -139,8 +139,8 @@ fn comptime_composite(kind: i64, ty: i64, tag: i64, node: i64) -> ComptimeValue 
     return ComptimeValue { ty: ty, bits: tag, text: "", result: 0, node: node, payload: -1 }
 }
 
-fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: Vec[i64]) -> bool {
-    let kind: i64 = aggregate_kind(st, ty)
+fn comptime_type_has_ref(decl_scope: DeclScope, ty: i64, visited: Vec[i64]) -> bool {
+    let kind: i64 = aggregate_kind(decl_scope, ty)
     if kind == 9 { return true }
     if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 6 && kind != 20 && kind != 22 {
         return false
@@ -148,18 +148,18 @@ fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: Vec[i64]) -> bool 
     if ty < first_aggregate_type() { return false }
     for seen in visited { if seen == ty { return false } }
     visited.push(ty)
-    if kind == 20 { return comptime_type_has_ref(st, type_component(st, ty, 0), visited) }
-    let types: i64 = member_types(st, ty)
+    if kind == 20 { return comptime_type_has_ref(decl_scope, type_component(decl_scope, ty, 0), visited) }
+    let types: i64 = member_types(decl_scope, ty)
     let mut i: i64 = 0
     while i < ivec_len(types) {
         let member: i64 = ivec_get(types, i)
         if kind == 3 {
             let mut j: i64 = 0
             while j < ivec_len(member) {
-                if comptime_type_has_ref(st, ivec_get(member, j), visited) { return true }
+                if comptime_type_has_ref(decl_scope, ivec_get(member, j), visited) { return true }
                 j += 1
             }
-        } else if comptime_type_has_ref(st, member, visited) {
+        } else if comptime_type_has_ref(decl_scope, member, visited) {
             return true
         }
         i += 1
@@ -171,13 +171,12 @@ fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: Vec[i64]) -> bool 
 // `@view` aliases, and no managed `ref`/`new` allocations.
 fn comptime_pure_type(vm: ComptimeVM, pos: i64, ty: i64) -> bool {
     if ty < first_aggregate_type() { return true }
-    let st: CompilerState = vm.st
-    if type_is_unique(st, ty) {
-        comptime_fail(vm, pos, "E0811", "comptime cannot construct `@unique` resource `" + type_name(st, ty) + "`")
+    if type_is_unique(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.emit_scope, vm.report_scope, vm.request_scope, ty) {
+        comptime_fail(vm, pos, "E0811", "comptime cannot construct `@unique` resource `" + type_name(vm.input_scope, vm.decl_scope, ty) + "`")
         return false
     }
-    if is_view_struct(st, ty) {
-        comptime_fail(vm, pos, "E0811", "comptime cannot construct `@view` value `" + type_name(st, ty) + "`")
+    if is_view_struct(vm.decl_scope, ty) {
+        comptime_fail(vm, pos, "E0811", "comptime cannot construct `@view` value `" + type_name(vm.input_scope, vm.decl_scope, ty) + "`")
         return false
     }
     let Some(visited) = Vec[i64].try_owned_with_capacity(0) else {
@@ -185,7 +184,7 @@ fn comptime_pure_type(vm: ComptimeVM, pos: i64, ty: i64) -> bool {
         return false
     }
     defer visited.drop()
-    if comptime_type_has_ref(st, ty, visited) {
+    if comptime_type_has_ref(vm.decl_scope, ty, visited) {
         comptime_fail(vm, pos, "E0812", "comptime cannot construct a value containing a managed reference")
         return false
     }
@@ -198,18 +197,17 @@ fn comptime_clone(vm: ComptimeVM, pos: i64, value: ComptimeValue, depth: i64) ->
         comptime_fail(vm, pos, "E0813", "comptime composite copy depth exceeded 64")
         return comptime_void()
     }
-    let st: CompilerState = vm.st
-    let kind: i64 = comptime_node_kind(st, value.node)
-    let ty: i64 = comptime_node_ty(st, value.node)
-    let tag: i64 = comptime_node_tag(st, value.node)
-    let count: i64 = comptime_node_len(st, value.node)
+    let kind: i64 = comptime_node_kind(vm.decl_scope, value.node)
+    let ty: i64 = comptime_node_ty(vm.decl_scope, value.node)
+    let tag: i64 = comptime_node_tag(vm.decl_scope, value.node)
+    let count: i64 = comptime_node_len(vm.decl_scope, value.node)
     let node: i64 = comptime_alloc(vm, pos, kind, ty, tag, count)
     if node < 0 { return comptime_void() }
     let mut i: i64 = 0
     while i < count {
-        let child: ComptimeValue = comptime_clone(vm, pos, comptime_elem_get(st, value.node, i), depth + 1)
+        let child: ComptimeValue = comptime_clone(vm, pos, comptime_elem_get(vm.decl_scope, vm.eval_scope, value.node, i), depth + 1)
         if read_state_cell(vm.failed) != 0 { return comptime_void() }
-        comptime_elem_set(st, node, i, child)
+        comptime_elem_set(vm.decl_scope, vm.eval_scope, node, i, child)
         i += 1
     }
     return ComptimeValue { ty: value.ty, bits: value.bits, text: value.text, result: value.result,
@@ -226,13 +224,13 @@ fn comptime_local(frame: ComptimeFrame, name: String) -> i64 {
     return -1
 }
 
-fn comptime_store(st: CompilerState, slot: i64, value: ComptimeValue) {
+fn comptime_store(eval_scope: EvalScope, slot: i64, value: ComptimeValue) {
     ivec_set(slot, 0, value.ty)
     ivec_set(slot, 1, value.bits)
     ivec_set(slot, 2, value.result)
     // A value slot stores a String ordinal. The declaration arena owns
     // the bytes, including any embedded NUL, until compilation ends.
-    let texts = st_comptime_texts(st)
+    let texts = st_comptime_texts(eval_scope)
     let id = ivec_get(slot, 3)
     if id >= 0 {
         let _updated = texts.set(id, value.text)
@@ -244,9 +242,9 @@ fn comptime_store(st: CompilerState, slot: i64, value: ComptimeValue) {
     ivec_set(slot, 6, value.payload)
 }
 
-fn comptime_load(st: CompilerState, slot: i64) -> ComptimeValue {
+fn comptime_load(eval_scope: EvalScope, slot: i64) -> ComptimeValue {
     let id = ivec_get(slot, 3)
-    let text = st_comptime_texts(st).get(id) ?? ""
+    let text = st_comptime_texts(eval_scope).get(id) ?? ""
     return ComptimeValue { ty: ivec_get(slot, 0), bits: ivec_get(slot, 1), result: ivec_get(slot, 2),
         text: text, node: ivec_get(slot, 5), payload: ivec_get(slot, 6) }
 }
@@ -268,7 +266,7 @@ fn comptime_bind(vm: ComptimeVM, pos: i64, frame: ComptimeFrame, name: String, v
     let i: i64 = read_state_cell(frame.count)
     if i == frame.locals.capacity() {
         let capacity = if i == 0 { 8 } else { 2 * i }
-        if !comptime_reserve_storage(vm.st, capacity * 80) {
+        if !comptime_reserve_storage(vm.eval_scope, capacity * 80) {
             comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
             return
         }
@@ -284,7 +282,7 @@ fn comptime_bind(vm: ComptimeVM, pos: i64, frame: ComptimeFrame, name: String, v
 }
 
 fn comptime_number(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
-    let word: String = token_text(token_buffer_of(vm.st), pos)
+    let word: String = token_text(token_buffer_of(vm.input_scope), pos)
     let mut base: u64 = 10
     let mut i: i64 = 0
     if str_at(word, 0) == 48 {
@@ -359,8 +357,8 @@ fn comptime_integer(vm: ComptimeVM, pos: i64, op: i64, a: i64, b: i64) -> Compti
     return comptime_void()
 }
 
-fn comptime_integer_magnitude_limit(st: CompilerState, ty: i64, negative: bool) -> u64 {
-    let width: i64 = configured_integer_bit_width(st, ty)
+fn comptime_integer_magnitude_limit(decl_scope: DeclScope, ty: i64, negative: bool) -> u64 {
+    let width: i64 = configured_integer_bit_width(decl_scope, ty)
     if width >= 64 { return integer_magnitude_limit(ty, negative) }
     if is_unsigned_type(ty) { return (1 << builtin.bitcast[u64](width)) - 1 }
     let maximum: u64 = (1 << builtin.bitcast[u64](width - 1)) - 1
@@ -376,7 +374,7 @@ fn comptime_unsigned_arithmetic(vm: ComptimeVM, pos: i64, op: i64, left: Comptim
     if read_state_cell(vm.failed) != 0 { return comptime_void() }
     let a: u64 = builtin.bitcast[u64](lhs.bits)
     let b: u64 = builtin.bitcast[u64](rhs.bits)
-    let maximum: u64 = comptime_integer_magnitude_limit(vm.st, ty, false)
+    let maximum: u64 = comptime_integer_magnitude_limit(vm.decl_scope, ty, false)
     if op == 43 {
         if a <= maximum - b { return comptime_value(ty, builtin.bitcast[i64](a + b), "") }
     } else if op == 45 {
@@ -427,8 +425,8 @@ fn comptime_integer_compare(left: ComptimeValue, right: ComptimeValue, op: i64) 
     return !less
 }
 
-fn comptime_signed_minimum(st: CompilerState, ty: i64) -> i64 {
-    let width: i64 = configured_integer_bit_width(st, ty)
+fn comptime_signed_minimum(decl_scope: DeclScope, ty: i64) -> i64 {
+    let width: i64 = configured_integer_bit_width(decl_scope, ty)
     if width >= 64 { return -9223372036854775808 }
     if width <= 1 { return -1 }
     return -(1 << (width - 1))
@@ -449,7 +447,7 @@ fn comptime_integer_divrem(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValu
         if op == 47 { return comptime_value(ty, builtin.bitcast[i64](a / b), "") }
         return comptime_value(ty, builtin.bitcast[i64](a % b), "")
     }
-    let minimum: i64 = comptime_signed_minimum(vm.st, ty)
+    let minimum: i64 = comptime_signed_minimum(vm.decl_scope, ty)
     if lhs.bits == minimum && rhs.bits == -1 {
         comptime_fail(vm, pos, "E0813", "comptime signed arithmetic overflow")
         return comptime_void()
@@ -458,8 +456,8 @@ fn comptime_integer_divrem(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValu
     return comptime_value(ty, lhs.bits % rhs.bits, "")
 }
 
-fn comptime_mask_integer(st: CompilerState, bits: i64, ty: i64) -> i64 {
-    let width: i64 = configured_integer_bit_width(st, ty)
+fn comptime_mask_integer(decl_scope: DeclScope, bits: i64, ty: i64) -> i64 {
+    let width: i64 = configured_integer_bit_width(decl_scope, ty)
     if width <= 0 || width >= 64 { return bits }
     let modulus: i64 = 1 << width
     let mut value: i64 = bits % modulus
@@ -470,12 +468,12 @@ fn comptime_mask_integer(st: CompilerState, bits: i64, ty: i64) -> i64 {
 
 fn comptime_bitwise(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
     let ty: i64 = left.ty
-    let width: i64 = configured_integer_bit_width(vm.st, ty)
+    let width: i64 = configured_integer_bit_width(vm.decl_scope, ty)
     if width <= 0 || width > 64 {
         return comptime_not_allowed(vm, pos, "apply this bitwise operator")
     }
-    let a: i64 = comptime_mask_integer(vm.st, left.bits, ty)
-    let b: i64 = comptime_mask_integer(vm.st, right.bits, ty)
+    let a: i64 = comptime_mask_integer(vm.decl_scope, left.bits, ty)
+    let b: i64 = comptime_mask_integer(vm.decl_scope, right.bits, ty)
     let mut bits: i64 = 0
     if op == 38 {
         bits = a & b
@@ -484,12 +482,12 @@ fn comptime_bitwise(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, righ
     } else {
         bits = a ^ b
     }
-    return comptime_value(ty, comptime_mask_integer(vm.st, bits, ty), "")
+    return comptime_value(ty, comptime_mask_integer(vm.decl_scope, bits, ty), "")
 }
 
 fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
     let ty: i64 = left.ty
-    let width: i64 = configured_integer_bit_width(vm.st, ty)
+    let width: i64 = configured_integer_bit_width(vm.decl_scope, ty)
     if width <= 0 || width > 64 {
         return comptime_not_allowed(vm, pos, "apply this shift operator")
     }
@@ -498,7 +496,7 @@ fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right:
         return comptime_void()
     }
     let count: i64 = right.bits
-    let value: i64 = comptime_mask_integer(vm.st, left.bits, ty)
+    let value: i64 = comptime_mask_integer(vm.decl_scope, left.bits, ty)
     let mut bits: i64 = 0
     if op == 256 {
         bits = builtin.bitcast[i64](builtin.bitcast[u64](value) << builtin.bitcast[u64](count))
@@ -507,17 +505,17 @@ fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right:
     } else {
         bits = value >> count
     }
-    return comptime_value(ty, comptime_mask_integer(vm.st, bits, ty), "")
+    return comptime_value(ty, comptime_mask_integer(vm.decl_scope, bits, ty), "")
 }
 
 fn comptime_bitwise_not(vm: ComptimeVM, pos: i64, value: ComptimeValue) -> ComptimeValue {
     let ty: i64 = value.ty
-    let width: i64 = configured_integer_bit_width(vm.st, ty)
+    let width: i64 = configured_integer_bit_width(vm.decl_scope, ty)
     if width <= 0 || width > 64 {
         return comptime_not_allowed(vm, pos, "apply unary `~`")
     }
-    let bits: i64 = ~comptime_mask_integer(vm.st, value.bits, ty)
-    return comptime_value(ty, comptime_mask_integer(vm.st, bits, ty), "")
+    let bits: i64 = ~comptime_mask_integer(vm.decl_scope, value.bits, ty)
+    return comptime_value(ty, comptime_mask_integer(vm.decl_scope, bits, ty), "")
 }
 
 fn comptime_hex_mantissa(value: i64) -> String {
@@ -545,7 +543,7 @@ fn comptime_float(vm: ComptimeVM, pos: i64, ty: i64, value: f64) -> ComptimeValu
         return comptime_void()
     }
     // The exact spelling and its formatting buffers live in the arena.
-    if !comptime_reserve_storage(vm.st, if magnitude == 0.0 { 128 } else { 1024 }) {
+    if !comptime_reserve_storage(vm.eval_scope, if magnitude == 0.0 { 128 } else { 1024 }) {
         comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
         return comptime_void()
     }
@@ -620,8 +618,8 @@ fn comptime_value_equal(vm: ComptimeVM, pos: i64, left: ComptimeValue, right: Co
     if left.result != 0 {
         if left.ty != right.ty { return false }
         if left.result == 3 { return true }
-        let mut a: ComptimeValue = comptime_node_value(vm.st, left)
-        let mut b: ComptimeValue = comptime_node_value(vm.st, right)
+        let mut a: ComptimeValue = comptime_node_value(vm.decl_scope, left)
+        let mut b: ComptimeValue = comptime_node_value(vm.decl_scope, right)
         if left.payload >= 0 { a.ty = left.payload }
         if right.payload >= 0 { b.ty = right.payload }
         return comptime_value_equal(vm, pos, a, b, depth + 1)
@@ -634,22 +632,21 @@ fn comptime_value_equal(vm: ComptimeVM, pos: i64, left: ComptimeValue, right: Co
         return comptime_float_operand(left) == comptime_float_operand(right)
     }
     if left.ty != right.ty || left.bits != right.bits || !str_eq(left.text, right.text) { return false }
-    let st: CompilerState = vm.st
     if left.node < 0 && right.node < 0 { return true }
     // A payload-free variant may be represented with or without an empty node.
     if left.node < 0 || right.node < 0 {
-        if aggregate_kind(st, left.ty) != 3 { return false }
-        return comptime_node_len(st, left.node) == 0 && comptime_node_len(st, right.node) == 0
+        if aggregate_kind(vm.decl_scope, left.ty) != 3 { return false }
+        return comptime_node_len(vm.decl_scope, left.node) == 0 && comptime_node_len(vm.decl_scope, right.node) == 0
     }
-    if comptime_node_kind(st, left.node) != comptime_node_kind(st, right.node) ||
-        comptime_node_ty(st, left.node) != comptime_node_ty(st, right.node) ||
-        comptime_node_tag(st, left.node) != comptime_node_tag(st, right.node) { return false }
-    let count: i64 = comptime_node_len(st, left.node)
-    if count != comptime_node_len(st, right.node) { return false }
+    if comptime_node_kind(vm.decl_scope, left.node) != comptime_node_kind(vm.decl_scope, right.node) ||
+        comptime_node_ty(vm.decl_scope, left.node) != comptime_node_ty(vm.decl_scope, right.node) ||
+        comptime_node_tag(vm.decl_scope, left.node) != comptime_node_tag(vm.decl_scope, right.node) { return false }
+    let count: i64 = comptime_node_len(vm.decl_scope, left.node)
+    if count != comptime_node_len(vm.decl_scope, right.node) { return false }
     let mut i: i64 = 0
     while i < count {
-        if !comptime_value_equal(vm, pos, comptime_elem_get(st, left.node, i),
-            comptime_elem_get(st, right.node, i), depth + 1) { return false }
+        if !comptime_value_equal(vm, pos, comptime_elem_get(vm.decl_scope, vm.eval_scope, left.node, i),
+            comptime_elem_get(vm.decl_scope, vm.eval_scope, right.node, i), depth + 1) { return false }
         i += 1
     }
     return true
@@ -659,10 +656,10 @@ fn comptime_value_equal(vm: ComptimeVM, pos: i64, left: ComptimeValue, right: Co
 // the same tag. Preserve the constructor in the otherwise unset payload slot.
 const COMPTIME_UNTYPED_SOME: i64 = -2
 
-fn comptime_is_option(st: CompilerState, value: ComptimeValue) -> bool {
+fn comptime_is_option(decl_scope: DeclScope, value: ComptimeValue) -> bool {
     if value.result == 3 { return true }
     return value.result == 1 && (value.payload == COMPTIME_UNTYPED_SOME ||
-        (value.payload >= 0 && aggregate_kind(st, value.ty) == 4))
+        (value.payload >= 0 && aggregate_kind(decl_scope, value.ty) == 4))
 }
 
 fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {

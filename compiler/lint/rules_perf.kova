@@ -19,26 +19,26 @@ struct LintAllocation {
     small: bool,
 }
 
-fn lint_record_allocation(st: CompilerState, pos: i64, callee: String, small: bool) {
-    if !lint_source_rule(st, pos) || body_frame_of(st).loop_depth == 0 ||
-        region_facts_of(st).ambient_manager_depth != 0 || region_facts_of(st).arena_context != 0 ||
-        region_facts_of(st).island_memory != 0 { return }
-    let id = body_frame_of(st).current_fn_id
+fn lint_record_allocation(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, callee: String, small: bool) {
+    if !lint_source_rule(input_scope, report_scope, pos) || body_frame_of(frame_scope).loop_depth == 0 ||
+        region_facts_of(frame_scope).ambient_manager_depth != 0 || region_facts_of(frame_scope).arena_context != 0 ||
+        region_facts_of(frame_scope).island_memory != 0 { return }
+    let id = body_frame_of(frame_scope).current_fn_id
     if id < 0 { return }
-    st_lint_allocations(st).push(LintAllocation {
-        pos: pos, statement_line: token_line(token_buffer_of(st), form_builder_of(st).kir_stmt_pos),
-        caller: kir_function_name(st, svec_get(decl_table_of(st).fn_names, id)), callee: callee, small: small,
+    st_lint_allocations(report_scope).push(LintAllocation {
+        pos: pos, statement_line: token_line(token_buffer_of(input_scope), form_builder_of(emit_scope).kir_stmt_pos),
+        caller: kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id)), callee: callee, small: small,
     })
 }
 
-fn lint_allocation_call(st: CompilerState, pos: i64, id: i64) {
-    if !lint_source_rule(st, pos) || id < 0 || body_frame_of(st).loop_depth == 0 { return }
-    let declaration = ivec_get(decl_table_of(st).fn_positions, id)
+fn lint_allocation_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64) {
+    if !lint_source_rule(input_scope, report_scope, pos) || id < 0 || body_frame_of(frame_scope).loop_depth == 0 { return }
+    let declaration = ivec_get(decl_table_of(decl_scope).fn_positions, id)
     if declaration < 0 { return }
-    let name = token_text(token_buffer_of(st), declaration)
-    if is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) &&
+    let name = token_text(token_buffer_of(input_scope), declaration)
+    if is_extern_c(ivec_get(decl_table_of(decl_scope).fn_flags, id)) &&
         (name == "malloc" || name == "calloc" || name == "realloc" || name == "keel_mem_alloc") {
-        lint_record_allocation(st, pos, kir_function_name(st, svec_get(decl_table_of(st).fn_names, id)), false)
+        lint_record_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id)), false)
     }
 }
 
@@ -75,8 +75,8 @@ fn lint_pir_scalar_projection(pool: PirReadPools, pod: PirPod, value: u32) -> bo
     return projected
 }
 
-fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pir: PirModule) {
-    if st_lint_allocations(st).is_empty() { return }
+fn pir_lint_allocations(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], pir: PirModule) {
+    if st_lint_allocations(report_scope).is_empty() { return }
     let pool = pir.read_pools()
     let pods = HashMap[String, PirPod].new()
     defer pods.drop()
@@ -86,7 +86,7 @@ fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pi
     }
     let reported = HashSet[i64].create()
     defer reported.drop()
-    for site in st_lint_allocations(st) {
+    for site in st_lint_allocations(report_scope) {
         let Some(pod) = pods.get(site.caller) else { continue }
         let first = builtin.to[i64](pod.insts_start)
         for index in first..(first + builtin.to[i64](pod.insts_len)) {
@@ -102,36 +102,36 @@ fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pi
             if inst.span_id != PIR_NONE {
                 let span = pool.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](inst.span_id))
                 let line = builtin.to[i64](span.line)
-                if line != site.statement_line && line != token_line(token_buffer_of(st), site.pos) { continue }
+                if line != site.statement_line && line != token_line(token_buffer_of(input_scope), site.pos) { continue }
             }
             if site.small && lint_pir_scalar_projection(pool, pod, inst.result_id) { continue }
             if reported.insert(site.pos) {
-                lint_at(st, output, "W1201", LINT_LOOP_ALLOCATION, site.pos)
+                lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1201", LINT_LOOP_ALLOCATION, site.pos)
             }
             break
         }
     }
 }
 
-fn lint_string_update(st: CompilerState, pos: i64, id: i64, ty: i64, op: i64, rhs_pos: i64, rhs: String) {
-    if ty != 1 || id < 0 || !lint_flow_active(st) || !lint_source_rule(st, pos) { return }
-    let graph = move_graph_of(st).move_flow
+fn lint_string_update(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, id: i64, ty: i64, op: i64, rhs_pos: i64, rhs: String) {
+    if ty != 1 || id < 0 || !lint_flow_active(frame_scope, report_scope) || !lint_source_rule(input_scope, report_scope, pos) { return }
+    let graph = move_graph_of(frame_scope).move_flow
     let loop = ivec_get(graph, 4)
-    let binding = ivec_get(local_table_of(st).var_positions, id)
+    let binding = ivec_get(local_table_of(frame_scope).var_positions, id)
     let appended = op == 18 && rhs != "(str \"\")"
-    let root_token = token_text(token_buffer_of(st), rhs_pos)
-    let spelling = token_text(token_buffer_of(st), rhs_pos + 1)
-    let concat = op == 61 && root_token == token_text(token_buffer_of(st), pos) && lookup_var(st, root_token) == id &&
+    let root_token = token_text(token_buffer_of(input_scope), rhs_pos)
+    let spelling = token_text(token_buffer_of(input_scope), rhs_pos + 1)
+    let concat = op == 61 && root_token == token_text(token_buffer_of(input_scope), pos) && lookup_var(decl_scope, frame_scope, root_token) == id &&
         (spelling == "+" || spelling == "++") &&
         (str_starts_with(rhs, "(bin ++ ") || str_starts_with(rhs, "(ifexpr str "))
-    let empty = ivec_get(token_buffer_of(st).tok_kinds, rhs_pos + 2) == 3 && token_text(token_buffer_of(st), rhs_pos + 2) == "" &&
-        cur_pos(st) == rhs_pos + 3
+    let empty = ivec_get(token_buffer_of(input_scope).tok_kinds, rhs_pos + 2) == 3 && token_text(token_buffer_of(input_scope), rhs_pos + 2) == "" &&
+        cur_pos(frame_scope) == rhs_pos + 3
     if loop != 0 && id < ivec_get(loop, 3) && (appended || (concat && !empty)) {
-        let row = lint_flow_event(st, LINT_FLOW_STRING_GROW, binding, pos)
+        let row = lint_flow_event(frame_scope, LINT_FLOW_STRING_GROW, binding, pos)
         let _loop = ivec_push(row, loop)
-    } else if op == 61 && !concat && operand_binding(st, rhs, false) != id &&
-        (loop != 0 || body_frame_of(st).loop_depth > 0) {
-        let _reset = lint_flow_event(st, LINT_FLOW_STRING_RESET, binding, pos)
+    } else if op == 61 && !concat && operand_binding(frame_scope, rhs, false) != id &&
+        (loop != 0 || body_frame_of(frame_scope).loop_depth > 0) {
+        let _reset = lint_flow_event(frame_scope, LINT_FLOW_STRING_RESET, binding, pos)
     }
 }
 
@@ -165,7 +165,7 @@ fn lint_string_path(cfg: HirCfg, binding: i64, start: i64, goal: i64, exit: i64)
     return false
 }
 
-fn lint_check_string_growth(st: CompilerState, output: Vec[DriverToolDiagnostic], graph: i64,
+fn lint_check_string_growth(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], graph: i64,
                             cfg: HirCfg, reachable: HashSet[i64]) {
     let nodes = ivec_get(graph, 0)
     for index in 0..ivec_len(nodes) {
@@ -176,7 +176,7 @@ fn lint_check_string_growth(st: CompilerState, output: Vec[DriverToolDiagnostic]
         let head = ivec_get(loop, 0)
         let exit = ivec_get(loop, 1)
         if lint_string_path(cfg, binding, index, head, exit) && lint_string_path(cfg, binding, head, index, exit) {
-            lint_at(st, output, "W1213", "repeated string concatenation copies the accumulated prefix; append to a Buf instead",
+            lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1213", "repeated string concatenation copies the accumulated prefix; append to a Buf instead",
                 ivec_get(row, 2))
         }
     }

@@ -37,32 +37,32 @@ struct AnalysisIndex {
     effects: HashMap[String, u64],
 }
 
-fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, callee: i64,
+fn record_analysis_site(frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, kind: i64, first: i64, last: i64, callee: i64,
                         call_effects: i64, term: String) {
     // Annotation terms contribute their symbols when serialized by analysis_annotations.
-    if st_contract_declaration_arena(st).is_some() { return }
-    let scope = current_suspend_scope(body_frame_of(st))
+    if st_contract_declaration_arena(eval_scope).is_some() { return }
+    let scope = current_suspend_scope(body_frame_of(frame_scope))
     if scope == -1 || last < first { return }
-    let index = analysis_index_of(st).analysis_site_index
+    let index = analysis_index_of(report_scope).analysis_site_index
     let key = i64_text(scope)
     let mut sites = sym_index_find(index, key)
     if sites < 0 {
         sites = ivec_new()
         sym_index_insert(index, key, sites)
     }
-    let _entry = ivec_push(sites, st_analysis_sites(st).len())
-    st_analysis_sites(st).push(AnalysisSite {
+    let _entry = ivec_push(sites, st_analysis_sites(emit_scope).len())
+    st_analysis_sites(emit_scope).push(AnalysisSite {
         kind: kind, first: first, last: last, callee: callee, call_effects: call_effects, term: term,
     })
 }
 
-fn analysis_sites(st: CompilerState, scope: i64) -> i64 {
+fn analysis_sites(report_scope: ReportScope, scope: i64) -> i64 {
     if scope == -1 { return 0 }
-    let sites = sym_index_find(analysis_index_of(st).analysis_site_index, i64_text(scope))
+    let sites = sym_index_find(analysis_index_of(report_scope).analysis_site_index, i64_text(scope))
     return if sites < 0 { 0 } else { sites }
 }
 
-fn analysis_index(st: CompilerState, kir: Vec[String], effects: HashMap[String, u64]) -> AnalysisIndex {
+fn analysis_index(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, kir: Vec[String], effects: HashMap[String, u64]) -> AnalysisIndex {
     let index = AnalysisIndex {
         files: sym_index_new(), used_files: ivec_new(), used_packages: sym_index_new(),
         types: ivec_new(), type_index: sym_index_new(), nominal_names: sym_index_new(),
@@ -70,32 +70,32 @@ fn analysis_index(st: CompilerState, kir: Vec[String], effects: HashMap[String, 
         symbols: svec_new(), symbol_index: sym_index_new(), effects: effects,
     }
     let mut i = 0
-    while i < svec_len(analysis_index_of(st).snapshot_files) {
-        sym_index_insert(index.files, svec_get(analysis_index_of(st).snapshot_files, i), i)
+    while i < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        sym_index_insert(index.files, svec_get(analysis_index_of(report_scope).snapshot_files, i), i)
         let _file = ivec_push(index.used_files, 0)
         i += 1
     }
     i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let decl = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let decl = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(decl, 0)
-        let name = kir_function_name(st, svec_get(decl_table_of(st).fn_names, id))
+        let name = kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id))
         sym_index_insert(index.declarations, name, decl)
         i += 1
     }
-    for j in 0..ivec_len(analysis_index_of(st).analysis_aspect_inners) {
-        let decl = ivec_get(analysis_index_of(st).analysis_aspect_inners, j)
-        let name = kir_function_name(st, svec_get(decl_table_of(st).fn_names, ivec_get(decl, 0)))
+    for j in 0..ivec_len(analysis_index_of(report_scope).analysis_aspect_inners) {
+        let decl = ivec_get(analysis_index_of(report_scope).analysis_aspect_inners, j)
+        let name = kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, ivec_get(decl, 0)))
         sym_index_insert(index.declarations, name, decl)
     }
     i = first_aggregate_type()
-    while i < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
-        let kind = aggregate_kind(st, i)
+    while i < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope))) {
+        let kind = aggregate_kind(decl_scope, i)
         let mut name = ""
-        if kind >= AGG_STRUCT && kind <= AGG_ENUM { name = aggregate_name(st, i) }
-        if kind == AGG_TUPLE { name = tuple_name(st, i) }
-        if kind == AGG_ARRAY { name = fixed_array_name(st, i) }
-        if kind == AGG_CLOSURE { name = closure_environment_name(type_component(st, i, 1)) }
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM { name = aggregate_name(decl_scope, i) }
+        if kind == AGG_TUPLE { name = tuple_name(decl_scope, i) }
+        if kind == AGG_ARRAY { name = fixed_array_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, i) }
+        if kind == AGG_CLOSURE { name = closure_environment_name(type_component(decl_scope, i, 1)) }
         if !str_eq(name, "") { sym_index_insert(index.nominal_names, name, i) }
         i += 1
     }
@@ -131,17 +131,17 @@ fn analysis_mark_source(domain: FrontendTokenBuffer, index: AnalysisIndex, pos: 
     return file
 }
 
-fn analysis_span(st: CompilerState, index: AnalysisIndex, first: i64, last: i64) -> String {
+fn analysis_span(input_scope: InputScope, report_scope: ReportScope, index: AnalysisIndex, first: i64, last: i64) -> String {
     if first < 0 || last < first { return "null" }
-    let file = analysis_mark_source(token_buffer_of(st), index, first)
-    let width = str_len(token_text(token_buffer_of(st), last))
-    return "{\"file\":" + bmeta_quote(svec_get(token_buffer_of(st).tok_files, first)) +
-        ",\"source_id\":" + i64_text(file) + ",\"line\":" + i64_text(token_line(token_buffer_of(st), first)) +
-        ",\"col\":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, first)) +
-        ",\"end_line\":" + i64_text(token_line(token_buffer_of(st), last)) +
-        ",\"end_col\":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, last) + width) +
-        ",\"offset\":" + i64_text(token_offset(st, first)) +
-        ",\"end_offset\":" + i64_text(token_offset(st, last) + width) + "}"
+    let file = analysis_mark_source(token_buffer_of(input_scope), index, first)
+    let width = str_len(token_text(token_buffer_of(input_scope), last))
+    return "{\"file\":" + bmeta_quote(svec_get(token_buffer_of(input_scope).tok_files, first)) +
+        ",\"source_id\":" + i64_text(file) + ",\"line\":" + i64_text(token_line(token_buffer_of(input_scope), first)) +
+        ",\"col\":" + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, first)) +
+        ",\"end_line\":" + i64_text(token_line(token_buffer_of(input_scope), last)) +
+        ",\"end_col\":" + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, last) + width) +
+        ",\"offset\":" + i64_text(token_offset(input_scope, report_scope, first)) +
+        ",\"end_offset\":" + i64_text(token_offset(input_scope, report_scope, last) + width) + "}"
 }
 
 fn analysis_body_end(domain: FrontendTokenBuffer, first: i64) -> i64 {
@@ -159,28 +159,28 @@ fn analysis_body_end(domain: FrontendTokenBuffer, first: i64) -> i64 {
     return first
 }
 
-fn analysis_unlowered_constructs(st: CompilerState, index: AnalysisIndex, first: i64, end: i64,
+fn analysis_unlowered_constructs(input_scope: InputScope, report_scope: ReportScope, index: AnalysisIndex, first: i64, end: i64,
                                 loops: i64, blocks: i64) {
     // Open templates have source tokens but no specialized body to walk.
     // Bracketed condition operands do not delimit the loop's body.
     let mut i = first + 1
     while i < end {
-        if ivec_get(token_buffer_of(st).tok_kinds, i) == TOK_IDENT && ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT {
-            let word = token_text(token_buffer_of(st), i)
-            if str_eq(word, "unsafe") && ivec_get(token_buffer_of(st).tok_kinds, i + 1) == TOK_LBRACE {
-                let _span = svec_push(blocks, analysis_span(st, index, i, analysis_body_end(token_buffer_of(st), i + 1)))
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, i) == TOK_IDENT && ivec_get(token_buffer_of(input_scope).tok_kinds, i - 1) != TOK_DOT {
+            let word = token_text(token_buffer_of(input_scope), i)
+            if str_eq(word, "unsafe") && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == TOK_LBRACE {
+                let _span = svec_push(blocks, analysis_span(input_scope, report_scope, index, i, analysis_body_end(token_buffer_of(input_scope), i + 1)))
             }
             if str_eq(word, "while") {
-                let prev = ivec_get(token_buffer_of(st).tok_kinds, i - 1)
+                let prev = ivec_get(token_buffer_of(input_scope).tok_kinds, i - 1)
                 if prev == TOK_LBRACE || prev == TOK_RBRACE || prev == TOK_SEMI ||
-                    token_line(token_buffer_of(st), i) > token_line(token_buffer_of(st), i - 1) {
+                    token_line(token_buffer_of(input_scope), i) > token_line(token_buffer_of(input_scope), i - 1) {
                     let mut depth = 0
                     let mut j = i + 1
                     while j < end {
-                        let kind = ivec_get(token_buffer_of(st).tok_kinds, j)
+                        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, j)
                         if kind == TOK_LBRACE && depth == 0 {
-                            let last = analysis_body_end(token_buffer_of(st), j)
-                            let _span = svec_push(loops, analysis_span(st, index, i, last))
+                            let last = analysis_body_end(token_buffer_of(input_scope), j)
+                            let _span = svec_push(loops, analysis_span(input_scope, report_scope, index, i, last))
                             break
                         }
                         if kind == TOK_LPAREN || kind == TOK_LBRACKET { depth += 1 }
@@ -198,19 +198,19 @@ fn analysis_bare(name: String) -> String {
     return str_slice(name, annotation_qualifier_end(name) + 1, str_len(name))
 }
 
-fn analysis_annotation_identity(st: CompilerState, record: i64) -> String {
+fn analysis_annotation_identity(input_scope: InputScope, decl_scope: DeclScope, record: i64) -> String {
     let name = annotation_name(record)
     let position = ivec_get(record, 0)
-    if !str_eq(annotation_targets(name), "") && str_eq(annotation_import_package(st, name, position), "") {
+    if !str_eq(annotation_targets(name), "") && str_eq(annotation_import_package(input_scope, name, position), "") {
         return name
     }
     // Schema validation records the resolved type for each application.
     let mut i = 0
-    while i < ivec_len(annotation_table_of(st).schema_applications) {
-        let application = ivec_get(annotation_table_of(st).schema_applications, i)
+    while i < ivec_len(annotation_table_of(decl_scope).schema_applications) {
+        let application = ivec_get(annotation_table_of(decl_scope).schema_applications, i)
         if ivec_get(ivec_get(application, 0), 0) == position {
-            let declaration = ivec_get(aggregate_entry(st, ivec_get(application, 1)), 0)
-            return qualified_name(package_name(st, declaration), token_text(token_buffer_of(st), declaration))
+            let declaration = ivec_get(aggregate_entry(decl_scope, ivec_get(application, 1)), 0)
+            return qualified_name(package_name(input_scope, declaration), token_text(token_buffer_of(input_scope), declaration))
         }
         i += 1
     }
@@ -233,20 +233,20 @@ fn analysis_filters(filter: String) -> i64 {
     return filters
 }
 
-fn analysis_selected(st: CompilerState, filters: i64, pos: i64, subject: i64) -> bool {
+fn analysis_selected(input_scope: InputScope, decl_scope: DeclScope, filters: i64, pos: i64, subject: i64) -> bool {
     if pos < 0 { return false }
     if svec_len(filters) == 0 { return true }
-    let pkg = package_name(st, pos)
+    let pkg = package_name(input_scope, pos)
     let mut i = 0
     while i < svec_len(filters) {
         let filter = svec_get(filters, i)
         if str_eq(pkg, filter) || str_starts_with(pkg, filter + ".") { return true }
         i += 1
     }
-    let records = annotations_at(annotation_table_of(st), subject)
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     i = 0
     while i < ivec_len(records) {
-        let identity = analysis_annotation_identity(st, ivec_get(records, i))
+        let identity = analysis_annotation_identity(input_scope, decl_scope, ivec_get(records, i))
         let mut j = 0
         while j < svec_len(filters) {
             let filter = svec_get(filters, j)
@@ -258,8 +258,8 @@ fn analysis_selected(st: CompilerState, filters: i64, pos: i64, subject: i64) ->
     return false
 }
 
-fn analysis_annotations(st: CompilerState, index: AnalysisIndex, subject: i64) -> String {
-    let records = annotations_at(annotation_table_of(st), subject)
+fn analysis_annotations(input_scope: InputScope, decl_scope: DeclScope, eval_scope: EvalScope, report_scope: ReportScope, index: AnalysisIndex, subject: i64) -> String {
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     let out = svec_new()
     let mut i = 0
     while i < ivec_len(records) {
@@ -267,32 +267,32 @@ fn analysis_annotations(st: CompilerState, index: AnalysisIndex, subject: i64) -
         let name = annotation_name(entry)
         let pos = ivec_get(entry, 0)
         let end = ivec_get(entry, 2)
-        let args = annotation_arguments(token_buffer_of(st), entry)
+        let args = annotation_arguments(token_buffer_of(input_scope), entry)
         let values = svec_new()
-        let file = sym_index_find(index.files, svec_get(token_buffer_of(st).tok_files, pos))
-        let details = ivec_get(ivec_get(analysis_index_of(st).snapshot_file_records, file), 0)
+        let file = sym_index_find(index.files, svec_get(token_buffer_of(input_scope).tok_files, pos))
+        let details = ivec_get(ivec_get(analysis_index_of(report_scope).snapshot_file_records, file), 0)
         let source = svec_get(details, 0)
         let mut a = 0
         while a < ivec_len(args) {
             let arg = ivec_get(args, a)
             let label = ivec_get(arg, 0)
-            let first = token_offset(st, ivec_get(arg, 1))
-            let last = token_offset(st, ivec_get(arg, 2))
-            let key = if label < 0 { "null" } else { bmeta_quote(token_text(token_buffer_of(st), label)) }
+            let first = token_offset(input_scope, report_scope, ivec_get(arg, 1))
+            let last = token_offset(input_scope, report_scope, ivec_get(arg, 2))
+            let key = if label < 0 { "null" } else { bmeta_quote(token_text(token_buffer_of(input_scope), label)) }
             let _value = svec_push(values, "{\"name\":" + key + ",\"source\":" +
                 bmeta_quote(str_slice(source, first, last)) + "}")
             a += 1
         }
-        let typed = if let Some(value) = st_checked_contracts(st).get(pos) {
+        let typed = if let Some(value) = st_checked_contracts(eval_scope).get(pos) {
             let term = buf_new()
             let form = snapshot_form(value)
-            analysis_term(st, index, term, form, 1, svec_len(form.tokens) - 1)
+            analysis_term(decl_scope, index, term, form, 1, svec_len(form.tokens) - 1)
             ",\"typed_expr\":" + buf_as_str(term)
         } else { "" }
-        let last = if ivec_get(token_buffer_of(st).tok_kinds, end) == TOK_RPAREN { end } else { end - 1 }
+        let last = if ivec_get(token_buffer_of(input_scope).tok_kinds, end) == TOK_RPAREN { end } else { end - 1 }
         let _record = svec_push(out, "{\"name\":" + bmeta_quote(name) +
-            ",\"qualified_name\":" + bmeta_quote(analysis_annotation_identity(st, entry)) +
-            ",\"span\":" + analysis_span(st, index, pos - 1, last) +
+            ",\"qualified_name\":" + bmeta_quote(analysis_annotation_identity(input_scope, decl_scope, entry)) +
+            ",\"span\":" + analysis_span(input_scope, report_scope, index, pos - 1, last) +
             ",\"arguments\":[" + bmeta_join(values, ",") + "]" + typed + "}")
         i += 1
     }
@@ -305,7 +305,7 @@ fn analysis_use_symbol(index: AnalysisIndex, name: String) {
     sym_index_insert(index.symbol_index, name, id)
 }
 
-fn analysis_body_atom(st: CompilerState, index: AnalysisIndex, atom: String) {
+fn analysis_body_atom(decl_scope: DeclScope, index: AnalysisIndex, atom: String) {
     if str_at(atom, 0) == 34 { return }
     // Type operands can include a binding name and several wrapper prefixes.
     let len = str_len(atom)
@@ -318,7 +318,7 @@ fn analysis_body_atom(st: CompilerState, index: AnalysisIndex, atom: String) {
             let part = str_slice(atom, first, i)
             if nominal {
                 let ty = sym_index_find(index.nominal_names, part)
-                collect_layout_types(st, index.type_index, index.types, ty)
+                collect_layout_types(decl_scope, index.type_index, index.types, ty)
             }
             nominal = str_eq(part, "struct") || str_eq(part, "enum")
             first = i + 1
@@ -327,7 +327,7 @@ fn analysis_body_atom(st: CompilerState, index: AnalysisIndex, atom: String) {
     }
 }
 
-fn analysis_term(st: CompilerState, index: AnalysisIndex, out: i64, form: SnapshotForm, first: i64, end: i64) {
+fn analysis_term(decl_scope: DeclScope, index: AnalysisIndex, out: i64, form: SnapshotForm, first: i64, end: i64) {
     let op = body_token(form, first)
     let operand = first + 1
     if str_eq(op, "call") {
@@ -341,7 +341,7 @@ fn analysis_term(st: CompilerState, index: AnalysisIndex, out: i64, form: Snapsh
         }
         if target < end { analysis_use_symbol(index, body_token(form, target)) }
     } else if str_eq(op, "struct") || str_eq(op, "struct_view") || str_eq(op, "struct_spread") || str_eq(op, "enum") {
-        collect_layout_types(st, index.type_index, index.types,
+        collect_layout_types(decl_scope, index.type_index, index.types,
             sym_index_find(index.nominal_names, body_token(form, operand)))
     }
     buf_push_byte(out, 91)
@@ -351,10 +351,10 @@ fn analysis_term(st: CompilerState, index: AnalysisIndex, out: i64, form: Snapsh
         let atom = body_token(form, i)
         if str_eq(atom, "(") {
             let next = body_next(form, i)
-            analysis_term(st, index, out, form, i + 1, next - 1)
+            analysis_term(decl_scope, index, out, form, i + 1, next - 1)
             i = next
         } else {
-            analysis_body_atom(st, index, atom)
+            analysis_body_atom(decl_scope, index, atom)
             buf_push_str(out, bmeta_quote(atom))
             i += 1
         }
@@ -362,7 +362,7 @@ fn analysis_term(st: CompilerState, index: AnalysisIndex, out: i64, form: Snapsh
     buf_push_byte(out, 93)
 }
 
-fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link: String) -> String {
+fn analysis_body(input_scope: InputScope, decl_scope: DeclScope, eval_scope: EvalScope, report_scope: ReportScope, index: AnalysisIndex, kir: Vec[String], link: String) -> String {
     let range = sym_index_find(index.bodies, link)
     if range < 0 { return "null" }
     let out = buf_new()
@@ -382,13 +382,13 @@ fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link
             let opcode = body_token(form, 0)
             if loop_subject >= 0 && (opcode == "WHILE" || opcode == "FOR") {
                 let stmt = buf_new()
-                analysis_term(st, index, stmt, form, 0, svec_len(form.tokens))
+                analysis_term(decl_scope, index, stmt, form, 0, svec_len(form.tokens))
                 let typed = buf_as_str(stmt)
                 buf_push_str(out, str_slice(typed, 0, str_len(typed) - 1) + "," +
-                    analysis_annotations(st, index, loop_subject) + "]")
+                    analysis_annotations(input_scope, decl_scope, eval_scope, report_scope, index, loop_subject) + "]")
                 loop_subject = -1
             } else {
-                analysis_term(st, index, out, form, 0, svec_len(form.tokens))
+                analysis_term(decl_scope, index, out, form, 0, svec_len(form.tokens))
             }
         }
     }
@@ -396,27 +396,27 @@ fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link
     return buf_as_str(out)
 }
 
-fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> String {
-    let pos = ivec_get(decl_table_of(st).fn_positions, id)
+fn analysis_fn_identity(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, id: i64, sig: i64, args: i64) -> String {
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
     let owner = ivec_get(sig, 10)
-    let source_name = token_text(token_buffer_of(st), pos)
-    let mut name = if source_has_extension(svec_get(decl_table_of(st).fn_names, id), "$inner") { source_name + "$inner" } else { source_name }
+    let source_name = token_text(token_buffer_of(input_scope), pos)
+    let mut name = if source_has_extension(svec_get(decl_table_of(decl_scope).fn_names, id), "$inner") { source_name + "$inner" } else { source_name }
     if ivec_len(args) > 0 {
         let types = svec_new()
         let mut i = 0
         while i < ivec_len(args) {
-            let _type = svec_push(types, bmeta_qualified_type(st, ivec_get(args, i)))
+            let _type = svec_push(types, bmeta_qualified_type(input_scope, decl_scope, emit_scope, ivec_get(args, i)))
             i += 1
         }
         name = name + "[" + bmeta_join(types, ",") + "]"
     }
-    let scope = if owner > 0 { qualified_name(bmeta_type(st, owner), name) } else { name }
-    return qualified_name(package_name(st, pos), scope)
+    let scope = if owner > 0 { qualified_name(bmeta_type(input_scope, decl_scope, emit_scope, owner), name) } else { name }
+    return qualified_name(package_name(input_scope, pos), scope)
 }
 
-fn analysis_effect_mask(st: CompilerState, index: AnalysisIndex, id: i64, symbol: String) -> u64 {
+fn analysis_effect_mask(decl_scope: DeclScope, frame_scope: FrameScope, index: AnalysisIndex, id: i64, symbol: String) -> u64 {
     if let Some(mask) = index.effects.get(symbol) { return mask }
-    if contains_number(effect_graph_of(st).suspend_roots, id) || (id >= 0 && is_suspend_primitive(svec_get(decl_table_of(st).fn_names, id))) {
+    if contains_number(effect_graph_of(frame_scope).suspend_roots, id) || (id >= 0 && is_suspend_primitive(svec_get(decl_table_of(decl_scope).fn_names, id))) {
         return PIR_EFFECT_SUSPEND
     }
     return 0
@@ -444,35 +444,35 @@ struct AnalysisCallTarget {
     external: bool,
 }
 
-fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisSite, form: SnapshotForm) -> AnalysisCallTarget {
+fn analysis_call_target(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, request_scope: RequestScope, index: AnalysisIndex, site: AnalysisSite, form: SnapshotForm) -> AnalysisCallTarget {
     let id = site.callee
     if site.kind == ANALYSIS_CALL {
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        let source_link = kir_function_name(st, svec_get(decl_table_of(st).fn_names, id))
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        let source_link = kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id))
         let decl = sym_index_find(index.declarations, source_link)
-        let identity = if pos < 0 { source_link } else { analysis_fn_identity(st, id, ivec_get(decl, 1), ivec_get(decl, 3)) }
+        let identity = if pos < 0 { source_link } else { analysis_fn_identity(input_scope, decl_scope, emit_scope, id, ivec_get(decl, 1), ivec_get(decl, 3)) }
         let link = if form.valid { body_token(form, 2) } else { source_link }
         analysis_use_symbol(index, source_link)
         return AnalysisCallTarget {
-            identity: identity, link: link, resolved_pkg: if pos < 0 { "" } else { package_name(st, pos) },
-            suspends: (analysis_effect_mask(st, index, id, link) & PIR_EFFECT_SUSPEND) != 0, external: is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)),
+            identity: identity, link: link, resolved_pkg: if pos < 0 { "" } else { package_name(input_scope, pos) },
+            suspends: (analysis_effect_mask(decl_scope, frame_scope, index, id, link) & PIR_EFFECT_SUSPEND) != 0, external: is_extern_c(ivec_get(decl_table_of(decl_scope).fn_flags, id)),
         }
     }
     let suspends = !has_decl_flag(site.call_effects, 1)
     if site.kind == ANALYSIS_DYN {
-        let trait_ty = type_component(st, id, 0)
-        let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
+        let trait_ty = type_component(decl_scope, id, 0)
+        let pos = ivec_get(aggregate_entry(decl_scope, trait_ty), 0)
         return AnalysisCallTarget {
-            identity: qualified_name(bmeta_qualified_type(st, trait_ty), token_text(token_buffer_of(st), site.first)),
+            identity: qualified_name(bmeta_qualified_type(input_scope, decl_scope, emit_scope, trait_ty), token_text(token_buffer_of(input_scope), site.first)),
             link: "dyn " + body_token(form, 2) + "#" + body_token(form, 3),
-            resolved_pkg: package_name(st, pos), suspends: suspends, external: false,
+            resolved_pkg: package_name(input_scope, pos), suspends: suspends, external: false,
         }
     }
     if site.kind == ANALYSIS_CLOSURE {
         let link = closure_function_name(id)
         analysis_use_symbol(index, link)
         return AnalysisCallTarget {
-            identity: link, link: link, resolved_pkg: package_name(st, site.first),
+            identity: link, link: link, resolved_pkg: package_name(input_scope, site.first),
             suspends: suspends, external: false,
         }
     }
@@ -481,23 +481,23 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
     }
 }
 
-fn analysis_calls(st: CompilerState, index: AnalysisIndex, scope: i64, loops: i64, blocks: i64, ffi: i64) -> String {
+fn analysis_calls(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, scope: i64, loops: i64, blocks: i64, ffi: i64) -> String {
     let calls = svec_new()
-    let sites = analysis_sites(st, scope)
+    let sites = analysis_sites(report_scope, scope)
     let mut i = 0
     while i < ivec_len(sites) {
-        let site = st_analysis_sites(st).index_get(ivec_get(sites, i))
-        let span = analysis_span(st, index, site.first, site.last)
+        let site = st_analysis_sites(emit_scope).index_get(ivec_get(sites, i))
+        let span = analysis_span(input_scope, report_scope, index, site.first, site.last)
         if site.kind == ANALYSIS_WHILE {
             let _span = svec_push(loops, span)
         } else if site.kind == ANALYSIS_UNSAFE {
             let _span = svec_push(blocks, span)
         } else {
             let form = snapshot_form(site.term)
-            let target = analysis_call_target(st, index, site, form)
+            let target = analysis_call_target(input_scope, decl_scope, frame_scope, emit_scope, request_scope, index, site, form)
             if target.external { let _span = svec_push(ffi, span) }
             let term = buf_new()
-            if form.valid { analysis_term(st, index, term, form, 1, svec_len(form.tokens) - 1) }
+            if form.valid { analysis_term(decl_scope, index, term, form, 1, svec_len(form.tokens) - 1) }
             else { buf_push_str(term, "null") }
             let dispatch = if site.kind == ANALYSIS_INDIRECT { "indirect" } else if site.kind == ANALYSIS_DYN { "dynamic" } else { "direct" }
             let callee = if str_eq(target.identity, "") { "null" } else { bmeta_quote(target.identity) }
@@ -512,58 +512,58 @@ fn analysis_calls(st: CompilerState, index: AnalysisIndex, scope: i64, loops: i6
     return "[" + bmeta_join(calls, ",") + "]"
 }
 
-fn analysis_params(st: CompilerState, index: AnalysisIndex, sig: i64) -> String {
+fn analysis_params(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, sig: i64) -> String {
     let types = ivec_get(sig, 0)
     let positions = ivec_get(sig, 1)
     let params = svec_new()
     let mut i = 0
     while i < ivec_len(positions) {
         let ty = ivec_get(types, i)
-        collect_layout_types(st, index.type_index, index.types, ty)
-        let name = token_text(token_buffer_of(st), ivec_get(positions, i))
-        let display = snapshot_type(st, ty, ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
+        collect_layout_types(decl_scope, index.type_index, index.types, ty)
+        let name = token_text(token_buffer_of(input_scope), ivec_get(positions, i))
+        let display = snapshot_type(input_scope, decl_scope, emit_scope, ty, ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
         let _param = svec_push(params, "{\"name\":" + bmeta_quote(name) + ",\"type\":" + bmeta_quote(display) +
-            ",\"type_ref\":" + analysis_type_ref(st, ty) + "}")
+            ",\"type_ref\":" + analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + "}")
         i += 1
     }
     return "[" + bmeta_join(params, ",") + "]"
 }
 
-fn analysis_type_ref(st: CompilerState, ty: i64) -> String {
-    return if ty < 0 { "null" } else { bmeta_quote(ty_to_kir(st, ty)) }
+fn analysis_type_ref(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> String {
+    return if ty < 0 { "null" } else { bmeta_quote(ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) }
 }
 
-fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], id: i64, sig: i64,
+fn analysis_function(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, kir: Vec[String], id: i64, sig: i64,
                      name: String, pos: i64, flags: i64, body: bool, synthetic: bool) -> String {
-    let subject = function_subject(st, pos)
+    let subject = function_subject(input_scope, pos)
     let start = ivec_get(sig, 7)
-    let end = if start < 0 { ivec_get(sig, 9) - 1 } else { analysis_body_end(token_buffer_of(st), start) }
-    let span = analysis_span(st, index, subject, end)
-    let pkg = package_name(st, pos)
-    sym_index_insert(index.used_packages, pkg, token_package(source_snapshot_of(st), pos))
+    let end = if start < 0 { ivec_get(sig, 9) - 1 } else { analysis_body_end(token_buffer_of(input_scope), start) }
+    let span = analysis_span(input_scope, report_scope, index, subject, end)
+    let pkg = package_name(input_scope, pos)
+    sym_index_insert(index.used_packages, pkg, token_package(source_snapshot_of(input_scope), pos))
     let decl = sym_index_find(index.declarations, name)
-    let identity = if id >= 0 { analysis_fn_identity(st, id, sig, ivec_get(decl, 3)) }
-        else { qualified_name(pkg, token_text(token_buffer_of(st), pos)) }
+    let identity = if id >= 0 { analysis_fn_identity(input_scope, decl_scope, emit_scope, id, sig, ivec_get(decl, 3)) }
+        else { qualified_name(pkg, token_text(token_buffer_of(input_scope), pos)) }
     let loops = svec_new()
     let blocks = svec_new()
     let ffi = svec_new()
     if is_extern_c(flags) { let _span = svec_push(ffi, span) }
-    let calls = if body { analysis_calls(st, index, id, loops, blocks, ffi) } else { "[]" }
-    if id < 0 && start >= 0 { analysis_unlowered_constructs(st, index, start, end, loops, blocks) }
+    let calls = if body { analysis_calls(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, index, id, loops, blocks, ffi) } else { "[]" }
+    if id < 0 && start >= 0 { analysis_unlowered_constructs(input_scope, report_scope, index, start, end, loops, blocks) }
     let ret = ivec_get(sig, 6)
-    collect_layout_types(st, index.type_index, index.types, ret)
-    let display_name = token_text(token_buffer_of(st), pos) + (if synthetic { "$inner" } else { "" })
+    collect_layout_types(decl_scope, index.type_index, index.types, ret)
+    let display_name = token_text(token_buffer_of(input_scope), pos) + (if synthetic { "$inner" } else { "" })
     return "{\"qualified_name\":" + bmeta_quote(identity) + ",\"package\":" + bmeta_quote(pkg) +
         ",\"name\":" + bmeta_quote(display_name) + ",\"link_name\":" + bmeta_quote(name) +
-        ",\"file\":" + bmeta_quote(svec_get(token_buffer_of(st).tok_files, pos)) + ",\"span\":" + span +
-        ",\"annotations\":" + (if synthetic { "[]" } else { analysis_annotations(st, index, subject) }) +
+        ",\"file\":" + bmeta_quote(svec_get(token_buffer_of(input_scope).tok_files, pos)) + ",\"span\":" + span +
+        ",\"annotations\":" + (if synthetic { "[]" } else { analysis_annotations(input_scope, decl_scope, eval_scope, report_scope, index, subject) }) +
         (if synthetic { ",\"synthetic\":true" } else { "" }) +
         ",\"pub\":" + bmeta_bool(has_decl_flag(flags, 16)) + ",\"is_generic\":" + bmeta_bool(id < 0) +
-        ",\"effects\":" + analysis_effects(flags, analysis_effect_mask(st, index, id, name), loops, blocks, ffi) +
-        ",\"params\":" + analysis_params(st, index, sig) +
-        ",\"return_type\":" + bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) +
-        ",\"return_type_ref\":" + analysis_type_ref(st, ret) + ",\"calls\":" + calls +
-        ",\"kir_body\":" + (if body { analysis_body(st, index, kir, name) } else { "null" }) + "}"
+        ",\"effects\":" + analysis_effects(flags, analysis_effect_mask(decl_scope, frame_scope, index, id, name), loops, blocks, ffi) +
+        ",\"params\":" + analysis_params(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, index, sig) +
+        ",\"return_type\":" + bmeta_quote(snapshot_type(input_scope, decl_scope, emit_scope, ret, ivec_get(sig, 5), ivec_get(sig, 9))) +
+        ",\"return_type_ref\":" + analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret) + ",\"calls\":" + calls +
+        ",\"kir_body\":" + (if body { analysis_body(input_scope, decl_scope, eval_scope, report_scope, index, kir, name) } else { "null" }) + "}"
 }
 
 struct AnalysisLayouts {
@@ -574,12 +574,12 @@ struct AnalysisLayouts {
     little_endian: bool,
 }
 
-fn analysis_layout(st: CompilerState, layouts: AnalysisLayouts, ty: i64) -> i64 {
+fn analysis_layout(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, layouts: AnalysisLayouts, ty: i64) -> i64 {
     if ty < 0 { return 0 }
     let key = i64_text(ty)
     let known = sym_index_find(layouts.metrics, key)
     if known >= 0 { return known }
-    let metrics = target_layout_get(st, layouts.handle, ty)
+    let metrics = target_layout_get(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts.handle, ty)
     sym_index_insert(layouts.metrics, key, metrics)
     return metrics
 }
@@ -625,10 +625,10 @@ fn analysis_text_bytes(text: String) -> String {
 
 // A successful native image uses the target byte order and zero padding.
 // Text and other values carrying storage identity have a portable term instead.
-fn analysis_native_default(st: CompilerState, layouts: AnalysisLayouts, ty: i64,
+fn analysis_native_default(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, layouts: AnalysisLayouts, ty: i64,
                            value: ComptimeValue, depth: i64) -> Option[String] {
     if depth >= 64 || ty < 0 { return None }
-    let metrics = analysis_layout(st, layouts, ty)
+    let metrics = analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty)
     if ivec_len(metrics) < 2 { return None }
     let size = ivec_get(metrics, 0)
     // Large constants stay in the typed value form.
@@ -642,14 +642,14 @@ fn analysis_native_default(st: CompilerState, layouts: AnalysisLayouts, ty: i64,
         let bits = unsafe { host_float_bits(comptime_float_operand(value), size) }
         return Some(analysis_scalar_bytes(bits, size, 0, layouts.little_endian))
     }
-    let kind = aggregate_kind(st, ty)
+    let kind = aggregate_kind(decl_scope, ty)
     let out = buf_new()
     let mut offset = 0
     if kind == AGG_ENUM {
         let tag = ivec_get(metrics, 3)
         buf_push_str(out, analysis_scalar_bytes(builtin.bitcast[u64](value.bits), tag, 0, layouts.little_endian))
         offset = tag
-        let payload = ivec_get(member_types(st, ty), value.bits)
+        let payload = ivec_get(member_types(decl_scope, ty), value.bits)
         if ivec_len(payload) > 0 {
             let start = ivec_get(metrics, 5)
             analysis_zero_bytes(out, start - offset)
@@ -657,8 +657,8 @@ fn analysis_native_default(st: CompilerState, layouts: AnalysisLayouts, ty: i64,
             let mut i = 0
             while i < ivec_len(payload) {
                 let member = ivec_get(payload, i)
-                let width = ivec_get(analysis_layout(st, layouts, member), 0)
-                let bytes = analysis_native_default(st, layouts, member, comptime_elem_get(st, value.node, i), depth + 1)
+                let width = ivec_get(analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, member), 0)
+                let bytes = analysis_native_default(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, layouts, member, comptime_elem_get(decl_scope, eval_scope, value.node, i), depth + 1)
                 if let Some(hex) = bytes { buf_push_str(out, hex) } else { return None }
                 let slot = if width < 8 { 8 } else { (width + 7) / 8 * 8 }
                 analysis_zero_bytes(out, slot - width)
@@ -666,18 +666,18 @@ fn analysis_native_default(st: CompilerState, layouts: AnalysisLayouts, ty: i64,
                 i += 1
             }
         }
-    } else if is_struct_type(st, ty) || kind == AGG_ARRAY {
-        let members = member_types(st, ty)
-        let count = if kind == AGG_ARRAY { type_component(st, ty, 1) } else { ivec_len(members) }
+    } else if is_struct_type(decl_scope, ty) || kind == AGG_ARRAY {
+        let members = member_types(decl_scope, ty)
+        let count = if kind == AGG_ARRAY { type_component(decl_scope, ty, 1) } else { ivec_len(members) }
         if count > 1048576 || (count != 0 && value.node < 0) { return None }
         let mut i = 0
         while i < count {
-            let member = if kind == AGG_ARRAY { type_component(st, ty, 0) } else { ivec_get(members, i) }
-            let width = if kind == AGG_ARRAY { ivec_get(analysis_layout(st, layouts, member), 0) }
+            let member = if kind == AGG_ARRAY { type_component(decl_scope, ty, 0) } else { ivec_get(members, i) }
+            let width = if kind == AGG_ARRAY { ivec_get(analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, member), 0) }
                 else { ivec_get(metrics, 3 + i * 3) }
             let start = if kind == AGG_ARRAY { i * width } else { ivec_get(metrics, 2 + i * 3) }
             analysis_zero_bytes(out, start - offset)
-            let bytes = analysis_native_default(st, layouts, member, comptime_elem_get(st, value.node, i), depth + 1)
+            let bytes = analysis_native_default(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, layouts, member, comptime_elem_get(decl_scope, eval_scope, value.node, i), depth + 1)
             if let Some(hex) = bytes { buf_push_str(out, hex) } else { return None }
             offset = start + width
             i += 1
@@ -689,11 +689,11 @@ fn analysis_native_default(st: CompilerState, layouts: AnalysisLayouts, ty: i64,
         offset = 1
         if value.result != 3 {
             let slot = if first { 5 } else { 8 }
-            let payload_ty = type_component(st, ty, if first { 0 } else { 1 })
+            let payload_ty = type_component(decl_scope, ty, if first { 0 } else { 1 })
             let start = ivec_get(metrics, slot)
             analysis_zero_bytes(out, start - offset)
-            let inner = comptime_node_value(st, value)
-            let bytes = analysis_native_default(st, layouts, payload_ty, inner, depth + 1)
+            let inner = comptime_node_value(decl_scope, value)
+            let bytes = analysis_native_default(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, layouts, payload_ty, inner, depth + 1)
             if let Some(hex) = bytes { buf_push_str(out, hex) } else { return None }
             offset = start + ivec_get(metrics, slot + 1)
         }
@@ -704,23 +704,23 @@ fn analysis_native_default(st: CompilerState, layouts: AnalysisLayouts, ty: i64,
     return Some(buf_as_str(out))
 }
 
-fn analysis_field_default(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayouts, ty: i64,
+fn analysis_field_default(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, layouts: AnalysisLayouts, ty: i64,
                           field: i64, info: i64) -> String {
     let empty = ",\"default_bytes_hex\":null,\"default_encoding\":null,\"default_value\":null,\"default_eval_error\":"
     if ivec_get(info, 1) < 0 { return ",\"has_default\":false" + empty + "null" }
     if ty < 0 { return ",\"has_default\":true" + empty + "\"open generic type\"" }
-    let vm = comptime_vm(st)
-    let diagnostics = diagnostic_scope_of(st).suppress_diagnostics
-    state_set_suppress_diagnostics(st, 1)
+    let vm = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    let diagnostics = diagnostic_scope_of(report_scope).suppress_diagnostics
+    state_set_suppress_diagnostics(report_scope, 1)
     let value = comptime_field_default(vm, ty, field, 0)
-    state_set_suppress_diagnostics(st, diagnostics)
+    state_set_suppress_diagnostics(report_scope, diagnostics)
     if read_state_cell(vm.failed) != 0 {
         return ",\"has_default\":true" + empty + "\"field default could not be evaluated\""
     }
-    let field_ty = meta_field_type(st, ty, field)
-    let term = snapshot_form(comptime_kir_value(st, ivec_get(info, 0), field_ty, value, 0))
+    let field_ty = meta_field_type(decl_scope, ty, field)
+    let term = snapshot_form(comptime_kir_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(info, 0), field_ty, value, 0))
     let portable = buf_new()
-    if term.valid { analysis_term(st, index, portable, term, 1, svec_len(term.tokens) - 1) }
+    if term.valid { analysis_term(decl_scope, index, portable, term, 1, svec_len(term.tokens) - 1) }
     else { buf_push_str(portable, "null") }
     let mut encoding = "null"
     let mut hex = "null"
@@ -728,7 +728,7 @@ fn analysis_field_default(st: CompilerState, index: AnalysisIndex, layouts: Anal
         encoding = "\"utf8\""
         hex = bmeta_quote(analysis_text_bytes(value.text))
     } else {
-        let bytes = analysis_native_default(st, layouts, field_ty, value, 0)
+        let bytes = analysis_native_default(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, layouts, field_ty, value, 0)
         if let Some(native) = bytes {
             encoding = "\"target\""
             hex = bmeta_quote(native)
@@ -738,54 +738,54 @@ fn analysis_field_default(st: CompilerState, index: AnalysisIndex, layouts: Anal
         ",\"default_value\":" + buf_as_str(portable) + ",\"default_eval_error\":null"
 }
 
-fn analysis_repr(st: CompilerState, subject: i64, kind: i64) -> String {
-    let repr = annotation_named(st, subject, "repr")
-    if repr != 0 { return annotation_mode(st, repr) }
+fn analysis_repr(input_scope: InputScope, decl_scope: DeclScope, subject: i64, kind: i64) -> String {
+    let repr = annotation_named(decl_scope, subject, "repr")
+    if repr != 0 { return annotation_mode(input_scope, repr) }
     return if kind == AGG_C_STRUCT { "c" } else { "native" }
 }
 
-fn analysis_alignment(st: CompilerState, subject: i64) -> String {
-    let align = annotation_named(st, subject, "align")
-    return if align == 0 { "null" } else { i64_text(annotation_small_integer(st, ivec_get(align, 1))) }
+fn analysis_alignment(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> String {
+    let align = annotation_named(decl_scope, subject, "align")
+    return if align == 0 { "null" } else { i64_text(annotation_small_integer(input_scope, ivec_get(align, 1))) }
 }
 
 // Follow by-value layout dependencies. Pointers have their own type and
 // target metrics, so a reference back to this record cannot create a cycle.
-fn analysis_layout_fingerprint(st: CompilerState, layouts: AnalysisLayouts, ty: i64) -> String {
+fn analysis_layout_fingerprint(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, layouts: AnalysisLayouts, ty: i64) -> String {
     if ty < 0 { return "" }
     let key = i64_text(ty)
     let known = sym_index_find(layouts.fingerprints, key)
     if known >= 0 { return svec_get(layouts.hashes, known) }
-    let metrics = analysis_layout(st, layouts, ty)
+    let metrics = analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty)
     if ivec_len(metrics) == 0 { return "" }
     let shape = buf_new()
-    buf_push_str(shape, bmeta_quote(bmeta_qualified_type(st, ty)))
+    buf_push_str(shape, bmeta_quote(bmeta_qualified_type(input_scope, decl_scope, emit_scope, ty)))
     let mut i = 0
     while i < ivec_len(metrics) {
         buf_push_str(shape, ":" + i64_text(ivec_get(metrics, i)))
         i += 1
     }
-    let kind = aggregate_kind(st, ty)
-    let members = member_types(st, ty)
+    let kind = aggregate_kind(decl_scope, ty)
+    let members = member_types(decl_scope, ty)
     if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-        let subject = ivec_get(aggregate_entry(st, ty), 0) - 1
-        buf_push_str(shape, ":" + analysis_repr(st, subject, kind))
+        let subject = ivec_get(aggregate_entry(decl_scope, ty), 0) - 1
+        buf_push_str(shape, ":" + analysis_repr(input_scope, decl_scope, subject, kind))
         i = 0
         while i < ivec_len(members) {
-            buf_push_str(shape, ":" + bmeta_quote(svec_get(member_names(st, ty), i)))
+            buf_push_str(shape, ":" + bmeta_quote(svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), i)))
             if kind == AGG_ENUM {
-                analysis_fingerprint_members(st, layouts, shape, ivec_get(members, i), 0)
+                analysis_fingerprint_members(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, shape, ivec_get(members, i), 0)
             } else {
-                buf_push_str(shape, ":" + analysis_layout_fingerprint(st, layouts, ivec_get(members, i)))
+                buf_push_str(shape, ":" + analysis_layout_fingerprint(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ivec_get(members, i)))
             }
             i += 1
         }
     } else if kind == AGG_ARRAY || kind == AGG_OPTION {
-        buf_push_str(shape, ":" + analysis_layout_fingerprint(st, layouts, type_component(st, ty, 0)))
+        buf_push_str(shape, ":" + analysis_layout_fingerprint(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, type_component(decl_scope, ty, 0)))
     } else if kind == AGG_RESULT || kind == AGG_ERROR_UNION || kind == AGG_TUPLE {
-        analysis_fingerprint_members(st, layouts, shape, members, 0)
+        analysis_fingerprint_members(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, shape, members, 0)
     } else if kind == AGG_CLOSURE {
-        analysis_fingerprint_members(st, layouts, shape, members, 2)
+        analysis_fingerprint_members(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, shape, members, 2)
     }
     let digest = unsafe { host_content_sha256(buf_as_str(shape)) }
     let slot = svec_push(layouts.hashes, digest)
@@ -793,33 +793,33 @@ fn analysis_layout_fingerprint(st: CompilerState, layouts: AnalysisLayouts, ty: 
     return svec_get(layouts.hashes, slot)
 }
 
-fn analysis_fingerprint_members(st: CompilerState, layouts: AnalysisLayouts, shape: i64, members: i64, start: i64) {
+fn analysis_fingerprint_members(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, layouts: AnalysisLayouts, shape: i64, members: i64, start: i64) {
     let mut i = start
     while i < ivec_len(members) {
-        buf_push_str(shape, ":" + analysis_layout_fingerprint(st, layouts, ivec_get(members, i)))
+        buf_push_str(shape, ":" + analysis_layout_fingerprint(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ivec_get(members, i)))
         i += 1
     }
 }
 
-fn analysis_aggregate_header(st: CompilerState, index: AnalysisIndex, ty: i64, entry: i64) -> String {
+fn analysis_aggregate_header(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, ty: i64, entry: i64) -> String {
     let pos = ivec_get(entry, 0)
-    let _file = analysis_mark_source(token_buffer_of(st), index, pos)
-    let pkg = package_name(st, pos)
-    sym_index_insert(index.used_packages, pkg, token_package(source_snapshot_of(st), pos))
-    let name = if ty < 0 { qualified_name(pkg, token_text(token_buffer_of(st), pos)) } else { bmeta_qualified_type(st, ty) }
+    let _file = analysis_mark_source(token_buffer_of(input_scope), index, pos)
+    let pkg = package_name(input_scope, pos)
+    sym_index_insert(index.used_packages, pkg, token_package(source_snapshot_of(input_scope), pos))
+    let name = if ty < 0 { qualified_name(pkg, token_text(token_buffer_of(input_scope), pos)) } else { bmeta_qualified_type(input_scope, decl_scope, emit_scope, ty) }
     let kind = ivec_get(entry, 1)
     return "{\"qualified_name\":" + bmeta_quote(name) + ",\"package\":" + bmeta_quote(pkg) +
         ",\"link_name\":" + bmeta_quote(svec_get(ivec_get(entry, 4), 0)) +
-        ",\"type_ref\":" + analysis_type_ref(st, ty) + ",\"is_generic\":" + bmeta_bool(ty < 0) +
+        ",\"type_ref\":" + analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + ",\"is_generic\":" + bmeta_bool(ty < 0) +
         ",\"pub\":" + bmeta_bool(has_decl_flag(ivec_get(entry, 7), 16)) +
-        ",\"file\":" + bmeta_quote(svec_get(token_buffer_of(st).tok_files, pos)) +
-        ",\"annotations\":" + analysis_annotations(st, index, pos - 1) +
-        ",\"repr\":" + bmeta_quote(analysis_repr(st, pos - 1, kind)) +
-        ",\"align\":" + analysis_alignment(st, pos - 1)
+        ",\"file\":" + bmeta_quote(svec_get(token_buffer_of(input_scope).tok_files, pos)) +
+        ",\"annotations\":" + analysis_annotations(input_scope, decl_scope, eval_scope, report_scope, index, pos - 1) +
+        ",\"repr\":" + bmeta_quote(analysis_repr(input_scope, decl_scope, pos - 1, kind)) +
+        ",\"align\":" + analysis_alignment(input_scope, decl_scope, pos - 1)
 }
 
-fn analysis_struct(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayouts, ty: i64, entry: i64) -> String {
-    let metrics = analysis_layout(st, layouts, ty)
+fn analysis_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, layouts: AnalysisLayouts, ty: i64, entry: i64) -> String {
+    let metrics = analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty)
     let fields = svec_new()
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
@@ -828,26 +828,26 @@ fn analysis_struct(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLay
     while i < svec_len(names) {
         let info = ivec_get(ivec_get(entry, 12), i)
         let member = ivec_get(types, i)
-        let field_type = snapshot_type(st, member, ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        let field_type = snapshot_type(input_scope, decl_scope, emit_scope, member, ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
         let first = 2 + i * 3
         let layout = ",\"offset_bytes\":" + analysis_metric(metrics, first) +
             ",\"size_bytes\":" + analysis_metric(metrics, first + 1) +
             ",\"align_bytes\":" + analysis_metric(metrics, first + 2)
         let identity = "{\"name\":" + bmeta_quote(svec_get(names, i)) + ",\"type\":" + bmeta_quote(field_type)
-        let _field = svec_push(fields, identity + ",\"type_ref\":" + analysis_type_ref(st, member) +
+        let _field = svec_push(fields, identity + ",\"type_ref\":" + analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member) +
             ",\"pub\":" + bmeta_bool(has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16)) + layout +
-            ",\"annotations\":" + analysis_annotations(st, index, ivec_get(info, 0)) +
-            analysis_field_default(st, index, layouts, ty, i, info) + "}")
+            ",\"annotations\":" + analysis_annotations(input_scope, decl_scope, eval_scope, report_scope, index, ivec_get(info, 0)) +
+            analysis_field_default(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, layouts, ty, i, info) + "}")
         i += 1
     }
     let size = ",\"size_bytes\":" + analysis_metric(metrics, 0) + ",\"align_bytes\":" + analysis_metric(metrics, 1)
-    let fingerprint = if ivec_len(metrics) == 0 { "null" } else { bmeta_quote(analysis_layout_fingerprint(st, layouts, ty)) }
-    return analysis_aggregate_header(st, index, ty, entry) + size +
+    let fingerprint = if ivec_len(metrics) == 0 { "null" } else { bmeta_quote(analysis_layout_fingerprint(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty)) }
+    return analysis_aggregate_header(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, ty, entry) + size +
         ",\"layout_fingerprint\":" + fingerprint + ",\"fields\":[" + bmeta_join(fields, ",") + "]}"
 }
 
-fn analysis_enum(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayouts, ty: i64, entry: i64) -> String {
-    let metrics = analysis_layout(st, layouts, ty)
+fn analysis_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, layouts: AnalysisLayouts, ty: i64, entry: i64) -> String {
+    let metrics = analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty)
     let variants = svec_new()
     let names = ivec_get(entry, 2)
     let mut i = 0
@@ -859,8 +859,8 @@ fn analysis_enum(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayou
         let mut j = 0
         while j < ivec_len(payload) {
             let member = ivec_get(payload, j)
-            let _ty = svec_push(types, bmeta_quote(snapshot_type(st, member, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))))
-            let _ref = svec_push(refs, analysis_type_ref(st, member))
+            let _ty = svec_push(types, bmeta_quote(snapshot_type(input_scope, decl_scope, emit_scope, member, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))))
+            let _ref = svec_push(refs, analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member))
             j += 1
         }
         let _variant = svec_push(variants, "{\"name\":" + bmeta_quote(svec_get(names, i)) +
@@ -868,25 +868,25 @@ fn analysis_enum(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayou
             "],\"payload_type_refs\":[" + bmeta_join(refs, ",") + "]}")
         i += 1
     }
-    return analysis_aggregate_header(st, index, ty, entry) +
+    return analysis_aggregate_header(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, ty, entry) +
         ",\"size_bytes\":" + analysis_metric(metrics, 0) + ",\"align_bytes\":" + analysis_metric(metrics, 1) +
         ",\"tag_bytes\":" + analysis_metric(metrics, 3) + ",\"variants\":[" + bmeta_join(variants, ",") + "]}"
 }
 
-fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: Vec[String], name: String, roots: i64) -> String {
+fn analysis_linked_symbol(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, kir: Vec[String], name: String, roots: i64) -> String {
     let decl = sym_index_find(index.declarations, name)
     if decl >= 0 {
         let id = ivec_get(decl, 0)
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
         if pos >= 0 {
-            let flags = ivec_get(decl_table_of(st).fn_flags, id)
+            let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
             // Include generated aspect implementations and pure helpers in filtered exports.
             let synthetic = source_has_extension(name, "$inner")
             let body = sym_index_find(roots, name) < 0 && (synthetic || has_decl_flag(flags, 32))
-            return analysis_function(st, index, kir, id, ivec_get(decl, 1), name, pos, flags, body, synthetic)
+            return analysis_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, kir, id, ivec_get(decl, 1), name, pos, flags, body, synthetic)
         }
     }
-    let body = analysis_body(st, index, kir, name)
+    let body = analysis_body(input_scope, decl_scope, eval_scope, report_scope, index, kir, name)
     let mut calls = "[]"
     let mut effects = "null"
     if str_starts_with(name, "$closure.") {
@@ -900,8 +900,8 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: Vec[Stri
             let loops = svec_new()
             let blocks = svec_new()
             let ffi = svec_new()
-            calls = analysis_calls(st, index, -2 - id, loops, blocks, ffi)
-            effects = analysis_effects(0, analysis_effect_mask(st, index, -2 - id, name), loops, blocks, ffi)
+            calls = analysis_calls(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, index, -2 - id, loops, blocks, ffi)
+            effects = analysis_effects(0, analysis_effect_mask(decl_scope, frame_scope, index, -2 - id, name), loops, blocks, ffi)
         }
     }
     return "{\"qualified_name\":" + bmeta_quote(name) + ",\"link_name\":" + bmeta_quote(name) +
@@ -930,33 +930,33 @@ fn analysis_sources(domain: FrontendAnalysisIndex, index: AnalysisIndex, filter:
     return "[" + bmeta_join(sources, ",") + "]"
 }
 
-fn analysis_referenced_packages(st: CompilerState, index: AnalysisIndex, roots: i64) -> i64 {
+fn analysis_referenced_packages(input_scope: InputScope, decl_scope: DeclScope, index: AnalysisIndex, roots: i64) -> i64 {
     let packages = sym_index_new()
     let mut i = 0
     while i < svec_len(index.symbols) {
         let id = sym_index_find(roots, svec_get(index.symbols, i))
         if id >= 0 {
-            sym_index_insert(packages, package_name(st, ivec_get(decl_table_of(st).fn_positions, id)), 0)
+            sym_index_insert(packages, package_name(input_scope, ivec_get(decl_table_of(decl_scope).fn_positions, id)), 0)
         }
         i += 1
     }
     return packages
 }
 
-fn analysis_packages(st: CompilerState, index: AnalysisIndex, referenced: i64) -> String {
+fn analysis_packages(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, referenced: i64) -> String {
     let packages = svec_new()
     let mut i = 0
-    while i < svec_len(source_snapshot_of(st).module_packages) {
-        let pkg = svec_get(source_snapshot_of(st).module_packages, i)
+    while i < svec_len(source_snapshot_of(input_scope).module_packages) {
+        let pkg = svec_get(source_snapshot_of(input_scope).module_packages, i)
         if sym_index_find(index.used_packages, pkg) == i &&
             (referenced == 0 || sym_index_find(referenced, pkg) >= 0) {
-            let contracts = metadata_builder_of(st).bmeta_contracts
+            let contracts = metadata_builder_of(decl_scope).bmeta_contracts
             let cached = if contracts == 0 { -1 } else { sym_index_find(contracts, pkg) }
             let mut hash = ""
             if cached >= 0 {
-                hash = svec_get(metadata_builder_of(st).bmeta_contract_hashes, cached)
+                hash = svec_get(metadata_builder_of(decl_scope).bmeta_contract_hashes, cached)
             } else {
-                let document = canonical_bmeta_with(st, i, 1, false)
+                let document = canonical_bmeta_with(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, i, 1, false)
                 let prefix = str_len("{\"version\":1,\"fingerprint\":\"")
                 hash = str_slice(document, prefix, prefix + 16)
             }
@@ -968,68 +968,68 @@ fn analysis_packages(st: CompilerState, index: AnalysisIndex, referenced: i64) -
     return "[" + bmeta_join(packages, ",") + "]"
 }
 
-fn analysis_synthetic_type(st: CompilerState, layouts: AnalysisLayouts, ty: i64) -> String {
-    let metrics = analysis_layout(st, layouts, ty)
-    let kind = aggregate_kind(st, ty)
-    let members = member_types(st, ty)
+fn analysis_synthetic_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, layouts: AnalysisLayouts, ty: i64) -> String {
+    let metrics = analysis_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty)
+    let kind = aggregate_kind(decl_scope, ty)
+    let members = member_types(decl_scope, ty)
     let types = svec_new()
     let end = if kind == AGG_ARRAY { 1 } else { ivec_len(members) }
     let mut i = if kind == AGG_CLOSURE { 2 } else { 0 }
     while i < end {
-        let _type = svec_push(types, analysis_type_ref(st, ivec_get(members, i)))
+        let _type = svec_push(types, analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(members, i)))
         i += 1
     }
-    let count = if kind == AGG_ARRAY { i64_text(type_component(st, ty, 1)) } else { "null" }
+    let count = if kind == AGG_ARRAY { i64_text(type_component(decl_scope, ty, 1)) } else { "null" }
     let shape = if kind == AGG_ARRAY { "array" } else if kind == AGG_TUPLE { "tuple" } else { "closure_environment" }
-    return "{\"type_ref\":" + analysis_type_ref(st, ty) + ",\"kind\":" + bmeta_quote(shape) +
+    return "{\"type_ref\":" + analysis_type_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + ",\"kind\":" + bmeta_quote(shape) +
         ",\"size_bytes\":" + analysis_metric(metrics, 0) + ",\"align_bytes\":" + analysis_metric(metrics, 1) +
         ",\"element_types\":[" + bmeta_join(types, ",") + "],\"length\":" + count + "}"
 }
 
-fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: Vec[String], filters: i64, roots: i64) -> i64 {
+fn analysis_function_roots(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, index: AnalysisIndex, kir: Vec[String], filters: i64, roots: i64) -> i64 {
     let functions = svec_new()
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let decl = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let decl = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(decl, 0)
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        if analysis_selected(st, filters, pos, function_subject(st, pos)) {
-            let link = kir_function_name(st, svec_get(decl_table_of(st).fn_names, id))
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        if analysis_selected(input_scope, decl_scope, filters, pos, function_subject(input_scope, pos)) {
+            let link = kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id))
             sym_index_insert(roots, link, id)
             let _fn = svec_push(functions,
-                analysis_function(st, index, kir, id, ivec_get(decl, 1), link, pos, ivec_get(decl_table_of(st).fn_flags, id), true, false))
+                analysis_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, kir, id, ivec_get(decl, 1), link, pos, ivec_get(decl_table_of(decl_scope).fn_flags, id), true, false))
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).fn_templates) {
-        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
+    while i < ivec_len(specialization_queue_of(decl_scope).fn_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).fn_templates, i)
         let pos = ivec_get(template, 0)
-        if analysis_selected(st, filters, pos, function_subject(st, pos)) {
-            let _fn = svec_push(functions, analysis_function(st, index, kir, -1, ivec_get(template, 3),
-                svec_get(specialization_queue_of(st).fn_template_names, i), pos, ivec_get(template, 6), false, false))
+        if analysis_selected(input_scope, decl_scope, filters, pos, function_subject(input_scope, pos)) {
+            let _fn = svec_push(functions, analysis_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, kir, -1, ivec_get(template, 3),
+                svec_get(specialization_queue_of(decl_scope).fn_template_names, i), pos, ivec_get(template, 6), false, false))
         }
         i += 1
     }
     return functions
 }
 
-fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String, version: String,
+fn emit_analysis(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, kir: String, path: String, selection: String, version: String,
     sink: Option[fn(String) -> i64]) -> bool {
     let lines = Vec[String].new()
     defer lines.drop()
     kir_append_lines(lines, kir, false)
-    return emit_analysis_lines(st, lines, path, selection, version, sink)
+    return emit_analysis_lines(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, lines, path, selection, version, sink)
 }
 
-fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, selection: String, version: String,
+fn emit_analysis_lines(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, kir: Vec[String], path: String, selection: String, version: String,
     sink: Option[fn(String) -> i64]) -> bool {
     let prefix = "@referenced-contracts:"
     let limit_contracts = str_starts_with(selection, prefix)
     let filter = if limit_contracts { str_slice(selection, str_len(prefix), str_len(selection)) } else { selection }
-    let target = target_layout_description(svec_get(target_info_of(st).target_config, 3))
+    let target = target_layout_description(svec_get(target_info_of(decl_scope).target_config, 3))
     if str_eq(target, "") {
-        report_error(st, "E0917", path, 1, 1, "analysis export requires a supported target")
+        report_error(report_scope, request_scope, "E0917", path, 1, 1, "analysis export requires a supported target")
         return false
     }
     let mut split = 0
@@ -1040,27 +1040,27 @@ fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, select
     let pointer = str_slice(target, split + 1, order)
     let little = str_eq(str_slice(target, order + 1, str_len(target)), "little")
 
-    let source = svec_get(analysis_index_of(st).snapshot_files, 0)
-    let pir = stage1_open_pir_source(st, "", Some(kir), source) catch error {
-        if error_count(st) == 0 { report_error(st, "E0916", source, 1, 1, error) }
+    let source = svec_get(analysis_index_of(report_scope).snapshot_files, 0)
+    let pir = stage1_open_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "", Some(kir), source) catch error {
+        if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", source, 1, 1, error) }
         return false
     }
     defer pir.destroy()
     let effects = pir_effect_index(pir) catch {
-        report_error(st, "E0916", source, 1, 1, "Missing verified PIR effects")
+        report_error(report_scope, request_scope, "E0916", source, 1, 1, "Missing verified PIR effects")
         return false
     }
     defer effects.drop()
-    let index = analysis_index(st, kir, effects)
+    let index = analysis_index(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, kir, effects)
     let roots = sym_index_new()
     let filters = analysis_filters(filter)
-    let functions = analysis_function_roots(st, index, kir, filters, roots)
+    let functions = analysis_function_roots(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, kir, filters, roots)
     let symbols = svec_new()
     let mut i = 0
     while i < svec_len(index.symbols) {
         let link = svec_get(index.symbols, i)
         if sym_index_find(roots, link) < 0 {
-            let _symbol = svec_push(symbols, analysis_linked_symbol(st, index, kir, link, roots))
+            let _symbol = svec_push(symbols, analysis_linked_symbol(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, kir, link, roots))
         }
         i += 1
     }
@@ -1069,65 +1069,65 @@ fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, select
     let enums = svec_new()
     let shapes = svec_new()
     i = first_aggregate_type()
-    while i < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
-        let kind = aggregate_kind(st, i)
+    while i < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope))) {
+        let kind = aggregate_kind(decl_scope, i)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-            let entry = aggregate_entry(st, i)
+            let entry = aggregate_entry(decl_scope, i)
             let pos = ivec_get(entry, 0)
-            if analysis_selected(st, filters, pos, pos - 1) && !str_eq(svec_get(ivec_get(entry, 4), 1), "") {
-                collect_layout_types(st, index.type_index, index.types, i)
+            if analysis_selected(input_scope, decl_scope, filters, pos, pos - 1) && !str_eq(svec_get(ivec_get(entry, 4), 1), "") {
+                collect_layout_types(decl_scope, index.type_index, index.types, i)
             }
         }
         i += 1
     }
     let layouts = AnalysisLayouts {
-        handle: target_layout_open(st, index.types), metrics: sym_index_new(), fingerprints: sym_index_new(),
+        handle: target_layout_open(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, index.types), metrics: sym_index_new(), fingerprints: sym_index_new(),
         hashes: svec_new(), little_endian: little,
     }
     i = 0
     while i < ivec_len(index.types) {
         let ty = ivec_get(index.types, i)
-        let kind = aggregate_kind(st, ty)
+        let kind = aggregate_kind(decl_scope, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-            let entry = aggregate_entry(st, ty)
+            let entry = aggregate_entry(decl_scope, ty)
             if kind == AGG_ENUM {
-                let _enum = svec_push(enums, analysis_enum(st, index, layouts, ty, entry))
+                let _enum = svec_push(enums, analysis_enum(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, layouts, ty, entry))
             } else {
-                let _struct = svec_push(structs, analysis_struct(st, index, layouts, ty, entry))
+                let _struct = svec_push(structs, analysis_struct(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, layouts, ty, entry))
             }
         } else if kind == AGG_TUPLE || kind == AGG_ARRAY || kind == AGG_CLOSURE {
-            let _shape = svec_push(shapes, analysis_synthetic_type(st, layouts, ty))
+            let _shape = svec_push(shapes, analysis_synthetic_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts, ty))
         }
         i += 1
     }
 
     i = 0
-    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
-        let template = ivec_get(specialization_queue_of(st).aggregate_templates, i)
+    while i < ivec_len(specialization_queue_of(decl_scope).aggregate_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i)
         let pos = ivec_get(template, 0)
-        if analysis_selected(st, filters, pos, pos - 1) {
+        if analysis_selected(input_scope, decl_scope, filters, pos, pos - 1) {
             let entry = ivec_get(template, 5)
             let kind = ivec_get(template, 1)
             if kind == AGG_ENUM {
-                let _enum = svec_push(enums, analysis_enum(st, index, layouts, -1, entry))
+                let _enum = svec_push(enums, analysis_enum(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, layouts, -1, entry))
             } else if kind == AGG_STRUCT || kind == AGG_C_STRUCT {
-                let _struct = svec_push(structs, analysis_struct(st, index, layouts, -1, entry))
+                let _struct = svec_push(structs, analysis_struct(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, layouts, -1, entry))
             }
         }
         i += 1
     }
-    let referenced = if limit_contracts { analysis_referenced_packages(st, index, roots) } else { 0 }
+    let referenced = if limit_contracts { analysis_referenced_packages(input_scope, decl_scope, index, roots) } else { 0 }
     let document = "{\"schema\":\"keel.analysis.v1\",\"compiler_version\":" + bmeta_quote(version) +
-        ",\"has_todo\":" + bmeta_bool(output_journal_of(st).has_todo != 0) +
+        ",\"has_todo\":" + bmeta_bool(output_journal_of(report_scope).has_todo != 0) +
         ",\"target_triple\":" + bmeta_quote(triple) + ",\"pointer_bytes\":" + pointer +
         ",\"byte_order\":" + bmeta_quote(if little { "little" } else { "big" }) +
-        ",\"sources\":" + analysis_sources(analysis_index_of(st), index, filter) + ",\"packages\":" + analysis_packages(st, index, referenced) +
+        ",\"sources\":" + analysis_sources(analysis_index_of(report_scope), index, filter) + ",\"packages\":" + analysis_packages(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, index, referenced) +
         ",\"enums\":[" + bmeta_join(enums, ",") + "],\"structs\":[" + bmeta_join(structs, ",") +
         "],\"functions\":[" + bmeta_join(functions, ",") + "],\"symbols\":[" + bmeta_join(symbols, ",") +
         "],\"synthetic_types\":[" + bmeta_join(shapes, ",") + "]}\n"
     let status = if let Some(write) = sink { write(document) } else { host_write_analysis(path, document) }
     if status != 0 {
-        report_error(st, "E0917", path, 1, 1, "failed to write analysis export")
+        report_error(report_scope, request_scope, "E0917", path, 1, 1, "failed to write analysis export")
         return false
     }
     return true

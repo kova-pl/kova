@@ -5,20 +5,20 @@ import runtime_abi
 import state
 import lexer
 
-fn comptime_enter_declaration(st: CompilerState, use_pos: i64, decl: i64) -> bool {
-    let stack = eval_frame_of(st).comptime_declaration_stack
-    let count = eval_frame_of(st).comptime_declaration_depth
+fn comptime_enter_declaration(input_scope: InputScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, use_pos: i64, decl: i64) -> bool {
+    let stack = eval_frame_of(eval_scope).comptime_declaration_stack
+    let count = eval_frame_of(eval_scope).comptime_declaration_depth
     let mut i = 0
     while i < count && ivec_get(stack, i) != decl { i += 1 }
     if i < count {
         let path = buf_new()
         while i < count {
             let pos = ivec_get(stack, i)
-            buf_push_str(path, package_name(st, pos) + "." + token_text(token_buffer_of(st), pos) + " -> ")
+            buf_push_str(path, package_name(input_scope, pos) + "." + token_text(token_buffer_of(input_scope), pos) + " -> ")
             i += 1
         }
-        buf_push_str(path, package_name(st, decl) + "." + token_text(token_buffer_of(st), decl))
-        report_error_at(st, use_pos, "E0810", "comptime declaration dependency cycle: " + buf_as_str(path))
+        buf_push_str(path, package_name(input_scope, decl) + "." + token_text(token_buffer_of(input_scope), decl))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, use_pos, "E0810", "comptime declaration dependency cycle: " + buf_as_str(path))
         return false
     }
     if count == ivec_len(stack) {
@@ -26,96 +26,95 @@ fn comptime_enter_declaration(st: CompilerState, use_pos: i64, decl: i64) -> boo
     } else {
         ivec_set(stack, count, decl)
     }
-    state_set_comptime_declaration_depth(st, count + 1)
+    state_set_comptime_declaration_depth(eval_scope, count + 1)
     return true
 }
 
-fn comptime_leave_declaration(st: CompilerState) {
-    state_set_comptime_declaration_depth(st, eval_frame_of(st).comptime_declaration_depth - 1)
+fn comptime_leave_declaration(eval_scope: EvalScope) {
+    state_set_comptime_declaration_depth(eval_scope, eval_frame_of(eval_scope).comptime_declaration_depth - 1)
 }
 
-fn discover_comptime_function(st: CompilerState, pos: i64, flags: i64) {
+fn discover_comptime_function(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, pos: i64, flags: i64) {
     // Generic signatures still use the template registry after collection.
-    if ivec_get(token_buffer_of(st).tok_kinds, pos + 1) != 40 { return }
-    let name = top_level_function_name(st, pos, flags)
-    if sym_index_find(const_table_of(st).comptime_function_sources, name) >= 0 { return }
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1) != 40 { return }
+    let name = top_level_function_name(input_scope, decl_scope, emit_scope, pos, flags)
+    if sym_index_find(const_table_of(decl_scope).comptime_function_sources, name) >= 0 { return }
     let source = ivec_new()
     let _pos = ivec_push(source, pos)
     let _flags = ivec_push(source, flags)
     let _signature = ivec_push(source, 0)
     let _end = ivec_push(source, -1)
-    sym_index_insert(const_table_of(st).comptime_function_sources, name, source)
+    sym_index_insert(const_table_of(decl_scope).comptime_function_sources, name, source)
 }
 
 fn comptime_function_source(domain: FrontendConstTable, name: String) -> i64 {
     return sym_index_find(domain.comptime_function_sources, name)
 }
 
-fn lower_comptime_signature(st: CompilerState, source: i64) -> i64 {
+fn lower_comptime_signature(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, source: i64) -> i64 {
     let existing = ivec_get(source, 2)
     if existing != 0 { return existing }
-    let saved = cur_pos(st)
-    let params = instantiation_frame_of(st).active_type_params
-    let args = instantiation_frame_of(st).active_type_args
+    let saved = cur_pos(frame_scope)
+    let params = instantiation_frame_of(frame_scope).active_type_params
+    let args = instantiation_frame_of(frame_scope).active_type_args
     defer {
-        set_pos(st, saved)
-        state_set_active_type_params(st, params)
-        state_set_active_type_args(st, args)
+        set_pos(frame_scope, saved)
+        state_set_active_type_params(frame_scope, params)
+        state_set_active_type_args(frame_scope, args)
     }
-    state_set_active_type_params(st, 0)
-    state_set_active_type_args(st, 0)
-    set_pos(st, ivec_get(source, 0) + 1)
-    let before = error_count(st)
-    let signature = read_signature(st, false, -1)
-    if error_count(st) != before { return 0 }
+    state_set_active_type_params(frame_scope, 0)
+    state_set_active_type_args(frame_scope, 0)
+    set_pos(frame_scope, ivec_get(source, 0) + 1)
+    let before = error_count(report_scope)
+    let signature = read_signature(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, -1)
+    if error_count(report_scope) != before { return 0 }
     ivec_set(source, 2, signature)
-    ivec_set(source, 3, cur_pos(st))
+    ivec_set(source, 3, cur_pos(frame_scope))
     return signature
 }
 
-fn lower_comptime_aggregate(st: CompilerState, ty: i64, use_pos: i64) -> bool {
-    let entry = aggregate_entry(st, ty)
+fn lower_comptime_aggregate(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, use_pos: i64) -> bool {
+    let entry = aggregate_entry(decl_scope, ty)
     let decl = ivec_get(entry, 0)
     let key = i64_text(ty)
-    let end = sym_index_find(const_table_of(st).comptime_aggregate_ends, key)
+    let end = sym_index_find(const_table_of(decl_scope).comptime_aggregate_ends, key)
     if end >= 0 {
-        set_pos(st, end)
+        set_pos(frame_scope, end)
         return true
     }
-    if !comptime_enter_declaration(st, use_pos, decl) { return false }
-    defer comptime_leave_declaration(st)
-    let params = instantiation_frame_of(st).active_type_params
-    let args = instantiation_frame_of(st).active_type_args
+    if !comptime_enter_declaration(input_scope, frame_scope, eval_scope, report_scope, request_scope, use_pos, decl) { return false }
+    defer comptime_leave_declaration(eval_scope)
+    let params = instantiation_frame_of(frame_scope).active_type_params
+    let args = instantiation_frame_of(frame_scope).active_type_args
     defer {
-        state_set_active_type_params(st, params)
-        state_set_active_type_args(st, args)
+        state_set_active_type_params(frame_scope, params)
+        state_set_active_type_args(frame_scope, args)
     }
-    state_set_active_type_params(st, 0)
-    state_set_active_type_args(st, 0)
-    set_pos(st, decl + 1)
-    let valid = parse_aggregate_body(st, entry, true)
-    if valid { sym_index_insert(const_table_of(st).comptime_aggregate_ends, key, cur_pos(st)) }
+    state_set_active_type_params(frame_scope, 0)
+    state_set_active_type_args(frame_scope, 0)
+    set_pos(frame_scope, decl + 1)
+    let valid = parse_aggregate_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, true)
+    if valid { sym_index_insert(const_table_of(decl_scope).comptime_aggregate_ends, key, cur_pos(frame_scope)) }
     return valid
 }
 
 fn comptime_require_aggregate(vm: ComptimeVM, pos: i64, ty: i64) -> bool {
-    let st = vm.st
-    let kind = aggregate_kind(st, ty)
+    let kind = aggregate_kind(vm.decl_scope, ty)
     if kind < 1 || kind > 3 { return true }
-    let decl = ivec_get(aggregate_entry(st, ty), 0)
-    if decl < 1 || ivec_get(token_buffer_of(st).tok_kinds, decl + 1) != 123 { return true }
-    let head = token_text(token_buffer_of(st), decl - 1)
+    let decl = ivec_get(aggregate_entry(vm.decl_scope, ty), 0)
+    if decl < 1 || ivec_get(token_buffer_of(vm.input_scope).tok_kinds, decl + 1) != 123 { return true }
+    let head = token_text(token_buffer_of(vm.input_scope), decl - 1)
     if head != "struct" && head != "enum" { return true }
-    let saved = cur_pos(st)
-    let valid = lower_comptime_aggregate(st, ty, pos)
-    set_pos(st, saved)
+    let saved = cur_pos(vm.frame_scope)
+    let valid = lower_comptime_aggregate(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.eval_scope, vm.emit_scope, vm.report_scope, vm.request_scope, ty, pos)
+    set_pos(vm.frame_scope, saved)
     if !valid { write_state_cell(vm.failed, 1) }
     return valid
 }
 
-fn comptime_closure_signature(st: CompilerState, signature: i64) -> bool {
+fn comptime_closure_signature(input_scope: InputScope, signature: i64) -> bool {
     if signature == 0 { return false }
     let pos = ivec_get(signature, 5)
-    return pos >= 0 && token_text(token_buffer_of(st), pos) == "ComptimeClosure" &&
-        token_text(token_buffer_of(st), ivec_get(signature, 13) - 2) == "comptime"
+    return pos >= 0 && token_text(token_buffer_of(input_scope), pos) == "ComptimeClosure" &&
+        token_text(token_buffer_of(input_scope), ivec_get(signature, 13) - 2) == "comptime"
 }

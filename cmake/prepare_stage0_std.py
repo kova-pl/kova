@@ -224,9 +224,9 @@ def main():
             "    let scratch = ArenaMgr.create(9223372036854775807)\n"
             "    defer scratch.destroy()\n"
             "    return with (mem: scratch) {\n"
-            "        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))\n"
+            "        scratch.evacuate(bmeta_shared_body_digest_impl(input_scope, index, root))\n"
             "    }",
-            "    return bmeta_shared_body_digest_impl(st, index, root)",
+            "    return bmeta_shared_body_digest_impl(input_scope, index, root)",
         ), encoding="utf-8")
         # As with the digest above, Stage-0 misattributes the evacuated result.
         # Parse into the declaration arena when building with the portable seed.
@@ -234,7 +234,7 @@ def main():
         source = contracts.read_text(encoding="utf-8")
         original = (
             "    let checked = with (mem: fn_hir_arena) {\n"
-            "        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)\n"
+            "        let value = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)\n"
             "        fn_hir_arena.evacuate(value)\n"
             "    }"
         )
@@ -242,7 +242,7 @@ def main():
             raise ValueError("expected one hir contract arena expression")
         contracts.write_text(source.replace(
             original,
-            "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
+            "    let checked = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)",
         ), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 

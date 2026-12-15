@@ -11,114 +11,114 @@ import stage1.pir.comptime_pir_vm.{ComptimeClosure, CT_CLOSURE_TYPE, CT_CLOSURE_
 const TOK_ASPECT_CAPTURE: i64 = 272
 const TOK_ASPECT_CALLEE: i64 = 273
 
-fn hir_aspect_value(st: CompilerState, entry: i64) -> Option[ComptimeClosure] {
+fn hir_aspect_value(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) -> Option[ComptimeClosure] {
     let pos = ivec_get(entry, 0)
     let first = ivec_get(entry, 1)
     let end = ivec_get(entry, 2)
-    if !hir_contract_syntax(st, entry) { return None }
-    if first >= end || ivec_get(token_buffer_of(st).tok_kinds, first) != TOK_IDENT ||
-        token_text(token_buffer_of(st), first) == "static_closure" || ivec_get(token_buffer_of(st).tok_kinds, first + 1) != TOK_LPAREN {
-        report_error_at(st, pos, "E0812", "@aspect requires a call to a @pure ComptimeClosure factory")
+    if !hir_contract_syntax(input_scope, frame_scope, report_scope, request_scope, entry) { return None }
+    if first >= end || ivec_get(token_buffer_of(input_scope).tok_kinds, first) != TOK_IDENT ||
+        token_text(token_buffer_of(input_scope), first) == "static_closure" || ivec_get(token_buffer_of(input_scope).tok_kinds, first + 1) != TOK_LPAREN {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0812", "@aspect requires a call to a @pure ComptimeClosure factory")
         return None
     }
-    let saved = cur_pos(st)
-    defer set_pos(st, saved)
-    set_pos(st, first)
-    let mut vm = comptime_vm(st)
+    let saved = cur_pos(frame_scope)
+    defer set_pos(frame_scope, saved)
+    set_pos(frame_scope, first)
+    let mut vm = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     vm.aspect = true
     let value = comptime_root_expression(vm, pos, 1, 0)
     if read_state_cell(vm.failed) != 0 { return None }
-    if cur_pos(st) != end || value.ty != CT_CLOSURE_TYPE || value.result != 0 ||
-        comptime_node_kind(st, value.node) != CT_CLOSURE_NODE {
-        report_error_at(st, pos, "E0812", "@aspect requires a static ComptimeClosure")
+    if cur_pos(frame_scope) != end || value.ty != CT_CLOSURE_TYPE || value.result != 0 ||
+        comptime_node_kind(decl_scope, value.node) != CT_CLOSURE_NODE {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0812", "@aspect requires a static ComptimeClosure")
         return None
     }
     return Some(ComptimeClosure { fn_id: value.bits, const_captures: value.node })
 }
 
-fn hir_aspect_inner(st: CompilerState, declaration: i64) -> i64 {
+fn hir_aspect_inner(decl_scope: DeclScope, frame_scope: FrameScope, declaration: i64) -> i64 {
     let id = ivec_get(declaration, 0)
-    let name = svec_get(decl_table_of(st).fn_names, id) + "$inner"
-    let flags = ivec_get(decl_table_of(st).fn_flags, id) & ~16
-    let private = reg_fn(st, name, fn_ret(decl_table_of(st), id), fn_param_types(st, id), ivec_get(decl_table_of(st).fn_positions, id), flags)
-    ivec_set(decl_table_of(st).fn_moves, private, ivec_get(decl_table_of(st).fn_moves, id))
-    ivec_set(decl_table_of(st).fn_param_mut, private, ivec_get(decl_table_of(st).fn_param_mut, id))
-    ivec_set(decl_table_of(st).fn_effect_params, private, ivec_get(decl_table_of(st).fn_effect_params, id))
+    let name = svec_get(decl_table_of(decl_scope).fn_names, id) + "$inner"
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id) & ~16
+    let private = reg_fn(decl_scope, frame_scope, name, fn_ret(decl_table_of(decl_scope), id), fn_param_types(decl_scope, id), ivec_get(decl_table_of(decl_scope).fn_positions, id), flags)
+    ivec_set(decl_table_of(decl_scope).fn_moves, private, ivec_get(decl_table_of(decl_scope).fn_moves, id))
+    ivec_set(decl_table_of(decl_scope).fn_param_mut, private, ivec_get(decl_table_of(decl_scope).fn_param_mut, id))
+    ivec_set(decl_table_of(decl_scope).fn_effect_params, private, ivec_get(decl_table_of(decl_scope).fn_effect_params, id))
     let copy = copy_number_row(declaration)
     ivec_set(copy, 0, private)
     return copy
 }
 
-fn hir_aspect_token(st: CompilerState, pos: i64, kind: i64, name: String) {
-    push_tok(token_buffer_of(st), kind, name, svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos),
-        ivec_get(token_buffer_of(st).tok_cols, pos), token_offset(st, pos))
+fn hir_aspect_token(input_scope: InputScope, report_scope: ReportScope, pos: i64, kind: i64, name: String) {
+    push_tok(token_buffer_of(input_scope), kind, name, svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos),
+        ivec_get(token_buffer_of(input_scope).tok_cols, pos), token_offset(input_scope, report_scope, pos))
 }
 
-fn hir_aspect_call_tokens(st: CompilerState, pos: i64, callee: i64, names: i64, captures: i64) {
-    hir_aspect_token(st, pos, TOK_ASPECT_CALLEE, svec_get(decl_table_of(st).fn_names, callee))
-    hir_aspect_token(st, pos, TOK_LPAREN, "(")
-    let count = comptime_node_len(st, captures)
-    for i in 0..ivec_len(fn_param_types(st, callee)) {
-        if i > 0 { hir_aspect_token(st, pos, TOK_COMMA, ",") }
+fn hir_aspect_call_tokens(input_scope: InputScope, decl_scope: DeclScope, report_scope: ReportScope, pos: i64, callee: i64, names: i64, captures: i64) {
+    hir_aspect_token(input_scope, report_scope, pos, TOK_ASPECT_CALLEE, svec_get(decl_table_of(decl_scope).fn_names, callee))
+    hir_aspect_token(input_scope, report_scope, pos, TOK_LPAREN, "(")
+    let count = comptime_node_len(decl_scope, captures)
+    for i in 0..ivec_len(fn_param_types(decl_scope, callee)) {
+        if i > 0 { hir_aspect_token(input_scope, report_scope, pos, TOK_COMMA, ",") }
         if i < count {
-            hir_aspect_token(st, pos, TOK_ASPECT_CAPTURE, i64_text(comptime_node_elem(st, captures, i)))
+            hir_aspect_token(input_scope, report_scope, pos, TOK_ASPECT_CAPTURE, i64_text(comptime_node_elem(decl_scope, captures, i)))
         } else {
-            if mutable_value_parameter(st, callee, i) { hir_aspect_token(st, pos, TOK_IDENT, "mut") }
-            hir_aspect_token(st, pos, TOK_IDENT, token_text(token_buffer_of(st), ivec_get(names, i - count)))
+            if mutable_value_parameter(decl_scope, callee, i) { hir_aspect_token(input_scope, report_scope, pos, TOK_IDENT, "mut") }
+            hir_aspect_token(input_scope, report_scope, pos, TOK_IDENT, token_text(token_buffer_of(input_scope), ivec_get(names, i - count)))
         }
     }
-    hir_aspect_token(st, pos, TOK_RPAREN, ")")
+    hir_aspect_token(input_scope, report_scope, pos, TOK_RPAREN, ")")
 }
 
-fn hir_aspect_wrapper(st: CompilerState, declaration: i64, inner: i64, closure: ComptimeClosure, pos: i64) -> i64 {
+fn hir_aspect_wrapper(input_scope: InputScope, decl_scope: DeclScope, report_scope: ReportScope, declaration: i64, inner: i64, closure: ComptimeClosure, pos: i64) -> i64 {
     let signature = copy_number_row(ivec_get(declaration, 1))
     let names = ivec_get(signature, 1)
-    let start = ivec_len(token_buffer_of(st).tok_kinds)
-    let module = token_package(source_snapshot_of(st), pos)
-    register_recipe_module(source_snapshot_of(st), start, package_name(st, pos), ivec_get(source_snapshot_of(st).internal_source_modules, module))
-    hir_aspect_token(st, pos, TOK_LBRACE, "{")
-    hir_aspect_call_tokens(st, pos, closure.fn_id, names, closure.const_captures)
-    hir_aspect_token(st, pos, TOK_SEMI, ";")
-    if fn_ret(decl_table_of(st), inner) != TY_VOID { hir_aspect_token(st, pos, TOK_IDENT, "return") }
-    hir_aspect_call_tokens(st, pos, inner, names, -1)
-    hir_aspect_token(st, pos, TOK_SEMI, ";")
-    hir_aspect_token(st, pos, TOK_RBRACE, "}")
-    hir_aspect_token(st, pos, TOK_EOF, "")
+    let start = ivec_len(token_buffer_of(input_scope).tok_kinds)
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    register_recipe_module(source_snapshot_of(input_scope), start, package_name(input_scope, pos), ivec_get(source_snapshot_of(input_scope).internal_source_modules, module))
+    hir_aspect_token(input_scope, report_scope, pos, TOK_LBRACE, "{")
+    hir_aspect_call_tokens(input_scope, decl_scope, report_scope, pos, closure.fn_id, names, closure.const_captures)
+    hir_aspect_token(input_scope, report_scope, pos, TOK_SEMI, ";")
+    if fn_ret(decl_table_of(decl_scope), inner) != TY_VOID { hir_aspect_token(input_scope, report_scope, pos, TOK_IDENT, "return") }
+    hir_aspect_call_tokens(input_scope, decl_scope, report_scope, pos, inner, names, -1)
+    hir_aspect_token(input_scope, report_scope, pos, TOK_SEMI, ";")
+    hir_aspect_token(input_scope, report_scope, pos, TOK_RBRACE, "}")
+    hir_aspect_token(input_scope, report_scope, pos, TOK_EOF, "")
     ivec_set(signature, 7, start)
     let wrapper = copy_number_row(declaration)
     ivec_set(wrapper, 1, signature)
     return wrapper
 }
 
-fn hir_aspect_validate(st: CompilerState, declaration: i64, entry: i64, closure: ComptimeClosure) -> bool {
+fn hir_aspect_validate(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, declaration: i64, entry: i64, closure: ComptimeClosure) -> bool {
     let pos = ivec_get(entry, 0)
     let id = ivec_get(declaration, 0)
     let hook = closure.fn_id
-    let params = fn_param_types(st, id)
-    let hook_params = fn_param_types(st, hook)
-    let count = comptime_node_len(st, closure.const_captures)
+    let params = fn_param_types(decl_scope, id)
+    let hook_params = fn_param_types(decl_scope, hook)
+    let count = comptime_node_len(decl_scope, closure.const_captures)
     let forwarded = ivec_len(hook_params) - count
-    if fn_ret(decl_table_of(st), hook) != TY_VOID || forwarded < 0 || (forwarded != 0 && forwarded != ivec_len(params)) {
-        report_error_at(st, pos, "E0812", "aspect hook must return void and accept its captures followed by zero or all target parameters")
+    if fn_ret(decl_table_of(decl_scope), hook) != TY_VOID || forwarded < 0 || (forwarded != 0 && forwarded != ivec_len(params)) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0812", "aspect hook must return void and accept its captures followed by zero or all target parameters")
         return false
     }
     for i in 0..count {
-        if mutable_value_parameter(st, hook, i) || ivec_get(ivec_get(decl_table_of(st).fn_moves, hook), i) != 0 {
-            report_error_at(st, pos, "E0812", "aspect capture parameters must be immutable constants")
+        if mutable_value_parameter(decl_scope, hook, i) || ivec_get(ivec_get(decl_table_of(decl_scope).fn_moves, hook), i) != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0812", "aspect capture parameters must be immutable constants")
             return false
         }
     }
     for i in 0..forwarded {
         if ivec_get(params, i) != ivec_get(hook_params, count + i) ||
-            (mutable_value_parameter(st, hook, count + i) && !mutable_value_parameter(st, id, i)) {
-            report_error_at(st, pos, "E0812", "aspect hook parameter type or mutability does not match the decorated function")
+            (mutable_value_parameter(decl_scope, hook, count + i) && !mutable_value_parameter(decl_scope, id, i)) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0812", "aspect hook parameter type or mutability does not match the decorated function")
             return false
         }
     }
     let names = ivec_get(ivec_get(declaration, 1), 1)
     for i in 0..ivec_len(names) {
-        if token_text(token_buffer_of(st), ivec_get(names, i)) == "_" {
-            report_error_at(st, pos, "E0812", "aspect forwarding requires named parameters")
+        if token_text(token_buffer_of(input_scope), ivec_get(names, i)) == "_" {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0812", "aspect forwarding requires named parameters")
             return false
         }
     }

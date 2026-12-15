@@ -20,53 +20,53 @@ const LINT_FLOW_TRY_SUCCESS: i64 = 25
 const LINT_FLOW_STRING_RESET: i64 = 26
 const LINT_FLOW_STRING_GROW: i64 = 27
 
-fn lint_flow_active(st: CompilerState) -> bool {
-    return st_hir_lint_findings(st).is_some() && move_graph_of(st).move_flow != 0
+fn lint_flow_active(frame_scope: FrameScope, report_scope: ReportScope) -> bool {
+    return st_hir_lint_findings(report_scope).is_some() && move_graph_of(frame_scope).move_flow != 0
 }
 
-fn lint_flow_event(st: CompilerState, kind: i64, binding: i64, pos: i64) -> i64 {
-    let graph = move_graph_of(st).move_flow
+fn lint_flow_event(frame_scope: FrameScope, kind: i64, binding: i64, pos: i64) -> i64 {
+    let graph = move_graph_of(frame_scope).move_flow
     let node = flow_node(graph, kind, binding, pos)
-    flow_step(st, node)
+    flow_step(frame_scope, node)
     return ivec_get(ivec_get(graph, 0), node)
 }
 
-fn lint_flow_binding_event(st: CompilerState, kind: i64, binding: i64, pos: i64) {
-    if binding < 0 || !lint_flow_active(st) { return }
-    if kind != LINT_FLOW_WRITE && !lint_resource(st, var_type(local_table_of(st), binding)) { return }
-    let _event = lint_flow_event(st, kind, ivec_get(local_table_of(st).var_positions, binding), pos)
+fn lint_flow_binding_event(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, kind: i64, binding: i64, pos: i64) {
+    if binding < 0 || !lint_flow_active(frame_scope, report_scope) { return }
+    if kind != LINT_FLOW_WRITE && !lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) { return }
+    let _event = lint_flow_event(frame_scope, kind, ivec_get(local_table_of(frame_scope).var_positions, binding), pos)
 }
 
-fn lint_legacy_close(st: CompilerState, pos: i64, owner: i64, id: i64, receiver: String) {
-    if !lint_flow_active(st) || !has_receiver(decl_table_of(st), id) ||
-        ivec_get(fn_param_types(st, id), 0) != owner { return }
-    let method = token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, id))
+fn lint_legacy_close(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: i64, id: i64, receiver: String) {
+    if !lint_flow_active(frame_scope, report_scope) || !has_receiver(decl_table_of(decl_scope), id) ||
+        ivec_get(fn_param_types(decl_scope, id), 0) != owner { return }
+    let method = token_text(token_buffer_of(input_scope), ivec_get(decl_table_of(decl_scope).fn_positions, id))
     if method != "destroy" && method != "close" { return }
     // A consuming receiver is handled by its ownership event. For legacy
     // handles, by-value close is the cleanup endpoint only if the owner
     // does not declare a distinct destructor.
-    if ivec_get(ivec_get(decl_table_of(st).fn_moves, id), 0) == 0 &&
-        (method == "destroy" || !lint_resource_method(st, owner, "destroy")) {
-        lint_flow_binding_event(st, LINT_FLOW_RELEASE, operand_binding(st, receiver, false), pos)
+    if ivec_get(ivec_get(decl_table_of(decl_scope).fn_moves, id), 0) == 0 &&
+        (method == "destroy" || !lint_resource_method(input_scope, decl_scope, emit_scope, owner, "destroy")) {
+        lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_RELEASE, operand_binding(frame_scope, receiver, false), pos)
     }
 }
 
-fn lint_flow_try_success(st: CompilerState, pos: i64) {
-    if lint_flow_active(st) {
-        let _event = lint_flow_event(st, LINT_FLOW_TRY_SUCCESS, -1, pos)
+fn lint_flow_try_success(frame_scope: FrameScope, report_scope: ReportScope, pos: i64) {
+    if lint_flow_active(frame_scope, report_scope) {
+        let _event = lint_flow_event(frame_scope, LINT_FLOW_TRY_SUCCESS, -1, pos)
     }
 }
 
-fn hir_lint_local(st: CompilerState, id: i64, param: bool, mut_self: bool) {
-    if !lint_flow_active(st) { return }
-    let ty = var_type(local_table_of(st), id)
-    if !var_mutable(local_table_of(st), id) && (param || !lint_resource(st, ty)) { return }
-    let graph = move_graph_of(st).move_flow
+fn hir_lint_local(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, param: bool, mut_self: bool) {
+    if !lint_flow_active(frame_scope, report_scope) { return }
+    let ty = var_type(local_table_of(frame_scope), id)
+    if !var_mutable(local_table_of(frame_scope), id) && (param || !lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) { return }
+    let graph = move_graph_of(frame_scope).move_flow
     let bindings = ivec_get(graph, 14)
-    let pos = ivec_get(local_table_of(st).var_positions, id)
+    let pos = ivec_get(local_table_of(frame_scope).var_positions, id)
     let _pos = ivec_push(bindings, pos)
     let _ty = ivec_push(bindings, ty)
-    let _mut = ivec_push(bindings, flag(var_mutable(local_table_of(st), id)))
+    let _mut = ivec_push(bindings, flag(var_mutable(local_table_of(frame_scope), id)))
     let _param = ivec_push(bindings, flag(param))
     let _receiver = ivec_push(bindings, flag(mut_self))
 }
@@ -155,7 +155,7 @@ fn lint_cfg_reachable(cfg: HirCfg) -> HashSet[i64] {
     return seen
 }
 
-fn lint_check_reachability(st: CompilerState, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64]) {
+fn lint_check_reachability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64]) {
     let mut covered = -1
     let mut dead = false
     for index in 0..cfg.blocks.len() {
@@ -164,7 +164,7 @@ fn lint_check_reachability(st: CompilerState, output: Vec[DriverToolDiagnostic],
             if seen.contains(index) {
                 dead = false
             } else if !dead {
-                lint_at(st, output, "W0105", "unreachable statement", op.pos)
+                lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0105", "unreachable statement", op.pos)
                 dead = true
             }
             covered = op.pos
@@ -265,50 +265,50 @@ fn lint_cleanup_after_try(flow: LintResourceFlow, reachable: HashSet[i64], pos: 
     return false
 }
 
-fn lint_check_resource(st: CompilerState, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64], local: HirBinding) {
+fn lint_check_resource(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64], local: HirBinding) {
     if local.is_param { return }
     let stray = Vec[i64].new()
     defer stray.drop()
     let flow = LintResourceFlow { cfg: cfg, binding: local.span_pos, stray: stray }
     let _exit = lint_resource_region(flow, cfg.entry.slot, -1, 0)
     if stray.is_empty() { return }
-    lint_at(st, output, "W0108", "resource `" + local.name + "` can leave scope without release", local.span_pos)
+    lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0108", "resource `" + local.name + "` can leave scope without release", local.span_pos)
     for pos in stray {
-        let token = token_text(token_buffer_of(st), pos)
+        let token = token_text(token_buffer_of(input_scope), pos)
         if (token == "?" || token == "try") && lint_cleanup_after_try(flow, seen, pos) {
-            lint_at(st, output, "W1003", "register cleanup for `" + local.name + "` before this fallible step", pos)
+            lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1003", "register cleanup for `" + local.name + "` before this fallible step", pos)
             return
         }
     }
 }
 
-fn lint_check_mutability(st: CompilerState, output: Vec[DriverToolDiagnostic], local: HirBinding, writes: HashSet[i64]) {
+fn lint_check_mutability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], local: HirBinding, writes: HashSet[i64]) {
     let pos = local.span_pos
     if !local.is_mut || local.is_param || local.is_mut_self || writes.contains(pos) || pos <= 0 ||
-        token_text(token_buffer_of(st), pos - 1) != "mut" || token_text(token_buffer_of(st), pos - 2) != "let" { return }
-    let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let source = lint_source(st, file)
-    let start = token_offset(st, pos - 1)
+        token_text(token_buffer_of(input_scope), pos - 1) != "mut" || token_text(token_buffer_of(input_scope), pos - 2) != "let" { return }
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let source = lint_source(report_scope, file)
+    let start = token_offset(input_scope, report_scope, pos - 1)
     let mut end = start + 3
-    while end < token_offset(st, pos) && (str_at(source, end) == 32 || str_at(source, end) == 9) { end += 1 }
-    lint_push(st, output, "W0103", "variable `" + local.name + "` does not need to be mutable",
-        file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos), str_len(local.name), "Remove `mut`", start, end, "")
+    while end < token_offset(input_scope, report_scope, pos) && (str_at(source, end) == 32 || str_at(source, end) == 9) { end += 1 }
+    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0103", "variable `" + local.name + "` does not need to be mutable",
+        file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(local.name), "Remove `mut`", start, end, "")
 }
 
 // Analyze a per-function typed binding table while frontend type identities
 // and the corresponding CFG are still available.
-fn hir_lint_finish_flow(st: CompilerState, graph: i64) {
-    let Some(output) = st_hir_lint_findings(st) else { return }
-    if graph == 0 || error_count(st) != 0 { return }
-    let id = body_frame_of(st).current_fn_id
-    let pos = if id >= 0 { ivec_get(decl_table_of(st).fn_positions, id) } else { -1 }
-    if pos >= 0 && lint_bundled_file(st, pos, svec_get(token_buffer_of(st).tok_files, pos)) { return }
+fn hir_lint_finish_flow(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, graph: i64) {
+    let Some(output) = st_hir_lint_findings(report_scope) else { return }
+    if graph == 0 || error_count(report_scope) != 0 { return }
+    let id = body_frame_of(frame_scope).current_fn_id
+    let pos = if id >= 0 { ivec_get(decl_table_of(decl_scope).fn_positions, id) } else { -1 }
+    if pos >= 0 && lint_bundled_file(input_scope, pos, svec_get(token_buffer_of(input_scope).tok_files, pos)) { return }
     let cfg = lint_project_cfg(graph)
     defer lint_destroy_cfg(cfg)
     let seen = lint_cfg_reachable(cfg)
     defer seen.drop()
-    lint_check_reachability(st, output, cfg, seen)
-    lint_check_string_growth(st, output, graph, cfg, seen)
+    lint_check_reachability(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, cfg, seen)
+    lint_check_string_growth(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, graph, cfg, seen)
     let writes = HashSet[i64].create()
     defer writes.drop()
     for block in cfg.blocks {
@@ -324,14 +324,14 @@ fn hir_lint_finish_flow(st: CompilerState, graph: i64) {
         let span = ivec_get(bindings, index)
         let ty = ivec_get(bindings, index + 1)
         let local = HirBinding {
-            name: token_text(token_buffer_of(st), span), span_pos: span, type_id: frontend_hir_type(st, mut types, ty),
+            name: token_text(token_buffer_of(input_scope), span), span_pos: span, type_id: frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, ty),
             is_mut: ivec_get(bindings, index + 2) != 0, is_param: ivec_get(bindings, index + 3) != 0,
             is_mut_self: ivec_get(bindings, index + 4) != 0,
         }
-        lint_check_mutability(st, output, local, writes)
+        lint_check_mutability(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, local, writes)
         let facts = query_hir_type_capability(types.table, local.type_id)
-        if facts.coverage_tag == FACT_COV_EXACT && !facts.is_view && lint_resource(st, ty) {
-            lint_check_resource(st, output, cfg, seen, local)
+        if facts.coverage_tag == FACT_COV_EXACT && !facts.is_view && lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+            lint_check_resource(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, cfg, seen, local)
         }
         index += 5
     }

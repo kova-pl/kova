@@ -26,30 +26,30 @@ import snapshot_body
 
 const AGENT_TRACE_ENV: String = "KOVA_INTERNAL_AGENT_TRACE"
 
-fn snapshot_body_declarations(st: CompilerState, body: SnapshotBody) {
+fn snapshot_body_declarations(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, body: SnapshotBody) {
     let mut id = 0
-    while id < svec_len(decl_table_of(st).fn_names) {
-        let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        let link = kir_function_name(st, svec_get(decl_table_of(st).fn_names, id))
-        let flags = ivec_get(decl_table_of(st).fn_flags, id)
+    while id < svec_len(decl_table_of(decl_scope).fn_names) {
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        let link = kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id))
+        let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
         let mut name = link
         let mut line = 0
-        let mut method = has_receiver(decl_table_of(st), id)
+        let mut method = has_receiver(decl_table_of(decl_scope), id)
         if pos >= 0 {
-            let owner = snapshot_impl_owner(st, pos)
+            let owner = snapshot_impl_owner(input_scope, report_scope, pos)
             method = method || !str_eq(owner, "")
-            name = qualified_name(package_name(st, pos), qualified_name(owner, token_text(token_buffer_of(st), pos)))
-            line = token_line(token_buffer_of(st), pos)
+            name = qualified_name(package_name(input_scope, pos), qualified_name(owner, token_text(token_buffer_of(input_scope), pos)))
+            line = token_line(token_buffer_of(input_scope), pos)
         }
         let mut roots = 0
-        if contains_number(effect_graph_of(st).suspend_roots, id) || is_suspend_primitive(link) { roots = BODY_SUSPENDS }
-        if contains_number(escape_summary_of(st).evacuate_roots, id) { roots = roots | BODY_EVACUATES }
+        if contains_number(effect_graph_of(frame_scope).suspend_roots, id) || is_suspend_primitive(link) { roots = BODY_SUSPENDS }
+        if contains_number(escape_summary_of(frame_scope).evacuate_roots, id) { roots = roots | BODY_EVACUATES }
         body_declaration(body, link, name, method, declared_effect_mask(flags), roots, line)
         id += 1
     }
     let mut effect = 0
-    while effect < ivec_len(escape_summary_of(st).evacuate_roots) {
-        let scope = ivec_get(escape_summary_of(st).evacuate_roots, effect)
+    while effect < ivec_len(escape_summary_of(frame_scope).evacuate_roots) {
+        let scope = ivec_get(escape_summary_of(frame_scope).evacuate_roots, effect)
         if scope <= -2 {
             let link = closure_function_name(-2 - scope)
             body_declaration(body, link, link, false, 0, BODY_EVACUATES, 0)
@@ -57,18 +57,18 @@ fn snapshot_body_declarations(st: CompilerState, body: SnapshotBody) {
         effect += 1
     }
     let mut entry = 0
-    while entry < ivec_len(impl_index_of(st).dyn_contracts) {
-        let ty = ivec_get(impl_index_of(st).dyn_contracts, entry)
-        let trait_ty = type_component(st, ty, 0)
-        let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
-        let owner = qualified_name(package_name(st, pos), token_text(token_buffer_of(st), pos))
-        let names = member_names(st, trait_ty)
+    while entry < ivec_len(impl_index_of(decl_scope).dyn_contracts) {
+        let ty = ivec_get(impl_index_of(decl_scope).dyn_contracts, entry)
+        let trait_ty = type_component(decl_scope, ty, 0)
+        let pos = ivec_get(aggregate_entry(decl_scope, trait_ty), 0)
+        let owner = qualified_name(package_name(input_scope, pos), token_text(token_buffer_of(input_scope), pos))
+        let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
         let mut index = 0
         while index < svec_len(names) {
-            let slot = dyn_contract_slot(st, ty, index)
-            let link = "dyn " + dyn_contract_name(st, ty) + "#" + i64_text(slot)
+            let slot = dyn_contract_slot(decl_scope, ty, index)
+            let link = "dyn " + dyn_contract_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + "#" + i64_text(slot)
             let name = qualified_name(owner, svec_get(names, index))
-            let flags = trait_method_flags(st, trait_ty, index)
+            let flags = trait_method_flags(decl_scope, trait_ty, index)
             body_declaration(body, link, name, false, declared_effect_mask(flags), 0, 0)
             index += 1
         }
@@ -87,37 +87,37 @@ fn snapshot_body_keys(body: SnapshotBody) {
     }
 }
 
-fn snapshot_body_facts(st: CompilerState, syntax_only: bool) -> String {
+fn snapshot_body_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, syntax_only: bool) -> String {
     let unavailable = ",\"body_facts_available\":false,\"call_graph\":[],\"context_uses\":[]," +
         "\"mgr_graph\":{\"nodes\":[],\"edges\":[]},\"inferred_effects\":[]"
-    if error_count(st) != 0 { return unavailable }
+    if error_count(report_scope) != 0 { return unavailable }
     if syntax_only { return unavailable + ",\"body_facts_unavailable_reason\":\"syntax-only\"" }
-    if analysis_index_of(st).snapshot_body_complete == 0 {
-        save_error(st, "E0916", svec_get(analysis_index_of(st).snapshot_files, 0), 1, 1, 0, "Stage-1 body facts are missing")
+    if analysis_index_of(report_scope).snapshot_body_complete == 0 {
+        save_error(report_scope, request_scope, "E0916", svec_get(analysis_index_of(report_scope).snapshot_files, 0), 1, 1, 0, "Stage-1 body facts are missing")
         return unavailable
     }
     let body = body_new()
-    snapshot_body_declarations(st, body)
+    snapshot_body_declarations(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, body)
     snapshot_body_keys(body)
-    body_collect(body, st_snapshot_body_forms(st))
+    body_collect(body, st_snapshot_body_forms(emit_scope))
     if svec_len(body.problem) != 0 {
-        save_error(st, "E0916", svec_get(analysis_index_of(st).snapshot_files, 0), 1, 1, 0,
+        save_error(report_scope, request_scope, "E0916", svec_get(analysis_index_of(report_scope).snapshot_files, 0), 1, 1, 0,
             "Malformed Stage-1 body facts: " + svec_get(body.problem, 0))
         return unavailable
     }
-    let file = svec_get(analysis_index_of(st).snapshot_files, 0)
-    let kir = kir_remove_unreachable(buf_as_str(form_builder_of(st).kir_buf))
-    let pir = stage1_open_pir_source(st, kir, None, file) catch reason {
-        if error_count(st) == 0 { save_error(st, "E0916", file, 1, 1, 0, reason) }
+    let file = svec_get(analysis_index_of(report_scope).snapshot_files, 0)
+    let kir = kir_remove_unreachable(buf_as_str(form_builder_of(emit_scope).kir_buf))
+    let pir = stage1_open_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, kir, None, file) catch reason {
+        if error_count(report_scope) == 0 { save_error(report_scope, request_scope, "E0916", file, 1, 1, 0, reason) }
         return unavailable
     }
     defer pir.destroy()
     let effects = pir_effect_index(pir) catch {
-        save_error(st, "E0916", file, 1, 1, 0, "Missing verified PIR effects")
+        save_error(report_scope, request_scope, "E0916", file, 1, 1, 0, "Missing verified PIR effects")
         return unavailable
     }
     defer effects.drop()
-    if let Some(output) = st_hir_lint_findings(st) { pir_lint_run(st, pir, output) }
+    if let Some(output) = st_hir_lint_findings(report_scope) { pir_lint_run(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pir, output) }
     return ",\"body_facts_available\":true,\"call_graph\":[" + bmeta_join(body.calls, ",") +
         "],\"context_uses\":[" + bmeta_join(body.context, ",") + "],\"mgr_graph\":{\"nodes\":[" +
         bmeta_join(body.nodes, ",") + "],\"edges\":[" + bmeta_join(body.edges, ",") +
@@ -125,34 +125,34 @@ fn snapshot_body_facts(st: CompilerState, syntax_only: bool) -> String {
         ",\"fn_hir_arena_high_watermark\":" + i64_text(pir.fn_hir_high_watermark())
 }
 
-fn snapshot_record(st: CompilerState, file: String) -> i64 {
-    return snapshot_file_record(analysis_index_of(st), file)
+fn snapshot_record(report_scope: ReportScope, file: String) -> i64 {
+    return snapshot_file_record(analysis_index_of(report_scope), file)
 }
 
-fn snapshot_location(st: CompilerState, file: String, line: i64, col: i64, length: i64) -> String {
-    let record: i64 = snapshot_record(st, file)
+fn snapshot_location(report_scope: ReportScope, file: String, line: i64, col: i64, length: i64) -> String {
+    let record: i64 = snapshot_record(report_scope, file)
     let offset: i64 = ivec_get(ivec_get(record, 2), line - 1) + col - 1
     return ",\"file\":" + bmeta_quote(file) + ",\"offset\":" + i64_text(offset) +
         ",\"length\":" + i64_text(length) + ",\"line\":" + i64_text(line) + ",\"col\":" + i64_text(col)
 }
 
-fn snapshot_end(st: CompilerState, pos: i64, file: String, line: i64, col: i64, length: i64) -> String {
+fn snapshot_end(input_scope: InputScope, pos: i64, file: String, line: i64, col: i64, length: i64) -> String {
     let mut i: i64 = pos
     let limit: i64 = pos + 512
-    while i < ivec_len(token_buffer_of(st).tok_kinds) && i < limit && ivec_get(token_buffer_of(st).tok_kinds, i) != 123 &&
-        ivec_get(token_buffer_of(st).tok_kinds, i) != 59 && ivec_get(token_buffer_of(st).tok_kinds, i) != 0 {
+    while i < ivec_len(token_buffer_of(input_scope).tok_kinds) && i < limit && ivec_get(token_buffer_of(input_scope).tok_kinds, i) != 123 &&
+        ivec_get(token_buffer_of(input_scope).tok_kinds, i) != 59 && ivec_get(token_buffer_of(input_scope).tok_kinds, i) != 0 {
         i += 1
     }
-    if i < ivec_len(token_buffer_of(st).tok_kinds) && ivec_get(token_buffer_of(st).tok_kinds, i) == 123 {
+    if i < ivec_len(token_buffer_of(input_scope).tok_kinds) && ivec_get(token_buffer_of(input_scope).tok_kinds, i) == 123 {
         let mut depth: i64 = 0
-        while i < ivec_len(token_buffer_of(st).tok_kinds) {
-            let kind: i64 = ivec_get(token_buffer_of(st).tok_kinds, i)
+        while i < ivec_len(token_buffer_of(input_scope).tok_kinds) {
+            let kind: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i)
             if kind == 123 { depth += 1 }
             if kind == 125 {
                 depth -= 1
                 if depth == 0 {
-                    return ",\"end_line\":" + i64_text(token_line(token_buffer_of(st), i)) +
-                        ",\"end_col\":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, i) + 1)
+                    return ",\"end_line\":" + i64_text(token_line(token_buffer_of(input_scope), i)) +
+                        ",\"end_col\":" + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, i) + 1)
                 }
             }
             if kind == 0 { break }
@@ -170,21 +170,21 @@ fn snapshot_effects(flags: i64) -> String {
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn snapshot_deprecated_text(st: CompilerState, annotation: i64) -> String {
+fn snapshot_deprecated_text(input_scope: InputScope, annotation: i64) -> String {
     if annotation == 0 { return "" }
-    let note: i64 = annotation_arg(st, annotation, "note")
-    if note >= 0 { return token_text(token_buffer_of(st), note) }
-    let since: i64 = annotation_arg(st, annotation, "since")
-    if since >= 0 { return "since " + token_text(token_buffer_of(st), since) }
+    let note: i64 = annotation_arg(input_scope, annotation, "note")
+    if note >= 0 { return token_text(token_buffer_of(input_scope), note) }
+    let since: i64 = annotation_arg(input_scope, annotation, "since")
+    if since >= 0 { return "since " + token_text(token_buffer_of(input_scope), since) }
     return "deprecated"
 }
 
-fn snapshot_deprecated(st: CompilerState, subject: i64) -> String {
-    return snapshot_deprecated_text(st, annotation_named(st, subject, "deprecated"))
+fn snapshot_deprecated(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> String {
+    return snapshot_deprecated_text(input_scope, annotation_named(decl_scope, subject, "deprecated"))
 }
 
-fn snapshot_deprecated_function(st: CompilerState, name_pos: i64) -> String {
-    return snapshot_deprecated_text(st, annotation_named(st, function_subject(st, name_pos), "deprecated"))
+fn snapshot_deprecated_function(input_scope: InputScope, decl_scope: DeclScope, name_pos: i64) -> String {
+    return snapshot_deprecated_text(input_scope, annotation_named(decl_scope, function_subject(input_scope, name_pos), "deprecated"))
 }
 
 fn snapshot_module_doc(record: i64) -> String {
@@ -216,19 +216,19 @@ fn agent_trace_enabled() -> bool {
     return str_eq(unsafe { keel_env_get(AGENT_TRACE_ENV) }, "1")
 }
 
-fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
-    return snapshot_diagnostics_with_trace(st, legacy, agent_trace_enabled())
+fn snapshot_diagnostics(report_scope: ReportScope, legacy: bool) -> String {
+    return snapshot_diagnostics_with_trace(report_scope, legacy, agent_trace_enabled())
 }
 
-fn snapshot_diagnostics_with_trace(st: CompilerState, legacy: bool, include_trace: bool) -> String {
+fn snapshot_diagnostics_with_trace(report_scope: ReportScope, legacy: bool, include_trace: bool) -> String {
     let output = svec_new()
-    append_snapshot_diagnostics(st, legacy, output, include_trace)
+    append_snapshot_diagnostics(report_scope, legacy, output, include_trace)
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn append_snapshot_diagnostics(st: CompilerState, legacy: bool, output: i64, include_trace: bool) {
-    for i in 0..(ivec_len(diagnostic_bag_of(st).diagnostic_spans) / 3) {
-        let _diag = svec_push(output, snapshot_diagnostic_json(snapshot_diagnostic(st, i, include_trace), legacy))
+fn append_snapshot_diagnostics(report_scope: ReportScope, legacy: bool, output: i64, include_trace: bool) {
+    for i in 0..(ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) / 3) {
+        let _diag = svec_push(output, snapshot_diagnostic_json(snapshot_diagnostic(report_scope, i, include_trace), legacy))
     }
 }
 
@@ -246,16 +246,16 @@ struct SnapshotDiagnostic {
     trace: Option[String],
 }
 
-fn snapshot_diagnostic(st: CompilerState, index: i64, include_trace: bool) -> SnapshotDiagnostic {
+fn snapshot_diagnostic(report_scope: ReportScope, index: i64, include_trace: bool) -> SnapshotDiagnostic {
     let text = index * 4
     let span = index * 3
-    let file = svec_get(diagnostic_bag_of(st).diagnostic_strings, text)
-    let line = ivec_get(diagnostic_bag_of(st).diagnostic_spans, span)
-    let col = ivec_get(diagnostic_bag_of(st).diagnostic_spans, span + 1)
-    let record = snapshot_record(st, file)
-    let code = svec_get(diagnostic_bag_of(st).diagnostic_strings, text + 1)
-    let mut trace = st_diagnostic_traces(st).get(span)
-    let mut message = svec_get(diagnostic_bag_of(st).diagnostic_strings, text + 2)
+    let file = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text)
+    let line = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, span)
+    let col = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, span + 1)
+    let record = snapshot_record(report_scope, file)
+    let code = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 1)
+    let mut trace = st_diagnostic_traces(report_scope).get(span)
+    let mut message = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 2)
     // The I/O effect checker embeds its call chain in the diagnostic text.
     if include_trace && code == "E0238" && trace.is_none() {
         if let Some(parts) = split_once(message, ": ") {
@@ -267,12 +267,12 @@ fn snapshot_diagnostic(st: CompilerState, index: i64, include_trace: bool) -> Sn
     if !include_trace && code != "E0975" {
         if let Some(note) = trace { message = message + " (" + note + ")" }
     }
-    let identity = st_diagnostic_identities(st).index_get(index)
+    let identity = st_diagnostic_identities(report_scope).index_get(index)
     return SnapshotDiagnostic {
         reason: identity.reason, origin_code: identity.origin_code,
         file: file, code: code,
-        message: message, severity: svec_get(diagnostic_bag_of(st).diagnostic_strings, text + 3),
-        line: line, col: col, length: ivec_get(diagnostic_bag_of(st).diagnostic_spans, span + 2),
+        message: message, severity: svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 3),
+        line: line, col: col, length: ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, span + 2),
         offset: ivec_get(ivec_get(record, 2), line - 1) + col - 1,
         trace: if include_trace { trace } else { None },
     }
@@ -306,42 +306,42 @@ struct CheckDiagnosticSnapshot {
     include_trace: bool,
 }
 
-fn check_diagnostic_snapshot(st: CompilerState, path: String, verify: bool, human: bool) -> CheckDiagnosticSnapshot {
-    let before_verification = ivec_len(diagnostic_bag_of(st).diagnostic_spans) / 3
-    hir_modal_check_trap_decisions(st)
+fn check_diagnostic_snapshot(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, verify: bool, human: bool) -> CheckDiagnosticSnapshot {
+    let before_verification = ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) / 3
+    hir_modal_check_trap_decisions(input_scope, decl_scope, frame_scope, report_scope, request_scope)
     let lints = Vec[DriverToolDiagnostic].new()
-    hir_lint_collect(st, lints)
-    lint_unfulfilled_expects(st)
+    hir_lint_collect(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, lints)
+    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
     let include_trace = human || agent_trace_enabled()
     let diagnostics = Vec[SnapshotDiagnostic].new()
-    for i in 0..(ivec_len(diagnostic_bag_of(st).diagnostic_spans) / 3) {
-        diagnostics.push(snapshot_diagnostic(st, i, include_trace))
+    for i in 0..(ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) / 3) {
+        diagnostics.push(snapshot_diagnostic(report_scope, i, include_trace))
     }
     let sources = Vec[CheckDiagnosticSource].new()
     if verify {
         // Diagnostics raised by verification can refer to any loaded file.
         // Keep the line starts used for their offsets without the source text.
-        for i in 0..svec_len(analysis_index_of(st).snapshot_files) {
-            let offsets = ivec_get(ivec_get(analysis_index_of(st).snapshot_file_records, i), 2)
+        for i in 0..svec_len(analysis_index_of(report_scope).snapshot_files) {
+            let offsets = ivec_get(ivec_get(analysis_index_of(report_scope).snapshot_file_records, i), 2)
             let lines = Vec[i64].with_capacity(ivec_len(offsets))
             for j in 0..ivec_len(offsets) { lines.push(ivec_get(offsets, j)) }
-            sources.push(CheckDiagnosticSource { file: svec_get(analysis_index_of(st).snapshot_files, i), lines: lines })
+            sources.push(CheckDiagnosticSource { file: svec_get(analysis_index_of(report_scope).snapshot_files, i), lines: lines })
         }
     }
     return CheckDiagnosticSnapshot {
-        file: diagnostic_file(analysis_index_of(st), path), errors: error_count(st), diagnostics: diagnostics,
+        file: diagnostic_file(analysis_index_of(report_scope), path), errors: error_count(report_scope), diagnostics: diagnostics,
         before_verification: before_verification, sources: sources, lints: lints, include_trace: include_trace,
     }
 }
 
-fn check_diagnostic_json(snapshot: CheckDiagnosticSnapshot, verifier: CompilerState, collection: bool) -> String {
+fn check_diagnostic_json(report_scope: ReportScope, snapshot: CheckDiagnosticSnapshot, collection: bool) -> String {
     let output = svec_new()
     // Preserve the order of compilation, verification, and finalization diagnostics.
     for i in 0..snapshot.before_verification {
         let _diag = svec_push(output, snapshot_diagnostic_json(snapshot.diagnostics.index_get(i), !collection))
     }
-    for i in 0..(ivec_len(diagnostic_bag_of(verifier).diagnostic_spans) / 3) {
-        let mut diag = snapshot_diagnostic(verifier, i, snapshot.include_trace)
+    for i in 0..(ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) / 3) {
+        let mut diag = snapshot_diagnostic(report_scope, i, snapshot.include_trace)
         for source in snapshot.sources {
             if source.file == diag.file {
                 diag.offset = (source.lines.get(diag.line - 1) ?? 0) + diag.col - 1
@@ -358,15 +358,15 @@ fn check_diagnostic_json(snapshot: CheckDiagnosticSnapshot, verifier: CompilerSt
         // The collection driver and relocatable cache only consume these arrays.
         return "{\"diagnostics\":" + rows + ",\"lints\":" + lint_snapshot_json(snapshot.lints) + "}"
     }
-    return diagnostic_envelope(snapshot.file, snapshot.errors + error_count(verifier), rows)
+    return diagnostic_envelope(snapshot.file, snapshot.errors + error_count(report_scope), rows)
 }
 
-fn snapshot_files_json(st: CompilerState, include_kir_paths: bool) -> String {
+fn snapshot_files_json(input_scope: InputScope, emit_scope: EmitScope, report_scope: ReportScope, include_kir_paths: bool) -> String {
     let output: i64 = svec_new()
     let mut lazy_index = 0
     let mut i: i64 = 0
-    while i < svec_len(analysis_index_of(st).snapshot_files) {
-        let record: i64 = ivec_get(analysis_index_of(st).snapshot_file_records, i)
+    while i < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let record: i64 = ivec_get(analysis_index_of(report_scope).snapshot_file_records, i)
         let imports: i64 = ivec_get(record, 1)
         let names: i64 = svec_new()
         let declarations: i64 = svec_new()
@@ -379,15 +379,15 @@ fn snapshot_files_json(st: CompilerState, include_kir_paths: bool) -> String {
             let start: i64 = ivec_get(positions, j * 2)
             let end: i64 = ivec_get(positions, j * 2 + 1)
             // Snapshot files and lazy import positions both follow lexer order.
-            while lazy_index < ivec_len(token_buffer_of(st).lazy_import_positions) &&
-                ivec_get(token_buffer_of(st).lazy_import_positions, lazy_index) < start { lazy_index += 1 }
-            let is_lazy = lazy_index < ivec_len(token_buffer_of(st).lazy_import_positions) &&
-                ivec_get(token_buffer_of(st).lazy_import_positions, lazy_index) == start
-            let offset: i64 = token_offset(st, start)
-            let length: i64 = token_offset(st, end) - offset
-            let location: String = ",\"file\":" + bmeta_quote(svec_get(analysis_index_of(st).snapshot_files, i)) +
-                ",\"line\":" + i64_text(token_line(token_buffer_of(st), start)) +
-                ",\"col\":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, start)) +
+            while lazy_index < ivec_len(token_buffer_of(input_scope).lazy_import_positions) &&
+                ivec_get(token_buffer_of(input_scope).lazy_import_positions, lazy_index) < start { lazy_index += 1 }
+            let is_lazy = lazy_index < ivec_len(token_buffer_of(input_scope).lazy_import_positions) &&
+                ivec_get(token_buffer_of(input_scope).lazy_import_positions, lazy_index) == start
+            let offset: i64 = token_offset(input_scope, report_scope, start)
+            let length: i64 = token_offset(input_scope, report_scope, end) - offset
+            let location: String = ",\"file\":" + bmeta_quote(svec_get(analysis_index_of(report_scope).snapshot_files, i)) +
+                ",\"line\":" + i64_text(token_line(token_buffer_of(input_scope), start)) +
+                ",\"col\":" + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, start)) +
                 ",\"offset\":" + i64_text(offset) + ",\"length\":" + i64_text(length)
             let _declaration: i64 = svec_push(declarations, "{\"path\":" + bmeta_quote(svec_get(imports, j)) +
                 ",\"alias\":" + bmeta_quote(alias) + location +
@@ -395,8 +395,8 @@ fn snapshot_files_json(st: CompilerState, include_kir_paths: bool) -> String {
                 ",\"resolved_path\":" + bmeta_quote(resolved) + "}")
             j += 1
         }
-        let path = svec_get(analysis_index_of(st).snapshot_files, i)
-        let kir_path = if include_kir_paths { st_kir_source_paths(st).get(path) ?? path } else { "" }
+        let path = svec_get(analysis_index_of(report_scope).snapshot_files, i)
+        let kir_path = if include_kir_paths { st_kir_source_paths(emit_scope).get(path) ?? path } else { "" }
         let kir_field = if kir_path == "" { "" } else { ",\"kir_path\":" + bmeta_quote(kir_path) }
         let _file: i64 = svec_push(output, "{\"path\":" + bmeta_quote(path) + kir_field +
             ",\"package\":" + bmeta_quote(svec_get(ivec_get(record, 0), 1)) +
@@ -439,69 +439,69 @@ fn snapshot_doc(record: i64, line: i64) -> String {
     return buf_as_str(out)
 }
 
-fn snapshot_symbol(st: CompilerState, output: i64, pos: i64, kind: String, name: String, owner: String,
+fn snapshot_symbol(input_scope: InputScope, report_scope: ReportScope, output: i64, pos: i64, kind: String, name: String, owner: String,
                    signature: String, ty: String, is_pub: bool, has_doc: bool,
                    effects: String, deprecated: String) {
-    snapshot_symbol_with_ownership(st, output, pos, kind, name, owner, signature, ty, is_pub, has_doc,
+    snapshot_symbol_with_ownership(input_scope, report_scope, output, pos, kind, name, owner, signature, ty, is_pub, has_doc,
         effects, deprecated, "")
 }
 
-fn snapshot_symbol_with_ownership(st: CompilerState, output: i64, pos: i64, kind: String, name: String, owner: String,
+fn snapshot_symbol_with_ownership(input_scope: InputScope, report_scope: ReportScope, output: i64, pos: i64, kind: String, name: String, owner: String,
                                   signature: String, ty: String, is_pub: bool, has_doc: bool,
                                   effects: String, deprecated: String, ownership: String) {
     if pos < 0 { return }
-    let file: String = svec_get(token_buffer_of(st).tok_files, pos)
-    let record: i64 = snapshot_record(st, file)
+    let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let record: i64 = snapshot_record(report_scope, file)
     if record == 0 { return }
-    let line: i64 = token_line(token_buffer_of(st), pos)
-    let col: i64 = ivec_get(token_buffer_of(st).tok_cols, pos)
+    let line: i64 = token_line(token_buffer_of(input_scope), pos)
+    let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
     let mut doc: String = ""
     if has_doc { doc = snapshot_doc(record, line) }
-    let qualified: String = qualified_name(package_name(st, pos), qualified_name(owner, name))
+    let qualified: String = qualified_name(package_name(input_scope, pos), qualified_name(owner, name))
     let _symbol: i64 = svec_push(output, "{\"kind\":" + bmeta_quote(kind) + ",\"name\":" + bmeta_quote(name) +
         ",\"qualified_name\":" + bmeta_quote(qualified) + ",\"owner\":" + bmeta_quote(owner) +
         ",\"signature\":" + bmeta_quote(signature) +
         ",\"type\":" + bmeta_quote(ty) + ",\"doc\":" + bmeta_quote(doc) + ",\"is_pub\":" + bmeta_bool(is_pub) +
         ",\"effects\":" + effects + ",\"deprecated\":" + bmeta_quote(deprecated) +
         (if ownership == "" { "" } else { ",\"ownership\":" + bmeta_quote(ownership) }) +
-        snapshot_location(st, file, line, col, str_len(token_text(token_buffer_of(st), pos))) +
-        snapshot_end(st, pos, file, line, col, str_len(token_text(token_buffer_of(st), pos))) + "}")
+        snapshot_location(report_scope, file, line, col, str_len(token_text(token_buffer_of(input_scope), pos))) +
+        snapshot_end(input_scope, pos, file, line, col, str_len(token_text(token_buffer_of(input_scope), pos))) + "}")
 }
 
-fn snapshot_type(st: CompilerState, ty: i64, start: i64, end: i64) -> String {
-    if ty >= 0 { return bmeta_type(st, ty) }
-    if start >= 0 && start < end { return bmeta_type_tokens(st, start, end) }
+fn snapshot_type(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64, start: i64, end: i64) -> String {
+    if ty >= 0 { return bmeta_type(input_scope, decl_scope, emit_scope, ty) }
+    if start >= 0 && start < end { return bmeta_type_tokens(input_scope, start, end) }
     return ""
 }
 
-fn snapshot_impl_head(st: CompilerState, start: i64, end: i64) -> String {
+fn snapshot_impl_head(input_scope: InputScope, start: i64, end: i64) -> String {
     let mut i: i64 = start + 1
-    while i < end && ivec_get(token_buffer_of(st).tok_kinds, i) != 123 { i += 1 }
-    return bmeta_type_tokens(st, start + 1, i)
+    while i < end && ivec_get(token_buffer_of(input_scope).tok_kinds, i) != 123 { i += 1 }
+    return bmeta_type_tokens(input_scope, start + 1, i)
 }
 
-fn snapshot_impl_owner(st: CompilerState, pos: i64) -> String {
+fn snapshot_impl_owner(input_scope: InputScope, report_scope: ReportScope, pos: i64) -> String {
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_impls) {
-        let first: i64 = ivec_get(analysis_index_of(st).snapshot_impls, i)
-        let end: i64 = ivec_get(analysis_index_of(st).snapshot_impls, i + 1)
-        if pos > first && pos < end { return snapshot_impl_head(st, first, end) }
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_impls) {
+        let first: i64 = ivec_get(analysis_index_of(report_scope).snapshot_impls, i)
+        let end: i64 = ivec_get(analysis_index_of(report_scope).snapshot_impls, i + 1)
+        if pos > first && pos < end { return snapshot_impl_head(input_scope, first, end) }
         i += 3
     }
     return ""
 }
 
-fn snapshot_type_ownership(st: CompilerState, ty: i64) -> String {
-    let qualifier = managed_ref_kind(st, ty)
+fn snapshot_type_ownership(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> String {
+    let qualifier = managed_ref_kind(decl_scope, ty)
     if qualifier == HIR_REF_MUT { return "ref mut" }
     if qualifier == HIR_REF_FROZEN { return "ref frozen" }
     if qualifier != HIR_REF_NONE { return "ref" }
-    return if type_is_unique(st, ty) { "unique" } else { "" }
+    return if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { "unique" } else { "" }
 }
 
-fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64, flags: i64, include_ownership: bool) {
+fn snapshot_fn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: i64, pos: i64, owner: String, sig: i64, flags: i64, include_ownership: bool) {
     if pos < 0 || sig == 0 { return }
-    let name: String = token_text(token_buffer_of(st), pos)
+    let name: String = token_text(token_buffer_of(input_scope), pos)
     let params: i64 = ivec_get(sig, 1)
     let types: i64 = svec_new()
     let declarations: i64 = svec_new()
@@ -510,9 +510,9 @@ fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64
     let mut i: i64 = 0
     while i < ivec_len(params) {
         let param: i64 = ivec_get(params, i)
-        let param_name: String = token_text(token_buffer_of(st), param)
+        let param_name: String = token_text(token_buffer_of(input_scope), param)
         let param_type = ivec_get(ivec_get(sig, 0), i)
-        let mut ty: String = snapshot_type(st, param_type,
+        let mut ty: String = snapshot_type(input_scope, decl_scope, emit_scope, param_type,
             ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
         if str_eq(ty, "") && str_eq(param_name, "self") { ty = "Self" }
         let declaration: String = param_name + ": " + ty
@@ -523,54 +523,54 @@ fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64
             let mode = if ivec_get(moves, i) != 0 { "move" }
                 else if receiver && ivec_get(ivec_get(sig, 2), i) != 0 { "mut" }
                 else if receiver { "read-only" }
-                else { snapshot_type_ownership(st, param_type) }
+                else { snapshot_type_ownership(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, param_type) }
             if mode != "" { let _fact = svec_push(ownership, param_name + ": " + mode) }
         }
-        snapshot_symbol(st, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false,
-            token_line(token_buffer_of(st), param) != token_line(token_buffer_of(st), pos), "[]", "")
+        snapshot_symbol(input_scope, report_scope, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false,
+            token_line(token_buffer_of(input_scope), param) != token_line(token_buffer_of(input_scope), pos), "[]", "")
         i += 1
     }
     let result_type = ivec_get(sig, 6)
-    let result: String = snapshot_type(st, result_type, ivec_get(sig, 5), ivec_get(sig, 9))
+    let result: String = snapshot_type(input_scope, decl_scope, emit_scope, result_type, ivec_get(sig, 5), ivec_get(sig, 9))
     if include_ownership {
-        let mode = snapshot_type_ownership(st, result_type)
+        let mode = snapshot_type_ownership(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_type)
         if mode != "" { let _fact = svec_push(ownership, "return: " + mode) }
     }
     let mut end_name: i64 = pos + 1
-    while end_name < ivec_get(sig, 9) && ivec_get(token_buffer_of(st).tok_kinds, end_name) != 40 { end_name += 1 }
-    let display_name: String = bmeta_type_tokens(st, pos, end_name)
+    while end_name < ivec_get(sig, 9) && ivec_get(token_buffer_of(input_scope).tok_kinds, end_name) != 40 { end_name += 1 }
+    let display_name: String = bmeta_type_tokens(input_scope, pos, end_name)
     let signature: String = "fn " + display_name + "(" + bmeta_join(declarations, ", ") + ") -> " + result
-    snapshot_symbol_with_ownership(st, output, pos, "fn", name, owner, signature,
+    snapshot_symbol_with_ownership(input_scope, report_scope, output, pos, "fn", name, owner, signature,
         "fn(" + bmeta_join(types, ", ") + ") -> " + result, has_decl_flag(flags, 16), true,
-        snapshot_effects(flags), snapshot_deprecated_function(st, pos),
+        snapshot_effects(flags), snapshot_deprecated_function(input_scope, decl_scope, pos),
         if include_ownership { bmeta_join(ownership, ", ") } else { "" })
 }
 
-fn snapshot_fields(st: CompilerState, output: i64, owner: String, entry: i64) {
+fn snapshot_fields(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, report_scope: ReportScope, output: i64, owner: String, entry: i64) {
     let fields: i64 = ivec_get(entry, 12)
     let types: i64 = ivec_get(entry, 3)
     let flags: i64 = ivec_get(entry, 8)
     let spans: i64 = ivec_get(entry, 9)
-    let line: i64 = token_line(token_buffer_of(st), ivec_get(entry, 0))
+    let line: i64 = token_line(token_buffer_of(input_scope), ivec_get(entry, 0))
     let mut i: i64 = 0
     while i < ivec_len(fields) {
         let pos: i64 = ivec_get(ivec_get(fields, i), 0)
-        let name: String = token_text(token_buffer_of(st), pos)
-        let ty: String = snapshot_type(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
-        snapshot_symbol(st, output, pos, "field", name, owner, name + ": " + ty, ty,
-            has_decl_flag(ivec_get(flags, i), 16), token_line(token_buffer_of(st), pos) != line, "[]",
-            snapshot_deprecated(st, pos))
+        let name: String = token_text(token_buffer_of(input_scope), pos)
+        let ty: String = snapshot_type(input_scope, decl_scope, emit_scope, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        snapshot_symbol(input_scope, report_scope, output, pos, "field", name, owner, name + ": " + ty, ty,
+            has_decl_flag(ivec_get(flags, i), 16), token_line(token_buffer_of(input_scope), pos) != line, "[]",
+            snapshot_deprecated(input_scope, decl_scope, pos))
         i += 1
     }
 }
 
-fn snapshot_enum_fields(st: CompilerState, output: i64, owner: String, entry: i64, public: bool) {
+fn snapshot_enum_fields(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, report_scope: ReportScope, output: i64, owner: String, entry: i64, public: bool) {
     let variants: i64 = ivec_get(entry, 12)
     let mut i: i64 = 0
     while i < ivec_len(variants) {
         let variant: i64 = ivec_get(variants, i)
         let parent: i64 = ivec_get(variant, 0)
-        let qualifier: String = qualified_name(owner, token_text(token_buffer_of(st), parent))
+        let qualifier: String = qualified_name(owner, token_text(token_buffer_of(input_scope), parent))
         let names: i64 = ivec_get(variant, 3)
         let types: i64 = ivec_get(ivec_get(entry, 3), i)
         let spans: i64 = ivec_get(ivec_get(entry, 9), i)
@@ -579,9 +579,9 @@ fn snapshot_enum_fields(st: CompilerState, output: i64, owner: String, entry: i6
             let name: String = svec_get(names, j)
             if !str_eq(name, "") {
                 let pos: i64 = ivec_get(ivec_get(variant, 4), j)
-                let ty: String = snapshot_type(st, ivec_get(types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))
-                snapshot_symbol(st, output, pos, "field", name, qualifier, name + ": " + ty, ty, public,
-                    token_line(token_buffer_of(st), pos) != token_line(token_buffer_of(st), parent), "[]", snapshot_deprecated(st, pos))
+                let ty: String = snapshot_type(input_scope, decl_scope, emit_scope, ivec_get(types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))
+                snapshot_symbol(input_scope, report_scope, output, pos, "field", name, qualifier, name + ": " + ty, ty, public,
+                    token_line(token_buffer_of(input_scope), pos) != token_line(token_buffer_of(input_scope), parent), "[]", snapshot_deprecated(input_scope, decl_scope, pos))
             }
             j += 1
         }
@@ -589,188 +589,188 @@ fn snapshot_enum_fields(st: CompilerState, output: i64, owner: String, entry: i6
     }
 }
 
-fn snapshot_nominal(st: CompilerState, output: i64, entry: i64, include_ownership: bool) {
+fn snapshot_nominal(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: i64, entry: i64, include_ownership: bool) {
     let pos: i64 = ivec_get(entry, 0)
     if entry == 0 || pos < 0 { return }
-    let name: String = token_text(token_buffer_of(st), pos)
+    let name: String = token_text(token_buffer_of(input_scope), pos)
     let category: i64 = ivec_get(entry, 1)
     let mut kind: String = "struct"
     if category == 3 { kind = "enum" }
     if category == 7 { kind = "trait" }
     let public: bool = has_decl_flag(ivec_get(entry, 7), 16)
-    snapshot_symbol(st, output, pos, kind, name, "", kind + " " + name, name, public, true, "[]",
-        snapshot_deprecated(st, pos))
+    snapshot_symbol(input_scope, report_scope, output, pos, kind, name, "", kind + " " + name, name, public, true, "[]",
+        snapshot_deprecated(input_scope, decl_scope, pos))
     if category < 3 {
-        snapshot_fields(st, output, name, entry)
+        snapshot_fields(input_scope, decl_scope, emit_scope, report_scope, output, name, entry)
     } else if category == 3 {
-        snapshot_enum_fields(st, output, name, entry, public)
+        snapshot_enum_fields(input_scope, decl_scope, emit_scope, report_scope, output, name, entry, public)
     } else if category == 7 {
         let methods: i64 = ivec_get(entry, 3)
         let mut i: i64 = 0
         while i < ivec_len(methods) {
             let sig: i64 = ivec_get(methods, i)
-            snapshot_fn(st, output, ivec_get(sig, 13), name, sig, ivec_get(ivec_get(entry, 8), i), include_ownership)
+            snapshot_fn(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, ivec_get(sig, 13), name, sig, ivec_get(ivec_get(entry, 8), i), include_ownership)
             i += 1
         }
         let associated: i64 = ivec_get(entry, 14)
         i = 0
         while i < ivec_len(associated) {
             let binding: i64 = ivec_get(associated, i)
-            let member: String = token_text(token_buffer_of(st), binding)
+            let member: String = token_text(token_buffer_of(input_scope), binding)
             let bound: i64 = ivec_get(ivec_get(entry, 11), i)
             let mut ty: String = ""
-            if bound >= 0 { ty = aggregate_name(st, bound) }
+            if bound >= 0 { ty = aggregate_name(decl_scope, bound) }
             let mut signature: String = "type " + member
             if !str_eq(ty, "") { signature = signature + ": " + ty }
-            snapshot_symbol(st, output, binding, "type", member, name, signature, ty, public,
-                token_line(token_buffer_of(st), binding) != token_line(token_buffer_of(st), pos), "[]", snapshot_deprecated(st, binding))
+            snapshot_symbol(input_scope, report_scope, output, binding, "type", member, name, signature, ty, public,
+                token_line(token_buffer_of(input_scope), binding) != token_line(token_buffer_of(input_scope), pos), "[]", snapshot_deprecated(input_scope, decl_scope, binding))
             i += 1
         }
     }
 }
 
-fn snapshot_fn_with_anchors(st: CompilerState, output: i64, anchors: SnapshotObsAnchors,
+fn snapshot_fn_with_anchors(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: i64, anchors: SnapshotObsAnchors,
                             pos: i64, sig: i64, flags: i64, include_ownership: bool) {
-    let owner = snapshot_impl_owner(st, pos)
-    snapshot_fn(st, output, pos, owner, sig, flags, include_ownership)
-    snapshot_function_anchors(st, anchors, pos, owner, sig)
+    let owner = snapshot_impl_owner(input_scope, report_scope, pos)
+    snapshot_fn(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, pos, owner, sig, flags, include_ownership)
+    snapshot_function_anchors(input_scope, decl_scope, report_scope, anchors, pos, owner, sig)
 }
 
-fn snapshot_fns(st: CompilerState, output: i64, anchors: SnapshotObsAnchors, include_ownership: bool) {
+fn snapshot_fns(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: i64, anchors: SnapshotObsAnchors, include_ownership: bool) {
     let mut i: i64 = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        let declaration: i64 = ivec_get(decl_table_of(st).declarations, i)
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration: i64 = ivec_get(decl_table_of(decl_scope).declarations, i)
         if ivec_get(declaration, 4) == 0 {
             let id: i64 = ivec_get(declaration, 0)
-            let pos: i64 = ivec_get(decl_table_of(st).fn_positions, id)
-            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(declaration, 1), ivec_get(decl_table_of(st).fn_flags, id), include_ownership)
+            let pos: i64 = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+            snapshot_fn_with_anchors(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, anchors, pos, ivec_get(declaration, 1), ivec_get(decl_table_of(decl_scope).fn_flags, id), include_ownership)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).fn_templates) {
-        let template: i64 = ivec_get(specialization_queue_of(st).fn_templates, i)
+    while i < ivec_len(specialization_queue_of(decl_scope).fn_templates) {
+        let template: i64 = ivec_get(specialization_queue_of(decl_scope).fn_templates, i)
         let pos: i64 = ivec_get(template, 0)
-        snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(template, 3), ivec_get(template, 6), include_ownership)
+        snapshot_fn_with_anchors(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, anchors, pos, ivec_get(template, 3), ivec_get(template, 6), include_ownership)
         i += 1
     }
     i = 0
-    while i < ivec_len(impl_index_of(st).trait_implementations) {
-        let entry: i64 = ivec_get(impl_index_of(st).trait_implementations, i)
+    while i < ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        let entry: i64 = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
         let methods: i64 = ivec_get(entry, 6)
         let mut j: i64 = 0
         while ivec_get(entry, 8) == 0 && j < ivec_len(methods) {
             let method: i64 = ivec_get(methods, j)
             let pos: i64 = ivec_get(method, 0)
-            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(method, 2), ivec_get(method, 1), include_ownership)
+            snapshot_fn_with_anchors(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, anchors, pos, ivec_get(method, 2), ivec_get(method, 1), include_ownership)
             j += 1
         }
         i += 1
     }
 }
 
-fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i64, include_ownership: bool) -> String {
+fn snapshot_symbols(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, anchors: SnapshotObsAnchors, sensitive: i64, include_ownership: bool) -> String {
     let output: i64 = svec_new()
-    let table: i64 = aggregate_table(type_store_of(st))
+    let table: i64 = aggregate_table(type_store_of(decl_scope))
     let mut i: i64 = 0
     while i < ivec_len(table) {
         let entry: i64 = ivec_get(table, i)
         let kind: i64 = ivec_get(entry, 1)
         if ((kind >= 1 && kind <= 3) || kind == 7) && ivec_get(entry, 5) == 0 {
-            snapshot_nominal(st, output, entry, include_ownership)
-            snapshot_sensitive_type(st, sensitive, entry)
+            snapshot_nominal(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, entry, include_ownership)
+            snapshot_sensitive_type(input_scope, decl_scope, sensitive, entry)
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
-        let entry = ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i), 5)
-        snapshot_nominal(st, output, entry, include_ownership)
-        snapshot_sensitive_type(st, sensitive, entry)
+    while i < ivec_len(specialization_queue_of(decl_scope).aggregate_templates) {
+        let entry = ivec_get(ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i), 5)
+        snapshot_nominal(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, entry, include_ownership)
+        snapshot_sensitive_type(input_scope, decl_scope, sensitive, entry)
         i += 1
     }
     i = 0
-    while i < ivec_len(type_store_of(st).type_aliases) {
-        let alias: i64 = ivec_get(type_store_of(st).type_aliases, i)
+    while i < ivec_len(type_store_of(decl_scope).type_aliases) {
+        let alias: i64 = ivec_get(type_store_of(decl_scope).type_aliases, i)
         let pos: i64 = ivec_get(alias, 0)
-        let name: String = token_text(token_buffer_of(st), pos)
-        let ty: String = snapshot_type(st, ivec_get(alias, 5), ivec_get(alias, 2), ivec_get(alias, 6))
-        snapshot_symbol(st, output, pos, "type", name, "", "type " + name + " = " + ty, ty,
-            has_decl_flag(ivec_get(alias, 3), 16), true, "[]", snapshot_deprecated(st, pos))
+        let name: String = token_text(token_buffer_of(input_scope), pos)
+        let ty: String = snapshot_type(input_scope, decl_scope, emit_scope, ivec_get(alias, 5), ivec_get(alias, 2), ivec_get(alias, 6))
+        snapshot_symbol(input_scope, report_scope, output, pos, "type", name, "", "type " + name + " = " + ty, ty,
+            has_decl_flag(ivec_get(alias, 3), 16), true, "[]", snapshot_deprecated(input_scope, decl_scope, pos))
         i += 1
     }
     i = 0
-    while i < ivec_len(const_table_of(st).comptime_constants) {
-        let entry: i64 = ivec_get(const_table_of(st).comptime_constants, i)
+    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
+        let entry: i64 = ivec_get(const_table_of(decl_scope).comptime_constants, i)
         let pos: i64 = ivec_get(entry, 0)
-        let name: String = token_text(token_buffer_of(st), pos)
+        let name: String = token_text(token_buffer_of(input_scope), pos)
         let mut ty: i64 = ivec_get(entry, 3)
-        if ty < 0 && ivec_get(entry, 4) == 2 { ty = comptime_load(st, ivec_get(entry, 5)).ty }
-        let type_text: String = snapshot_type(st, ty, -1, -1)
-        snapshot_symbol(st, output, pos, "const", name, "", "const " + name + ": " + type_text, type_text,
-            has_decl_flag(ivec_get(entry, 6), 16), true, "[]", snapshot_deprecated(st, pos))
+        if ty < 0 && ivec_get(entry, 4) == 2 { ty = comptime_load(eval_scope, ivec_get(entry, 5)).ty }
+        let type_text: String = snapshot_type(input_scope, decl_scope, emit_scope, ty, -1, -1)
+        snapshot_symbol(input_scope, report_scope, output, pos, "const", name, "", "const " + name + ": " + type_text, type_text,
+            has_decl_flag(ivec_get(entry, 6), 16), true, "[]", snapshot_deprecated(input_scope, decl_scope, pos))
         i += 1
     }
     i = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_impls) {
-        let pos: i64 = ivec_get(analysis_index_of(st).snapshot_impls, i)
-        let name: String = snapshot_impl_head(st, pos, ivec_get(analysis_index_of(st).snapshot_impls, i + 1))
-        snapshot_symbol(st, output, pos, "impl", name, "", "impl " + name, name,
-            has_decl_flag(ivec_get(analysis_index_of(st).snapshot_impls, i + 2), 16), true, "[]", "")
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_impls) {
+        let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_impls, i)
+        let name: String = snapshot_impl_head(input_scope, pos, ivec_get(analysis_index_of(report_scope).snapshot_impls, i + 1))
+        snapshot_symbol(input_scope, report_scope, output, pos, "impl", name, "", "impl " + name, name,
+            has_decl_flag(ivec_get(analysis_index_of(report_scope).snapshot_impls, i + 2), 16), true, "[]", "")
         i += 3
     }
-    snapshot_fns(st, output, anchors, include_ownership)
-    snapshot_locals(st, output)
+    snapshot_fns(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output, anchors, include_ownership)
+    snapshot_locals(input_scope, decl_scope, emit_scope, report_scope, output)
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn snapshot_locals(st: CompilerState, output: i64) {
+fn snapshot_locals(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, report_scope: ReportScope, output: i64) {
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_locals) {
-        let pos: i64 = ivec_get(analysis_index_of(st).snapshot_locals, i)
-        let ty: i64 = ivec_get(analysis_index_of(st).snapshot_locals, i + 1)
-        let name: String = svec_get(analysis_index_of(st).snapshot_local_strings, i / 4 * 2)
-        let owner: String = svec_get(analysis_index_of(st).snapshot_local_strings, i / 4 * 2 + 1)
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
+        let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
+        let ty: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i + 1)
+        let name: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2)
+        let owner: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2 + 1)
         let mut file: String = ""
-        if pos >= 0 { file = svec_get(token_buffer_of(st).tok_files, pos) }
-        let line: i64 = token_line(token_buffer_of(st), pos)
-        let col: i64 = ivec_get(token_buffer_of(st).tok_cols, pos)
-        let length: i64 = str_len(token_text(token_buffer_of(st), pos))
+        if pos >= 0 { file = svec_get(token_buffer_of(input_scope).tok_files, pos) }
+        let line: i64 = token_line(token_buffer_of(input_scope), pos)
+        let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
+        let length: i64 = str_len(token_text(token_buffer_of(input_scope), pos))
         let mut type_text: String = ""
-        if ty >= 0 { type_text = bmeta_type(st, ty) }
+        if ty >= 0 { type_text = bmeta_type(input_scope, decl_scope, emit_scope, ty) }
         let _local: i64 = svec_push(output, "{\"kind\":\"local\",\"name\":" + bmeta_quote(name) +
-            ",\"qualified_name\":" + bmeta_quote(qualified_name(package_name(st, pos), qualified_name(owner, name))) +
+            ",\"qualified_name\":" + bmeta_quote(qualified_name(package_name(input_scope, pos), qualified_name(owner, name))) +
             ",\"owner\":" + bmeta_quote(owner) + ",\"signature\":\"\",\"type\":" + bmeta_quote(type_text) +
             ",\"doc\":\"\",\"is_pub\":false,\"effects\":[],\"deprecated\":\"\"" +
-            snapshot_location(st, file, line, col, length) +
+            snapshot_location(report_scope, file, line, col, length) +
             ",\"end_line\":" + i64_text(line) + ",\"end_col\":" + i64_text(col + length) + "}")
         i += 4
     }
 }
 
-fn snapshot_references_json(st: CompilerState) -> String {
+fn snapshot_references_json(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, report_scope: ReportScope) -> String {
     let output: i64 = svec_new()
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_references) {
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
         let strings: i64 = i / 8 * 5
-        let name: String = svec_get(analysis_index_of(st).snapshot_reference_strings, strings)
-        let file: String = svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 1)
-        let target_file: String = svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 2)
-        let target_name: String = svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 3)
-        let target_kind: String = svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 4)
-        let ty: i64 = ivec_get(analysis_index_of(st).snapshot_references, i + 7)
+        let name: String = svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings)
+        let file: String = svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 1)
+        let target_file: String = svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 2)
+        let target_name: String = svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 3)
+        let target_kind: String = svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 4)
+        let ty: i64 = ivec_get(analysis_index_of(report_scope).snapshot_references, i + 7)
         let mut type_text: String = ""
-        if ty >= 0 { type_text = bmeta_type(st, ty) }
+        if ty >= 0 { type_text = bmeta_type(input_scope, decl_scope, emit_scope, ty) }
         let _reference: i64 = svec_push(output, "{\"name\":" + bmeta_quote(name) +
             ",\"file\":" + bmeta_quote(file) +
-            ",\"offset\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i)) +
-            ",\"length\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i + 1)) +
-            ",\"line\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i + 2)) +
-            ",\"col\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i + 3)) +
+            ",\"offset\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i)) +
+            ",\"length\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i + 1)) +
+            ",\"line\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i + 2)) +
+            ",\"col\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i + 3)) +
             ",\"target_file\":" + bmeta_quote(target_file) +
-            ",\"target_offset\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i + 4)) +
-            ",\"target_line\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i + 5)) +
-            ",\"target_col\":" + i64_text(ivec_get(analysis_index_of(st).snapshot_references, i + 6)) +
+            ",\"target_offset\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i + 4)) +
+            ",\"target_line\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i + 5)) +
+            ",\"target_col\":" + i64_text(ivec_get(analysis_index_of(report_scope).snapshot_references, i + 6)) +
             ",\"target_name\":" + bmeta_quote(target_name) +
             ",\"target_kind\":" + bmeta_quote(target_kind) +
             ",\"type\":" + bmeta_quote(type_text) + "}")
@@ -780,10 +780,10 @@ fn snapshot_references_json(st: CompilerState) -> String {
 }
 
 // Retain the semantic snapshot wire format for check, inspect, and LSP.
-fn snapshot_lints(st: CompilerState) -> String {
+fn snapshot_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) -> String {
     let items = Vec[DriverToolDiagnostic].new()
     defer items.drop()
-    hir_lint_collect(st, items)
+    hir_lint_collect(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, items)
     return lint_snapshot_json(items)
 }
 
@@ -792,11 +792,11 @@ struct SnapshotObsAnchors {
     seen: i64,
 }
 
-fn snapshot_sensitive_type(st: CompilerState, output: i64, entry: i64) {
+fn snapshot_sensitive_type(input_scope: InputScope, decl_scope: DeclScope, output: i64, entry: i64) {
     let pos = ivec_get(entry, 0)
     let category = ivec_get(entry, 1)
     if entry == 0 || pos < 0 || category < AGG_STRUCT || category > AGG_ENUM { return }
-    let mut whole = sensitive_annotation(st, pos - 1)
+    let mut whole = sensitive_annotation(decl_scope, pos - 1)
     let fields = ivec_get(entry, 12)
     let mut mask: u64 = 0
     let mut ordinal = 0
@@ -805,18 +805,18 @@ fn snapshot_sensitive_type(st: CompilerState, output: i64, entry: i64) {
         let field = ivec_get(fields, i)
         if category == AGG_ENUM {
             // The tag itself reveals which variant is present, even without a payload.
-            if sensitive_annotation(st, ivec_get(field, 0)) { whole = true }
+            if sensitive_annotation(decl_scope, ivec_get(field, 0)) { whole = true }
             let names = ivec_get(field, 4)
             let mut j = 0
             while j < ivec_len(names) && !whole {
-                if sensitive_annotation(st, ivec_get(names, j)) {
+                if sensitive_annotation(decl_scope, ivec_get(names, j)) {
                     if ordinal >= 64 { whole = true }
                     else { mask = mask | (builtin.bitcast[u64](1) << builtin.bitcast[u64](ordinal)) }
                 }
                 ordinal += 1
                 j += 1
             }
-        } else if sensitive_annotation(st, ivec_get(field, 0)) {
+        } else if sensitive_annotation(decl_scope, ivec_get(field, 0)) {
             if i >= 64 { whole = true }
             else { mask = mask | (builtin.bitcast[u64](1) << builtin.bitcast[u64](i)) }
         }
@@ -824,19 +824,19 @@ fn snapshot_sensitive_type(st: CompilerState, output: i64, entry: i64) {
     }
     if whole { mask = 18446744073709551615 }
     if mask == 0 { return }
-    let name = qualified_name(package_name(st, pos), token_text(token_buffer_of(st), pos))
+    let name = qualified_name(package_name(input_scope, pos), token_text(token_buffer_of(input_scope), pos))
     let _record = svec_push(output, "{\"type_name\":" + bmeta_quote(name) +
         ",\"sensitive_field_mask\":" + unsigned_text(mask) +
         ",\"all_fields_sensitive\":" + bmeta_bool(whole) + "}")
 }
 
-fn snapshot_obs_anchor(st: CompilerState, anchors: SnapshotObsAnchors, pos: i64,
+fn snapshot_obs_anchor(input_scope: InputScope, report_scope: ReportScope, anchors: SnapshotObsAnchors, pos: i64,
                        name: String, kind: String, tier: i64) {
-    let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let location = snapshot_location(st, file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
-        str_len(token_text(token_buffer_of(st), pos)))
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let location = snapshot_location(report_scope, file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+        str_len(token_text(token_buffer_of(input_scope), pos)))
     // Identity uses declaration and source coordinates without an absolute checkout path.
-    let key = name + ":" + host_path_basename(file) + ":" + i64_text(token_offset(st, pos)) + ":" + kind
+    let key = name + ":" + host_path_basename(file) + ":" + i64_text(token_offset(input_scope, report_scope, pos)) + ":" + kind
     let mut id = sym_index_hash(key) & 4294967295
     while id == 0 || pair_index_find(anchors.seen, id, 1) != 0 { id = (id + 1) & 4294967295 }
     pair_index_insert(anchors.seen, id, 1, 1)
@@ -844,52 +844,52 @@ fn snapshot_obs_anchor(st: CompilerState, anchors: SnapshotObsAnchors, pos: i64,
         ",\"qualified_name\":" + bmeta_quote(name) + ",\"kind\":" + bmeta_quote(kind) + location + "}")
 }
 
-fn snapshot_function_anchors(st: CompilerState, anchors: SnapshotObsAnchors, pos: i64, owner: String, sig: i64) {
-    if pos < 0 || sig == 0 || snapshot_record(st, svec_get(token_buffer_of(st).tok_files, pos)) == 0 ||
+fn snapshot_function_anchors(input_scope: InputScope, decl_scope: DeclScope, report_scope: ReportScope, anchors: SnapshotObsAnchors, pos: i64, owner: String, sig: i64) {
+    if pos < 0 || sig == 0 || snapshot_record(report_scope, svec_get(token_buffer_of(input_scope).tok_files, pos)) == 0 ||
         pair_index_find(anchors.seen, pos, 0) != 0 { return }
     pair_index_insert(anchors.seen, pos, 0, 1)
-    let name = qualified_name(package_name(st, pos), qualified_name(owner, token_text(token_buffer_of(st), pos)))
-    let records = annotations_at(annotation_table_of(st), function_subject(st, pos))
+    let name = qualified_name(package_name(input_scope, pos), qualified_name(owner, token_text(token_buffer_of(input_scope), pos)))
+    let records = annotations_at(annotation_table_of(decl_scope), function_subject(input_scope, pos))
     let mut i = 0
     while i < ivec_len(records) {
         let entry = ivec_get(records, i)
         let annotation = annotation_name(entry)
         if annotation_base_matches(annotation, "observable") {
-            snapshot_obs_anchor(st, anchors, ivec_get(entry, 0), name, "observable", 1)
+            snapshot_obs_anchor(input_scope, report_scope, anchors, ivec_get(entry, 0), name, "observable", 1)
         } else if annotation_base_matches(annotation, "post") || annotation_base_matches(annotation, "rpc") {
-            snapshot_obs_anchor(st, anchors, ivec_get(entry, 0), name, "service_boundary", 2)
+            snapshot_obs_anchor(input_scope, report_scope, anchors, ivec_get(entry, 0), name, "service_boundary", 2)
         }
         i += 1
     }
     let start = ivec_get(sig, 7)
-    if start < 0 || ivec_get(token_buffer_of(st).tok_kinds, start) != TOK_LBRACE { return }
+    if start < 0 || ivec_get(token_buffer_of(input_scope).tok_kinds, start) != TOK_LBRACE { return }
     let mut depth = 1
     i = start + 1
     while depth > 0 {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, i)
         if kind == TOK_EOF { break }
         if kind == TOK_LBRACE { depth += 1 }
         if kind == TOK_RBRACE { depth -= 1 }
-        if kind == TOK_IDENT && ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT {
-            let token = token_text(token_buffer_of(st), i)
-            if str_eq(token, "with") && ivec_get(token_buffer_of(st).tok_kinds, i + 1) == TOK_LPAREN {
-                snapshot_obs_anchor(st, anchors, i, name, "with", 2)
-            } else if str_eq(token, "obs") && ivec_get(token_buffer_of(st).tok_kinds, i + 1) == TOK_DOT &&
-                ivec_get(token_buffer_of(st).tok_kinds, i + 2) == TOK_IDENT && str_eq(token_text(token_buffer_of(st), i + 2), "event") &&
-                ivec_get(token_buffer_of(st).tok_kinds, i + 3) == TOK_LPAREN {
-                snapshot_obs_anchor(st, anchors, i, name, "obs.event", 1)
+        if kind == TOK_IDENT && ivec_get(token_buffer_of(input_scope).tok_kinds, i - 1) != TOK_DOT {
+            let token = token_text(token_buffer_of(input_scope), i)
+            if str_eq(token, "with") && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == TOK_LPAREN {
+                snapshot_obs_anchor(input_scope, report_scope, anchors, i, name, "with", 2)
+            } else if str_eq(token, "obs") && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == TOK_DOT &&
+                ivec_get(token_buffer_of(input_scope).tok_kinds, i + 2) == TOK_IDENT && str_eq(token_text(token_buffer_of(input_scope), i + 2), "event") &&
+                ivec_get(token_buffer_of(input_scope).tok_kinds, i + 3) == TOK_LPAREN {
+                snapshot_obs_anchor(input_scope, report_scope, anchors, i, name, "obs.event", 1)
             }
         }
         i += 1
     }
 }
 
-fn snapshot_evacuate_sites(st: CompilerState) -> String {
+fn snapshot_evacuate_sites(input_scope: InputScope, report_scope: ReportScope) -> String {
     let output = svec_new()
     let mut f = 0
-    while f < svec_len(analysis_index_of(st).snapshot_files) {
-        let file = svec_get(analysis_index_of(st).snapshot_files, f)
-        let record = ivec_get(analysis_index_of(st).snapshot_file_records, f)
+    while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let file = svec_get(analysis_index_of(report_scope).snapshot_files, f)
+        let record = ivec_get(analysis_index_of(report_scope).snapshot_file_records, f)
         let sites = ivec_get(record, SNAPSHOT_EVACUATE_SITES)
         let mut i = 0
         while i < ivec_len(sites) {
@@ -897,8 +897,8 @@ fn snapshot_evacuate_sites(st: CompilerState) -> String {
             let kind = if ivec_get(sites, i + 1) != 0 { "arena" } else { "island" }
             let _site = svec_push(output, "{\"kind\":" + bmeta_quote(kind) +
                 ",\"copies_buffers\":" + bmeta_bool(ivec_get(sites, i + 2) != 0) +
-                snapshot_location(st, file, token_line(token_buffer_of(st), pos), ivec_get(token_buffer_of(st).tok_cols, pos),
-                    str_len(token_text(token_buffer_of(st), pos))) + "}")
+                snapshot_location(report_scope, file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+                    str_len(token_text(token_buffer_of(input_scope), pos))) + "}")
             i += 3
         }
         f += 1
@@ -906,61 +906,61 @@ fn snapshot_evacuate_sites(st: CompilerState) -> String {
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn hir_modal_std_err_name(st: CompilerState, ty: i64) -> String {
-    let declaration = ivec_get(aggregate_entry(st, ty), 0)
-    if !str_eq(package_name(st, declaration), "std.err") { return "" }
-    return token_text(token_buffer_of(st), declaration)
+fn hir_modal_std_err_name(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    let declaration = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    if !str_eq(package_name(input_scope, declaration), "std.err") { return "" }
+    return token_text(token_buffer_of(input_scope), declaration)
 }
 
-fn hir_modal_resolved_variant(st: CompilerState, pos: i64, ty: i64) -> bool {
-    let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let offset = token_offset(st, pos)
+fn hir_modal_resolved_variant(input_scope: InputScope, report_scope: ReportScope, pos: i64, ty: i64) -> bool {
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let offset = token_offset(input_scope, report_scope, pos)
     let mut i = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_references) {
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
         let texts = i / 8 * 5
-        if ivec_get(analysis_index_of(st).snapshot_references, i) == offset &&
-            ivec_get(analysis_index_of(st).snapshot_references, i + 7) == ty &&
-            str_eq(svec_get(analysis_index_of(st).snapshot_reference_strings, texts + 1), file) &&
-            str_eq(svec_get(analysis_index_of(st).snapshot_reference_strings, texts + 4), "variant") { return true }
+        if ivec_get(analysis_index_of(report_scope).snapshot_references, i) == offset &&
+            ivec_get(analysis_index_of(report_scope).snapshot_references, i + 7) == ty &&
+            str_eq(svec_get(analysis_index_of(report_scope).snapshot_reference_strings, texts + 1), file) &&
+            str_eq(svec_get(analysis_index_of(report_scope).snapshot_reference_strings, texts + 4), "variant") { return true }
         i += 8
     }
     return false
 }
 
-fn hir_modal_check_trap_decide(st: CompilerState, pos: i64, sig: i64) {
-    if !str_eq(token_text(token_buffer_of(st), pos), "decide") { return }
+fn hir_modal_check_trap_decide(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, sig: i64) {
+    if !str_eq(token_text(token_buffer_of(input_scope), pos), "decide") { return }
     let params = ivec_get(sig, 0)
     let result = ivec_get(sig, 6)
-    if ivec_len(params) == 3 && ivec_get(params, 2) == TY_BOOL && aggregate_kind(st, result) == AGG_ENUM &&
-        str_eq(hir_modal_std_err_name(st, result), "TrapDecision") {
-        let variant = hir_modal_unconditional_recovery(token_buffer_of(st).tok_kinds, token_buffer_of(st).tok_texts, ivec_get(sig, 7))
-        if variant >= 0 && hir_modal_resolved_variant(st, variant, result) {
-            report_error_at(st, pos, "E1902", "ErrorManager.decide cannot unconditionally return IsolateTask while holding a shared lock")
+    if ivec_len(params) == 3 && ivec_get(params, 2) == TY_BOOL && aggregate_kind(decl_scope, result) == AGG_ENUM &&
+        str_eq(hir_modal_std_err_name(input_scope, decl_scope, result), "TrapDecision") {
+        let variant = hir_modal_unconditional_recovery(token_buffer_of(input_scope).tok_kinds, token_buffer_of(input_scope).tok_texts, ivec_get(sig, 7))
+        if variant >= 0 && hir_modal_resolved_variant(input_scope, report_scope, variant, result) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E1902", "ErrorManager.decide cannot unconditionally return IsolateTask while holding a shared lock")
         }
     }
 }
 
-fn hir_modal_check_trap_decisions(st: CompilerState) {
+fn hir_modal_check_trap_decisions(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut i = 0
-    while i < ivec_len(impl_index_of(st).trait_implementations) {
-        let impl_entry = ivec_get(impl_index_of(st).trait_implementations, i)
+    while i < ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        let impl_entry = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
         let trait_ty = ivec_get(impl_entry, 1)
-        let name = hir_modal_std_err_name(st, trait_ty)
-        if ivec_get(impl_entry, 8) == 0 && aggregate_kind(st, trait_ty) == AGG_TRAIT &&
+        let name = hir_modal_std_err_name(input_scope, decl_scope, trait_ty)
+        if ivec_get(impl_entry, 8) == 0 && aggregate_kind(decl_scope, trait_ty) == AGG_TRAIT &&
             str_eq(name, "ErrorManager") {
             let methods = ivec_get(impl_entry, 3)
             let mut j = 0
             while j < ivec_len(methods) {
                 let declaration = ivec_get(methods, j)
-                let pos = ivec_get(decl_table_of(st).fn_positions, ivec_get(declaration, 0))
-                hir_modal_check_trap_decide(st, pos, ivec_get(declaration, 1))
+                let pos = ivec_get(decl_table_of(decl_scope).fn_positions, ivec_get(declaration, 0))
+                hir_modal_check_trap_decide(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ivec_get(declaration, 1))
                 j += 1
             }
             let templates = ivec_get(impl_entry, 6)
             j = 0
             while j < ivec_len(templates) {
                 let method = ivec_get(templates, j)
-                hir_modal_check_trap_decide(st, ivec_get(method, 0), ivec_get(method, 2))
+                hir_modal_check_trap_decide(input_scope, decl_scope, frame_scope, report_scope, request_scope, ivec_get(method, 0), ivec_get(method, 2))
                 j += 1
             }
         }
@@ -968,46 +968,46 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
     }
 }
 
-fn semantic_check_snapshot(st: CompilerState, include_lints: bool, human: bool) -> String {
-    hir_modal_check_trap_decisions(st)
-    let lints = if include_lints { snapshot_lints(st) } else { "[]" }
-    lint_unfulfilled_expects(st)
-    return "{\"schema_version\":" + i64_text(build_plan_of(st).snapshot_schema) +
-        ",\"check_only\":true,\"files\":" + snapshot_files_json(st, false) +
-        ",\"symbols\":[],\"obs_anchors\":[],\"sensitive_types\":[],\"evacuate_sites\":[],\"bind_projections\":[" + bmeta_join(lint_state_of(st).bind_sites, ",") + "],\"references\":[]" +
-        ",\"diagnostics\":" + snapshot_diagnostics_with_trace(st, false,
+fn semantic_check_snapshot(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, include_lints: bool, human: bool) -> String {
+    hir_modal_check_trap_decisions(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    let lints = if include_lints { snapshot_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope) } else { "[]" }
+    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    return "{\"schema_version\":" + i64_text(build_plan_of(request_scope).snapshot_schema) +
+        ",\"check_only\":true,\"files\":" + snapshot_files_json(input_scope, emit_scope, report_scope, false) +
+        ",\"symbols\":[],\"obs_anchors\":[],\"sensitive_types\":[],\"evacuate_sites\":[],\"bind_projections\":[" + bmeta_join(lint_state_of(report_scope).bind_sites, ",") + "],\"references\":[]" +
+        ",\"diagnostics\":" + snapshot_diagnostics_with_trace(report_scope, false,
             human || agent_trace_enabled()) +
         ",\"lints\":" + lints + "}"
 }
 
-fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
-    return semantic_snapshot_with_paths(st, syntax_only, false, false)
+fn semantic_snapshot(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, syntax_only: bool) -> String {
+    return semantic_snapshot_with_paths(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, syntax_only, false, false)
 }
 
-fn semantic_snapshot_with_paths(st: CompilerState, syntax_only: bool, include_kir_paths: bool, include_ownership: bool) -> String {
-    hir_modal_check_trap_decisions(st)
+fn semantic_snapshot_with_paths(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, syntax_only: bool, include_kir_paths: bool, include_ownership: bool) -> String {
+    hir_modal_check_trap_decisions(input_scope, decl_scope, frame_scope, report_scope, request_scope)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
     let sensitive = svec_new()
-    let symbols = snapshot_symbols(st, anchors, sensitive, include_ownership)
-    let body_facts = snapshot_body_facts(st, syntax_only)
-    let lints = snapshot_lints(st)
-    lint_unfulfilled_expects(st)
-    return "{\"schema_version\":" + i64_text(build_plan_of(st).snapshot_schema) +
-        ",\"files\":" + snapshot_files_json(st, include_kir_paths) +
+    let symbols = snapshot_symbols(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, anchors, sensitive, include_ownership)
+    let body_facts = snapshot_body_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, syntax_only)
+    let lints = snapshot_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    return "{\"schema_version\":" + i64_text(build_plan_of(request_scope).snapshot_schema) +
+        ",\"files\":" + snapshot_files_json(input_scope, emit_scope, report_scope, include_kir_paths) +
         ",\"symbols\":" + symbols +
         ",\"obs_anchors\":[" + bmeta_join(anchors.records, ",") + "]" +
         ",\"sensitive_types\":[" + bmeta_join(sensitive, ",") + "]" +
-        ",\"evacuate_sites\":" + snapshot_evacuate_sites(st) +
-        ",\"bind_projections\":[" + bmeta_join(lint_state_of(st).bind_sites, ",") + "]" +
-        ",\"references\":" + snapshot_references_json(st) +
-        ",\"diagnostics\":" + snapshot_diagnostics(st, false) +
+        ",\"evacuate_sites\":" + snapshot_evacuate_sites(input_scope, report_scope) +
+        ",\"bind_projections\":[" + bmeta_join(lint_state_of(report_scope).bind_sites, ",") + "]" +
+        ",\"references\":" + snapshot_references_json(input_scope, decl_scope, emit_scope, report_scope) +
+        ",\"diagnostics\":" + snapshot_diagnostics(report_scope, false) +
         ",\"lints\":" + lints + body_facts + "}"
 }
 
-fn diagnostic_json(st: CompilerState, path: String) -> String {
-    hir_modal_check_trap_decisions(st)
-    lint_unfulfilled_expects(st)
-    return diagnostic_envelope(diagnostic_file(analysis_index_of(st), path), error_count(st), snapshot_diagnostics(st, true))
+fn diagnostic_json(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, path: String) -> String {
+    hir_modal_check_trap_decisions(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    return diagnostic_envelope(diagnostic_file(analysis_index_of(report_scope), path), error_count(report_scope), snapshot_diagnostics(report_scope, true))
 }
 
 fn diagnostic_file(domain: FrontendAnalysisIndex, path: String) -> String {

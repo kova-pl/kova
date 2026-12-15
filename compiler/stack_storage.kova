@@ -4,9 +4,9 @@ import runtime_abi
 import state
 
 // Compiler-only bindings use their own source-site hash.
-fn evidence_key(st: CompilerState, pos: i64, role: String) -> String {
-    let source = package_name(st, pos) + "/" + svec_get(token_buffer_of(st).tok_files, pos) + ":" +
-        i64_text(token_line(token_buffer_of(st), pos)) + ":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, pos))
+fn evidence_key(input_scope: InputScope, pos: i64, role: String) -> String {
+    let source = package_name(input_scope, pos) + "/" + svec_get(token_buffer_of(input_scope).tok_files, pos) + ":" +
+        i64_text(token_line(token_buffer_of(input_scope), pos)) + ":" + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, pos))
     return i64_text(4611686018427387904 + hash_stack_storage_site(source + "/" + role))
 }
 
@@ -14,17 +14,17 @@ fn evidence_key(st: CompilerState, pos: i64, role: String) -> String {
 // its address into cleanup_top. Extract the address before the synthetic
 // context is popped. The backing alloca remains live until the native return.
 // Each registered user must detach before its source site can be entered again.
-fn stack_slot(st: CompilerState, pos: i64, role: String, value: String) -> String {
-    return stack_slot_address(st, pos, role, "i64", value)
+fn stack_slot(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64, role: String, value: String) -> String {
+    return stack_slot_address(input_scope, decl_scope, frame_scope, pos, role, "i64", value)
 }
 
-fn stack_slot_address(st: CompilerState, pos: i64, role: String, address_type: String, value: String) -> String {
-    return stack_slot_context(st, evidence_key(st, pos, role), address_type, value)
+fn stack_slot_address(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64, role: String, address_type: String, value: String) -> String {
+    return stack_slot_context(decl_scope, frame_scope, evidence_key(input_scope, pos, role), address_type, value)
 }
 
-fn stack_slot_context(st: CompilerState, key: String, address_type: String, value: String) -> String {
-    state_set_stack_address_used(st, 1)
-    if configured_pointer_width(target_info_of(st)) == 32 {
+fn stack_slot_context(decl_scope: DeclScope, frame_scope: FrameScope, key: String, address_type: String, value: String) -> String {
+    state_set_stack_address_used(frame_scope, 1)
+    if configured_pointer_width(target_info_of(decl_scope)) == 32 {
         let raw = "(call keel_wasm_stack_address (int " + key + "))"
         let address = if str_eq(address_type, "i64") { raw } else { "(cast " + address_type + " " + raw + ")" }
         return "(with_expr " + address_type + " none (ctx " + key + " " + value + ")" +
@@ -34,9 +34,9 @@ fn stack_slot_context(st: CompilerState, key: String, address_type: String, valu
         " (block (tail (PTR_LOAD " + address_type + " (call $stack.entry (int " + key + ")) (int 1)))))"
 }
 
-fn stack_words(st: CompilerState, pos: i64, role: String, count: i64) -> String {
-    if !contains_number(helper_needs_of(st).stack_word_layouts, count) {
-        let _layout = ivec_push(helper_needs_of(st).stack_word_layouts, count)
+fn stack_words(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, role: String, count: i64) -> String {
+    if !contains_number(helper_needs_of(emit_scope).stack_word_layouts, count) {
+        let _layout = ivec_push(helper_needs_of(emit_scope).stack_word_layouts, count)
     }
     let name = "$stack.words." + i64_text(count)
     let mut storage = "(struct " + name
@@ -45,54 +45,54 @@ fn stack_words(st: CompilerState, pos: i64, role: String, count: i64) -> String 
         storage = storage + " word" + i64_text(i) + "=(int 0)"
         i += 1
     }
-    let key = evidence_key(st, pos, role)
-    let slot = stack_slot_context(st, key, "i64", storage + ")")
-    if st_hir_frontend_capture(st).is_none() || count > HIR_FRONTEND_CAPTURE_LIMIT { return slot }
+    let key = evidence_key(input_scope, pos, role)
+    let slot = stack_slot_context(decl_scope, frame_scope, key, "i64", storage + ")")
+    if st_hir_frontend_capture(request_scope).is_none() || count > HIR_FRONTEND_CAPTURE_LIMIT { return slot }
     let bits = builtin.bitcast[u64](const_decimal_bits(key))
-    return hir_frontend_record(st, slot, 0, HirFrontendValue.StackWords(name, count, bits, configured_pointer_width(target_info_of(st)) == 32))
+    return hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, slot, 0, HirFrontendValue.StackWords(name, count, bits, configured_pointer_width(target_info_of(decl_scope)) == 32))
 }
 
-fn emit_stack_storage_runtime(st: CompilerState) {
-    if body_frame_of(st).stack_address_used == 0 { return }
-    let wasm32 = configured_pointer_width(target_info_of(st)) == 32
-    if !wasm32 && helper_needs_of(st).cleanup_runtime == 0 && lookup_fn(decl_table_of(st), "keel_cleanup_top") < 0 {
-        emit_line(st, "EXT keel_cleanup_top i64")
+fn emit_stack_storage_runtime(decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope) {
+    if body_frame_of(frame_scope).stack_address_used == 0 { return }
+    let wasm32 = configured_pointer_width(target_info_of(decl_scope)) == 32
+    if !wasm32 && helper_needs_of(emit_scope).cleanup_runtime == 0 && lookup_fn(decl_table_of(decl_scope), "keel_cleanup_top") < 0 {
+        emit_line(emit_scope, report_scope, "EXT keel_cleanup_top i64")
     }
     let mut i = 0
-    while i < ivec_len(helper_needs_of(st).stack_word_layouts) {
-        let count = ivec_get(helper_needs_of(st).stack_word_layouts, i)
+    while i < ivec_len(helper_needs_of(emit_scope).stack_word_layouts) {
+        let count = ivec_get(helper_needs_of(emit_scope).stack_word_layouts, i)
         let mut layout = "STRUCT_C $stack.words." + i64_text(count) + " ["
         let mut word = 0
         while word < count {
             layout = layout + " word" + i64_text(word) + ":i64"
             word += 1
         }
-        emit_line(st, layout + " ]")
+        emit_line(emit_scope, report_scope, layout + " ]")
         i += 1
     }
 
     if wasm32 {
-        emit_line(st, "EXT keel_wasm_stack_address i64 i64")
+        emit_line(emit_scope, report_scope, "EXT keel_wasm_stack_address i64 i64")
         return
     }
     // 64-bit runtime ABI from rt_core.h. keel_evidence_ctx_push registers an evidence
     // cleanup whose ctx is its frame and whose payload is keel_ctx_evidence_t.
-    emit_line(st, "FN $stack.entry i64 $expected:i64")
-    emit_line(st, "LET $node i64 (call keel_cleanup_top)")
-    emit_line(st, "IF (bin || (bin == (var $node) (int 0))" +
+    emit_line(emit_scope, report_scope, "FN $stack.entry i64 $expected:i64")
+    emit_line(emit_scope, report_scope, "LET $node i64 (call keel_cleanup_top)")
+    emit_line(emit_scope, report_scope, "IF (bin || (bin == (var $node) (int 0))" +
         " (bin != (PTR_LOAD u32 (var $node) (int 6)) (scalar u32 6)))")
-    emit_line(st, "EXPR (call keel_trap (str \"missing native stack evidence\"))")
-    emit_line(st, "ENDIF")
-    emit_line(st, "LET $frame i64 (PTR_LOAD i64 (var $node) (int 2))")
-    emit_line(st, "LET $entry i64 (PTR_LOAD i64 (var $frame) (int 1))")
-    emit_line(st, "IF (bin != (PTR_LOAD i64 (var $entry) (int 0)) (var $expected))")
-    emit_line(st, "EXPR (call keel_trap (str \"native stack evidence key mismatch\"))")
-    emit_line(st, "ENDIF")
-    emit_line(st, "RET (var $entry)")
-    emit_line(st, "ENDFN")
+    emit_line(emit_scope, report_scope, "EXPR (call keel_trap (str \"missing native stack evidence\"))")
+    emit_line(emit_scope, report_scope, "ENDIF")
+    emit_line(emit_scope, report_scope, "LET $frame i64 (PTR_LOAD i64 (var $node) (int 2))")
+    emit_line(emit_scope, report_scope, "LET $entry i64 (PTR_LOAD i64 (var $frame) (int 1))")
+    emit_line(emit_scope, report_scope, "IF (bin != (PTR_LOAD i64 (var $entry) (int 0)) (var $expected))")
+    emit_line(emit_scope, report_scope, "EXPR (call keel_trap (str \"native stack evidence key mismatch\"))")
+    emit_line(emit_scope, report_scope, "ENDIF")
+    emit_line(emit_scope, report_scope, "RET (var $entry)")
+    emit_line(emit_scope, report_scope, "ENDFN")
 }
 
-fn stack_reinterpret(st: CompilerState, pos: i64, role: String, value: String, result: String) -> String {
-    let slot = stack_slot(st, pos, role + ":" + result, value)
+fn stack_reinterpret(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64, role: String, value: String, result: String) -> String {
+    let slot = stack_slot(input_scope, decl_scope, frame_scope, pos, role + ":" + result, value)
     return "(PTR_LOAD " + result + " " + slot + " (int 0))"
 }

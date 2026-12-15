@@ -15,46 +15,46 @@ import std.collections
 // Wave 3 changes this one constant to make declaration layout fatal.
 const STRICT_ANNOTATION_LAYOUT_ERROR: i64 = 0
 
-fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) {
-    if diagnostic_scope_of(st).suppress_diagnostics != 0 { return }
+fn annotation_layout_diagnostic(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, message: String) {
+    if diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
     let pos = ivec_get(entry, 0) - 1
     // Dependency diagnostics must not pollute the caller's snapshot. Bundled
     // stdlib sources are migrated separately; strict mode still checks them.
     if STRICT_ANNOTATION_LAYOUT_ERROR == 0 &&
-        contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(source_snapshot_of(st), pos)) { return }
+        contains_number(source_snapshot_of(input_scope).bundled_layout_modules, token_package(source_snapshot_of(input_scope), pos)) { return }
     // Legacy full semantic snapshots retain their existing diagnostic set.
     // Parser clients and check-only snapshots receive the transition warning;
     // the strict switch applies to every output mode.
-    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 && build_plan_of(st).structured_output != 0 &&
-        build_plan_of(st).check_only == 0 { return }
-    let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let line = token_line(token_buffer_of(st), pos)
-    let col = ivec_get(token_buffer_of(st).tok_cols, pos)
+    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 && build_plan_of(request_scope).structured_output != 0 &&
+        build_plan_of(request_scope).check_only == 0 { return }
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let line = token_line(token_buffer_of(input_scope), pos)
+    let col = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
     let length = str_len(annotation_name(entry)) + 1
     if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
-        save_error(st, "E0921", file, line, col, length, message)
+        save_error(report_scope, request_scope, "E0921", file, line, col, length, message)
     } else {
-        save_diagnostic(st, "warning", "W0921", file, line, col, length, message)
+        save_diagnostic(report_scope, request_scope, "warning", "W0921", file, line, col, length, message)
     }
 }
 
-fn annotation_layout_source(st: CompilerState, pos: i64) -> String {
-    let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let record = snapshot_file_record(analysis_index_of(st), file)
+fn annotation_layout_source(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) -> String {
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let record = snapshot_file_record(analysis_index_of(report_scope), file)
     if record != 0 { return svec_get(ivec_get(record, 0), 0) }
-    let module = token_package(source_snapshot_of(st), pos)
-    if module >= 0 && module * 2 < svec_len(cache_transaction_of(st).frontend_sources) {
-        return svec_get(cache_transaction_of(st).frontend_sources, module * 2)
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    if module >= 0 && module * 2 < svec_len(cache_transaction_of(request_scope).frontend_sources) {
+        return svec_get(cache_transaction_of(request_scope).frontend_sources, module * 2)
     }
     return unsafe { keel_read_file(file) }
 }
 
-fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
-    if token_line(token_buffer_of(st), next) <= token_line(token_buffer_of(st), last) + 1 { return false }
-    let source = annotation_layout_source(st, last)
+fn annotation_blank_gap(input_scope: InputScope, report_scope: ReportScope, request_scope: RequestScope, last: i64, next: i64) -> bool {
+    if token_line(token_buffer_of(input_scope), next) <= token_line(token_buffer_of(input_scope), last) + 1 { return false }
+    let source = annotation_layout_source(input_scope, report_scope, request_scope, last)
     if source == "" { return true }
-    let end = ivec_get(token_buffer_of(st).tok_offsets, next)
-    let mut pos = ivec_get(token_buffer_of(st).tok_offsets, last) + str_len(token_text(token_buffer_of(st), last))
+    let end = ivec_get(token_buffer_of(input_scope).tok_offsets, next)
+    let mut pos = ivec_get(token_buffer_of(input_scope).tok_offsets, last) + str_len(token_text(token_buffer_of(input_scope), last))
     let mut full_line = false
     let mut blank = true
     while pos < end {
@@ -70,24 +70,24 @@ fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
     return false
 }
 
-fn check_declaration_annotation_layout(st: CompilerState, subject: i64) {
-    let records = annotations_at(annotation_table_of(st), subject)
+fn check_declaration_annotation_layout(input_scope: InputScope, decl_scope: DeclScope, report_scope: ReportScope, request_scope: RequestScope, subject: i64) {
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     let mut i = 0
     while i < ivec_len(records) {
         let entry = ivec_get(records, i)
         let name = annotation_name(entry)
         if name != "likely" && name != "unlikely" {
             let args = ivec_get(entry, 1)
-            let last = if ivec_get(token_buffer_of(st).tok_kinds, args - 1) == 40 { ivec_get(entry, 2) } else { args - 1 }
+            let last = if ivec_get(token_buffer_of(input_scope).tok_kinds, args - 1) == 40 { ivec_get(entry, 2) } else { args - 1 }
             let next = last + 1
             let at = ivec_get(entry, 0) - 1
-            let prior_inline = at > 0 && svec_get(token_buffer_of(st).tok_files, at - 1) == svec_get(token_buffer_of(st).tok_files, at) &&
-                token_line(token_buffer_of(st), at - 1) == token_line(token_buffer_of(st), at)
-            if prior_inline || token_line(token_buffer_of(st), last) == token_line(token_buffer_of(st), next) {
-                annotation_layout_diagnostic(st, entry,
+            let prior_inline = at > 0 && svec_get(token_buffer_of(input_scope).tok_files, at - 1) == svec_get(token_buffer_of(input_scope).tok_files, at) &&
+                token_line(token_buffer_of(input_scope), at - 1) == token_line(token_buffer_of(input_scope), at)
+            if prior_inline || token_line(token_buffer_of(input_scope), last) == token_line(token_buffer_of(input_scope), next) {
+                annotation_layout_diagnostic(input_scope, report_scope, request_scope, entry,
                     "declaration annotations must occupy separate lines; hint: put each @annotation and the declaration on its own line")
-            } else if annotation_blank_gap(st, last, next) {
-                annotation_layout_diagnostic(st, entry,
+            } else if annotation_blank_gap(input_scope, report_scope, request_scope, last, next) {
+                annotation_layout_diagnostic(input_scope, report_scope, request_scope, entry,
                     "blank line after a declaration annotation; hint: remove blank lines between annotations and the declaration")
             }
         }
@@ -105,106 +105,106 @@ fn discovery_annotation_targets(name: String) -> String {
     return if discovery_annotation(name) { "|fn|" } else { annotation_targets(name) }
 }
 
-fn has_discovery_prefix(st: CompilerState) -> bool {
-    let mut pos = cur_pos(st)
-    if token_text(token_buffer_of(st), pos) == "pub" { pos += 1 }
-    while ivec_get(token_buffer_of(st).tok_kinds, pos) == 64 {
-        if discovery_annotation(token_text(token_buffer_of(st), pos + 1)) { return true }
+fn has_discovery_prefix(input_scope: InputScope, frame_scope: FrameScope) -> bool {
+    let mut pos = cur_pos(frame_scope)
+    if token_text(token_buffer_of(input_scope), pos) == "pub" { pos += 1 }
+    while ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 64 {
+        if discovery_annotation(token_text(token_buffer_of(input_scope), pos + 1)) { return true }
         pos += 2
-        while ivec_get(token_buffer_of(st).tok_kinds, pos) == 46 { pos += 2 }
-        if ivec_get(token_buffer_of(st).tok_kinds, pos) == 40 {
+        while ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 46 { pos += 2 }
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 40 {
             let mut depth = 1
             pos += 1
-            while depth > 0 && ivec_get(token_buffer_of(st).tok_kinds, pos) != 0 {
-                if ivec_get(token_buffer_of(st).tok_kinds, pos) == 40 { depth += 1 }
-                if ivec_get(token_buffer_of(st).tok_kinds, pos) == 41 { depth -= 1 }
+            while depth > 0 && ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != 0 {
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 40 { depth += 1 }
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 41 { depth -= 1 }
                 pos += 1
             }
         }
-        if token_text(token_buffer_of(st), pos) == "pub" { pos += 1 }
+        if token_text(token_buffer_of(input_scope), pos) == "pub" { pos += 1 }
     }
     return false
 }
 
-fn validate_discovery_annotation(st: CompilerState, records: i64, index: i64, entry: i64) {
+fn validate_discovery_annotation(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, records: i64, index: i64, entry: i64) {
     let mut i = 0
     while i < index {
         if discovery_annotation(annotation_name(ivec_get(records, i))) {
-            report_error_at(st, ivec_get(entry, 0), "E0802", "duplicate or conflicting test discovery annotations")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0802", "duplicate or conflicting test discovery annotations")
         }
         i += 1
     }
     let start = ivec_get(entry, 1)
     let end = ivec_get(entry, 2)
-    if start < end && ivec_get(token_buffer_of(st).tok_kinds, start) != 3 &&
-        !(ivec_get(token_buffer_of(st).tok_kinds, start) == 1 && ivec_get(token_buffer_of(st).tok_kinds, start + 1) == 58) {
-        report_error_at(st, start, "E0803", "expected an optional quoted display name or named discovery options")
+    if start < end && ivec_get(token_buffer_of(input_scope).tok_kinds, start) != 3 &&
+        !(ivec_get(token_buffer_of(input_scope).tok_kinds, start) == 1 && ivec_get(token_buffer_of(input_scope).tok_kinds, start + 1) == 58) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, start, "E0803", "expected an optional quoted display name or named discovery options")
     }
-    if start + 1 < end && ivec_get(token_buffer_of(st).tok_kinds, start) == 3 && ivec_get(token_buffer_of(st).tok_kinds, start + 1) != 44 {
-        report_error_at(st, start + 1, "E0803", "expected `,` after the discovery display name")
+    if start + 1 < end && ivec_get(token_buffer_of(input_scope).tok_kinds, start) == 3 && ivec_get(token_buffer_of(input_scope).tok_kinds, start + 1) != 44 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, start + 1, "E0803", "expected `,` after the discovery display name")
     }
 }
 
-fn parse_declaration_annotations(st: CompilerState, host: String) -> i64 {
-    let known = ivec_len(annotation_table_of(st).annotations)
-    let flags = if has_discovery_prefix(st) { parse_discovery_prefix(st, host) } else { parse_annotation_prefix(st, host) }
+fn parse_declaration_annotations(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, host: String) -> i64 {
+    let known = ivec_len(annotation_table_of(decl_scope).annotations)
+    let flags = if has_discovery_prefix(input_scope, frame_scope) { parse_discovery_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, host) } else { parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, host) }
     // Layout diagnostics never discard the declaration, including in strict
     // mode. The first prefix pass owns the diagnostic so later passes recover
     // the same annotation records without issuing duplicate warnings.
-    if flags >= 0 && ivec_len(annotation_table_of(st).annotations) > known {
-        check_declaration_annotation_layout(st, cur_pos(st))
+    if flags >= 0 && ivec_len(annotation_table_of(decl_scope).annotations) > known {
+        check_declaration_annotation_layout(input_scope, decl_scope, report_scope, request_scope, cur_pos(frame_scope))
     }
     return flags
 }
 
-fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
+fn parse_discovery_prefix(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, host: String) -> i64 {
     let mut flags: i64 = 0
-    if consume_kw(st, "pub") { flags = 16 }
-    if peek_kind(st) != 64 { return flags }
+    if consume_kw(input_scope, frame_scope, "pub") { flags = 16 }
+    if peek_kind(input_scope, frame_scope) != 64 { return flags }
     let records: i64 = ivec_new()
-    while consume_kind(st, 64) {
-        let entry: i64 = read_annotation(st)
+    while consume_kind(input_scope, frame_scope, 64) {
+        let entry: i64 = read_annotation(input_scope, frame_scope, report_scope, request_scope)
         if entry == 0 { return -1 }
         let _entry: i64 = ivec_push(records, entry)
-        if consume_kw(st, "pub") { flags = add_decl_flag(flags, 16) }
+        if consume_kw(input_scope, frame_scope, "pub") { flags = add_decl_flag(flags, 16) }
     }
 
-    let subject: i64 = cur_pos(st)
+    let subject: i64 = cur_pos(frame_scope)
     let mut target: String = host
-    if str_eq(host, "") { target = declaration_target(st) }
-    if annotations_at(annotation_table_of(st), subject) == 0 {
+    if str_eq(host, "") { target = declaration_target(input_scope, frame_scope) }
+    if annotations_at(annotation_table_of(decl_scope), subject) == 0 {
         let index: i64 = ivec_new()
         let _subject: i64 = ivec_push(index, subject)
         let _records: i64 = ivec_push(index, records)
-        let _index: i64 = ivec_push(annotation_table_of(st).annotations, index)
+        let _index: i64 = ivec_push(annotation_table_of(decl_scope).annotations, index)
     }
 
-    let before: i64 = error_count(st)
+    let before: i64 = error_count(report_scope)
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = discovery_annotation_targets(name)
-        validate_todo_argument(st, entry, target)
+        validate_todo_argument(input_scope, frame_scope, report_scope, request_scope, entry, target)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
-            str_eq(annotation_import_package(st, name, pos), "") {
-            report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
+            str_eq(annotation_import_package(input_scope, name, pos), "") {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0801", "`@" + name + "` cannot target " + target)
         }
         i += 1
     }
-    if error_count(st) != before { return -1 }
+    if error_count(report_scope) != before { return -1 }
 
     i = 0
     let mut active: bool = true
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
         if str_eq(annotation_name(entry), "cfg") {
-            active = cfg_matches(st, entry) && active
+            active = cfg_matches(input_scope, decl_scope, frame_scope, report_scope, request_scope, entry) && active
         }
         i += 1
     }
-    if error_count(st) != before { return -1 }
+    if error_count(report_scope) != before { return -1 }
     if !active { return add_decl_flag(flags, 512) }
 
     i = 0
@@ -214,72 +214,72 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         let name: String = annotation_name(entry)
         let targets: String = discovery_annotation_targets(name)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) {
-            let imported = annotation_import_package(st, name, pos)
-            if annotation_table_of(st).annotation_name_pass == 0 {
-                validate_schema_application(st, records, i, subject, target, imported)
+            let imported = annotation_import_package(input_scope, name, pos)
+            if annotation_table_of(decl_scope).annotation_name_pass == 0 {
+                validate_schema_application(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, i, subject, target, imported)
             }
             i += 1
             continue
         }
         if discovery_annotation(name) {
-            validate_discovery_annotation(st, records, i, entry)
+            validate_discovery_annotation(input_scope, frame_scope, report_scope, request_scope, records, i, entry)
             i += 1
             continue
         }
-        let intrinsic = declaration_annotation_flag(st, subject, name)
+        let intrinsic = declaration_annotation_flag(input_scope, subject, name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
         if str_eq(name, "context_value") {
-            report_error_at(st, pos, "E0702", "`@context_value` is retired; pass a capability explicitly")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0702", "`@context_value` is retired; pass a capability explicitly")
         } else if str_eq(name, "value") {
-            report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
         } else if str_eq(name, "may_suspend") {
-            report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
         } else if str_eq(targets, "") {
             // Qualified markers in metadata describe a declaration already
             // checked by its producer. Its schema need not be imported here.
-            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(token_buffer_of(st), subject)
-            if annotation_table_of(st).annotation_name_pass == 0 && !metadata_marker {
-                validate_schema_application(st, records, i, subject, target, "")
+            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(token_buffer_of(input_scope), subject)
+            if annotation_table_of(decl_scope).annotation_name_pass == 0 && !metadata_marker {
+                validate_schema_application(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, i, subject, target, "")
             }
-        } else if annotation_conflict(st, records, i, name) {
-            report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" + name + "`")
-        } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
-            report_error_at(st, pos, "E0809", "preview feature is not enabled")
+        } else if annotation_conflict(records, i, name) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0802", "duplicate or conflicting annotation `@" + name + "`")
+        } else if str_eq(name, "preview") && !preview_enabled(input_scope, entry) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0809", "preview feature is not enabled")
         } else {
             if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
-                validate_annotation_policy(st, records, entry, name)
+                validate_annotation_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, entry, name)
             } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
-                validate_policy_arguments(st, entry, name)
+                validate_policy_arguments(input_scope, frame_scope, report_scope, request_scope, entry, name)
             } else if str_eq(name, "export") {
-                validate_export_arguments(st, entry)
+                validate_export_arguments(input_scope, frame_scope, report_scope, request_scope, entry)
             } else if str_eq(name, "json") {
-                validate_wire_annotation(st, entry, target)
+                validate_wire_annotation(input_scope, frame_scope, report_scope, request_scope, entry, target)
             } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {
-                report_error_at(st, pos, "E0803", "`@" + name + "` takes no arguments")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@" + name + "` takes no arguments")
             }
-            let layout: i64 = annotation_layout(st, entry, name, target)
+            let layout: i64 = annotation_layout(input_scope, frame_scope, report_scope, request_scope, entry, name, target)
             if layout != 0 { flags = add_decl_flag(flags, layout) }
         }
         i += 1
     }
-    let schema: i64 = find_annotation(st, records, "annotation")
-    if schema != 0 && !valid_annotation_schema(st, schema, flags, subject) {
-        report_error_at(st, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
+    let schema: i64 = find_annotation(records, "annotation")
+    if schema != 0 && !valid_annotation_schema(input_scope, schema, flags, subject) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
     }
-    if error_count(st) != before { return -1 }
+    if error_count(report_scope) != before { return -1 }
     return flags
 }
 
-fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
-    let index = type_store_of(st).aggregate_index
+fn lookup_aggregate(decl_scope: DeclScope, name: String) -> i64 {
+    let index = type_store_of(decl_scope).aggregate_index
     let mut i = ivec_get(index, 2)
-    let table = aggregate_table(type_store_of(st))
+    let table = aggregate_table(type_store_of(decl_scope))
     while i < ivec_len(table) {
         let ty = i + first_aggregate_type()
-        let kind = aggregate_kind(st, ty)
+        let kind = aggregate_kind(decl_scope, ty)
         if kind <= AGG_ENUM {
-            sym_index_insert(index, aggregate_name(st, ty), ty)
+            sym_index_insert(index, aggregate_name(decl_scope, ty), ty)
         }
         i += 1
     }
@@ -287,8 +287,8 @@ fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     return sym_index_find(index, name)
 }
 
-fn lookup_member(st: CompilerState, ty: i64, name: String) -> i64 {
-    return find_member_name(member_names(st, ty), name)
+fn lookup_member(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String) -> i64 {
+    return find_member_name(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), name)
 }
 
 fn find_member_name(names: i64, name: String) -> i64 {
@@ -302,41 +302,41 @@ fn find_member_name(names: i64, name: String) -> i64 {
     return -1
 }
 
-fn struct_has_invariant(st: CompilerState, pos: i64) -> bool {
-    return annotation_named(st, pos - 1, "invariant") != 0 ||
-        (metadata_declaration(token_buffer_of(st), pos) &&
-            sym_index_find(metadata_builder_of(st).bmeta_invariant_types, package_symbol(package_name(st, pos), token_text(token_buffer_of(st), pos))) >= 0)
+fn struct_has_invariant(input_scope: InputScope, decl_scope: DeclScope, pos: i64) -> bool {
+    return annotation_named(decl_scope, pos - 1, "invariant") != 0 ||
+        (metadata_declaration(token_buffer_of(input_scope), pos) &&
+            sym_index_find(metadata_builder_of(decl_scope).bmeta_invariant_types, package_symbol(package_name(input_scope, pos), token_text(token_buffer_of(input_scope), pos))) >= 0)
 }
 
-fn check_struct_invariant_access(st: CompilerState, pos: i64, ty: i64) {
-    let declaration = ivec_get(aggregate_entry(st, ty), 0)
-    if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), declaration)) &&
-        struct_has_invariant(st, declaration) {
-        report_error_at(st, pos, "E0935", "[HIR_VOM_INVARIANT_SEAL] `" + aggregate_base_name(st, ty) +
+fn check_struct_invariant_access(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64) {
+    let declaration = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    if !same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), pos), token_package(source_snapshot_of(input_scope), declaration)) &&
+        struct_has_invariant(input_scope, decl_scope, declaration) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0935", "[HIR_VOM_INVARIANT_SEAL] `" + aggregate_base_name(input_scope, decl_scope, ty) +
             "` carries an `@invariant` seal; use its public constructor")
     }
 }
 
-fn check_named_type_access(st: CompilerState, pos: i64, ty: i64) {
-    let kind = aggregate_kind(st, ty)
+fn check_named_type_access(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64) {
+    let kind = aggregate_kind(decl_scope, ty)
     if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
-        let entry = aggregate_entry(st, ty)
+        let entry = aggregate_entry(decl_scope, ty)
         let mut noun = "struct"
         if kind == AGG_ENUM {
             noun = "enum"
         } else if kind == AGG_TRAIT {
             noun = "trait"
         }
-        check_type_decl_access(st, pos, ivec_get(entry, 0), ivec_get(entry, 7), noun)
+        check_type_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ivec_get(entry, 0), ivec_get(entry, 7), noun)
     }
 }
 
-fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
-    let index = type_store_of(st).type_alias_index
+fn lookup_type_alias(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, name: String) -> i64 {
+    let index = type_store_of(decl_scope).type_alias_index
     let mut i = ivec_get(index, 2)
-    while i < ivec_len(type_store_of(st).type_aliases) {
-        let alias = ivec_get(type_store_of(st).type_aliases, i)
-        sym_index_insert(index, package_declaration_name(st, ivec_get(alias, 0)), alias)
+    while i < ivec_len(type_store_of(decl_scope).type_aliases) {
+        let alias = ivec_get(type_store_of(decl_scope).type_aliases, i)
+        sym_index_insert(index, package_declaration_name(input_scope, decl_scope, emit_scope, ivec_get(alias, 0)), alias)
         i += 1
     }
     ivec_set(index, 2, i)
@@ -352,12 +352,12 @@ struct TypeAliasDependency {
 
 // Check declaration dependencies before parsing any of their type arguments.
 // Exit entries keep the comptime declaration path in sync with the DFS stack.
-fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool {
-    let saved = cur_pos(st)
-    let depth = eval_frame_of(st).comptime_declaration_depth
+fn type_alias_dependency_cycle(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, alias: i64, pos: i64) -> bool {
+    let saved = cur_pos(frame_scope)
+    let depth = eval_frame_of(eval_scope).comptime_declaration_depth
     defer {
-        set_pos(st, saved)
-        state_set_comptime_declaration_depth(st, depth)
+        set_pos(frame_scope, saved)
+        state_set_comptime_declaration_depth(eval_scope, depth)
     }
     let work = Vec[TypeAliasDependency].new()
     defer work.drop()
@@ -366,26 +366,26 @@ fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool 
     work.push(TypeAliasDependency { alias: alias, pos: pos })
     while let Some(edge) = work.pop() {
         if edge.pos < 0 {
-            comptime_leave_declaration(st)
+            comptime_leave_declaration(eval_scope)
             let _visited = visited.insert(edge.alias)
             continue
         }
         if visited.contains(edge.alias) { continue }
-        if !comptime_enter_declaration(st, edge.pos, ivec_get(edge.alias, 0)) { return true }
+        if !comptime_enter_declaration(input_scope, frame_scope, eval_scope, report_scope, request_scope, edge.pos, ivec_get(edge.alias, 0)) { return true }
         work.push(TypeAliasDependency { alias: edge.alias, pos: -1 })
-        collect_type_alias_dependencies(st, edge.alias, work)
+        collect_type_alias_dependencies(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, edge.alias, work)
     }
     return false
 }
 
-fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64 {
-    let saved = cur_pos(st)
-    let depth = eval_frame_of(st).comptime_declaration_depth
-    let request = instantiation_frame_of(st).alias_request
+fn resolve_type_alias(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, alias: i64, args: i64) -> i64 {
+    let saved = cur_pos(frame_scope)
+    let depth = eval_frame_of(eval_scope).comptime_declaration_depth
+    let request = instantiation_frame_of(frame_scope).alias_request
     defer {
-        set_pos(st, saved)
-        state_set_comptime_declaration_depth(st, depth)
-        state_set_alias_request(st, request)
+        set_pos(frame_scope, saved)
+        state_set_comptime_declaration_depth(eval_scope, depth)
+        state_set_alias_request(frame_scope, request)
     }
     let mut current = alias
     let mut use_pos = pos
@@ -393,17 +393,17 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
     while true {
         let name_pos = ivec_get(current, 0)
         let parameters = ivec_get(current, 1)
-        check_type_decl_access(st, use_pos, name_pos, ivec_get(current, 3), "type alias")
+        check_type_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, use_pos, name_pos, ivec_get(current, 3), "type alias")
         if ivec_len(parameters) != ivec_len(substitutions) {
-            report_error_at(st, use_pos, "E0202", "incorrect number of type arguments for alias `" +
-                token_text(token_buffer_of(st), name_pos) + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, use_pos, "E0202", "incorrect number of type arguments for alias `" +
+                token_text(token_buffer_of(input_scope), name_pos) + "`")
             return -1
         }
-        if !comptime_enter_declaration(st, use_pos, name_pos) { return -1 }
-        if instantiation_frame_of(st).alias_request < 0 { state_set_alias_request(st, pos) }
+        if !comptime_enter_declaration(input_scope, frame_scope, eval_scope, report_scope, request_scope, use_pos, name_pos) { return -1 }
+        if instantiation_frame_of(frame_scope).alias_request < 0 { state_set_alias_request(frame_scope, pos) }
         let target = ivec_get(current, 2)
-        let (next, next_args) = plain_type_alias_target(st, target, parameters, substitutions)
-        if next == 0 { return resolve_signature_type(st, target, parameters, substitutions) }
+        let (next, next_args) = plain_type_alias_target(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, target, parameters, substitutions)
+        if next == 0 { return resolve_signature_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, target, parameters, substitutions) }
         current = next
         use_pos = target
         substitutions = next_args
@@ -412,58 +412,58 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
 }
 
 // Follow a direct alias application, carrying its resolved arguments forward.
-fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
-    if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT || instantiation_frame_of(st).active_trait >= 0 { return (0, 0) }
-    let name = token_text(token_buffer_of(st), pos)
+fn plain_type_alias_target(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_IDENT || instantiation_frame_of(frame_scope).active_trait >= 0 { return (0, 0) }
+    let name = token_text(token_buffer_of(input_scope), pos)
     if name == "Self" || name == "own" || name == "ref" || name == "dyn" ||
-        name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return (0, 0) }
-    let saved = cur_pos(st)
-    defer set_pos(st, saved)
-    set_pos(st, pos + 1)
-    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "x.config" { return (0, 0) }
-    let resolved = resolve_package_type_name(st, pos, name)
-    let next = lookup_type_alias(st, resolved)
+        name == "extern" || name == "fn" || type_parameter_index(input_scope, parameters, name) >= 0 { return (0, 0) }
+    let saved = cur_pos(frame_scope)
+    defer set_pos(frame_scope, saved)
+    set_pos(frame_scope, pos + 1)
+    if peek_kind(input_scope, frame_scope) == TOK_DOT && package_name(input_scope, pos) == "x.config" { return (0, 0) }
+    let resolved = resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
+    let next = lookup_type_alias(input_scope, decl_scope, emit_scope, resolved)
     if next == 0 { return (0, 0) }
-    let args_pos = cur_pos(st)
-    if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
-    let suffix = peek_kind(st)
+    let args_pos = cur_pos(frame_scope)
+    if peek_kind(input_scope, frame_scope) == TOK_LBRACKET { skip_type_arguments(input_scope, frame_scope, report_scope, request_scope) }
+    let suffix = peek_kind(input_scope, frame_scope)
     if suffix == TOK_PIPE || suffix == TOK_BANG { return (0, 0) }
-    set_pos(st, args_pos)
+    set_pos(frame_scope, args_pos)
     let mut args = 0
-    if peek_kind(st) == TOK_LBRACKET {
-        let old_params = instantiation_frame_of(st).active_type_params
-        let old_args = instantiation_frame_of(st).active_type_args
-        state_set_active_type_params(st, parameters)
-        state_set_active_type_args(st, substitutions)
-        args = parse_parameter_arguments(st, ivec_get(next, 1), 0)
-        state_set_active_type_params(st, old_params)
-        state_set_active_type_args(st, old_args)
+    if peek_kind(input_scope, frame_scope) == TOK_LBRACKET {
+        let old_params = instantiation_frame_of(frame_scope).active_type_params
+        let old_args = instantiation_frame_of(frame_scope).active_type_args
+        state_set_active_type_params(frame_scope, parameters)
+        state_set_active_type_args(frame_scope, substitutions)
+        args = parse_parameter_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(next, 1), 0)
+        state_set_active_type_params(frame_scope, old_params)
+        state_set_active_type_args(frame_scope, old_args)
     }
     return (next, args)
 }
 
-fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> bool {
-    if aggregate_kind(st, ty) == AGG_ERROR_UNION {
-        let types = member_types(st, ty)
+fn append_error_members(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, members: i64, ty: i64) -> bool {
+    if aggregate_kind(decl_scope, ty) == AGG_ERROR_UNION {
+        let types = member_types(decl_scope, ty)
         let mut i = 0
         while i < ivec_len(types) {
-            let _added = append_error_members(st, pos, members, ivec_get(types, i))
+            let _added = append_error_members(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, members, ivec_get(types, i))
             i += 1
         }
         return true
     }
-    if aggregate_kind(st, ty) != AGG_ENUM {
+    if aggregate_kind(decl_scope, ty) != AGG_ENUM {
         if ty >= 0 {
-            report_error_at(st, pos, "E0202", "error union members must be enums")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "error union members must be enums")
         }
         return false
     }
     if contains_number(members, ty) {
         return true
     }
-    let name = qualified_aggregate_name(st, ty)
+    let name = qualified_aggregate_name(input_scope, decl_scope, ty)
     let mut i = ivec_push(members, ty)
-    while i > 0 && name_before(name, qualified_aggregate_name(st, ivec_get(members, i - 1))) {
+    while i > 0 && name_before(name, qualified_aggregate_name(input_scope, decl_scope, ivec_get(members, i - 1))) {
         ivec_set(members, i, ivec_get(members, i - 1))
         i -= 1
     }
@@ -471,9 +471,9 @@ fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> b
     return true
 }
 
-fn tuple_name(st: CompilerState, ty: i64) -> String {
+fn tuple_name(decl_scope: DeclScope, ty: i64) -> String {
     let out = buf_new()
-    let types = member_types(st, ty)
+    let types = member_types(decl_scope, ty)
     buf_push_str(out, "$tuple." + i64_text(ivec_len(types)) + "$")
     let mut i = 0
     while i < ivec_len(types) {
@@ -483,22 +483,22 @@ fn tuple_name(st: CompilerState, ty: i64) -> String {
     return buf_as_str(out)
 }
 
-fn tuple_declaration(st: CompilerState, ty: i64) -> String {
+fn tuple_declaration(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> String {
     let declaration = buf_new()
-    let types = member_types(st, ty)
-    buf_push_str(declaration, "STRUCT " + tuple_name(st, ty))
+    let types = member_types(decl_scope, ty)
+    buf_push_str(declaration, "STRUCT " + tuple_name(decl_scope, ty))
     let mut i = 0
     while i < ivec_len(types) {
-        buf_push_str(declaration, " _" + i64_text(i) + ":" + ty_to_kir(st, ivec_get(types, i)))
+        buf_push_str(declaration, " _" + i64_text(i) + ":" + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(types, i)))
         i += 1
     }
     return buf_as_str(declaration)
 }
 
-fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
+fn tuple_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, types: i64) -> i64 {
     let count = ivec_len(types)
     if count < 2 || count > 8 {
-        report_error_at(st, pos, "E0202", "a tuple must contain between 2 and 8 elements")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "a tuple must contain between 2 and 8 elements")
         return -1
     }
     // An open template has no tuple layout until its arguments are bound.
@@ -506,17 +506,17 @@ fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
     let mut i = 0
     while i < count {
         if ivec_get(types, i) == TY_VOID {
-            report_error_at(st, pos, "E0202", "a tuple cannot contain void")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "a tuple cannot contain void")
             return -1
         }
         i += 1
     }
-    let next = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st)))
-    let ty = intern_type(st, pos, AGG_TUPLE, types)
+    let next = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope)))
+    let ty = intern_type(decl_scope, eval_scope, pos, AGG_TUPLE, types)
     if ty == next {
-        let _declaration = svec_push(closure_table_of(st).closure_structs, tuple_declaration(st, ty))
+        let _declaration = svec_push(closure_table_of(emit_scope).closure_structs, tuple_declaration(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
     }
-    let entry = aggregate_entry(st, ty)
+    let entry = aggregate_entry(decl_scope, ty)
     if ivec_get(entry, 2) == 0 {
         let names = svec_new()
         i = 0
@@ -529,16 +529,16 @@ fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
     return ty
 }
 
-fn resolve_associated_slot(st: CompilerState, pos: i64, trait_ty: i64, slot: i64) -> i64 {
-    let implementation = instantiation_frame_of(st).active_impl
+fn resolve_associated_slot(decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, pos: i64, trait_ty: i64, slot: i64) -> i64 {
+    let implementation = instantiation_frame_of(frame_scope).active_impl
     if implementation != 0 { return ivec_get(ivec_get(implementation, 4), slot) }
-    return trait_projection(st, pos, trait_ty, slot)
+    return trait_projection(decl_scope, eval_scope, pos, trait_ty, slot)
 }
 
-fn qualified_aggregate_name(st: CompilerState, ty: i64) -> String {
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
-    let owner = token_package(source_snapshot_of(st), pos)
-    return svec_get(source_snapshot_of(st).module_packages, owner) + "." + aggregate_name(st, ty)
+fn qualified_aggregate_name(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    let owner = token_package(source_snapshot_of(input_scope), pos)
+    return svec_get(source_snapshot_of(input_scope).module_packages, owner) + "." + aggregate_name(decl_scope, ty)
 }
 
 fn name_before(left: String, right: String) -> bool {
@@ -554,93 +554,93 @@ fn name_before(left: String, right: String) -> bool {
     return str_len(left) < str_len(right)
 }
 
-fn mangle_type(st: CompilerState, out: i64, ty: i64) {
-    let kind = aggregate_kind(st, ty)
+fn mangle_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, out: i64, ty: i64) {
+    let kind = aggregate_kind(decl_scope, ty)
     if kind == AGG_BUILTIN || kind == AGG_MEM {
-        buf_push_str(out, ty_to_kir(st, ty))
+        buf_push_str(out, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
         buf_push_byte(out, 36)
     } else if kind <= AGG_ENUM {
-        let name = aggregate_name(st, ty)
+        let name = aggregate_name(decl_scope, ty)
         buf_push_str(out, "N" + i64_text(str_len(name)) + "$" + name)
     } else if kind == AGG_OPTION {
         buf_push_byte(out, 79)
-        mangle_type(st, out, type_component(st, ty, 0))
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 0))
     } else if kind == AGG_RESULT {
         buf_push_byte(out, 82)
-        mangle_type(st, out, type_component(st, ty, 0))
-        mangle_type(st, out, type_component(st, ty, 1))
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 0))
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 1))
     } else if kind == AGG_DYN {
-        let name = dyn_contract_name(st, ty)
+        let name = dyn_contract_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
         buf_push_str(out, "D" + i64_text(str_len(name)) + "$" + name)
     } else if kind == AGG_REF {
         buf_push_byte(out, 72)
-        let qualifier = managed_ref_kind(st, ty)
+        let qualifier = managed_ref_kind(decl_scope, ty)
         if qualifier != HIR_REF_ANY { buf_push_str(out, i64_text(qualifier) + "$") }
-        mangle_type(st, out, type_component(st, ty, 0))
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 0))
     } else if kind == AGG_RAW_POINTER {
-        buf_push_str(out, "P" + i64_text(type_component(st, ty, 1)) + "$")
-        mangle_type(st, out, type_component(st, ty, 0))
+        buf_push_str(out, "P" + i64_text(type_component(decl_scope, ty, 1)) + "$")
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 0))
     } else if kind == AGG_TRAIT_PROJECTION {
-        buf_push_str(out, "A" + i64_text(type_component(st, ty, 0)) + "$" + i64_text(type_component(st, ty, 1)) + "$")
+        buf_push_str(out, "A" + i64_text(type_component(decl_scope, ty, 0)) + "$" + i64_text(type_component(decl_scope, ty, 1)) + "$")
     } else if kind == AGG_GENERIC_VAR {
-        buf_push_str(out, "B" + i64_text(type_component(st, ty, 0)) + "$")
+        buf_push_str(out, "B" + i64_text(type_component(decl_scope, ty, 0)) + "$")
     } else if kind == AGG_FN {
-        let types = member_types(st, ty)
-        buf_push_str(out, "F" + i64_text(function_effects(st, ty)) + "$" + i64_text(ivec_len(types) - 2) + "$")
-        mangle_type(st, out, ivec_get(types, 0))
+        let types = member_types(decl_scope, ty)
+        buf_push_str(out, "F" + i64_text(function_effects(decl_scope, ty)) + "$" + i64_text(ivec_len(types) - 2) + "$")
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, ivec_get(types, 0))
         let mut i = 2
         while i < ivec_len(types) {
-            mangle_type(st, out, ivec_get(types, i))
+            mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, ivec_get(types, i))
             i += 1
         }
     } else if kind == AGG_CONST_ARG {
-        buf_push_str(out, "C" + ty_to_kir(st, type_component(st, ty, 0)) + "$" +
-            unsigned_text(type_component(st, ty, 1).bitcast[u64]()) + "$")
+        buf_push_str(out, "C" + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0)) + "$" +
+            unsigned_text(type_component(decl_scope, ty, 1).bitcast[u64]()) + "$")
     } else if kind == AGG_MAYBE_UNINIT {
         buf_push_str(out, "MU$")
-        mangle_type(st, out, type_component(st, ty, 0))
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 0))
     } else if kind == AGG_ARRAY {
-        buf_push_str(out, "Y" + i64_text(type_component(st, ty, 1)) + "$")
-        mangle_type(st, out, type_component(st, ty, 0))
+        buf_push_str(out, "Y" + i64_text(type_component(decl_scope, ty, 1)) + "$")
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, type_component(decl_scope, ty, 0))
     } else if kind == AGG_TUPLE {
         buf_push_byte(out, 81)
-        let types = member_types(st, ty)
+        let types = member_types(decl_scope, ty)
         buf_push_str(out, i64_text(ivec_len(types)) + "$")
         let mut i = 0
         while i < ivec_len(types) {
-            mangle_type(st, out, ivec_get(types, i))
+            mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, ivec_get(types, i))
             i += 1
         }
     } else {
-        let members = member_types(st, ty)
+        let members = member_types(decl_scope, ty)
         buf_push_str(out, "U" + i64_text(ivec_len(members)) + "$")
         let mut i = 0
         while i < ivec_len(members) {
-            mangle_type(st, out, ivec_get(members, i))
+            mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, ivec_get(members, i))
             i += 1
         }
     }
 }
 
 // Type keys are self-delimiting and "$" is reserved to the compiler.
-fn specialized_name(st: CompilerState, name: String, args: i64) -> String {
+fn specialized_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name: String, args: i64) -> String {
     let out = buf_new()
     buf_push_str(out, name + "$")
     let mut i = 0
     while i < ivec_len(args) {
-        mangle_type(st, out, ivec_get(args, i))
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, out, ivec_get(args, i))
         i += 1
     }
     return buf_as_str(out)
 }
 
-fn lookup_aggregate_template(st: CompilerState, name: String) -> i64 {
-    let templates = specialization_queue_of(st).aggregate_templates
-    let index = specialization_queue_of(st).aggregate_template_index
+fn lookup_aggregate_template(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, name: String) -> i64 {
+    let templates = specialization_queue_of(decl_scope).aggregate_templates
+    let index = specialization_queue_of(decl_scope).aggregate_template_index
     let mut i = ivec_get(index, 2)
     while i < ivec_len(templates) {
         let entry = ivec_get(templates, i)
-        sym_index_insert(index, package_declaration_name(st, ivec_get(entry, 0)), entry)
+        sym_index_insert(index, package_declaration_name(input_scope, decl_scope, emit_scope, ivec_get(entry, 0)), entry)
         i += 1
     }
     ivec_set(index, 2, i)
@@ -672,9 +672,9 @@ fn new_aggregate_entry(pos: i64, name: String, kind: i64, args: i64, annotations
     return entry
 }
 
-fn new_aggregate(st: CompilerState, pos: i64, name: String, kind: i64, args: i64, annotations: i64) -> i64 {
+fn new_aggregate(decl_scope: DeclScope, pos: i64, name: String, kind: i64, args: i64, annotations: i64) -> i64 {
     let entry = new_aggregate_entry(pos, name, kind, args, annotations, 0)
-    return ivec_push(aggregate_table(type_store_of(st)), entry) + first_aggregate_type()
+    return ivec_push(aggregate_table(type_store_of(decl_scope)), entry) + first_aggregate_type()
 }
 
 fn hash_stack_storage_site(name: String) -> i64 {
@@ -687,12 +687,12 @@ fn hash_stack_storage_site(name: String) -> i64 {
     return hash + 1
 }
 
-fn aggregate_arguments(st: CompilerState, ty: i64) -> i64 {
-    let kind = aggregate_kind(st, ty)
+fn aggregate_arguments(decl_scope: DeclScope, ty: i64) -> i64 {
+    let kind = aggregate_kind(decl_scope, ty)
     if kind < AGG_STRUCT || kind > AGG_ENUM {
         return 0
     }
-    return ivec_get(aggregate_entry(st, ty), 5)
+    return ivec_get(aggregate_entry(decl_scope, ty), 5)
 }
 
 // An open generic type is usually unresolved (-1). Preserve a distinct
@@ -706,8 +706,8 @@ fn has_unresolved_type_arguments(args: i64) -> bool {
     return contains_number(args, -1) || contains_number(args, unresolved_non_value_type())
 }
 
-fn parsed_result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
-    let ty = result_type(st, pos, ok, err)
+fn parsed_result_type(decl_scope: DeclScope, eval_scope: EvalScope, pos: i64, ok: i64, err: i64) -> i64 {
+    let ty = result_type(decl_scope, eval_scope, pos, ok, err)
     if ty < 0 && (ok == unresolved_non_value_type() || err == unresolved_non_value_type()) {
         return unresolved_non_value_type()
     }
@@ -716,7 +716,7 @@ fn parsed_result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
 
 // Each named @value declaration checks its own members. Layout validation
 // walks the same by-value edges and rejects any cycles between declarations.
-fn estimate_static_type_bytes(st: CompilerState, ty: i64, depth: i64) -> i64 {
+fn estimate_static_type_bytes(decl_scope: DeclScope, ty: i64, depth: i64) -> i64 {
     if ty < 0 || depth > 8 { return 0 }
     if ty == TY_VOID { return 0 }
     if ty == TY_BOOL || ty == 6 || ty == 9 { return 1 }
@@ -725,34 +725,34 @@ fn estimate_static_type_bytes(st: CompilerState, ty: i64, depth: i64) -> i64 {
     if ty == 17 || ty == 18 { return 16 }
     if ty == TY_STRING { return 24 }
     if ty < first_aggregate_type() { return 8 }
-    let kind = aggregate_kind(st, ty)
+    let kind = aggregate_kind(decl_scope, ty)
     if kind == AGG_REF || kind == AGG_RAW_POINTER { return 8 }
     if kind == AGG_SLICE || kind == AGG_CLOSURE || kind == 7 { return 16 }
     if kind == AGG_ARRAY {
-        let elem = estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
-        return elem * type_component(st, ty, 1)
+        let elem = estimate_static_type_bytes(decl_scope, type_component(decl_scope, ty, 0), depth + 1)
+        return elem * type_component(decl_scope, ty, 1)
     }
     if kind == AGG_OPTION {
-        return 8 + estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+        return 8 + estimate_static_type_bytes(decl_scope, type_component(decl_scope, ty, 0), depth + 1)
     }
     if kind == AGG_RESULT {
-        let ok_sz = estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
-        let err_sz = estimate_static_type_bytes(st, type_component(st, ty, 1), depth + 1)
+        let ok_sz = estimate_static_type_bytes(decl_scope, type_component(decl_scope, ty, 0), depth + 1)
+        let err_sz = estimate_static_type_bytes(decl_scope, type_component(decl_scope, ty, 1), depth + 1)
         return 8 + (if ok_sz > err_sz { ok_sz } else { err_sz })
     }
     if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_TUPLE {
-        let members = member_types(st, ty)
+        let members = member_types(decl_scope, ty)
         let mut sum: i64 = 0
         let mut i: i64 = 0
         while i < ivec_len(members) {
-            let fsz = estimate_static_type_bytes(st, ivec_get(members, i), depth + 1)
+            let fsz = estimate_static_type_bytes(decl_scope, ivec_get(members, i), depth + 1)
             sum += fsz
             i += 1
         }
         return sum
     }
     if kind == AGG_ENUM {
-        let variants = member_types(st, ty)
+        let variants = member_types(decl_scope, ty)
         let mut max_v: i64 = 0
         let mut i: i64 = 0
         while i < ivec_len(variants) {
@@ -760,7 +760,7 @@ fn estimate_static_type_bytes(st: CompilerState, ty: i64, depth: i64) -> i64 {
             let mut vsz: i64 = 0
             let mut j: i64 = 0
             while j < ivec_len(payloads) {
-                vsz += estimate_static_type_bytes(st, ivec_get(payloads, j), depth + 1)
+                vsz += estimate_static_type_bytes(decl_scope, ivec_get(payloads, j), depth + 1)
                 j += 1
             }
             if vsz > max_v { max_v = vsz }
@@ -771,7 +771,7 @@ fn estimate_static_type_bytes(st: CompilerState, ty: i64, depth: i64) -> i64 {
     return 8
 }
 
-fn validate_view_members(st: CompilerState, entry: i64) {
+fn validate_view_members(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) {
     // Plain aggregates may hold raw slices. Lexical escape checks follow the
     // borrow through their fields, while named @view types retain their rules.
     if entry >= 0 { return }
@@ -786,74 +786,74 @@ fn validate_view_members(st: CompilerState, entry: i64) {
         if ivec_get(entry, 1) == AGG_ENUM {
             let mut j = 0
             while j < ivec_len(member) {
-                if type_contains_view(st, ivec_get(member, j)) {
-                    report_error_at(st, pos, "E0716", "an enum cannot store an `@view` payload")
+                if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(member, j)) {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0716", "an enum cannot store an `@view` payload")
                     return
                 }
                 j += 1
             }
-        } else if type_contains_view(st, member) {
-            report_error_at(st, pos, "E0716", "a non-`@view` struct cannot store an `@view` field")
+        } else if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0716", "a non-`@view` struct cannot store an `@view` field")
             return
         }
         i += 1
     }
 }
 
-fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
+fn validate_layout(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, marks: i64) {
     let index = ty - first_aggregate_type()
-    let kind = aggregate_kind(st, ty)
+    let kind = aggregate_kind(decl_scope, ty)
     if index < 0 || (kind >= AGG_TRAIT && kind != AGG_ARRAY && kind != AGG_TUPLE) ||
         ivec_get(marks, index) == 2 {
         return
     }
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
     if ivec_get(marks, index) == 1 {
-        report_error_at(st, pos, "E0202", "recursive by-value type `" + type_name(st, ty) + "`")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "recursive by-value type `" + type_name(input_scope, decl_scope, ty) + "`")
         return
     }
     ivec_set(marks, index, 1)
     if kind == AGG_ARRAY {
-        validate_layout(st, type_component(st, ty, 0), marks)
+        validate_layout(input_scope, decl_scope, frame_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), marks)
         ivec_set(marks, index, 2)
         return
     }
-    let types = member_types(st, ty)
+    let types = member_types(decl_scope, ty)
     let mut i = 0
     while i < ivec_len(types) {
         let field_ty = ivec_get(types, i)
-        if kind == AGG_C_STRUCT && !c_layout_type(st, field_ty, false, false, 0) {
-            let field = ivec_get(ivec_get(aggregate_entry(st, ty), 12), i)
-            report_error_at(st, ivec_get(field, 0), "E0225", "C struct field requires a C-compatible type")
+        if kind == AGG_C_STRUCT && !c_layout_type(input_scope, decl_scope, field_ty, false, false, 0) {
+            let field = ivec_get(ivec_get(aggregate_entry(decl_scope, ty), 12), i)
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(field, 0), "E0225", "C struct field requires a C-compatible type")
         }
-        if aggregate_kind(st, ty) == AGG_ENUM {
+        if aggregate_kind(decl_scope, ty) == AGG_ENUM {
             let mut j = 0
             while j < ivec_len(field_ty) {
-                validate_layout(st, ivec_get(field_ty, j), marks)
+                validate_layout(input_scope, decl_scope, frame_scope, report_scope, request_scope, ivec_get(field_ty, j), marks)
                 j += 1
             }
         } else {
-            validate_layout(st, field_ty, marks)
+            validate_layout(input_scope, decl_scope, frame_scope, report_scope, request_scope, field_ty, marks)
         }
         i += 1
     }
     ivec_set(marks, index, 2)
 }
 
-fn validate_modal_aggregate_layouts(st: CompilerState) {
+fn validate_modal_aggregate_layouts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let diagnostics = Vec[HirDiagnostic].new()
     let mut types = frontend_hir_types()
     let declarations = Vec[HirTypeId].new()
     let mut i = 0
-    while i < ivec_len(aggregate_table(type_store_of(st))) {
+    while i < ivec_len(aggregate_table(type_store_of(decl_scope))) {
         let ty = i + first_aggregate_type()
-        let kind = aggregate_kind(st, ty)
+        let kind = aggregate_kind(decl_scope, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-            let pos = ivec_get(aggregate_entry(st, ty), 0)
+            let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
             // Bundled library modules may use internal layouts.
             if pos >= 0 &&
-                !contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(source_snapshot_of(st), pos)) {
-                declarations.push(frontend_hir_type(st, mut types, ty))
+                !contains_number(source_snapshot_of(input_scope).bundled_layout_modules, token_package(source_snapshot_of(input_scope), pos)) {
+                declarations.push(frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, ty))
             }
         }
         i += 1
@@ -865,11 +865,11 @@ fn validate_modal_aggregate_layouts(st: CompilerState) {
         hir_verify_modal_type(types.table, row, visiting, diagnostics)
         i += 1
     }
-    report_hir_diagnostics(st, diagnostics)
+    report_hir_diagnostics(input_scope, frame_scope, report_scope, request_scope, diagnostics)
 }
 
-fn validate_aggregate_layouts(st: CompilerState) {
-    let count = ivec_len(aggregate_table(type_store_of(st)))
+fn validate_aggregate_layouts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let count = ivec_len(aggregate_table(type_store_of(decl_scope)))
     let marks = ivec_new()
     let mut i = 0
     while i < count {
@@ -879,16 +879,16 @@ fn validate_aggregate_layouts(st: CompilerState) {
     i = 0
     while i < count {
         let ty = i + first_aggregate_type()
-        validate_layout(st, ty, marks)
-        let kind = aggregate_kind(st, ty)
+        validate_layout(input_scope, decl_scope, frame_scope, report_scope, request_scope, ty, marks)
+        let kind = aggregate_kind(decl_scope, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-            validate_view_members(st, aggregate_entry(st, ty))
+            validate_view_members(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, aggregate_entry(decl_scope, ty))
         }
         i += 1
     }
     i = 0
-    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
-        validate_view_members(st, ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i), 5))
+    while i < ivec_len(specialization_queue_of(decl_scope).aggregate_templates) {
+        validate_view_members(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i), 5))
         i += 1
     }
 }

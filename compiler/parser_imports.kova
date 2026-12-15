@@ -10,40 +10,40 @@ import parser_migration
 import std_import_hints
 
 // Import collection and lazy import resolution.
-fn collect_lazy_imports(st: CompilerState) {
+fn collect_lazy_imports(input_scope: InputScope) {
     let mut index = 0
-    while index < ivec_len(token_buffer_of(st).lazy_import_positions) {
-        let start = ivec_get(token_buffer_of(st).lazy_import_positions, index)
+    while index < ivec_len(token_buffer_of(input_scope).lazy_import_positions) {
+        let start = ivec_get(token_buffer_of(input_scope).lazy_import_positions, index)
         index += 1
-        let module = token_package(source_snapshot_of(st), start)
-        if module < 0 || !str_eq(svec_get(token_buffer_of(st).tok_files, start),
-            svec_get(token_buffer_of(st).tok_files, ivec_get(source_snapshot_of(st).module_starts, module))) { continue }
+        let module = token_package(source_snapshot_of(input_scope), start)
+        if module < 0 || !str_eq(svec_get(token_buffer_of(input_scope).tok_files, start),
+            svec_get(token_buffer_of(input_scope).tok_files, ivec_get(source_snapshot_of(input_scope).module_starts, module))) { continue }
         let mut at = start + 1
-        let mut leaf = token_text(token_buffer_of(st), at)
+        let mut leaf = token_text(token_buffer_of(input_scope), at)
         let mut path = leaf
         at += 1
-        while ivec_get(token_buffer_of(st).tok_kinds, at) == 46 && ivec_get(token_buffer_of(st).tok_kinds, at + 1) == 1 {
-            leaf = token_text(token_buffer_of(st), at + 1)
+        while ivec_get(token_buffer_of(input_scope).tok_kinds, at) == 46 && ivec_get(token_buffer_of(input_scope).tok_kinds, at + 1) == 1 {
+            leaf = token_text(token_buffer_of(input_scope), at + 1)
             path = path + "." + leaf
             at += 2
         }
-        if ivec_get(token_buffer_of(st).tok_kinds, at) == 46 && ivec_get(token_buffer_of(st).tok_kinds, at + 1) == 123 {
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, at) == 46 && ivec_get(token_buffer_of(input_scope).tok_kinds, at + 1) == 123 {
             at += 2
-            while ivec_get(token_buffer_of(st).tok_kinds, at) == 1 {
-                let item = token_text(token_buffer_of(st), at)
+            while ivec_get(token_buffer_of(input_scope).tok_kinds, at) == 1 {
+                let item = token_text(token_buffer_of(input_scope), at)
                 let mut binding = item
                 at += 1
-                if str_eq(token_text(token_buffer_of(st), at), "as") {
-                    binding = token_text(token_buffer_of(st), at + 1)
+                if str_eq(token_text(token_buffer_of(input_scope), at), "as") {
+                    binding = token_text(token_buffer_of(input_scope), at + 1)
                     at += 2
                 }
-                append_lazy_import(st, LazyImport { module: module, path: path, binding: binding, item: item })
-                if ivec_get(token_buffer_of(st).tok_kinds, at) != 44 { break }
+                append_lazy_import(input_scope, LazyImport { module: module, path: path, binding: binding, item: item })
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, at) != 44 { break }
                 at += 1
             }
         } else {
-            if str_eq(token_text(token_buffer_of(st), at), "as") { leaf = token_text(token_buffer_of(st), at + 1) }
-            append_lazy_import(st, LazyImport { module: module, path: path, binding: leaf, item: "" })
+            if str_eq(token_text(token_buffer_of(input_scope), at), "as") { leaf = token_text(token_buffer_of(input_scope), at + 1) }
+            append_lazy_import(input_scope, LazyImport { module: module, path: path, binding: leaf, item: "" })
         }
     }
 }
@@ -60,52 +60,52 @@ fn lazy_import_call_name(path: String, item: String) -> String {
 
 // Index each module's import tokens once. Check shadowing against current
 // declarations and bindings, which can change during semantic analysis.
-fn explicit_import_binding(st: CompilerState, module: i64, root: String) -> String {
+fn explicit_import_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, module: i64, root: String) -> String {
     if module < 0 { return "" }
-    let mut index = ivec_get(import_table_of(st).explicit_import_indexes, module)
-    if index == 0 { index = index_explicit_imports(st, module) }
+    let mut index = ivec_get(import_table_of(input_scope).explicit_import_indexes, module)
+    if index == 0 { index = index_explicit_imports(input_scope, module) }
     if index < 0 { return "" }
     let imported = sym_index_find(index, root)
     if imported < 0 { return "" }
-    if lookup_var(st, root) >= 0 { return "" }
-    let local = lookup_fn(decl_table_of(st), root)
-    if local >= 0 && same_package(source_snapshot_of(st), module, token_package(source_snapshot_of(st), ivec_get(decl_table_of(st).fn_positions, local))) {
+    if lookup_var(decl_scope, frame_scope, root) >= 0 { return "" }
+    let local = lookup_fn(decl_table_of(decl_scope), root)
+    if local >= 0 && same_package(source_snapshot_of(input_scope), module, token_package(source_snapshot_of(input_scope), ivec_get(decl_table_of(decl_scope).fn_positions, local))) {
         return ""
     }
-    let template = lookup_function_template(specialization_queue_of(st), root)
-    if template != 0 && same_package(source_snapshot_of(st), module, token_package(source_snapshot_of(st), ivec_get(template, 0))) {
+    let template = lookup_function_template(specialization_queue_of(decl_scope), root)
+    if template != 0 && same_package(source_snapshot_of(input_scope), module, token_package(source_snapshot_of(input_scope), ivec_get(template, 0))) {
         return ""
     }
-    let aggregate = lookup_aggregate(st, root)
-    if aggregate >= 0 && same_package(source_snapshot_of(st), module,
-        token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, aggregate), 0))) { return "" }
-    let alias = lookup_type_alias(st, root)
-    if alias != 0 && same_package(source_snapshot_of(st), module, token_package(source_snapshot_of(st), ivec_get(alias, 0))) { return "" }
-    return svec_get(import_table_of(st).explicit_import_names, imported)
+    let aggregate = lookup_aggregate(decl_scope, root)
+    if aggregate >= 0 && same_package(source_snapshot_of(input_scope), module,
+        token_package(source_snapshot_of(input_scope), ivec_get(aggregate_entry(decl_scope, aggregate), 0))) { return "" }
+    let alias = lookup_type_alias(input_scope, decl_scope, emit_scope, root)
+    if alias != 0 && same_package(source_snapshot_of(input_scope), module, token_package(source_snapshot_of(input_scope), ivec_get(alias, 0))) { return "" }
+    return svec_get(import_table_of(input_scope).explicit_import_names, imported)
 }
 
-fn index_explicit_imports(st: CompilerState, module: i64) -> i64 {
+fn index_explicit_imports(input_scope: InputScope, module: i64) -> i64 {
     let index = sym_index_new()
-    let mut end = ivec_len(token_buffer_of(st).tok_kinds)
-    if module + 1 < ivec_len(source_snapshot_of(st).module_starts) {
-        end = ivec_get(source_snapshot_of(st).module_starts, module + 1)
+    let mut end = ivec_len(token_buffer_of(input_scope).tok_kinds)
+    if module + 1 < ivec_len(source_snapshot_of(input_scope).module_starts) {
+        end = ivec_get(source_snapshot_of(input_scope).module_starts, module + 1)
     }
-    let mut at = ivec_get(source_snapshot_of(st).module_starts, module)
+    let mut at = ivec_get(source_snapshot_of(input_scope).module_starts, module)
     let mut depth = 0
     while at < end {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, at)
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, at)
         if kind == TOK_LBRACE {
             depth += 1
         } else if kind == TOK_RBRACE {
             if depth > 0 { depth -= 1 }
-        } else if depth == 0 && kind == TOK_IDENT && str_eq(token_text(token_buffer_of(st), at), "import") {
-            index_import_items(st, index, at + 1, end)
+        } else if depth == 0 && kind == TOK_IDENT && str_eq(token_text(token_buffer_of(input_scope), at), "import") {
+            index_import_items(input_scope, index, at + 1, end)
         }
         at += 1
     }
     // Zero is unindexed, -1 is a module without explicit item bindings.
     let cached = if ivec_get(index, 1) == 0 { -1 } else { index }
-    let indexes = import_table_of(st).explicit_import_indexes
+    let indexes = import_table_of(input_scope).explicit_import_indexes
     let mut count = ivec_len(indexes)
     while count <= module {
         let _slot = ivec_push(indexes, 0)
@@ -115,51 +115,51 @@ fn index_explicit_imports(st: CompilerState, module: i64) -> i64 {
     return cached
 }
 
-fn index_import_items(st: CompilerState, index: i64, at: i64, end: i64) {
-    if at >= end || ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_IDENT { return }
+fn index_import_items(input_scope: InputScope, index: i64, at: i64, end: i64) {
+    if at >= end || ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_IDENT { return }
     let mut at = at
-    let mut path = token_text(token_buffer_of(st), at)
+    let mut path = token_text(token_buffer_of(input_scope), at)
     at += 1
-    while at + 1 < end && ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_DOT &&
-        ivec_get(token_buffer_of(st).tok_kinds, at + 1) == TOK_IDENT {
-        path = path + "." + token_text(token_buffer_of(st), at + 1)
+    while at + 1 < end && ivec_get(token_buffer_of(input_scope).tok_kinds, at) == TOK_DOT &&
+        ivec_get(token_buffer_of(input_scope).tok_kinds, at + 1) == TOK_IDENT {
+        path = path + "." + token_text(token_buffer_of(input_scope), at + 1)
         at += 2
     }
-    if at + 1 >= end || ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_DOT ||
-        ivec_get(token_buffer_of(st).tok_kinds, at + 1) != TOK_LBRACE {
+    if at + 1 >= end || ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_DOT ||
+        ivec_get(token_buffer_of(input_scope).tok_kinds, at + 1) != TOK_LBRACE {
         return
     }
     at += 2
-    while at < end && ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_IDENT {
-        let item = token_text(token_buffer_of(st), at)
+    while at < end && ivec_get(token_buffer_of(input_scope).tok_kinds, at) == TOK_IDENT {
+        let item = token_text(token_buffer_of(input_scope), at)
         at += 1
         let mut binding = item
-        if at < end && str_eq(token_text(token_buffer_of(st), at), "as") {
+        if at < end && str_eq(token_text(token_buffer_of(input_scope), at), "as") {
             if at + 1 >= end { return }
-            binding = token_text(token_buffer_of(st), at + 1)
+            binding = token_text(token_buffer_of(input_scope), at + 1)
             at += 2
         }
-        let imported = svec_push(import_table_of(st).explicit_import_names, lazy_import_call_name(path, item))
+        let imported = svec_push(import_table_of(input_scope).explicit_import_names, lazy_import_call_name(path, item))
         sym_index_insert(index, binding, imported)
-        if at >= end || ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_COMMA { break }
+        if at >= end || ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_COMMA { break }
         at += 1
     }
 }
 
-fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: String, receiver: i64) -> bool {
-    if lazy_import_count(st) == 0 || declaration < 0 { return false }
-    let module = token_package(source_snapshot_of(st), pos)
-    let owner = package_name(st, declaration)
-    if str_eq(owner, package_name(st, pos)) { return false }
+fn is_lazy_import_call(input_scope: InputScope, decl_scope: DeclScope, pos: i64, declaration: i64, name: String, receiver: i64) -> bool {
+    if lazy_import_count(input_scope) == 0 || declaration < 0 { return false }
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    let owner = package_name(input_scope, declaration)
+    if str_eq(owner, package_name(input_scope, pos)) { return false }
     let mut type_name = ""
-    let kind = aggregate_kind(st, receiver)
+    let kind = aggregate_kind(decl_scope, receiver)
     if kind >= AGG_STRUCT && kind <= AGG_ENUM &&
-        str_eq(package_name(st, ivec_get(aggregate_entry(st, receiver), 0)), owner) {
-        type_name = aggregate_base_name(st, receiver)
+        str_eq(package_name(input_scope, ivec_get(aggregate_entry(decl_scope, receiver), 0)), owner) {
+        type_name = aggregate_base_name(input_scope, decl_scope, receiver)
     }
     let mut i = 0
-    while i < lazy_import_count(st) {
-        let record = lazy_import_at(st, i)
+    while i < lazy_import_count(input_scope) {
+        let record = lazy_import_at(input_scope, i)
         if record.module == module && str_eq(record.path, owner) &&
             (str_eq(record.item, "") || str_eq(record.item, name) || str_eq(record.item, type_name)) {
             return true
@@ -169,23 +169,23 @@ fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: Stri
     return false
 }
 
-fn extern_abi(st: CompilerState) -> i64 {
-    let pos: i64 = cur_pos(st)
-    let abi: String = peek_text(st)
-    if consume_kind(st, 3) {
-        if abi == "C" || (abi == "c" && metadata_declaration(token_buffer_of(st), pos)) { return 1 }
-        if str_eq(abi, "keel") && metadata_declaration(token_buffer_of(st), pos) {
+fn extern_abi(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> i64 {
+    let pos: i64 = cur_pos(frame_scope)
+    let abi: String = peek_text(input_scope, frame_scope)
+    if consume_kind(input_scope, frame_scope, 3) {
+        if abi == "C" || (abi == "c" && metadata_declaration(token_buffer_of(input_scope), pos)) { return 1 }
+        if str_eq(abi, "keel") && metadata_declaration(token_buffer_of(input_scope), pos) {
             return 0
         }
     }
-    report_error_at(st, pos, "E0101", "expected the quoted C ABI after `extern`")
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0101", "expected the quoted C ABI after `extern`")
     return -1
 }
 
-fn qualified_package(st: CompilerState, module: i64) -> bool {
-    return module >= 0 && (module == helper_needs_of(st).drop_module ||
-        (ivec_get(import_table_of(st).qualified_packages, 1) != 0 &&
-            sym_index_find(import_table_of(st).qualified_packages, svec_get(source_snapshot_of(st).module_packages, module)) >= 0))
+fn qualified_package(input_scope: InputScope, emit_scope: EmitScope, module: i64) -> bool {
+    return module >= 0 && (module == helper_needs_of(emit_scope).drop_module ||
+        (ivec_get(import_table_of(input_scope).qualified_packages, 1) != 0 &&
+            sym_index_find(import_table_of(input_scope).qualified_packages, svec_get(source_snapshot_of(input_scope).module_packages, module)) >= 0))
 }
 
 fn package_symbol(owner: String, name: String) -> String {
@@ -194,50 +194,50 @@ fn package_symbol(owner: String, name: String) -> String {
 
 // Unqualified metadata shares the legacy public namespace. Give only
 // its private layouts a package identity outside the importable symbols.
-fn metadata_layout_name(st: CompilerState, pos: i64, name: String) -> String {
-    if ivec_get(metadata_builder_of(st).bmeta_private_layouts, 1) != 0 && metadata_declaration(token_buffer_of(st), pos) {
-        let key = package_symbol(package_name(st, pos), name)
-        if sym_index_find(metadata_builder_of(st).bmeta_private_layouts, key) >= 0 { return "$private." + key }
+fn metadata_layout_name(input_scope: InputScope, decl_scope: DeclScope, pos: i64, name: String) -> String {
+    if ivec_get(metadata_builder_of(decl_scope).bmeta_private_layouts, 1) != 0 && metadata_declaration(token_buffer_of(input_scope), pos) {
+        let key = package_symbol(package_name(input_scope, pos), name)
+        if sym_index_find(metadata_builder_of(decl_scope).bmeta_private_layouts, key) >= 0 { return "$private." + key }
     }
     return name
 }
 
-fn package_declaration_name(st: CompilerState, pos: i64) -> String {
-    let name = token_text(token_buffer_of(st), pos)
-    if !qualified_package(st, token_package(source_snapshot_of(st), pos)) { return metadata_layout_name(st, pos, name) }
-    return package_symbol(package_name(st, pos), name)
+fn package_declaration_name(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, pos: i64) -> String {
+    let name = token_text(token_buffer_of(input_scope), pos)
+    if !qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) { return metadata_layout_name(input_scope, decl_scope, pos, name) }
+    return package_symbol(package_name(input_scope, pos), name)
 }
 
 fn package_import_key(module: i64, name: String) -> String {
     return i64_text(module) + ":" + name
 }
 
-fn index_package_imports(st: CompilerState) {
+fn index_package_imports(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut i = 0
-    while i < package_import_count(st) {
-        let import = package_import_at(st, i)
+    while i < package_import_count(input_scope) {
+        let import = package_import_at(input_scope, i)
         let key = package_import_key(import.module, import.binding)
-        if sym_index_find(import_table_of(st).package_import_index, key) < 0 {
-            sym_index_insert(import_table_of(st).package_import_index, key, i)
-        } else if qualified_package(st, import.module) {
-            report_error_at(st, import.position, "E0152",
+        if sym_index_find(import_table_of(input_scope).package_import_index, key) < 0 {
+            sym_index_insert(import_table_of(input_scope).package_import_index, key, i)
+        } else if qualified_package(input_scope, emit_scope, import.module) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, import.position, "E0152",
                 "duplicate import binding `" + import.binding + "`; use `as` to choose a distinct alias")
         }
         i += 1
     }
 }
 
-fn check_package_import_shadow(st: CompilerState, pos: i64) {
-    let module = token_package(source_snapshot_of(st), pos)
-    if !qualified_package(st, module) { return }
-    let name = token_text(token_buffer_of(st), pos)
+fn check_package_import_shadow(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) {
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    if !qualified_package(input_scope, emit_scope, module) { return }
+    let name = token_text(token_buffer_of(input_scope), pos)
     let mut sibling = 0
-    while sibling < ivec_len(source_snapshot_of(st).module_starts) {
-        if same_package(source_snapshot_of(st), module, sibling) {
-            let index = sym_index_find(import_table_of(st).package_import_index, package_import_key(sibling, name))
+    while sibling < ivec_len(source_snapshot_of(input_scope).module_starts) {
+        if same_package(source_snapshot_of(input_scope), module, sibling) {
+            let index = sym_index_find(import_table_of(input_scope).package_import_index, package_import_key(sibling, name))
             if index >= 0 {
-                let import = package_import_at(st, index)
-                report_error_at(st, import.position, "E0152",
+                let import = package_import_at(input_scope, index)
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, import.position, "E0152",
                     "import binding `" + name + "` conflicts with a same-package declaration; use `as` to rename the import")
             }
         }
@@ -245,128 +245,128 @@ fn check_package_import_shadow(st: CompilerState, pos: i64) {
     }
 }
 
-fn package_type_position(st: CompilerState, name: String) -> i64 {
-    let alias = lookup_type_alias(st, name)
+fn package_type_position(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, name: String) -> i64 {
+    let alias = lookup_type_alias(input_scope, decl_scope, emit_scope, name)
     if alias != 0 { return ivec_get(alias, 0) }
-    let template = lookup_aggregate_template(st, name)
+    let template = lookup_aggregate_template(input_scope, decl_scope, emit_scope, name)
     if template != 0 { return ivec_get(template, 0) }
-    let ty = lookup_aggregate(st, name)
-    if ty >= 0 { return ivec_get(aggregate_entry(st, ty), 0) }
-    let trait_ty = lookup_trait(st, name)
-    if trait_ty >= 0 { return ivec_get(aggregate_entry(st, trait_ty), 0) }
+    let ty = lookup_aggregate(decl_scope, name)
+    if ty >= 0 { return ivec_get(aggregate_entry(decl_scope, ty), 0) }
+    let trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name)
+    if trait_ty >= 0 { return ivec_get(aggregate_entry(decl_scope, trait_ty), 0) }
     return -1
 }
 
-fn package_function_position(st: CompilerState, name: String) -> i64 {
-    let function = lookup_fn(decl_table_of(st), name)
-    if function >= 0 { return ivec_get(decl_table_of(st).fn_positions, function) }
-    let template = lookup_function_template(specialization_queue_of(st), name)
+fn package_function_position(decl_scope: DeclScope, name: String) -> i64 {
+    let function = lookup_fn(decl_table_of(decl_scope), name)
+    if function >= 0 { return ivec_get(decl_table_of(decl_scope).fn_positions, function) }
+    let template = lookup_function_template(specialization_queue_of(decl_scope), name)
     if template != 0 { return ivec_get(template, 0) }
-    let source = comptime_function_source(const_table_of(st), name)
+    let source = comptime_function_source(const_table_of(decl_scope), name)
     return if source >= 0 { ivec_get(source, 0) } else { -1 }
 }
 
-fn package_member_position(st: CompilerState, name: String, type_only: bool) -> i64 {
-    let ty = package_type_position(st, name)
+fn package_member_position(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name: String, type_only: bool) -> i64 {
+    let ty = package_type_position(input_scope, decl_scope, frame_scope, emit_scope, name)
     if ty >= 0 || type_only { return ty }
-    let function = package_function_position(st, name)
+    let function = package_function_position(decl_scope, name)
     if function >= 0 { return function }
-    let constant = comptime_constant_named(st, name)
+    let constant = comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name)
     return if constant != 0 { ivec_get(constant, 0) } else { -1 }
 }
 
-fn package_member_name(st: CompilerState, owner: String, member: String, type_only: bool) -> String {
+fn package_member_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: String, member: String, type_only: bool) -> String {
     let canonical = package_symbol(owner, member)
-    if package_member_position(st, canonical, type_only) >= 0 { return canonical }
+    if package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, canonical, type_only) >= 0 { return canonical }
     let legacy = lazy_import_call_name(owner, member)
-    let decl = package_member_position(st, legacy, type_only)
-    if decl >= 0 && package_name(st, decl) == owner { return legacy }
+    let decl = package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, legacy, type_only)
+    if decl >= 0 && package_name(input_scope, decl) == owner { return legacy }
     return canonical
 }
 
 // The current token follows the root identifier. Consume only the member
 // identified by this file's import, leaving subsequent dots to type/value lookup.
-fn resolve_package_binding(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
-    let module = token_package(source_snapshot_of(st), pos)
-    let index = sym_index_find(import_table_of(st).package_import_index, package_import_key(module, name))
+fn resolve_package_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, type_only: bool) -> String {
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    let index = sym_index_find(import_table_of(input_scope).package_import_index, package_import_key(module, name))
     if index < 0 { return "" }
-    let import = package_import_at(st, index)
+    let import = package_import_at(input_scope, index)
     if import.item != "" && import_variant_dot(import.item) < 0 {
-        return package_member_name(st, import.owner, import.item, true)
+        return package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import.owner, import.item, true)
     }
-    if import.item != "" || peek_kind(st) != TOK_DOT || peek_kind_at(st, 1) != TOK_IDENT { return "" }
-    let member = token_text(token_buffer_of(st), cur_pos(st) + 1)
-    set_pos(st, cur_pos(st) + 2)
-    return package_member_name(st, import.owner, member, type_only)
+    if import.item != "" || peek_kind(input_scope, frame_scope) != TOK_DOT || peek_kind_at(input_scope, frame_scope, 1) != TOK_IDENT { return "" }
+    let member = token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1)
+    set_pos(frame_scope, cur_pos(frame_scope) + 2)
+    return package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import.owner, member, type_only)
 }
 
-fn legacy_package_call_binding(st: CompilerState, module: i64, root: String) -> String {
-    if module < 0 || peek_kind(st) != TOK_DOT || peek_kind_at(st, 1) != TOK_IDENT ||
-        lookup_var(st, root) >= 0 { return "" }
-    let index = sym_index_find(import_table_of(st).package_import_index, package_import_key(module, root))
+fn legacy_package_call_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, module: i64, root: String) -> String {
+    if module < 0 || peek_kind(input_scope, frame_scope) != TOK_DOT || peek_kind_at(input_scope, frame_scope, 1) != TOK_IDENT ||
+        lookup_var(decl_scope, frame_scope, root) >= 0 { return "" }
+    let index = sym_index_find(import_table_of(input_scope).package_import_index, package_import_key(module, root))
     if index < 0 { return "" }
-    let binding = package_import_at(st, index)
+    let binding = package_import_at(input_scope, index)
     if binding.item != "" { return "" }
-    let name = token_text(token_buffer_of(st), cur_pos(st) + 1)
-    let member = package_member_name(st, binding.owner, name, false)
-    if package_function_position(st, member) < 0 { return "" }
-    if lookup_aggregate(st, root) >= 0 || lookup_type_alias(st, root) != 0 { return "" }
-    set_pos(st, cur_pos(st) + 2)
+    let name = token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1)
+    let member = package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding.owner, name, false)
+    if package_function_position(decl_scope, member) < 0 { return "" }
+    if lookup_aggregate(decl_scope, root) >= 0 || lookup_type_alias(input_scope, decl_scope, emit_scope, root) != 0 { return "" }
+    set_pos(frame_scope, cur_pos(frame_scope) + 2)
     return member
 }
 
 // An explicit namespace owns its members even if lookup of one fails.
-fn std_todo_call(st: CompilerState, pos: i64) -> bool {
-    return ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == TOK_DOT && token_text(token_buffer_of(st), pos + 2) == "todo" &&
-        ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == TOK_LPAREN &&
-        sym_index_find(import_table_of(st).package_import_index, package_import_key(token_package(source_snapshot_of(st), pos), "std")) < 0
+fn std_todo_call(input_scope: InputScope, pos: i64) -> bool {
+    return ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1) == TOK_DOT && token_text(token_buffer_of(input_scope), pos + 2) == "todo" &&
+        ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 3) == TOK_LPAREN &&
+        sym_index_find(import_table_of(input_scope).package_import_index, package_import_key(token_package(source_snapshot_of(input_scope), pos), "std")) < 0
 }
 
-fn primary_import_binding(st: CompilerState, pos: i64, module: i64, name: String, strict: bool) -> String {
+fn primary_import_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, module: i64, name: String, strict: bool) -> String {
     if strict {
-        if lookup_var(st, name) >= 0 { return "" }
-        return resolve_package_binding(st, pos, name, false)
+        if lookup_var(decl_scope, frame_scope, name) >= 0 { return "" }
+        return resolve_package_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, false)
     }
-    let lazy = lazy_call_binding(st, module, name)
+    let lazy = lazy_call_binding(input_scope, decl_scope, frame_scope, module, name)
     if lazy != "" { return lazy }
-    let legacy = legacy_package_call_binding(st, module, name)
+    let legacy = legacy_package_call_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, module, name)
     if legacy != "" { return legacy }
-    return explicit_import_binding(st, module, name)
+    return explicit_import_binding(input_scope, decl_scope, frame_scope, emit_scope, module, name)
 }
 
-fn primary_import_variant(st: CompilerState, module: i64, name: String) -> i64 {
-    let binding = sym_index_find(import_table_of(st).package_import_index, package_import_key(module, name))
-    if binding >= 0 && import_variant_dot(package_import_at(st, binding).item) >= 0 { return binding }
+fn primary_import_variant(input_scope: InputScope, module: i64, name: String) -> i64 {
+    let binding = sym_index_find(import_table_of(input_scope).package_import_index, package_import_key(module, name))
+    if binding >= 0 && import_variant_dot(package_import_at(input_scope, binding).item) >= 0 { return binding }
     return -1
 }
 
-fn prelude_name(st: CompilerState, name: String, type_only: bool) -> String {
-    if name == "Drop" && builtin_drop_trait(helper_needs_of(st)) >= 0 ||
-        (!type_only && name == "drop" && helper_needs_of(st).drop_template != 0) {
+fn prelude_name(emit_scope: EmitScope, name: String, type_only: bool) -> String {
+    if name == "Drop" && builtin_drop_trait(helper_needs_of(emit_scope)) >= 0 ||
+        (!type_only && name == "drop" && helper_needs_of(emit_scope).drop_template != 0) {
         return package_symbol("std.prelude", name)
     }
     return name
 }
 
-fn local_package_name(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
-    let owner = package_name(st, pos)
-    let canonical = package_member_name(st, owner, name, type_only)
-    if package_member_position(st, canonical, type_only) >= 0 { return canonical }
-    let fallback = prelude_name(st, name, type_only)
+fn local_package_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, type_only: bool) -> String {
+    let owner = package_name(input_scope, pos)
+    let canonical = package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, name, type_only)
+    if package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, canonical, type_only) >= 0 { return canonical }
+    let fallback = prelude_name(emit_scope, name, type_only)
     if fallback != name { return fallback }
-    if package_member_position(st, name, type_only) >= 0 {
-        report_error_at(st, pos, "E0152", "`" + name + "` requires a file-local package qualifier")
+    if package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name, type_only) >= 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0152", "`" + name + "` requires a file-local package qualifier")
         return canonical
     }
     return name
 }
 
-fn metadata_package_visible(st: CompilerState, pos: i64, owner: String) -> bool {
-    if owner == package_name(st, pos) { return true }
-    let module = token_package(source_snapshot_of(st), pos)
+fn metadata_package_visible(input_scope: InputScope, pos: i64, owner: String) -> bool {
+    if owner == package_name(input_scope, pos) { return true }
+    let module = token_package(source_snapshot_of(input_scope), pos)
     let mut i = 0
-    while i < package_import_count(st) {
-        let binding = package_import_at(st, i)
+    while i < package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, i)
         if binding.module == module && binding.owner == owner { return true }
         i += 1
     }
@@ -375,16 +375,16 @@ fn metadata_package_visible(st: CompilerState, pos: i64, owner: String) -> bool 
 
 // Metadata literals name their types by canonical package path. Leave the
 // variant after an enum type for the expression parser to consume.
-fn resolve_metadata_value_name(st: CompilerState, pos: i64, name: String) -> String {
+fn resolve_metadata_value_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String) -> String {
     let mut owner = name
-    let mut at = cur_pos(st)
+    let mut at = cur_pos(frame_scope)
     let mut end = at
     let mut result = ""
-    while ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_DOT && ivec_get(token_buffer_of(st).tok_kinds, at + 1) == TOK_IDENT {
-        let member = token_text(token_buffer_of(st), at + 1)
-        if metadata_package_visible(st, pos, owner) {
-            let candidate = package_member_name(st, owner, member, false)
-            if package_member_position(st, candidate, false) >= 0 {
+    while ivec_get(token_buffer_of(input_scope).tok_kinds, at) == TOK_DOT && ivec_get(token_buffer_of(input_scope).tok_kinds, at + 1) == TOK_IDENT {
+        let member = token_text(token_buffer_of(input_scope), at + 1)
+        if metadata_package_visible(input_scope, pos, owner) {
+            let candidate = package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, member, false)
+            if package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, candidate, false) >= 0 {
                 result = candidate
                 end = at + 2
             }
@@ -392,37 +392,37 @@ fn resolve_metadata_value_name(st: CompilerState, pos: i64, name: String) -> Str
         owner = owner + "." + member
         at += 2
     }
-    set_pos(st, end)
+    set_pos(frame_scope, end)
     return result
 }
 
-fn resolve_package_type_name(st: CompilerState, pos: i64, name: String) -> String {
-    if name == "std" && metadata_declaration(token_buffer_of(st), pos) && peek_kind(st) == TOK_DOT &&
-        token_text(token_buffer_of(st), cur_pos(st) + 1) == "prelude" && peek_kind_at(st, 2) == TOK_DOT &&
-        token_text(token_buffer_of(st), cur_pos(st) + 3) == "Drop" {
-        set_pos(st, cur_pos(st) + 4)
+fn resolve_package_type_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String) -> String {
+    if name == "std" && metadata_declaration(token_buffer_of(input_scope), pos) && peek_kind(input_scope, frame_scope) == TOK_DOT &&
+        token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1) == "prelude" && peek_kind_at(input_scope, frame_scope, 2) == TOK_DOT &&
+        token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 3) == "Drop" {
+        set_pos(frame_scope, cur_pos(frame_scope) + 4)
         return package_symbol("std.prelude", "Drop")
     }
-    if !qualified_package(st, token_package(source_snapshot_of(st), pos)) {
-        if name == "Drop" && package_type_position(st, name) < 0 { return prelude_name(st, name, true) }
-        return metadata_layout_name(st, pos, name)
+    if !qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) {
+        if name == "Drop" && package_type_position(input_scope, decl_scope, frame_scope, emit_scope, name) < 0 { return prelude_name(emit_scope, name, true) }
+        return metadata_layout_name(input_scope, decl_scope, pos, name)
     }
-    if metadata_declaration(token_buffer_of(st), pos) && peek_kind(st) == TOK_DOT {
+    if metadata_declaration(token_buffer_of(input_scope), pos) && peek_kind(input_scope, frame_scope) == TOK_DOT {
         let mut owner = name
         let mut member = name
-        while peek_kind(st) == TOK_DOT && peek_kind_at(st, 1) == TOK_IDENT {
-            advance(st)
-            member = peek_text(st)
-            advance(st)
-            if peek_kind(st) == TOK_DOT { owner = owner + "." + member }
+        while peek_kind(input_scope, frame_scope) == TOK_DOT && peek_kind_at(input_scope, frame_scope, 1) == TOK_IDENT {
+            advance(input_scope, frame_scope)
+            member = peek_text(input_scope, frame_scope)
+            advance(input_scope, frame_scope)
+            if peek_kind(input_scope, frame_scope) == TOK_DOT { owner = owner + "." + member }
         }
-        if metadata_package_visible(st, pos, owner) { return package_member_name(st, owner, member, true) }
-        report_error_at(st, pos, "E0891", "qualified metadata type references an undeclared dependency `" + owner + "`")
+        if metadata_package_visible(input_scope, pos, owner) { return package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, member, true) }
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0891", "qualified metadata type references an undeclared dependency `" + owner + "`")
         return package_symbol(owner, member)
     }
-    let imported = resolve_package_binding(st, pos, name, true)
+    let imported = resolve_package_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, true)
     if imported != "" { return imported }
-    return local_package_name(st, pos, name, true)
+    return local_package_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, true)
 }
 
 fn import_variant_dot(item: String) -> i64 {
@@ -434,83 +434,83 @@ fn import_variant_dot(item: String) -> i64 {
     return -1
 }
 
-fn imported_enum_type(st: CompilerState, import: PackageImport, dot: i64) -> i64 {
+fn imported_enum_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, import: PackageImport, dot: i64) -> i64 {
     let name = str_slice(import.item, 0, dot)
-    let ty = lookup_aggregate(st, package_member_name(st, import.owner, name, true))
-    return if aggregate_kind(st, ty) == AGG_ENUM { ty } else { -1 }
+    let ty = lookup_aggregate(decl_scope, package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import.owner, name, true))
+    return if aggregate_kind(decl_scope, ty) == AGG_ENUM { ty } else { -1 }
 }
 
-fn internal_import_symbol(st: CompilerState, import: PackageImport, item: String) -> bool {
-    let name = package_member_name(st, import.owner, item, false)
-    let fn_id = lookup_fn(decl_table_of(st), name)
+fn internal_import_symbol(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, import: PackageImport, item: String) -> bool {
+    let name = package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import.owner, item, false)
+    let fn_id = lookup_fn(decl_table_of(decl_scope), name)
     if fn_id >= 0 {
-        return check_internal_access(st, import.position, ivec_get(decl_table_of(st).fn_positions, fn_id), ivec_get(decl_table_of(st).fn_flags, fn_id))
+        return check_internal_access(input_scope, frame_scope, report_scope, request_scope, import.position, ivec_get(decl_table_of(decl_scope).fn_positions, fn_id), ivec_get(decl_table_of(decl_scope).fn_flags, fn_id))
     }
-    let function = lookup_function_template(specialization_queue_of(st), name)
+    let function = lookup_function_template(specialization_queue_of(decl_scope), name)
     if function != 0 {
-        return check_internal_access(st, import.position, ivec_get(function, 0), ivec_get(function, 6))
+        return check_internal_access(input_scope, frame_scope, report_scope, request_scope, import.position, ivec_get(function, 0), ivec_get(function, 6))
     }
-    let alias = lookup_type_alias(st, name)
+    let alias = lookup_type_alias(input_scope, decl_scope, emit_scope, name)
     if alias != 0 {
-        return check_internal_access(st, import.position, ivec_get(alias, 0), ivec_get(alias, 3))
+        return check_internal_access(input_scope, frame_scope, report_scope, request_scope, import.position, ivec_get(alias, 0), ivec_get(alias, 3))
     }
-    let template = lookup_aggregate_template(st, name)
+    let template = lookup_aggregate_template(input_scope, decl_scope, emit_scope, name)
     if template != 0 {
-        return check_internal_access(st, import.position, ivec_get(template, 0), ivec_get(template, 4))
+        return check_internal_access(input_scope, frame_scope, report_scope, request_scope, import.position, ivec_get(template, 0), ivec_get(template, 4))
     }
-    let constant = comptime_constant_named(st, name)
+    let constant = comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name)
     if constant != 0 {
-        return check_internal_access(st, import.position, ivec_get(constant, 0), ivec_get(constant, 6))
+        return check_internal_access(input_scope, frame_scope, report_scope, request_scope, import.position, ivec_get(constant, 0), ivec_get(constant, 6))
     }
-    let ty = lookup_aggregate(st, name)
-    let entry = aggregate_entry(st, if ty >= 0 { ty } else { lookup_trait(st, name) })
-    return entry == 0 || check_internal_access(st, import.position, ivec_get(entry, 0), ivec_get(entry, 7))
+    let ty = lookup_aggregate(decl_scope, name)
+    let entry = aggregate_entry(decl_scope, if ty >= 0 { ty } else { lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name) })
+    return entry == 0 || check_internal_access(input_scope, frame_scope, report_scope, request_scope, import.position, ivec_get(entry, 0), ivec_get(entry, 7))
 }
 
-fn validate_selective_package_imports(st: CompilerState) {
+fn validate_selective_package_imports(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut i = 0
-    while i < package_import_count(st) {
-        let import = package_import_at(st, i)
+    while i < package_import_count(input_scope) {
+        let import = package_import_at(input_scope, i)
         i += 1
         if import.item == "" { continue }
         let dot = import_variant_dot(import.item)
         let item = if dot < 0 { import.item } else { str_slice(import.item, 0, dot) }
-        if !internal_import_symbol(st, import, item) { continue }
+        if !internal_import_symbol(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import, item) { continue }
         let redirect = if import.distribution && import.path == import.owner {
             std_symbol_redirect(import.path, item)
         } else { "" }
-        if redirect != "" && package_member_position(st, package_member_name(st, import.owner, item, false), false) < 0 &&
+        if redirect != "" && package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import.owner, item, false), false) < 0 &&
             std_redirect_available(redirect) {
             let default_binding = if dot < 0 { item } else { str_slice(import.item, dot + 1, str_len(import.item)) }
             let alias = if import.binding == default_binding { "" } else { " as " + import.binding }
-            report_error_at(st, import.position, "E_SYMBOL_MOVED", "`" + import.item + "` has moved from `" +
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, import.position, "E_SYMBOL_MOVED", "`" + import.item + "` has moved from `" +
                 import.path + "`. Use 'import " + redirect + ".{" + import.item + alias + "}'")
             continue
         }
-        if qualified_package(st, import.module) {
+        if qualified_package(input_scope, emit_scope, import.module) {
             if dot >= 0 {
-                let ty = imported_enum_type(st, import, dot)
-                if ty < 0 || lookup_member(st, ty, str_slice(import.item, dot + 1, str_len(import.item))) < 0 {
-                    report_error_at(st, import.position, "E0152", "unknown imported enum constructor `" + import.item + "`")
+                let ty = imported_enum_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import, dot)
+                if ty < 0 || lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, str_slice(import.item, dot + 1, str_len(import.item))) < 0 {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, import.position, "E0152", "unknown imported enum constructor `" + import.item + "`")
                 } else {
-                    check_named_type_access(st, import.position, ty)
+                    check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, import.position, ty)
                 }
             } else {
-                let name = package_member_name(st, import.owner, import.item, true)
-                let decl = package_type_position(st, name)
+                let name = package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import.owner, import.item, true)
+                let decl = package_type_position(input_scope, decl_scope, frame_scope, emit_scope, name)
                 if decl < 0 {
-                    report_error_at(st, import.position, "E0152", "selective import `" + import.item +
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, import.position, "E0152", "selective import `" + import.item +
                         "` must name an exported type, trait or enum constructor; import the package to qualify calls")
                 } else {
-                    let alias = lookup_type_alias(st, name)
-                    let template = lookup_aggregate_template(st, name)
+                    let alias = lookup_type_alias(input_scope, decl_scope, emit_scope, name)
+                    let template = lookup_aggregate_template(input_scope, decl_scope, emit_scope, name)
                     if alias != 0 {
-                        check_decl_access(st, import.position, decl, ivec_get(alias, 3), "type alias", "import")
+                        check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, import.position, decl, ivec_get(alias, 3), "type alias", "import")
                     } else if template != 0 {
-                        check_decl_access(st, import.position, decl, ivec_get(template, 4), "type", "import")
+                        check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, import.position, decl, ivec_get(template, 4), "type", "import")
                     } else {
-                        let ty = lookup_aggregate(st, name)
-                        check_named_type_access(st, import.position, if ty >= 0 { ty } else { lookup_trait(st, name) })
+                        let ty = lookup_aggregate(decl_scope, name)
+                        check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, import.position, if ty >= 0 { ty } else { lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name) })
                     }
                 }
             }

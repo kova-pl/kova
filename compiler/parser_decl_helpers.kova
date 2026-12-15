@@ -43,9 +43,9 @@ import parser_runtime_support
 
 // Declaration, field, builder, specialization and pattern helpers.
 
-fn record_must_use_site(st: CompilerState, pos: i64) {
-    if build_plan_of(st).structured_output == 0 { return }
-    let _pos: i64 = ivec_push(lint_state_of(st).must_use_sites, pos)
+fn record_must_use_site(report_scope: ReportScope, request_scope: RequestScope, pos: i64) {
+    if build_plan_of(request_scope).structured_output == 0 { return }
+    let _pos: i64 = ivec_push(lint_state_of(report_scope).must_use_sites, pos)
 }
 
 fn tuple_index_segments(field: String) -> i64 {
@@ -63,52 +63,52 @@ fn tuple_index_segments(field: String) -> i64 {
     return segments
 }
 
-fn continues_projection(st: CompilerState) -> bool {
-    return (peek_kind(st) == TOK_DOT && peek_kind_at(st, 2) != TOK_LPAREN &&
-        peek_kind_at(st, 2) != TOK_LBRACKET) || peek_kind(st) == TOK_LBRACKET
+fn continues_projection(input_scope: InputScope, frame_scope: FrameScope) -> bool {
+    return (peek_kind(input_scope, frame_scope) == TOK_DOT && peek_kind_at(input_scope, frame_scope, 2) != TOK_LPAREN &&
+        peek_kind_at(input_scope, frame_scope, 2) != TOK_LBRACKET) || peek_kind(input_scope, frame_scope) == TOK_LBRACKET
 }
 
-fn projection_capability(st: CompilerState, ty: i64) -> i64 {
-    let view = loan_facts_of(st).projection_view
-    return if view != HIR_REF_NONE { view } else { managed_ref_kind(st, ty) }
+fn projection_capability(decl_scope: DeclScope, frame_scope: FrameScope, ty: i64) -> i64 {
+    let view = loan_facts_of(frame_scope).projection_view
+    return if view != HIR_REF_NONE { view } else { managed_ref_kind(decl_scope, ty) }
 }
 
-fn parse_field(st: CompilerState, base: String) -> String {
-    let receiver = get_last_ty(body_frame_of(st))
-    let view = projection_capability(st, receiver)
-    let projection = loan_facts_of(st).projection_place
-    let ty: i64 = pointee_type(st, receiver)
-    let pos: i64 = cur_pos(st)
-    let field: String = peek_text(st)
-    let tuple: bool = aggregate_kind(st, ty) == 22
-    let numeric: bool = peek_kind(st) == 2
-    set_last_ty(st, -1)
+fn parse_field(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, base: String) -> String {
+    let receiver = get_last_ty(body_frame_of(frame_scope))
+    let view = projection_capability(decl_scope, frame_scope, receiver)
+    let projection = loan_facts_of(frame_scope).projection_place
+    let ty: i64 = pointee_type(decl_scope, receiver)
+    let pos: i64 = cur_pos(frame_scope)
+    let field: String = peek_text(input_scope, frame_scope)
+    let tuple: bool = aggregate_kind(decl_scope, ty) == 22
+    let numeric: bool = peek_kind(input_scope, frame_scope) == 2
+    set_last_ty(frame_scope, -1)
     if !tuple {
-        if !expect_kind(st, 1, "a field name after `.`") || ty < 0 {
+        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "a field name after `.`") || ty < 0 {
             return base
         }
     } else if ty < 0 {
-        advance(st)
+        advance(input_scope, frame_scope)
         return base
     } else {
         // `.0` lexes as INT, but `.0.1` lexes as one FLOAT token. Split the
         // text so chained tuple projections stay a single field path.
-        if !numeric && peek_kind(st) != 4 {
-            report_error_at(st, pos, "E0201", "tuple fields use numeric indices like `.0`, not `." + field + "`")
-            advance(st)
+        if !numeric && peek_kind(input_scope, frame_scope) != 4 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "tuple fields use numeric indices like `.0`, not `." + field + "`")
+            advance(input_scope, frame_scope)
             return base
         }
-        advance(st)
+        advance(input_scope, frame_scope)
         let segments: i64 = tuple_index_segments(field)
         let mut cursor: String = base
         let mut cursor_ty: i64 = ty
         let mut i: i64 = 0
         while i < svec_len(segments) {
-            if aggregate_kind(st, cursor_ty) != 22 {
-                report_error_at(st, pos, "E0201", "tuple field `." + field + "` reaches a non-tuple type")
+            if aggregate_kind(decl_scope, cursor_ty) != 22 {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "tuple field `." + field + "` reaches a non-tuple type")
                 return base
             }
-            let arity: i64 = ivec_len(member_types(st, cursor_ty))
+            let arity: i64 = ivec_len(member_types(decl_scope, cursor_ty))
             let segment: String = svec_get(segments, i)
             let mut index: i64 = -1
             let mut j: i64 = 0
@@ -117,137 +117,137 @@ fn parse_field(st: CompilerState, base: String) -> String {
                 j += 1
             }
             if index < 0 {
-                report_error_at(st, pos, "E0201", "tuple field `." + segment + "` is out of bounds for arity " + i64_text(arity))
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "tuple field `." + segment + "` is out of bounds for arity " + i64_text(arity))
                 return base
             }
             cursor = "(field " + cursor + " _" + i64_text(index) + " " + i64_text(index) + ")"
-            cursor_ty = type_component(st, cursor_ty, index)
+            cursor_ty = type_component(decl_scope, cursor_ty, index)
             i += 1
         }
-        set_modal_projection(st, pos, cursor_ty, view, continues_projection(st))
+        set_modal_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, cursor_ty, view, continues_projection(input_scope, frame_scope))
         return cursor
     }
-    if aggregate_kind(st, ty) == 20 && str_eq(field, "len") {
-        report_syntax_migration(st, pos, "len")
-        emit_stmt(st, "EXPR", "expr", " " + base)
-        set_last_ty(st, 0)
-        return "(int " + i64_text(type_component(st, ty, 1)) + ")"
+    if aggregate_kind(decl_scope, ty) == 20 && str_eq(field, "len") {
+        report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, pos, "len")
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + base)
+        set_last_ty(frame_scope, 0)
+        return "(int " + i64_text(type_component(decl_scope, ty, 1)) + ")"
     }
-    if (ty == 1 || aggregate_kind(st, ty) == 18) && str_eq(field, "len") {
-        report_syntax_migration(st, pos, "len")
-        set_last_ty(st, 0)
-        return slice_expression(helper_needs_of(st), ty, "SLICE_LEN", " " + base)
+    if (ty == 1 || aggregate_kind(decl_scope, ty) == 18) && str_eq(field, "len") {
+        report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, pos, "len")
+        set_last_ty(frame_scope, 0)
+        return slice_expression(helper_needs_of(emit_scope), ty, "SLICE_LEN", " " + base)
     }
-    if aggregate_kind(st, ty) != 1 && aggregate_kind(st, ty) != 2 {
-        report_error_at(st, pos, "E0202", "field access requires a struct, found " + type_name(st, ty))
+    if aggregate_kind(decl_scope, ty) != 1 && aggregate_kind(decl_scope, ty) != 2 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "field access requires a struct, found " + type_name(input_scope, decl_scope, ty))
         return base
     }
-    let index: i64 = lookup_member(st, ty, field)
+    let index: i64 = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, field)
     if index < 0 {
-        report_error_at(st, pos, "E0201", "unknown field `" + field + "` on `" + aggregate_name(st, ty) + "`")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "unknown field `" + field + "` on `" + aggregate_name(decl_scope, ty) + "`")
         return base
     }
-    check_named_type_access(st, pos, ty)
-    let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
-    if body_frame_of(st).expression_sensitivity == 1 && sensitive_member(st, ty, index) {
-        mark_sensitive_expression(st)
+    check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
+    let field_info: i64 = ivec_get(ivec_get(aggregate_entry(decl_scope, ty), 12), index)
+    if body_frame_of(frame_scope).expression_sensitivity == 1 && sensitive_member(decl_scope, ty, index) {
+        mark_sensitive_expression(frame_scope)
     }
-    record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
-        ivec_get(member_types(st, ty), index))
-    let owner: i64 = token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, ty), 0))
-    if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
-        report_error_at(st, pos, "E0212", "cannot access private field `" + field + "` on `" + aggregate_name(st, ty) + "` from package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`")
+    record_reference(input_scope, report_scope, request_scope, pos, field, ivec_get(field_info, 0), field, "field",
+        ivec_get(member_types(decl_scope, ty), index))
+    let owner: i64 = token_package(source_snapshot_of(input_scope), ivec_get(aggregate_entry(decl_scope, ty), 0))
+    if !same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(decl_scope, ty), 8), index), 16) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0212", "cannot access private field `" + field + "` on `" + aggregate_name(decl_scope, ty) + "` from package `" + svec_get(source_snapshot_of(input_scope).module_packages, owner) + "`")
     }
-    let member = ivec_get(member_types(st, ty), index)
-    let qualifier = managed_ref_kind(st, member)
-    set_modal_projection(st, pos, member, view, continues_projection(st))
+    let member = ivec_get(member_types(decl_scope, ty), index)
+    let qualifier = managed_ref_kind(decl_scope, member)
+    set_modal_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, member, view, continues_projection(input_scope, frame_scope))
     if projection != 0 && qualifier == HIR_REF_NONE {
         let _field = ivec_push(projection, pos)
         let _type = ivec_push(projection, member)
-        state_set_projection_place(st, projection)
+        state_set_projection_place(frame_scope, projection)
     }
     let projected = "(field " + base + " " + field + " " + i64_text(index) + ")"
-    return hir_frontend_field(st, projected, get_last_ty(body_frame_of(st)), base, field, index)
+    return hir_frontend_field(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, projected, get_last_ty(body_frame_of(frame_scope)), base, field, index)
 }
 
-fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
-    if peek_kind(st) == 41 {
-        advance(st)
+fn parse_no_argument_method(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String) -> bool {
+    if peek_kind(input_scope, frame_scope) == 41 {
+        advance(input_scope, frame_scope)
         return true
     }
-    report_error_at(st, pos, "E0202", "`" + name + "` does not take arguments")
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "`" + name + "` does not take arguments")
     return false
 }
 
-fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
+fn parse_slice_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let empty = str_eq(name, "is_empty")
-    let pointer = aggregate_kind(st, ty) == AGG_SLICE && str_eq(name, "as_ptr")
+    let pointer = aggregate_kind(decl_scope, ty) == AGG_SLICE && str_eq(name, "as_ptr")
     if !pointer && !empty && !str_eq(name, "len") { return "" }
-    if !parse_no_argument_method(st, pos, name) {
-        set_last_ty(st, -1)
+    if !parse_no_argument_method(input_scope, frame_scope, report_scope, request_scope, pos, name) {
+        set_last_ty(frame_scope, -1)
         return if empty { "(bool 0)" } else { "(int 0)" }
     }
     if pointer {
         // Project the data word even for an empty slice. Never index element zero.
-        let result = raw_pointer_type(st, pos, type_component(st, ty, 0), false)
+        let result = raw_pointer_type(decl_scope, eval_scope, pos, type_component(decl_scope, ty, 0), false)
         let symbol = buf_new()
         buf_push_str(symbol, "$ffi.slice_ptr.")
-        mangle_type(st, symbol, ty)
+        mangle_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, symbol, ty)
         let intrinsic = buf_as_str(symbol)
-        let declaration = "EXT " + intrinsic + " " + ty_to_kir(st, result) + " " + ty_to_kir(st, ty)
-        if find_member_name(closure_table_of(st).closure_functions, declaration) < 0 {
-            let _entry = svec_push(closure_table_of(st).closure_functions, declaration)
+        let declaration = "EXT " + intrinsic + " " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result) + " " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+        if find_member_name(closure_table_of(emit_scope).closure_functions, declaration) < 0 {
+            let _entry = svec_push(closure_table_of(emit_scope).closure_functions, declaration)
         }
-        set_last_ty(st, result)
+        set_last_ty(frame_scope, result)
         return "(call " + intrinsic + " " + receiver + ")"
     }
     let result_ty = if empty { 2 } else { 0 }
-    set_last_ty(st, result_ty)
-    if aggregate_kind(st, ty) == 20 {
-        let count = type_component(st, ty, 1)
+    set_last_ty(frame_scope, result_ty)
+    if aggregate_kind(decl_scope, ty) == 20 {
+        let count = type_component(decl_scope, ty, 1)
         let result = if empty { if count == 0 { "(bool 1)" } else { "(bool 0)" } }
             else { "(int " + i64_text(count) + ")" }
         // Keep evaluation here, including when the query is in a lazy branch.
-        return "(with_expr " + ty_to_kir(st, result_ty) + " (mem none) " +
+        return "(with_expr " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_ty) + " (mem none) " +
             kir_block(" (expr " + receiver + ")", result) + ")"
     }
-    let length = slice_expression(helper_needs_of(st), ty, "SLICE_LEN", " " + receiver)
+    let length = slice_expression(helper_needs_of(emit_scope), ty, "SLICE_LEN", " " + receiver)
     return if empty { "(bin == " + length + " (int 0))" } else { length }
 }
 
-fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
-    let bound: i64 = method_trait_bound(st, receiver, owner, name)
-    if bound >= 0 { return lookup_trait_method_function(st, pos, owner, name, bound) }
-    let target: String = method_name(st, owner, name)
-    let id: i64 = lookup_fn(decl_table_of(st), target)
+fn container_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
+    let bound: i64 = method_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, receiver, owner, name)
+    if bound >= 0 { return lookup_trait_method_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, name, bound) }
+    let target: String = method_name(input_scope, decl_scope, owner, name)
+    let id: i64 = lookup_fn(decl_table_of(decl_scope), target)
     if id >= 0 { return id }
-    if aggregate_arguments(st, owner) != 0 {
-        let declaration = ivec_get(aggregate_entry(st, owner), 0)
-        let template: i64 = lookup_function_template(specialization_queue_of(st), impl_template_name(package_declaration_name(st, declaration), name))
+    if aggregate_arguments(decl_scope, owner) != 0 {
+        let declaration = ivec_get(aggregate_entry(decl_scope, owner), 0)
+        let template: i64 = lookup_function_template(specialization_queue_of(decl_scope), impl_template_name(package_declaration_name(input_scope, decl_scope, emit_scope, declaration), name))
         let parameters: i64 = ivec_get(template, 1)
         if template != 0 && ivec_len(parameters) == ivec_get(template, 5) {
             let args: i64 = empty_type_arguments(parameters)
             let impl_type: i64 = ivec_get(template, 4)
-            infer_signature_type(st, impl_type, parameters, args, owner)
-            if resolve_signature_type(st, impl_type, parameters, args) == owner {
-                return specialize_function(st, pos, target, template, args, owner)
+            infer_signature_type(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, impl_type, parameters, args, owner)
+            if resolve_signature_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, impl_type, parameters, args) == owner {
+                return specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, template, args, owner)
             }
         }
     }
-    return lookup_trait_method_function(st, pos, owner, name, -1)
+    return lookup_trait_method_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, name, -1)
 }
 
-fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String, owner: i64, arity: i64) -> bool {
-    if id < 0 || !has_receiver(decl_table_of(st), id) || ivec_len(fn_param_types(st, id)) != arity {
-        report_error_at(st, pos, "E0202", type_name(st, owner) + " requires `" + name + "` with " +
+fn validate_container_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64, name: String, owner: i64, arity: i64) -> bool {
+    if id < 0 || !has_receiver(decl_table_of(decl_scope), id) || ivec_len(fn_param_types(decl_scope, id)) != arity {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", type_name(input_scope, decl_scope, owner) + " requires `" + name + "` with " +
             i64_text(arity - 1) + " argument(s) and a self receiver")
         return false
     }
-    let flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
-    check_named_type_access(st, pos, owner)
-    check_decl_access(st, pos, ivec_get(decl_table_of(st).fn_positions, id), flags, "method", "call")
-    check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
-    warn_deprecated_call(st, pos, id, name)
+    let flags: i64 = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, owner)
+    check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ivec_get(decl_table_of(decl_scope).fn_positions, id), flags, "method", "call")
+    check_resolved_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, id, name, declared_effect_mask(flags), false)
+    warn_deprecated_call(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, id, name)
     return true
 }
 
@@ -262,19 +262,19 @@ fn receiver_starts_with_binding(value: String) -> bool {
 // A `mut self` value method writes through the receiver address. Only a
 // mutable binding or a mutable field place may be passed that way; writable
 // heap storage and raw-pointer places are already mutable by construction.
-fn receiver_place_mutable(st: CompilerState, value: String) -> bool {
+fn receiver_place_mutable(frame_scope: FrameScope, value: String) -> bool {
     if str_starts_with(value, "(field ") {
-        return receiver_place_mutable(st, field_base_fragment(value))
+        return receiver_place_mutable(frame_scope, field_base_fragment(value))
     }
     if !str_starts_with(value, "(var ") {
         return true
     }
     let name: String = receiver_binding_name(value)
-    let mut i: i64 = var_count(st)
+    let mut i: i64 = var_count(frame_scope)
     while i > 0 {
         i -= 1
-        if str_eq(name, var_kir_name(local_table_of(st), i)) {
-            return var_mutable(local_table_of(st), i)
+        if str_eq(name, var_kir_name(local_table_of(frame_scope), i)) {
+            return var_mutable(local_table_of(frame_scope), i)
         }
     }
     return false
@@ -305,36 +305,36 @@ fn receiver_binding_name(value: String) -> String {
     return str_slice(value, 5, end)
 }
 
-fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String, receiver: i64) {
-    let binding = operand_binding(st, value, true)
-    lint_flow_binding_event(st, LINT_FLOW_WRITE, binding, pos)
-    let qualifier = managed_ref_kind(st, receiver)
-    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, var_type(local_table_of(st), binding)) }
-    if binding >= 0 && modal_binding_downgraded(st, binding) && modal_contains_writable(st, var_type(local_table_of(st), binding)) {
-        report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded binding")
+fn check_mut_self_receiver(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, value: String, receiver: i64) {
+    let binding = operand_binding(frame_scope, value, true)
+    lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_WRITE, binding, pos)
+    let qualifier = managed_ref_kind(decl_scope, receiver)
+    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(decl_scope, var_type(local_table_of(frame_scope), binding)) }
+    if binding >= 0 && modal_binding_downgraded(frame_scope, binding) && modal_contains_writable(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0903", "cannot call a mut self method through a downgraded binding")
         return
     }
     if qualifier == HIR_REF_TEMP_RO || root == HIR_REF_TEMP_RO {
-        report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded reference")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0903", "cannot call a mut self method through a downgraded reference")
         return
     }
     if qualifier == HIR_REF_FROZEN || root == HIR_REF_FROZEN ||
-        ((qualifier == HIR_REF_ANY || root == HIR_REF_ANY) && modal_package(st, pos)) {
-        report_error_at(st, pos, "E0902", "cannot call a mut self method through a read-only reference")
+        ((qualifier == HIR_REF_ANY || root == HIR_REF_ANY) && modal_package(input_scope, pos)) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0902", "cannot call a mut self method through a read-only reference")
         return
     }
     if qualifier == HIR_REF_MUT || root == HIR_REF_MUT || !receiver_starts_with_binding(value) { return }
-    if !receiver_place_mutable(st, value) {
-        let binding = operand_binding(st, value, true)
-        let owner = if binding >= 0 { token_text(token_buffer_of(st), ivec_get(local_table_of(st).var_positions, binding)) } else { "owner" }
-        report_error_at(st, pos, "E0203", "`mut self` method `" + name +
+    if !receiver_place_mutable(frame_scope, value) {
+        let binding = operand_binding(frame_scope, value, true)
+        let owner = if binding >= 0 { token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding)) } else { "owner" }
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "`mut self` method `" + name +
             "` requires a mutable receiver; declare `let mut " + owner + "` or pass `mut " + owner + "`")
     }
 }
 
-fn container_call(st: CompilerState, id: i64, receiver: String, args: String) -> String {
-    let mut name: String = svec_get(decl_table_of(st).fn_names, id)
-    if container_mut_receiver(decl_table_of(st), id) { name = name + ".$place" }
+fn container_call(decl_scope: DeclScope, id: i64, receiver: String, args: String) -> String {
+    let mut name: String = svec_get(decl_table_of(decl_scope).fn_names, id)
+    if container_mut_receiver(decl_table_of(decl_scope), id) { name = name + ".$place" }
     return "(call " + name + " " + receiver + args + ")"
 }
 
@@ -342,121 +342,121 @@ fn receiver_moves(moves: i64) -> bool {
     return ivec_get(moves, 0) != 0
 }
 
-fn option_payload_type(st: CompilerState, ty: i64) -> i64 {
+fn option_payload_type(decl_scope: DeclScope, ty: i64) -> i64 {
     if ty == 5 { return 0 }
-    if aggregate_kind(st, ty) == 4 { return type_component(st, ty, 0) }
+    if aggregate_kind(decl_scope, ty) == 4 { return type_component(decl_scope, ty, 0) }
     return -1
 }
 
-fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
-    return "some:" + binding + ":" + ty_to_kir(st, payload)
+fn option_pattern(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: String, payload: i64) -> String {
+    return "some:" + binding + ":" + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, payload)
 }
 
-fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) -> String {
-    let pointer: i64 = get_last_ty(body_frame_of(st))
-    let element: i64 = type_component(st, pointer, 0)
-    let qualifier = managed_ref_kind(st, pointer)
+fn raw_dereference(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, operand: String, writing: bool) -> String {
+    let pointer: i64 = get_last_ty(body_frame_of(frame_scope))
+    let element: i64 = type_component(decl_scope, pointer, 0)
+    let qualifier = managed_ref_kind(decl_scope, pointer)
     if qualifier != HIR_REF_NONE && element != TY_VOID {
         if writing && qualifier != HIR_REF_MUT {
             let code = if qualifier == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
-            report_error_at(st, pos, code, "cannot write through a read-only reference")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, code, "cannot write through a read-only reference")
         }
-        let raw = raw_pointer_type(st, pos, element, qualifier == HIR_REF_MUT)
-        let place = stack_reinterpret(st, pos, "managed_deref", operand, ty_to_kir(st, raw))
-        set_modal_projection(st, pos, element, qualifier, continues_projection(st))
+        let raw = raw_pointer_type(decl_scope, eval_scope, pos, element, qualifier == HIR_REF_MUT)
+        let place = stack_reinterpret(input_scope, decl_scope, frame_scope, pos, "managed_deref", operand, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, raw))
+        set_modal_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, element, qualifier, continues_projection(input_scope, frame_scope))
         return "(un * " + place + ")"
     }
-    if aggregate_kind(st, pointer) != 21 || element == 3 {
-        report_error_at(st, pos, "E0202", "dereference requires a raw pointer to a sized value")
-        set_last_ty(st, -1)
+    if aggregate_kind(decl_scope, pointer) != 21 || element == 3 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "dereference requires a raw pointer to a sized value")
+        set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    if body_frame_of(st).unsafe_depth == 0 {
-        report_error_at(st, pos, "E0223", "raw pointer dereference requires an unsafe block")
+    if body_frame_of(frame_scope).unsafe_depth == 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0223", "raw pointer dereference requires an unsafe block")
     }
-    if writing && !raw_pointer_mutable(st, pointer) {
-        report_error_at(st, pos, "E0203", "cannot write through a read-only raw pointer")
+    if writing && !raw_pointer_mutable(decl_scope, pointer) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "cannot write through a read-only raw pointer")
     }
-    note_body_effect(st, pos, "raw memory access", BODY_EFFECT_IMPURE)
-    set_last_ty(st, element)
+    note_body_effect(frame_scope, report_scope, pos, "raw memory access", BODY_EFFECT_IMPURE)
+    set_last_ty(frame_scope, element)
     return "(un * " + operand + ")"
 }
 
-fn skip_binding_pattern(st: CompilerState) -> bool {
+fn skip_binding_pattern(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> bool {
     let mut depth: i64 = 0
-    let start: i64 = cur_pos(st)
-    while peek_kind(st) != 0 {
-        let kind: i64 = peek_kind(st)
+    let start: i64 = cur_pos(frame_scope)
+    while peek_kind(input_scope, frame_scope) != 0 {
+        let kind: i64 = peek_kind(input_scope, frame_scope)
         if depth == 0 {
             if kind == 61 { return true }
-            if kind == 125 || kind == 59 || (cur_pos(st) > start && token_line(token_buffer_of(st), cur_pos(st)) != token_line(token_buffer_of(st), cur_pos(st) - 1)) {
+            if kind == 125 || kind == 59 || (cur_pos(frame_scope) > start && token_line(token_buffer_of(input_scope), cur_pos(frame_scope)) != token_line(token_buffer_of(input_scope), cur_pos(frame_scope) - 1)) {
                 break
             }
         }
         if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
         if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
-        advance(st)
+        advance(input_scope, frame_scope)
     }
-    report_error_at(st, cur_pos(st), "E0101", "expected `=` after the binding pattern")
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope), "E0101", "expected `=` after the binding pattern")
     return false
 }
 
-fn begin_if_pattern(st: CompilerState, bindings: i64, selector: String, pos: i64,
+fn begin_if_pattern(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, bindings: i64, selector: String, pos: i64,
                     source: String, ty: i64) -> String {
-    let base = var_count(st)
-    let previous = begin_capture(st)
-    let moved: bool = register_pattern_bindings(st, bindings)
-    if moved { flow_value_use(st, pos, source, ty, 2) }
-    activate_pattern_bindings(st, bindings, base, false, true)
-    emit_pattern_bindings(st, bindings, selector)
-    return end_capture(st, previous)
+    let base = var_count(frame_scope)
+    let previous = begin_capture(emit_scope)
+    let moved: bool = register_pattern_bindings(input_scope, decl_scope, frame_scope, bindings)
+    if moved { flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, source, ty, 2) }
+    activate_pattern_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bindings, base, false, true)
+    emit_pattern_bindings(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bindings, selector)
+    return end_capture(emit_scope, previous)
 }
 
-fn destructuring_start(st: CompilerState) -> bool {
-    let next: i64 = peek_kind_at(st, 1)
-    return peek_kind(st) == 91 || peek_kind(st) == 46 || peek_kind(st) == 40 || next == 123 ||
-        next == 40 || next == 124 || next == 46 || at_kw(st, "move") ||
-        peek_kind(st) == 2 || peek_kind(st) == 3 || peek_kind(st) == 5 || peek_kind(st) == 45 ||
-        at_kw(st, "true") || at_kw(st, "false") || at_kw(st, "None")
+fn destructuring_start(input_scope: InputScope, frame_scope: FrameScope) -> bool {
+    let next: i64 = peek_kind_at(input_scope, frame_scope, 1)
+    return peek_kind(input_scope, frame_scope) == 91 || peek_kind(input_scope, frame_scope) == 46 || peek_kind(input_scope, frame_scope) == 40 || next == 123 ||
+        next == 40 || next == 124 || next == 46 || at_kw(input_scope, frame_scope, "move") ||
+        peek_kind(input_scope, frame_scope) == 2 || peek_kind(input_scope, frame_scope) == 3 || peek_kind(input_scope, frame_scope) == 5 || peek_kind(input_scope, frame_scope) == 45 ||
+        at_kw(input_scope, frame_scope, "true") || at_kw(input_scope, frame_scope, "false") || at_kw(input_scope, frame_scope, "None")
 }
 
 // `let (a, b, c) = tuple` is a tuple projection, not a match on a sum type.
 // Lowering it here keeps the pattern engine focused on refutable matching and
 // gives every element its own field projection over a shared temporary.
-fn tuple_binding_start(st: CompilerState) -> bool {
-    if peek_kind(st) != 40 { return false }
+fn tuple_binding_start(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope) -> bool {
+    if peek_kind(input_scope, frame_scope) != 40 { return false }
     let mut offset: i64 = 1
     let mut count: i64 = 0
     while true {
-        if peek_kind_at(st, offset) == 1 {
-            let mode = token_text(token_buffer_of(st), cur_pos(st) + offset)
+        if peek_kind_at(input_scope, frame_scope, offset) == 1 {
+            let mode = token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + offset)
             if mode == "mut" || mode == "move" { offset += 1 }
         }
-        if peek_kind_at(st, offset) != 1 { return false }
-        let pos = cur_pos(st) + offset
-        let name = token_text(token_buffer_of(st), pos)
+        if peek_kind_at(input_scope, frame_scope, offset) != 1 { return false }
+        let pos = cur_pos(frame_scope) + offset
+        let name = token_text(token_buffer_of(input_scope), pos)
         if name == "true" || name == "false" || name == "null" || name == "none" || name == "void" ||
-            builtin_pattern_variant(name) || imported_pattern_variant(st, pos) >= 0 { return false }
+            builtin_pattern_variant(name) || imported_pattern_variant(input_scope, emit_scope, pos) >= 0 { return false }
         offset += 1
         count += 1
-        if peek_kind_at(st, offset) == 44 {
+        if peek_kind_at(input_scope, frame_scope, offset) == 44 {
             offset += 1
             continue
         }
         break
     }
     if count < 2 { return false }
-    return peek_kind_at(st, offset) == 41 && peek_kind_at(st, offset + 1) == 61
+    return peek_kind_at(input_scope, frame_scope, offset) == 41 && peek_kind_at(input_scope, frame_scope, offset + 1) == 61
 }
 
-fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subject: String,
+fn tuple_binding_plan(decl_scope: DeclScope, ty: i64, names: i64, modes: i64, subject: String,
                       sensitivity: i64) -> i64 {
     let bindings: i64 = ivec_new()
     let mut i: i64 = 0
     while i < ivec_len(names) {
         let binding: i64 = ivec_new()
         let _position: i64 = ivec_push(binding, ivec_get(names, i))
-        let _type: i64 = ivec_push(binding, type_component(st, ty, i))
+        let _type: i64 = ivec_push(binding, type_component(decl_scope, ty, i))
         let _mode: i64 = ivec_push(binding, ivec_get(modes, i))
         let values: i64 = svec_new()
         let _value: i64 = svec_push(values, "(field " + subject + " _" + i64_text(i) + " " + i64_text(i) + ")")
@@ -468,29 +468,29 @@ fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subjec
     return bindings
 }
 
-fn emit_loop_binding(st: CompilerState, pos: i64, ty: i64, value: String) {
-    if str_eq(token_text(token_buffer_of(st), pos), "_") {
-        check_discard(st, pos, value, ty)
-        hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
+fn emit_loop_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, value: String) {
+    if str_eq(token_text(token_buffer_of(input_scope), pos), "_") {
+        check_discard(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, value, ty)
+        hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + value, "", "", "", "", value)
         return
     }
-    let name: String = flow_reg_var(st, pos, ty, 0)
-    let kind = ty_to_kir(st, ty)
-    hir_frontend_statement(st, "LET", "let", " " + name + " " + kind + " " + value, name, kind, "", "", value)
+    let name: String = flow_reg_var(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, ty, 0)
+    let kind = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", " " + name + " " + kind + " " + value, name, kind, "", "", value)
 }
 
-fn emit_container_bindings(st: CompilerState, first: i64, second: i64, ty: i64, value: String) {
+fn emit_container_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, first: i64, second: i64, ty: i64, value: String) {
     if second < 0 {
-        emit_loop_binding(st, first, ty, value)
+        emit_loop_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, first, ty, value)
         return
     }
-    if aggregate_kind(st, ty) != AGG_TUPLE || ivec_len(member_types(st, ty)) != 2 {
-        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple")
+    if aggregate_kind(decl_scope, ty) != AGG_TUPLE || ivec_len(member_types(decl_scope, ty)) != 2 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, first, "E0202", "loop destructuring requires a two-element tuple")
         return
     }
-    let item: String = temporary_value(st, ty, value)
-    emit_loop_binding(st, first, type_component(st, ty, 0), pattern_field(item, "_0", 0))
-    emit_loop_binding(st, second, type_component(st, ty, 1), pattern_field(item, "_1", 1))
+    let item: String = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
+    emit_loop_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, first, type_component(decl_scope, ty, 0), pattern_field(item, "_0", 0))
+    emit_loop_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, second, type_component(decl_scope, ty, 1), pattern_field(item, "_1", 1))
 }
 
 fn assignment_operator(kind: i64) -> i64 {
@@ -507,11 +507,11 @@ fn assignment_operator(kind: i64) -> i64 {
     return 0
 }
 
-fn after_subscript(st: CompilerState, open: i64) -> i64 {
+fn after_subscript(input_scope: InputScope, frame_scope: FrameScope, open: i64) -> i64 {
     let mut depth: i64 = 1
     let mut offset: i64 = open + 1
     while depth > 0 {
-        let kind: i64 = peek_kind_at(st, offset)
+        let kind: i64 = peek_kind_at(input_scope, frame_scope, offset)
         if kind == 0 { return offset }
         if kind == 91 { depth += 1 }
         if kind == 93 { depth -= 1 }
@@ -520,80 +520,80 @@ fn after_subscript(st: CompilerState, open: i64) -> i64 {
     return offset
 }
 
-fn assignment_kind(st: CompilerState) -> i64 {
+fn assignment_kind(input_scope: InputScope, frame_scope: FrameScope) -> i64 {
     let mut offset: i64 = 0
-    while peek_kind_at(st, offset) == 42 { offset += 1 }
-    if peek_kind_at(st, offset) != 1 {
+    while peek_kind_at(input_scope, frame_scope, offset) == 42 { offset += 1 }
+    if peek_kind_at(input_scope, frame_scope, offset) != 1 {
         return 0
     }
     offset += 1
     while true {
-        if (peek_kind_at(st, offset) == 46 || peek_kind_at(st, offset) == PARAMETER_VALUE_DOT) &&
-            peek_kind_at(st, offset + 1) == 1 {
+        if (peek_kind_at(input_scope, frame_scope, offset) == 46 || peek_kind_at(input_scope, frame_scope, offset) == PARAMETER_VALUE_DOT) &&
+            peek_kind_at(input_scope, frame_scope, offset + 1) == 1 {
             offset += 2
-        } else if peek_kind_at(st, offset) == 91 {
-            offset = after_subscript(st, offset)
+        } else if peek_kind_at(input_scope, frame_scope, offset) == 91 {
+            offset = after_subscript(input_scope, frame_scope, offset)
         } else { break }
     }
-    let op: i64 = peek_kind_at(st, offset)
+    let op: i64 = peek_kind_at(input_scope, frame_scope, offset)
     if op == 61 || assignment_operator(op) != 0 {
         return op
     }
     return 0
 }
 
-fn discard_operand(st: CompilerState, pos: i64, value: String, ty: i64) -> String {
-    if linear_obligation(st, ty) == FLOW_AFFINE {
-        check_must_use(st, pos, must_use_annotation(st, value, ty))
-        if requires_manual_consumption(st, ty) {
-            report_error_at(st, pos, "E0709", "implement Drop or explicitly consume `@unique` resource")
+fn discard_operand(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64) -> String {
+    if linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) == FLOW_AFFINE {
+        check_must_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, must_use_annotation(input_scope, decl_scope, value, ty))
+        if requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0709", "implement Drop or explicitly consume `@unique` resource")
             return value
         }
-        flow_value_use(st, pos, value, ty, 2)
-        return drop_in_place(st, pos, ty, value)
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value, ty, 2)
+        return drop_in_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, value)
     }
-    check_discard(st, pos, value, ty)
+    check_discard(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, value, ty)
     return value
 }
 
-fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
-    let annotation = must_use_annotation(st, value, ty)
-    check_must_use(st, pos, annotation)
-    let policy = effective_policy(st, pos, "must_use")
-    if (annotation != 0 || aggregate_kind(st, ty) == 5) && policy < POLICY_DENY && policy != POLICY_EXPECT {
-        record_must_use_site(st, pos)
+fn check_discard(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64) {
+    let annotation = must_use_annotation(input_scope, decl_scope, value, ty)
+    check_must_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, annotation)
+    let policy = effective_policy(input_scope, decl_scope, frame_scope, pos, "must_use")
+    if (annotation != 0 || aggregate_kind(decl_scope, ty) == 5) && policy < POLICY_DENY && policy != POLICY_EXPECT {
+        record_must_use_site(report_scope, request_scope, pos)
     }
-    if aggregate_kind(st, ty) == 5 {
-        let binding: i64 = operand_binding(st, value, false)
-        if binding >= 0 && !explicit_move(st, pos) {
-            flow_binding_event(st, binding, 6, pos)
+    if aggregate_kind(decl_scope, ty) == 5 {
+        let binding: i64 = operand_binding(frame_scope, value, false)
+        if binding >= 0 && !explicit_move(input_scope, pos) {
+            flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 6, pos)
         } else {
-            report_error_at(st, pos, "E0711", "discarded unobserved Result")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0711", "discarded unobserved Result")
         }
-    } else if type_is_unique(st, ty) {
-        let binding: i64 = operand_binding(st, value, false)
-        if binding >= 0 && !explicit_move(st, pos) {
-            flow_binding_event(st, binding, 6, pos)
+    } else if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+        let binding: i64 = operand_binding(frame_scope, value, false)
+        if binding >= 0 && !explicit_move(input_scope, pos) {
+            flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 6, pos)
         } else {
-            report_error_at(st, pos, "E0709", "discarded `@unique` resource")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0709", "discarded `@unique` resource")
         }
     }
 }
 
-fn infer_dot_enum(st: CompilerState, pos: i64, expected: i64, variant: String) -> i64 {
-    let kind: i64 = aggregate_kind(st, expected)
+fn infer_dot_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, expected: i64, variant: String) -> i64 {
+    let kind: i64 = aggregate_kind(decl_scope, expected)
     if kind == 3 {
         return expected
     }
     if kind == 6 {
-        let members: i64 = member_types(st, expected)
+        let members: i64 = member_types(decl_scope, expected)
         let mut found: i64 = -1
         let mut i: i64 = 0
         while i < ivec_len(members) {
             let member: i64 = ivec_get(members, i)
-            if aggregate_kind(st, member) == 3 && lookup_member(st, member, variant) >= 0 {
+            if aggregate_kind(decl_scope, member) == 3 && lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member, variant) >= 0 {
                 if found >= 0 {
-                    report_error_at(st, pos, "E0205", "ambiguous error variant `." + variant + "` in error union; qualify explicitly (e.g. `" + aggregate_name(st, found) + "." + variant + "`)")
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0205", "ambiguous error variant `." + variant + "` in error union; qualify explicitly (e.g. `" + aggregate_name(decl_scope, found) + "." + variant + "`)")
                     return -1
                 }
                 found = member
@@ -601,11 +601,11 @@ fn infer_dot_enum(st: CompilerState, pos: i64, expected: i64, variant: String) -
             i += 1
         }
         if found < 0 {
-            report_error_at(st, pos, "E0201", "unknown error variant `." + variant + "` in error union")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "unknown error variant `." + variant + "` in error union")
         }
         return found
     }
-    report_error_at(st, pos, "E0202", "variant `." + variant + "` requires an expected enum or error union type")
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "variant `." + variant + "` requires an expected enum or error union type")
     return -1
 }
 
@@ -650,44 +650,44 @@ fn lower_pattern_match(plans: i64, arms: i64, result_type: String, value_mode: b
     return fallback
 }
 
-fn validate_mem_operation(st: CompilerState, pos: i64, id: i64) -> void {
-    if raw_mem_operation(st, id) && body_frame_of(st).unsafe_depth == 0 {
-        report_error_at(st, pos, "E0223", "reclaiming manager storage requires an unsafe block and no live allocations or aliases")
+fn validate_mem_operation(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64) -> void {
+    if raw_mem_operation(input_scope, decl_scope, id) && body_frame_of(frame_scope).unsafe_depth == 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0223", "reclaiming manager storage requires an unsafe block and no live allocations or aliases")
     }
 }
 
-fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
+fn validate_extern_call(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, flags: i64, name: String) {
     if !is_extern_c(flags) { return }
-    if body_frame_of(st).unsafe_depth == 0 {
-        report_error_at(st, pos, "E0224", "calling extern C function `" + name + "` requires an unsafe block")
+    if body_frame_of(frame_scope).unsafe_depth == 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0224", "calling extern C function `" + name + "` requires an unsafe block")
     }
 }
 
-fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64, args: i64, owner: i64) -> i64 {
-    if let Some(arena) = st_contract_declaration_arena(st) {
-        st_set_contract_declaration_arena(st, None)
-        defer st_set_contract_declaration_arena(st, Some(arena))
+fn specialize_function(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, template: i64, args: i64, owner: i64) -> i64 {
+    if let Some(arena) = st_contract_declaration_arena(eval_scope) {
+        st_set_contract_declaration_arena(eval_scope, None)
+        defer st_set_contract_declaration_arena(eval_scope, Some(arena))
         return with (mem: arena) {
-            specialize_function(st, pos, name + "", template, copy_number_row(args), owner)
+            specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name + "", template, copy_number_row(args), owner)
         }
     }
     let parameters: i64 = ivec_get(template, 1)
     if ivec_len(parameters) != ivec_len(args) {
-        report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
         return -1
     }
-    if !require_generic_arguments(st, pos, parameters, args) {
+    if !require_generic_arguments(input_scope, frame_scope, report_scope, request_scope, pos, parameters, args) {
         return -1
     }
     let single = ivec_len(args) == 1
     let argument = if single { ivec_get(args, 0) } else { -1 }
-    let mut memo = st_generic_exact_instances(st)
+    let mut memo = st_generic_exact_instances(emit_scope)
     let slot = (argument ^ (template >> 4)) & 127
     if single {
         if let Some(function) = gec_exact_instance(memo, slot, template, owner, argument, name) { return function }
     }
-    let mangled: String = specialized_name(st, name, args)
-    let existing: i64 = lookup_fn(decl_table_of(st), mangled)
+    let mangled: String = specialized_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name, args)
+    let existing: i64 = lookup_fn(decl_table_of(decl_scope), mangled)
     if existing >= 0 {
         if single {
             while memo.len() <= slot {
@@ -698,147 +698,147 @@ fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64,
         }
         return existing
     }
-    record_trait_bounds(st, pos, parameters, args)
-    let depth: i64 = specialization_queue_of(st).fn_specialization_depth
+    record_trait_bounds(input_scope, decl_scope, pos, parameters, args)
+    let depth: i64 = specialization_queue_of(decl_scope).fn_specialization_depth
     if depth == 128 {
-        report_error_at(st, pos, "E0202", "function specialization is recursively expanding")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "function specialization is recursively expanding")
         return -1
     }
-    let saved: i64 = cur_pos(st)
-    let old_parameters: i64 = instantiation_frame_of(st).active_type_params
-    let old_args: i64 = instantiation_frame_of(st).active_type_args
-    set_pos(st, ivec_get(template, 2))
-    state_set_active_type_params(st, parameters)
-    state_set_active_type_args(st, args)
-    let signature: i64 = read_signature(st, false, owner)
-    state_set_active_type_params(st, old_parameters)
-    state_set_active_type_args(st, old_args)
-    set_pos(st, saved)
+    let saved: i64 = cur_pos(frame_scope)
+    let old_parameters: i64 = instantiation_frame_of(frame_scope).active_type_params
+    let old_args: i64 = instantiation_frame_of(frame_scope).active_type_args
+    set_pos(frame_scope, ivec_get(template, 2))
+    state_set_active_type_params(frame_scope, parameters)
+    state_set_active_type_args(frame_scope, args)
+    let signature: i64 = read_signature(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, owner)
+    state_set_active_type_params(frame_scope, old_parameters)
+    state_set_active_type_args(frame_scope, old_args)
+    set_pos(frame_scope, saved)
     if signature == 0 {
         return -1
     }
-    let saved_scope: i64 = body_frame_of(st).policy_scope
-    state_set_policy_scope(st, ivec_get(template, 7))
+    let saved_scope: i64 = body_frame_of(frame_scope).policy_scope
+    state_set_policy_scope(frame_scope, ivec_get(template, 7))
     // Ordinary templates do not belong to the caller's trait implementation.
-    let caller_impl = instantiation_frame_of(st).active_impl
-    state_set_active_impl(st, 0)
-    let specialized: i64 = register_signature(st, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1, ivec_get(template, 6))
-    state_set_active_impl(st, caller_impl)
-    state_set_policy_scope(st, saved_scope)
+    let caller_impl = instantiation_frame_of(frame_scope).active_impl
+    state_set_active_impl(frame_scope, 0)
+    let specialized: i64 = register_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1, ivec_get(template, 6))
+    state_set_active_impl(frame_scope, caller_impl)
+    state_set_policy_scope(frame_scope, saved_scope)
     return specialized
 }
 
-fn format_template_operand(st: CompilerState, pos: i64, ty: i64, operands: i64) -> i64 {
-    return format_template_call(st, pos, ty, operands, "to_string")
+fn format_template_operand(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, operands: i64) -> i64 {
+    return format_template_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, operands, "to_string")
 }
 
 // Renders a debug string for scalars, Strings, Option/Result payloads, and
 // user types with a derived `debug_str`. Returns "" when no rendering exists.
-fn debug_string_expr(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+fn debug_string_expr(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, value: String) -> String {
     if is_numeric_type(ty) || ty == 2 || ty == 16 {
         return "(FMT_SPEC \"\" \"\" " + value + " \"\")"
     }
     if ty == 1 { return "(FMT_SPEC \"\" \"?\" " + value + " \"\")" }
-    if ty == 5 || aggregate_kind(st, ty) == 4 {
-        let payload: i64 = option_payload_type(st, ty)
-        let name: String = new_temporary(st)
-        let inner: String = debug_string_expr(st, pos, payload, "(var " + name + ")")
+    if ty == 5 || aggregate_kind(decl_scope, ty) == 4 {
+        let payload: i64 = option_payload_type(decl_scope, ty)
+        let name: String = new_temporary(frame_scope)
+        let inner: String = debug_string_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, payload, "(var " + name + ")")
         if str_eq(inner, "") { return "" }
-        return "(match_expr str " + value + " (arm " + option_pattern(st, name, payload) +
+        return "(match_expr str " + value + " (arm " + option_pattern(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name, payload) +
             " (bin ++ (str \"Some(\") (bin ++ " + inner + " (str \")\")))) (default (str \"None\")))"
     }
-    if aggregate_kind(st, ty) == 5 {
-        let ok: i64 = type_component(st, ty, 0)
-        let err: i64 = type_component(st, ty, 1)
-        let ok_name: String = new_temporary(st)
-        let err_name: String = new_temporary(st)
-        let ok_inner: String = debug_string_expr(st, pos, ok, "(var " + ok_name + ")")
-        let err_inner: String = debug_string_expr(st, pos, err, "(var " + err_name + ")")
+    if aggregate_kind(decl_scope, ty) == 5 {
+        let ok: i64 = type_component(decl_scope, ty, 0)
+        let err: i64 = type_component(decl_scope, ty, 1)
+        let ok_name: String = new_temporary(frame_scope)
+        let err_name: String = new_temporary(frame_scope)
+        let ok_inner: String = debug_string_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ok, "(var " + ok_name + ")")
+        let err_inner: String = debug_string_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, err, "(var " + err_name + ")")
         if str_eq(ok_inner, "") || str_eq(err_inner, "") { return "" }
-        return "(match_expr str " + value + " (arm ok:" + ok_name + ":" + ty_to_kir(st, ok) +
+        return "(match_expr str " + value + " (arm ok:" + ok_name + ":" + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ok) +
             " (bin ++ (str \"Ok(\") (bin ++ " + ok_inner + " (str \")\")))) (arm err:" + err_name + ":" +
-            ty_to_kir(st, err) + " (bin ++ (str \"Err(\") (bin ++ " + err_inner + " (str \")\")))))"
+            ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, err) + " (bin ++ (str \"Err(\") (bin ++ " + err_inner + " (str \")\")))))"
     }
-    let owner: i64 = pointee_type(st, ty)
-    let kind: i64 = aggregate_kind(st, owner)
+    let owner: i64 = pointee_type(decl_scope, ty)
+    let kind: i64 = aggregate_kind(decl_scope, owner)
     if kind < 1 || kind > 3 { return "" }
-    let method: i64 = container_method(st, pos, value, owner, "debug_str")
-    if method < 0 || !has_receiver(decl_table_of(st), method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(decl_table_of(st), method) != 1 || container_mut_receiver(decl_table_of(st), method) {
+    let method: i64 = container_method(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value, owner, "debug_str")
+    if method < 0 || !has_receiver(decl_table_of(decl_scope), method) || ivec_len(fn_param_types(decl_scope, method)) != 1 ||
+        fn_ret(decl_table_of(decl_scope), method) != 1 || container_mut_receiver(decl_table_of(decl_scope), method) {
         return ""
     }
-    let _ok: bool = validate_container_method(st, pos, method, "debug_str", owner, 1)
-    return container_call(st, method, value, "")
+    let _ok: bool = validate_container_method(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, method, "debug_str", owner, 1)
+    return container_call(decl_scope, method, value, "")
 }
 
-fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, name: String) -> i64 {
-    let owner: i64 = pointee_type(st, ty)
-    let kind: i64 = aggregate_kind(st, owner)
+fn format_template_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, operands: i64, name: String) -> i64 {
+    let owner: i64 = pointee_type(decl_scope, ty)
+    let kind: i64 = aggregate_kind(decl_scope, owner)
     if kind < 1 || kind > 3 { return ty }
     let values: i64 = ivec_get(operands, 0)
     let index: i64 = svec_len(values) - 1
     let value: String = svec_get(values, index)
-    let method: i64 = container_method(st, pos, value, owner, name)
-    if method < 0 || !has_receiver(decl_table_of(st), method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(decl_table_of(st), method) != 1 || container_mut_receiver(decl_table_of(st), method) || receiver_moves(ivec_get(decl_table_of(st).fn_moves, method)) {
+    let method: i64 = container_method(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value, owner, name)
+    if method < 0 || !has_receiver(decl_table_of(decl_scope), method) || ivec_len(fn_param_types(decl_scope, method)) != 1 ||
+        fn_ret(decl_table_of(decl_scope), method) != 1 || container_mut_receiver(decl_table_of(decl_scope), method) || receiver_moves(ivec_get(decl_table_of(decl_scope).fn_moves, method)) {
         return ty
     }
-    let _ok: bool = validate_container_method(st, pos, method, name, owner, 1)
-    svec_set(values, index, container_call(st, method, value, ""))
+    let _ok: bool = validate_container_method(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, method, name, owner, 1)
+    svec_set(values, index, container_call(decl_scope, method, value, ""))
     ivec_set(ivec_get(operands, 2), index, 1)
     return 1
 }
 
-fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: i64, field: i64, value: String) {
-    if body_frame_of(st).scope_depth != depth {
-        report_error_at(st, pos, "E0816",
-            "builder field `" + svec_get(member_names(st, owner), field) +
+fn builder_assign(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, builder: i64, owner: i64, depth: i64, field: i64, value: String) {
+    if body_frame_of(frame_scope).scope_depth != depth {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0816",
+            "builder field `" + svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner), field) +
             "` must be initialized in the builder's enclosing block")
         return
     }
-    let slot: i64 = meta_builder_local_find(st, builder, field)
+    let slot: i64 = meta_builder_local_find(emit_scope, builder, field)
     if slot >= 0 {
-        let id: i64 = meta_binding_index(st, slot, 4)
-        let name: String = var_kir_name(local_table_of(st), id)
-        if meta_binding_index(st, slot, 6) == 0 {
-            emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, meta_field_type(st, owner, field)) + " " + value)
-            ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 6), 1)
+        let id: i64 = meta_binding_index(emit_scope, slot, 4)
+        let name: String = var_kir_name(local_table_of(frame_scope), id)
+        if meta_binding_index(emit_scope, slot, 6) == 0 {
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", " " + name + " " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, meta_field_type(decl_scope, owner, field)) + " " + value)
+            ivec_set(helper_needs_of(emit_scope).array_accessors, meta_binding_slot(slot, 6), 1)
         } else {
-            emit_stmt(st, "SET", "set", " (var " + name + ") " + value)
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set", " (var " + name + ") " + value)
         }
-        ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 5), 1)
+        ivec_set(helper_needs_of(emit_scope).array_accessors, meta_binding_slot(slot, 5), 1)
         return
     }
     let name: String = "__keel_bld_" + i64_text(builder) + "_f" + i64_text(field)
-    emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, meta_field_type(st, owner, field)) + " " + value)
-    let id: i64 = meta_reg_local(st, pos, name, meta_field_type(st, owner, field), 1)
-    meta_binding_push(st, 0, META_BUILDER_LOCAL, builder, field, id, 1)
+    emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", " " + name + " " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, meta_field_type(decl_scope, owner, field)) + " " + value)
+    let id: i64 = meta_reg_local(decl_scope, frame_scope, pos, name, meta_field_type(decl_scope, owner, field), 1)
+    meta_binding_push(emit_scope, 0, META_BUILDER_LOCAL, builder, field, id, 1)
 }
 
-fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> String {
-    let names: i64 = member_names(st, owner)
+fn builder_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, builder: i64, owner: i64) -> String {
+    let names: i64 = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner)
     let out: i64 = buf_new()
-    buf_push_str(out, "(struct " + aggregate_name(st, owner))
+    buf_push_str(out, "(struct " + aggregate_name(decl_scope, owner))
     let missing: i64 = svec_new()
     let mut i: i64 = 0
     while i < svec_len(names) {
-        let slot: i64 = meta_builder_local_find(st, builder, i)
+        let slot: i64 = meta_builder_local_find(emit_scope, builder, i)
         let mut initialized: bool = false
         if slot >= 0 {
-            if meta_binding_index(st, slot, 5) != 0 { initialized = true }
+            if meta_binding_index(emit_scope, slot, 5) != 0 { initialized = true }
         }
-        if !initialized && str_eq(package_name(st, pos), "x.config") && meta_field_has_default(st, owner, i) {
-            let vm = comptime_vm(st)
+        if !initialized && str_eq(package_name(input_scope, pos), "x.config") && meta_field_has_default(decl_scope, owner, i) {
+            let vm = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
             let value = comptime_field_default(vm, owner, i, 0)
-            buf_push_str(out, " " + svec_get(names, i) + "=" + comptime_kir_value(st, pos, value.ty, value, 0))
+            buf_push_str(out, " " + svec_get(names, i) + "=" + comptime_kir_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value.ty, value, 0))
         } else if !initialized {
-            let name = if meta_field_is_pub(st, owner, i) || !meta_foreign_fields(st, pos, owner) {
+            let name = if meta_field_is_pub(decl_scope, owner, i) || !meta_foreign_fields(input_scope, decl_scope, pos, owner) {
                 svec_get(names, i)
             } else { "<private field>" }
             let _name: i64 = svec_push(missing, name)
         } else {
-            let id: i64 = meta_binding_index(st, slot, 4)
-            buf_push_str(out, " " + svec_get(names, i) + "=(var " + var_kir_name(local_table_of(st), id) + ")")
+            let id: i64 = meta_binding_index(emit_scope, slot, 4)
+            buf_push_str(out, " " + svec_get(names, i) + "=(var " + var_kir_name(local_table_of(frame_scope), id) + ")")
         }
         i += 1
     }
@@ -851,56 +851,56 @@ fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> Stri
             detail = detail + svec_get(missing, j)
             j += 1
         }
-        report_error_at(st, pos, "E0816", "builder.finish is missing field(s): " + detail)
-        set_last_ty(st, -1)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0816", "builder.finish is missing field(s): " + detail)
+        set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    set_last_ty(st, owner)
+    set_last_ty(frame_scope, owner)
     return buf_as_str(out)
 }
 
-fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
-    advance(st)
-    if !expect_kind(st, 46, "`.` after meta") {
+fn parse_builder_decl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name_pos: i64, annotated: i64) {
+    advance(input_scope, frame_scope)
+    if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 46, "`.` after meta") {
         return
     }
-    let member_pos: i64 = cur_pos(st)
-    if !expect_kind(st, 1, "builder after `meta.`") {
+    let member_pos: i64 = cur_pos(frame_scope)
+    if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "builder after `meta.`") {
         return
     }
-    if !str_eq(token_text(token_buffer_of(st), member_pos), "builder") {
-        report_error_at(st, name_pos, "E0813", "unknown meta constructor")
+    if !str_eq(token_text(token_buffer_of(input_scope), member_pos), "builder") {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, name_pos, "E0813", "unknown meta constructor")
         return
     }
-    let types: i64 = parse_meta_type_arguments(st)
-    let _open: bool = expect_kind(st, 40, "`(` after meta.builder")
-    let _close: bool = expect_kind(st, 41, "`)` after meta.builder")
+    let types: i64 = parse_meta_type_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    let _open: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 40, "`(` after meta.builder")
+    let _close: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after meta.builder")
     if ivec_len(types) != 1 {
-        report_error_at(st, name_pos, "E0813", "meta.builder requires exactly one struct type")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, name_pos, "E0813", "meta.builder requires exactly one struct type")
         return
     }
     let ty: i64 = ivec_get(types, 0)
-    if !meta_require_struct(st, name_pos, ty, "builder") { return }
+    if !meta_require_struct(input_scope, decl_scope, frame_scope, report_scope, request_scope, name_pos, ty, "builder") { return }
     if annotated >= 0 && annotated != ty {
-        report_error_at(st, name_pos, "E0202", "builder binding type does not match meta.builder")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, name_pos, "E0202", "builder binding type does not match meta.builder")
     }
-    meta_record_reflection(helper_needs_of(st), ty)
-    meta_binding_push(st, name_pos, META_BUILDER, name_pos, ty, body_frame_of(st).scope_depth, 0)
-    let names: i64 = member_names(st, ty)
-    let types: i64 = member_types(st, ty)
+    meta_record_reflection(helper_needs_of(emit_scope), ty)
+    meta_binding_push(emit_scope, name_pos, META_BUILDER, name_pos, ty, body_frame_of(frame_scope).scope_depth, 0)
+    let names: i64 = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let types: i64 = member_types(decl_scope, ty)
     let mut i: i64 = 0
     while i < svec_len(names) {
-        let zero: String = meta_zero_value(st, ivec_get(types, i), 0)
+        let zero: String = meta_zero_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(types, i), 0)
         let local: String = "__keel_bld_" + i64_text(name_pos) + "_f" + i64_text(i)
         let mut emitted: i64 = 0
         if !str_eq(zero, "") {
-            emit_stmt(st, "LET", "let", " " + local + " " + ty_to_kir(st, ivec_get(types, i)) + " " + zero)
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", " " + local + " " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(types, i)) + " " + zero)
             emitted = 1
         }
-        let id: i64 = meta_reg_local(st, name_pos, local, ivec_get(types, i), 1)
-        let slot: i64 = meta_binding_push(st, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
-        ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 6), emitted)
+        let id: i64 = meta_reg_local(decl_scope, frame_scope, name_pos, local, ivec_get(types, i), 1)
+        let slot: i64 = meta_binding_push(emit_scope, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
+        ivec_set(helper_needs_of(emit_scope).array_accessors, meta_binding_slot(slot, 6), emitted)
         i += 1
     }
-    set_last_ty(st, ty)
+    set_last_ty(frame_scope, ty)
 }

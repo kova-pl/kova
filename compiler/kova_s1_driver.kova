@@ -244,15 +244,15 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
         flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions), opts.workspace) catch error {
         if opts.help { return 0 }
         if opts.emit_sema_json || opts.json_diagnostics {
-            let st: CompilerState = st_new(false)
+            let st: FrontendOwners = st_new(false)
             defer st_free(st)
-            state_set_structured_output(st, 1)
-            state_set_json_diagnostics(st, 1)
-            save_error(st, "E0151", opts.input, 1, 1, 0, error)
+            state_set_structured_output(st.request_scope, 1)
+            state_set_json_diagnostics(st.request_scope, 1)
+            save_error(st.report_scope, st.request_scope, "E0151", opts.input, 1, 1, 0, error)
             if opts.emit_sema_json {
-                println(semantic_snapshot(st, false))
+                println(semantic_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, false))
             } else {
-                stage1_write_diagnostics(opts, diagnostic_json(st, opts.input))
+                stage1_write_diagnostics(opts, diagnostic_json(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, opts.input))
             }
         } else {
             cli_error(error)
@@ -621,39 +621,39 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64, ti
     stage_mem_mark(trace, "frontend_released")
     let mut verifier = st_new(false)
     defer st_free(verifier)
-    state_set_trace_memory(verifier, flag(trace))
-    state_set_json_diagnostics(verifier, 1)
+    state_set_trace_memory(verifier.request_scope, flag(trace))
+    state_set_json_diagnostics(verifier.request_scope, 1)
     if let Some(plan) = plans.get(0) {
-        let _verified = stage1_verify_check_plan(verifier, plan, path)
+        let _verified = stage1_verify_check_plan(verifier.input_scope, verifier.decl_scope, verifier.frame_scope, verifier.emit_scope, verifier.report_scope, verifier.request_scope, plan, path)
     }
     stage_mem_mark(trace, "check_report_json")
-    let report = check_diagnostic_json(snapshot, verifier, true)
-    return (report, snapshot.errors + error_count(verifier) == 0)
+    let report = check_diagnostic_json(verifier.report_scope, snapshot, true)
+    return (report, snapshot.errors + error_count(verifier.report_scope) == 0)
 }
 
 fn stage1_check_source_frontend(path: String, opts: CliOptions, project: i64, trace: bool, timings: i64) -> CheckDiagnosticSnapshot {
     let mut st = st_new(false)
     defer st_free(st)
-    state_set_trace_memory(st, flag(trace))
-    state_set_reject_todo(st, flag(opts.reject_todo))
-    if opts.warn_serial_suspend { st_set_serial_perf(st, Some(serial_perf(false))) }
-    st_set_frontend(st, opts.frontend)
-    configure_annotation_target_triple(st, opts.target)
-    state_set_check_only(st, 1)
-    state_set_structured_output(st, flag(!opts.syntax_only))
-    state_set_json_diagnostics(st, 1)
-    state_set_snapshot_schema(st, 2)
-    if !opts.syntax_only { st = hir_lint_enable(st) }
+    state_set_trace_memory(st.request_scope, flag(trace))
+    state_set_reject_todo(st.request_scope, flag(opts.reject_todo))
+    if opts.warn_serial_suspend { st_set_serial_perf(st.request_scope, Some(serial_perf(false))) }
+    st_set_frontend(st.request_scope, opts.frontend)
+    configure_annotation_target_triple(st.decl_scope, st.frame_scope, opts.target)
+    state_set_check_only(st.request_scope, 1)
+    state_set_structured_output(st.request_scope, flag(!opts.syntax_only))
+    state_set_json_diagnostics(st.request_scope, 1)
+    state_set_snapshot_schema(st.request_scope, 2)
+    if !opts.syntax_only { hir_lint_enable(st.report_scope, st.request_scope) }
     let starts = ivec_new()
-    if load_program(st, path, starts, project) && error_count(st) == 0 {
+    if load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, path, starts, project) && error_count(st.report_scope) == 0 {
         if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
-        if opts.syntax_only { parse_program_syntax(st, starts, false) }
+        if opts.syntax_only { parse_program_syntax(st.input_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, starts, false) }
         else {
-            let _checked = stage1_compile_check(st, starts, path, opts, timings, true)
+            let _checked = stage1_compile_check(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, path, opts, timings, true)
         }
     }
     let verify = if let Some(plans) = opts.check_verification { !plans.is_empty() } else { false }
-    return check_diagnostic_snapshot(st, path, verify, !opts.json_diagnostics)
+    return check_diagnostic_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, path, verify, !opts.json_diagnostics)
 }
 
 fn stage1_open_project(frontend: Option[HfcScope], input: String, command: String, target: String, system_libs: i64,

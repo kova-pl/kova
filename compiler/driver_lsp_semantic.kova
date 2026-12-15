@@ -70,10 +70,10 @@ fn lsp_document_matches_disk(path: String, source: String) -> bool {
 // Use the same candidate order as resolve_relative_import. The compiler
 // loader's overlay handle belongs to the legacy C++ host, so editor overlays
 // are resolved here before reading the filesystem.
-fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: String, first: String, name: String,
+fn lsp_semantic_resolve(input_scope: InputScope, project: i64, root: String, dir: String, first: String, name: String,
     relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
     if first == "rt" || bundled_core_import(name) {
-        return resolve_module_import(st, project, dir, root, first, name, relative, leaf, false)
+        return resolve_module_import(input_scope, project, dir, root, first, name, relative, leaf, false)
     }
     let x_package = first == "x" && name != first
     let project_root = if project == 0 { "" } else { host_project_root(project) }
@@ -91,12 +91,12 @@ fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: Stri
         let flat = relative + extension
         let nested = relative + "/" + leaf + extension
         if first == "std" || x_package {
-            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, if x_package { project_root } else { "" })
+            let resolved = resolve_bundled_import(input_scope, dir, relative, leaf, extension, if x_package { project_root } else { "" })
             if resolved != "" { return resolved }
             continue
         }
         if first == "stage1" && name != first {
-            let resolved = resolve_logical_stage1_import(st, relative, extension)
+            let resolved = resolve_logical_stage1_import(input_scope, relative, extension)
             if resolved != "" { return resolved }
         }
         let compiler = stage1_import_root(dir, root)
@@ -114,11 +114,11 @@ fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: Stri
             }
         }
         if first == "core" {
-            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+            let resolved = resolve_bundled_import(input_scope, dir, relative, leaf, extension, "")
             if resolved != "" { return resolved }
         }
         if name == "mem.mem" {
-            let resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
+            let resolved = resolve_bundled_import(input_scope, dir, "std/mem", "mem", extension, "")
             if resolved != "" { return resolved }
         }
     }
@@ -132,7 +132,7 @@ fn lsp_semantic_candidate(candidate: String, project: i64, importer_dir: String,
     return ""
 }
 
-fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
+fn lsp_semantic_load(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, file: String,
     logical_name: String, documents: Vec[LspDocument], eprintln_only: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
@@ -141,111 +141,111 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     let project = ivec_get(loader, 4)
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
-    let start = ivec_len(token_buffer_of(st).tok_kinds)
+    let start = ivec_len(token_buffer_of(input_scope).tok_kinds)
     let display = file
     let (text, document_path) = lsp_project_source(file, project, documents)
     let overlay = document_path != "" && !lsp_document_matches_disk(document_path, text)
     let mut source = text
     let metadata = source_has_extension(file, ".bmeta")
     if metadata {
-        source = bmeta_module_source(st, source, display, logical_name, "")
+        source = bmeta_module_source(decl_scope, frame_scope, eval_scope, report_scope, request_scope, source, display, logical_name, "")
         if source == "" { return false }
     }
     if eprintln_only {
-        source = eprintln_prelude_source(st, source, display, false)
+        source = eprintln_prelude_source(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, display, false)
         if source == "" { return false }
     }
     let origin = if overlay { 0 } else { unsafe { host_source_origin(project, file) } }
-    let snapshot = snapshot_source(st, display, source, logical_name, origin)
+    let snapshot = snapshot_source(report_scope, request_scope, display, source, logical_name, origin)
     let distribution_source = !overlay && origin != 1 && distribution_annotation_source(file)
-    lex_module_source(st, source, display, None, metadata || distribution_source)
-    if error_count(st) != 0 {
+    lex_module_source(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, display, None, metadata || distribution_source)
+    if error_count(report_scope) != 0 {
         return false
     }
-    set_pos(st, start)
-    skip_semis(st)
+    set_pos(frame_scope, start)
+    skip_semis(input_scope, frame_scope)
     let mut package_name = logical_name
     let mut attributes = -1
-    if peek_kind(st) == TOK_AT && package_prefix(st) {
-        state_set_annotation_name_pass(st, 1)
-        let flags = parse_annotation_prefix(st, "package")
-        state_set_annotation_name_pass(st, 0)
+    if peek_kind(input_scope, frame_scope) == TOK_AT && package_prefix(input_scope, frame_scope, report_scope, request_scope) {
+        state_set_annotation_name_pass(decl_scope, 1)
+        let flags = parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, "package")
+        state_set_annotation_name_pass(decl_scope, 0)
         if flags < 0 { return false }
         if cfg_inactive(flags) {
             ivec_set(loaded, id, 1)
             return true
         }
-        attributes = cur_pos(st)
+        attributes = cur_pos(frame_scope)
     }
-    if consume_kw(st, "package") {
-        package_name = peek_text(st)
-        if !expect_kind(st, TOK_IDENT, "a package name") {
+    if consume_kw(input_scope, frame_scope, "package") {
+        package_name = peek_text(input_scope, frame_scope)
+        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "a package name") {
             return false
         }
-        while consume_kind(st, TOK_DOT) {
-            package_name = package_name + "." + peek_text(st)
-            if !expect_kind(st, TOK_IDENT, "an identifier in the package path") {
+        while consume_kind(input_scope, frame_scope, TOK_DOT) {
+            package_name = package_name + "." + peek_text(input_scope, frame_scope)
+            if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "an identifier in the package path") {
                 return false
             }
         }
-        skip_semis(st)
+        skip_semis(input_scope, frame_scope)
     }
-    let module = ivec_push(source_snapshot_of(st).module_starts, start)
-    let _package = svec_push(source_snapshot_of(st).module_packages, package_name)
-    let _attributes = ivec_push(source_snapshot_of(st).module_package_attributes, attributes)
+    let module = ivec_push(source_snapshot_of(input_scope).module_starts, start)
+    let _package = svec_push(source_snapshot_of(input_scope).module_packages, package_name)
+    let _attributes = ivec_push(source_snapshot_of(input_scope).module_package_attributes, attributes)
     if distribution_source {
-        let _source = ivec_push(source_snapshot_of(st).distribution_source_modules, module)
-        inherit_package_stability(st, project, file, package_name)
+        let _source = ivec_push(source_snapshot_of(input_scope).distribution_source_modules, module)
+        inherit_package_stability(input_scope, request_scope, project, file, package_name)
     }
     // A clean document keeps the same canonical provenance as a disk read.
     let trusted = !overlay && origin != 1 && internal_source_file(file)
-    let _trusted = ivec_push(source_snapshot_of(st).internal_source_modules, if trusted { 1 } else { 0 })
-    if attributes >= 0 && annotation_named(st, attributes, "qualified_imports") != 0 {
-        sym_index_insert(import_table_of(st).qualified_packages, package_name, module)
+    let _trusted = ivec_push(source_snapshot_of(input_scope).internal_source_modules, if trusted { 1 } else { 0 })
+    if attributes >= 0 && annotation_named(decl_scope, attributes, "qualified_imports") != 0 {
+        sym_index_insert(import_table_of(input_scope).qualified_packages, package_name, module)
     }
     if !overlay && origin != 1 && distribution_effect_module(file, package_name, id == 0) {
-        let _effects = ivec_push(source_snapshot_of(st).bundled_effect_modules, module)
+        let _effects = ivec_push(source_snapshot_of(input_scope).bundled_effect_modules, module)
     }
     if origin == 2 && (str_starts_with(package_name, "std.") || str_starts_with(package_name, "x.")) {
-        let _bundled = ivec_push(source_snapshot_of(st).bundled_layout_modules, module)
+        let _bundled = ivec_push(source_snapshot_of(input_scope).bundled_layout_modules, module)
     }
     if snapshot != 0 { svec_set(ivec_get(snapshot, 0), 1, package_name) }
 
     let dir = host_path_dirname(file)
-    while at_kw(st, "import") {
-        let Some(spec) = read_source_import(st, snapshot) else { return false }
+    while at_kw(input_scope, frame_scope, "import") {
+        let Some(spec) = read_source_import(input_scope, frame_scope, report_scope, request_scope, snapshot) else { return false }
         let import_pos = spec.position
         let name = spec.name
-        let next = cur_pos(st)
+        let next = cur_pos(frame_scope)
 
-        if !check_internal_module_import(st, import_pos, name) { return false }
-        let resolved = lsp_semantic_resolve(st, project, root, dir, spec.first, name, spec.relative, spec.leaf, documents)
+        if !check_internal_module_import(input_scope, frame_scope, report_scope, request_scope, import_pos, name) { return false }
+        let resolved = lsp_semantic_resolve(input_scope, project, root, dir, spec.first, name, spec.relative, spec.leaf, documents)
         let mut imported: i64 = -1
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
-                report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
                 return false
             }
         } else {
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
-                if !lsp_semantic_load(st, loader, root, resolved, name, documents, false) {
+                if !lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, resolved, name, documents, false) {
                     return false
                 }
-                set_pos(st, next)
+                set_pos(frame_scope, next)
             } else if ivec_get(loaded, previous) == 0 {
-                report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
                 return false
             }
             imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
         }
-        if !bind_source_import(st, spec, resolved, imported) { return false }
+        if !bind_source_import(input_scope, frame_scope, report_scope, request_scope, spec, resolved, imported) { return false }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
         }
     }
 
-    let _start = ivec_push(starts, cur_pos(st))
+    let _start = ivec_push(starts, cur_pos(frame_scope))
     ivec_set(loaded, id, module + 2)
     return true
 }
@@ -336,18 +336,19 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
 }
 
 fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], perf_hints: bool) -> LspSemantic {
-    let st = hir_lint_enable(st_new(false))
-    let semantic = lsp_semantic_build(path, documents, perf_hints, st)
+    let st = st_new(false)
+    hir_lint_enable(st.report_scope, st.request_scope)
+    let semantic = lsp_semantic_build(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, path, documents, perf_hints)
     lsp_semantic_free_state(st)
     return semantic
 }
 
-fn lsp_semantic_build(path: String, documents: Vec[LspDocument], perf_hints: bool, st: CompilerState) -> LspSemantic {
-    state_set_structured_output(st, 1)
-    state_set_json_diagnostics(st, 1)
-    state_set_snapshot_schema(st, 2)
-    if perf_hints { state_set_perf_lint_sites(st, ivec_new()) }
-    configure_annotation_target(st)
+fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, documents: Vec[LspDocument], perf_hints: bool) -> LspSemantic {
+    state_set_structured_output(request_scope, 1)
+    state_set_json_diagnostics(request_scope, 1)
+    state_set_snapshot_schema(request_scope, 2)
+    if perf_hints { state_set_perf_lint_sites(report_scope, ivec_new()) }
+    configure_annotation_target(decl_scope, frame_scope)
     let starts = ivec_new()
     let loader = ivec_new()
     let _paths = ivec_push(loader, svec_new())
@@ -355,21 +356,21 @@ fn lsp_semantic_build(path: String, documents: Vec[LspDocument], perf_hints: boo
     let _starts = ivec_push(loader, starts)
     let _index = ivec_push(loader, sym_index_new())
     let project_root = driver_find_project_root(path)
-    initialize_experimental_policy(package_policy_of(st), project_root)
+    initialize_experimental_policy(package_policy_of(input_scope), project_root)
     let project = host_open_analysis_project(path, project_root, "") catch { 0 }
     let _project = ivec_push(loader, project)
     let root = host_path_dirname(path)
     let leaf = host_path_basename(path)
     let name = source_module_name(leaf)
-    if lsp_semantic_load(st, loader, root, path, name, documents, false) {
-        if lsp_semantic_implicit_modules(st, loader, root, documents) && error_count(st) == 0 {
-            let _kir = compile_program_to_kir(st, starts, 0, true, None)
+    if lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, path, name, documents, false) {
+        if lsp_semantic_implicit_modules(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, documents) && error_count(report_scope) == 0 {
+            let _kir = compile_program_to_kir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, 0, true, None)
         }
     }
 
     let symbols = Vec[LspSymbol].new()
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: sym_index_new() }
-    let items = JsonCursor.create(snapshot_symbols(st, anchors, svec_new(), false))
+    let items = JsonCursor.create(snapshot_symbols(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, anchors, svec_new(), false))
     if items.expect_array_start().is_ok() {
         while items.next_array_elem() catch { false } {
             let symbol = lsp_read_symbol(items) catch { break }
@@ -379,24 +380,24 @@ fn lsp_semantic_build(path: String, documents: Vec[LspDocument], perf_hints: boo
 
     let references = Vec[LspReference].new()
     let mut i = 0
-    while i < ivec_len(analysis_index_of(st).snapshot_references) {
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
         let strings = i / 8 * 5
-        let ty = ivec_get(analysis_index_of(st).snapshot_references, i + 7)
+        let ty = ivec_get(analysis_index_of(report_scope).snapshot_references, i + 7)
         references.push(LspReference {
-            file: svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 1),
-            offset: ivec_get(analysis_index_of(st).snapshot_references, i), length: ivec_get(analysis_index_of(st).snapshot_references, i + 1),
-            name: svec_get(analysis_index_of(st).snapshot_reference_strings, strings),
-            target_file: svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 2),
-            target_offset: ivec_get(analysis_index_of(st).snapshot_references, i + 4),
-            target_name: svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 3),
-            target_kind: svec_get(analysis_index_of(st).snapshot_reference_strings, strings + 4),
-            ty: if ty >= 0 { bmeta_type(st, ty) } else { "" },
+            file: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 1),
+            offset: ivec_get(analysis_index_of(report_scope).snapshot_references, i), length: ivec_get(analysis_index_of(report_scope).snapshot_references, i + 1),
+            name: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings),
+            target_file: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 2),
+            target_offset: ivec_get(analysis_index_of(report_scope).snapshot_references, i + 4),
+            target_name: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 3),
+            target_kind: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 4),
+            ty: if ty >= 0 { bmeta_type(input_scope, decl_scope, emit_scope, ty) } else { "" },
         })
         i += 8
     }
     let imports = Vec[LspImport].new()
-    let files = analysis_index_of(st).snapshot_files
-    let records = analysis_index_of(st).snapshot_file_records
+    let files = analysis_index_of(report_scope).snapshot_files
+    let records = analysis_index_of(report_scope).snapshot_file_records
     for file_index in 0..svec_len(files) {
         let resolved = ivec_get(ivec_get(records, file_index), 4)
         for import_index in 0..svec_len(resolved) {
@@ -404,13 +405,13 @@ fn lsp_semantic_build(path: String, documents: Vec[LspDocument], perf_hints: boo
         }
     }
     let tokens = Vec[LspToken].new()
-    for token in 0..ivec_len(token_buffer_of(st).tok_kinds) {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, token)
-        tokens.push(LspToken { file: svec_get(token_buffer_of(st).tok_files, token), offset: token_offset(st, token),
-            kind: kind, text: token_text(token_buffer_of(st), token) })
+    for token in 0..ivec_len(token_buffer_of(input_scope).tok_kinds) {
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, token)
+        tokens.push(LspToken { file: svec_get(token_buffer_of(input_scope).tok_files, token), offset: token_offset(input_scope, report_scope, token),
+            kind: kind, text: token_text(token_buffer_of(input_scope), token) })
     }
-    let lint_facts = snapshot_lints(st)
-    let diagnostics = lsp_semantic_diagnostics(st, path, lsp_semantic_source(path, documents))
+    let lint_facts = snapshot_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    let diagnostics = lsp_semantic_diagnostics(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path, lsp_semantic_source(path, documents))
     let mounts = Vec[LspMount].new()
     let mounted_files = HashMap[String, bool].create(); defer mounted_files.drop()
     for reference in references {
@@ -431,30 +432,30 @@ fn lsp_snapshot_mount(mounts: Vec[LspMount], seen: HashMap[String, bool], projec
     if path != "" { mounts.push(LspMount { file: file, path: path + "" }) }
 }
 
-fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
+fn lsp_semantic_implicit_modules(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
     let paths = ivec_get(loader, 0)
     let index = ivec_get(loader, 3)
-    let call = unqualified_call_token(st, "eprintln")
+    let call = unqualified_call_token(input_scope, "eprintln")
     if call >= 0 {
-        let path = resolve_bundled_source(st, root, "std/io", "io")
+        let path = resolve_bundled_source(input_scope, root, "std/io", "io")
         if path == "" {
-            report_error_at(st, call, "E0151", "`eprintln` requires the bundled std.io module")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, call, "E0151", "`eprintln` requires the bundled std.io module")
             return false
         }
         if find_indexed_loaded_path(index, paths, path) < 0 &&
-            !lsp_semantic_load(st, loader, root, path, "std.io", documents, true) { return false }
+            !lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, path, "std.io", documents, true) { return false }
     }
     for recipe in ["Json", "Debug", "Display"] {
-        let token = derive_recipe_token(st, recipe)
+        let token = derive_recipe_token(input_scope, recipe)
         if token < 0 { continue }
         let leaf = if recipe == "Json" { "json" } else { "fmt" }
-        let path = resolve_bundled_source(st, root, "std/" + leaf, leaf)
+        let path = resolve_bundled_source(input_scope, root, "std/" + leaf, leaf)
         if path == "" {
-            report_error_at(st, token, "E0151", recipe + " derive requires the bundled std." + leaf + " module")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, token, "E0151", recipe + " derive requires the bundled std." + leaf + " module")
             return false
         }
         if find_indexed_loaded_path(index, paths, path) < 0 &&
-            !lsp_semantic_load(st, loader, root, path, "std." + leaf, documents, false) { return false }
+            !lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, path, "std." + leaf, documents, false) { return false }
     }
     return true
 }
@@ -467,28 +468,28 @@ fn lsp_semantic_destroy(semantic: LspSemantic) {
     let mounts = semantic.mounts; mounts.drop()
 }
 
-fn lsp_semantic_free_state(st: CompilerState) {
-    drop_lazy_imports(st)
-    let sites = st_analysis_sites(st); sites.drop()
-    let forms = st_snapshot_body_forms(st); forms.drop()
-    let disarmed = st_disarmed_drop_flags(st); disarmed.drop()
-    let edges = st_suspend_edges(st); edges.drop()
-    let suspend = st_suspend_sites(st); suspend.drop()
+fn lsp_semantic_free_state(st: FrontendOwners) {
+    drop_lazy_imports(st.input_scope)
+    let sites = st_analysis_sites(st.emit_scope); sites.drop()
+    let forms = st_snapshot_body_forms(st.emit_scope); forms.drop()
+    let disarmed = st_disarmed_drop_flags(st.emit_scope); disarmed.drop()
+    let edges = st_suspend_edges(st.frame_scope); edges.drop()
+    let suspend = st_suspend_sites(st.frame_scope); suspend.drop()
     st_free(st)
 }
 
 fn lsp_item_text(item: String, key: String) -> String { return lsp_string(item, key) ?? { "" } }
 fn lsp_item_int(item: String, key: String) -> i64 { return lsp_integer(item, key) ?? { 0 } }
 
-fn lsp_semantic_diagnostics(st: CompilerState, path: String, source: String) -> String {
+fn lsp_semantic_diagnostics(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, source: String) -> String {
     let output = svec_new()
     // Denied lints append errors to diagnostic_spans during collection.
     let lints = Vec[DriverToolDiagnostic].new()
     defer lints.drop()
-    hir_lint_collect(st, lints)
-    lint_unfulfilled_expects(st)
-    for i in 0..(ivec_len(diagnostic_bag_of(st).diagnostic_spans) / 3) {
-        let diag = snapshot_diagnostic(st, i, true)
+    hir_lint_collect(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, lints)
+    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    for i in 0..(ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) / 3) {
+        let diag = snapshot_diagnostic(report_scope, i, true)
         if diag.file != path { continue }
         let message = lsp_diagnostic_message(diag.message, diag.trace ?? "", d3_repair_hint(diag.code, diag.reason))
         let _item = svec_push(output, lsp_diagnostic_json(source, diag.code,

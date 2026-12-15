@@ -11,22 +11,22 @@ import std.mem.{ByteSize, ArenaMgr, __current_arena}
 
 // The verifier's existing labeled string clauses have their own expression
 // language. Unlabeled clauses use the source frontend and its type system.
-fn hir_contract_legacy(st: CompilerState, entry: i64) -> bool {
+fn hir_contract_legacy(input_scope: InputScope, entry: i64) -> bool {
     let first = ivec_get(entry, 1)
-    return ivec_get(entry, 2) == first + 3 && token_text(token_buffer_of(st), first) == "expr" &&
-        ivec_get(token_buffer_of(st).tok_kinds, first + 1) == TOK_COLON && ivec_get(token_buffer_of(st).tok_kinds, first + 2) == TOK_STR
+    return ivec_get(entry, 2) == first + 3 && token_text(token_buffer_of(input_scope), first) == "expr" &&
+        ivec_get(token_buffer_of(input_scope).tok_kinds, first + 1) == TOK_COLON && ivec_get(token_buffer_of(input_scope).tok_kinds, first + 2) == TOK_STR
 }
 
-fn hir_contract_syntax(st: CompilerState, entry: i64) -> bool {
+fn hir_contract_syntax(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) -> bool {
     let first = ivec_get(entry, 1)
     let end = ivec_get(entry, 2)
     if first >= end {
-        report_error_at(st, ivec_get(entry, 0), "E0891", "contract requires a boolean expression")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0891", "contract requires a boolean expression")
         return false
     }
     for pos in first..end {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
-        let word = if kind == TOK_IDENT { token_text(token_buffer_of(st), pos) } else { "" }
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
+        let word = if kind == TOK_IDENT { token_text(token_buffer_of(input_scope), pos) } else { "" }
         if kind == TOK_LBRACE || kind == TOK_RBRACE || kind == TOK_SEMI || kind == TOK_AT ||
             kind == TOK_EQ || kind == TOK_PLUS_EQ || kind == TOK_MINUS_EQ ||
             (kind >= TOK_MUL_EQ && kind <= TOK_SHR_EQ) ||
@@ -35,28 +35,28 @@ fn hir_contract_syntax(st: CompilerState, entry: i64) -> bool {
             word == "new" || word == "try" || word == "return" || word == "break" || word == "continue" || word == "defer" ||
             word == "errdefer" || word == "move" || word == "mut" || word == "comptime" ||
             word == "with" || word == "__keel_invariant_check" || word == "context" || word == "unsafe" || kind == TOK_TEMPLATE_START {
-            report_error_at(st, pos, "E0891", "contract requires a pure expression")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0891", "contract requires a pure expression")
             return false
         }
     }
     return true
 }
 
-fn hir_contract_check_call(st: CompilerState, pos: i64, id: i64) {
+fn hir_contract_check_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64) {
     if id < 0 {
-        report_error_at(st, pos, "E0988", "contract requires a resolved function")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0988", "contract requires a resolved function")
         return
     }
-    let flags = ivec_get(decl_table_of(st).fn_flags, id)
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
     if is_extern_c(flags) || !has_decl_flag(flags, 32) || !has_decl_flag(flags, 128) ||
         has_decl_flag(flags, DECL_IO) || has_decl_flag(flags, DECL_EFFECTS_OF) {
-        report_error_at(st, pos, "E0988", "contract can only call stateless @pure @no_suspend functions")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0988", "contract can only call stateless @pure @no_suspend functions")
         return
     }
-    let params = fn_param_types(st, id)
+    let params = fn_param_types(decl_scope, id)
     for i in 0..ivec_len(params) {
-        if ivec_get(ivec_get(decl_table_of(st).fn_param_mut, id), i) != 0 || ivec_get(ivec_get(decl_table_of(st).fn_moves, id), i) != 0 {
-            report_error_at(st, pos, "E0988", "contract calls cannot mutate or consume arguments")
+        if ivec_get(ivec_get(decl_table_of(decl_scope).fn_param_mut, id), i) != 0 || ivec_get(ivec_get(decl_table_of(decl_scope).fn_moves, id), i) != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0988", "contract calls cannot mutate or consume arguments")
             return
         }
     }
@@ -76,126 +76,125 @@ fn hir_contract_capture() -> HirFrontendCapture {
 }
 
 @allow(W1210, reason: "Temporary HIR is released after checking one contract expression")
-fn hir_contract_expression(st: CompilerState, entry: i64, return_type: i64) -> String {
-    if !hir_contract_syntax(st, entry) { return "" }
+fn hir_contract_expression(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, return_type: i64) -> String {
+    if !hir_contract_syntax(input_scope, frame_scope, report_scope, request_scope, entry) { return "" }
     let first = ivec_get(entry, 1)
     let end = ivec_get(entry, 2)
     let name = annotation_name(entry)
     let pos = ivec_get(entry, 0)
-    let saved = cur_pos(st)
-    let vars = var_count(st)
+    let saved = cur_pos(frame_scope)
+    let vars = var_count(frame_scope)
     let result = name == "ensures" && return_type != TY_VOID
-    if result && lookup_var(st, "result") >= 0 {
-        report_error_at(st, pos, "E0891", "parameter shadows the postcondition binding `result`")
+    if result && lookup_var(decl_scope, frame_scope, "result") >= 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0891", "parameter shadows the postcondition binding `result`")
         return ""
     }
     let Some(fn_hir_arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) else {
-        report_error_at(st, pos, "E0891", "cannot allocate typed contract expression")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0891", "cannot allocate typed contract expression")
         return ""
     }
     defer fn_hir_arena.destroy()
     let declaration_arena = __current_arena()
-    let previous_decl_arena = st_contract_declaration_arena(st)
-    let parsing = st
-    st_set_contract_declaration_arena(parsing, Some(declaration_arena))
-    defer st_set_contract_declaration_arena(st, previous_decl_arena)
-    let previous = contract_table_of(st).contract_context
-    let previous_result = contract_table_of(st).contract_result_binding
-    let flow = move_graph_of(st).move_flow
-    let effects = body_frame_of(st).effect_scope
-    let old_exit = block_exits(st)
-    let previous_ty = get_last_ty(body_frame_of(st))
-    state_set_move_flow(st, 0)
-    state_set_effect_scope(st, 0)
-    state_set_contract_context(st, if name == "ensures" { 2 } else { 1 })
-    state_set_contract_result_binding(st, if result { vars } else { -1 })
+    let previous_decl_arena = st_contract_declaration_arena(eval_scope)
+    st_set_contract_declaration_arena(eval_scope, Some(declaration_arena))
+    defer st_set_contract_declaration_arena(eval_scope, previous_decl_arena)
+    let previous = contract_table_of(decl_scope).contract_context
+    let previous_result = contract_table_of(decl_scope).contract_result_binding
+    let flow = move_graph_of(frame_scope).move_flow
+    let effects = body_frame_of(frame_scope).effect_scope
+    let old_exit = block_exits(frame_scope)
+    let previous_ty = get_last_ty(body_frame_of(frame_scope))
+    state_set_move_flow(frame_scope, 0)
+    state_set_effect_scope(frame_scope, 0)
+    state_set_contract_context(decl_scope, if name == "ensures" { 2 } else { 1 })
+    state_set_contract_result_binding(decl_scope, if result { vars } else { -1 })
     defer {
-        state_set_contract_context(st, previous)
-        state_set_contract_result_binding(st, previous_result)
-        state_set_move_flow(st, flow)
-        state_set_effect_scope(st, effects)
-        set_block_exit(st, old_exit)
-        set_last_ty(st, previous_ty)
-        restore_vars(st, vars)
-        set_pos(st, saved)
+        state_set_contract_context(decl_scope, previous)
+        state_set_contract_result_binding(decl_scope, previous_result)
+        state_set_move_flow(frame_scope, flow)
+        state_set_effect_scope(frame_scope, effects)
+        set_block_exit(frame_scope, old_exit)
+        set_last_ty(frame_scope, previous_ty)
+        restore_vars(frame_scope, vars)
+        set_pos(frame_scope, saved)
     }
     if result {
-        let _binding = reg_named_var(st, pos, "result", return_type, 0)
+        let _binding = reg_named_var(decl_scope, frame_scope, pos, "result", return_type, 0)
     }
     let checked = with (mem: fn_hir_arena) {
-        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)
+        let value = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)
         fn_hir_arena.evacuate(value)
     }
-    if checked != "" && analysis_index_of(st).analysis_site_index != 0 {
-        let _saved = st_checked_contracts(st).insert(pos, checked)
+    if checked != "" && analysis_index_of(report_scope).analysis_site_index != 0 {
+        let _saved = st_checked_contracts(eval_scope).insert(pos, checked)
     }
     return checked
 }
 
-fn hir_contract_parse(mut st: CompilerState, capture: HirFrontendCapture, first: i64,
+fn hir_contract_parse(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, capture: HirFrontendCapture, first: i64,
                       end: i64, name: String) -> String {
-    let previous_capture = st_hir_frontend_capture(st)
-    let previous_numeric_nodes = type_store_of(st).numeric_nodes
-    let previous_inline_loc_files = form_builder_of(st).kir_inline_location_files
-    st_set_hir_frontend_capture(st, Some(capture))
-    state_set_numeric_nodes(st, ivec_new())
-    state_set_kir_inline_location_files(st, 0)
+    let previous_capture = st_hir_frontend_capture(request_scope)
+    let previous_numeric_nodes = type_store_of(decl_scope).numeric_nodes
+    let previous_inline_loc_files = form_builder_of(emit_scope).kir_inline_location_files
+    st_set_hir_frontend_capture(request_scope, Some(capture))
+    state_set_numeric_nodes(decl_scope, ivec_new())
+    state_set_kir_inline_location_files(emit_scope, 0)
     defer {
-        st_set_hir_frontend_capture(st, previous_capture)
-        state_set_numeric_nodes(st, previous_numeric_nodes)
-        state_set_kir_inline_location_files(st, previous_inline_loc_files)
+        st_set_hir_frontend_capture(request_scope, previous_capture)
+        state_set_numeric_nodes(decl_scope, previous_numeric_nodes)
+        state_set_kir_inline_location_files(emit_scope, previous_inline_loc_files)
     }
-    let previous_inline = body_frame_of(st).inline_mode
-    let previous_buffer = begin_capture(st)
-    state_set_inline_mode(st, 1)
-    defer state_set_inline_mode(st, previous_inline)
-    defer state_set_kir_buf(st, previous_buffer)
-    set_pos(st, first)
-    let before = error_count(st)
-    let value = parse_expected(st, TY_BOOL)
-    if error_count(st) != before { return "" }
-    if cur_pos(st) != end || get_last_ty(body_frame_of(st)) != TY_BOOL {
-        report_error_at(st, first, "E0891", "@" + name + " requires one boolean expression")
+    let previous_inline = body_frame_of(frame_scope).inline_mode
+    let previous_buffer = begin_capture(emit_scope)
+    state_set_inline_mode(frame_scope, 1)
+    defer state_set_inline_mode(frame_scope, previous_inline)
+    defer state_set_kir_buf(emit_scope, previous_buffer)
+    set_pos(frame_scope, first)
+    let before = error_count(report_scope)
+    let value = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, TY_BOOL)
+    if error_count(report_scope) != before { return "" }
+    if cur_pos(frame_scope) != end || get_last_ty(body_frame_of(frame_scope)) != TY_BOOL {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, first, "E0891", "@" + name + " requires one boolean expression")
         return ""
     }
     let root = hir_frontend_find(capture, value) ?? -1
     if root < 0 || capture.expressions.index_get(root).1.type_name != "bool" {
-        report_error_at(st, first, "E0891", "unsupported expression in @" + name + " contract")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, first, "E0891", "unsupported expression in @" + name + " contract")
         return ""
     }
-    let prelude = buf_as_str(form_builder_of(st).kir_buf)
+    let prelude = buf_as_str(form_builder_of(emit_scope).kir_buf)
     return if prelude == "" { value } else { kir_block(prelude, value) }
 }
 
-fn hir_contracts_check(st: CompilerState, subject: i64, return_type: i64, statement: bool) {
-    let records = annotations_at(annotation_table_of(st), subject)
+fn hir_contracts_check(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, subject: i64, return_type: i64, statement: bool) {
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     for i in 0..ivec_len(records) {
         let entry = ivec_get(records, i)
         let name = annotation_name(entry)
         if !hir_contract_annotation(name) { continue }
-        if hir_contract_legacy(st, entry) {
+        if hir_contract_legacy(input_scope, entry) {
             let ci = unsafe { keel_env_get("CI") }
             if ci != "" && ci != "false" && ci != "0" {
-                report_error_at(st, ivec_get(entry, 0), "E0891", "legacy expr: string contract requires a typed expression in CI")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0891", "legacy expr: string contract requires a typed expression in CI")
             }
             continue
         }
-        if statement && token_text(token_buffer_of(st), subject) != "while" && token_text(token_buffer_of(st), subject) != "for" {
-            report_error_at(st, ivec_get(entry, 0), "E0891", "a statement invariant must annotate a loop")
+        if statement && token_text(token_buffer_of(input_scope), subject) != "while" && token_text(token_buffer_of(input_scope), subject) != "for" {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0891", "a statement invariant must annotate a loop")
             continue
         }
-        let _value = hir_contract_expression(st, entry, return_type)
+        let _value = hir_contract_expression(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, return_type)
     }
 }
 
-fn parse_contract_old(st: CompilerState, pos: i64) -> String {
-    if contract_table_of(st).contract_context != 2 {
-        report_error_at(st, pos, "E0891", "`old(...)` requires an ensures clause and cannot be nested")
+fn parse_contract_old(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) -> String {
+    if contract_table_of(decl_scope).contract_context != 2 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0891", "`old(...)` requires an ensures clause and cannot be nested")
     }
-    let saved = contract_table_of(st).contract_context
-    state_set_contract_context(st, 1)
-    let value = parse_expected(st, -1)
-    state_set_contract_context(st, saved)
-    let _close = expect_kind(st, TOK_RPAREN, "`)` after old expression")
-    return hir_frontend_unary(st, "(old " + value + ")", get_last_ty(body_frame_of(st)), "old", value)
+    let saved = contract_table_of(decl_scope).contract_context
+    state_set_contract_context(decl_scope, 1)
+    let value = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, -1)
+    state_set_contract_context(decl_scope, saved)
+    let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after old expression")
+    return hir_frontend_unary(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(old " + value + ")", get_last_ty(body_frame_of(frame_scope)), "old", value)
 }

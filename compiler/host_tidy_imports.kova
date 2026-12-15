@@ -29,11 +29,11 @@ fn tidy_import_leaf(path: String) -> String {
     return str_slice(path, i, str_len(path))
 }
 
-fn tidy_import_binding(st: CompilerState, owner: String, raw: String, name: String) -> i64 {
+fn tidy_import_binding(input_scope: InputScope, owner: String, raw: String, name: String) -> i64 {
     let mut plain = -1
     let mut i = 0
-    while i < package_import_count(st) {
-        let binding = package_import_at(st, i)
+    while i < package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, i)
         if binding.module == 0 && binding.owner == owner {
             if binding.item == name && binding.binding == raw { return i }
             if binding.item == "" && raw == name { plain = i }
@@ -43,13 +43,13 @@ fn tidy_import_binding(st: CompilerState, owner: String, raw: String, name: Stri
     return plain
 }
 
-fn tidy_import_namespace(st: CompilerState, binding: PackageImport, used: i64, reserved: i64,
+fn tidy_import_namespace(input_scope: InputScope, binding: PackageImport, used: i64, reserved: i64,
                          selected: i64, new_imports: i64) -> String {
     let named = sym_index_find(selected, binding.owner)
     if named >= 0 { return svec_get(new_imports, named) }
     let mut i = 0
-    while i < package_import_count(st) {
-        let candidate = package_import_at(st, i)
+    while i < package_import_count(input_scope) {
+        let candidate = package_import_at(input_scope, i)
         if candidate.module == 0 && candidate.owner == binding.owner && candidate.item == "" &&
             sym_index_find(used, candidate.binding) < 0 &&
             sym_index_find(reserved, candidate.binding) == i &&
@@ -74,23 +74,23 @@ fn tidy_import_namespace(st: CompilerState, binding: PackageImport, used: i64, r
     return name
 }
 
-fn tidy_import_body_names(st: CompilerState, start: i64) -> i64 {
+fn tidy_import_body_names(input_scope: InputScope, start: i64) -> i64 {
     let used = sym_index_new()
     let mut pos = start
-    while ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_EOF {
-        if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-            sym_index_insert(used, token_text(token_buffer_of(st), pos), 0)
+    while ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_EOF {
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_IDENT {
+            sym_index_insert(used, token_text(token_buffer_of(input_scope), pos), 0)
         }
         pos += 1
     }
     return used
 }
 
-fn tidy_import_reserved_names(st: CompilerState) -> i64 {
+fn tidy_import_reserved_names(input_scope: InputScope) -> i64 {
     let reserved = sym_index_new()
     let mut i = 0
-    while i < package_import_count(st) {
-        let binding = package_import_at(st, i)
+    while i < package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, i)
         if binding.module == 0 {
             let prior = sym_index_find(reserved, binding.binding)
             if prior < 0 { sym_index_insert(reserved, binding.binding, i) }
@@ -101,12 +101,12 @@ fn tidy_import_reserved_names(st: CompilerState) -> i64 {
     return reserved
 }
 
-fn tidy_import_trivia(st: CompilerState, source: String, first: i64, end: i64) -> String {
+fn tidy_import_trivia(input_scope: InputScope, source: String, first: i64, end: i64) -> String {
     let out = buf_new()
     let mut pos = first
     while pos + 1 < end {
-        let start = ivec_get(token_buffer_of(st).tok_offsets, pos) + str_len(token_text(token_buffer_of(st), pos))
-        let stop = ivec_get(token_buffer_of(st).tok_offsets, pos + 1)
+        let start = ivec_get(token_buffer_of(input_scope).tok_offsets, pos) + str_len(token_text(token_buffer_of(input_scope), pos))
+        let stop = ivec_get(token_buffer_of(input_scope).tok_offsets, pos + 1)
         let mut at = start
         while at < stop && str_at(source, at) <= BYTE_SPACE { at += 1 }
         if at < stop {
@@ -118,25 +118,25 @@ fn tidy_import_trivia(st: CompilerState, source: String, first: i64, end: i64) -
     return buf_as_str(out)
 }
 
-fn tidy_import_is_function(st: CompilerState, binding: PackageImport) -> bool {
+fn tidy_import_is_function(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: PackageImport) -> bool {
     if binding.item == "" || import_variant_dot(binding.item) >= 0 { return false }
-    let target = package_member_name(st, binding.owner, binding.item, false)
-    return package_type_position(st, target) < 0 && package_function_position(st, target) >= 0
+    let target = package_member_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding.owner, binding.item, false)
+    return package_type_position(input_scope, decl_scope, frame_scope, emit_scope, target) < 0 && package_function_position(decl_scope, target) >= 0
 }
 
 fn tidy_import_is_lazy(domain: FrontendTokenBuffer, position: i64) -> bool {
     return contains_number(domain.lazy_import_positions, position)
 }
 
-fn tidy_import_header(st: CompilerState, source: String, first: i64, last: i64,
+fn tidy_import_header(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, source: String, first: i64, last: i64,
                       qualifier: String, add_plain: bool, edits: Vec[TidyImportEdit]) {
-    let binding = package_import_at(st, first)
+    let binding = package_import_at(input_scope, first)
     let mut remaining = ""
     let mut removed = false
     let mut i = first
     while i < last {
-        let item = package_import_at(st, i)
-        if tidy_import_is_function(st, item) {
+        let item = package_import_at(input_scope, i)
+        if tidy_import_is_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, item) {
             removed = true
         } else if item.item != "" {
             if remaining != "" { remaining = remaining + ", " }
@@ -145,10 +145,10 @@ fn tidy_import_header(st: CompilerState, source: String, first: i64, last: i64,
         }
         i += 1
     }
-    let prefix = if tidy_import_is_lazy(token_buffer_of(st), binding.position) { "lazy import " } else { "import " }
+    let prefix = if tidy_import_is_lazy(token_buffer_of(input_scope), binding.position) { "lazy import " } else { "import " }
     let plain = prefix + binding.path +
         (if qualifier == tidy_import_leaf(binding.path) { "" } else { " as " + qualifier })
-    let start = ivec_get(token_buffer_of(st).tok_offsets, binding.position)
+    let start = ivec_get(token_buffer_of(input_scope).tok_offsets, binding.position)
     // A lazy token is lexically folded into the import token.
     let first_byte = if prefix == "lazy import " && str_slice(source, start, start + 4) != "lazy" {
         let mut at = start
@@ -159,8 +159,8 @@ fn tidy_import_header(st: CompilerState, source: String, first: i64, last: i64,
         if add_plain { edits.push(TidyImportEdit { start: first_byte, end: first_byte, text: plain + "\n" }) }
         return
     }
-    let end = ivec_get(token_buffer_of(st).tok_offsets, binding.end - 1) + str_len(token_text(token_buffer_of(st), binding.end - 1))
-    let comments = tidy_import_trivia(st, source, binding.position, binding.end)
+    let end = ivec_get(token_buffer_of(input_scope).tok_offsets, binding.end - 1) + str_len(token_text(token_buffer_of(input_scope), binding.end - 1))
+    let comments = tidy_import_trivia(input_scope, source, binding.position, binding.end)
     let mut replacement = comments
     if add_plain { replacement = replacement + plain }
     if remaining != "" {
@@ -170,11 +170,11 @@ fn tidy_import_header(st: CompilerState, source: String, first: i64, last: i64,
     edits.push(TidyImportEdit { start: first_byte, end: end, text: replacement })
 }
 
-fn tidy_import_headers(st: CompilerState, source: String, selected: i64, names: i64,
+fn tidy_import_headers(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, source: String, selected: i64, names: i64,
                        edits: Vec[TidyImportEdit]) {
     let existing = sym_index_new()
-    for binding_row in 0..package_import_count(st) {
-        let binding = package_import_at(st, binding_row)
+    for binding_row in 0..package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, binding_row)
         let index = sym_index_find(selected, binding.owner)
         if binding.module == 0 && binding.item == "" && index >= 0 &&
             binding.binding == svec_get(names, index) {
@@ -182,25 +182,25 @@ fn tidy_import_headers(st: CompilerState, source: String, selected: i64, names: 
         }
     }
     let mut first = 0
-    while first < package_import_count(st) {
-        let binding = package_import_at(st, first)
+    while first < package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, first)
         let mut end = first + 1
-        while end < package_import_count(st) && package_import_at(st, end).position == binding.position {
+        while end < package_import_count(input_scope) && package_import_at(input_scope, end).position == binding.position {
             end += 1
         }
         let index = sym_index_find(selected, binding.owner)
         if binding.module == 0 && index >= 0 {
             let add_plain = sym_index_find(existing, binding.owner) < 0
-            tidy_import_header(st, source, first, end, svec_get(names, index), add_plain, edits)
+            tidy_import_header(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, source, first, end, svec_get(names, index), add_plain, edits)
             if add_plain { sym_index_insert(existing, binding.owner, 0) }
         }
         first = end
     }
 }
 
-fn tidy_import_rewrite(st: CompilerState, source: String, start: i64, calls: i64) -> String {
-    let used = tidy_import_body_names(st, start)
-    let reserved = tidy_import_reserved_names(st)
+fn tidy_import_rewrite(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, source: String, start: i64, calls: i64) -> String {
+    let used = tidy_import_body_names(input_scope, start)
+    let reserved = tidy_import_reserved_names(input_scope)
     let selected = sym_index_new()
     let namespaces = svec_new()
     let sites = sym_index_new()
@@ -211,19 +211,19 @@ fn tidy_import_rewrite(st: CompilerState, source: String, start: i64, calls: i64
         let pos = ivec_get(calls, i)
         let declaration = ivec_get(calls, i + 1)
         i += 2
-        let raw = token_text(token_buffer_of(st), pos)
-        let name = token_text(token_buffer_of(st), declaration)
-        let index = tidy_import_binding(st, package_name(st, declaration), raw, name)
+        let raw = token_text(token_buffer_of(input_scope), pos)
+        let name = token_text(token_buffer_of(input_scope), declaration)
+        let index = tidy_import_binding(input_scope, package_name(input_scope, declaration), raw, name)
         let key = i64_text(pos)
         if index < 0 || sym_index_find(sites, key) >= 0 { continue }
         sym_index_insert(sites, key, 0)
-        let binding = package_import_at(st, index)
-        let qualifier = tidy_import_namespace(st, binding, used, reserved, selected, namespaces)
-        let offset = ivec_get(token_buffer_of(st).tok_offsets, pos)
+        let binding = package_import_at(input_scope, index)
+        let qualifier = tidy_import_namespace(input_scope, binding, used, reserved, selected, namespaces)
+        let offset = ivec_get(token_buffer_of(input_scope).tok_offsets, pos)
         edits.push(TidyImportEdit { start: offset, end: offset + str_len(raw), text: qualifier + "." + name })
     }
     if edits.is_empty() { return source }
-    tidy_import_headers(st, source, selected, namespaces, edits)
+    tidy_import_headers(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, source, selected, namespaces, edits)
     edits.sort_by(|a: TidyImportEdit, b: TidyImportEdit| { return a.start < b.start })
     let out = buf_new()
     let mut cursor = 0
@@ -241,16 +241,16 @@ fn tidy_import_source(path: String, source: String) -> Result[String, String] {
     let st = st_new(false)
     defer st_free(st)
     let calls = ivec_new()
-    state_set_tidy_call_sites(st, calls)
+    state_set_tidy_call_sites(st.report_scope, calls)
     let starts = ivec_new()
-    if !load_program(st, path, starts, project) { return Err("cannot load " + path) }
-    if qualified_package(st, 0) { return Ok(source) }
-    let _kir = compile_program_to_kir(st, starts, 0, true, None)
-    if error_count(st) != 0 { return Err("cannot resolve imports in " + path) }
+    if !load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, path, starts, project) { return Err("cannot load " + path) }
+    if qualified_package(st.input_scope, st.emit_scope, 0) { return Ok(source) }
+    let _kir = compile_program_to_kir(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, 0, true, None)
+    if error_count(st.report_scope) != 0 { return Err("cannot resolve imports in " + path) }
     let mut entry = 0
     while entry < ivec_len(starts) {
         let start = ivec_get(starts, entry)
-        if token_package(source_snapshot_of(st), start) == 0 { return Ok(tidy_import_rewrite(st, source, start, calls)) }
+        if token_package(source_snapshot_of(st.input_scope), start) == 0 { return Ok(tidy_import_rewrite(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, source, start, calls)) }
         entry += 1
     }
     return Ok(source)

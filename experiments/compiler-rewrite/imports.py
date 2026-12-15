@@ -28,8 +28,8 @@ program += block("struct ImportSubState {")
 program += """
 extern "C" fn calloc(count: i64, width: i64) -> i64
 extern "C" fn free(ptr: i64)
-struct CompilerState { imports: *mut ImportSubState, }
-fn st_sub_imports(st: CompilerState) -> *mut ImportSubState { return st.imports }
+struct InputScope { imports: *mut ImportSubState, }
+fn st_sub_imports(st: InputScope) -> *mut ImportSubState { return st.imports }
 """
 for operation in ("package_import_count", "package_import_at", "append_package_import",
                   "lazy_import_count", "lazy_import_at", "append_lazy_import", "drop_lazy_imports",
@@ -44,7 +44,7 @@ fn main() -> i64 {
         package_imports: PackageImportTable { rows: Vec[PackageImport].new() },
         bind_locals: Vec[String].new(), test_todos: Vec[TestTodoCase].new(),
     } }
-    let st = CompilerState { imports: address }
+    let st = InputScope { imports: address }
     let mut i: i64 = 0
     while i < 257 {
         append_lazy_import(st, LazyImport { module: i, path: "p", binding: "q", item: "" })

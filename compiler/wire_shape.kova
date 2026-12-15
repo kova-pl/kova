@@ -31,67 +31,67 @@ fn wire_direction_name(direction: i64) -> String {
     return if direction == WIRE_WRITE { "serialize" } else { "deserialize" }
 }
 
-fn wire_json_string(st: CompilerState, entry: i64, name: String) -> String {
-    let pos = annotation_arg(st, entry, name)
-    if pos < 0 || ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_STR { return "" }
-    return template_text(token_text(token_buffer_of(st), pos))
+fn wire_json_string(input_scope: InputScope, entry: i64, name: String) -> String {
+    let pos = annotation_arg(input_scope, entry, name)
+    if pos < 0 || ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_STR { return "" }
+    return template_text(token_text(token_buffer_of(input_scope), pos))
 }
 
-fn wire_json_flag(st: CompilerState, entry: i64, name: String) -> bool {
-    let pos = annotation_arg(st, entry, name)
-    return pos >= 0 && str_eq(token_text(token_buffer_of(st), pos), "true")
+fn wire_json_flag(input_scope: InputScope, entry: i64, name: String) -> bool {
+    let pos = annotation_arg(input_scope, entry, name)
+    return pos >= 0 && str_eq(token_text(token_buffer_of(input_scope), pos), "true")
 }
 
-fn wire_type_annotation(st: CompilerState, ty: i64) -> i64 {
-    if !wire_is_nominal(st, ty) { return 0 }
-    return annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "json")
+fn wire_type_annotation(decl_scope: DeclScope, ty: i64) -> i64 {
+    if !wire_is_nominal(decl_scope, ty) { return 0 }
+    return annotation_named(decl_scope, ivec_get(aggregate_entry(decl_scope, ty), 0) - 1, "json")
 }
 
-fn wire_is_nominal(st: CompilerState, ty: i64) -> bool {
-    let kind = aggregate_kind(st, ty)
+fn wire_is_nominal(decl_scope: DeclScope, ty: i64) -> bool {
+    let kind = aggregate_kind(decl_scope, ty)
     return kind >= AGG_STRUCT && kind <= AGG_ENUM
 }
 
-fn wire_secret_string(st: CompilerState, ty: i64) -> bool {
-    return is_struct_type(st, ty) && str_eq(qualified_aggregate_name(st, ty), "x.config.SecretString")
+fn wire_secret_string(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    return is_struct_type(decl_scope, ty) && str_eq(qualified_aggregate_name(input_scope, decl_scope, ty), "x.config.SecretString")
 }
 
-fn wire_sensitive_type(st: CompilerState, ty: i64) -> bool {
+fn wire_sensitive_type(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
     let mut item = ty
-    while aggregate_kind(st, item) == AGG_OPTION || json_vec_element(st, item) >= 0 {
-        if aggregate_kind(st, item) == AGG_OPTION { item = type_component(st, item, 0) }
-        else { item = json_vec_element(st, item) }
+    while aggregate_kind(decl_scope, item) == AGG_OPTION || json_vec_element(input_scope, decl_scope, item) >= 0 {
+        if aggregate_kind(decl_scope, item) == AGG_OPTION { item = type_component(decl_scope, item, 0) }
+        else { item = json_vec_element(input_scope, decl_scope, item) }
     }
-    return wire_secret_string(st, item) ||
-        (wire_is_nominal(st, item) && sensitive_annotation(st, ivec_get(aggregate_entry(st, item), 0) - 1))
+    return wire_secret_string(input_scope, decl_scope, item) ||
+        (wire_is_nominal(decl_scope, item) && sensitive_annotation(decl_scope, ivec_get(aggregate_entry(decl_scope, item), 0) - 1))
 }
 
-fn wire_decoder(st: CompilerState, ty: i64) -> String {
-    return wire_json_string(st, wire_type_annotation(st, ty), "decoder")
+fn wire_decoder(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    return wire_json_string(input_scope, wire_type_annotation(decl_scope, ty), "decoder")
 }
 
-fn wire_transparent(st: CompilerState, ty: i64) -> bool {
-    return wire_json_flag(st, wire_type_annotation(st, ty), "transparent")
+fn wire_transparent(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    return wire_json_flag(input_scope, wire_type_annotation(decl_scope, ty), "transparent")
 }
 
-fn wire_member(st: CompilerState, owner: i64, index: i64, direction: i64) -> WireMember {
-    let variant = aggregate_kind(st, owner) == AGG_ENUM
-    let subject = if variant { meta_variant_position(st, owner, index) } else { meta_field_position(st, owner, index) }
-    let ty = if variant { -1 } else { meta_field_type(st, owner, index) }
-    let name = svec_get(member_names(st, owner), index)
-    let annotation = annotation_named(st, subject, "json")
-    let rename = wire_json_string(st, annotation, "rename")
+fn wire_member(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, index: i64, direction: i64) -> WireMember {
+    let variant = aggregate_kind(decl_scope, owner) == AGG_ENUM
+    let subject = if variant { meta_variant_position(decl_scope, owner, index) } else { meta_field_position(decl_scope, owner, index) }
+    let ty = if variant { -1 } else { meta_field_type(decl_scope, owner, index) }
+    let name = svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner), index)
+    let annotation = annotation_named(decl_scope, subject, "json")
+    let rename = wire_json_string(input_scope, annotation, "rename")
     let read = direction == WIRE_READ
     let mut aliases = 0
     if read {
-        let start = annotation_arg(st, annotation, "aliases")
-        if start >= 0 && ivec_get(token_buffer_of(st).tok_kinds, start) == TOK_LBRACKET {
+        let start = annotation_arg(input_scope, annotation, "aliases")
+        if start >= 0 && ivec_get(token_buffer_of(input_scope).tok_kinds, start) == TOK_LBRACKET {
             aliases = svec_new()
             let mut pos = start + 1
-            while ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_STR {
-                let _alias = svec_push(aliases, template_text(token_text(token_buffer_of(st), pos)))
+            while ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_STR {
+                let _alias = svec_push(aliases, template_text(token_text(token_buffer_of(input_scope), pos)))
                 pos += 1
-                if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_COMMA { break }
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_COMMA { break }
                 pos += 1
             }
         }
@@ -99,27 +99,27 @@ fn wire_member(st: CompilerState, owner: i64, index: i64, direction: i64) -> Wir
     return WireMember {
         name: name, ty: ty, subject: subject, wire_name: if str_eq(rename, "") { name } else { rename },
         aliases: aliases,
-        sensitive: wire_sensitive_type(st, owner) || sensitive_annotation(st, subject) || wire_sensitive_type(st, ty),
-        skipped: wire_json_flag(st, annotation, if read { "skip_deserializing" } else { "skip_serializing" }),
-        skip_serializing: wire_json_flag(st, annotation, "skip_serializing"),
-        omit_none: !read && wire_json_flag(st, annotation, "omit_none"),
-        flatten: wire_json_flag(st, annotation, "flatten"),
-        decoder: if read { wire_json_string(st, annotation, "decoder") } else { "" },
-        defaulted: !variant && meta_field_has_default(st, owner, index),
-        optional: aggregate_kind(st, ty) == AGG_OPTION,
+        sensitive: wire_sensitive_type(input_scope, decl_scope, owner) || sensitive_annotation(decl_scope, subject) || wire_sensitive_type(input_scope, decl_scope, ty),
+        skipped: wire_json_flag(input_scope, annotation, if read { "skip_deserializing" } else { "skip_serializing" }),
+        skip_serializing: wire_json_flag(input_scope, annotation, "skip_serializing"),
+        omit_none: !read && wire_json_flag(input_scope, annotation, "omit_none"),
+        flatten: wire_json_flag(input_scope, annotation, "flatten"),
+        decoder: if read { wire_json_string(input_scope, annotation, "decoder") } else { "" },
+        defaulted: !variant && meta_field_has_default(decl_scope, owner, index),
+        optional: aggregate_kind(decl_scope, ty) == AGG_OPTION,
     }
 }
 
-fn wire_member_indices(st: CompilerState, ty: i64, direction: i64) -> i64 {
+fn wire_member_indices(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, direction: i64) -> i64 {
     let indices = ivec_new()
-    if (direction == WIRE_WRITE && wire_sensitive_type(st, ty)) ||
-        (direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "")) { return indices }
-    if !wire_is_nominal(st, ty) || wire_secret_string(st, ty) { return indices }
+    if (direction == WIRE_WRITE && wire_sensitive_type(input_scope, decl_scope, ty)) ||
+        (direction == WIRE_READ && !str_eq(wire_decoder(input_scope, decl_scope, ty), "")) { return indices }
+    if !wire_is_nominal(decl_scope, ty) || wire_secret_string(input_scope, decl_scope, ty) { return indices }
     let mut i = 0
-    while i < svec_len(member_names(st, ty)) {
-        if aggregate_kind(st, ty) == AGG_ENUM || meta_field_is_pub(st, ty, i) ||
-            ((!metadata_declaration(token_buffer_of(st), meta_field_position(st, ty, i)) && wire_transparent(st, ty)) ||
-                annotation_named(st, meta_field_position(st, ty, i), "json") != 0) {
+    while i < svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) {
+        if aggregate_kind(decl_scope, ty) == AGG_ENUM || meta_field_is_pub(decl_scope, ty, i) ||
+            ((!metadata_declaration(token_buffer_of(input_scope), meta_field_position(decl_scope, ty, i)) && wire_transparent(input_scope, decl_scope, ty)) ||
+                annotation_named(decl_scope, meta_field_position(decl_scope, ty, i), "json") != 0) {
             let _entry = ivec_push(indices, i)
         }
         i += 1
@@ -127,49 +127,49 @@ fn wire_member_indices(st: CompilerState, ty: i64, direction: i64) -> i64 {
     return indices
 }
 
-fn wire_kind(st: CompilerState, ty: i64, direction: i64) -> String {
-    if direction == WIRE_WRITE && wire_sensitive_type(st, ty) { return "redacted" }
-    if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return "custom" }
-    if wire_secret_string(st, ty) || ty == TY_STRING { return "string" }
-    if wire_transparent(st, ty) { return "transparent" }
-    if is_struct_type(st, ty) && json_vec_element(st, ty) < 0 { return "object" }
-    if aggregate_kind(st, ty) == AGG_ENUM { return "tagged_array" }
-    if aggregate_kind(st, ty) == AGG_OPTION { return "nullable" }
-    if json_vec_element(st, ty) >= 0 { return "array" }
+fn wire_kind(input_scope: InputScope, decl_scope: DeclScope, ty: i64, direction: i64) -> String {
+    if direction == WIRE_WRITE && wire_sensitive_type(input_scope, decl_scope, ty) { return "redacted" }
+    if direction == WIRE_READ && !str_eq(wire_decoder(input_scope, decl_scope, ty), "") { return "custom" }
+    if wire_secret_string(input_scope, decl_scope, ty) || ty == TY_STRING { return "string" }
+    if wire_transparent(input_scope, decl_scope, ty) { return "transparent" }
+    if is_struct_type(decl_scope, ty) && json_vec_element(input_scope, decl_scope, ty) < 0 { return "object" }
+    if aggregate_kind(decl_scope, ty) == AGG_ENUM { return "tagged_array" }
+    if aggregate_kind(decl_scope, ty) == AGG_OPTION { return "nullable" }
+    if json_vec_element(input_scope, decl_scope, ty) >= 0 { return "array" }
     if ty == TY_BOOL { return "boolean" }
     if is_integer_type(ty) { return "integer" }
     if is_float_type(ty) { return "number" }
     return "opaque"
 }
 
-fn wire_type_name(st: CompilerState, ty: i64) -> String {
-    return if wire_is_nominal(st, ty) { qualified_aggregate_name(st, ty) } else { bmeta_type(st, ty) }
+fn wire_type_name(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64) -> String {
+    return if wire_is_nominal(decl_scope, ty) { qualified_aggregate_name(input_scope, decl_scope, ty) } else { bmeta_type(input_scope, decl_scope, emit_scope, ty) }
 }
 
-fn wire_default_summary(st: CompilerState, owner: i64, index: i64, field: WireMember) -> String {
+fn wire_default_summary(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, index: i64, field: WireMember) -> String {
     if !field.defaulted && !field.optional { return "" }
     if field.sensitive { return "[REDACTED]" }
     if !field.defaulted { return "None" }
     let mut value_type = field.ty
-    while aggregate_kind(st, value_type) == AGG_OPTION {
-        value_type = type_component(st, value_type, 0)
+    while aggregate_kind(decl_scope, value_type) == AGG_OPTION {
+        value_type = type_component(decl_scope, value_type, 0)
     }
     // Composite defaults can contain private fields or nested secrets.
     if !field.optional && value_type != TY_STRING && value_type != TY_BOOL &&
-        !is_numeric_type(value_type) && aggregate_kind(st, value_type) != AGG_ENUM {
+        !is_numeric_type(value_type) && aggregate_kind(decl_scope, value_type) != AGG_ENUM {
         return "<composite>"
     }
-    let vm = comptime_vm(st)
+    let vm = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     let value = comptime_field_default(vm, owner, index, 0)
     if read_state_cell(vm.failed) != 0 { return "<default>" }
     if value.result == 3 { return "None" }
     if value_type == TY_STRING || value_type == TY_BOOL || is_numeric_type(value_type) {
-        return comptime_source_value(st, field.ty, value, 0)
+        return comptime_source_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field.ty, value, 0)
     }
-    if aggregate_kind(st, value_type) == AGG_ENUM && value.node < 0 &&
-        meta_variant_arity(st, value_type, value.bits) == 0 &&
-        !sensitive_annotation(st, meta_variant_position(st, value_type, value.bits)) {
-        return comptime_source_value(st, field.ty, value, 0)
+    if aggregate_kind(decl_scope, value_type) == AGG_ENUM && value.node < 0 &&
+        meta_variant_arity(decl_scope, value_type, value.bits) == 0 &&
+        !sensitive_annotation(decl_scope, meta_variant_position(decl_scope, value_type, value.bits)) {
+        return comptime_source_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field.ty, value, 0)
     }
     return "<composite>"
 }
@@ -184,22 +184,22 @@ fn wire_aliases_json(aliases: i64) -> String {
     return "[" + bmeta_join(out, ",") + "]"
 }
 
-fn wire_required(st: CompilerState, field: WireMember, depth: i64) -> bool {
+fn wire_required(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, field: WireMember, depth: i64) -> bool {
     if field.skipped || field.defaulted || field.optional { return false }
-    if !field.flatten || depth == 64 || !is_struct_type(st, field.ty) { return true }
+    if !field.flatten || depth == 64 || !is_struct_type(decl_scope, field.ty) { return true }
     let mut i = 0
-    while i < svec_len(member_names(st, field.ty)) {
-        if wire_required(st, wire_member(st, field.ty, i, WIRE_READ), depth + 1) { return true }
+    while i < svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field.ty)) {
+        if wire_required(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field.ty, i, WIRE_READ), depth + 1) { return true }
         i += 1
     }
     return false
 }
 
-fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -> String {
-    let member = wire_member(st, owner, index, direction)
-    let variant = aggregate_kind(st, owner) == AGG_ENUM
-    let transparent = wire_transparent(st, owner)
-    let public = variant || meta_field_is_pub(st, owner, index)
+fn wire_member_json(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, index: i64, direction: i64) -> String {
+    let member = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, index, direction)
+    let variant = aggregate_kind(decl_scope, owner) == AGG_ENUM
+    let transparent = wire_transparent(input_scope, decl_scope, owner)
+    let public = variant || meta_field_is_pub(decl_scope, owner, index)
     let out = buf_new()
     buf_push_str(out, "{")
     let redacted = direction == WIRE_WRITE && member.sensitive && !member.skipped
@@ -209,19 +209,19 @@ fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -
     }
     buf_push_str(out, "\"sensitive\":" + bmeta_bool(member.sensitive) + ",\"skipped\":" + bmeta_bool(member.skipped))
     if variant {
-        let payload = ivec_get(member_types(st, owner), index)
+        let payload = ivec_get(member_types(decl_scope, owner), index)
         let types = svec_new()
         let mut i = 0
         while i < ivec_len(payload) && !redacted {
             let ty = ivec_get(payload, i)
-            let type_name = if direction == WIRE_WRITE && wire_sensitive_type(st, ty) { "[REDACTED]" }
-                else { wire_type_name(st, ty) }
+            let type_name = if direction == WIRE_WRITE && wire_sensitive_type(input_scope, decl_scope, ty) { "[REDACTED]" }
+                else { wire_type_name(input_scope, decl_scope, emit_scope, ty) }
             let _type = svec_push(types, bmeta_quote(type_name))
             i += 1
         }
         buf_push_str(out, ",\"payload\":[" + bmeta_join(types, ",") + "]")
     } else if !redacted && !(direction == WIRE_READ && !str_eq(member.decoder, "")) {
-        buf_push_str(out, ",\"type\":" + bmeta_quote(wire_type_name(st, member.ty)))
+        buf_push_str(out, ",\"type\":" + bmeta_quote(wire_type_name(input_scope, decl_scope, emit_scope, member.ty)))
     }
     if direction == WIRE_WRITE {
         buf_push_str(out, ",\"redacted\":" + bmeta_bool(redacted))
@@ -235,11 +235,11 @@ fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -
             buf_push_str(out, ",\"aliases\":" + wire_aliases_json(member.aliases))
         }
         if !variant && !transparent {
-            buf_push_str(out, ",\"required\":" + bmeta_bool(wire_required(st, member, 0)) +
+            buf_push_str(out, ",\"required\":" + bmeta_bool(wire_required(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member, 0)) +
                 ",\"flatten\":" + bmeta_bool(member.flatten) +
                 ",\"custom_decoder\":" + bmeta_bool(!str_eq(member.decoder, "")))
             if member.defaulted || member.optional {
-                buf_push_str(out, ",\"default\":" + bmeta_quote(wire_default_summary(st, owner, index, member)))
+                buf_push_str(out, ",\"default\":" + bmeta_quote(wire_default_summary(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, index, member)))
             }
         }
     }
@@ -247,48 +247,46 @@ fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -
     return buf_as_str(out)
 }
 
-fn wire_shape_json(st: CompilerState, ty: i64, direction: i64, indices: i64) -> String {
+fn wire_shape_json(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, direction: i64, indices: i64) -> String {
     let members = svec_new()
     let mut i = 0
     while i < ivec_len(indices) {
-        let _member = svec_push(members, wire_member_json(st, ty, ivec_get(indices, i), direction))
+        let _member = svec_push(members, wire_member_json(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, ivec_get(indices, i), direction))
         i += 1
     }
-    let kind = wire_kind(st, ty, direction)
+    let kind = wire_kind(input_scope, decl_scope, ty, direction)
     let incomplete = (str_eq(kind, "object") || str_eq(kind, "transparent")) &&
-        ivec_len(indices) != svec_len(member_names(st, ty))
+        ivec_len(indices) != svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
     let tag_layout = if str_eq(kind, "tagged_array") { ",\"tag_index\":0" } else { "" }
     return "{\"direction\":" + bmeta_quote(wire_direction_name(direction)) +
-        ",\"type\":" + bmeta_quote(wire_type_name(st, ty)) + ",\"kind\":" + bmeta_quote(kind) + tag_layout +
+        ",\"type\":" + bmeta_quote(wire_type_name(input_scope, decl_scope, emit_scope, ty)) + ",\"kind\":" + bmeta_quote(kind) + tag_layout +
         ",\"has_unreflected_members\":" + bmeta_bool(incomplete) +
         ",\"members\":[" + bmeta_join(members, ",") + "]}"
 }
 
 fn comptime_wire_shape(vm: ComptimeVM, pos: i64, ty: i64, direction: i64) -> ComptimeValue {
-    let st = vm.st
-    let shape = lookup_aggregate(st, "WireShape")
-    if shape < 0 || !str_eq(qualified_aggregate_name(st, shape), "std.meta.WireShape") {
+    let shape = lookup_aggregate(vm.decl_scope, "WireShape")
+    if shape < 0 || !str_eq(qualified_aggregate_name(vm.input_scope, vm.decl_scope, shape), "std.meta.WireShape") {
         comptime_fail(vm, pos, "E0815", "import std.meta to use WireShape values")
         return comptime_void()
     }
-    meta_record_reflection(helper_needs_of(st), ty)
-    let indices = wire_member_indices(st, ty, direction)
+    meta_record_reflection(helper_needs_of(vm.emit_scope), ty)
+    let indices = wire_member_indices(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.emit_scope, vm.report_scope, vm.request_scope, ty, direction)
     let node = comptime_alloc(vm, pos, COMPTIME_NODE_STRUCT, shape, 0, 5)
-    comptime_elem_set(st, node, 0, comptime_value(TY_STRING, 0, wire_direction_name(direction)))
-    comptime_elem_set(st, node, 1, comptime_value(TY_STRING, 0, wire_type_name(st, ty)))
-    comptime_elem_set(st, node, 2, comptime_value(TY_STRING, 0, wire_kind(st, ty, direction)))
-    comptime_elem_set(st, node, 3, comptime_value(0, ivec_len(indices), ""))
-    comptime_elem_set(st, node, 4, comptime_value(TY_STRING, 0, wire_shape_json(st, ty, direction, indices)))
+    comptime_elem_set(vm.decl_scope, vm.eval_scope, node, 0, comptime_value(TY_STRING, 0, wire_direction_name(direction)))
+    comptime_elem_set(vm.decl_scope, vm.eval_scope, node, 1, comptime_value(TY_STRING, 0, wire_type_name(vm.input_scope, vm.decl_scope, vm.emit_scope, ty)))
+    comptime_elem_set(vm.decl_scope, vm.eval_scope, node, 2, comptime_value(TY_STRING, 0, wire_kind(vm.input_scope, vm.decl_scope, ty, direction)))
+    comptime_elem_set(vm.decl_scope, vm.eval_scope, node, 3, comptime_value(0, ivec_len(indices), ""))
+    comptime_elem_set(vm.decl_scope, vm.eval_scope, node, 4, comptime_value(TY_STRING, 0, wire_shape_json(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.eval_scope, vm.emit_scope, vm.report_scope, vm.request_scope, ty, direction, indices)))
     return ComptimeValue { ty: shape, bits: direction, text: "", result: 0, node: node, payload: ty }
 }
 
 fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
                          direction: i64, property: String, depth: i64) -> ComptimeValue {
-    let st = vm.st
-    let field = wire_member(st, owner, index, direction)
-    let variant = aggregate_kind(st, owner) == AGG_ENUM
-    let transparent = wire_transparent(st, owner)
-    let public = variant || meta_field_is_pub(st, owner, index)
+    let field = wire_member(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.emit_scope, vm.report_scope, vm.request_scope, owner, index, direction)
+    let variant = aggregate_kind(vm.decl_scope, owner) == AGG_ENUM
+    let transparent = wire_transparent(vm.input_scope, vm.decl_scope, owner)
+    let public = variant || meta_field_is_pub(vm.decl_scope, owner, index)
     let hidden_name = transparent || (direction == WIRE_WRITE && variant && field.sensitive)
     if str_eq(property, "name") { return comptime_value(TY_STRING, 0, if public && !hidden_name { field.name } else { "" }) }
     if str_eq(property, "wire_name") {
@@ -299,9 +297,9 @@ fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
     }
     if str_eq(property, "sensitive") { return comptime_bool(field.sensitive) }
     if str_eq(property, "is_pub") { return comptime_bool(public) }
-    if !variant && str_eq(property, "type_name") { return comptime_value(TY_STRING, 0, wire_type_name(st, field.ty)) }
+    if !variant && str_eq(property, "type_name") { return comptime_value(TY_STRING, 0, wire_type_name(vm.input_scope, vm.decl_scope, vm.emit_scope, field.ty)) }
     if !variant && str_eq(property, "nested") {
-        return comptime_bool(str_eq(field.decoder, "") && wire_config_nested(st, field.ty))
+        return comptime_bool(str_eq(field.decoder, "") && wire_config_nested(vm.input_scope, vm.decl_scope, field.ty))
     }
     if str_eq(property, "skipped") { return comptime_bool(field.skipped) }
     if str_eq(property, "skip_serializing") { return comptime_bool(field.skip_serializing) }
@@ -309,58 +307,58 @@ fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
     if str_eq(property, "omit_none") { return comptime_bool(field.omit_none) }
     if str_eq(property, "optional") { return comptime_bool(field.optional) }
     if str_eq(property, "custom_decoder") { return comptime_bool(!str_eq(field.decoder, "")) }
-    if str_eq(property, "arity") && variant { return comptime_value(0, meta_variant_arity(st, owner, index), "") }
+    if str_eq(property, "arity") && variant { return comptime_value(0, meta_variant_arity(vm.decl_scope, owner, index), "") }
     if !variant && direction == WIRE_READ {
         if str_eq(property, "required") {
-            return comptime_bool(if transparent { true } else { wire_required(st, field, 0) })
+            return comptime_bool(if transparent { true } else { wire_required(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.emit_scope, vm.report_scope, vm.request_scope, field, 0) })
         }
         if str_eq(property, "has_default") { return comptime_bool(!transparent && field.defaulted) }
         if str_eq(property, "default_summary") {
             return comptime_value(TY_STRING, 0, if transparent { "" }
-                else { wire_default_summary(st, owner, index, field) })
+                else { wire_default_summary(vm.input_scope, vm.decl_scope, vm.frame_scope, vm.eval_scope, vm.emit_scope, vm.report_scope, vm.request_scope, owner, index, field) })
         }
-        if str_eq(property, "default_value") && public && (!field.sensitive || str_eq(package_name(st, pos), "x.config")) {
+        if str_eq(property, "default_value") && public && (!field.sensitive || str_eq(package_name(vm.input_scope, pos), "x.config")) {
             return comptime_field_default(vm, owner, index, depth)
         }
     }
     return comptime_not_allowed(vm, pos, "read this wire descriptor member")
 }
 
-fn read_wire_shape_type(st: CompilerState, pos: i64, enabled: bool) -> i64 {
-    let _bracket = expect_kind(st, TOK_LBRACKET, "`[` before the wire shape type")
-    let _explicit = consume_kw(st, "comptime")
-    let start = cur_pos(st)
-    let ty = parse_type(st)
-    record_type_reference_span(st, start, cur_pos(st))
-    let _end = expect_kind(st, TOK_RBRACKET, "`]` after the wire shape type") &&
-        expect_kind(st, TOK_LPAREN, "`(` after the wire shape type") &&
-        expect_kind(st, TOK_RPAREN, "`)` after the wire shape query")
-    if !enabled || !meta_require_concrete(st, pos, ty, "wire shape") { return -1 }
+fn read_wire_shape_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, enabled: bool) -> i64 {
+    let _bracket = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_LBRACKET, "`[` before the wire shape type")
+    let _explicit = consume_kw(input_scope, frame_scope, "comptime")
+    let start = cur_pos(frame_scope)
+    let ty = parse_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    record_type_reference_span(input_scope, decl_scope, emit_scope, report_scope, request_scope, start, cur_pos(frame_scope))
+    let _end = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RBRACKET, "`]` after the wire shape type") &&
+        expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_LPAREN, "`(` after the wire shape type") &&
+        expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after the wire shape query")
+    if !enabled || !meta_require_concrete(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty, "wire shape") { return -1 }
     return ty
 }
 
-fn is_comptime_wire_shape(st: CompilerState, value: ComptimeValue) -> bool {
+fn is_comptime_wire_shape(input_scope: InputScope, decl_scope: DeclScope, value: ComptimeValue) -> bool {
     return value.payload >= 0 && value.node >= 0 && value.result == 0 &&
-        is_struct_type(st, value.ty) && str_eq(qualified_aggregate_name(st, value.ty), "std.meta.WireShape")
+        is_struct_type(decl_scope, value.ty) && str_eq(qualified_aggregate_name(input_scope, decl_scope, value.ty), "std.meta.WireShape")
 }
 
-fn validate_wire_aliases(st: CompilerState, start: i64, end: i64) -> bool {
-    if ivec_get(token_buffer_of(st).tok_kinds, start) != TOK_LBRACKET ||
-        ivec_get(token_buffer_of(st).tok_kinds, end - 1) != TOK_RBRACKET { return false }
+fn validate_wire_aliases(input_scope: InputScope, start: i64, end: i64) -> bool {
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, start) != TOK_LBRACKET ||
+        ivec_get(token_buffer_of(input_scope).tok_kinds, end - 1) != TOK_RBRACKET { return false }
     let mut i = start + 1
     while i < end - 1 {
-        if ivec_get(token_buffer_of(st).tok_kinds, i) != TOK_STR || str_eq(token_text(token_buffer_of(st), i), "") { return false }
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, i) != TOK_STR || str_eq(token_text(token_buffer_of(input_scope), i), "") { return false }
         i += 1
         if i < end - 1 {
-            if ivec_get(token_buffer_of(st).tok_kinds, i) != TOK_COMMA { return false }
+            if ivec_get(token_buffer_of(input_scope).tok_kinds, i) != TOK_COMMA { return false }
             i += 1
         }
     }
     return true
 }
 
-fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
-    let args = annotation_arguments(token_buffer_of(st), entry)
+fn validate_wire_annotation(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, target: String) {
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
     let field = str_eq(target, "field")
     let variant = str_eq(target, "variant")
     let structure = str_eq(target, "struct")
@@ -370,12 +368,12 @@ fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
         let label = ivec_get(arg, 0)
         let start = ivec_get(arg, 1)
         let end = ivec_get(arg, 2)
-        let name = if label >= 0 { token_text(token_buffer_of(st), label) } else { "" }
-        let value = token_text(token_buffer_of(st), start)
+        let name = if label >= 0 { token_text(token_buffer_of(input_scope), label) } else { "" }
+        let value = token_text(token_buffer_of(input_scope), start)
         let mut valid = false
         if str_eq(name, "rename") || str_eq(name, "decoder") {
             let allowed = if str_eq(name, "rename") { field || variant } else { !variant }
-            valid = allowed && end == start + 1 && ivec_get(token_buffer_of(st).tok_kinds, start) == TOK_STR && !str_eq(value, "")
+            valid = allowed && end == start + 1 && ivec_get(token_buffer_of(input_scope).tok_kinds, start) == TOK_STR && !str_eq(value, "")
             if valid && str_eq(name, "decoder") {
                 let mut j = 0
                 while j < str_len(value) {
@@ -385,15 +383,15 @@ fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
                 }
             }
         } else if str_eq(name, "aliases") {
-            valid = (field || variant) && validate_wire_aliases(st, start, end)
+            valid = (field || variant) && validate_wire_aliases(input_scope, start, end)
         } else {
             let allowed = (structure && str_eq(name, "transparent")) ||
                 (field && (str_eq(name, "flatten") || str_eq(name, "omit_none") ||
                     str_eq(name, "skip_serializing") || str_eq(name, "skip_deserializing")))
             valid = allowed && end == start + 1 && (str_eq(value, "true") || str_eq(value, "false"))
         }
-        if !valid || annotation_argument_named(st, args, name) != arg {
-            report_error_at(st, start, "E0803", "invalid or repeated @json argument `" + name + "` on " + target)
+        if !valid || annotation_argument_named(input_scope, args, name) != arg {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, start, "E0803", "invalid or repeated @json argument `" + name + "` on " + target)
         }
         i += 1
     }
@@ -401,27 +399,27 @@ fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
 
 // Used by the x.config adapter at specialization time. The standard types
 // use their existing constructors and codecs.
-fn wire_config_kind(st: CompilerState, ty: i64) -> i64 {
+fn wire_config_kind(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> i64 {
     if ty == TY_STRING { return 1 }
     if ty == TY_BOOL { return 2 }
     if is_integer_type(ty) { return if is_unsigned_type(ty) { 4 } else { 3 } }
     if is_float_type(ty) { return 5 }
-    if wire_secret_string(st, ty) { return 6 }
-    if aggregate_kind(st, ty) == AGG_ENUM { return 7 }
-    if declaration_in_package(st, ty, "std.time", "Duration") { return 8 }
+    if wire_secret_string(input_scope, decl_scope, ty) { return 6 }
+    if aggregate_kind(decl_scope, ty) == AGG_ENUM { return 7 }
+    if declaration_in_package(input_scope, decl_scope, ty, "std.time", "Duration") { return 8 }
     return 0
 }
 
-fn wire_config_nested(st: CompilerState, ty: i64) -> bool {
-    return wire_config_kind(st, ty) == 0 && str_eq(wire_kind(st, ty, WIRE_READ), "object") &&
-        str_eq(wire_decoder(st, ty), "")
+fn wire_config_nested(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    return wire_config_kind(input_scope, decl_scope, ty) == 0 && str_eq(wire_kind(input_scope, decl_scope, ty, WIRE_READ), "object") &&
+        str_eq(wire_decoder(input_scope, decl_scope, ty), "")
 }
 
 fn wire_config_child_path(parent: String, name: String) -> String {
     return if str_eq(parent, "") { name } else { parent + "." + name }
 }
 
-fn wire_config_child_aliases(st: CompilerState, parent_path: String, parent_aliases: i64,
+fn wire_config_child_aliases(parent_path: String, parent_aliases: i64,
                              name: String, aliases: i64) -> i64 {
     let out = svec_new()
     if svec_len(parent_aliases) == 0 && svec_len(aliases) == 0 { return out }
@@ -462,7 +460,7 @@ fn wire_config_env_key(path: String) -> String {
     return buf_as_str(out)
 }
 
-fn wire_config_add_env(st: CompilerState, path: String, aliases: i64,
+fn wire_config_add_env(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, path: String, aliases: i64,
                        keys: i64, paths: i64, root_pos: i64) -> bool {
     let count = 1 + svec_len(aliases)
     let mut i = 0
@@ -477,7 +475,7 @@ fn wire_config_add_env(st: CompilerState, path: String, aliases: i64,
         }
         if prior >= 0 {
             if !str_eq(svec_get(paths, prior), path) {
-                report_error_at(st, root_pos, "E0828",
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, root_pos, "E0828",
                     "ambiguous environment key `" + key + "` for configuration paths `" +
                     svec_get(paths, prior) + "` and `" + path + "`")
                 return false
@@ -491,24 +489,24 @@ fn wire_config_add_env(st: CompilerState, path: String, aliases: i64,
     return true
 }
 
-fn wire_config_collect_env(st: CompilerState, ty: i64, parent_path: String, parent_aliases: i64,
+fn wire_config_collect_env(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, parent_path: String, parent_aliases: i64,
                            keys: i64, paths: i64, root_pos: i64, depth: i64) -> bool {
     if depth >= 64 { return true }
     let mut i = 0
-    while i < svec_len(member_names(st, ty)) {
-        let member = wire_member(st, ty, i, WIRE_READ)
-        if !member.skipped && meta_field_is_pub(st, ty, i) {
+    while i < svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) {
+        let member = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
+        if !member.skipped && meta_field_is_pub(decl_scope, ty, i) {
             let mut path = parent_path
             let mut aliases = parent_aliases
             if !member.flatten {
                 path = wire_config_child_path(parent_path, member.wire_name)
-                aliases = wire_config_child_aliases(st, parent_path, parent_aliases, member.wire_name, member.aliases)
+                aliases = wire_config_child_aliases(parent_path, parent_aliases, member.wire_name, member.aliases)
             }
-            if str_eq(member.decoder, "") && wire_config_nested(st, member.ty) {
-                if !wire_config_collect_env(st, member.ty, path, aliases, keys, paths, root_pos, depth + 1) {
+            if str_eq(member.decoder, "") && wire_config_nested(input_scope, decl_scope, member.ty) {
+                if !wire_config_collect_env(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, member.ty, path, aliases, keys, paths, root_pos, depth + 1) {
                     return false
                 }
-            } else if !wire_config_add_env(st, path, aliases, keys, paths, root_pos) {
+            } else if !wire_config_add_env(input_scope, frame_scope, report_scope, request_scope, path, aliases, keys, paths, root_pos) {
                 return false
             }
         }
@@ -517,63 +515,63 @@ fn wire_config_collect_env(st: CompilerState, ty: i64, parent_path: String, pare
     return true
 }
 
-fn wire_config_env_conflicts(st: CompilerState, ty: i64) -> i64 {
-    if !wire_is_nominal(st, ty) || aggregate_kind(st, ty) != AGG_STRUCT { return 0 }
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
-    if !wire_config_collect_env(st, ty, "", svec_new(), svec_new(), svec_new(), pos, 0) { return 1 }
+fn wire_config_env_conflicts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> i64 {
+    if !wire_is_nominal(decl_scope, ty) || aggregate_kind(decl_scope, ty) != AGG_STRUCT { return 0 }
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    if !wire_config_collect_env(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, "", svec_new(), svec_new(), svec_new(), pos, 0) { return 1 }
     return 0
 }
 
-fn wire_config_root_decoder(st: CompilerState, ty: i64) -> i64 {
-    if !wire_is_nominal(st, ty) || aggregate_kind(st, ty) != AGG_STRUCT { return 0 }
-    if str_eq(wire_decoder(st, ty), "") { return 0 }
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
-    report_error_at(st, pos, "E0828",
-        "configuration root `" + wire_type_name(st, ty) +
+fn wire_config_root_decoder(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> i64 {
+    if !wire_is_nominal(decl_scope, ty) || aggregate_kind(decl_scope, ty) != AGG_STRUCT { return 0 }
+    if str_eq(wire_decoder(input_scope, decl_scope, ty), "") { return 0 }
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0828",
+        "configuration root `" + wire_type_name(input_scope, decl_scope, emit_scope, ty) +
         "` has a type-level @json decoder; load and describe require an object shape")
     return 1
 }
 
-fn wire_derived_json(st: CompilerState, ty: i64) -> bool {
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
-    return has_derive_recipe(st, pos - 1, "Json") ||
-        (metadata_declaration(token_buffer_of(st), pos) && lookup_fn(decl_table_of(st), method_name(st, ty, "__keel_json_read")) >= 0)
+fn wire_derived_json(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    return has_derive_recipe(input_scope, decl_scope, pos - 1, "Json") ||
+        (metadata_declaration(token_buffer_of(input_scope), pos) && lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, ty, "__keel_json_read")) >= 0)
 }
 
-fn wire_has_codec(st: CompilerState, ty: i64, read: bool) -> bool {
-    if !wire_is_nominal(st, ty) { return false }
-    if read && !str_eq(wire_decoder(st, ty), "") { return true }
-    if !read && !wire_derived_json(st, ty) { return false }
+fn wire_has_codec(input_scope: InputScope, decl_scope: DeclScope, ty: i64, read: bool) -> bool {
+    if !wire_is_nominal(decl_scope, ty) { return false }
+    if read && !str_eq(wire_decoder(input_scope, decl_scope, ty), "") { return true }
+    if !read && !wire_derived_json(input_scope, decl_scope, ty) { return false }
     let name = if read { "from_json" } else { "to_json" }
-    return lookup_fn(decl_table_of(st), method_name(st, ty, name)) >= 0
+    return lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, ty, name)) >= 0
 }
 
-fn parse_wire_codec_call(st: CompilerState, pos: i64, ty: i64, method: String, read: bool) -> String {
-    let _open = expect_kind(st, TOK_LPAREN, "`(` before the wire codec argument")
+fn parse_wire_codec_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, method: String, read: bool) -> String {
+    let _open = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_LPAREN, "`(` before the wire codec argument")
     let args = operand_list()
-    let target = method_name(st, ty, method)
-    let id = lookup_fn(decl_table_of(st), target)
-    if id < 0 || !has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 16) || has_receiver(decl_table_of(st), id) == read {
-        report_error_at(st, pos, "E0827", "configuration codec requires a public `" + method + "` method")
-        let _skip = parse_arguments(st, pos, method, 0, 0, args)
-        set_last_ty(st, -1)
+    let target = method_name(input_scope, decl_scope, ty, method)
+    let id = lookup_fn(decl_table_of(decl_scope), target)
+    if id < 0 || !has_decl_flag(ivec_get(decl_table_of(decl_scope).fn_flags, id), 16) || has_receiver(decl_table_of(decl_scope), id) == read {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "configuration codec requires a public `" + method + "` method")
+        let _skip = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, method, 0, 0, args)
+        set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    let params = fn_param_types(st, id)
-    check_resolved_call_effects(st, pos, id, method, effect_mask(ivec_get(decl_table_of(st).fn_flags, id)), false)
-    let text = parse_arguments(st, pos, method, params, 0, args)
-    set_last_ty(st, fn_ret(decl_table_of(st), id))
-    return "(call " + kir_function_name(st, target) + text + ")"
+    let params = fn_param_types(decl_scope, id)
+    check_resolved_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, id, method, effect_mask(ivec_get(decl_table_of(decl_scope).fn_flags, id)), false)
+    let text = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, method, params, 0, args)
+    set_last_ty(frame_scope, fn_ret(decl_table_of(decl_scope), id))
+    return "(call " + kir_function_name(decl_scope, request_scope, target) + text + ")"
 }
 
 // Explicit `@wire_tag(u16)` reader for evolution-resistant cache serialization (D8 / KOV-922).
-fn wire_explicit_tag_u16(st: CompilerState, subject: i64) -> i64 {
-    let entry = annotation_named(st, subject, "wire_tag")
+fn wire_explicit_tag_u16(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> i64 {
+    let entry = annotation_named(decl_scope, subject, "wire_tag")
     if entry == 0 { return 0 }
     let first = ivec_get(entry, 1)
     let end = ivec_get(entry, 2)
     if first >= end { return -1 }
-    let tag = annotation_small_integer(st, first)
+    let tag = annotation_small_integer(input_scope, first)
     if tag <= 0 || tag > 65535 { return -1 }
     return tag
 }

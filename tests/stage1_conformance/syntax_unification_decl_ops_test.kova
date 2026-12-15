@@ -46,24 +46,24 @@ import std.sync
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
 
-fn decl_fixture(source: String) -> CompilerState {
+fn decl_fixture(source: String) -> FrontendOwners {
     let st = st_new(false)
-    state_set_json_diagnostics(st, 1)
-    state_set_check_only(st, 1)
-    let _source = snapshot_source(st, "decl-ops.kova", source, "", 0)
-    lex_source(st, source, "decl-ops.kova")
-    collect_aggregate_names(st, 0)
-    enable_unwind_defers(st)
-    collect_trait_signatures(st, 0, true)
-    collect_trait_signatures(st, 0, false)
+    state_set_json_diagnostics(st.request_scope, 1)
+    state_set_check_only(st.request_scope, 1)
+    let _source = snapshot_source(st.report_scope, st.request_scope, "decl-ops.kova", source, "", 0)
+    lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, source, "decl-ops.kova")
+    collect_aggregate_names(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0)
+    enable_unwind_defers(st.input_scope, st.frame_scope)
+    collect_trait_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, true)
+    collect_trait_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, false)
     let tests = ivec_new()
-    if error_count(st) == 0 { collect_signatures(st, 0, tests) }
-    if error_count(st) == 0 { check_generic_definitions(st) }
-    let cgu_bodies = bmeta_codegen_body_index(st)
+    if error_count(st.report_scope) == 0 { collect_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, tests) }
+    if error_count(st.report_scope) == 0 { check_generic_definitions(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope) }
+    let cgu_bodies = bmeta_codegen_body_index(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope)
     defer cgu_bodies.bodies.drop()
     let mut i = 0
-    while error_count(st) == 0 && i < ivec_len(decl_table_of(st).declarations) {
-        emit_declaration(st, ivec_get(decl_table_of(st).declarations, i), cgu_bodies)
+    while error_count(st.report_scope) == 0 && i < ivec_len(decl_table_of(st.decl_scope).declarations) {
+        emit_declaration(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, ivec_get(decl_table_of(st.decl_scope).declarations, i), cgu_bodies)
         i += 1
     }
     return st
@@ -73,9 +73,9 @@ fn decl_error(source: String, code: String, message: String) {
     let st = decl_fixture(source)
     let mut found = false
     let mut i = 0
-    while i < svec_len(diagnostic_bag_of(st).diagnostic_strings) {
-        if svec_get(diagnostic_bag_of(st).diagnostic_strings, i + 1) == code &&
-            suspend_contains(svec_get(diagnostic_bag_of(st).diagnostic_strings, i + 2), message) { found = true }
+    while i < svec_len(diagnostic_bag_of(st.report_scope).diagnostic_strings) {
+        if svec_get(diagnostic_bag_of(st.report_scope).diagnostic_strings, i + 1) == code &&
+            suspend_contains(svec_get(diagnostic_bag_of(st.report_scope).diagnostic_strings, i + 2), message) { found = true }
         i += 4
     }
     assert_msg(found, source)
@@ -147,8 +147,8 @@ fn decl_strings() {
     decl_error("@no_alloc\nfn f() { let mut a = \"a\" a += \"b\" }", "E0219", "concatenate strings")
     decl_error("fn f() { let mut a = \"a\" a += 1 }", "E0202", "String")
     let st = decl_fixture("fn f(a: String, b: String, c: String, d: String) -> String { return a + b + c + d }")
-    assert_eq(error_count(st), 0)
-    assert_eq(decl_occurrences(buf_as_str(form_builder_of(st).kir_buf), "(call $syntax.concat.4"), 1)
+    assert_eq(error_count(st.report_scope), 0)
+    assert_eq(decl_occurrences(buf_as_str(form_builder_of(st.emit_scope).kir_buf), "(call $syntax.concat.4"), 1)
 }
 
 fn decl_hir_concat() {
@@ -235,35 +235,35 @@ fn decl_conditional_shadow[T: DeclFactory](local: DeclLocal) -> i64 {
 fn decl_subject_access(body: String) {
     let source = "trait Factory { fn make() -> i64 } struct DeclLocal { value: i64 } impl DeclLocal { fn read(self) -> i64 { return self.value } } impl Factory for DeclLocal { fn make() -> i64 { return 42 } } " + body
     let st = st_new(false)
-    state_set_json_diagnostics(st, 1)
-    state_set_check_only(st, 1)
-    lex_source(st, source, "decl-subject.kova")
-    collect_aggregate_names(st, 0)
-    collect_trait_signatures(st, 0, true)
-    collect_trait_signatures(st, 0, false)
-    collect_signatures(st, 0, ivec_new())
-    let diagnostic = if svec_len(diagnostic_bag_of(st).diagnostic_strings) > 0 { svec_get(diagnostic_bag_of(st).diagnostic_strings, 2) } else { "" }
-    assert_msg(error_count(st) == 0, "signature normalization: " + diagnostic + "\n" + body)
+    state_set_json_diagnostics(st.request_scope, 1)
+    state_set_check_only(st.request_scope, 1)
+    lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, source, "decl-subject.kova")
+    collect_aggregate_names(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0)
+    collect_trait_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, true)
+    collect_trait_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, false)
+    collect_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, ivec_new())
+    let diagnostic = if svec_len(diagnostic_bag_of(st.report_scope).diagnostic_strings) > 0 { svec_get(diagnostic_bag_of(st.report_scope).diagnostic_strings, 2) } else { "" }
+    assert_msg(error_count(st.report_scope) == 0, "signature normalization: " + diagnostic + "\n" + body)
     let mut i = 0
-    while i + 2 < ivec_len(token_buffer_of(st).tok_kinds) {
-        if token_text(token_buffer_of(st), i) == "T" && token_text(token_buffer_of(st), i + 2) == "read" {
-            assert_eq(ivec_get(token_buffer_of(st).tok_kinds, i + 1), PARAMETER_VALUE_DOT)
+    while i + 2 < ivec_len(token_buffer_of(st.input_scope).tok_kinds) {
+        if token_text(token_buffer_of(st.input_scope), i) == "T" && token_text(token_buffer_of(st.input_scope), i + 2) == "read" {
+            assert_eq(ivec_get(token_buffer_of(st.input_scope).tok_kinds, i + 1), PARAMETER_VALUE_DOT)
         }
-        if token_text(token_buffer_of(st), i) == "T" && token_text(token_buffer_of(st), i + 2) == "make" {
-            assert_eq(ivec_get(token_buffer_of(st).tok_kinds, i + 1), 266)
+        if token_text(token_buffer_of(st.input_scope), i) == "T" && token_text(token_buffer_of(st.input_scope), i + 2) == "make" {
+            assert_eq(ivec_get(token_buffer_of(st.input_scope).tok_kinds, i + 1), 266)
         }
         i += 1
     }
     let checked = st_new(false)
-    state_set_json_diagnostics(checked, 1)
-    state_set_check_only(checked, 1)
-    let _source = snapshot_source(checked, "decl-subject.kova", source, "", 0)
-    lex_source(checked, source, "decl-subject.kova")
+    state_set_json_diagnostics(checked.request_scope, 1)
+    state_set_check_only(checked.request_scope, 1)
+    let _source = snapshot_source(checked.report_scope, checked.request_scope, "decl-subject.kova", source, "", 0)
+    lex_source(checked.input_scope, checked.decl_scope, checked.frame_scope, checked.report_scope, checked.request_scope, source, "decl-subject.kova")
     let starts = ivec_new()
     let _start = ivec_push(starts, 0)
-    let kir = compile_program_to_kir(checked, starts, 0, false, None)
-    let checked_diagnostic = if svec_len(diagnostic_bag_of(checked).diagnostic_strings) > 0 { svec_get(diagnostic_bag_of(checked).diagnostic_strings, 2) } else { "" }
-    assert_msg(error_count(checked) == 0, "compiler pipeline: " + checked_diagnostic + "\n" + body)
+    let kir = compile_program_to_kir(checked.input_scope, checked.decl_scope, checked.frame_scope, checked.eval_scope, checked.emit_scope, checked.report_scope, checked.request_scope, starts, 0, false, None)
+    let checked_diagnostic = if svec_len(diagnostic_bag_of(checked.report_scope).diagnostic_strings) > 0 { svec_get(diagnostic_bag_of(checked.report_scope).diagnostic_strings, 2) } else { "" }
+    assert_msg(error_count(checked.report_scope) == 0, "compiler pipeline: " + checked_diagnostic + "\n" + body)
     assert_msg(str_len(kir) > 0, body)
 }
 
@@ -320,7 +320,7 @@ fn decl_associated() {
     assert_eq(decl_live_shadow[DeclBox[i64]](), 7)
     assert_eq(decl_conditional_shadow[DeclBox[i64]](DeclLocal { value: 7 }), 42)
     let unused = decl_fixture("trait Factory { fn make() -> i64 } fn unused[T: Factory]() -> i64 { if true { let T = 0 }; return T.make() }")
-    assert_eq(error_count(unused), 0)
+    assert_eq(error_count(unused.report_scope), 0)
     // These functions stay uninstantiated: only definition checking can reject them.
     decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory, U](U: T) -> i64 { return U.read() }", "E0913", "method `read` is absent from the declared bounds of `T`")
     decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory, U](U: T) -> i64 { let U = U.read(); return 0 }", "E0913", "method `read` is absent from the declared bounds of `T`")
@@ -329,9 +329,9 @@ fn decl_associated() {
     decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory](T: T) -> i64 { return T.read() }", "E0913", "method `read` is absent from the declared bounds of `T`")
     decl_error("trait Factory { fn make() -> i64 } struct Holder[V] { value: V } fn unused[T: Factory, U](U: Holder[T]) -> i64 { return U.value.read() }", "E0913", "method `read` is absent from the declared bounds of `T`")
     let receiver_bound = decl_fixture("trait Factory { fn read(self) -> i64 } fn unused[T: Factory, U](U: T) -> i64 { return U.read() }")
-    assert_eq(error_count(receiver_bound), 0)
+    assert_eq(error_count(receiver_bound.report_scope), 0)
     let initializer_bound = decl_fixture("trait Factory { fn read(self) -> i64 } fn unused[T: Factory, U](U: T) -> i64 { let U = U.read()\n{ return U.lossy_to[i64]() } }")
-    assert_eq(error_count(initializer_bound), 0)
+    assert_eq(error_count(initializer_bound.report_scope), 0)
     decl_error("fn f[T]() { T.inherent() }", "E0201", "no declared bound")
     decl_error("fn f[T]() { let x = T.Red }", "E0201", "no declared bound")
     decl_error("fn f[T]() { let x = T {} }", "E0201", "struct literal")
@@ -340,12 +340,12 @@ fn decl_associated() {
     decl_error("fn f[T: DeclFactory]() -> i64 { return T::make() }", "E0920", "static member separator")
     assert_eq(DeclBox[i64].make(), 42)
     let c = decl_fixture("extern \"C\" fn foreign(value: i64) -> i64")
-    assert_eq(error_count(c), 0)
+    assert_eq(error_count(c.report_scope), 0)
     let callback = decl_fixture("fn f(cb: extern \"C\" fn(i64) -> i64) {}")
-    assert_eq(error_count(callback), 0)
+    assert_eq(error_count(callback.report_scope), 0)
     let qualified = decl_fixture("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) -> i64 { return Name::make() }")
-    assert_eq(error_count(qualified), 1)
-    assert_eq(svec_get(diagnostic_bag_of(qualified).diagnostic_strings, 1), "E0920")
+    assert_eq(error_count(qualified.report_scope), 1)
+    assert_eq(svec_get(diagnostic_bag_of(qualified.report_scope).diagnostic_strings, 1), "E0920")
     decl_error("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) { let value = Name.make }", "E0201", "ambiguous member access")
 }
 
@@ -368,26 +368,26 @@ fn decl_discovery() {
     decl_fuzz("input")
     decl_bench()
     let st = st_new(false)
-    state_set_json_diagnostics(st, 1)
-    lex_source(st, "@test(\"display\", isolation: .process)\nfn real_name() -> Result[void, i64] { let value: Result[void, i64] = Err(9) try value return Ok(void) }\n@fuzz\nfn fuzz_input(input: String) {}\n@bench\nfn bench_work() {}\n@test(\"ordinary declaration\")\nfn ordinary_test() {}", "decl-ops.kova")
-    collect_aggregate_names(st, 0)
+    state_set_json_diagnostics(st.request_scope, 1)
+    lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, "@test(\"display\", isolation: .process)\nfn real_name() -> Result[void, i64] { let value: Result[void, i64] = Err(9) try value return Ok(void) }\n@fuzz\nfn fuzz_input(input: String) {}\n@bench\nfn bench_work() {}\n@test(\"ordinary declaration\")\nfn ordinary_test() {}", "decl-ops.kova")
+    collect_aggregate_names(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0)
     let tests = ivec_new()
-    collect_signatures(st, 0, tests)
-    assert_eq(error_count(st), 0)
+    collect_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, tests)
+    assert_eq(error_count(st.report_scope), 0)
     assert_eq(ivec_len(tests), 8)
-    assert_eq(token_text(token_buffer_of(st), ivec_get(tests, 0)), "display")
-    assert_eq(discovered_test_function(st, tests, 0), "real_name")
-    assert_eq(test_discovery_id(st, tests, 0), "::real_name")
-    let cgu_bodies = bmeta_codegen_body_index(st)
+    assert_eq(token_text(token_buffer_of(st.input_scope), ivec_get(tests, 0)), "display")
+    assert_eq(discovered_test_function(st.decl_scope, st.request_scope, tests, 0), "real_name")
+    assert_eq(test_discovery_id(st.input_scope, st.decl_scope, tests, 0), "::real_name")
+    let cgu_bodies = bmeta_codegen_body_index(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope)
     defer cgu_bodies.bodies.drop()
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).declarations) {
-        emit_declaration(st, ivec_get(decl_table_of(st).declarations, i), cgu_bodies)
+    while i < ivec_len(decl_table_of(st.decl_scope).declarations) {
+        emit_declaration(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, ivec_get(decl_table_of(st.decl_scope).declarations, i), cgu_bodies)
         i += 1
     }
-    assert_eq(error_count(st), 0)
-    emit_test_main(st, tests)
-    let kir = buf_as_str(form_builder_of(st).kir_buf)
+    assert_eq(error_count(st.report_scope), 0)
+    emit_test_main(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, tests)
+    let kir = buf_as_str(form_builder_of(st.emit_scope).kir_buf)
     assert(suspend_contains(kir, "FN real_name res:void:i64"))
     assert(suspend_contains(kir, "(call real_name)"))
     assert(suspend_contains(kir, "annotated test returned Err"))
@@ -410,71 +410,71 @@ fn decl_warning(domain: FrontendDiagnosticBag, index: i64, line: i64, col: i64, 
 fn decl_annotation_layout() {
     assert_eq(STRICT_ANNOTATION_LAYOUT_ERROR, 0)
     let inline = decl_fixture("  @no_alloc @pure pub fn first() {}\nfn recovered() {}")
-    assert_eq(error_count(inline), 0)
-    assert_eq(ivec_len(decl_table_of(inline).declarations), 2)
-    assert_eq(svec_len(diagnostic_bag_of(inline).diagnostic_strings), 8)
-    decl_warning(diagnostic_bag_of(inline), 0, 1, 3, 9, "separate lines")
-    decl_warning(diagnostic_bag_of(inline), 1, 1, 13, 5, "separate lines")
+    assert_eq(error_count(inline.report_scope), 0)
+    assert_eq(ivec_len(decl_table_of(inline.decl_scope).declarations), 2)
+    assert_eq(svec_len(diagnostic_bag_of(inline.report_scope).diagnostic_strings), 8)
+    decl_warning(diagnostic_bag_of(inline.report_scope), 0, 1, 3, 9, "separate lines")
+    decl_warning(diagnostic_bag_of(inline.report_scope), 1, 1, 13, 5, "separate lines")
     let blank = decl_fixture("@no_alloc\n\nfn first() {}\nfn recovered() {}")
-    assert_eq(error_count(blank), 0)
-    assert_eq(ivec_len(decl_table_of(blank).declarations), 2)
-    assert_eq(svec_len(diagnostic_bag_of(blank).diagnostic_strings), 4)
-    decl_warning(diagnostic_bag_of(blank), 0, 1, 1, 9, "blank line")
+    assert_eq(error_count(blank.report_scope), 0)
+    assert_eq(ivec_len(decl_table_of(blank.decl_scope).declarations), 2)
+    assert_eq(svec_len(diagnostic_bag_of(blank.report_scope).diagnostic_strings), 4)
+    decl_warning(diagnostic_bag_of(blank.report_scope), 0, 1, 1, 9, "blank line")
     let stacked = decl_fixture("@no_alloc\n\n@pure\nfn first() {}")
-    assert_eq(error_count(stacked), 0)
-    assert_eq(svec_len(diagnostic_bag_of(stacked).diagnostic_strings), 4)
+    assert_eq(error_count(stacked.report_scope), 0)
+    assert_eq(svec_len(diagnostic_bag_of(stacked.report_scope).diagnostic_strings), 4)
     let comments = decl_fixture("@no_alloc\n// attached comment\nfn first() {}")
-    assert_eq(error_count(comments), 0)
-    assert_eq(svec_len(diagnostic_bag_of(comments).diagnostic_strings), 0)
+    assert_eq(error_count(comments.report_scope), 0)
+    assert_eq(svec_len(diagnostic_bag_of(comments.report_scope).diagnostic_strings), 0)
     let multiline = decl_fixture("@inline(\n    .always\n) fn first() {}")
-    assert_eq(error_count(multiline), 0)
-    assert_eq(svec_len(diagnostic_bag_of(multiline).diagnostic_strings), 4)
-    decl_warning(diagnostic_bag_of(multiline), 0, 1, 1, 7, "separate lines")
+    assert_eq(error_count(multiline.report_scope), 0)
+    assert_eq(svec_len(diagnostic_bag_of(multiline.report_scope).diagnostic_strings), 4)
+    decl_warning(diagnostic_bag_of(multiline.report_scope), 0, 1, 1, 7, "separate lines")
     let crlf = decl_fixture("@pure\r\n\r\nfn first() {}")
-    assert_eq(error_count(crlf), 0)
-    decl_warning(diagnostic_bag_of(crlf), 0, 1, 1, 5, "blank line")
+    assert_eq(error_count(crlf.report_scope), 0)
+    decl_warning(diagnostic_bag_of(crlf.report_scope), 0, 1, 1, 5, "blank line")
     let hints = decl_fixture("fn f(value: bool) -> i64 { if @likely(value) { return 1 } if @unlikely(value) { return 2 } return 0 }")
-    assert_eq(error_count(hints), 0)
-    assert_eq(svec_len(diagnostic_bag_of(hints).diagnostic_strings), 0)
+    assert_eq(error_count(hints.report_scope), 0)
+    assert_eq(svec_len(diagnostic_bag_of(hints.report_scope).diagnostic_strings), 0)
     let leading = decl_fixture("pub @pure\nfn first() {}")
-    assert_eq(error_count(leading), 0)
-    decl_warning(diagnostic_bag_of(leading), 0, 1, 5, 5, "separate lines")
+    assert_eq(error_count(leading.report_scope), 0)
+    decl_warning(diagnostic_bag_of(leading.report_scope), 0, 1, 5, 5, "separate lines")
     let clean = decl_fixture("@no_alloc\n@pure\npub fn first() {}")
-    assert_eq(error_count(clean), 0)
-    assert_eq(svec_len(diagnostic_bag_of(clean).diagnostic_strings), 0)
+    assert_eq(error_count(clean.report_scope), 0)
+    assert_eq(svec_len(diagnostic_bag_of(clean.report_scope).diagnostic_strings), 0)
 }
 
 fn decl_layout_snapshot_compatibility() {
     let legacy = st_new(false)
-    state_set_json_diagnostics(legacy, 1)
-    state_set_structured_output(legacy, 1)
-    lex_source(legacy, "@pure fn legacy_snapshot() {}", "legacy-layout.kova")
-    collect_aggregate_names(legacy, 0)
-    assert_eq(error_count(legacy), 0)
-    assert_eq(svec_len(diagnostic_bag_of(legacy).diagnostic_strings), 0)
+    state_set_json_diagnostics(legacy.request_scope, 1)
+    state_set_structured_output(legacy.request_scope, 1)
+    lex_source(legacy.input_scope, legacy.decl_scope, legacy.frame_scope, legacy.report_scope, legacy.request_scope, "@pure fn legacy_snapshot() {}", "legacy-layout.kova")
+    collect_aggregate_names(legacy.input_scope, legacy.decl_scope, legacy.frame_scope, legacy.eval_scope, legacy.emit_scope, legacy.report_scope, legacy.request_scope, 0)
+    assert_eq(error_count(legacy.report_scope), 0)
+    assert_eq(svec_len(diagnostic_bag_of(legacy.report_scope).diagnostic_strings), 0)
     let modern = st_new(false)
-    state_set_json_diagnostics(modern, 1)
-    state_set_structured_output(modern, 1)
-    state_set_check_only(modern, 1)
-    lex_source(modern, "@pure fn check_snapshot() {}", "check-layout.kova")
-    collect_aggregate_names(modern, 0)
-    assert_eq(error_count(modern), 0)
-    decl_warning(diagnostic_bag_of(modern), 0, 1, 1, 5, "separate lines")
+    state_set_json_diagnostics(modern.request_scope, 1)
+    state_set_structured_output(modern.request_scope, 1)
+    state_set_check_only(modern.request_scope, 1)
+    lex_source(modern.input_scope, modern.decl_scope, modern.frame_scope, modern.report_scope, modern.request_scope, "@pure fn check_snapshot() {}", "check-layout.kova")
+    collect_aggregate_names(modern.input_scope, modern.decl_scope, modern.frame_scope, modern.eval_scope, modern.emit_scope, modern.report_scope, modern.request_scope, 0)
+    assert_eq(error_count(modern.report_scope), 0)
+    decl_warning(diagnostic_bag_of(modern.report_scope), 0, 1, 1, 5, "separate lines")
 }
 
 // Build the same harness with only STRICT_ANNOTATION_LAYOUT_ERROR flipped to
 // exercise fatal severity and declaration recovery, without changing fixtures.
 fn decl_strict_layout_recovery() {
     let st = st_new(false)
-    state_set_json_diagnostics(st, 1)
-    lex_source(st, "@no_alloc fn first() {}\nfn recovered() {}", "strict-layout.kova")
-    collect_aggregate_names(st, 0)
+    state_set_json_diagnostics(st.request_scope, 1)
+    lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, "@no_alloc fn first() {}\nfn recovered() {}", "strict-layout.kova")
+    collect_aggregate_names(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0)
     let tests = ivec_new()
-    collect_signatures(st, 0, tests)
-    assert_eq(error_count(st), 1)
-    assert_eq(ivec_len(decl_table_of(st).declarations), 2)
-    assert_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, 1), "E0921")
-    assert_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, 3), "error")
+    collect_signatures(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, 0, tests)
+    assert_eq(error_count(st.report_scope), 1)
+    assert_eq(ivec_len(decl_table_of(st.decl_scope).declarations), 2)
+    assert_eq(svec_get(diagnostic_bag_of(st.report_scope).diagnostic_strings, 1), "E0921")
+    assert_eq(svec_get(diagnostic_bag_of(st.report_scope).diagnostic_strings, 3), "error")
 }
 
 fn main() {

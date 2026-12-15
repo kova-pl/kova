@@ -113,13 +113,13 @@ fn stage1_frontend[T](body: fn(HfcScope) -> T) -> T {
     }, body)
 }
 
-fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
+fn register_builtin(decl_scope: DeclScope, frame_scope: FrameScope, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
     let _first: i64 = ivec_push(param_types, first)
     if second >= 0 {
         let _second: i64 = ivec_push(param_types, second)
     }
-    let _id: i64 = reg_fn(st, name, ret, param_types, -1, 0)
+    let _id: i64 = reg_fn(decl_scope, frame_scope, name, ret, param_types, -1, 0)
 }
 
 fn timing_mark(build_timings: Option[HostBuildTimings], timings: i64, index: i64) {
@@ -247,216 +247,216 @@ struct FrontCompileResult {
     kir: String,
 }
 
-fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool, build_timings: Option[HostBuildTimings]) -> String {
-    let result = compile_program(st, starts, timings, check_result_only, build_timings, None)
+fn compile_program_to_kir(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, timings: i64, check_result_only: bool, build_timings: Option[HostBuildTimings]) -> String {
+    let result = compile_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, timings, check_result_only, build_timings, None)
     return result.kir
 }
 
-fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_result_only: bool,
+fn compile_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, timings: i64, check_result_only: bool,
                    build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> FrontCompileResult {
-    defer stage_mem_mark((build_plan_of(st).trace_memory != 0), "compile_program_to_kir")
+    defer stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "compile_program_to_kir")
     if let Some(output) = check {
-        if output.retain { st_set_kir_check_lines(st, Some(output.body)) }
-        state_set_kir_buf(st, 0)
+        if output.retain { st_set_kir_check_lines(emit_scope, Some(output.body)) }
+        state_set_kir_buf(emit_scope, 0)
         if timings != 0 { ivec_set(timings, 15, 1) }
     }
     // Materialization keeps source anchors for verification and diagnostics.
-    state_set_emit_kir_locs(st, 1)
-    if build_plan_of(st).structured_output != 0 && build_plan_of(st).check_only == 0 {
+    state_set_emit_kir_locs(request_scope, 1)
+    if build_plan_of(request_scope).structured_output != 0 && build_plan_of(request_scope).check_only == 0 {
         // The line sink has no buffer handle. Nested expression captures
         // still have handles and attach their facts with the enclosing form.
-        state_set_snapshot_body_buffer(st, if check == None { form_builder_of(st).kir_buf } else { -1 })
+        state_set_snapshot_body_buffer(report_scope, if check == None { form_builder_of(emit_scope).kir_buf } else { -1 })
     }
-    let declarations = match collect_front_declarations(st, starts, timings, build_timings) {
+    let declarations = match collect_front_declarations(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, timings, build_timings) {
         Some(value) => value,
         None => { return FrontCompileResult { success: false, kir: "" } },
     }
-    compile_front_bodies(st, declarations)
-    if !verify_front_program(st) { return FrontCompileResult { success: false, kir: "" } }
-    return emit_front_forms(st, timings, check_result_only, build_timings, check)
+    compile_front_bodies(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, declarations)
+    if !verify_front_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope) { return FrontCompileResult { success: false, kir: "" } }
+    return emit_front_forms(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, timings, check_result_only, build_timings, check)
 }
 
-fn collect_front_declarations(st: CompilerState, starts: i64, timings: i64,
+fn collect_front_declarations(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, timings: i64,
                               build_timings: Option[HostBuildTimings]) -> Option[FrontDeclarations] {
-    collect_lazy_imports(st)
-    index_package_imports(st)
-    if error_count(st) != 0 { return None }
-    register_builtin(st, "println", 3, 1, -1)
-    register_builtin(st, "print_str", 3, 1, -1)
-    register_builtin(st, "print_i64", 3, 0, -1)
-    register_builtin(st, "print_bool", 3, 2, -1)
-    register_builtin(st, "print_f64", 3, 4, -1)
-    install_drop_prelude(st, starts)
-    let declarations: i64 = decl_table_of(st).declarations
+    collect_lazy_imports(input_scope)
+    index_package_imports(input_scope, frame_scope, emit_scope, report_scope, request_scope)
+    if error_count(report_scope) != 0 { return None }
+    register_builtin(decl_scope, frame_scope, "println", 3, 1, -1)
+    register_builtin(decl_scope, frame_scope, "print_str", 3, 1, -1)
+    register_builtin(decl_scope, frame_scope, "print_i64", 3, 0, -1)
+    register_builtin(decl_scope, frame_scope, "print_bool", 3, 2, -1)
+    register_builtin(decl_scope, frame_scope, "print_f64", 3, 4, -1)
+    install_drop_prelude(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, starts)
+    let declarations: i64 = decl_table_of(decl_scope).declarations
     let tests: i64 = ivec_new()
     let mut i: i64 = 0
-    state_set_annotation_name_pass(st, 1)
+    state_set_annotation_name_pass(decl_scope, 1)
     while i < ivec_len(starts) {
-        collect_aggregate_names(st, ivec_get(starts, i))
+        collect_aggregate_names(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(starts, i))
         i += 1
     }
-    if error_count(st) != 0 {
+    if error_count(report_scope) != 0 {
         return None
     }
-    state_set_drop_trait(st, lookup_trait(st, package_symbol("std.prelude", "Drop")))
-    install_trap_types(st, starts)
-    enable_unwind_defers(st)
-    state_set_annotation_name_pass(st, 0)
-    validate_package_annotations(st)
-    install_format_traits(st, starts)
+    state_set_drop_trait(emit_scope, lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, package_symbol("std.prelude", "Drop")))
+    install_trap_types(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts)
+    enable_unwind_defers(input_scope, frame_scope)
+    state_set_annotation_name_pass(decl_scope, 0)
+    validate_package_annotations(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    install_format_traits(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts)
     i = 0
     while i < ivec_len(starts) {
-        collect_trait_signatures(st, ivec_get(starts, i), true)
+        collect_trait_signatures(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(starts, i), true)
         i += 1
     }
     i = 0
     while i < ivec_len(starts) {
-        collect_trait_signatures(st, ivec_get(starts, i), false)
+        collect_trait_signatures(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(starts, i), false)
         i += 1
     }
     // Trait signatures can mention dyn types before their methods are collected.
-    validate_pending_dyn_types(st)
-    if error_count(st) != 0 {
+    validate_pending_dyn_types(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    if error_count(report_scope) != 0 {
         return None
     }
     i = 0
     while i < ivec_len(starts) {
-        collect_signatures(st, ivec_get(starts, i), tests)
+        collect_signatures(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(starts, i), tests)
         i += 1
     }
-    if error_count(st) != 0 {
+    if error_count(report_scope) != 0 {
         return None
     }
-    state_set_drop_template(st, lookup_function_template(specialization_queue_of(st), package_symbol("std.prelude", "drop")))
-    validate_selective_package_imports(st)
-    check_generic_definitions(st)
-    validate_pending_struct_defaults(st)
-    stage_mem_mark((build_plan_of(st).trace_memory != 0), "parse_declarations")
-    if error_count(st) != 0 {
+    state_set_drop_template(emit_scope, lookup_function_template(specialization_queue_of(decl_scope), package_symbol("std.prelude", "drop")))
+    validate_selective_package_imports(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    check_generic_definitions(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    validate_pending_struct_defaults(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "parse_declarations")
+    if error_count(report_scope) != 0 {
         return None
     }
     if timings != 0 { timing_mark(build_timings, timings, 3) }
-    fold_comptime_constants(st)
-    configure_thread_locals(st)
+    fold_comptime_constants(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    configure_thread_locals(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     if timings != 0 { timing_mark(build_timings, timings, 4) }
-    validate_schema_fields(st)
-    validate_schema_applications(st)
-    generate_recipes(st)
-    process_trait_impls(st, false)
-    stage_mem_mark((build_plan_of(st).trace_memory != 0), "prepare_declarations")
-    if error_count(st) != 0 {
+    validate_schema_fields(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    validate_schema_applications(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    generate_recipes(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    process_trait_impls(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false)
+    stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "prepare_declarations")
+    if error_count(report_scope) != 0 {
         return None
     }
     return Some(FrontDeclarations { ordered_work: declarations, tests: tests })
 }
 
-fn compile_front_bodies(st: CompilerState, work: FrontDeclarations) {
+fn compile_front_bodies(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, work: FrontDeclarations) {
     let declarations = work.ordered_work
     let tests = work.tests
-    let cgu_bodies = bmeta_codegen_body_index(st)
+    let cgu_bodies = bmeta_codegen_body_index(input_scope, decl_scope, frame_scope, report_scope, request_scope)
     defer cgu_bodies.bodies.drop()
     let mut i: i64 = 0
     while i < ivec_len(declarations) {
-        emit_declaration(st, ivec_get(declarations, i), cgu_bodies)
+        emit_declaration(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(declarations, i), cgu_bodies)
         i += 1
     }
 
     // Built-in method lowering requests its helper module while function
     // bodies are emitted; append those declarations before the tail loop.
-    install_builtin_support(st)
-    emit_test_declarations(st, tests)
+    install_builtin_support(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    emit_test_declarations(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, tests)
     while i < ivec_len(declarations) {
-        emit_declaration(st, ivec_get(declarations, i), cgu_bodies)
+        emit_declaration(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(declarations, i), cgu_bodies)
         i += 1
     }
 }
 
-fn verify_front_program(st: CompilerState) -> bool {
-    validate_pending_arena_escapes(st)
-    stage_mem_mark((build_plan_of(st).trace_memory != 0), "emit_declaration")
-    if error_count(st) == 0 {
-        validate_body_effects(st)
-        validate_thread_local_effects(st)
+fn verify_front_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) -> bool {
+    validate_pending_arena_escapes(input_scope, frame_scope, report_scope, request_scope)
+    stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "emit_declaration")
+    if error_count(report_scope) == 0 {
+        validate_body_effects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+        validate_thread_local_effects(input_scope, frame_scope, eval_scope, report_scope, request_scope)
     }
-    stage_mem_mark((build_plan_of(st).trace_memory != 0), "validate_body_effects")
-    if error_count(st) != 0 {
+    stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "validate_body_effects")
+    if error_count(report_scope) != 0 {
         return false
     }
-    validate_schema_applications(st)
-    validate_trait_bounds(st)
-    validate_trait_conflicts(st)
-    validate_qualified_public_contracts(st)
-    validate_aggregate_layouts(st)
-    if error_count(st) == 0 { validate_modal_aggregate_layouts(st) }
-    if error_count(st) != 0 {
+    validate_schema_applications(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    validate_trait_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    validate_trait_conflicts(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    validate_qualified_public_contracts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    validate_aggregate_layouts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    if error_count(report_scope) == 0 { validate_modal_aggregate_layouts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope) }
+    if error_count(report_scope) != 0 {
         return false
     }
     return true
 }
 
-fn emit_front_forms(st: CompilerState, timings: i64, check_result_only: bool,
+fn emit_front_forms(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, timings: i64, check_result_only: bool,
                     build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> FrontCompileResult {
-    process_trait_impls(st, true)
-    emit_dyn_vtables(st)
+    process_trait_impls(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
+    emit_dyn_vtables(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
     let mut i: i64 = 0
-    while i < svec_len(closure_table_of(st).closure_functions) {
-        if let Some(pos) = st_closure_function_positions(st).get(i) { emit_kir_location(st, pos) }
-        emit_line(st, svec_get(closure_table_of(st).closure_functions, i))
+    while i < svec_len(closure_table_of(emit_scope).closure_functions) {
+        if let Some(pos) = st_closure_function_positions(emit_scope).get(i) { emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, pos) }
+        emit_line(emit_scope, report_scope, svec_get(closure_table_of(emit_scope).closure_functions, i))
         i += 1
     }
-    emit_value_equality_functions(st)
-    check_with_err_suspension(st)
-    if st_hir_lint_findings(st).is_some() { lint_blocking_calls(st) }
-    if error_count(st) == 0 { serial_suspend_diagnostics(st) }
-    emit_manager_ffi_externs(st)
-    emit_isolate_runtime(st)
-    emit_cleanup_runtime(st)
-    emit_typed_evidence_runtime(st)
-    emit_stack_storage_runtime(st)
-    emit_fixed_array_accessors(st)
-    emit_fixed_array_writers(st)
+    emit_value_equality_functions(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    check_with_err_suspension(input_scope, frame_scope, report_scope, request_scope)
+    if st_hir_lint_findings(report_scope).is_some() { lint_blocking_calls(input_scope, decl_scope, frame_scope, report_scope, request_scope) }
+    if error_count(report_scope) == 0 { serial_suspend_diagnostics(input_scope, decl_scope, frame_scope, report_scope, request_scope) }
+    emit_manager_ffi_externs(emit_scope, report_scope)
+    emit_isolate_runtime(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    emit_cleanup_runtime(decl_scope, frame_scope, emit_scope, report_scope)
+    emit_typed_evidence_runtime(frame_scope, emit_scope, report_scope)
+    emit_stack_storage_runtime(decl_scope, frame_scope, emit_scope, report_scope)
+    emit_fixed_array_accessors()
+    emit_fixed_array_writers()
     let program = if let Some(output) = check {
-        if output.retain { st_set_kir_check_lines(st, Some(output.header)) }
+        if output.retain { st_set_kir_check_lines(emit_scope, Some(output.header)) }
         ""
     } else {
-        let body = buf_as_str(form_builder_of(st).kir_buf)
-        state_set_kir_buf(st, buf_new())
+        let body = buf_as_str(form_builder_of(emit_scope).kir_buf)
+        state_set_kir_buf(emit_scope, buf_new())
         body
     }
-    if analysis_index_of(st).snapshot_body_buffer > 0 {
-        state_set_snapshot_body_buffer(st, form_builder_of(st).kir_buf)
+    if analysis_index_of(report_scope).snapshot_body_buffer > 0 {
+        state_set_snapshot_body_buffer(report_scope, form_builder_of(emit_scope).kir_buf)
     }
-    emit_line(st, "KIR 2")
-    emit_aggregate_declarations(st)
-    emit_thread_local_declarations(st)
-    if region_facts_of(st).island_header_used != 0 {
-        emit_line(st, "STRUCT_C $island.header [ mode:i32 owner:u64 manager:i64 ]")
+    emit_line(emit_scope, report_scope, "KIR 2")
+    emit_aggregate_declarations(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    emit_thread_local_declarations(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    if region_facts_of(frame_scope).island_header_used != 0 {
+        emit_line(emit_scope, report_scope, "STRUCT_C $island.header [ mode:i32 owner:u64 manager:i64 ]")
     }
-    if helper_needs_of(st).island_evacuation_used != 0 && lookup_fn(decl_table_of(st), "keel_mem_current") < 0 {
-        emit_line(st, "EXT keel_mem_current ptr_mut:void")
+    if helper_needs_of(emit_scope).island_evacuation_used != 0 && lookup_fn(decl_table_of(decl_scope), "keel_mem_current") < 0 {
+        emit_line(emit_scope, report_scope, "EXT keel_mem_current ptr_mut:void")
     }
-    emit_dyn_contracts(st)
+    emit_dyn_contracts(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     i = 0
-    while i < svec_len(closure_table_of(st).closure_structs) {
-        emit_line(st, svec_get(closure_table_of(st).closure_structs, i))
+    while i < svec_len(closure_table_of(emit_scope).closure_structs) {
+        emit_line(emit_scope, report_scope, svec_get(closure_table_of(emit_scope).closure_structs, i))
         i += 1
     }
     // Header helpers can precede the first user function. Give synthetic
     // instructions an entry-source anchor before they inherit later locations.
-    emit_kir_location(st, 0)
-    emit_pattern_runtime(st)
-    emit_select_runtime(st)
+    emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, 0)
+    emit_pattern_runtime(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    emit_select_runtime(emit_scope, report_scope)
     // The program's finalized forms were already recorded before the header.
-    if error_count(st) != 0 { return FrontCompileResult { success: false, kir: "" } }
-    state_set_snapshot_body_complete(st, 1)
+    if error_count(report_scope) != 0 { return FrontCompileResult { success: false, kir: "" } }
+    state_set_snapshot_body_complete(report_scope, 1)
     if let Some(_) = check {
         if timings != 0 { timing_mark(build_timings, timings, 5) }
         return FrontCompileResult { success: true, kir: "" }
     }
-    buf_push_str(form_builder_of(st).kir_buf, program)
+    buf_push_str(form_builder_of(emit_scope).kir_buf, program)
     if timings != 0 { timing_mark(build_timings, timings, 5) }
-    let kir = buf_as_str(form_builder_of(st).kir_buf)
-    return FrontCompileResult { success: true, kir: if check_result_only { kir } else { kir_deduplicate_locations(kir, (build_plan_of(st).trace_memory != 0)) } }
+    let kir = buf_as_str(form_builder_of(emit_scope).kir_buf)
+    return FrontCompileResult { success: true, kir: if check_result_only { kir } else { kir_deduplicate_locations(kir, (build_plan_of(request_scope).trace_memory != 0)) } }
 }
 
 // ── CLI Driver ────────────────────────────────────────────────────────────────
@@ -469,7 +469,7 @@ struct CliOptions {
     check_capture: Option[Vec[CheckDiagnosticSnapshot]] = None,
     check_verification: Option[Vec[CheckVerification]] = None,
     check_without_kir: bool = false,
-    capture_pir: Option[fn(CompilerState, Vec[String]) -> bool] = None,
+    capture_pir: Option[fn(InputScope, DeclScope, FrameScope, EvalScope, EmitScope, ReportScope, RequestScope, Vec[String]) -> bool] = None,
     build_timings: Option[HostBuildTimings] = None,
     depfile_targets: Option[Vec[String]] = None,
     depfile_arena: Option[ArenaMgr] = None,
@@ -603,15 +603,15 @@ fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, i
 // Chunk IDs track public package contracts. Chunk object keys still include
 // the package sources so a private edit recompiles just its own chunk.
 
-fn wasm_package_contracts(st: CompilerState) -> String {
+fn wasm_package_contracts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) -> String {
     let seen = sym_index_new()
     let out = buf_new()
     let mut i = 0
-    while i < svec_len(source_snapshot_of(st).module_packages) {
-        let name = svec_get(source_snapshot_of(st).module_packages, i)
+    while i < svec_len(source_snapshot_of(input_scope).module_packages) {
+        let name = svec_get(source_snapshot_of(input_scope).module_packages, i)
         if !str_eq(name, "") && !str_starts_with(name, "std.") && sym_index_find(seen, name) < 0 {
             sym_index_insert(seen, name, i)
-            let metadata = canonical_bmeta_with(st, i, 0, false)
+            let metadata = canonical_bmeta_with(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, i, 0, false)
             let prefix = str_len("{\"version\":1,\"fingerprint\":\"")
             let hash = str_slice(metadata, prefix, prefix + 64)
             buf_push_str(out, "; @wasm-package " + name + " " + hash + "\n")
@@ -621,34 +621,34 @@ fn wasm_package_contracts(st: CompilerState) -> String {
     return buf_as_str(out)
 }
 
-fn stage1_c_type(st: CompilerState, ty: i64) -> String {
-    let kind = aggregate_kind(st, ty)
+fn stage1_c_type(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    let kind = aggregate_kind(decl_scope, ty)
     if kind == AGG_ARRAY {
-        return "[" + i64_text(type_component(st, ty, 1)) + "]" + stage1_c_type(st, type_component(st, ty, 0))
+        return "[" + i64_text(type_component(decl_scope, ty, 1)) + "]" + stage1_c_type(input_scope, decl_scope, type_component(decl_scope, ty, 0))
     }
     if kind == AGG_RAW_POINTER {
-        let element = type_component(st, ty, 0)
-        let prefix = if raw_pointer_mutable(st, ty) { "*mut " } else { "*" }
-        return prefix + (if c_layout_type(st, element, true, false, 0) { stage1_c_type(st, element) } else { "void" })
+        let element = type_component(decl_scope, ty, 0)
+        let prefix = if raw_pointer_mutable(decl_scope, ty) { "*mut " } else { "*" }
+        return prefix + (if c_layout_type(input_scope, decl_scope, element, true, false, 0) { stage1_c_type(input_scope, decl_scope, element) } else { "void" })
     }
-    return type_name(st, ty)
+    return type_name(input_scope, decl_scope, ty)
 }
 
-fn stage1_c_alignment(st: CompilerState, subject: i64) -> i64 {
-    let entry = annotation_named(st, subject, "align")
+fn stage1_c_alignment(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> i64 {
+    let entry = annotation_named(decl_scope, subject, "align")
     if entry == 0 { return 0 }
-    return annotation_small_integer(st, ivec_get(entry, 1))
+    return annotation_small_integer(input_scope, ivec_get(entry, 1))
 }
 
-fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Result[void, String] {
+fn stage1_emit_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, kir: String, output: String) -> Result[void, String] {
     return lkp_with_body_source[void](kir, None, |source: LkpBodySource| -> Result[void, String] {
-        let pir = try stage1_verify_pir_source(st, source, svec_get(analysis_index_of(st).snapshot_files, 0), None)
+        let pir = try stage1_verify_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, svec_get(analysis_index_of(report_scope).snapshot_files, 0), None)
         defer pir.destroy()
-        return stage1_write_c_header(st, source.declarations(), pir, output)
+        return stage1_write_c_header(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source.declarations(), pir, output)
     })
 }
 
-fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirModule, output: String) -> Result[void, String] {
+fn stage1_write_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, declarations: LkpModule, pir: PirModule, output: String) -> Result[void, String] {
     let published_exports = try driver_pir_c_exports(pir, declarations)
     defer published_exports.drop()
     let c_records = HashSet[String].create()
@@ -668,57 +668,57 @@ fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirMod
     let seen = sym_index_new()
     let record_types = ivec_new()
     let mut ty = first_aggregate_type()
-    while ty < first_aggregate_type() + ivec_len(type_store_of(st).aggregates) {
-        if aggregate_kind(st, ty) == AGG_C_STRUCT {
-            if c_records.contains(aggregate_name(st, ty)) {
+    while ty < first_aggregate_type() + ivec_len(type_store_of(decl_scope).aggregates) {
+        if aggregate_kind(decl_scope, ty) == AGG_C_STRUCT {
+            if c_records.contains(aggregate_name(decl_scope, ty)) {
                 let _added = ivec_push(record_types, ty)
-                collect_layout_types(st, seen, layout_types, ty)
+                collect_layout_types(decl_scope, seen, layout_types, ty)
             }
         }
         ty += 1
     }
-    let layout = target_layout_open(st, layout_types)
+    let layout = target_layout_open(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layout_types)
     for index in 0..ivec_len(record_types) {
         let ty = ivec_get(record_types, index)
-        let entry = aggregate_entry(st, ty)
+        let entry = aggregate_entry(decl_scope, ty)
         let field_entries = ivec_get(entry, 12)
-        let types = member_types(st, ty)
-        let names = member_names(st, ty)
+        let types = member_types(decl_scope, ty)
+        let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
         let fields = Vec[CHeaderField].new()
         for i in 0..ivec_len(types) {
             let field_type = ivec_get(types, i)
             let subject = ivec_get(ivec_get(field_entries, i), 0)
-            let mut alignment = stage1_c_alignment(st, subject)
+            let mut alignment = stage1_c_alignment(input_scope, decl_scope, subject)
             if i == 0 {
-                let record_alignment = stage1_c_alignment(st, ivec_get(entry, 0) - 1)
+                let record_alignment = stage1_c_alignment(input_scope, decl_scope, ivec_get(entry, 0) - 1)
                 if record_alignment > alignment { alignment = record_alignment }
             }
             if alignment > 1 {
-                let metrics = target_layout_get(st, layout, field_type)
+                let metrics = target_layout_get(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layout, field_type)
                 if ivec_len(metrics) > 1 && alignment < ivec_get(metrics, 1) { alignment = 0 }
             }
             fields.push(CHeaderField {
-                name: svec_get(names, i), type_name: stage1_c_type(st, field_type), alignment: alignment,
+                name: svec_get(names, i), type_name: stage1_c_type(input_scope, decl_scope, field_type), alignment: alignment,
             })
         }
-        records.push(CHeaderRecord { name: aggregate_name(st, ty), fields: fields, repr_c: true })
+        records.push(CHeaderRecord { name: aggregate_name(decl_scope, ty), fields: fields, repr_c: true })
     }
-    for i in 0..ivec_len(decl_table_of(st).declarations) {
-        let declaration = ivec_get(decl_table_of(st).declarations, i)
+    for i in 0..ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
         let id = ivec_get(declaration, 0)
-        let annotation = function_annotation(st, id, "export")
+        let annotation = function_annotation(input_scope, decl_scope, id, "export")
         if annotation == 0 { continue }
-        let symbol = export_symbol(st, annotation, id)
+        let symbol = export_symbol(input_scope, decl_scope, emit_scope, annotation, id)
         if !published_exports.contains(symbol) { continue }
         let names = ivec_get(ivec_get(declaration, 1), 1)
-        let types = fn_param_types(st, id)
+        let types = fn_param_types(decl_scope, id)
         let params = Vec[CHeaderField].new()
         for j in 0..ivec_len(types) {
             params.push(CHeaderField {
-                name: token_text(token_buffer_of(st), ivec_get(names, j)), type_name: stage1_c_type(st, ivec_get(types, j)),
+                name: token_text(token_buffer_of(input_scope), ivec_get(names, j)), type_name: stage1_c_type(input_scope, decl_scope, ivec_get(types, j)),
             })
         }
-        exports.push(CHeaderExport { symbol: symbol, result: stage1_c_type(st, fn_ret(decl_table_of(st), id)), params: params })
+        exports.push(CHeaderExport { symbol: symbol, result: stage1_c_type(input_scope, decl_scope, fn_ret(decl_table_of(decl_scope), id)), params: params })
     }
     let header = try hdd_emit_c_header(records, exports)
     return driver_tool_write(output, header)
@@ -742,65 +742,65 @@ fn stage1_progressive_file(file: String, source: String) -> Vec[DriverToolDiagno
     }
 }
 
-fn stage1_replay_progressive_lints(st: CompilerState, file: String, output: Vec[DriverToolDiagnostic],
+fn stage1_replay_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, file: String, output: Vec[DriverToolDiagnostic],
     findings: Vec[DriverToolDiagnostic]) {
     // Warning policy and expectation tracking belong to the current origin.
     for item in findings {
-        lint_push(st, output, item.code, item.message, file, item.line, item.col,
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, item.code, item.message, file, item.line, item.col,
             item.length, "", 0, 0, "")
     }
 }
 
-fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic], cache: Option[DriverLintSourceCache]) {
+fn stage1_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], cache: Option[DriverLintSourceCache]) {
     let mut index = 0
-    while index < svec_len(analysis_index_of(st).snapshot_files) {
-        let file = svec_get(analysis_index_of(st).snapshot_files, index)
+    while index < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let file = svec_get(analysis_index_of(report_scope).snapshot_files, index)
         if let Some(shared) = cache {
             // Snapshot paths are relative to the entry directory. Independent
             // packages can both contain a file named e.g. "main.kova".
-            let absolute = driver_graph_path(host_path_dirname(st_lint_entry(st)), file)
+            let absolute = driver_graph_path(host_path_dirname(st_lint_entry(report_scope)), file)
             let key = driver_lint_key_part(absolute)
             if shared.files.get(key).is_none() {
                 let arena = shared.arena
                 with (mem: arena) {
-                    let checks = stage1_progressive_file(file, lint_source(st, file))
+                    let checks = stage1_progressive_file(file, lint_source(report_scope, file))
                     let _prior = shared.files.insert(driver_lint_key_part(absolute), checks)
                 }
             }
-            stage1_replay_progressive_lints(st, file, output, shared.files.index_get(key))
+            stage1_replay_progressive_lints(input_scope, decl_scope, frame_scope, report_scope, request_scope, file, output, shared.files.index_get(key))
         } else {
-            let findings = stage1_progressive_file(file, lint_source(st, file))
+            let findings = stage1_progressive_file(file, lint_source(report_scope, file))
             defer findings.drop()
-            stage1_replay_progressive_lints(st, file, output, findings)
+            stage1_replay_progressive_lints(input_scope, decl_scope, frame_scope, report_scope, request_scope, file, output, findings)
         }
         index += 1
     }
 }
 
-fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
+fn stage1_lint_snapshot(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String) -> String {
     let progressive = Vec[DriverToolDiagnostic].new()
     defer progressive.drop()
-    stage1_progressive_lints(st, progressive, None)
-    let perf = if lint_state_of(st).perf_lint_sites != 0 && error_count(st) == 0 {
+    stage1_progressive_lints(input_scope, decl_scope, frame_scope, report_scope, request_scope, progressive, None)
+    let perf = if lint_state_of(report_scope).perf_lint_sites != 0 && error_count(report_scope) == 0 {
         let sites = Vec[DriverToolDiagnostic].new()
         defer sites.drop()
-        stage1_perf_copy_lints(st, path, sites)
+        stage1_perf_copy_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path, sites)
         ",\"perf_lints\":" + lint_snapshot_json(sites)
     } else { "" }
-    let snapshot = semantic_snapshot_with_paths(st, false, false, true)
+    let snapshot = semantic_snapshot_with_paths(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, false, true)
     return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"progressive_lints\":" + lint_snapshot_json(progressive) + perf + "}"
 }
 
 // Only the native frontend can promise that a single analysis covers all
 // loaded siblings. Path-only embedders still receive one call per input.
-fn stage1_lint_package(st: CompilerState, path: String, shared: DriverLintSourceCache) -> i64 {
+fn stage1_lint_package(input_scope: InputScope, report_scope: ReportScope, path: String, shared: DriverLintSourceCache) -> i64 {
     let directory = host_path_dirname(path)
-    let owner = svec_get(source_snapshot_of(st).module_packages, 0)
+    let owner = svec_get(source_snapshot_of(input_scope).module_packages, 0)
     let targets = sym_index_new()
-    for i in 0..svec_len(analysis_index_of(st).snapshot_files) {
-        let record = ivec_get(analysis_index_of(st).snapshot_file_records, i)
+    for i in 0..svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let record = ivec_get(analysis_index_of(report_scope).snapshot_file_records, i)
         if svec_get(ivec_get(record, 0), 1) != owner { continue }
-        let file = svec_get(analysis_index_of(st).snapshot_files, i)
+        let file = svec_get(analysis_index_of(report_scope).snapshot_files, i)
         let member = driver_graph_path(directory, file)
         if host_path_dirname(member) != directory || !driver_source_file(member) { continue }
         shared.members.push(member)
@@ -809,20 +809,20 @@ fn stage1_lint_package(st: CompilerState, path: String, shared: DriverLintSource
     return targets
 }
 
-fn stage1_lint_context(st: CompilerState, path: String, output: DriverLintAnalysisOutput) -> String {
-    hir_modal_check_trap_decisions(st)
+fn stage1_lint_context(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, output: DriverLintAnalysisOutput) -> String {
+    hir_modal_check_trap_decisions(input_scope, decl_scope, frame_scope, report_scope, request_scope)
     let findings = output.findings
-    let body = snapshot_body_facts(st, false)
-    let perf = lint_state_of(st).perf_lint_sites != 0 && error_count(st) == 0
-    if perf { stage1_perf_copy_lints(st, path, findings) }
-    stage1_progressive_lints(st, findings, output.source_cache)
-    hir_lint_collect(st, findings)
-    lint_unfulfilled_expects(st)
-    lint_compiler_diagnostics(st, findings)
+    let body = snapshot_body_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, false)
+    let perf = lint_state_of(report_scope).perf_lint_sites != 0 && error_count(report_scope) == 0
+    if perf { stage1_perf_copy_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path, findings) }
+    stage1_progressive_lints(input_scope, decl_scope, frame_scope, report_scope, request_scope, findings, output.source_cache)
+    hir_lint_collect(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, findings)
+    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
+    lint_compiler_diagnostics(report_scope, findings)
 
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
-    let symbols = snapshot_symbols(st, anchors, svec_new(), false)
-    return "{\"schema_version\":2,\"files\":" + snapshot_files_json(st, false) +
+    let symbols = snapshot_symbols(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, anchors, svec_new(), false)
+    return "{\"schema_version\":2,\"files\":" + snapshot_files_json(input_scope, emit_scope, report_scope, false) +
         ",\"symbols\":" + symbols + ",\"progressive_lints\":[]" +
         (if perf { ",\"perf_lints\":[]" } else { "" }) + body + "}"
 }
@@ -840,37 +840,37 @@ fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64,
                           include_kir_paths: bool, lint_output: Option[DriverLintAnalysisOutput]) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
-    let mut st: CompilerState = st_new(false)
+    let mut st: FrontendOwners = st_new(false)
     defer st_free(st)
-    state_set_check_only(st, flag(is_check_only))
-    state_set_structured_output(st, flag(!is_check_only || want_lints))
-    state_set_json_diagnostics(st, 1)
-    state_set_overlay_handle(st, overlay_handle)
-    state_set_snapshot_schema(st, 2)
-    if want_lints { st = hir_lint_enable(st) }
+    state_set_check_only(st.request_scope, flag(is_check_only))
+    state_set_structured_output(st.request_scope, flag(!is_check_only || want_lints))
+    state_set_json_diagnostics(st.request_scope, 1)
+    state_set_overlay_handle(st.input_scope, overlay_handle)
+    state_set_snapshot_schema(st.request_scope, 2)
+    if want_lints { hir_lint_enable(st.report_scope, st.request_scope) }
     if include_lints == 5 || include_lints == 13 {
-        state_set_lint_package_unit(st, flag(true))
-        st_set_lint_entry(st, entry_path)
-        st_set_serial_perf(st, Some(serial_perf(true)))
+        state_set_lint_package_unit(st.report_scope, flag(true))
+        st_set_lint_entry(st.report_scope, entry_path)
+        st_set_serial_perf(st.request_scope, Some(serial_perf(true)))
     }
-    if include_lints == 13 { state_set_perf_lint_sites(st, ivec_new()) }
+    if include_lints == 13 { state_set_perf_lint_sites(st.report_scope, ivec_new()) }
     // Backend snapshots use the same loader source identities as the compiled KIR.
-    state_set_emit_kir_locs(st, flag(include_kir_paths || want_lints && (lint_state_of(st).lint_package_unit != 0)))
+    state_set_emit_kir_locs(st.request_scope, flag(include_kir_paths || want_lints && (lint_state_of(st.report_scope).lint_package_unit != 0)))
     let starts: i64 = ivec_new()
-    if load_program(st, entry_path, starts, project) {
+    if load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, entry_path, starts, project) {
         if let Some(output) = lint_output {
             if let Some(shared) = output.source_cache {
-                if svec_len(source_snapshot_of(st).module_packages) > 0 {
-                    state_set_lint_target_files(st, stage1_lint_package(st, entry_path, shared))
+                if svec_len(source_snapshot_of(st.input_scope).module_packages) > 0 {
+                    state_set_lint_target_files(st.report_scope, stage1_lint_package(st.input_scope, st.report_scope, entry_path, shared))
                 }
             }
         }
-        if error_count(st) == 0 {
-            let _kir: String = compile_program_to_kir(st, starts, 0, false, None)
+        if error_count(st.report_scope) == 0 {
+            let _kir: String = compile_program_to_kir(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, 0, false, None)
         }
     }
-    if let Some(findings) = lint_output { return stage1_lint_context(st, entry_path, findings) }
-    if is_check_only { return semantic_check_snapshot(st, want_lints, false) }
-    if include_lints == 5 || include_lints == 13 { return stage1_lint_snapshot(st, entry_path) }
-    return semantic_snapshot_with_paths(st, false, include_kir_paths, false)
+    if let Some(findings) = lint_output { return stage1_lint_context(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, entry_path, findings) }
+    if is_check_only { return semantic_check_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, want_lints, false) }
+    if include_lints == 5 || include_lints == 13 { return stage1_lint_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, entry_path) }
+    return semantic_snapshot_with_paths(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, false, include_kir_paths, false)
 }

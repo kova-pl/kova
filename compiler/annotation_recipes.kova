@@ -9,19 +9,19 @@ import std.collections.{Vec}
 
 // Keep annotation syntax available to synthesized methods without changing
 // the declaration or expression grammar used to check those methods.
-fn source_tokens(st: CompilerState, first: i64, end: i64) -> String {
-    return source_tokens_prefixed(st, first, end, "", 0)
+fn source_tokens(input_scope: InputScope, first: i64, end: i64) -> String {
+    return source_tokens_prefixed(input_scope, first, end, "", 0)
 }
 
-fn source_tokens_prefixed(st: CompilerState, first: i64, end: i64, prefix: String, positions: i64) -> String {
+fn source_tokens_prefixed(input_scope: InputScope, first: i64, end: i64, prefix: String, positions: i64) -> String {
     let out: i64 = buf_new()
     let mut i: i64 = first
     while i < end {
-        let kind: i64 = ivec_get(token_buffer_of(st).tok_kinds, i)
-        let text: String = token_text(token_buffer_of(st), i)
-        let previous: i64 = ivec_get(token_buffer_of(st).tok_kinds, i - 1)
+        let kind: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i)
+        let text: String = token_text(token_buffer_of(input_scope), i)
+        let previous: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i - 1)
         if i > first && kind != 25 && kind != 26 && kind != 27 && kind != 28 && previous != 26 {
-            if token_line(token_buffer_of(st), i) != token_line(token_buffer_of(st), i - 1) {
+            if token_line(token_buffer_of(input_scope), i) != token_line(token_buffer_of(input_scope), i - 1) {
                 buf_push_byte(out, 10)
             } else {
                 buf_push_byte(out, 32)
@@ -31,7 +31,7 @@ fn source_tokens_prefixed(st: CompilerState, first: i64, end: i64, prefix: Strin
         if kind == 3 {
             buf_push_str(out, "\"" + text + "\"")
         } else if kind == 5 {
-            buf_push_str(out, source_char(annotation_small_integer(st, i)))
+            buf_push_str(out, source_char(annotation_small_integer(input_scope, i)))
         } else if kind == 24 {
             buf_push_str(out, text + "\"")
         } else if kind == 25 {
@@ -99,14 +99,14 @@ fn source_char(value: i64) -> String {
     return buf_as_str(out)
 }
 
-fn recipe_method(st: CompilerState, ty: i64, pos: i64, name: String, methods: i64) -> bool {
-    let target: String = method_name(st, ty, name)
-    let declaration = ivec_get(aggregate_entry(st, ty), 0)
-    let generic_impl = aggregate_arguments(st, ty) != 0 &&
-        lookup_function_template(specialization_queue_of(st), impl_template_name(package_declaration_name(st, declaration), name)) != 0
-    if generic_impl || lookup_fn(decl_table_of(st), target) >= 0 || lookup_function_template(specialization_queue_of(st), target) != 0 ||
+fn recipe_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, name: String, methods: i64) -> bool {
+    let target: String = method_name(input_scope, decl_scope, ty, name)
+    let declaration = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    let generic_impl = aggregate_arguments(decl_scope, ty) != 0 &&
+        lookup_function_template(specialization_queue_of(decl_scope), impl_template_name(package_declaration_name(input_scope, decl_scope, emit_scope, declaration), name)) != 0
+    if generic_impl || lookup_fn(decl_table_of(decl_scope), target) >= 0 || lookup_function_template(specialization_queue_of(decl_scope), target) != 0 ||
         pattern_keys_have(methods, name) {
-        report_error_at(st, pos, "E0825", "derived method `" + name + "` collides with an existing method")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0825", "derived method `" + name + "` collides with an existing method")
         return false
     }
     let _method: i64 = svec_push(methods, name)
@@ -114,16 +114,15 @@ fn recipe_method(st: CompilerState, ty: i64, pos: i64, name: String, methods: i6
 }
 
 fn validate_constraint(vm: ComptimeVM, arg: i64, ty: i64) -> ComptimeValue {
-    let st: CompilerState = vm.st
     let start: i64 = ivec_get(arg, 1)
     let end: i64 = ivec_get(arg, 2)
-    let saved: i64 = cur_pos(st)
-    set_pos(st, start)
+    let saved: i64 = cur_pos(vm.frame_scope)
+    set_pos(vm.frame_scope, start)
     let value: ComptimeValue = comptime_evaluate_span(vm, end, 0)
-    if cur_pos(st) != end {
+    if cur_pos(vm.frame_scope) != end {
         comptime_fail(vm, start, "E0820", "expected a compile-time constraint value")
     }
-    set_pos(st, saved)
+    set_pos(vm.frame_scope, saved)
     if is_float_type(ty) && is_integer_type(value.ty) { return value }
     return comptime_coerce(vm, start, ty, value)
 }
@@ -148,8 +147,8 @@ fn append_validation(out: i64, condition: String, message: String) {
     buf_push_str(out, "if " + condition + " { failures = failures + " + kir_quote(message + "\n") + " }\n")
 }
 
-fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: String, entry: i64) {
-    let args: i64 = annotation_arguments(token_buffer_of(st), entry)
+fn field_validation(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, body: i64, field: i64, ty: i64, name: String, entry: i64) {
+    let args: i64 = annotation_arguments(token_buffer_of(input_scope), entry)
     let position: i64 = ivec_get(entry, 0)
     let mut min_bound: i64 = 0
     let mut max_bound: i64 = 0
@@ -163,25 +162,25 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
     let subject: String = "self." + name
     let mut i: i64 = 0
     if ivec_len(args) == 0 {
-        report_error_at(st, position, "E0820", "`@validate` requires a field constraint")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0820", "`@validate` requires a field constraint")
     }
     while i < ivec_len(args) {
         let arg: i64 = ivec_get(args, i)
         let label: i64 = ivec_get(arg, 0)
-        let mut rule: String = token_text(token_buffer_of(st), label)
-        if label < 0 { rule = annotation_word_argument(st, arg) }
+        let mut rule: String = token_text(token_buffer_of(input_scope), label)
+        if label < 0 { rule = annotation_word_argument(input_scope, arg) }
         let first: i64 = ivec_get(arg, 1)
         let last: i64 = ivec_get(arg, 2)
         if pattern_keys_have(seen, rule) {
-            report_error_at(st, position, "E0820", "duplicate validation constraint `" + rule + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0820", "duplicate validation constraint `" + rule + "`")
         } else if (str_eq(rule, "min") || str_eq(rule, "max")) && label >= 0 && is_numeric_type(ty) {
-            let saved: i64 = diagnostic_scope_of(st).diagnostic_context
-            state_set_diagnostic_context(st, 1)
-            let vm: ComptimeVM = comptime_vm(st)
+            let saved: i64 = diagnostic_scope_of(report_scope).diagnostic_context
+            state_set_diagnostic_context(report_scope, 1)
+            let vm: ComptimeVM = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
             let value: ComptimeValue = validate_constraint(vm, arg, ty)
-            state_set_diagnostic_context(st, saved)
+            state_set_diagnostic_context(report_scope, saved)
             if read_state_cell(vm.failed) == 0 {
-                let literal: String = source_tokens(st, first, last)
+                let literal: String = source_tokens(input_scope, first, last)
                 if str_eq(rule, "min") {
                     min_bound = arg
                     lower = value
@@ -193,14 +192,14 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
                 }
             }
         } else if (str_eq(rule, "min_len") || str_eq(rule, "max_len")) && label >= 0 && ty == 1 {
-            let saved: i64 = diagnostic_scope_of(st).diagnostic_context
-            state_set_diagnostic_context(st, 1)
-            let vm: ComptimeVM = comptime_vm(st)
+            let saved: i64 = diagnostic_scope_of(report_scope).diagnostic_context
+            state_set_diagnostic_context(report_scope, 1)
+            let vm: ComptimeVM = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
             let value: ComptimeValue = validate_constraint(vm, arg, 0)
-            state_set_diagnostic_context(st, saved)
+            state_set_diagnostic_context(report_scope, saved)
             if read_state_cell(vm.failed) == 0 {
                 if value.bits < 0 {
-                    report_error_at(st, first, "E0820", "length bound must be nonnegative")
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, first, "E0820", "length bound must be nonnegative")
                 } else {
                     let length: String = "(" + subject + ").len()"
                     if str_eq(rule, "min_len") {
@@ -215,39 +214,39 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
                 }
             }
         } else if str_eq(rule, "non_empty") && ty == 1 &&
-            (label < 0 || (first + 1 == last && (str_eq(token_text(token_buffer_of(st), first), "true") || str_eq(token_text(token_buffer_of(st), first), "false")))) {
-            if label < 0 || str_eq(token_text(token_buffer_of(st), first), "true") {
+            (label < 0 || (first + 1 == last && (str_eq(token_text(token_buffer_of(input_scope), first), "true") || str_eq(token_text(token_buffer_of(input_scope), first), "false")))) {
+            if label < 0 || str_eq(token_text(token_buffer_of(input_scope), first), "true") {
                 append_validation(body, subject + " == \"\"", name + " violates non_empty")
             }
         } else {
-            report_error_at(st, position, "E0820", "invalid validation constraint `" + rule + "` for " + type_name(st, ty))
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0820", "invalid validation constraint `" + rule + "` for " + type_name(input_scope, decl_scope, ty))
         }
         let _rule: i64 = svec_push(seen, rule)
         i += 1
     }
     if min_bound != 0 && max_bound != 0 && !constraint_order(ty, lower, upper) {
-        report_error_at(st, field, "E0820", "minimum bound exceeds maximum bound")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, field, "E0820", "minimum bound exceeds maximum bound")
     }
     if min_len != 0 && max_len != 0 && min_size > max_size {
-        report_error_at(st, field, "E0820", "minimum length exceeds maximum length")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, field, "E0820", "minimum length exceeds maximum length")
     }
 }
 
-fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
-    let entry: i64 = aggregate_entry(st, ty)
+fn recipes_for_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, body: i64, methods: i64) {
+    let entry: i64 = aggregate_entry(decl_scope, ty)
     let pos: i64 = ivec_get(entry, 0)
-    let records: i64 = annotations_at(annotation_table_of(st), pos - 1)
+    let records: i64 = annotations_at(annotation_table_of(decl_scope), pos - 1)
     let constraints: i64 = buf_new()
     let fields: i64 = ivec_get(entry, 12)
     let mut i: i64 = 0
     let mut validation_pos: i64 = -1
     while i < ivec_len(fields) {
         let field: i64 = ivec_get(ivec_get(fields, i), 0)
-        let name: String = token_text(token_buffer_of(st), field)
-        let field_ty: i64 = ivec_get(member_types(st, ty), i)
-        let validation: i64 = annotation_named(st, field, "validate")
+        let name: String = token_text(token_buffer_of(input_scope), field)
+        let field_ty: i64 = ivec_get(member_types(decl_scope, ty), i)
+        let validation: i64 = annotation_named(decl_scope, field, "validate")
         if validation != 0 {
-            field_validation(st, constraints, field, field_ty, name, validation)
+            field_validation(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, constraints, field, field_ty, name, validation)
             validation_pos = ivec_get(validation, 0)
         }
         i += 1
@@ -261,7 +260,7 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
         }
         i += 1
     }
-    if validation_pos >= 0 && recipe_method(st, ty, validation_pos, "validate", methods) {
+    if validation_pos >= 0 && recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, validation_pos, "validate", methods) {
         buf_push_str(body, "pub fn validate(self) -> Result[void, String] {\nlet mut failures = \"\"\n")
         buf_push_str(body, buf_as_str(constraints))
         buf_push_str(body, "if failures != \"\" { return Err(failures) }\nreturn Ok(void)\n}\n")
@@ -281,15 +280,15 @@ fn error_template_index(text: String) -> i64 {
     return value
 }
 
-fn error_template(st: CompilerState, entry: i64, types: i64, names: i64) -> String {
+fn error_template(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, types: i64, names: i64) -> String {
     let position: i64 = ivec_get(entry, 0)
-    let arg: i64 = ivec_get(annotation_arguments(token_buffer_of(st), entry), 0)
-    if !annotation_string_argument(token_buffer_of(st), arg) || ivec_get(arg, 0) >= 0 ||
-        ivec_len(annotation_arguments(token_buffer_of(st), entry)) != 1 {
-        report_error_at(st, position, "E0822", "`@error` requires one string template")
+    let arg: i64 = ivec_get(annotation_arguments(token_buffer_of(input_scope), entry), 0)
+    if !annotation_string_argument(token_buffer_of(input_scope), arg) || ivec_get(arg, 0) >= 0 ||
+        ivec_len(annotation_arguments(token_buffer_of(input_scope), entry)) != 1 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0822", "`@error` requires one string template")
         return "\"\""
     }
-    let text: String = token_text(token_buffer_of(st), ivec_get(arg, 1))
+    let text: String = token_text(token_buffer_of(input_scope), ivec_get(arg, 1))
     let out: i64 = buf_new()
     buf_push_str(out, "f\"")
     let mut i: i64 = 0
@@ -317,7 +316,7 @@ fn error_template(st: CompilerState, entry: i64, types: i64, names: i64) -> Stri
             }
             if index < 0 || index >= ivec_len(types) || str_at(text, stop) != 125 ||
                 !template_accepts(ivec_get(types, index), spec) {
-                report_error_at(st, position, "E0822", "invalid error template payload reference `" + word + "`")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0822", "invalid error template payload reference `" + word + "`")
                 return "\"\""
             }
             buf_push_str(out, "{payload" + i64_text(index))
@@ -325,7 +324,7 @@ fn error_template(st: CompilerState, entry: i64, types: i64, names: i64) -> Stri
             buf_push_byte(out, 125)
             i = stop + 1
         } else if byte == 125 {
-            report_error_at(st, position, "E0822", "stray brace in error template")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0822", "stray brace in error template")
             return "\"\""
         } else {
             buf_push_byte(out, byte)
@@ -336,25 +335,25 @@ fn error_template(st: CompilerState, entry: i64, types: i64, names: i64) -> Stri
     return buf_as_str(out)
 }
 
-fn recipes_for_enum(st: CompilerState, ty: i64, body: i64, methods: i64) {
-    let entry: i64 = aggregate_entry(st, ty)
+fn recipes_for_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, body: i64, methods: i64) {
+    let entry: i64 = aggregate_entry(decl_scope, ty)
     let variants: i64 = ivec_get(entry, 12)
-    let names: i64 = member_names(st, ty)
+    let names: i64 = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let out: i64 = buf_new()
     let mut position: i64 = -1
     let mut i: i64 = 0
     while i < ivec_len(variants) {
         let info: i64 = ivec_get(variants, i)
         let pos: i64 = ivec_get(info, 0)
-        let record: i64 = annotation_named(st, pos, "error")
-        let payload: i64 = ivec_get(member_types(st, ty), i)
+        let record: i64 = annotation_named(decl_scope, pos, "error")
+        let payload: i64 = ivec_get(member_types(decl_scope, ty), i)
         let name: String = svec_get(names, i)
-        let mut rendered: String = kir_quote(aggregate_name(st, ty) + "." + name)
+        let mut rendered: String = kir_quote(aggregate_name(decl_scope, ty) + "." + name)
         if record != 0 {
             position = ivec_get(record, 0)
-            rendered = error_template(st, record, payload, ivec_get(info, 3))
+            rendered = error_template(input_scope, frame_scope, report_scope, request_scope, record, payload, ivec_get(info, 3))
         }
-        let sensitive = sensitive_member(st, ty, i)
+        let sensitive = sensitive_member(decl_scope, ty, i)
         if sensitive { rendered = kir_quote("[REDACTED]") }
         buf_push_str(out, "." + name)
         let mut j: i64 = 0
@@ -367,18 +366,18 @@ fn recipes_for_enum(st: CompilerState, ty: i64, body: i64, methods: i64) {
         buf_push_str(out, " => " + rendered + ",\n")
         i += 1
     }
-    if position >= 0 && recipe_method(st, ty, position, "error_message", methods) {
+    if position >= 0 && recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, position, "error_message", methods) {
         buf_push_str(body, "pub fn error_message(self) -> String { return match self {\n")
         buf_push_str(body, buf_as_str(out))
         buf_push_str(body, "} }\n")
     }
 }
 
-fn derived_recipe_reaches(st: CompilerState, ty: i64, recipe: String, visited: i64, depth: i64) -> bool {
-    let owner: i64 = pointee_type(st, ty)
-    if !is_struct_type(st, owner) { return false }
-    let pos: i64 = ivec_get(aggregate_entry(st, owner), 0)
-    if !has_derive_recipe(st, pos - 1, recipe) { return false }
+fn derived_recipe_reaches(input_scope: InputScope, decl_scope: DeclScope, ty: i64, recipe: String, visited: i64, depth: i64) -> bool {
+    let owner: i64 = pointee_type(decl_scope, ty)
+    if !is_struct_type(decl_scope, owner) { return false }
+    let pos: i64 = ivec_get(aggregate_entry(decl_scope, owner), 0)
+    if !has_derive_recipe(input_scope, decl_scope, pos - 1, recipe) { return false }
     if depth >= 128 || contains_number(visited, owner) { return true }
     let next: i64 = ivec_new()
     let mut i: i64 = 0
@@ -387,25 +386,25 @@ fn derived_recipe_reaches(st: CompilerState, ty: i64, recipe: String, visited: i
         i += 1
     }
     let _owner: i64 = ivec_push(next, owner)
-    let fields: i64 = member_types(st, owner)
+    let fields: i64 = member_types(decl_scope, owner)
     i = 0
     while i < ivec_len(fields) {
-        if derived_recipe_reaches(st, ivec_get(fields, i), recipe, next, depth + 1) { return true }
+        if derived_recipe_reaches(input_scope, decl_scope, ivec_get(fields, i), recipe, next, depth + 1) { return true }
         i += 1
     }
     return false
 }
 
-fn has_derive_recipe(st: CompilerState, subject: i64, recipe: String) -> bool {
-    let records: i64 = annotations_at(annotation_table_of(st), subject)
+fn has_derive_recipe(input_scope: InputScope, decl_scope: DeclScope, subject: i64, recipe: String) -> bool {
+    let records: i64 = annotations_at(annotation_table_of(decl_scope), subject)
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let record: i64 = ivec_get(records, i)
         if str_eq(annotation_name(record), "derive") {
-            let args: i64 = annotation_arguments(token_buffer_of(st), record)
+            let args: i64 = annotation_arguments(token_buffer_of(input_scope), record)
             let mut j: i64 = 0
             while j < ivec_len(args) {
-                if str_eq(annotation_word_argument(st, ivec_get(args, j)), recipe) { return true }
+                if str_eq(annotation_word_argument(input_scope, ivec_get(args, j)), recipe) { return true }
                 j += 1
             }
         }
@@ -414,10 +413,10 @@ fn has_derive_recipe(st: CompilerState, subject: i64, recipe: String) -> bool {
     return false
 }
 
-fn recipe_module(st: CompilerState, source: String, file: String, owner: String, internal: i64) -> i64 {
-    let start: i64 = ivec_len(token_buffer_of(st).tok_kinds)
-    lex_module_source(st, source, file, None, internal != 0)
-    register_recipe_module(source_snapshot_of(st), start, owner, internal)
+fn recipe_module(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, source: String, file: String, owner: String, internal: i64) -> i64 {
+    let start: i64 = ivec_len(token_buffer_of(input_scope).tok_kinds)
+    lex_module_source(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, file, None, internal != 0)
+    register_recipe_module(source_snapshot_of(input_scope), start, owner, internal)
     return start
 }
 
@@ -430,43 +429,43 @@ fn register_recipe_module(domain: FrontendSourceSnapshot, start: i64, owner: Str
     let _internal: i64 = ivec_push(domain.internal_source_modules, internal)
 }
 
-fn recipe_type_name(st: CompilerState, ty: i64) -> String {
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
-    return if qualified_package(st, token_package(source_snapshot_of(st), pos)) { token_text(token_buffer_of(st), pos) }
-        else { aggregate_name(st, ty) }
+fn recipe_type_name(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64) -> String {
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    return if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) { token_text(token_buffer_of(input_scope), pos) }
+        else { aggregate_name(decl_scope, ty) }
 }
 
-fn recipe_module_imports(st: CompilerState, original: i64, generated: i64) {
-    let count = package_import_count(st)
+fn recipe_module_imports(input_scope: InputScope, original: i64, generated: i64) {
+    let count = package_import_count(input_scope)
     for i in 0..count {
-        let binding = package_import_at(st, i)
+        let binding = package_import_at(input_scope, i)
         if binding.module == original {
-            let index = append_package_import(st, PackageImport { module: generated, position: binding.position,
+            let index = append_package_import(input_scope, PackageImport { module: generated, position: binding.position,
                 end: binding.end, owner: binding.owner, path: binding.path, binding: binding.binding,
                 item: binding.item, compat_module: binding.compat_module, distribution: binding.distribution })
-            sym_index_insert(import_table_of(st).package_import_index, package_import_key(generated, binding.binding), index)
+            sym_index_insert(import_table_of(input_scope).package_import_index, package_import_key(generated, binding.binding), index)
         }
     }
 }
 
-fn install_format_trait(st: CompilerState, starts: i64, pos: i64, name: String, method: String) {
-    if lookup_trait(st, name) >= 0 { return }
-    if lookup_aggregate(st, name) >= 0 || lookup_type_alias(st, name) != 0 {
-        report_error_at(st, pos, "E0827", "derived " + name + " requires a trait named `" + name + "`")
+fn install_format_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, pos: i64, name: String, method: String) {
+    if lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name) >= 0 { return }
+    if lookup_aggregate(decl_scope, name) >= 0 || lookup_type_alias(input_scope, decl_scope, emit_scope, name) != 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "derived " + name + " requires a trait named `" + name + "`")
         return
     }
     let source: String = "pub trait " + name + " { pub fn " + method + "(self) -> String }\n"
-    let start: i64 = recipe_module(st, source, "<built-in " + name + ">", "std.derive", 1)
-    collect_aggregate_names(st, start)
+    let start: i64 = recipe_module(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, "<built-in " + name + ">", "std.derive", 1)
+    collect_aggregate_names(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, start)
     let _start: i64 = ivec_push(starts, start)
 }
 
 // Keep the prelude in its own namespace even in legacy, unqualified builds.
-fn install_drop_prelude(st: CompilerState, starts: i64) {
+fn install_drop_prelude(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64) {
     let source = "pub trait Drop { pub fn drop(move self) -> void }\n" +
         "pub fn drop[T](move x: T) -> void {}\n"
-    state_set_drop_module(st, ivec_len(source_snapshot_of(st).module_starts))
-    let start = recipe_module(st, source, "<built-in Drop>", "std.prelude", 1)
+    state_set_drop_module(emit_scope, ivec_len(source_snapshot_of(input_scope).module_starts))
+    let start = recipe_module(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, "<built-in Drop>", "std.prelude", 1)
     let _start = ivec_push(starts, start)
 }
 
@@ -474,20 +473,20 @@ fn builtin_drop_trait(domain: FrontendHelperNeeds) -> i64 {
     return domain.drop_trait
 }
 
-fn install_format_traits(st: CompilerState, starts: i64) {
-    for i in 0..ivec_len(specialization_queue_of(st).aggregate_templates) {
-        let pos = ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i), 0) - 1
-        if has_derive_recipe(st, pos, "Display") { install_format_trait(st, starts, pos, "Display", "to_string") }
-        if has_derive_recipe(st, pos, "Debug") { install_format_trait(st, starts, pos, "Debug", "debug_str") }
+fn install_format_traits(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64) {
+    for i in 0..ivec_len(specialization_queue_of(decl_scope).aggregate_templates) {
+        let pos = ivec_get(ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i), 0) - 1
+        if has_derive_recipe(input_scope, decl_scope, pos, "Display") { install_format_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, pos, "Display", "to_string") }
+        if has_derive_recipe(input_scope, decl_scope, pos, "Debug") { install_format_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, pos, "Debug", "debug_str") }
     }
-    let end: i64 = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st)))
+    let end: i64 = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope)))
     let mut ty: i64 = first_aggregate_type()
     while ty < end {
-        let kind: i64 = aggregate_kind(st, ty)
+        let kind: i64 = aggregate_kind(decl_scope, ty)
         if kind >= 1 && kind <= 3 {
-            let pos: i64 = ivec_get(aggregate_entry(st, ty), 0) - 1
-            if has_derive_recipe(st, pos, "Display") { install_format_trait(st, starts, pos, "Display", "to_string") }
-            if has_derive_recipe(st, pos, "Debug") { install_format_trait(st, starts, pos, "Debug", "debug_str") }
+            let pos: i64 = ivec_get(aggregate_entry(decl_scope, ty), 0) - 1
+            if has_derive_recipe(input_scope, decl_scope, pos, "Display") { install_format_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, pos, "Display", "to_string") }
+            if has_derive_recipe(input_scope, decl_scope, pos, "Debug") { install_format_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, pos, "Debug", "debug_str") }
         }
         ty += 1
     }
@@ -495,193 +494,193 @@ fn install_format_traits(st: CompilerState, starts: i64) {
 
 fn recipe_payload_name(index: i64) -> String { return "__payload" + i64_text(index) }
 
-fn format_recipe_trait(st: CompilerState, pos: i64, name: String, method: String) -> i64 {
-    let trait_ty = lookup_trait(st, name)
-    let signatures = member_types(st, trait_ty)
+fn format_recipe_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, method: String) -> i64 {
+    let trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name)
+    let signatures = member_types(decl_scope, trait_ty)
     let signature = ivec_get(signatures, 0)
-    if trait_ty < 0 || lookup_member(st, trait_ty, method) != 0 || ivec_len(signatures) != 1 ||
+    if trait_ty < 0 || lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty, method) != 0 || ivec_len(signatures) != 1 ||
         ivec_get(signature, 3) == 0 || ivec_len(ivec_get(signature, 0)) != 1 || ivec_get(signature, 6) != 1 ||
-        mutable_dyn_method(signature) || declared_effect_mask(trait_method_flags(st, trait_ty, 0)) != 0 {
-        report_error_at(st, pos, "E0827", "derive requires `" + name + "." + method + "(self) -> String`")
+        mutable_dyn_method(signature) || declared_effect_mask(trait_method_flags(decl_scope, trait_ty, 0)) != 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "derive requires `" + name + "." + method + "(self) -> String`")
         return -1
     }
     return trait_ty
 }
 
-fn derive_known_recipe(st: CompilerState, pos: i64, recipe: String) -> bool {
+fn derive_known_recipe(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, recipe: String) -> bool {
     if recipe == "Eq" || recipe == "Hash" || recipe == "Clone" || recipe == "Debug" ||
         recipe == "Display" || recipe == "Json" || layout_witness_recipe(recipe) { return true }
     let message = if recipe == "Cli" || recipe == "copy_from" {
         "`@derive(" + recipe + ")` was removed in the v1.0 kernel"
     } else { "unknown derive recipe `" + recipe + "`" }
-    report_error_at(st, pos, "E0827", message)
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", message)
     return false
 }
 
-fn derive_validate_names(st: CompilerState, subject: i64) {
-    let records = annotations_at(annotation_table_of(st), subject)
+fn derive_validate_names(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, subject: i64) {
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
     for i in 0..ivec_len(records) {
         let record = ivec_get(records, i)
         if annotation_name(record) != "derive" { continue }
         let pos = ivec_get(record, 0)
-        let args = annotation_arguments(token_buffer_of(st), record)
+        let args = annotation_arguments(token_buffer_of(input_scope), record)
         if ivec_len(args) == 0 {
-            report_error_at(st, pos, "E0827", "`@derive` requires a recipe name")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "`@derive` requires a recipe name")
         }
         for j in 0..ivec_len(args) {
-            let _known = derive_known_recipe(st, pos, annotation_word_argument(st, ivec_get(args, j)))
+            let _known = derive_known_recipe(input_scope, frame_scope, report_scope, request_scope, pos, annotation_word_argument(input_scope, ivec_get(args, j)))
         }
     }
 }
 
-fn synthesize_recipe(st: CompilerState, ty: i64, pos: i64, recipe: String, methods: i64,
+fn synthesize_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, recipe: String, methods: i64,
                      body: Vec[DerivePiece], impls: Vec[DerivePiece]) {
     if layout_witness_recipe(recipe) {
-        validate_layout_derive(st, ty, pos, recipe)
+        validate_layout_derive(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, recipe)
         return
     }
     if recipe == "Json" {
-        append_json_recipe(st, ty, pos, body, methods)
+        append_json_recipe(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, body, methods)
         return
     }
     let method = if recipe == "Eq" { "eq" } else if recipe == "Hash" { "hash" } else if recipe == "Clone" { "clone" }
         else if recipe == "Debug" { "debug_str" } else { "to_string" }
     if (recipe == "Eq" || recipe == "Debug" || recipe == "Display") &&
-        derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
-        report_error_at(st, pos, "E0826", "recursive " + recipe + " derive")
+        derived_recipe_reaches(input_scope, decl_scope, ty, recipe, ivec_new(), 0) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0826", "recursive " + recipe + " derive")
         return
     }
-    if !recipe_method(st, ty, pos, method, methods) { return }
+    if !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, method, methods) { return }
     let owner = DeriveArg.Type(ty)
     if recipe == "Eq" {
-        if aggregate_arguments(st, ty) != 0 && !derive_check_members(st, ty, pos, recipe, method, 2) { return }
+        if aggregate_arguments(decl_scope, ty) != 0 && !derive_check_members(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, pos, recipe, method, 2) { return }
         derive_emit(body, "pub fn eq(self, other: @) -> bool { return self == other }\n", [owner])
     } else if recipe == "Hash" || recipe == "Clone" {
-        if !derive_check_members(st, ty, pos, recipe, method, 0) { return }
-        derive_clone_or_hash(st, body, ty, recipe == "Clone")
+        if !derive_check_members(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, pos, recipe, method, 0) { return }
+        derive_clone_or_hash(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, body, ty, recipe == "Clone")
     } else {
-        derive_format(st, impls, ty, pos, recipe == "Debug")
+        derive_format(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, impls, ty, pos, recipe == "Debug")
     }
 }
 
-fn synthesize_derives(st: CompilerState, ty: i64, pos: i64) {
-    let records = annotations_at(annotation_table_of(st), pos - 1)
+fn synthesize_derives(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64) {
+    let records = annotations_at(annotation_table_of(decl_scope), pos - 1)
     let body = Vec[DerivePiece].create()
     defer body.drop()
     let impls = Vec[DerivePiece].create()
     defer impls.drop()
     let methods = svec_new()
-    let before = error_count(st)
+    let before = error_count(report_scope)
     derive_emit(body, "impl @ {\n", [DeriveArg.Type(ty)])
     for i in 0..ivec_len(records) {
         let record = ivec_get(records, i)
         if annotation_name(record) != "derive" { continue }
-        let args = annotation_arguments(token_buffer_of(st), record)
+        let args = annotation_arguments(token_buffer_of(input_scope), record)
         for j in 0..ivec_len(args) {
-            let recipe = annotation_word_argument(st, ivec_get(args, j))
-            synthesize_recipe(st, ty, ivec_get(record, 0), recipe, methods, body, impls)
+            let recipe = annotation_word_argument(input_scope, ivec_get(args, j))
+            synthesize_recipe(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, ivec_get(record, 0), recipe, methods, body, impls)
         }
     }
-    if svec_len(methods) == 0 || error_count(st) != before { return }
+    if svec_len(methods) == 0 || error_count(report_scope) != before { return }
     derive_emit(body, "}\n", [])
     derive_append(body, DeriveArg.Code(impls))
-    let original = token_package(source_snapshot_of(st), pos)
-    let start = ivec_len(token_buffer_of(st).tok_kinds)
-    let file = svec_get(token_buffer_of(st).tok_files, pos) + " (derived " + diagnostic_type_name(st, ty) + ")"
-    lower_derive_tokens(st, body, file)
-    register_recipe_module(source_snapshot_of(st), start, package_name(st, pos), ivec_get(source_snapshot_of(st).internal_source_modules, original))
-    if qualified_package(st, original) { recipe_module_imports(st, original, token_package(source_snapshot_of(st), start)) }
-    let saved = cur_pos(st)
-    let parameters = instantiation_frame_of(st).active_type_params
-    let arguments = instantiation_frame_of(st).active_type_args
-    let trait_ty = instantiation_frame_of(st).active_trait
-    let implementation = instantiation_frame_of(st).active_impl
-    let impl_owner = instantiation_frame_of(st).active_impl_owner
-    state_set_active_type_params(st, 0)
-    state_set_active_type_args(st, 0)
-    state_set_active_trait(st, -1)
-    state_set_active_impl(st, 0)
-    state_set_active_impl_owner(st, -1)
-    collect_signatures(st, start, ivec_new())
-    state_set_active_type_params(st, parameters)
-    state_set_active_type_args(st, arguments)
-    state_set_active_trait(st, trait_ty)
-    state_set_active_impl(st, implementation)
-    state_set_active_impl_owner(st, impl_owner)
-    set_pos(st, saved)
+    let original = token_package(source_snapshot_of(input_scope), pos)
+    let start = ivec_len(token_buffer_of(input_scope).tok_kinds)
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos) + " (derived " + diagnostic_type_name(input_scope, decl_scope, ty) + ")"
+    lower_derive_tokens(input_scope, decl_scope, report_scope, request_scope, body, file)
+    register_recipe_module(source_snapshot_of(input_scope), start, package_name(input_scope, pos), ivec_get(source_snapshot_of(input_scope).internal_source_modules, original))
+    if qualified_package(input_scope, emit_scope, original) { recipe_module_imports(input_scope, original, token_package(source_snapshot_of(input_scope), start)) }
+    let saved = cur_pos(frame_scope)
+    let parameters = instantiation_frame_of(frame_scope).active_type_params
+    let arguments = instantiation_frame_of(frame_scope).active_type_args
+    let trait_ty = instantiation_frame_of(frame_scope).active_trait
+    let implementation = instantiation_frame_of(frame_scope).active_impl
+    let impl_owner = instantiation_frame_of(frame_scope).active_impl_owner
+    state_set_active_type_params(frame_scope, 0)
+    state_set_active_type_args(frame_scope, 0)
+    state_set_active_trait(frame_scope, -1)
+    state_set_active_impl(frame_scope, 0)
+    state_set_active_impl_owner(frame_scope, -1)
+    collect_signatures(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, start, ivec_new())
+    state_set_active_type_params(frame_scope, parameters)
+    state_set_active_type_args(frame_scope, arguments)
+    state_set_active_trait(frame_scope, trait_ty)
+    state_set_active_impl(frame_scope, implementation)
+    state_set_active_impl_owner(frame_scope, impl_owner)
+    set_pos(frame_scope, saved)
 }
 
-fn synthesize_pending_generic_derives(st: CompilerState) {
-    let mut ty = specialization_queue_of(st).generic_derive_cursor
+fn synthesize_pending_generic_derives(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let mut ty = specialization_queue_of(decl_scope).generic_derive_cursor
     if ty == 0 { return }
     // Signature collection can intern more types. Finish the current
     // instance before processing any that it added.
-    state_set_generic_derive_cursor(st, 0)
-    while ty < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
-        let kind = aggregate_kind(st, ty)
-        if kind >= 1 && kind <= 3 && aggregate_arguments(st, ty) != 0 {
-            let pos = ivec_get(aggregate_entry(st, ty), 0)
-            if pos >= 0 && annotation_named(st, pos - 1, "derive") != 0 &&
-                !is_impl_pattern(st, ty) && !has_trait_projection(st, ty) {
-                synthesize_derives(st, ty, pos)
+    state_set_generic_derive_cursor(decl_scope, 0)
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope))) {
+        let kind = aggregate_kind(decl_scope, ty)
+        if kind >= 1 && kind <= 3 && aggregate_arguments(decl_scope, ty) != 0 {
+            let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+            if pos >= 0 && annotation_named(decl_scope, pos - 1, "derive") != 0 &&
+                !is_impl_pattern(decl_scope, ty) && !has_trait_projection(decl_scope, ty) {
+                synthesize_derives(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, pos)
             }
         }
         ty += 1
     }
-    state_set_generic_derive_cursor(st, ty)
+    state_set_generic_derive_cursor(decl_scope, ty)
 }
 
-fn generate_recipes(st: CompilerState) {
-    let end = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st)))
+fn generate_recipes(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let end = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(decl_scope)))
     let mut json_support = false
-    for i in 0..ivec_len(specialization_queue_of(st).aggregate_templates) {
-        let template = ivec_get(specialization_queue_of(st).aggregate_templates, i)
+    for i in 0..ivec_len(specialization_queue_of(decl_scope).aggregate_templates) {
+        let template = ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i)
         let pos = ivec_get(template, 0)
-        derive_validate_names(st, pos - 1)
-        if ivec_get(template, 1) != AGG_C_STRUCT && has_derive_recipe(st, pos - 1, "AnyBitPattern") {
-            report_error_at(st, pos, "E0946", "deriving AnyBitPattern requires a C struct; add `@repr(.c)` to `" +
-                token_text(token_buffer_of(st), pos) + "`")
+        derive_validate_names(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos - 1)
+        if ivec_get(template, 1) != AGG_C_STRUCT && has_derive_recipe(input_scope, decl_scope, pos - 1, "AnyBitPattern") {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0946", "deriving AnyBitPattern requires a C struct; add `@repr(.c)` to `" +
+                token_text(token_buffer_of(input_scope), pos) + "`")
         }
-        json_support = json_support || has_derive_recipe(st, pos - 1, "Json")
+        json_support = json_support || has_derive_recipe(input_scope, decl_scope, pos - 1, "Json")
     }
     for ty in first_aggregate_type()..end {
-        let kind = aggregate_kind(st, ty)
-        let pos = ivec_get(aggregate_entry(st, ty), 0)
-        if kind >= 1 && kind <= 3 && pos >= 0 && aggregate_arguments(st, ty) == 0 {
-            derive_validate_names(st, pos - 1)
-            json_support = json_support || has_derive_recipe(st, pos - 1, "Json")
+        let kind = aggregate_kind(decl_scope, ty)
+        let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+        if kind >= 1 && kind <= 3 && pos >= 0 && aggregate_arguments(decl_scope, ty) == 0 {
+            derive_validate_names(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos - 1)
+            json_support = json_support || has_derive_recipe(input_scope, decl_scope, pos - 1, "Json")
         }
     }
-    if error_count(st) != 0 { return }
-    if json_support { json_recipe_support(st) }
+    if error_count(report_scope) != 0 { return }
+    if json_support { json_recipe_support(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope) }
     for ty in first_aggregate_type()..end {
-        let kind = aggregate_kind(st, ty)
-        let pos = ivec_get(aggregate_entry(st, ty), 0)
-        if kind < 1 || kind > 3 || pos < 0 || aggregate_arguments(st, ty) != 0 { continue }
-        generate_field_recipes(st, ty, kind, pos)
-        if annotation_named(st, pos - 1, "derive") != 0 { synthesize_derives(st, ty, pos) }
+        let kind = aggregate_kind(decl_scope, ty)
+        let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+        if kind < 1 || kind > 3 || pos < 0 || aggregate_arguments(decl_scope, ty) != 0 { continue }
+        generate_field_recipes(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, kind, pos)
+        if annotation_named(decl_scope, pos - 1, "derive") != 0 { synthesize_derives(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, pos) }
     }
-    state_set_generic_derive_cursor(st, first_aggregate_type())
-    synthesize_pending_generic_derives(st)
+    state_set_generic_derive_cursor(decl_scope, first_aggregate_type())
+    synthesize_pending_generic_derives(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
 }
 
-fn generate_field_recipes(st: CompilerState, ty: i64, kind: i64, pos: i64) {
+fn generate_field_recipes(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, kind: i64, pos: i64) {
     let methods = svec_new()
     let body = buf_new()
-    let before = error_count(st)
-    if kind == 3 { recipes_for_enum(st, ty, body, methods) }
-    else { recipes_for_struct(st, ty, body, methods) }
-    if svec_len(methods) == 0 || error_count(st) != before { return }
-    let name = recipe_type_name(st, ty)
+    let before = error_count(report_scope)
+    if kind == 3 { recipes_for_enum(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, body, methods) }
+    else { recipes_for_struct(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, body, methods) }
+    if svec_len(methods) == 0 || error_count(report_scope) != before { return }
+    let name = recipe_type_name(input_scope, decl_scope, emit_scope, ty)
     let mut source = "impl " + name + " {\n" + buf_as_str(body) + "}\n"
-    if lookup_fn(decl_table_of(st), "keel_str_byte_len") < 0 && source_mentions_length(source) {
+    if lookup_fn(decl_table_of(decl_scope), "keel_str_byte_len") < 0 && source_mentions_length(source) {
         source = "extern \"C\" fn keel_str_byte_len(s: String) -> i64;\n" + source
     }
-    let original = token_package(source_snapshot_of(st), pos)
-    let start = recipe_module(st, source, svec_get(token_buffer_of(st).tok_files, pos) + " (derived " + name + ")",
-        package_name(st, pos), ivec_get(source_snapshot_of(st).internal_source_modules, original))
-    if qualified_package(st, original) { recipe_module_imports(st, original, token_package(source_snapshot_of(st), start)) }
-    collect_signatures(st, start, ivec_new())
+    let original = token_package(source_snapshot_of(input_scope), pos)
+    let start = recipe_module(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, svec_get(token_buffer_of(input_scope).tok_files, pos) + " (derived " + name + ")",
+        package_name(input_scope, pos), ivec_get(source_snapshot_of(input_scope).internal_source_modules, original))
+    if qualified_package(input_scope, emit_scope, original) { recipe_module_imports(input_scope, original, token_package(source_snapshot_of(input_scope), start)) }
+    collect_signatures(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, start, ivec_new())
 }
 
 fn source_mentions_length(source: String) -> bool {

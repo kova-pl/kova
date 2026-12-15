@@ -24,84 +24,84 @@ struct TargetLayoutQuery { declarations: String, triple: String }
 
 // Collect semantic type IDs before constructing the type-only KIR input.
 // Non-type components (array lengths, qualifiers and effects) stay out.
-fn collect_layout_types(st: CompilerState, seen: i64, types: i64, root: i64) {
+fn collect_layout_types(decl_scope: DeclScope, seen: i64, types: i64, root: i64) {
     if root < first_aggregate_type() { return }
     let key = i64_text(root)
     if sym_index_find(seen, key) >= 0 { return }
     sym_index_insert(seen, key, ivec_len(types))
     let _type = ivec_push(types, root)
-    let kind = aggregate_kind(st, root)
-    let members = member_types(st, root)
+    let kind = aggregate_kind(decl_scope, root)
+    let members = member_types(decl_scope, root)
     if kind == AGG_MAYBE_UNINIT {
-        collect_layout_types(st, seen, types, ivec_get(members, 1))
+        collect_layout_types(decl_scope, seen, types, ivec_get(members, 1))
     } else if kind == AGG_ENUM {
         let mut i = 0
         while i < ivec_len(members) {
-            collect_layout_members(st, seen, types, ivec_get(members, i), 0)
+            collect_layout_members(decl_scope, seen, types, ivec_get(members, i), 0)
             i += 1
         }
     } else if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_RESULT ||
         kind == AGG_ERROR_UNION || kind == AGG_TUPLE {
-        collect_layout_members(st, seen, types, members, 0)
+        collect_layout_members(decl_scope, seen, types, members, 0)
     } else if kind == AGG_FN {
-        collect_layout_types(st, seen, types, ivec_get(members, 0))
-        collect_layout_members(st, seen, types, members, 2)
+        collect_layout_types(decl_scope, seen, types, ivec_get(members, 0))
+        collect_layout_members(decl_scope, seen, types, members, 2)
     } else if kind == AGG_CLOSURE {
-        collect_layout_types(st, seen, types, ivec_get(members, 0))
-        collect_layout_members(st, seen, types, members, 2)
+        collect_layout_types(decl_scope, seen, types, ivec_get(members, 0))
+        collect_layout_members(decl_scope, seen, types, members, 2)
     } else if kind == AGG_ARRAY || kind == AGG_OPTION || kind == AGG_SLICE ||
         kind == AGG_RAW_POINTER || kind == AGG_REF {
-        collect_layout_types(st, seen, types, ivec_get(members, 0))
+        collect_layout_types(decl_scope, seen, types, ivec_get(members, 0))
     }
 }
 
-fn collect_layout_members(st: CompilerState, seen: i64, types: i64, members: i64, start: i64) {
+fn collect_layout_members(decl_scope: DeclScope, seen: i64, types: i64, members: i64, start: i64) {
     let mut i = start
     while i < ivec_len(members) {
-        collect_layout_types(st, seen, types, ivec_get(members, i))
+        collect_layout_types(decl_scope, seen, types, ivec_get(members, i))
         i += 1
     }
 }
 
-fn target_layout_open(st: CompilerState, types: i64) -> TargetLayoutQuery {
+fn target_layout_open(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, types: i64) -> TargetLayoutQuery {
     let out = buf_new()
     buf_push_str(out, "KIR 2\n")
     let mut i = 0
     while i < ivec_len(types) {
         let ty = ivec_get(types, i)
-        let kind = aggregate_kind(st, ty)
+        let kind = aggregate_kind(decl_scope, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-            let decl = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
+            let decl = svec_get(ivec_get(aggregate_entry(decl_scope, ty), 4), 1)
             if str_eq(decl, "") { return TargetLayoutQuery { declarations: "", triple: "" } }
-            buf_push_str(out, decl + type_layout_attributes(st, ty, false) + "\n")
+            buf_push_str(out, decl + type_layout_attributes(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, false) + "\n")
         } else if kind == AGG_MAYBE_UNINIT {
-            buf_push_str(out, maybe_uninit_declaration(st, ty) + "\n")
+            buf_push_str(out, maybe_uninit_declaration(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + "\n")
         } else if kind == AGG_ARRAY {
-            buf_push_str(out, fixed_array_declaration(st, ty) + "\n")
+            buf_push_str(out, fixed_array_declaration(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + "\n")
         } else if kind == AGG_TUPLE {
-            buf_push_str(out, tuple_declaration(st, ty) + "\n")
+            buf_push_str(out, tuple_declaration(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + "\n")
         } else if kind == AGG_CLOSURE {
-            let members = member_types(st, ty)
+            let members = member_types(decl_scope, ty)
             buf_push_str(out, "STRUCT " + closure_environment_name(ivec_get(members, 1)))
             let mut j = 2
             while j < ivec_len(members) {
-                buf_push_str(out, " capture" + i64_text(j - 2) + ":" + ty_to_kir(st, ivec_get(members, j)))
+                buf_push_str(out, " capture" + i64_text(j - 2) + ":" + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(members, j)))
                 j += 1
             }
             buf_push_byte(out, 10)
         } else if kind == AGG_DYN {
             // The value representation is independent of the trait's methods.
-            buf_push_str(out, "TRAIT " + dyn_contract_name(st, ty) + " [ ]\n")
+            buf_push_str(out, "TRAIT " + dyn_contract_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + " [ ]\n")
         }
         i += 1
     }
-    return TargetLayoutQuery { declarations: buf_as_str(out), triple: svec_get(target_info_of(st).target_config, 3) }
+    return TargetLayoutQuery { declarations: buf_as_str(out), triple: svec_get(target_info_of(decl_scope).target_config, 3) }
 }
 
-fn target_layout_get(st: CompilerState, layout: TargetLayoutQuery, ty: i64) -> i64 {
+fn target_layout_get(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, layout: TargetLayoutQuery, ty: i64) -> i64 {
     let result = ivec_new()
     if layout.declarations == "" { return result }
-    let metrics = lkp_query_type_layout(layout.declarations, layout.triple, "", ty_to_kir(st, ty)) catch { return result }
+    let metrics = lkp_query_type_layout(layout.declarations, layout.triple, "", ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) catch { return result }
     defer lkp_free_type_layout(metrics)
     let _size = ivec_push(result, builtin.lossy_to[i64](metrics.size))
     let _align = ivec_push(result, builtin.lossy_to[i64](metrics.alignment))
@@ -113,14 +113,14 @@ fn target_layout_get(st: CompilerState, layout: TargetLayoutQuery, ty: i64) -> i
     return result
 }
 
-fn meta_layout_metric(st: CompilerState, pos: i64, ty: i64, index: i64) -> i64 {
-    kpir_capture_layout(st, ty)
+fn meta_layout_metric(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, index: i64) -> i64 {
+    kpir_capture_layout(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let types = ivec_new()
-    collect_layout_types(st, sym_index_new(), types, ty)
-    let handle = target_layout_open(st, types)
-    let layout = target_layout_get(st, handle, ty)
+    collect_layout_types(decl_scope, sym_index_new(), types, ty)
+    let handle = target_layout_open(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, types)
+    let layout = target_layout_get(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, handle, ty)
     if ivec_len(layout) <= index {
-        report_error_at(st, pos, "E0815", "target layout is unavailable for " + type_name(st, ty))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0815", "target layout is unavailable for " + type_name(input_scope, decl_scope, ty))
         return -1
     }
     return ivec_get(layout, index)
@@ -130,18 +130,18 @@ fn meta_is_layout_query(name: String) -> bool {
     return str_eq(name, "size_of") || str_eq(name, "align_of")
 }
 
-fn meta_read_layout_query(st: CompilerState, pos: i64, name: String, types: i64, enabled: bool) -> i64 {
-    let closed = expect_kind(st, 40, "`(` after meta." + name) &&
-        expect_kind(st, 41, "`)` after meta." + name)
+fn meta_read_layout_query(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, types: i64, enabled: bool) -> i64 {
+    let closed = expect_kind(input_scope, frame_scope, report_scope, request_scope, 40, "`(` after meta." + name) &&
+        expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after meta." + name)
     if !closed || !enabled { return -1 }
     if ivec_len(types) != 1 {
-        report_error_at(st, pos, "E0815", "meta." + name + " requires exactly one type argument")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0815", "meta." + name + " requires exactly one type argument")
         return -1
     }
     let ty = ivec_get(types, 0)
-    if !meta_require_concrete(st, pos, ty, name) { return -1 }
-    meta_record_reflection(helper_needs_of(st), ty)
-    return meta_layout_metric(st, pos, ty, if str_eq(name, "size_of") { 0 } else { 1 })
+    if !meta_require_concrete(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty, name) { return -1 }
+    meta_record_reflection(helper_needs_of(emit_scope), ty)
+    return meta_layout_metric(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, ty, if str_eq(name, "size_of") { 0 } else { 1 })
 }
 
 fn meta_field_layout_slot(member: String) -> i64 {

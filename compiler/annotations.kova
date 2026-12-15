@@ -44,7 +44,7 @@ fn annotations_at(domain: FrontendAnnotationTable, subject: i64) -> i64 {
     return 0
 }
 
-fn find_annotation(st: CompilerState, records: i64, name: String) -> i64 {
+fn find_annotation(records: i64, name: String) -> i64 {
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
@@ -54,24 +54,24 @@ fn find_annotation(st: CompilerState, records: i64, name: String) -> i64 {
     return 0
 }
 
-fn annotation_named(st: CompilerState, subject: i64, name: String) -> i64 {
-    let records = annotations_at(annotation_table_of(st), subject)
-    let entry = find_annotation(st, records, name)
+fn annotation_named(decl_scope: DeclScope, subject: i64, name: String) -> i64 {
+    let records = annotations_at(annotation_table_of(decl_scope), subject)
+    let entry = find_annotation(records, name)
     // Layout consumers use the same records for source and imported metadata.
     // Keep the original @repr span in the prefix for source diagnostics.
     if name == "repr" && ivec_len(entry) > 4 { return ivec_get(entry, 5) }
     if name == "align" && entry == 0 {
-        let repr = find_annotation(st, records, "repr")
+        let repr = find_annotation(records, "repr")
         if ivec_len(repr) > 4 { return ivec_get(repr, 4) }
     }
     return entry
 }
 
-fn declaration_target(st: CompilerState) -> String {
-    if at_kw(st, "extern") || (at_kw(st, "comptime") && str_eq(token_text(token_buffer_of(st), cur_pos(st) + 1), "fn")) {
+fn declaration_target(input_scope: InputScope, frame_scope: FrameScope) -> String {
+    if at_kw(input_scope, frame_scope, "extern") || (at_kw(input_scope, frame_scope, "comptime") && str_eq(token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1), "fn")) {
         return "fn"
     }
-    return peek_text(st)
+    return peek_text(input_scope, frame_scope)
 }
 
 fn annotation_targets(name: String) -> String {
@@ -139,8 +139,8 @@ fn annotation_repeatable(name: String) -> bool {
 }
 
 // Compiler-generated stubs carry the reserved guarantees without exposing syntax.
-fn declaration_annotation_flag(st: CompilerState, subject: i64, name: String) -> i64 {
-    if name == "bmeta.no_block" && metadata_declaration(token_buffer_of(st), subject) { return DECL_NO_BLOCK }
+fn declaration_annotation_flag(input_scope: InputScope, subject: i64, name: String) -> i64 {
+    if name == "bmeta.no_block" && metadata_declaration(token_buffer_of(input_scope), subject) { return DECL_NO_BLOCK }
     return annotation_flag(name)
 }
 
@@ -158,15 +158,15 @@ fn annotation_flag(name: String) -> i64 {
     return 0
 }
 
-fn annotation_arg(st: CompilerState, entry: i64, name: String) -> i64 {
+fn annotation_arg(input_scope: InputScope, entry: i64, name: String) -> i64 {
     let mut i: i64 = ivec_get(entry, 1)
     let end: i64 = ivec_get(entry, 2)
     let mut depth: i64 = 0
     while i + 2 < end {
-        let kind: i64 = ivec_get(token_buffer_of(st).tok_kinds, i)
-        let separator: i64 = ivec_get(token_buffer_of(st).tok_kinds, i + 1)
+        let kind: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i)
+        let separator: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1)
         if depth == 0 && kind == 1 && (separator == 58 || separator == 61) &&
-            str_eq(token_text(token_buffer_of(st), i), name) {
+            str_eq(token_text(token_buffer_of(input_scope), i), name) {
             return i + 2
         }
         if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
@@ -176,32 +176,32 @@ fn annotation_arg(st: CompilerState, entry: i64, name: String) -> i64 {
     return -1
 }
 
-fn test_todo_reason(st: CompilerState, entry: i64) -> String {
+fn test_todo_reason(input_scope: InputScope, entry: i64) -> String {
     if entry == 0 { return "" }
-    let todo = annotation_argument_named(st, annotation_arguments(token_buffer_of(st), entry), "todo")
-    return if annotation_string_argument(token_buffer_of(st), todo) { token_text(token_buffer_of(st), ivec_get(todo, 1)) } else { "" }
+    let todo = annotation_argument_named(input_scope, annotation_arguments(token_buffer_of(input_scope), entry), "todo")
+    return if annotation_string_argument(token_buffer_of(input_scope), todo) { token_text(token_buffer_of(input_scope), ivec_get(todo, 1)) } else { "" }
 }
 
-fn validate_todo_argument(st: CompilerState, entry: i64, target: String) {
+fn validate_todo_argument(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, target: String) {
     let name = annotation_name(entry)
     if name == "todo" {
-        report_error_at(st, ivec_get(entry, 0), "E0801", "`@todo` is not supported. Use `std.todo(...)` in production or `@test(..., todo: \"reason\")` for a test")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0801", "`@todo` is not supported. Use `std.todo(...)` in production or `@test(..., todo: \"reason\")` for a test")
         return
     }
     if (target != "fn" && name != "test") || ivec_get(entry, 1) + 1 >= ivec_get(entry, 2) { return }
-    let args = annotation_arguments(token_buffer_of(st), entry)
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
     let mut seen = false
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
         let label = ivec_get(arg, 0)
-        if label >= 0 && token_text(token_buffer_of(st), label) == "todo" {
+        if label >= 0 && token_text(token_buffer_of(input_scope), label) == "todo" {
             if name != "test" {
-                report_error_at(st, label, "E0803", "`todo:` is only supported on `@test` functions")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, label, "E0803", "`todo:` is only supported on `@test` functions")
             } else if seen {
-                report_error_at(st, label, "E0803", "duplicate `todo:` in `@test`")
-            } else if !annotation_string_argument(token_buffer_of(st), arg) || annotation_blank(token_text(token_buffer_of(st), ivec_get(arg, 1))) {
-                report_error_at(st, label, "E0803", "`@test` requires a non-empty quoted `todo:` reason")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, label, "E0803", "duplicate `todo:` in `@test`")
+            } else if !annotation_string_argument(token_buffer_of(input_scope), arg) || annotation_blank(token_text(token_buffer_of(input_scope), ivec_get(arg, 1))) {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, label, "E0803", "`@test` requires a non-empty quoted `todo:` reason")
             }
             seen = true
         }
@@ -209,18 +209,18 @@ fn validate_todo_argument(st: CompilerState, entry: i64, target: String) {
     }
 }
 
-fn max_copy_bytes_budget(st: CompilerState, entry: i64) -> i64 {
+fn max_copy_bytes_budget(input_scope: InputScope, entry: i64) -> i64 {
     if entry == 0 { return -1 }
     let mut pos = ivec_get(entry, 1)
     let mut end = ivec_get(entry, 2)
-    if end > pos && ivec_get(token_buffer_of(st).tok_kinds, end - 1) == 44 { end -= 1 }
-    let separator = ivec_get(token_buffer_of(st).tok_kinds, pos + 1)
-    if end - pos == 3 && (token_text(token_buffer_of(st), pos) == "bytes" || token_text(token_buffer_of(st), pos) == "limit") &&
+    if end > pos && ivec_get(token_buffer_of(input_scope).tok_kinds, end - 1) == 44 { end -= 1 }
+    let separator = ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1)
+    if end - pos == 3 && (token_text(token_buffer_of(input_scope), pos) == "bytes" || token_text(token_buffer_of(input_scope), pos) == "limit") &&
         (separator == 58 || separator == 61) {
         pos += 2
     }
-    if pos + 1 != end || ivec_get(token_buffer_of(st).tok_kinds, pos) != 2 { return -1 }
-    let raw = token_text(token_buffer_of(st), pos)
+    if pos + 1 != end || ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != 2 { return -1 }
+    let raw = token_text(token_buffer_of(input_scope), pos)
     let mut acc: i64 = 0
     let mut i: i64 = 0
     while i < str_len(raw) {
@@ -235,12 +235,12 @@ fn max_copy_bytes_budget(st: CompilerState, entry: i64) -> i64 {
     return acc
 }
 
-fn annotation_mode(st: CompilerState, entry: i64) -> String {
+fn annotation_mode(input_scope: InputScope, entry: i64) -> String {
     let mut first: i64 = ivec_get(entry, 1)
     let end: i64 = ivec_get(entry, 2)
-    if first < end && ivec_get(token_buffer_of(st).tok_kinds, first) == 46 { first += 1 }
-    if first + 1 == end && ivec_get(token_buffer_of(st).tok_kinds, first) == 1 {
-        return token_text(token_buffer_of(st), first)
+    if first < end && ivec_get(token_buffer_of(input_scope).tok_kinds, first) == 46 { first += 1 }
+    if first + 1 == end && ivec_get(token_buffer_of(input_scope).tok_kinds, first) == 1 {
+        return token_text(token_buffer_of(input_scope), first)
     }
     return ""
 }
@@ -263,42 +263,42 @@ fn annotation_blank(text: String) -> bool {
     return true
 }
 
-fn cfg_matches(st: CompilerState, entry: i64) -> bool {
-    configure_annotation_target(st)
+fn cfg_matches(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64) -> bool {
+    configure_annotation_target(decl_scope, frame_scope)
     let pos: i64 = ivec_get(entry, 0)
     let mut i: i64 = ivec_get(entry, 1)
     let end: i64 = ivec_get(entry, 2)
     if i == end {
-        report_error_at(st, pos, "E0803", "`@cfg` requires a target predicate")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@cfg` requires a target predicate")
         return false
     }
     let mut active: bool = true
     while i < end {
-        let key: String = token_text(token_buffer_of(st), i)
-        let separator: i64 = ivec_get(token_buffer_of(st).tok_kinds, i + 1)
+        let key: String = token_text(token_buffer_of(input_scope), i)
+        let separator: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1)
         if i + 2 >= end || (separator != 58 && separator != 61) {
-            report_error_at(st, pos, "E0803", "expected a named target predicate in `@cfg`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "expected a named target predicate in `@cfg`")
             return false
         }
-        let value: String = token_text(token_buffer_of(st), i + 2)
-        let kind: i64 = ivec_get(token_buffer_of(st).tok_kinds, i + 2)
+        let value: String = token_text(token_buffer_of(input_scope), i + 2)
+        let kind: i64 = ivec_get(token_buffer_of(input_scope).tok_kinds, i + 2)
         if str_eq(key, "target_os") && kind == 3 {
-            active = active && str_eq(value, svec_get(target_info_of(st).target_config, 0))
+            active = active && str_eq(value, svec_get(target_info_of(decl_scope).target_config, 0))
         } else if str_eq(key, "target_arch") && kind == 3 {
-            active = active && str_eq(value, svec_get(target_info_of(st).target_config, 1))
+            active = active && str_eq(value, svec_get(target_info_of(decl_scope).target_config, 1))
         } else if str_eq(key, "target_family") && kind == 3 && (value == "native" || value == "wasm") {
-            let wasm = str_starts_with(svec_get(target_info_of(st).target_config, 1), "wasm")
+            let wasm = str_starts_with(svec_get(target_info_of(decl_scope).target_config, 1), "wasm")
             active = active && (wasm == (value == "wasm"))
         } else if str_eq(key, "pointer_width") && kind == 2 {
-            active = active && str_eq(value, svec_get(target_info_of(st).target_config, 2))
+            active = active && str_eq(value, svec_get(target_info_of(decl_scope).target_config, 2))
         } else {
-            report_error_at(st, i, "E0803", "invalid target predicate `" + key + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, i, "E0803", "invalid target predicate `" + key + "`")
             return false
         }
         i += 3
         if i < end {
-            if ivec_get(token_buffer_of(st).tok_kinds, i) != 44 {
-                report_error_at(st, i, "E0803", "expected `,` after target predicate")
+            if ivec_get(token_buffer_of(input_scope).tok_kinds, i) != 44 {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, i, "E0803", "expected `,` after target predicate")
                 return false
             }
             i += 1
@@ -307,12 +307,12 @@ fn cfg_matches(st: CompilerState, entry: i64) -> bool {
     return active
 }
 
-fn preview_enabled(st: CompilerState, entry: i64) -> bool {
+fn preview_enabled(input_scope: InputScope, entry: i64) -> bool {
     let first: i64 = ivec_get(entry, 1)
-    if first + 1 != ivec_get(entry, 2) || ivec_get(token_buffer_of(st).tok_kinds, first) != 3 {
+    if first + 1 != ivec_get(entry, 2) || ivec_get(token_buffer_of(input_scope).tok_kinds, first) != 3 {
         return false
     }
-    let feature: String = token_text(token_buffer_of(st), first)
+    let feature: String = token_text(token_buffer_of(input_scope), first)
     let enabled: String = unsafe { keel_env_get("KEEL_PREVIEWS") }
     let mut start: i64 = 0
     let mut i: i64 = 0
@@ -330,49 +330,49 @@ fn cfg_inactive(flags: i64) -> bool {
     return flags >= 0 && has_decl_flag(flags, 512)
 }
 
-fn read_annotation(st: CompilerState) -> i64 {
-    let pos: i64 = cur_pos(st)
-    if !expect_kind(st, 1, "an annotation name") { return 0 }
-    let mut name: String = token_text(token_buffer_of(st), pos)
-    while consume_kind(st, 46) {
-        let part: String = peek_text(st)
-        if !expect_kind(st, 1, "a qualified annotation name") { return 0 }
+fn read_annotation(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> i64 {
+    let pos: i64 = cur_pos(frame_scope)
+    if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "an annotation name") { return 0 }
+    let mut name: String = token_text(token_buffer_of(input_scope), pos)
+    while consume_kind(input_scope, frame_scope, 46) {
+        let part: String = peek_text(input_scope, frame_scope)
+        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "a qualified annotation name") { return 0 }
         name = name + "." + part
     }
     let entry: i64 = ivec_new()
     let _pos: i64 = ivec_push(entry, pos)
-    let has_args: bool = consume_kind(st, 40)
-    let _start: i64 = ivec_push(entry, cur_pos(st))
+    let has_args: bool = consume_kind(input_scope, frame_scope, 40)
+    let _start: i64 = ivec_push(entry, cur_pos(frame_scope))
     if has_args {
         let mut depth: i64 = 1
-        while depth > 0 && peek_kind(st) != 0 {
-            if peek_kind(st) == 40 { depth += 1 }
-            if peek_kind(st) == 41 { depth -= 1 }
-            if depth > 0 { advance(st) }
+        while depth > 0 && peek_kind(input_scope, frame_scope) != 0 {
+            if peek_kind(input_scope, frame_scope) == 40 { depth += 1 }
+            if peek_kind(input_scope, frame_scope) == 41 { depth -= 1 }
+            if depth > 0 { advance(input_scope, frame_scope) }
         }
         if depth != 0 {
-            report_error_at(st, pos, "E0803", "unclosed annotation arguments")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "unclosed annotation arguments")
             return 0
         }
     }
-    let _end: i64 = ivec_push(entry, cur_pos(st))
+    let _end: i64 = ivec_push(entry, cur_pos(frame_scope))
     let names: i64 = svec_new()
     let _name: i64 = svec_push(names, name)
     let _names: i64 = ivec_push(entry, names)
     if has_args {
-        advance(st)
-        if !hir_contract_annotation(name) && name != "aspect" && !metadata_declaration(token_buffer_of(st), pos) {
-            let args = annotation_arguments(token_buffer_of(st), entry)
-            if name == "repr" { record_repr_alignment(st, entry, args) }
+        advance(input_scope, frame_scope)
+        if !hir_contract_annotation(name) && name != "aspect" && !metadata_declaration(token_buffer_of(input_scope), pos) {
+            let args = annotation_arguments(token_buffer_of(input_scope), entry)
+            if name == "repr" { record_repr_alignment(input_scope, entry, args) }
             let mut i = 0
             while i < ivec_len(args) {
                 let label_pos = ivec_get(ivec_get(args, i), 0)
                 if label_pos >= 0 {
-                    let label = token_text(token_buffer_of(st), label_pos)
+                    let label = token_text(token_buffer_of(input_scope), label_pos)
                     if name == "export" && (label == "symbol" || label == "name") {
-                        report_syntax_migration(st, label_pos, "export")
-                    } else if ivec_get(token_buffer_of(st).tok_kinds, label_pos + 1) == TOK_EQ {
-                        report_syntax_migration(st, label_pos + 1, "annotation_equals")
+                        report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, label_pos, "export")
+                    } else if ivec_get(token_buffer_of(input_scope).tok_kinds, label_pos + 1) == TOK_EQ {
+                        report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, label_pos + 1, "annotation_equals")
                     }
                 }
                 i += 1
@@ -397,9 +397,9 @@ fn annotation_base_matches(name: String, bare: String) -> bool {
     return str_eq(str_slice(name, start, str_len(name)), bare)
 }
 
-fn sensitive_annotation(st: CompilerState, pos: i64) -> bool {
+fn sensitive_annotation(decl_scope: DeclScope, pos: i64) -> bool {
     if pos < 0 { return false }
-    let records = annotations_at(annotation_table_of(st), pos)
+    let records = annotations_at(annotation_table_of(decl_scope), pos)
     let mut i = 0
     while i < ivec_len(records) {
         if annotation_base_matches(annotation_name(ivec_get(records, i)), "sensitive") { return true }
@@ -408,15 +408,15 @@ fn sensitive_annotation(st: CompilerState, pos: i64) -> bool {
     return false
 }
 
-fn sensitive_member(st: CompilerState, ty: i64, index: i64) -> bool {
+fn sensitive_member(decl_scope: DeclScope, ty: i64, index: i64) -> bool {
     if index < 0 { return false }
-    let entry = aggregate_entry(st, ty)
+    let entry = aggregate_entry(decl_scope, ty)
     let member = ivec_get(ivec_get(entry, 12), index)
-    return sensitive_annotation(st, ivec_get(member, 0)) ||
-        sensitive_annotation(st, ivec_get(entry, 0) - 1)
+    return sensitive_annotation(decl_scope, ivec_get(member, 0)) ||
+        sensitive_annotation(decl_scope, ivec_get(entry, 0) - 1)
 }
 
-fn annotation_conflict(st: CompilerState, records: i64, index: i64, name: String) -> bool {
+fn annotation_conflict(records: i64, index: i64, name: String) -> bool {
     let mut i: i64 = 0
     while i < index {
         let other: String = annotation_name(ivec_get(records, i))
@@ -445,9 +445,9 @@ fn layout_annotation_record(pos: i64, arg: i64, name: String) -> i64 {
     return record
 }
 
-fn valid_layout_alignment(st: CompilerState, start: i64, end: i64) -> bool {
-    if start + 1 != end || ivec_get(token_buffer_of(st).tok_kinds, start) != TOK_INT { return false }
-    let alignment = annotation_small_integer(st, start)
+fn valid_layout_alignment(input_scope: InputScope, start: i64, end: i64) -> bool {
+    if start + 1 != end || ivec_get(token_buffer_of(input_scope).tok_kinds, start) != TOK_INT { return false }
+    let alignment = annotation_small_integer(input_scope, start)
     return alignment >= 1 && alignment <= 4096 && (alignment & (alignment - 1)) == 0
 }
 
@@ -455,14 +455,14 @@ fn enum_repr_mode(mode: String) -> bool {
     return mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32"
 }
 
-fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
-    let alignment = annotation_argument_named(st, args, "align")
+fn record_repr_alignment(input_scope: InputScope, entry: i64, args: i64) {
+    let alignment = annotation_argument_named(input_scope, args, "align")
     let count = ivec_len(args)
     if alignment == 0 || count > 2 { return }
     let mut representation: i64 = 0
     if count == 2 {
         let other = if ivec_get(args, 0) == alignment { ivec_get(args, 1) } else { ivec_get(args, 0) }
-        if ivec_get(other, 0) >= 0 || !enum_repr_mode(annotation_mode(st, other)) { return }
+        if ivec_get(other, 0) >= 0 || !enum_repr_mode(annotation_mode(input_scope, other)) { return }
         representation = layout_annotation_record(ivec_get(entry, 0), other, "repr")
     }
     // The declaration index retains the first read of a prefix. Store the
@@ -471,13 +471,13 @@ fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
     let _repr = ivec_push(entry, representation)
 }
 
-fn report_invalid_alignment(st: CompilerState, pos: i64) {
-    report_error_at(st, pos, "E0816", "alignment must be a power of two in 1..4096")
+fn report_invalid_alignment(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) {
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0816", "alignment must be a power of two in 1..4096")
 }
 
-fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 {
+fn annotation_repr_layout(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, target: String) -> i64 {
     let pos = ivec_get(entry, 0)
-    let mode = annotation_mode(st, entry)
+    let mode = annotation_mode(input_scope, entry)
     if target == "struct" {
         if mode == "c" { return 1 }
         if mode == "packed" || mode == "transparent" { return 0 }
@@ -487,40 +487,40 @@ fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 
 
     if ivec_len(entry) > 4 {
         let representation = ivec_get(entry, 5)
-        let record = target == "struct" && (representation == 0 || annotation_mode(st, representation) == "c")
+        let record = target == "struct" && (representation == 0 || annotation_mode(input_scope, representation) == "c")
         if record || (target == "enum" && representation != 0) || (target == "field" && representation == 0) {
             let align = ivec_get(entry, 4)
             let start = ivec_get(align, 1)
-            if ivec_get(token_buffer_of(st).tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
+            if ivec_get(token_buffer_of(input_scope).tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(input_scope, start, ivec_get(align, 2)) {
                 return if record && representation != 0 { 1 } else { 0 }
             }
-            report_invalid_alignment(st, start)
+            report_invalid_alignment(input_scope, frame_scope, report_scope, request_scope, start)
             return 0
         }
     }
-    report_error_at(st, pos, "E0815", "invalid representation for " + target)
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0815", "invalid representation for " + target)
     return 0
 }
 
-fn annotation_layout(st: CompilerState, entry: i64, name: String, target: String) -> i64 {
+fn annotation_layout(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, name: String, target: String) -> i64 {
     let pos: i64 = ivec_get(entry, 0)
     if str_eq(name, "repr") {
-        return annotation_repr_layout(st, entry, target)
+        return annotation_repr_layout(input_scope, frame_scope, report_scope, request_scope, entry, target)
     } else if str_eq(name, "align") {
-        if !valid_layout_alignment(st, ivec_get(entry, 1), ivec_get(entry, 2)) {
-            report_invalid_alignment(st, pos)
+        if !valid_layout_alignment(input_scope, ivec_get(entry, 1), ivec_get(entry, 2)) {
+            report_invalid_alignment(input_scope, frame_scope, report_scope, request_scope, pos)
         }
     } else if str_eq(name, "inline") && ivec_get(entry, 1) != ivec_get(entry, 2) {
-        let mode: String = annotation_mode(st, entry)
+        let mode: String = annotation_mode(input_scope, entry)
         if !str_eq(mode, "hint") && !str_eq(mode, "always") && !str_eq(mode, "never") {
-            report_error_at(st, pos, "E0803", "invalid inline mode")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "invalid inline mode")
         }
     }
     return 0
 }
 
-fn annotation_small_integer(st: CompilerState, pos: i64) -> i64 {
-    let text: String = token_text(token_buffer_of(st), pos)
+fn annotation_small_integer(input_scope: InputScope, pos: i64) -> i64 {
+    let text: String = token_text(token_buffer_of(input_scope), pos)
     let mut base: i64 = 10
     let mut i: i64 = 0
     if str_at(text, 0) == 48 {
@@ -539,74 +539,74 @@ fn annotation_small_integer(st: CompilerState, pos: i64) -> i64 {
     return value
 }
 
-fn parse_decl_prefix(st: CompilerState) -> i64 {
-    return parse_annotation_prefix(st, "")
+fn parse_decl_prefix(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> i64 {
+    return parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, "")
 }
 
-fn annotation_import_package(st: CompilerState, name: String, pos: i64) -> String {
-    let module = token_package(source_snapshot_of(st), pos)
+fn annotation_import_package(input_scope: InputScope, name: String, pos: i64) -> String {
+    let module = token_package(source_snapshot_of(input_scope), pos)
     let mut i = 0
-    while i < ivec_len(import_table_of(st).annotation_import_modules) {
-        if ivec_get(import_table_of(st).annotation_import_modules, i) == module &&
-            str_eq(svec_get(import_table_of(st).annotation_import_names, i), name) {
-            return svec_get(import_table_of(st).annotation_import_packages, i)
+    while i < ivec_len(import_table_of(input_scope).annotation_import_modules) {
+        if ivec_get(import_table_of(input_scope).annotation_import_modules, i) == module &&
+            str_eq(svec_get(import_table_of(input_scope).annotation_import_names, i), name) {
+            return svec_get(import_table_of(input_scope).annotation_import_packages, i)
         }
         i += 1
     }
     return ""
 }
 
-fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
+fn parse_annotation_prefix(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, host: String) -> i64 {
     let mut flags: i64 = 0
-    if consume_kw(st, "pub") { flags = 16 }
-    if peek_kind(st) != 64 { return flags }
+    if consume_kw(input_scope, frame_scope, "pub") { flags = 16 }
+    if peek_kind(input_scope, frame_scope) != 64 { return flags }
     let records: i64 = ivec_new()
-    while consume_kind(st, 64) {
-        let entry: i64 = read_annotation(st)
+    while consume_kind(input_scope, frame_scope, 64) {
+        let entry: i64 = read_annotation(input_scope, frame_scope, report_scope, request_scope)
         if entry == 0 { return -1 }
         let _entry: i64 = ivec_push(records, entry)
-        if consume_kw(st, "pub") { flags = add_decl_flag(flags, 16) }
+        if consume_kw(input_scope, frame_scope, "pub") { flags = add_decl_flag(flags, 16) }
     }
 
-    let subject: i64 = cur_pos(st)
+    let subject: i64 = cur_pos(frame_scope)
     let mut target: String = host
-    if str_eq(host, "") { target = declaration_target(st) }
-    if annotations_at(annotation_table_of(st), subject) == 0 {
+    if str_eq(host, "") { target = declaration_target(input_scope, frame_scope) }
+    if annotations_at(annotation_table_of(decl_scope), subject) == 0 {
         let index: i64 = ivec_new()
         let _subject: i64 = ivec_push(index, subject)
         let _records: i64 = ivec_push(index, records)
-        let _index: i64 = ivec_push(annotation_table_of(st).annotations, index)
+        let _index: i64 = ivec_push(annotation_table_of(decl_scope).annotations, index)
     }
 
-    let before: i64 = error_count(st)
+    let before: i64 = error_count(report_scope)
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
-        validate_todo_argument(st, entry, target)
-        if name == "thread_local" && (!runtime_primitive_package(package_name(st, subject)) ||
+        validate_todo_argument(input_scope, frame_scope, report_scope, request_scope, entry, target)
+        if name == "thread_local" && (!runtime_primitive_package(package_name(input_scope, subject)) ||
             has_decl_flag(flags, 16)) {
-            report_error_at(st, pos, "E0928", "`@thread_local` is private to runtime and std.internal")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0928", "`@thread_local` is private to runtime and std.internal")
         } else if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
-            str_eq(annotation_import_package(st, name, pos), "") {
-            report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
+            str_eq(annotation_import_package(input_scope, name, pos), "") {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0801", "`@" + name + "` cannot target " + target)
         }
         i += 1
     }
-    if error_count(st) != before { return -1 }
+    if error_count(report_scope) != before { return -1 }
 
     i = 0
     let mut active: bool = true
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
         if str_eq(annotation_name(entry), "cfg") {
-            active = cfg_matches(st, entry) && active
+            active = cfg_matches(input_scope, decl_scope, frame_scope, report_scope, request_scope, entry) && active
         }
         i += 1
     }
-    if error_count(st) != before { return -1 }
+    if error_count(report_scope) != before { return -1 }
     if !active { return add_decl_flag(flags, 512) }
 
     i = 0
@@ -616,151 +616,151 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) {
-            let imported = annotation_import_package(st, name, pos)
-            if annotation_table_of(st).annotation_name_pass == 0 {
-                validate_schema_application(st, records, i, subject, target, imported)
+            let imported = annotation_import_package(input_scope, name, pos)
+            if annotation_table_of(decl_scope).annotation_name_pass == 0 {
+                validate_schema_application(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, i, subject, target, imported)
             }
             i += 1
             continue
         }
-        let intrinsic = declaration_annotation_flag(st, subject, name)
+        let intrinsic = declaration_annotation_flag(input_scope, subject, name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
         if str_eq(name, "context_value") {
-            report_error_at(st, pos, "E0702", "`@context_value` is retired; pass a capability explicitly")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0702", "`@context_value` is retired; pass a capability explicitly")
         } else if str_eq(name, "value") {
-            report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
         } else if str_eq(name, "may_suspend") {
-            report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
         } else if name == "any_bit_pattern" {
-            report_error_at(st, pos, "E0946", "`@any_bit_pattern` is retired; use `@repr(.c)` and `@derive(BitwiseCopy, AnyBitPattern, NoPadding)` for padding-free binary layouts")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0946", "`@any_bit_pattern` is retired; use `@repr(.c)` and `@derive(BitwiseCopy, AnyBitPattern, NoPadding)` for padding-free binary layouts")
         } else if str_eq(targets, "") {
             // Qualified markers in metadata describe a declaration already
             // checked by its producer. Its schema need not be imported here.
-            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(token_buffer_of(st), subject)
-            if annotation_table_of(st).annotation_name_pass == 0 && !metadata_marker {
-                validate_schema_application(st, records, i, subject, target, "")
+            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(token_buffer_of(input_scope), subject)
+            if annotation_table_of(decl_scope).annotation_name_pass == 0 && !metadata_marker {
+                validate_schema_application(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, i, subject, target, "")
             }
-        } else if name == "no_sanitize" && (!runtime_primitive_package(package_name(st, subject)) ||
-                   find_annotation(st, records, "no_suspend") == 0) {
-            report_error_at(st, pos, "E0922", "`@no_sanitize` requires a runtime or std.internal `@no_suspend` function")
-        } else if annotation_conflict(st, records, i, name) {
-            report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" + name + "`")
-        } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
-            report_error_at(st, pos, "E0809", "preview feature is not enabled")
+        } else if name == "no_sanitize" && (!runtime_primitive_package(package_name(input_scope, subject)) ||
+                   find_annotation(records, "no_suspend") == 0) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0922", "`@no_sanitize` requires a runtime or std.internal `@no_suspend` function")
+        } else if annotation_conflict(records, i, name) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0802", "duplicate or conflicting annotation `@" + name + "`")
+        } else if str_eq(name, "preview") && !preview_enabled(input_scope, entry) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0809", "preview feature is not enabled")
         } else {
             if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
-                validate_annotation_policy(st, records, entry, name)
+                validate_annotation_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, entry, name)
             } else if name == "experimental" {
-                if annotation_table_of(st).annotation_name_pass == 0 {
-                    validate_experimental(st, entry, subject, target)
+                if annotation_table_of(decl_scope).annotation_name_pass == 0 {
+                    validate_experimental(input_scope, frame_scope, report_scope, request_scope, entry, subject, target)
                 }
             } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
-                validate_policy_arguments(st, entry, name)
-            } else if name == "doc" && annotation_mode(st, entry) != "hidden" {
-                report_error_at(st, pos, "E0803", "`@doc` requires the argument hidden")
+                validate_policy_arguments(input_scope, frame_scope, report_scope, request_scope, entry, name)
+            } else if name == "doc" && annotation_mode(input_scope, entry) != "hidden" {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@doc` requires the argument hidden")
             } else if str_eq(name, "export") {
-                validate_export_arguments(st, entry)
-            } else if str_eq(name, "max_copy_bytes") && max_copy_bytes_budget(st, entry) < 0 {
-                report_error_at(st, pos, "E0803", "`@max_copy_bytes` requires one non-negative decimal integer that fits in i64")
+                validate_export_arguments(input_scope, frame_scope, report_scope, request_scope, entry)
+            } else if str_eq(name, "max_copy_bytes") && max_copy_bytes_budget(input_scope, entry) < 0 {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@max_copy_bytes` requires one non-negative decimal integer that fits in i64")
             } else if str_eq(name, "json") {
-                validate_wire_annotation(st, entry, target)
+                validate_wire_annotation(input_scope, frame_scope, report_scope, request_scope, entry, target)
             } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {
-                report_error_at(st, pos, "E0803", "`@" + name + "` takes no arguments")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@" + name + "` takes no arguments")
             }
-            let layout: i64 = annotation_layout(st, entry, name, target)
+            let layout: i64 = annotation_layout(input_scope, frame_scope, report_scope, request_scope, entry, name, target)
             if layout != 0 { flags = add_decl_flag(flags, layout) }
         }
         i += 1
     }
-    let schema: i64 = find_annotation(st, records, "annotation")
-    if schema != 0 && !valid_annotation_schema(st, schema, flags, subject) {
-        report_error_at(st, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
+    let schema: i64 = find_annotation(records, "annotation")
+    if schema != 0 && !valid_annotation_schema(input_scope, schema, flags, subject) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
     }
-    if error_count(st) != before { return -1 }
+    if error_count(report_scope) != before { return -1 }
     return flags
 }
 
 // Consume an inactive item without interpreting its name, types, or body.
-fn skip_inactive_declaration(st: CompilerState) {
+fn skip_inactive_declaration(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut depth: i64 = 0
-    let start: i64 = cur_pos(st)
-    let kind: String = declaration_target(st)
+    let start: i64 = cur_pos(frame_scope)
+    let kind: String = declaration_target(input_scope, frame_scope)
     let expects_body: bool = str_eq(kind, "struct") || str_eq(kind, "enum") ||
         str_eq(kind, "trait") || str_eq(kind, "impl") || str_eq(kind, "fn") || str_eq(kind, "test")
-    while peek_kind(st) != 0 {
-        let token: i64 = peek_kind(st)
+    while peek_kind(input_scope, frame_scope) != 0 {
+        let token: i64 = peek_kind(input_scope, frame_scope)
         if depth == 0 {
             if token == 123 {
-                let _body: bool = skip_braced_body(st)
+                let _body: bool = skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
                 return
             }
             if token == 125 || token == 59 { return }
-            if cur_pos(st) > start && token_line(token_buffer_of(st), cur_pos(st)) != token_line(token_buffer_of(st), cur_pos(st) - 1) {
-                if !expects_body || token == 64 || at_kw(st, "pub") || at_kw(st, "fn") ||
-                    at_kw(st, "struct") || at_kw(st, "enum") || at_kw(st, "impl") || at_kw(st, "trait") {
+            if cur_pos(frame_scope) > start && token_line(token_buffer_of(input_scope), cur_pos(frame_scope)) != token_line(token_buffer_of(input_scope), cur_pos(frame_scope) - 1) {
+                if !expects_body || token == 64 || at_kw(input_scope, frame_scope, "pub") || at_kw(input_scope, frame_scope, "fn") ||
+                    at_kw(input_scope, frame_scope, "struct") || at_kw(input_scope, frame_scope, "enum") || at_kw(input_scope, frame_scope, "impl") || at_kw(input_scope, frame_scope, "trait") {
                     return
                 }
             }
         }
         if token == 40 || token == 91 { depth += 1 }
         if token == 41 || token == 93 { depth -= 1 }
-        advance(st)
+        advance(input_scope, frame_scope)
     }
 }
 
-fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String,
+fn validate_schema_application(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, records: i64, index: i64, subject: i64, target: String,
                                imported: String) {
     let entry: i64 = ivec_get(records, index)
     let pos: i64 = ivec_get(entry, 0)
     let name: String = annotation_name(entry)
     let qualifier: i64 = annotation_qualifier_end(name)
     let bare: String = str_slice(name, qualifier + 1, str_len(name))
-    let ty: i64 = lookup_aggregate(st, bare)
-    let declaration: i64 = ivec_get(aggregate_entry(st, ty), 0)
-    let schema: i64 = annotation_named(st, declaration - 1, "annotation")
-    let flags: i64 = ivec_get(aggregate_entry(st, ty), 7)
+    let ty: i64 = lookup_aggregate(decl_scope, bare)
+    let declaration: i64 = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    let schema: i64 = annotation_named(decl_scope, declaration - 1, "annotation")
+    let flags: i64 = ivec_get(aggregate_entry(decl_scope, ty), 7)
     let visible: bool = has_decl_flag(flags, 16) ||
-        same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), subject), token_package(source_snapshot_of(st), declaration))
-    let pkg = package_name(st, declaration)
+        same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), subject), token_package(source_snapshot_of(input_scope), declaration))
+    let pkg = package_name(input_scope, declaration)
     let qualified: bool = if !str_eq(imported, "") { str_eq(imported, pkg) }
         else { qualifier < 0 || str_eq(str_slice(name, 0, qualifier), pkg) }
     if ty < 0 || schema == 0 || !visible || !qualified {
         if str_eq(name, "unroll") || str_eq(name, "simd") || str_eq(name, "prefetch") ||
             str_eq(name, "multiversion") {
-            report_error_at(st, pos, "E0800", "annotation @" + name + " is suspended in the v1.0 kernel")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0800", "annotation @" + name + " is suspended in the v1.0 kernel")
         } else {
-            report_error_at(st, pos, "E0800", "unknown annotation `@" + name + "`")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0800", "unknown annotation `@" + name + "`")
         }
         return
     }
-    if !annotation_has_target(schema_targets(st, schema), target) {
-        report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
+    if !annotation_has_target(schema_targets(input_scope, schema), target) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0801", "`@" + name + "` cannot target " + target)
         return
     }
-    let repeat: i64 = annotation_arg(st, schema, "repeatable")
-    if repeat < 0 || !str_eq(token_text(token_buffer_of(st), repeat), "true") {
+    let repeat: i64 = annotation_arg(input_scope, schema, "repeatable")
+    if repeat < 0 || !str_eq(token_text(token_buffer_of(input_scope), repeat), "true") {
         let mut i: i64 = 0
-        let full_name: String = package_name(st, declaration) + "." + bare
+        let full_name: String = package_name(input_scope, declaration) + "." + bare
         while i < index {
             let other: String = annotation_name(ivec_get(records, i))
             if (str_eq(other, bare) && (str_eq(annotation_targets(other), "") || !str_eq(imported, ""))) ||
                 str_eq(other, full_name) {
-                report_error_at(st, pos, "E0802", "duplicate annotation `@" + name + "`")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0802", "duplicate annotation `@" + name + "`")
                 return
             }
             i += 1
         }
     }
-    queue_schema_application(annotation_table_of(st), entry, ty)
+    queue_schema_application(annotation_table_of(decl_scope), entry, ty)
 }
 
-fn configure_annotation_target(st: CompilerState) {
-    configure_annotation_target_triple(st, "")
+fn configure_annotation_target(decl_scope: DeclScope, frame_scope: FrameScope) {
+    configure_annotation_target_triple(decl_scope, frame_scope, "")
 }
 
-fn configure_annotation_target_triple(st: CompilerState, triple: String) {
-    if svec_len(target_info_of(st).target_config) != 0 { return }
+fn configure_annotation_target_triple(decl_scope: DeclScope, frame_scope: FrameScope, triple: String) {
+    if svec_len(target_info_of(decl_scope).target_config) != 0 { return }
     let mut os: String = unsafe { host_os() }
     let mut arch: String = unsafe { host_arch() }
     if !str_eq(triple, "") {
@@ -780,12 +780,12 @@ fn configure_annotation_target_triple(st: CompilerState, triple: String) {
             }
         }
     }
-    let _os: i64 = svec_push(target_info_of(st).target_config, if os == "darwin" { "macos" } else { os })
-    let _arch: i64 = svec_push(target_info_of(st).target_config, if arch == "arm64" { "aarch64" } else { arch })
-    let _width: i64 = svec_push(target_info_of(st).target_config, i64_text(target_pointer_width(arch)))
-    let _triple: i64 = svec_push(target_info_of(st).target_config, triple)
+    let _os: i64 = svec_push(target_info_of(decl_scope).target_config, if os == "darwin" { "macos" } else { os })
+    let _arch: i64 = svec_push(target_info_of(decl_scope).target_config, if arch == "arm64" { "aarch64" } else { arch })
+    let _width: i64 = svec_push(target_info_of(decl_scope).target_config, i64_text(target_pointer_width(arch)))
+    let _triple: i64 = svec_push(target_info_of(decl_scope).target_config, triple)
     if !str_starts_with(arch, "wasm") && unsafe { keel_env_get("KEEL_ERR_BREADCRUMBS") } != "0" {
-        state_set_err_site_recording(st, 1)
+        state_set_err_site_recording(frame_scope, 1)
     }
 }
 
@@ -794,96 +794,96 @@ fn target_pointer_width(arch: String) -> i64 {
     return 64
 }
 
-fn schema_targets(st: CompilerState, schema: i64) -> String {
-    let targets: i64 = annotation_arg(st, schema, "targets")
+fn schema_targets(input_scope: InputScope, schema: i64) -> String {
+    let targets: i64 = annotation_arg(input_scope, schema, "targets")
     if targets < 0 { return "" }
     let end: i64 = ivec_get(schema, 2)
-    let list: bool = ivec_get(token_buffer_of(st).tok_kinds, targets) == 91
+    let list: bool = ivec_get(token_buffer_of(input_scope).tok_kinds, targets) == 91
     let mut pos: i64 = targets
     if list { pos += 1 }
     let out: i64 = buf_new()
     buf_push_str(out, "|")
     let mut count: i64 = 0
-    while pos < end && ivec_get(token_buffer_of(st).tok_kinds, pos) != 93 {
-        if ivec_get(token_buffer_of(st).tok_kinds, pos) == 46 { pos += 1 }
-        let name: String = token_text(token_buffer_of(st), pos)
+    while pos < end && ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != 93 {
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 46 { pos += 1 }
+        let name: String = token_text(token_buffer_of(input_scope), pos)
         if !annotation_has_target("|struct|enum|field|variant|fn|impl|trait|stmt|return|package|", name) {
             return ""
         }
         buf_push_str(out, name + "|")
         count += 1
         pos += 1
-        if !list || ivec_get(token_buffer_of(st).tok_kinds, pos) == 93 { break }
-        if ivec_get(token_buffer_of(st).tok_kinds, pos) != 44 { return "" }
+        if !list || ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == 93 { break }
+        if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != 44 { return "" }
         pos += 1
     }
-    if count == 0 || (list && ivec_get(token_buffer_of(st).tok_kinds, pos) != 93) { return "" }
+    if count == 0 || (list && ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != 93) { return "" }
     return buf_as_str(out)
 }
 
-fn valid_annotation_schema(st: CompilerState, schema: i64, flags: i64, subject: i64) -> bool {
+fn valid_annotation_schema(input_scope: InputScope, schema: i64, flags: i64, subject: i64) -> bool {
     if has_decl_flag(flags, 4) || has_decl_flag(flags, 8) ||
-        ivec_get(token_buffer_of(st).tok_kinds, subject + 2) == 91 ||
-        (str_eq(package_name(st, subject), "") &&
-            !str_eq(annotation_targets(token_text(token_buffer_of(st), subject + 1)), "")) ||
-        str_eq(schema_targets(st, schema), "") {
+        ivec_get(token_buffer_of(input_scope).tok_kinds, subject + 2) == 91 ||
+        (str_eq(package_name(input_scope, subject), "") &&
+            !str_eq(annotation_targets(token_text(token_buffer_of(input_scope), subject + 1)), "")) ||
+        str_eq(schema_targets(input_scope, schema), "") {
         return false
     }
-    let args: i64 = annotation_arguments(token_buffer_of(st), schema)
-    let targets: i64 = annotation_argument_named(st, args, "targets")
-    let repeat: i64 = annotation_argument_named(st, args, "repeatable")
+    let args: i64 = annotation_arguments(token_buffer_of(input_scope), schema)
+    let targets: i64 = annotation_argument_named(input_scope, args, "targets")
+    let repeat: i64 = annotation_argument_named(input_scope, args, "repeatable")
     if targets == 0 { return false }
     if repeat == 0 { return ivec_len(args) == 1 }
     let value: i64 = ivec_get(repeat, 1)
-    let word: String = token_text(token_buffer_of(st), value)
+    let word: String = token_text(token_buffer_of(input_scope), value)
     return ivec_len(args) == 2 && value + 1 == ivec_get(repeat, 2) &&
         (str_eq(word, "true") || str_eq(word, "false"))
 }
 
 // Field and variant lists use comma and newline boundaries rather than
 // top-level declaration delimiters.
-fn skip_inactive_member(st: CompilerState) {
-    let start: i64 = cur_pos(st)
+fn skip_inactive_member(input_scope: InputScope, frame_scope: FrameScope) {
+    let start: i64 = cur_pos(frame_scope)
     let mut depth: i64 = 0
-    while peek_kind(st) != 0 {
-        let kind: i64 = peek_kind(st)
+    while peek_kind(input_scope, frame_scope) != 0 {
+        let kind: i64 = peek_kind(input_scope, frame_scope)
         if depth == 0 {
             if kind == 125 { return }
-            if consume_kind(st, 44) || consume_kind(st, 59) { return }
-            if cur_pos(st) > start && token_line(token_buffer_of(st), cur_pos(st)) != token_line(token_buffer_of(st), cur_pos(st) - 1) {
+            if consume_kind(input_scope, frame_scope, 44) || consume_kind(input_scope, frame_scope, 59) { return }
+            if cur_pos(frame_scope) > start && token_line(token_buffer_of(input_scope), cur_pos(frame_scope)) != token_line(token_buffer_of(input_scope), cur_pos(frame_scope) - 1) {
                 return
             }
         }
         if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
         if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
-        advance(st)
+        advance(input_scope, frame_scope)
     }
 }
 
-fn package_prefix(st: CompilerState) -> bool {
-    let start: i64 = cur_pos(st)
-    while consume_kind(st, 64) {
-        let _annotation: i64 = read_annotation(st)
+fn package_prefix(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> bool {
+    let start: i64 = cur_pos(frame_scope)
+    while consume_kind(input_scope, frame_scope, 64) {
+        let _annotation: i64 = read_annotation(input_scope, frame_scope, report_scope, request_scope)
     }
-    let has_package: bool = at_kw(st, "package")
-    set_pos(st, start)
+    let has_package: bool = at_kw(input_scope, frame_scope, "package")
+    set_pos(frame_scope, start)
     return has_package
 }
 
-fn validate_package_annotations(st: CompilerState) {
+fn validate_package_annotations(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
     let mut module: i64 = 0
-    while module < ivec_len(source_snapshot_of(st).module_starts) {
-        if ivec_get(source_snapshot_of(st).module_package_attributes, module) >= 0 {
-            set_pos(st, ivec_get(source_snapshot_of(st).module_starts, module))
-            while consume_kind(st, 59) {}
-            let _flags: i64 = parse_annotation_prefix(st, "package")
+    while module < ivec_len(source_snapshot_of(input_scope).module_starts) {
+        if ivec_get(source_snapshot_of(input_scope).module_package_attributes, module) >= 0 {
+            set_pos(frame_scope, ivec_get(source_snapshot_of(input_scope).module_starts, module))
+            while consume_kind(input_scope, frame_scope, 59) {}
+            let _flags: i64 = parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, "package")
         }
         module += 1
     }
-    for binding_row in 0..package_import_count(st) {
-        let binding = package_import_at(st, binding_row)
-        let marker = sym_index_find(package_policy_of(st).experimental_packages, binding.owner)
-        if marker >= 0 { experimental_use(st, binding.position, binding.owner, marker, binding.owner) }
+    for binding_row in 0..package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, binding_row)
+        let marker = sym_index_find(package_policy_of(input_scope).experimental_packages, binding.owner)
+        if marker >= 0 { experimental_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, binding.position, binding.owner, marker, binding.owner) }
     }
 }
 

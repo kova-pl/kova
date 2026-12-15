@@ -25,7 +25,7 @@ const TY_NEVER: i64 = -4
 const FIRST_DEFERRED_NUMBER: i64 = -5
 const TY_ERROR: i64 = -1
 
-// CompilerState is passed by value. A cell shares its one-element storage
+// A cell shares its one-element storage
 // across copies so the cursor, flags, and replaceable handles remain mutable.
 struct StateCell {
     storage: i64,
@@ -184,78 +184,115 @@ struct SessionSubState {
     kpir_read_capture: Option[KpirReadCapture] = None,
 }
 
-// The driver owns this directory for one frontend invocation. Each record
-// contains scalar values or existing table IDs. Never store an owning Vec
-// or map in a scalar record: field updates replace the record by value.
-struct CompilerState {
-    domains: *mut FrontendDomains,
+// Only construction and teardown need the complete ownership record.
+// Each stage receives the scopes it uses, with no back-pointer to the owners.
+struct FrontendOwners {
+    input_scope: InputScope,
+    decl_scope: DeclScope,
+    frame_scope: FrameScope,
+    eval_scope: EvalScope,
+    emit_scope: EmitScope,
+    report_scope: ReportScope,
+    request_scope: RequestScope,
 }
 
-struct FrontendDomains {
-    build_plan: *mut FrontendBuildPlan,
-    output_journal: *mut FrontendOutputJournal,
-    body_frame: *mut FrontendBodyFrame,
-    effect_graph: *mut FrontendEffectGraph,
-    source_snapshot: *mut FrontendSourceSnapshot,
+struct InputScope { records: *mut InputScopeRecords, }
+
+struct InputScopeRecords {
     token_buffer: *mut FrontendTokenBuffer,
-    analysis_index: *mut FrontendAnalysisIndex,
+    source_snapshot: *mut FrontendSourceSnapshot,
     import_table: *mut FrontendImportTable,
-    region_facts: *mut FrontendRegionFacts,
-    loan_facts: *mut FrontendLoanFacts,
-    helper_needs: *mut FrontendHelperNeeds,
-    lint_state: *mut FrontendLintState,
-    form_builder: *mut FrontendFormBuilder,
+    imports: *mut ImportSubState,
     package_policy: *mut FrontendPackagePolicy,
-    diagnostic_bag: *mut FrontendDiagnosticBag,
+}
+
+struct DeclScope { records: *mut DeclScopeRecords, }
+
+struct DeclScopeRecords {
+    decl_table: *mut FrontendDeclTable,
+    type_store: *mut FrontendTypeStore,
+    impl_index: *mut FrontendImplIndex,
+    specialization_queue: *mut FrontendSpecializationQueue,
     annotation_table: *mut FrontendAnnotationTable,
     const_table: *mut FrontendConstTable,
-    eval_frame: *mut FrontendEvalFrame,
-    decl_table: *mut FrontendDeclTable,
-    target_info: *mut FrontendTargetInfo,
-    diagnostic_scope: *mut FrontendDiagnosticScope,
     contract_table: *mut FrontendContractTable,
-    impl_index: *mut FrontendImplIndex,
-    pattern_frame: *mut FrontendPatternFrame,
-    local_table: *mut FrontendLocalTable,
-    move_graph: *mut FrontendMoveGraph,
-    type_store: *mut FrontendTypeStore,
-    specialization_queue: *mut FrontendSpecializationQueue,
-    closure_table: *mut FrontendClosureTable,
-    escape_summary: *mut FrontendEscapeSummary,
+    target_info: *mut FrontendTargetInfo,
     metadata_builder: *mut FrontendMetadataBuilder,
-    cache_transaction: *mut FrontendCacheTransaction,
-    instantiation_frame: *mut FrontendInstantiationFrame,
+}
+
+struct FrameScope { records: *mut FrameScopeRecords, }
+
+struct FrameScopeRecords {
+    body_frame: *mut FrontendBodyFrame,
+    local_table: *mut FrontendLocalTable,
     closure_frame: *mut FrontendClosureFrame,
+    pattern_frame: *mut FrontendPatternFrame,
+    instantiation_frame: *mut FrontendInstantiationFrame,
+    region_facts: *mut FrontendRegionFacts,
+    loan_facts: *mut FrontendLoanFacts,
+    move_graph: *mut FrontendMoveGraph,
+    escape_summary: *mut FrontendEscapeSummary,
+    effect_graph: *mut FrontendEffectGraph,
     effects: *mut EffectSubState,
-    imports: *mut ImportSubState,
-    diags: *mut DiagnosticSubState,
+}
+
+struct EvalScope { records: *mut EvalScopeRecords, }
+
+struct EvalScopeRecords {
+    eval_frame: *mut FrontendEvalFrame,
     comptime_st: *mut ComptimeSubState,
+}
+
+struct EmitScope { records: *mut EmitScopeRecords, }
+
+struct EmitScopeRecords {
+    helper_needs: *mut FrontendHelperNeeds,
+    form_builder: *mut FrontendFormBuilder,
     codegen: *mut CodegenSubState,
+    closure_table: *mut FrontendClosureTable,
+}
+
+struct ReportScope { records: *mut ReportScopeRecords, }
+
+struct ReportScopeRecords {
+    diagnostic_scope: *mut FrontendDiagnosticScope,
+    diagnostic_bag: *mut FrontendDiagnosticBag,
+    lint_state: *mut FrontendLintState,
+    analysis_index: *mut FrontendAnalysisIndex,
+    output_journal: *mut FrontendOutputJournal,
+    diags: *mut DiagnosticSubState,
+}
+
+struct RequestScope { records: *mut RequestScopeRecords, }
+
+struct RequestScopeRecords {
+    build_plan: *mut FrontendBuildPlan,
+    cache_transaction: *mut FrontendCacheTransaction,
     session: *mut SessionSubState,
 }
 
-fn st_sub_effects(st: CompilerState) -> *mut EffectSubState {
-    return unsafe { (*st.domains).effects }
+fn st_sub_effects(frame_scope: FrameScope) -> *mut EffectSubState {
+    return unsafe { (*frame_scope.records).effects }
 }
 
-fn st_sub_imports(st: CompilerState) -> *mut ImportSubState {
-    return unsafe { (*st.domains).imports }
+fn st_sub_imports(input_scope: InputScope) -> *mut ImportSubState {
+    return unsafe { (*input_scope.records).imports }
 }
 
-fn st_sub_diags(st: CompilerState) -> *mut DiagnosticSubState {
-    return unsafe { (*st.domains).diags }
+fn st_sub_diags(report_scope: ReportScope) -> *mut DiagnosticSubState {
+    return unsafe { (*report_scope.records).diags }
 }
 
-fn st_sub_comptime_st(st: CompilerState) -> *mut ComptimeSubState {
-    return unsafe { (*st.domains).comptime_st }
+fn st_sub_comptime_st(eval_scope: EvalScope) -> *mut ComptimeSubState {
+    return unsafe { (*eval_scope.records).comptime_st }
 }
 
-fn st_sub_codegen(st: CompilerState) -> *mut CodegenSubState {
-    return unsafe { (*st.domains).codegen }
+fn st_sub_codegen(emit_scope: EmitScope) -> *mut CodegenSubState {
+    return unsafe { (*emit_scope.records).codegen }
 }
 
-fn st_sub_session(st: CompilerState) -> *mut SessionSubState {
-    return unsafe { (*st.domains).session }
+fn st_sub_session(request_scope: RequestScope) -> *mut SessionSubState {
+    return unsafe { (*request_scope.records).session }
 }
 
 struct FrontendBuildPlan {
@@ -275,96 +312,96 @@ struct FrontendBuildPlan {
     agent_test: i64,
 }
 
-fn build_plan_of(st: CompilerState) -> FrontendBuildPlan {
-    return unsafe { *(*st.domains).build_plan }
+fn build_plan_of(request_scope: RequestScope) -> FrontendBuildPlan {
+    return unsafe { *(*request_scope.records).build_plan }
 }
 
-fn state_set_trace_memory(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_trace_memory(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.trace_memory = value
     unsafe { *address = record }
 }
 
-fn state_set_reject_todo(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_reject_todo(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.reject_todo = value
     unsafe { *address = record }
 }
 
-fn state_set_structured_output(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_structured_output(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.structured_output = value
     unsafe { *address = record }
 }
 
-fn state_set_check_only(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_check_only(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.check_only = value
     unsafe { *address = record }
 }
 
-fn state_set_json_diagnostics(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_json_diagnostics(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.json_diagnostics = value
     unsafe { *address = record }
 }
 
-fn state_set_syntax_dump(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_syntax_dump(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.syntax_dump = value
     unsafe { *address = record }
 }
 
-fn state_set_emit_kir_locs(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_emit_kir_locs(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.emit_kir_locs = value
     unsafe { *address = record }
 }
 
-fn state_set_emit_cgu_sources(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_emit_cgu_sources(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.emit_cgu_sources = value
     unsafe { *address = record }
 }
 
-fn state_set_snapshot_schema(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_snapshot_schema(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.snapshot_schema = value
     unsafe { *address = record }
 }
 
-fn state_set_emit_lints(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_emit_lints(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.emit_lints = value
     unsafe { *address = record }
 }
 
-fn state_set_collect_bmeta_cleanup(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_collect_bmeta_cleanup(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.collect_bmeta_cleanup = value
     unsafe { *address = record }
 }
 
-fn state_set_omit_frontend_body_kir(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_omit_frontend_body_kir(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.omit_frontend_body_kir = value
     unsafe { *address = record }
 }
 
-fn state_set_agent_test(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).build_plan }
+fn state_set_agent_test(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).build_plan }
     let mut record = unsafe { *address }
     record.agent_test = value
     unsafe { *address = record }
@@ -374,12 +411,12 @@ struct FrontendOutputJournal {
     has_todo: i64,
 }
 
-fn output_journal_of(st: CompilerState) -> FrontendOutputJournal {
-    return unsafe { *(*st.domains).output_journal }
+fn output_journal_of(report_scope: ReportScope) -> FrontendOutputJournal {
+    return unsafe { *(*report_scope.records).output_journal }
 }
 
-fn state_set_has_todo(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).output_journal }
+fn state_set_has_todo(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).output_journal }
     let mut record = unsafe { *address }
     record.has_todo = value
     unsafe { *address = record }
@@ -412,173 +449,173 @@ struct FrontendBodyFrame {
     suspend_scope: i64,
 }
 
-fn body_frame_of(st: CompilerState) -> FrontendBodyFrame {
-    return unsafe { *(*st.domains).body_frame }
+fn body_frame_of(frame_scope: FrameScope) -> FrontendBodyFrame {
+    return unsafe { *(*frame_scope.records).body_frame }
 }
 
-fn state_set_effect_scope(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_effect_scope(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.effect_scope = value
     unsafe { *address = record }
 }
 
-fn state_set_stack_address_used(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_stack_address_used(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.stack_address_used = value
     unsafe { *address = record }
 }
 
-fn state_set_expression_sensitivity(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_expression_sensitivity(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.expression_sensitivity = value
     unsafe { *address = record }
 }
 
-fn state_set_sensitive_tuple(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_sensitive_tuple(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.sensitive_tuple = value
     unsafe { *address = record }
 }
 
-fn state_set_policy_scope(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_policy_scope(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.policy_scope = value
     unsafe { *address = record }
 }
 
-fn state_set_const_deduction_pos(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_const_deduction_pos(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.const_deduction_pos = value
     unsafe { *address = record }
 }
 
-fn state_set_guard_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_guard_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.guard_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_unsafe_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_unsafe_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.unsafe_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_template_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_template_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.template_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_checking_effect_argument(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_checking_effect_argument(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.checking_effect_argument = value
     unsafe { *address = record }
 }
 
-fn state_set_pos(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_pos(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.pos = value
     unsafe { *address = record }
 }
 
-fn state_set_last_expr_ty(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_last_expr_ty(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.last_expr_ty = value
     unsafe { *address = record }
 }
 
-fn state_set_expected_expr_ty(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_expected_expr_ty(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.expected_expr_ty = value
     unsafe { *address = record }
 }
 
-fn state_set_return_ty(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_return_ty(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.return_ty = value
     unsafe { *address = record }
 }
 
-fn state_set_loop_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_loop_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.loop_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_block_exits(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_block_exits(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.block_exits = value
     unsafe { *address = record }
 }
 
-fn state_set_scope_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_scope_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.scope_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_parameter_count(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_parameter_count(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.parameter_count = value
     unsafe { *address = record }
 }
 
-fn state_set_current_fn_flags(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_current_fn_flags(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.current_fn_flags = value
     unsafe { *address = record }
 }
 
-fn state_set_current_fn_id(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_current_fn_id(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.current_fn_id = value
     unsafe { *address = record }
 }
 
-fn state_set_max_copy_budget(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_max_copy_budget(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.max_copy_budget = value
     unsafe { *address = record }
 }
 
-fn state_set_next_temporary(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_next_temporary(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.next_temporary = value
     unsafe { *address = record }
 }
 
-fn state_set_inline_mode(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_inline_mode(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.inline_mode = value
     unsafe { *address = record }
 }
 
-fn state_set_suspend_scope(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).body_frame }
+fn state_set_suspend_scope(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
     let mut record = unsafe { *address }
     record.suspend_scope = value
     unsafe { *address = record }
@@ -591,8 +628,8 @@ struct FrontendEffectGraph {
     suspend_roots: i64,
 }
 
-fn effect_graph_of(st: CompilerState) -> FrontendEffectGraph {
-    return unsafe { *(*st.domains).effect_graph }
+fn effect_graph_of(frame_scope: FrameScope) -> FrontendEffectGraph {
+    return unsafe { *(*frame_scope.records).effect_graph }
 }
 
 struct FrontendSourceSnapshot {
@@ -609,12 +646,12 @@ struct FrontendSourceSnapshot {
     overlay_handle: i64,
 }
 
-fn source_snapshot_of(st: CompilerState) -> FrontendSourceSnapshot {
-    return unsafe { *(*st.domains).source_snapshot }
+fn source_snapshot_of(input_scope: InputScope) -> FrontendSourceSnapshot {
+    return unsafe { *(*input_scope.records).source_snapshot }
 }
 
-fn state_set_overlay_handle(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).source_snapshot }
+fn state_set_overlay_handle(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).source_snapshot }
     let mut record = unsafe { *address }
     record.overlay_handle = value
     unsafe { *address = record }
@@ -630,54 +667,54 @@ struct FrontendTokenBuffer {
     tok_offsets: i64,
 }
 
-fn token_buffer_of(st: CompilerState) -> FrontendTokenBuffer {
-    return unsafe { *(*st.domains).token_buffer }
+fn token_buffer_of(input_scope: InputScope) -> FrontendTokenBuffer {
+    return unsafe { *(*input_scope.records).token_buffer }
 }
 
-fn state_set_tok_kinds(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_tok_kinds(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.tok_kinds = value
     unsafe { *address = record }
 }
 
-fn state_set_lazy_import_positions(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_lazy_import_positions(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.lazy_import_positions = value
     unsafe { *address = record }
 }
 
-fn state_set_tok_texts(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_tok_texts(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.tok_texts = value
     unsafe { *address = record }
 }
 
-fn state_set_tok_files(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_tok_files(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.tok_files = value
     unsafe { *address = record }
 }
 
-fn state_set_tok_lines(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_tok_lines(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.tok_lines = value
     unsafe { *address = record }
 }
 
-fn state_set_tok_cols(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_tok_cols(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.tok_cols = value
     unsafe { *address = record }
 }
 
-fn state_set_tok_offsets(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).token_buffer }
+fn state_set_tok_offsets(input_scope: InputScope, value: i64) {
+    let address = unsafe { (*input_scope.records).token_buffer }
     let mut record = unsafe { *address }
     record.tok_offsets = value
     unsafe { *address = record }
@@ -704,40 +741,40 @@ struct FrontendAnalysisIndex {
     snapshot_body_complete: i64,
 }
 
-fn analysis_index_of(st: CompilerState) -> FrontendAnalysisIndex {
-    return unsafe { *(*st.domains).analysis_index }
+fn analysis_index_of(report_scope: ReportScope) -> FrontendAnalysisIndex {
+    return unsafe { *(*report_scope.records).analysis_index }
 }
 
-fn state_set_tidy_call_sites(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).analysis_index }
+fn state_set_tidy_call_sites(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).analysis_index }
     let mut record = unsafe { *address }
     record.tidy_call_sites = value
     unsafe { *address = record }
 }
 
-fn state_set_analysis_site_index(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).analysis_index }
+fn state_set_analysis_site_index(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).analysis_index }
     let mut record = unsafe { *address }
     record.analysis_site_index = value
     unsafe { *address = record }
 }
 
-fn state_set_snapshot_body_buffer(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).analysis_index }
+fn state_set_snapshot_body_buffer(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).analysis_index }
     let mut record = unsafe { *address }
     record.snapshot_body_buffer = value
     unsafe { *address = record }
 }
 
-fn state_set_snapshot_body_inside(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).analysis_index }
+fn state_set_snapshot_body_inside(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).analysis_index }
     let mut record = unsafe { *address }
     record.snapshot_body_inside = value
     unsafe { *address = record }
 }
 
-fn state_set_snapshot_body_complete(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).analysis_index }
+fn state_set_snapshot_body_complete(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).analysis_index }
     let mut record = unsafe { *address }
     record.snapshot_body_complete = value
     unsafe { *address = record }
@@ -756,8 +793,8 @@ struct FrontendImportTable {
     annotation_import_modules: i64,
 }
 
-fn import_table_of(st: CompilerState) -> FrontendImportTable {
-    return unsafe { *(*st.domains).import_table }
+fn import_table_of(input_scope: InputScope) -> FrontendImportTable {
+    return unsafe { *(*input_scope.records).import_table }
 }
 
 struct FrontendRegionFacts {
@@ -779,89 +816,89 @@ struct FrontendRegionFacts {
     bytes_temporary_evidence: i64,
 }
 
-fn region_facts_of(st: CompilerState) -> FrontendRegionFacts {
-    return unsafe { *(*st.domains).region_facts }
+fn region_facts_of(frame_scope: FrameScope) -> FrontendRegionFacts {
+    return unsafe { *(*frame_scope.records).region_facts }
 }
 
-fn state_set_arena_context(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_arena_context(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.arena_context = value
     unsafe { *address = record }
 }
 
-fn state_set_island_frame(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_island_frame(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.island_frame = value
     unsafe { *address = record }
 }
 
-fn state_set_isolate_base(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_isolate_base(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.isolate_base = value
     unsafe { *address = record }
 }
 
-fn state_set_isolate_trap_ty(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_isolate_trap_ty(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.isolate_trap_ty = value
     unsafe { *address = record }
 }
 
-fn state_set_island_memory(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_island_memory(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.island_memory = value
     unsafe { *address = record }
 }
 
-fn state_set_island_return(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_island_return(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.island_return = value
     unsafe { *address = record }
 }
 
-fn state_set_island_header_used(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_island_header_used(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.island_header_used = value
     unsafe { *address = record }
 }
 
-fn state_set_arena_evacuation_frame(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_arena_evacuation_frame(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.arena_evacuation_frame = value
     unsafe { *address = record }
 }
 
-fn state_set_ambient_manager_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_ambient_manager_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.ambient_manager_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_placed_refs(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_placed_refs(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.placed_refs = value
     unsafe { *address = record }
 }
 
-fn state_set_placement_depths(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_placement_depths(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.placement_depths = value
     unsafe { *address = record }
 }
 
-fn state_set_placement_origins(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).region_facts }
+fn state_set_placement_origins(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
     let mut record = unsafe { *address }
     record.placement_origins = value
     unsafe { *address = record }
@@ -877,47 +914,47 @@ struct FrontendLoanFacts {
     slice_subject_lengths: i64,
 }
 
-fn loan_facts_of(st: CompilerState) -> FrontendLoanFacts {
-    return unsafe { *(*st.domains).loan_facts }
+fn loan_facts_of(frame_scope: FrameScope) -> FrontendLoanFacts {
+    return unsafe { *(*frame_scope.records).loan_facts }
 }
 
-fn state_set_typed_error_evidence(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).loan_facts }
+fn state_set_typed_error_evidence(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).loan_facts }
     let mut record = unsafe { *address }
     record.typed_error_evidence = value
     unsafe { *address = record }
 }
 
-fn state_set_task_evidence(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).loan_facts }
+fn state_set_task_evidence(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).loan_facts }
     let mut record = unsafe { *address }
     record.task_evidence = value
     unsafe { *address = record }
 }
 
-fn state_set_projection_place(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).loan_facts }
+fn state_set_projection_place(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).loan_facts }
     let mut record = unsafe { *address }
     record.projection_place = value
     unsafe { *address = record }
 }
 
-fn state_set_projection_view(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).loan_facts }
+fn state_set_projection_view(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).loan_facts }
     let mut record = unsafe { *address }
     record.projection_view = value
     unsafe { *address = record }
 }
 
-fn state_set_string_loans(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).loan_facts }
+fn state_set_string_loans(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).loan_facts }
     let mut record = unsafe { *address }
     record.string_loans = value
     unsafe { *address = record }
 }
 
-fn state_set_receiver_loans(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).loan_facts }
+fn state_set_receiver_loans(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).loan_facts }
     let mut record = unsafe { *address }
     record.receiver_loans = value
     unsafe { *address = record }
@@ -940,75 +977,75 @@ struct FrontendHelperNeeds {
     drop_template: i64,
 }
 
-fn helper_needs_of(st: CompilerState) -> FrontendHelperNeeds {
-    return unsafe { *(*st.domains).helper_needs }
+fn helper_needs_of(emit_scope: EmitScope) -> FrontendHelperNeeds {
+    return unsafe { *(*emit_scope.records).helper_needs }
 }
 
-fn state_set_island_evacuation_used(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_island_evacuation_used(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.island_evacuation_used = value
     unsafe { *address = record }
 }
 
-fn state_set_builtin_methods(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_builtin_methods(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.builtin_methods = value
     unsafe { *address = record }
 }
 
-fn state_set_select_runtime(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_select_runtime(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.select_runtime = value
     unsafe { *address = record }
 }
 
-fn state_set_select_handler(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_select_handler(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.select_handler = value
     unsafe { *address = record }
 }
 
-fn state_set_cleanup_runtime(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_cleanup_runtime(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.cleanup_runtime = value
     unsafe { *address = record }
 }
 
-fn state_set_error_cleanup_used(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_error_cleanup_used(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.error_cleanup_used = value
     unsafe { *address = record }
 }
 
-fn state_set_err_site_used(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_err_site_used(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.err_site_used = value
     unsafe { *address = record }
 }
 
-fn state_set_drop_module(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_drop_module(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.drop_module = value
     unsafe { *address = record }
 }
 
-fn state_set_drop_trait(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_drop_trait(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.drop_trait = value
     unsafe { *address = record }
 }
 
-fn state_set_drop_template(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).helper_needs }
+fn state_set_drop_template(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).helper_needs }
     let mut record = unsafe { *address }
     record.drop_template = value
     unsafe { *address = record }
@@ -1034,47 +1071,47 @@ struct FrontendLintState {
     has_warning_policies: i64,
 }
 
-fn lint_state_of(st: CompilerState) -> FrontendLintState {
-    return unsafe { *(*st.domains).lint_state }
+fn lint_state_of(report_scope: ReportScope) -> FrontendLintState {
+    return unsafe { *(*report_scope.records).lint_state }
 }
 
-fn state_set_perf_lint_sites(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).lint_state }
+fn state_set_perf_lint_sites(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).lint_state }
     let mut record = unsafe { *address }
     record.perf_lint_sites = value
     unsafe { *address = record }
 }
 
-fn state_set_perf_lint_condition(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).lint_state }
+fn state_set_perf_lint_condition(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).lint_state }
     let mut record = unsafe { *address }
     record.perf_lint_condition = value
     unsafe { *address = record }
 }
 
-fn state_set_lint_package_unit(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).lint_state }
+fn state_set_lint_package_unit(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).lint_state }
     let mut record = unsafe { *address }
     record.lint_package_unit = value
     unsafe { *address = record }
 }
 
-fn state_set_lint_target_files(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).lint_state }
+fn state_set_lint_target_files(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).lint_state }
     let mut record = unsafe { *address }
     record.lint_target_files = value
     unsafe { *address = record }
 }
 
-fn state_set_lint_token_ranges(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).lint_state }
+fn state_set_lint_token_ranges(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).lint_state }
     let mut record = unsafe { *address }
     record.lint_token_ranges = value
     unsafe { *address = record }
 }
 
-fn state_set_has_warning_policies(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).lint_state }
+fn state_set_has_warning_policies(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).lint_state }
     let mut record = unsafe { *address }
     record.has_warning_policies = value
     unsafe { *address = record }
@@ -1086,26 +1123,26 @@ struct FrontendFormBuilder {
     kir_buf: i64,
 }
 
-fn form_builder_of(st: CompilerState) -> FrontendFormBuilder {
-    return unsafe { *(*st.domains).form_builder }
+fn form_builder_of(emit_scope: EmitScope) -> FrontendFormBuilder {
+    return unsafe { *(*emit_scope.records).form_builder }
 }
 
-fn state_set_kir_stmt_pos(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).form_builder }
+fn state_set_kir_stmt_pos(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).form_builder }
     let mut record = unsafe { *address }
     record.kir_stmt_pos = value
     unsafe { *address = record }
 }
 
-fn state_set_kir_inline_location_files(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).form_builder }
+fn state_set_kir_inline_location_files(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).form_builder }
     let mut record = unsafe { *address }
     record.kir_inline_location_files = value
     unsafe { *address = record }
 }
 
-fn state_set_kir_buf(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).form_builder }
+fn state_set_kir_buf(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).form_builder }
     let mut record = unsafe { *address }
     record.kir_buf = value
     unsafe { *address = record }
@@ -1122,8 +1159,8 @@ struct FrontendPackagePolicy {
     experimental_allowed: i64,
 }
 
-fn package_policy_of(st: CompilerState) -> FrontendPackagePolicy {
-    return unsafe { *(*st.domains).package_policy }
+fn package_policy_of(input_scope: InputScope) -> FrontendPackagePolicy {
+    return unsafe { *(*input_scope.records).package_policy }
 }
 
 struct FrontendDiagnosticBag {
@@ -1132,12 +1169,12 @@ struct FrontendDiagnosticBag {
     err_count: i64,
 }
 
-fn diagnostic_bag_of(st: CompilerState) -> FrontendDiagnosticBag {
-    return unsafe { *(*st.domains).diagnostic_bag }
+fn diagnostic_bag_of(report_scope: ReportScope) -> FrontendDiagnosticBag {
+    return unsafe { *(*report_scope.records).diagnostic_bag }
 }
 
-fn state_set_err_count(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).diagnostic_bag }
+fn state_set_err_count(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).diagnostic_bag }
     let mut record = unsafe { *address }
     record.err_count = value
     unsafe { *address = record }
@@ -1150,19 +1187,19 @@ struct FrontendAnnotationTable {
     annotation_name_pass: i64,
 }
 
-fn annotation_table_of(st: CompilerState) -> FrontendAnnotationTable {
-    return unsafe { *(*st.domains).annotation_table }
+fn annotation_table_of(decl_scope: DeclScope) -> FrontendAnnotationTable {
+    return unsafe { *(*decl_scope.records).annotation_table }
 }
 
-fn state_set_checked_applications(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).annotation_table }
+fn state_set_checked_applications(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).annotation_table }
     let mut record = unsafe { *address }
     record.checked_applications = value
     unsafe { *address = record }
 }
 
-fn state_set_annotation_name_pass(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).annotation_table }
+fn state_set_annotation_name_pass(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).annotation_table }
     let mut record = unsafe { *address }
     record.annotation_name_pass = value
     unsafe { *address = record }
@@ -1177,8 +1214,8 @@ struct FrontendConstTable {
     comptime_nodes: i64,
 }
 
-fn const_table_of(st: CompilerState) -> FrontendConstTable {
-    return unsafe { *(*st.domains).const_table }
+fn const_table_of(decl_scope: DeclScope) -> FrontendConstTable {
+    return unsafe { *(*decl_scope.records).const_table }
 }
 
 struct FrontendEvalFrame {
@@ -1190,33 +1227,33 @@ struct FrontendEvalFrame {
     comptime_exhausted: i64,
 }
 
-fn eval_frame_of(st: CompilerState) -> FrontendEvalFrame {
-    return unsafe { *(*st.domains).eval_frame }
+fn eval_frame_of(eval_scope: EvalScope) -> FrontendEvalFrame {
+    return unsafe { *(*eval_scope.records).eval_frame }
 }
 
-fn state_set_comptime_declaration_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).eval_frame }
+fn state_set_comptime_declaration_depth(eval_scope: EvalScope, value: i64) {
+    let address = unsafe { (*eval_scope.records).eval_frame }
     let mut record = unsafe { *address }
     record.comptime_declaration_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_comptime_text_bytes(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).eval_frame }
+fn state_set_comptime_text_bytes(eval_scope: EvalScope, value: i64) {
+    let address = unsafe { (*eval_scope.records).eval_frame }
     let mut record = unsafe { *address }
     record.comptime_text_bytes = value
     unsafe { *address = record }
 }
 
-fn state_set_comptime_composite_slots(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).eval_frame }
+fn state_set_comptime_composite_slots(eval_scope: EvalScope, value: i64) {
+    let address = unsafe { (*eval_scope.records).eval_frame }
     let mut record = unsafe { *address }
     record.comptime_composite_slots = value
     unsafe { *address = record }
 }
 
-fn state_set_comptime_storage_bytes(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).eval_frame }
+fn state_set_comptime_storage_bytes(eval_scope: EvalScope, value: i64) {
+    let address = unsafe { (*eval_scope.records).eval_frame }
     let mut record = unsafe { *address }
     record.comptime_storage_bytes = value
     unsafe { *address = record }
@@ -1240,12 +1277,12 @@ struct FrontendDeclTable {
     declarations: i64,
 }
 
-fn decl_table_of(st: CompilerState) -> FrontendDeclTable {
-    return unsafe { *(*st.domains).decl_table }
+fn decl_table_of(decl_scope: DeclScope) -> FrontendDeclTable {
+    return unsafe { *(*decl_scope.records).decl_table }
 }
 
-fn state_set_struct_defaults_sealed(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).decl_table }
+fn state_set_struct_defaults_sealed(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).decl_table }
     let mut record = unsafe { *address }
     record.struct_defaults_sealed = value
     unsafe { *address = record }
@@ -1255,8 +1292,8 @@ struct FrontendTargetInfo {
     target_config: i64,
 }
 
-fn target_info_of(st: CompilerState) -> FrontendTargetInfo {
-    return unsafe { *(*st.domains).target_info }
+fn target_info_of(decl_scope: DeclScope) -> FrontendTargetInfo {
+    return unsafe { *(*decl_scope.records).target_info }
 }
 
 struct FrontendDiagnosticScope {
@@ -1265,19 +1302,19 @@ struct FrontendDiagnosticScope {
     suppress_diagnostics: i64,
 }
 
-fn diagnostic_scope_of(st: CompilerState) -> FrontendDiagnosticScope {
-    return unsafe { *(*st.domains).diagnostic_scope }
+fn diagnostic_scope_of(report_scope: ReportScope) -> FrontendDiagnosticScope {
+    return unsafe { *(*report_scope.records).diagnostic_scope }
 }
 
-fn state_set_diagnostic_context(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).diagnostic_scope }
+fn state_set_diagnostic_context(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).diagnostic_scope }
     let mut record = unsafe { *address }
     record.diagnostic_context = value
     unsafe { *address = record }
 }
 
-fn state_set_suppress_diagnostics(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).diagnostic_scope }
+fn state_set_suppress_diagnostics(report_scope: ReportScope, value: i64) {
+    let address = unsafe { (*report_scope.records).diagnostic_scope }
     let mut record = unsafe { *address }
     record.suppress_diagnostics = value
     unsafe { *address = record }
@@ -1288,19 +1325,19 @@ struct FrontendContractTable {
     contract_result_binding: i64,
 }
 
-fn contract_table_of(st: CompilerState) -> FrontendContractTable {
-    return unsafe { *(*st.domains).contract_table }
+fn contract_table_of(decl_scope: DeclScope) -> FrontendContractTable {
+    return unsafe { *(*decl_scope.records).contract_table }
 }
 
-fn state_set_contract_context(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).contract_table }
+fn state_set_contract_context(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).contract_table }
     let mut record = unsafe { *address }
     record.contract_context = value
     unsafe { *address = record }
 }
 
-fn state_set_contract_result_binding(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).contract_table }
+fn state_set_contract_result_binding(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).contract_table }
     let mut record = unsafe { *address }
     record.contract_result_binding = value
     unsafe { *address = record }
@@ -1320,12 +1357,12 @@ struct FrontendImplIndex {
     imported_impls: i64,
 }
 
-fn impl_index_of(st: CompilerState) -> FrontendImplIndex {
-    return unsafe { *(*st.domains).impl_index }
+fn impl_index_of(decl_scope: DeclScope) -> FrontendImplIndex {
+    return unsafe { *(*decl_scope.records).impl_index }
 }
 
-fn state_set_pending_dyn_types(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).impl_index }
+fn state_set_pending_dyn_types(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).impl_index }
     let mut record = unsafe { *address }
     record.pending_dyn_types = value
     unsafe { *address = record }
@@ -1335,8 +1372,8 @@ struct FrontendPatternFrame {
     pattern_unreachable_types: i64,
 }
 
-fn pattern_frame_of(st: CompilerState) -> FrontendPatternFrame {
-    return unsafe { *(*st.domains).pattern_frame }
+fn pattern_frame_of(frame_scope: FrameScope) -> FrontendPatternFrame {
+    return unsafe { *(*frame_scope.records).pattern_frame }
 }
 
 struct FrontendLocalTable {
@@ -1354,12 +1391,12 @@ struct FrontendLocalTable {
     var_count: i64,
 }
 
-fn local_table_of(st: CompilerState) -> FrontendLocalTable {
-    return unsafe { *(*st.domains).local_table }
+fn local_table_of(frame_scope: FrameScope) -> FrontendLocalTable {
+    return unsafe { *(*frame_scope.records).local_table }
 }
 
-fn state_set_var_count(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).local_table }
+fn state_set_var_count(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).local_table }
     let mut record = unsafe { *address }
     record.var_count = value
     unsafe { *address = record }
@@ -1376,47 +1413,47 @@ struct FrontendMoveGraph {
     move_flow: i64,
 }
 
-fn move_graph_of(st: CompilerState) -> FrontendMoveGraph {
-    return unsafe { *(*st.domains).move_graph }
+fn move_graph_of(frame_scope: FrameScope) -> FrontendMoveGraph {
+    return unsafe { *(*frame_scope.records).move_graph }
 }
 
-fn state_set_cleanup_addressing(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).move_graph }
+fn state_set_cleanup_addressing(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).move_graph }
     let mut record = unsafe { *address }
     record.cleanup_addressing = value
     unsafe { *address = record }
 }
 
-fn state_set_cold_error_guards(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).move_graph }
+fn state_set_cold_error_guards(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).move_graph }
     let mut record = unsafe { *address }
     record.cold_error_guards = value
     unsafe { *address = record }
 }
 
-fn state_set_island_pin_cleanup(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).move_graph }
+fn state_set_island_pin_cleanup(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).move_graph }
     let mut record = unsafe { *address }
     record.island_pin_cleanup = value
     unsafe { *address = record }
 }
 
-fn state_set_err_site_recording(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).move_graph }
+fn state_set_err_site_recording(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).move_graph }
     let mut record = unsafe { *address }
     record.err_site_recording = value
     unsafe { *address = record }
 }
 
-fn state_set_unwind_defers(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).move_graph }
+fn state_set_unwind_defers(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).move_graph }
     let mut record = unsafe { *address }
     record.unwind_defers = value
     unsafe { *address = record }
 }
 
-fn state_set_move_flow(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).move_graph }
+fn state_set_move_flow(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).move_graph }
     let mut record = unsafe { *address }
     record.move_flow = value
     unsafe { *address = record }
@@ -1436,40 +1473,40 @@ struct FrontendTypeStore {
     metadata_type_names: i64,
 }
 
-fn type_store_of(st: CompilerState) -> FrontendTypeStore {
-    return unsafe { *(*st.domains).type_store }
+fn type_store_of(decl_scope: DeclScope) -> FrontendTypeStore {
+    return unsafe { *(*decl_scope.records).type_store }
 }
 
-fn state_set_aggregates(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).type_store }
+fn state_set_aggregates(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).type_store }
     let mut record = unsafe { *address }
     record.aggregates = value
     unsafe { *address = record }
 }
 
-fn state_set_structural_types(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).type_store }
+fn state_set_structural_types(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).type_store }
     let mut record = unsafe { *address }
     record.structural_types = value
     unsafe { *address = record }
 }
 
-fn state_set_structural_type_count(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).type_store }
+fn state_set_structural_type_count(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).type_store }
     let mut record = unsafe { *address }
     record.structural_type_count = value
     unsafe { *address = record }
 }
 
-fn state_set_type_reach_generation(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).type_store }
+fn state_set_type_reach_generation(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).type_store }
     let mut record = unsafe { *address }
     record.type_reach_generation = value
     unsafe { *address = record }
 }
 
-fn state_set_numeric_nodes(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).type_store }
+fn state_set_numeric_nodes(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).type_store }
     let mut record = unsafe { *address }
     record.numeric_nodes = value
     unsafe { *address = record }
@@ -1486,26 +1523,26 @@ struct FrontendSpecializationQueue {
     fn_specialization_depth: i64,
 }
 
-fn specialization_queue_of(st: CompilerState) -> FrontendSpecializationQueue {
-    return unsafe { *(*st.domains).specialization_queue }
+fn specialization_queue_of(decl_scope: DeclScope) -> FrontendSpecializationQueue {
+    return unsafe { *(*decl_scope.records).specialization_queue }
 }
 
-fn state_set_generic_derive_cursor(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).specialization_queue }
+fn state_set_generic_derive_cursor(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).specialization_queue }
     let mut record = unsafe { *address }
     record.generic_derive_cursor = value
     unsafe { *address = record }
 }
 
-fn state_set_aggregate_specialization_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).specialization_queue }
+fn state_set_aggregate_specialization_depth(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).specialization_queue }
     let mut record = unsafe { *address }
     record.aggregate_specialization_depth = value
     unsafe { *address = record }
 }
 
-fn state_set_fn_specialization_depth(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).specialization_queue }
+fn state_set_fn_specialization_depth(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).specialization_queue }
     let mut record = unsafe { *address }
     record.fn_specialization_depth = value
     unsafe { *address = record }
@@ -1517,12 +1554,12 @@ struct FrontendClosureTable {
     next_closure: i64,
 }
 
-fn closure_table_of(st: CompilerState) -> FrontendClosureTable {
-    return unsafe { *(*st.domains).closure_table }
+fn closure_table_of(emit_scope: EmitScope) -> FrontendClosureTable {
+    return unsafe { *(*emit_scope.records).closure_table }
 }
 
-fn state_set_next_closure(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).closure_table }
+fn state_set_next_closure(emit_scope: EmitScope, value: i64) {
+    let address = unsafe { (*emit_scope.records).closure_table }
     let mut record = unsafe { *address }
     record.next_closure = value
     unsafe { *address = record }
@@ -1534,8 +1571,8 @@ struct FrontendEscapeSummary {
     pending_arena_escapes: i64,
 }
 
-fn escape_summary_of(st: CompilerState) -> FrontendEscapeSummary {
-    return unsafe { *(*st.domains).escape_summary }
+fn escape_summary_of(frame_scope: FrameScope) -> FrontendEscapeSummary {
+    return unsafe { *(*frame_scope.records).escape_summary }
 }
 
 struct FrontendMetadataBuilder {
@@ -1549,19 +1586,19 @@ struct FrontendMetadataBuilder {
     bmeta_contract_hashes: i64,
 }
 
-fn metadata_builder_of(st: CompilerState) -> FrontendMetadataBuilder {
-    return unsafe { *(*st.domains).metadata_builder }
+fn metadata_builder_of(decl_scope: DeclScope) -> FrontendMetadataBuilder {
+    return unsafe { *(*decl_scope.records).metadata_builder }
 }
 
-fn state_set_bmeta_contracts(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).metadata_builder }
+fn state_set_bmeta_contracts(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).metadata_builder }
     let mut record = unsafe { *address }
     record.bmeta_contracts = value
     unsafe { *address = record }
 }
 
-fn state_set_bmeta_dependencies(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).metadata_builder }
+fn state_set_bmeta_dependencies(decl_scope: DeclScope, value: i64) {
+    let address = unsafe { (*decl_scope.records).metadata_builder }
     let mut record = unsafe { *address }
     record.bmeta_dependencies = value
     unsafe { *address = record }
@@ -1573,12 +1610,12 @@ struct FrontendCacheTransaction {
     frontend_caching: i64,
 }
 
-fn cache_transaction_of(st: CompilerState) -> FrontendCacheTransaction {
-    return unsafe { *(*st.domains).cache_transaction }
+fn cache_transaction_of(request_scope: RequestScope) -> FrontendCacheTransaction {
+    return unsafe { *(*request_scope.records).cache_transaction }
 }
 
-fn state_set_frontend_caching(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).cache_transaction }
+fn state_set_frontend_caching(request_scope: RequestScope, value: i64) {
+    let address = unsafe { (*request_scope.records).cache_transaction }
     let mut record = unsafe { *address }
     record.frontend_caching = value
     unsafe { *address = record }
@@ -1593,47 +1630,47 @@ struct FrontendInstantiationFrame {
     alias_request: i64,
 }
 
-fn instantiation_frame_of(st: CompilerState) -> FrontendInstantiationFrame {
-    return unsafe { *(*st.domains).instantiation_frame }
+fn instantiation_frame_of(frame_scope: FrameScope) -> FrontendInstantiationFrame {
+    return unsafe { *(*frame_scope.records).instantiation_frame }
 }
 
-fn state_set_active_type_params(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).instantiation_frame }
+fn state_set_active_type_params(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).instantiation_frame }
     let mut record = unsafe { *address }
     record.active_type_params = value
     unsafe { *address = record }
 }
 
-fn state_set_active_type_args(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).instantiation_frame }
+fn state_set_active_type_args(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).instantiation_frame }
     let mut record = unsafe { *address }
     record.active_type_args = value
     unsafe { *address = record }
 }
 
-fn state_set_active_trait(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).instantiation_frame }
+fn state_set_active_trait(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).instantiation_frame }
     let mut record = unsafe { *address }
     record.active_trait = value
     unsafe { *address = record }
 }
 
-fn state_set_active_impl(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).instantiation_frame }
+fn state_set_active_impl(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).instantiation_frame }
     let mut record = unsafe { *address }
     record.active_impl = value
     unsafe { *address = record }
 }
 
-fn state_set_active_impl_owner(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).instantiation_frame }
+fn state_set_active_impl_owner(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).instantiation_frame }
     let mut record = unsafe { *address }
     record.active_impl_owner = value
     unsafe { *address = record }
 }
 
-fn state_set_alias_request(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).instantiation_frame }
+fn state_set_alias_request(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).instantiation_frame }
     let mut record = unsafe { *address }
     record.alias_request = value
     unsafe { *address = record }
@@ -1646,268 +1683,268 @@ struct FrontendClosureFrame {
     closure_return_ty: i64,
 }
 
-fn closure_frame_of(st: CompilerState) -> FrontendClosureFrame {
-    return unsafe { *(*st.domains).closure_frame }
+fn closure_frame_of(frame_scope: FrameScope) -> FrontendClosureFrame {
+    return unsafe { *(*frame_scope.records).closure_frame }
 }
 
-fn state_set_closure_captures(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).closure_frame }
+fn state_set_closure_captures(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).closure_frame }
     let mut record = unsafe { *address }
     record.closure_captures = value
     unsafe { *address = record }
 }
 
-fn state_set_closure_base(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).closure_frame }
+fn state_set_closure_base(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).closure_frame }
     let mut record = unsafe { *address }
     record.closure_base = value
     unsafe { *address = record }
 }
 
-fn state_set_closure_sends(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).closure_frame }
+fn state_set_closure_sends(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).closure_frame }
     let mut record = unsafe { *address }
     record.closure_sends = value
     unsafe { *address = record }
 }
 
-fn state_set_closure_return_ty(st: CompilerState, value: i64) {
-    let address = unsafe { (*st.domains).closure_frame }
+fn state_set_closure_return_ty(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).closure_frame }
     let mut record = unsafe { *address }
     record.closure_return_ty = value
     unsafe { *address = record }
 }
 
-fn st_effect_nodes(st: CompilerState) -> Vec[BodyEffectNode] {
-    return unsafe { (*st_sub_effects(st)).effect_nodes }
+fn st_effect_nodes(frame_scope: FrameScope) -> Vec[BodyEffectNode] {
+    return unsafe { (*st_sub_effects(frame_scope)).effect_nodes }
 }
-fn st_effect_checks(st: CompilerState) -> Vec[BodyEffectCheck] {
-    return unsafe { (*st_sub_effects(st)).effect_checks }
+fn st_effect_checks(frame_scope: FrameScope) -> Vec[BodyEffectCheck] {
+    return unsafe { (*st_sub_effects(frame_scope)).effect_checks }
 }
-fn st_suspend_edges(st: CompilerState) -> Vec[SuspendEdge] {
-    return unsafe { (*st_sub_effects(st)).suspend_edges }
+fn st_suspend_edges(frame_scope: FrameScope) -> Vec[SuspendEdge] {
+    return unsafe { (*st_sub_effects(frame_scope)).suspend_edges }
 }
-fn st_suspend_sites(st: CompilerState) -> Vec[LegacySuspendSite] {
-    return unsafe { (*st_sub_effects(st)).suspend_sites }
+fn st_suspend_sites(frame_scope: FrameScope) -> Vec[LegacySuspendSite] {
+    return unsafe { (*st_sub_effects(frame_scope)).suspend_sites }
 }
 // Keep the seed pointer private. Never copy a substate back over its siblings.
-fn lazy_import_count(st: CompilerState) -> i64 {
-    return unsafe { (*st_sub_imports(st)).lazy_imports.len() }
+fn lazy_import_count(input_scope: InputScope) -> i64 {
+    return unsafe { (*st_sub_imports(input_scope)).lazy_imports.len() }
 }
 
-fn lazy_import_at(st: CompilerState, index: i64) -> LazyImport {
-    return unsafe { (*st_sub_imports(st)).lazy_imports.index_get(index) }
+fn lazy_import_at(input_scope: InputScope, index: i64) -> LazyImport {
+    return unsafe { (*st_sub_imports(input_scope)).lazy_imports.index_get(index) }
 }
 
-fn append_lazy_import(st: CompilerState, item: LazyImport) {
-    unsafe { (*st_sub_imports(st)).lazy_imports.push(item) }
+fn append_lazy_import(input_scope: InputScope, item: LazyImport) {
+    unsafe { (*st_sub_imports(input_scope)).lazy_imports.push(item) }
 }
 
-fn drop_lazy_imports(st: CompilerState) {
-    unsafe { (*st_sub_imports(st)).lazy_imports.drop() }
+fn drop_lazy_imports(input_scope: InputScope) {
+    unsafe { (*st_sub_imports(input_scope)).lazy_imports.drop() }
 }
 
-fn package_import_count(st: CompilerState) -> i64 {
-    return unsafe { (*st_sub_imports(st)).package_imports.rows.len() }
+fn package_import_count(input_scope: InputScope) -> i64 {
+    return unsafe { (*st_sub_imports(input_scope)).package_imports.rows.len() }
 }
 
-fn package_import_at(st: CompilerState, index: i64) -> PackageImport {
-    return unsafe { (*st_sub_imports(st)).package_imports.rows.index_get(index) }
+fn package_import_at(input_scope: InputScope, index: i64) -> PackageImport {
+    return unsafe { (*st_sub_imports(input_scope)).package_imports.rows.index_get(index) }
 }
 
-fn append_package_import(st: CompilerState, item: PackageImport) -> i64 {
-    let index = package_import_count(st)
-    unsafe { (*st_sub_imports(st)).package_imports.rows.push(item) }
+fn append_package_import(input_scope: InputScope, item: PackageImport) -> i64 {
+    let index = package_import_count(input_scope)
+    unsafe { (*st_sub_imports(input_scope)).package_imports.rows.push(item) }
     return index
 }
 
-fn append_bind_local(st: CompilerState, name: String) {
-    unsafe { (*st_sub_imports(st)).bind_locals.push(name) }
+fn append_bind_local(input_scope: InputScope, name: String) {
+    unsafe { (*st_sub_imports(input_scope)).bind_locals.push(name) }
 }
 
-fn clear_bind_locals(st: CompilerState) {
-    unsafe { (*st_sub_imports(st)).bind_locals.clear() }
+fn clear_bind_locals(input_scope: InputScope) {
+    unsafe { (*st_sub_imports(input_scope)).bind_locals.clear() }
 }
 
-fn append_test_todo(st: CompilerState, item: TestTodoCase) {
-    unsafe { (*st_sub_imports(st)).test_todos.push(item) }
+fn append_test_todo(input_scope: InputScope, item: TestTodoCase) {
+    unsafe { (*st_sub_imports(input_scope)).test_todos.push(item) }
 }
 
-fn test_todo_count(st: CompilerState) -> i64 {
-    return unsafe { (*st_sub_imports(st)).test_todos.len() }
+fn test_todo_count(input_scope: InputScope) -> i64 {
+    return unsafe { (*st_sub_imports(input_scope)).test_todos.len() }
 }
 
-fn test_todo_at(st: CompilerState, index: i64) -> TestTodoCase {
-    return unsafe { (*st_sub_imports(st)).test_todos.index_get(index) }
+fn test_todo_at(input_scope: InputScope, index: i64) -> TestTodoCase {
+    return unsafe { (*st_sub_imports(input_scope)).test_todos.index_get(index) }
 }
 
-fn st_diagnostic_identities(st: CompilerState) -> Vec[DiagnosticIdentity] {
-    return unsafe { (*st_sub_diags(st)).diagnostic_identities }
+fn st_diagnostic_identities(report_scope: ReportScope) -> Vec[DiagnosticIdentity] {
+    return unsafe { (*st_sub_diags(report_scope)).diagnostic_identities }
 }
-fn st_diagnostic_traces(st: CompilerState) -> HashMap[i64, String] {
-    return unsafe { (*st_sub_diags(st)).diagnostic_traces }
+fn st_diagnostic_traces(report_scope: ReportScope) -> HashMap[i64, String] {
+    return unsafe { (*st_sub_diags(report_scope)).diagnostic_traces }
 }
-fn st_lint_allocations(st: CompilerState) -> Vec[LintAllocation] {
-    return unsafe { (*st_sub_diags(st)).lint_allocations }
+fn st_lint_allocations(report_scope: ReportScope) -> Vec[LintAllocation] {
+    return unsafe { (*st_sub_diags(report_scope)).lint_allocations }
 }
-fn st_lint_blocking_calls(st: CompilerState) -> Vec[LintBlockingCall] {
-    return unsafe { (*st_sub_diags(st)).lint_blocking_calls }
+fn st_lint_blocking_calls(report_scope: ReportScope) -> Vec[LintBlockingCall] {
+    return unsafe { (*st_sub_diags(report_scope)).lint_blocking_calls }
 }
-fn st_lint_fallbacks(st: CompilerState) -> Vec[LintFallback] {
-    return unsafe { (*st_sub_diags(st)).lint_fallbacks }
+fn st_lint_fallbacks(report_scope: ReportScope) -> Vec[LintFallback] {
+    return unsafe { (*st_sub_diags(report_scope)).lint_fallbacks }
 }
-fn st_hir_lint_findings(st: CompilerState) -> Option[Vec[DriverToolDiagnostic]] {
-    return unsafe { (*st_sub_diags(st)).hir_lint_findings }
+fn st_hir_lint_findings(report_scope: ReportScope) -> Option[Vec[DriverToolDiagnostic]] {
+    return unsafe { (*st_sub_diags(report_scope)).hir_lint_findings }
 }
-fn st_set_hir_lint_findings(st: CompilerState, value: Option[Vec[DriverToolDiagnostic]]) {
-    let ptr = st_sub_diags(st)
+fn st_set_hir_lint_findings(report_scope: ReportScope, value: Option[Vec[DriverToolDiagnostic]]) {
+    let ptr = st_sub_diags(report_scope)
     let mut sub = unsafe { *ptr }
     sub.hir_lint_findings = value
     unsafe { *ptr = sub }
 }
-fn st_check_diagnostics(st: CompilerState) -> Option[Vec[bool]] {
-    return unsafe { (*st_sub_diags(st)).check_diagnostics }
+fn st_check_diagnostics(report_scope: ReportScope) -> Option[Vec[bool]] {
+    return unsafe { (*st_sub_diags(report_scope)).check_diagnostics }
 }
-fn st_set_check_diagnostics(st: CompilerState, value: Option[Vec[bool]]) {
-    let ptr = st_sub_diags(st)
+fn st_set_check_diagnostics(report_scope: ReportScope, value: Option[Vec[bool]]) {
+    let ptr = st_sub_diags(report_scope)
     let mut sub = unsafe { *ptr }
     sub.check_diagnostics = value
     unsafe { *ptr = sub }
 }
-fn st_lint_entry(st: CompilerState) -> String {
-    return unsafe { (*st_sub_diags(st)).lint_entry }
+fn st_lint_entry(report_scope: ReportScope) -> String {
+    return unsafe { (*st_sub_diags(report_scope)).lint_entry }
 }
-fn st_set_lint_entry(st: CompilerState, value: String) {
-    let ptr = st_sub_diags(st)
+fn st_set_lint_entry(report_scope: ReportScope, value: String) {
+    let ptr = st_sub_diags(report_scope)
     let mut sub = unsafe { *ptr }
     sub.lint_entry = value
     unsafe { *ptr = sub }
 }
-fn st_comptime_frames(st: CompilerState) -> Vec[ComptimeFrame] {
-    return unsafe { (*st_sub_comptime_st(st)).comptime_frames }
+fn st_comptime_frames(eval_scope: EvalScope) -> Vec[ComptimeFrame] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).comptime_frames }
 }
-fn st_comptime_texts(st: CompilerState) -> Vec[String] {
-    return unsafe { (*st_sub_comptime_st(st)).comptime_texts }
+fn st_comptime_texts(eval_scope: EvalScope) -> Vec[String] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).comptime_texts }
 }
-fn st_thread_locals(st: CompilerState) -> HashMap[String, ThreadLocalDecl] {
-    return unsafe { (*st_sub_comptime_st(st)).thread_locals }
+fn st_thread_locals(eval_scope: EvalScope) -> HashMap[String, ThreadLocalDecl] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).thread_locals }
 }
-fn st_thread_local_order(st: CompilerState) -> Vec[String] {
-    return unsafe { (*st_sub_comptime_st(st)).thread_local_order }
+fn st_thread_local_order(eval_scope: EvalScope) -> Vec[String] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).thread_local_order }
 }
-fn st_thread_local_pins(st: CompilerState) -> HashMap[i64, i64] {
-    return unsafe { (*st_sub_comptime_st(st)).thread_local_pins }
+fn st_thread_local_pins(eval_scope: EvalScope) -> HashMap[i64, i64] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).thread_local_pins }
 }
-fn st_checked_contracts(st: CompilerState) -> HashMap[i64, String] {
-    return unsafe { (*st_sub_comptime_st(st)).checked_contracts }
+fn st_checked_contracts(eval_scope: EvalScope) -> HashMap[i64, String] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).checked_contracts }
 }
-fn st_contract_declaration_arena(st: CompilerState) -> Option[ArenaMgr] {
-    return unsafe { (*st_sub_comptime_st(st)).contract_declaration_arena }
+fn st_contract_declaration_arena(eval_scope: EvalScope) -> Option[ArenaMgr] {
+    return unsafe { (*st_sub_comptime_st(eval_scope)).contract_declaration_arena }
 }
-fn st_set_contract_declaration_arena(st: CompilerState, value: Option[ArenaMgr]) {
-    let ptr = st_sub_comptime_st(st)
+fn st_set_contract_declaration_arena(eval_scope: EvalScope, value: Option[ArenaMgr]) {
+    let ptr = st_sub_comptime_st(eval_scope)
     let mut sub = unsafe { *ptr }
     sub.contract_declaration_arena = value
     unsafe { *ptr = sub }
 }
-fn st_kir_source_paths(st: CompilerState) -> HashMap[String, String] {
-    return unsafe { (*st_sub_codegen(st)).kir_source_paths }
+fn st_kir_source_paths(emit_scope: EmitScope) -> HashMap[String, String] {
+    return unsafe { (*st_sub_codegen(emit_scope)).kir_source_paths }
 }
-fn st_analysis_sites(st: CompilerState) -> Vec[AnalysisSite] {
-    return unsafe { (*st_sub_codegen(st)).analysis_sites }
+fn st_analysis_sites(emit_scope: EmitScope) -> Vec[AnalysisSite] {
+    return unsafe { (*st_sub_codegen(emit_scope)).analysis_sites }
 }
-fn st_cgu_emission_scopes(st: CompilerState) -> Vec[CguEmissionScope] {
-    return unsafe { (*st_sub_codegen(st)).cgu_emission_scopes }
+fn st_cgu_emission_scopes(emit_scope: EmitScope) -> Vec[CguEmissionScope] {
+    return unsafe { (*st_sub_codegen(emit_scope)).cgu_emission_scopes }
 }
-fn st_snapshot_body_forms(st: CompilerState) -> Vec[SnapshotInstruction] {
-    return unsafe { (*st_sub_codegen(st)).snapshot_body_forms }
+fn st_snapshot_body_forms(emit_scope: EmitScope) -> Vec[SnapshotInstruction] {
+    return unsafe { (*st_sub_codegen(emit_scope)).snapshot_body_forms }
 }
-fn st_closure_function_positions(st: CompilerState) -> HashMap[i64, i64] {
-    return unsafe { (*st_sub_codegen(st)).closure_function_positions }
+fn st_closure_function_positions(emit_scope: EmitScope) -> HashMap[i64, i64] {
+    return unsafe { (*st_sub_codegen(emit_scope)).closure_function_positions }
 }
-fn st_disarmed_drop_flags(st: CompilerState) -> Vec[String] {
-    return unsafe { (*st_sub_codegen(st)).disarmed_drop_flags }
+fn st_disarmed_drop_flags(emit_scope: EmitScope) -> Vec[String] {
+    return unsafe { (*st_sub_codegen(emit_scope)).disarmed_drop_flags }
 }
-fn st_generic_exact_instances(st: CompilerState) -> Vec[GenericExactEntry] {
-    return unsafe { (*st_sub_codegen(st)).generic_exact_instances }
+fn st_generic_exact_instances(emit_scope: EmitScope) -> Vec[GenericExactEntry] {
+    return unsafe { (*st_sub_codegen(emit_scope)).generic_exact_instances }
 }
-fn st_kir_check_lines(st: CompilerState) -> Option[Vec[String]] {
-    return unsafe { (*st_sub_codegen(st)).kir_check_lines }
+fn st_kir_check_lines(emit_scope: EmitScope) -> Option[Vec[String]] {
+    return unsafe { (*st_sub_codegen(emit_scope)).kir_check_lines }
 }
-fn st_set_kir_check_lines(st: CompilerState, value: Option[Vec[String]]) {
-    let ptr = st_sub_codegen(st)
+fn st_set_kir_check_lines(emit_scope: EmitScope, value: Option[Vec[String]]) {
+    let ptr = st_sub_codegen(emit_scope)
     let mut sub = unsafe { *ptr }
     sub.kir_check_lines = value
     unsafe { *ptr = sub }
 }
-fn st_kpir_read_function(st: CompilerState) -> String {
-    return unsafe { (*st_sub_codegen(st)).kpir_read_function }
+fn st_kpir_read_function(emit_scope: EmitScope) -> String {
+    return unsafe { (*st_sub_codegen(emit_scope)).kpir_read_function }
 }
-fn st_set_kpir_read_function(st: CompilerState, value: String) {
-    let ptr = st_sub_codegen(st)
+fn st_set_kpir_read_function(emit_scope: EmitScope, value: String) {
+    let ptr = st_sub_codegen(emit_scope)
     let mut sub = unsafe { *ptr }
     sub.kpir_read_function = value
     unsafe { *ptr = sub }
 }
-fn st_std_sdk(st: CompilerState) -> Option[HpbStdSdk] {
-    return unsafe { (*st_sub_session(st)).std_sdk }
+fn st_std_sdk(request_scope: RequestScope) -> Option[HpbStdSdk] {
+    return unsafe { (*st_sub_session(request_scope)).std_sdk }
 }
-fn st_set_std_sdk(st: CompilerState, value: Option[HpbStdSdk]) {
-    let ptr = st_sub_session(st)
+fn st_set_std_sdk(request_scope: RequestScope, value: Option[HpbStdSdk]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.std_sdk = value
     unsafe { *ptr = sub }
 }
-fn st_std_sdk_entries(st: CompilerState) -> Option[Vec[HpbStdSdkEntry]] {
-    return unsafe { (*st_sub_session(st)).std_sdk_entries }
+fn st_std_sdk_entries(request_scope: RequestScope) -> Option[Vec[HpbStdSdkEntry]] {
+    return unsafe { (*st_sub_session(request_scope)).std_sdk_entries }
 }
-fn st_set_std_sdk_entries(st: CompilerState, value: Option[Vec[HpbStdSdkEntry]]) {
-    let ptr = st_sub_session(st)
+fn st_set_std_sdk_entries(request_scope: RequestScope, value: Option[Vec[HpbStdSdkEntry]]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.std_sdk_entries = value
     unsafe { *ptr = sub }
 }
-fn st_serial_perf(st: CompilerState) -> Option[SerialPerf] {
-    return unsafe { (*st_sub_session(st)).serial_perf }
+fn st_serial_perf(request_scope: RequestScope) -> Option[SerialPerf] {
+    return unsafe { (*st_sub_session(request_scope)).serial_perf }
 }
-fn st_set_serial_perf(st: CompilerState, value: Option[SerialPerf]) {
-    let ptr = st_sub_session(st)
+fn st_set_serial_perf(request_scope: RequestScope, value: Option[SerialPerf]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.serial_perf = value
     unsafe { *ptr = sub }
 }
-fn st_frontend(st: CompilerState) -> Option[HfcScope] {
-    return unsafe { (*st_sub_session(st)).frontend }
+fn st_frontend(request_scope: RequestScope) -> Option[HfcScope] {
+    return unsafe { (*st_sub_session(request_scope)).frontend }
 }
-fn st_set_frontend(st: CompilerState, value: Option[HfcScope]) {
-    let ptr = st_sub_session(st)
+fn st_set_frontend(request_scope: RequestScope, value: Option[HfcScope]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.frontend = value
     unsafe { *ptr = sub }
 }
-fn st_hir_frontend_bodies(st: CompilerState) -> Option[Vec[HirFrontendBody]] {
-    return unsafe { (*st_sub_session(st)).hir_frontend_bodies }
+fn st_hir_frontend_bodies(request_scope: RequestScope) -> Option[Vec[HirFrontendBody]] {
+    return unsafe { (*st_sub_session(request_scope)).hir_frontend_bodies }
 }
-fn st_set_hir_frontend_bodies(st: CompilerState, value: Option[Vec[HirFrontendBody]]) {
-    let ptr = st_sub_session(st)
+fn st_set_hir_frontend_bodies(request_scope: RequestScope, value: Option[Vec[HirFrontendBody]]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.hir_frontend_bodies = value
     unsafe { *ptr = sub }
 }
-fn st_hir_frontend_capture(st: CompilerState) -> Option[HirFrontendCapture] {
-    return unsafe { (*st_sub_session(st)).hir_frontend_capture }
+fn st_hir_frontend_capture(request_scope: RequestScope) -> Option[HirFrontendCapture] {
+    return unsafe { (*st_sub_session(request_scope)).hir_frontend_capture }
 }
-fn st_set_hir_frontend_capture(st: CompilerState, value: Option[HirFrontendCapture]) {
-    let ptr = st_sub_session(st)
+fn st_set_hir_frontend_capture(request_scope: RequestScope, value: Option[HirFrontendCapture]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.hir_frontend_capture = value
     unsafe { *ptr = sub }
 }
-fn st_kpir_read_capture(st: CompilerState) -> Option[KpirReadCapture] {
-    return unsafe { (*st_sub_session(st)).kpir_read_capture }
+fn st_kpir_read_capture(request_scope: RequestScope) -> Option[KpirReadCapture] {
+    return unsafe { (*st_sub_session(request_scope)).kpir_read_capture }
 }
-fn st_set_kpir_read_capture(st: CompilerState, value: Option[KpirReadCapture]) {
-    let ptr = st_sub_session(st)
+fn st_set_kpir_read_capture(request_scope: RequestScope, value: Option[KpirReadCapture]) {
+    let ptr = st_sub_session(request_scope)
     let mut sub = unsafe { *ptr }
     sub.kpir_read_capture = value
     unsafe { *ptr = sub }
@@ -2160,11 +2197,11 @@ fn pair_index_find(index: i64, first: i64, second: i64) -> i64 {
     return 0
 }
 
-fn st_new(running_tests: bool) -> CompilerState {
+fn st_new(running_tests: bool) -> FrontendOwners {
     return st_new_with_todos(running_tests, None)
 }
 
-fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> CompilerState {
+fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> FrontendOwners {
     let mode = unsafe { keel_env_get("KEEL_KIR_LOCS") }
     let kir_locs = if mode == "1" || mode == "3" { 1 } else { 0 }
     let build_plan_raw = unsafe { calloc(1, sizeof[FrontendBuildPlan]()) }
@@ -2638,133 +2675,176 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         hir_frontend_capture: None,
         kpir_read_capture: None,
     } }
-    let raw = unsafe { calloc(1, sizeof[FrontendDomains]()) }
-    let domains = unsafe { ptr.from_addr[*mut FrontendDomains](builtin.lossy_to[usize](raw)) }
-    unsafe { *domains = FrontendDomains {
-        build_plan: build_plan,
-        output_journal: output_journal,
-        body_frame: body_frame,
-        effect_graph: effect_graph,
-        source_snapshot: source_snapshot,
+    let input_scope_raw = unsafe { calloc(1, sizeof[InputScopeRecords]()) }
+    let input_scope = unsafe { ptr.from_addr[*mut InputScopeRecords](builtin.lossy_to[usize](input_scope_raw)) }
+    unsafe { *input_scope = InputScopeRecords {
         token_buffer: token_buffer,
-        analysis_index: analysis_index,
+        source_snapshot: source_snapshot,
         import_table: import_table,
-        region_facts: region_facts,
-        loan_facts: loan_facts,
-        helper_needs: helper_needs,
-        lint_state: lint_state,
-        form_builder: form_builder,
+        imports: imports,
         package_policy: package_policy,
-        diagnostic_bag: diagnostic_bag,
+    } }
+    let decl_scope_raw = unsafe { calloc(1, sizeof[DeclScopeRecords]()) }
+    let decl_scope = unsafe { ptr.from_addr[*mut DeclScopeRecords](builtin.lossy_to[usize](decl_scope_raw)) }
+    unsafe { *decl_scope = DeclScopeRecords {
+        decl_table: decl_table,
+        type_store: type_store,
+        impl_index: impl_index,
+        specialization_queue: specialization_queue,
         annotation_table: annotation_table,
         const_table: const_table,
-        eval_frame: eval_frame,
-        decl_table: decl_table,
-        target_info: target_info,
-        diagnostic_scope: diagnostic_scope,
         contract_table: contract_table,
-        impl_index: impl_index,
-        pattern_frame: pattern_frame,
-        local_table: local_table,
-        move_graph: move_graph,
-        type_store: type_store,
-        specialization_queue: specialization_queue,
-        closure_table: closure_table,
-        escape_summary: escape_summary,
+        target_info: target_info,
         metadata_builder: metadata_builder,
-        cache_transaction: cache_transaction,
-        instantiation_frame: instantiation_frame,
+    } }
+    let frame_scope_raw = unsafe { calloc(1, sizeof[FrameScopeRecords]()) }
+    let frame_scope = unsafe { ptr.from_addr[*mut FrameScopeRecords](builtin.lossy_to[usize](frame_scope_raw)) }
+    unsafe { *frame_scope = FrameScopeRecords {
+        body_frame: body_frame,
+        local_table: local_table,
         closure_frame: closure_frame,
+        pattern_frame: pattern_frame,
+        instantiation_frame: instantiation_frame,
+        region_facts: region_facts,
+        loan_facts: loan_facts,
+        move_graph: move_graph,
+        escape_summary: escape_summary,
+        effect_graph: effect_graph,
         effects: effects,
-        imports: imports,
-        diags: diags,
+    } }
+    let eval_scope_raw = unsafe { calloc(1, sizeof[EvalScopeRecords]()) }
+    let eval_scope = unsafe { ptr.from_addr[*mut EvalScopeRecords](builtin.lossy_to[usize](eval_scope_raw)) }
+    unsafe { *eval_scope = EvalScopeRecords {
+        eval_frame: eval_frame,
         comptime_st: comptime_st,
+    } }
+    let emit_scope_raw = unsafe { calloc(1, sizeof[EmitScopeRecords]()) }
+    let emit_scope = unsafe { ptr.from_addr[*mut EmitScopeRecords](builtin.lossy_to[usize](emit_scope_raw)) }
+    unsafe { *emit_scope = EmitScopeRecords {
+        helper_needs: helper_needs,
+        form_builder: form_builder,
         codegen: codegen,
+        closure_table: closure_table,
+    } }
+    let report_scope_raw = unsafe { calloc(1, sizeof[ReportScopeRecords]()) }
+    let report_scope = unsafe { ptr.from_addr[*mut ReportScopeRecords](builtin.lossy_to[usize](report_scope_raw)) }
+    unsafe { *report_scope = ReportScopeRecords {
+        diagnostic_scope: diagnostic_scope,
+        diagnostic_bag: diagnostic_bag,
+        lint_state: lint_state,
+        analysis_index: analysis_index,
+        output_journal: output_journal,
+        diags: diags,
+    } }
+    let request_scope_raw = unsafe { calloc(1, sizeof[RequestScopeRecords]()) }
+    let request_scope = unsafe { ptr.from_addr[*mut RequestScopeRecords](builtin.lossy_to[usize](request_scope_raw)) }
+    unsafe { *request_scope = RequestScopeRecords {
+        build_plan: build_plan,
+        cache_transaction: cache_transaction,
         session: session,
     } }
-    return CompilerState { domains: domains }
+    return FrontendOwners {
+        input_scope: InputScope { records: input_scope },
+        decl_scope: DeclScope { records: decl_scope },
+        frame_scope: FrameScope { records: frame_scope },
+        eval_scope: EvalScope { records: eval_scope },
+        emit_scope: EmitScope { records: emit_scope },
+        report_scope: ReportScope { records: report_scope },
+        request_scope: RequestScope { records: request_scope },
+    }
 }
 
-fn st_free(st: CompilerState) {
-    if unsafe { builtin.addr(st.domains) } == 0 { return }
-    let domains = unsafe { *st.domains }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.build_plan))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.output_journal))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.body_frame))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.effect_graph))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.source_snapshot))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.token_buffer))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.analysis_index))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.import_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.region_facts))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.loan_facts))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.helper_needs))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.lint_state))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.form_builder))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.package_policy))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.diagnostic_bag))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.annotation_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.const_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.eval_frame))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.decl_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.target_info))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.diagnostic_scope))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.contract_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.impl_index))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.pattern_frame))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.local_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.move_graph))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.type_store))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.specialization_queue))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.closure_table))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.escape_summary))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.metadata_builder))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.cache_transaction))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.instantiation_frame))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.closure_frame))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.effects))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.imports))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.diags))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.comptime_st))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.codegen))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(domains.session))) }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.domains))) }
+fn st_free(st: FrontendOwners) {
+    let input_scope = unsafe { *st.input_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.token_buffer))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.source_snapshot))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.import_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.imports))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.package_policy))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.input_scope.records))) }
+    let decl_scope = unsafe { *st.decl_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.decl_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.type_store))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.impl_index))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.specialization_queue))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.annotation_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.const_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.contract_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.target_info))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(decl_scope.metadata_builder))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.decl_scope.records))) }
+    let frame_scope = unsafe { *st.frame_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.body_frame))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.local_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.closure_frame))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.pattern_frame))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.instantiation_frame))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.region_facts))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.loan_facts))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.move_graph))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.escape_summary))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.effect_graph))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(frame_scope.effects))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.frame_scope.records))) }
+    let eval_scope = unsafe { *st.eval_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(eval_scope.eval_frame))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(eval_scope.comptime_st))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.eval_scope.records))) }
+    let emit_scope = unsafe { *st.emit_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(emit_scope.helper_needs))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(emit_scope.form_builder))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(emit_scope.codegen))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(emit_scope.closure_table))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.emit_scope.records))) }
+    let report_scope = unsafe { *st.report_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.diagnostic_scope))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.diagnostic_bag))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.lint_state))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.analysis_index))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.output_journal))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.diags))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.report_scope.records))) }
+    let request_scope = unsafe { *st.request_scope.records }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(request_scope.build_plan))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(request_scope.cache_transaction))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(request_scope.session))) }
+    unsafe { free(builtin.lossy_to[i64](builtin.addr(st.request_scope.records))) }
 }
 
-fn emit_line(st: CompilerState, s: String) {
-    record_snapshot_body_chunk(st, s)
-    let buffer = form_builder_of(st).kir_buf
+fn emit_line(emit_scope: EmitScope, report_scope: ReportScope, s: String) {
+    record_snapshot_body_chunk(emit_scope, report_scope, s)
+    let buffer = form_builder_of(emit_scope).kir_buf
     if buffer == 0 {
-        if let Some(lines) = st_kir_check_lines(st) { kir_append_lines(lines, s, true) }
+        if let Some(lines) = st_kir_check_lines(emit_scope) { kir_append_lines(lines, s, true) }
     } else {
         buf_push_str(buffer, s)
         buf_push_byte(buffer, 10)
     }
 }
 
-fn inline_statements(st: CompilerState) -> bool {
-    return body_frame_of(st).inline_mode != 0
+fn inline_statements(frame_scope: FrameScope) -> bool {
+    return body_frame_of(frame_scope).inline_mode != 0
 }
 
-fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
-    if inline_statements(st) {
-        if form_builder_of(st).kir_inline_location_files != 0 { emit_kir_location(st, form_builder_of(st).kir_stmt_pos) }
-        buf_push_str(form_builder_of(st).kir_buf, " (" + form + args + ")")
+fn emit_stmt(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, directive: String, form: String, args: String) {
+    if inline_statements(frame_scope) {
+        if form_builder_of(emit_scope).kir_inline_location_files != 0 { emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, form_builder_of(emit_scope).kir_stmt_pos) }
+        buf_push_str(form_builder_of(emit_scope).kir_buf, " (" + form + args + ")")
     } else {
-        emit_kir_location(st, form_builder_of(st).kir_stmt_pos)
-        emit_line(st, directive + args)
+        emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, form_builder_of(emit_scope).kir_stmt_pos)
+        emit_line(emit_scope, report_scope, directive + args)
     }
 }
 
-fn emit_control(st: CompilerState, directive: String, inline_form: String) {
-    if inline_statements(st) {
-        if form_builder_of(st).kir_inline_location_files != 0 && str_starts_with(inline_form, " (") {
-            emit_kir_location(st, form_builder_of(st).kir_stmt_pos)
+fn emit_control(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, directive: String, inline_form: String) {
+    if inline_statements(frame_scope) {
+        if form_builder_of(emit_scope).kir_inline_location_files != 0 && str_starts_with(inline_form, " (") {
+            emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, form_builder_of(emit_scope).kir_stmt_pos)
         }
-        buf_push_str(form_builder_of(st).kir_buf, inline_form)
+        buf_push_str(form_builder_of(emit_scope).kir_buf, inline_form)
     } else {
-        emit_kir_location(st, form_builder_of(st).kir_stmt_pos)
-        emit_line(st, directive)
+        emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, form_builder_of(emit_scope).kir_stmt_pos)
+        emit_line(emit_scope, report_scope, directive)
     }
 }
 
@@ -2799,63 +2879,63 @@ fn kir_source_file_id(domain: FrontendSourceSnapshot, file: String) -> i64 {
 
 // Emitted only when the Wave B KIR reader can skip `;` comment lines. The
 // default stays byte-identical for the v0.1 bootstrap fixed point.
-fn emit_kir_location(st: CompilerState, pos: i64) {
-    emit_kir_source_location(st, pos, false)
+fn emit_kir_location(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) {
+    emit_kir_source_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, pos, false)
 }
 
-fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
-    let inline = inline_statements(st)
-    if build_plan_of(st).emit_kir_locs != 1 || pos < 0 || (inline && form_builder_of(st).kir_inline_location_files == 0) { return }
-    let display = svec_get(token_buffer_of(st).tok_files, pos)
-    let file = st_kir_source_paths(st).get(display) ?? display
-    let known: i64 = svec_len(source_snapshot_of(st).source_files)
-    let id: i64 = kir_source_file_id(source_snapshot_of(st), file)
+fn emit_kir_source_location(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, is_pub: bool) {
+    let inline = inline_statements(frame_scope)
+    if build_plan_of(request_scope).emit_kir_locs != 1 || pos < 0 || (inline && form_builder_of(emit_scope).kir_inline_location_files == 0) { return }
+    let display = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let file = st_kir_source_paths(emit_scope).get(display) ?? display
+    let known: i64 = svec_len(source_snapshot_of(input_scope).source_files)
+    let id: i64 = kir_source_file_id(source_snapshot_of(input_scope), file)
     if inline {
         if id == known {
-            buf_push_str(form_builder_of(st).kir_inline_location_files, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
-            buf_push_byte(form_builder_of(st).kir_inline_location_files, 10)
+            buf_push_str(form_builder_of(emit_scope).kir_inline_location_files, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
+            buf_push_byte(form_builder_of(emit_scope).kir_inline_location_files, 10)
         }
-        buf_push_str(form_builder_of(st).kir_buf, " (@loc " + i64_text(id) + " " +
-            i64_text(token_line(token_buffer_of(st), pos)) + " " + i64_text(ivec_get(token_buffer_of(st).tok_cols, pos)) + ")")
+        buf_push_str(form_builder_of(emit_scope).kir_buf, " (@loc " + i64_text(id) + " " +
+            i64_text(token_line(token_buffer_of(input_scope), pos)) + " " + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, pos)) + ")")
         return
     }
     if id == known {
-        emit_line(st, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
+        emit_line(emit_scope, report_scope, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
     }
-    emit_line(st, "; @loc " + i64_text(id) + " " + i64_text(token_line(token_buffer_of(st), pos)) +
-        " " + i64_text(ivec_get(token_buffer_of(st).tok_cols, pos)) + (if is_pub { " pub" } else { "" }))
+    emit_line(emit_scope, report_scope, "; @loc " + i64_text(id) + " " + i64_text(token_line(token_buffer_of(input_scope), pos)) +
+        " " + i64_text(ivec_get(token_buffer_of(input_scope).tok_cols, pos)) + (if is_pub { " pub" } else { "" }))
 }
 
-fn block_exits(st: CompilerState) -> bool {
-    return body_frame_of(st).block_exits != 0
+fn block_exits(frame_scope: FrameScope) -> bool {
+    return body_frame_of(frame_scope).block_exits != 0
 }
 
-fn set_block_exit(st: CompilerState, exits: bool) {
+fn set_block_exit(frame_scope: FrameScope, exits: bool) {
     if exits {
-        state_set_block_exits(st, 1)
+        state_set_block_exits(frame_scope, 1)
     } else {
-        state_set_block_exits(st, 0)
+        state_set_block_exits(frame_scope, 0)
     }
 }
 
-fn cur_pos(st: CompilerState) -> i64 {
-    return body_frame_of(st).pos
+fn cur_pos(frame_scope: FrameScope) -> i64 {
+    return body_frame_of(frame_scope).pos
 }
 
-fn set_pos(st: CompilerState, p: i64) {
-    state_set_pos(st, p)
+fn set_pos(frame_scope: FrameScope, p: i64) {
+    state_set_pos(frame_scope, p)
 }
 
-fn peek_kind(st: CompilerState) -> i64 {
-    return ivec_get(token_buffer_of(st).tok_kinds, cur_pos(st))
+fn peek_kind(input_scope: InputScope, frame_scope: FrameScope) -> i64 {
+    return ivec_get(token_buffer_of(input_scope).tok_kinds, cur_pos(frame_scope))
 }
 
-fn peek_kind_at(st: CompilerState, offset: i64) -> i64 {
-    return ivec_get(token_buffer_of(st).tok_kinds, cur_pos(st) + offset)
+fn peek_kind_at(input_scope: InputScope, frame_scope: FrameScope, offset: i64) -> i64 {
+    return ivec_get(token_buffer_of(input_scope).tok_kinds, cur_pos(frame_scope) + offset)
 }
 
-fn peek_text(st: CompilerState) -> String {
-    return token_text(token_buffer_of(st), cur_pos(st))
+fn peek_text(input_scope: InputScope, frame_scope: FrameScope) -> String {
+    return token_text(token_buffer_of(input_scope), cur_pos(frame_scope))
 }
 
 fn token_text(domain: FrontendTokenBuffer, pos: i64) -> String {
@@ -2885,20 +2965,20 @@ fn snapshot_file_record(domain: FrontendAnalysisIndex, file: String) -> i64 {
     return if record == -1 { 0 } else { record }
 }
 
-fn token_offset(st: CompilerState, pos: i64) -> i64 {
-    let record: i64 = snapshot_file_record(analysis_index_of(st), svec_get(token_buffer_of(st).tok_files, pos))
+fn token_offset(input_scope: InputScope, report_scope: ReportScope, pos: i64) -> i64 {
+    let record: i64 = snapshot_file_record(analysis_index_of(report_scope), svec_get(token_buffer_of(input_scope).tok_files, pos))
     if record == 0 { return 0 }
-    let line: i64 = token_line(token_buffer_of(st), pos)
+    let line: i64 = token_line(token_buffer_of(input_scope), pos)
     let lines: i64 = ivec_get(record, 2)
     if line < 1 || line > ivec_len(lines) { return 0 }
-    return ivec_get(lines, line - 1) + ivec_get(token_buffer_of(st).tok_cols, pos) - 1
+    return ivec_get(lines, line - 1) + ivec_get(token_buffer_of(input_scope).tok_cols, pos) - 1
 }
 
-fn modal_package(st: CompilerState, pos: i64) -> bool {
-    let module = token_package(source_snapshot_of(st), pos)
+fn modal_package(input_scope: InputScope, pos: i64) -> bool {
+    let module = token_package(source_snapshot_of(input_scope), pos)
     let mut i = 0
-    while i < ivec_len(import_table_of(st).modal_packages) {
-        if same_package(source_snapshot_of(st), module, ivec_get(import_table_of(st).modal_packages, i)) { return true }
+    while i < ivec_len(import_table_of(input_scope).modal_packages) {
+        if same_package(source_snapshot_of(input_scope), module, ivec_get(import_table_of(input_scope).modal_packages, i)) { return true }
         i += 1
     }
     return false
@@ -2973,17 +3053,17 @@ fn effect_superset(source: i64, destination: i64) -> bool {
     return (destination & GUARANTEE_MASK & ~source) == 0
 }
 
-fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String) {
-    let mut i: i64 = local_table_of(st).var_count - 1
+fn check_live_sync_lock_guards(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, callee_name: String) {
+    let mut i: i64 = local_table_of(frame_scope).var_count - 1
     while i >= 0 {
-        let ty: i64 = ivec_get(local_table_of(st).var_types, i)
+        let ty: i64 = ivec_get(local_table_of(frame_scope).var_types, i)
         if ty >= 19 {
             let slot: i64 = ty - 19
-            if slot < ivec_len(type_store_of(st).aggregates) {
-                let entry: i64 = ivec_get(type_store_of(st).aggregates, slot)
+            if slot < ivec_len(type_store_of(decl_scope).aggregates) {
+                let entry: i64 = ivec_get(type_store_of(decl_scope).aggregates, slot)
                 if entry != 0 && has_decl_flag(ivec_get(entry, 7), DECL_SYNC_LOCK_GUARD) {
-                    let binding: i64 = ivec_get(local_table_of(st).var_positions, i)
-                    flow_check_sync_guard(st, binding, pos, callee_name)
+                    let binding: i64 = ivec_get(local_table_of(frame_scope).var_positions, i)
+                    flow_check_sync_guard(input_scope, frame_scope, report_scope, request_scope, binding, pos, callee_name)
                 }
             }
         }
@@ -2991,52 +3071,52 @@ fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String)
     }
 }
 
-fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
-    note_body_effect(st, pos, name, BODY_GUARANTEES & ~callee)
-    validate_call_effects(st, pos, name, callee)
+fn check_call_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, callee: i64) {
+    note_body_effect(frame_scope, report_scope, pos, name, BODY_GUARANTEES & ~callee)
+    validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, callee)
 }
 
-fn validate_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
-    if body_frame_of(st).guard_depth > 0 && !has_decl_flag(callee, 1) {
-        report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
+fn validate_call_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, callee: i64) {
+    if body_frame_of(frame_scope).guard_depth > 0 && !has_decl_flag(callee, 1) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
     }
-    let caller: i64 = declared_effect_mask(body_frame_of(st).current_fn_flags)
-    if body_frame_of(st).template_depth > 0 && !effect_superset(callee, caller) {
-        report_error_at(st, pos, "E0834", "template hole violates the enclosing function effects")
+    let caller: i64 = declared_effect_mask(body_frame_of(frame_scope).current_fn_flags)
+    if body_frame_of(frame_scope).template_depth > 0 && !effect_superset(callee, caller) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0834", "template hole violates the enclosing function effects")
         return
     }
     // KOV-1316: `Unknown != No` — unmodeled FFI or unbounded dynamic dispatch lacks negative effect bits
     // and is strictly rejected; `@no_alloc` also forbids Arena Bump (budgeted arenas belong to MemManager).
     if !has_decl_flag(callee, 1) {
-        check_live_sync_lock_guards(st, pos, name)
+        check_live_sync_lock_guards(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, name)
     }
     if has_decl_flag(caller, 1) && !has_decl_flag(callee, 1) {
-        let id = body_frame_of(st).current_fn_id
-        if st_thread_local_pins(st).get(id).is_some() {
-            report_error_at(st, pos, "E0924", "thread-local address cannot cross a call to `" + name + "` that may suspend")
-        } else if id >= 0 && function_annotation(st, id, "no_sanitize") != 0 {
-            report_error_at(st, pos, "E0922", "`@no_sanitize` function cannot call `" + name + "` without `@no_suspend`")
-        } else if tls_is_destructor(st, id) {
-            report_error_at(st, pos, "E0929", "thread-local destructor cannot call `" + name + "` that may suspend")
+        let id = body_frame_of(frame_scope).current_fn_id
+        if st_thread_local_pins(eval_scope).get(id).is_some() {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0924", "thread-local address cannot cross a call to `" + name + "` that may suspend")
+        } else if id >= 0 && function_annotation(input_scope, decl_scope, id, "no_sanitize") != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0922", "`@no_sanitize` function cannot call `" + name + "` without `@no_suspend`")
+        } else if tls_is_destructor(eval_scope, id) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0929", "thread-local destructor cannot call `" + name + "` that may suspend")
         } else {
-            report_error_at(st, pos, "E0220", "`@no_suspend` function cannot call `" + name + "` without `@no_suspend` (Unknown != No)")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0220", "`@no_suspend` function cannot call `" + name + "` without `@no_suspend` (Unknown != No)")
         }
     }
     if has_decl_flag(caller, 2) && !has_decl_flag(callee, 2) {
         // parse_defer_stmt checks its detached body with the enclosing effects.
-        let edge = if body_frame_of(st).return_ty == -2 { " during deferred cleanup" } else { "" }
-        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" + name + "`" + edge +
+        let edge = if body_frame_of(frame_scope).return_ty == -2 { " during deferred cleanup" } else { "" }
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0219", "`@no_alloc` function cannot call `" + name + "`" + edge +
             " without `@no_alloc` (Unknown != No; Arena Bump forbidden)")
     }
     if has_decl_flag(caller, 4) && !has_decl_flag(callee, 4) {
-        report_error_at(st, pos, "E0209", "`@pure` function cannot call `" + name + "` without `@pure`")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0209", "`@pure` function cannot call `" + name + "` without `@pure`")
     }
 }
 
-fn is_bind_local_kir(st: CompilerState, expr: String) -> bool {
+fn is_bind_local_kir(input_scope: InputScope, expr: String) -> bool {
     let mut i: i64 = 0
-    while i < unsafe { (*st_sub_imports(st)).bind_locals.len() } {
-        if str_eq(unsafe { (*st_sub_imports(st)).bind_locals.index_get(i) }, expr) {
+    while i < unsafe { (*st_sub_imports(input_scope)).bind_locals.len() } {
+        if str_eq(unsafe { (*st_sub_imports(input_scope)).bind_locals.index_get(i) }, expr) {
             return true
         }
         i += 1
@@ -3044,17 +3124,17 @@ fn is_bind_local_kir(st: CompilerState, expr: String) -> bool {
     return false
 }
 
-fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
-    note_body_effect(st, pos, operation, 2)
-    let flags = body_frame_of(st).current_fn_flags
+fn check_no_alloc(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, operation: String) {
+    note_body_effect(frame_scope, report_scope, pos, operation, 2)
+    let flags = body_frame_of(frame_scope).current_fn_flags
     let no_alloc = has_decl_flag(flags, 64)
     let runtime_no_suspend = has_decl_flag(flags, 128) && pos >= 0 &&
-        is_rt_package_name(package_name(st, pos))
+        is_rt_package_name(package_name(input_scope, pos))
     if no_alloc || runtime_no_suspend {
         let mut code: String = "E0219"
-        if body_frame_of(st).template_depth > 0 { code = "E0834" }
+        if body_frame_of(frame_scope).template_depth > 0 { code = "E0834" }
         let contract = if no_alloc { "`@no_alloc`" } else { "runtime `@no_suspend`" }
-        report_error_at(st, pos, code, contract + " function cannot " + operation)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, code, contract + " function cannot " + operation)
     }
 }
 
@@ -3067,19 +3147,19 @@ fn internal_module_name(name: String) -> bool {
         name == "core" || str_starts_with(name, "core.")
 }
 
-fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner: String) -> bool {
-    if ivec_get(source_snapshot_of(st).internal_source_modules, token_package(source_snapshot_of(st), declaration)) == 0 { return false }
-    let name = token_text(token_buffer_of(st), declaration)
-    for binding_row in 0..package_import_count(st) {
-        let binding = package_import_at(st, binding_row)
+fn runtime_compat_access(input_scope: InputScope, module: i64, declaration: i64, owner: String) -> bool {
+    if ivec_get(source_snapshot_of(input_scope).internal_source_modules, token_package(source_snapshot_of(input_scope), declaration)) == 0 { return false }
+    let name = token_text(token_buffer_of(input_scope), declaration)
+    for binding_row in 0..package_import_count(input_scope) {
+        let binding = package_import_at(input_scope, binding_row)
         if binding.module != module || binding.compat_module < 0 || binding.owner != owner { continue }
         if binding.item != "" && binding.item != name && !str_starts_with(binding.item, name + ".") { continue }
         // The runtime atomic leaf now owns its implementation and exports.
-        if binding.path == "rt.atomic" && binding.compat_module == token_package(source_snapshot_of(st), declaration) {
+        if binding.path == "rt.atomic" && binding.compat_module == token_package(source_snapshot_of(input_scope), declaration) {
             return true
         }
-        for exported_row in 0..package_import_count(st) {
-            let exported = package_import_at(st, exported_row)
+        for exported_row in 0..package_import_count(input_scope) {
+            let exported = package_import_at(input_scope, exported_row)
             if exported.module == binding.compat_module && exported.owner == owner && exported.item == name {
                 return true
             }
@@ -3088,124 +3168,124 @@ fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner
     return false
 }
 
-fn check_internal_access(st: CompilerState, pos: i64, declaration: i64, flags: i64) -> bool {
-    if declaration < 0 || ivec_get(source_snapshot_of(st).internal_source_modules, token_package(source_snapshot_of(st), pos)) != 0 {
+fn check_internal_access(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, declaration: i64, flags: i64) -> bool {
+    if declaration < 0 || ivec_get(source_snapshot_of(input_scope).internal_source_modules, token_package(source_snapshot_of(input_scope), pos)) != 0 {
         return true
     }
-    let owner = package_name(st, declaration)
+    let owner = package_name(input_scope, declaration)
     if !has_decl_flag(flags, DECL_INTERNAL) && (!internal_module_name(owner) ||
-        (has_decl_flag(flags, 16) && runtime_compat_access(st, token_package(source_snapshot_of(st), pos), declaration, owner))) {
+        (has_decl_flag(flags, 16) && runtime_compat_access(input_scope, token_package(source_snapshot_of(input_scope), pos), declaration, owner))) {
         return true
     }
-    report_error_at(st, pos, "E0925", "cannot access internal symbol `" +
-        owner + "." + token_text(token_buffer_of(st), declaration) + "`")
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0925", "cannot access internal symbol `" +
+        owner + "." + token_text(token_buffer_of(input_scope), declaration) + "`")
     return false
 }
 
-fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
-    if !check_internal_access(st, use_pos, decl_pos, flags) || decl_pos < 0 { return }
+fn check_decl_access(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
+    if !check_internal_access(input_scope, frame_scope, report_scope, request_scope, use_pos, decl_pos, flags) || decl_pos < 0 { return }
     if has_decl_flag(flags, 16) {
-        if action != "import" { check_experimental_item(st, use_pos, decl_pos) }
+        if action != "import" { check_experimental_item(input_scope, decl_scope, frame_scope, report_scope, request_scope, use_pos, decl_pos) }
         return
     }
-    let owner: i64 = token_package(source_snapshot_of(st), decl_pos)
-    if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), use_pos), owner) {
-        report_error_at(st, use_pos, "E0211", "cannot " + action + " private " + kind + " `" + token_text(token_buffer_of(st), decl_pos) + "` from package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`")
+    let owner: i64 = token_package(source_snapshot_of(input_scope), decl_pos)
+    if !same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), use_pos), owner) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, use_pos, "E0211", "cannot " + action + " private " + kind + " `" + token_text(token_buffer_of(input_scope), decl_pos) + "` from package `" + svec_get(source_snapshot_of(input_scope).module_packages, owner) + "`")
     }
 }
 
-fn check_type_decl_access(st: CompilerState, pos: i64, decl_pos: i64, flags: i64, kind: String) {
-    let request: i64 = instantiation_frame_of(st).alias_request
-    check_decl_access(st, pos, decl_pos, flags, kind, "use")
-    if request >= 0 && !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), request)) {
-        check_decl_access(st, request, decl_pos, flags, kind, "use")
+fn check_type_decl_access(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, decl_pos: i64, flags: i64, kind: String) {
+    let request: i64 = instantiation_frame_of(frame_scope).alias_request
+    check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, decl_pos, flags, kind, "use")
+    if request >= 0 && !same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), pos), token_package(source_snapshot_of(input_scope), request)) {
+        check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, request, decl_pos, flags, kind, "use")
     }
 }
 
-fn advance(st: CompilerState) {
-    if peek_kind(st) != 0 {
-        set_pos(st, cur_pos(st) + 1)
+fn advance(input_scope: InputScope, frame_scope: FrameScope) {
+    if peek_kind(input_scope, frame_scope) != 0 {
+        set_pos(frame_scope, cur_pos(frame_scope) + 1)
     }
 }
 
-fn at_kw(st: CompilerState, kw: String) -> bool {
-    return peek_kind(st) == 1 && str_eq(peek_text(st), kw)
+fn at_kw(input_scope: InputScope, frame_scope: FrameScope, kw: String) -> bool {
+    return peek_kind(input_scope, frame_scope) == 1 && str_eq(peek_text(input_scope, frame_scope), kw)
 }
 
-fn consume_kw(st: CompilerState, kw: String) -> bool {
-    if at_kw(st, kw) {
-        advance(st)
+fn consume_kw(input_scope: InputScope, frame_scope: FrameScope, kw: String) -> bool {
+    if at_kw(input_scope, frame_scope, kw) {
+        advance(input_scope, frame_scope)
         return true
     }
     return false
 }
 
-fn consume_kind(st: CompilerState, k: i64) -> bool {
-    if peek_kind(st) == k {
-        advance(st)
+fn consume_kind(input_scope: InputScope, frame_scope: FrameScope, k: i64) -> bool {
+    if peek_kind(input_scope, frame_scope) == k {
+        advance(input_scope, frame_scope)
         return true
     }
     return false
 }
 
-fn error_count(st: CompilerState) -> i64 {
-    return diagnostic_bag_of(st).err_count
+fn error_count(report_scope: ReportScope) -> i64 {
+    return diagnostic_bag_of(report_scope).err_count
 }
 
-fn report_error(st: CompilerState, code: String, file: String, line: i64, col: i64, msg: String) {
-    save_error(st, code, file, line, col, 1, msg)
+fn report_error(report_scope: ReportScope, request_scope: RequestScope, code: String, file: String, line: i64, col: i64, msg: String) {
+    save_error(report_scope, request_scope, code, file, line, col, 1, msg)
 }
 
 const DIAGNOSTICS_CYCLES_ONLY: i64 = 2
 
-fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64, length: i64, msg: String) {
-    save_error_from(st, code, code, file, line, col, length, msg)
+fn save_error(report_scope: ReportScope, request_scope: RequestScope, code: String, file: String, line: i64, col: i64, length: i64, msg: String) {
+    save_error_from(report_scope, request_scope, code, code, file, line, col, length, msg)
 }
 
-fn save_error_from(st: CompilerState, code: String, original: String, file: String,
+fn save_error_from(report_scope: ReportScope, request_scope: RequestScope, code: String, original: String, file: String,
                    line: i64, col: i64, length: i64, msg: String) {
-    let suppression = diagnostic_scope_of(st).suppress_diagnostics
+    let suppression = diagnostic_scope_of(report_scope).suppress_diagnostics
     if suppression != 0 && (suppression != DIAGNOSTICS_CYCLES_ONLY || code != "E0810") { return }
-    save_diagnostic_from(st, "error", code, original, file, line, col, length, msg)
-    state_set_err_count(st, error_count(st) + 1)
+    save_diagnostic_from(report_scope, request_scope, "error", code, original, file, line, col, length, msg)
+    state_set_err_count(report_scope, error_count(report_scope) + 1)
 }
 
-fn save_diagnostic(st: CompilerState, severity: String, code: String, file: String,
+fn save_diagnostic(report_scope: ReportScope, request_scope: RequestScope, severity: String, code: String, file: String,
                    line: i64, col: i64, length: i64, msg: String) {
-    save_diagnostic_from(st, severity, code, code, file, line, col, length, msg)
+    save_diagnostic_from(report_scope, request_scope, severity, code, code, file, line, col, length, msg)
 }
 
-fn save_diagnostic_from(st: CompilerState, severity: String, code: String, original: String,
+fn save_diagnostic_from(report_scope: ReportScope, request_scope: RequestScope, severity: String, code: String, original: String,
                         file: String, line: i64, col: i64, length: i64, msg: String) {
     let reason = diagnostic_reason(original, msg)
-    if let Some(diagnosed) = st_check_diagnostics(st) { diagnosed.set(0, true) }
-    if build_plan_of(st).json_diagnostics == 0 {
+    if let Some(diagnosed) = st_check_diagnostics(report_scope) { diagnosed.set(0, true) }
+    if build_plan_of(request_scope).json_diagnostics == 0 {
         let hint = diagnostic_hint_suffix(d3_repair_hint(code, reason))
         unsafe { keel_eprintln(file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + severity + "[" + code + "]: " + msg + hint) }
     } else {
-        st_diagnostic_identities(st).push(DiagnosticIdentity {
+        st_diagnostic_identities(report_scope).push(DiagnosticIdentity {
             reason: reason, origin_code: if code == original { "" } else { original },
         })
-        let _file: i64 = svec_push(diagnostic_bag_of(st).diagnostic_strings, file)
-        let _code: i64 = svec_push(diagnostic_bag_of(st).diagnostic_strings, code)
-        let _message: i64 = svec_push(diagnostic_bag_of(st).diagnostic_strings, msg)
-        let _severity: i64 = svec_push(diagnostic_bag_of(st).diagnostic_strings, severity)
-        let _line: i64 = ivec_push(diagnostic_bag_of(st).diagnostic_spans, line)
-        let _col: i64 = ivec_push(diagnostic_bag_of(st).diagnostic_spans, col)
-        let _length: i64 = ivec_push(diagnostic_bag_of(st).diagnostic_spans, length)
+        let _file: i64 = svec_push(diagnostic_bag_of(report_scope).diagnostic_strings, file)
+        let _code: i64 = svec_push(diagnostic_bag_of(report_scope).diagnostic_strings, code)
+        let _message: i64 = svec_push(diagnostic_bag_of(report_scope).diagnostic_strings, msg)
+        let _severity: i64 = svec_push(diagnostic_bag_of(report_scope).diagnostic_strings, severity)
+        let _line: i64 = ivec_push(diagnostic_bag_of(report_scope).diagnostic_spans, line)
+        let _col: i64 = ivec_push(diagnostic_bag_of(report_scope).diagnostic_spans, col)
+        let _length: i64 = ivec_push(diagnostic_bag_of(report_scope).diagnostic_spans, length)
     }
 }
 
-fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
-    report_error_at_with_trace(st, pos, code, msg, "")
+fn report_error_at(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, code: String, msg: String) {
+    report_error_at_with_trace(input_scope, frame_scope, report_scope, request_scope, pos, code, msg, "")
 }
 
-fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: String, trace: String) {
-    let diagnostic_kind: i64 = diagnostic_scope_of(st).diagnostic_context
-    let origin: i64 = diagnostic_scope_of(st).diagnostic_origin
+fn report_error_at_with_trace(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, code: String, msg: String, trace: String) {
+    let diagnostic_kind: i64 = diagnostic_scope_of(report_scope).diagnostic_context
+    let origin: i64 = diagnostic_scope_of(report_scope).diagnostic_origin
     let mut diagnostic: String = code
     let mut location: i64 = pos
-    if body_frame_of(st).checking_effect_argument != 0 &&
+    if body_frame_of(frame_scope).checking_effect_argument != 0 &&
         (str_eq(code, "E0209") || str_eq(code, "E0219") || str_eq(code, "E0220") || str_eq(code, "E0886")) {
         diagnostic = "E0914"
     }
@@ -3216,75 +3296,75 @@ fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: St
         if diagnostic_kind == 4 { diagnostic = "E0844" }
         if diagnostic_kind != 0 && origin >= 0 { location = origin }
     }
-    let mut length: i64 = str_len(token_text(token_buffer_of(st), location))
-    if ivec_get(token_buffer_of(st).tok_kinds, location) == 3 { length += 2 }
-    let span = ivec_len(diagnostic_bag_of(st).diagnostic_spans)
+    let mut length: i64 = str_len(token_text(token_buffer_of(input_scope), location))
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, location) == 3 { length += 2 }
+    let span = ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans)
     let note = if trace == "" { "" } else { replace_all(replace_all(trace, "\r", " "), "\n", " ") }
-    let human = note != "" && build_plan_of(st).json_diagnostics == 0
-    save_error_from(st, diagnostic, code, svec_get(token_buffer_of(st).tok_files, location), token_line(token_buffer_of(st), location),
-        ivec_get(token_buffer_of(st).tok_cols, location), length, if human { msg + " (note: " + note + ")" } else { msg })
-    if note != "" && ivec_len(diagnostic_bag_of(st).diagnostic_spans) > span {
-        let _stored = st_diagnostic_traces(st).insert(span, note)
+    let human = note != "" && build_plan_of(request_scope).json_diagnostics == 0
+    save_error_from(report_scope, request_scope, diagnostic, code, svec_get(token_buffer_of(input_scope).tok_files, location), token_line(token_buffer_of(input_scope), location),
+        ivec_get(token_buffer_of(input_scope).tok_cols, location), length, if human { msg + " (note: " + note + ")" } else { msg })
+    if note != "" && ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) > span {
+        let _stored = st_diagnostic_traces(report_scope).insert(span, note)
     }
 }
 
-fn skip_braced_body(st: CompilerState) -> bool {
-    if !expect_kind(st, 123, "`{` to open a body") {
+fn skip_braced_body(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) -> bool {
+    if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 123, "`{` to open a body") {
         return false
     }
     let mut depth: i64 = 1
-    while depth > 0 && peek_kind(st) != 0 {
-        let kind: i64 = peek_kind(st)
+    while depth > 0 && peek_kind(input_scope, frame_scope) != 0 {
+        let kind: i64 = peek_kind(input_scope, frame_scope)
         if kind == 123 {
             depth += 1
         } else if kind == 125 {
             depth -= 1
         }
-        advance(st)
+        advance(input_scope, frame_scope)
     }
     if depth != 0 {
-        report_error_at(st, cur_pos(st), "E0101", "expected `}` to close the body")
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope), "E0101", "expected `}` to close the body")
         return false
     }
     return true
 }
 
-fn expect_kind(st: CompilerState, kind: i64, what: String) -> bool {
-    if consume_kind(st, kind) {
+fn expect_kind(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, kind: i64, what: String) -> bool {
+    if consume_kind(input_scope, frame_scope, kind) {
         return true
     }
-    report_error_at(st, cur_pos(st), "E0101", "expected " + what)
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope), "E0101", "expected " + what)
     return false
 }
 
-fn set_last_ty(st: CompilerState, ty: i64) {
-    if loan_facts_of(st).projection_place != 0 { state_set_projection_place(st, 0) }
-    if loan_facts_of(st).projection_view != HIR_REF_NONE { state_set_projection_view(st, HIR_REF_NONE) }
-    state_set_last_expr_ty(st, ty)
+fn set_last_ty(frame_scope: FrameScope, ty: i64) {
+    if loan_facts_of(frame_scope).projection_place != 0 { state_set_projection_place(frame_scope, 0) }
+    if loan_facts_of(frame_scope).projection_view != HIR_REF_NONE { state_set_projection_view(frame_scope, HIR_REF_NONE) }
+    state_set_last_expr_ty(frame_scope, ty)
 }
 
 fn get_last_ty(domain: FrontendBodyFrame) -> i64 {
     return domain.last_expr_ty
 }
 
-fn fn_param_types(st: CompilerState, id: i64) -> i64 {
-    return ivec_get(decl_table_of(st).fn_param_types, id)
+fn fn_param_types(decl_scope: DeclScope, id: i64) -> i64 {
+    return ivec_get(decl_table_of(decl_scope).fn_param_types, id)
 }
 
-fn var_count(st: CompilerState) -> i64 {
-    return local_table_of(st).var_count
+fn var_count(frame_scope: FrameScope) -> i64 {
+    return local_table_of(frame_scope).var_count
 }
 
-fn package_name(st: CompilerState, pos: i64) -> String {
-    return svec_get(source_snapshot_of(st).module_packages, token_package(source_snapshot_of(st), pos))
+fn package_name(input_scope: InputScope, pos: i64) -> String {
+    return svec_get(source_snapshot_of(input_scope).module_packages, token_package(source_snapshot_of(input_scope), pos))
 }
 
 // A capture is observed only once it is attached to a finalized form.
-fn record_snapshot_body_chunk(st: CompilerState, text: String) {
-    let buffer = analysis_index_of(st).snapshot_body_buffer
-    let active = form_builder_of(st).kir_buf
+fn record_snapshot_body_chunk(emit_scope: EmitScope, report_scope: ReportScope, text: String) {
+    let buffer = analysis_index_of(report_scope).snapshot_body_buffer
+    let active = form_builder_of(emit_scope).kir_buf
     if (buffer > 0 && buffer == active) || (buffer == -1 && active == 0) {
-        let inside = snapshot_append_forms(st_snapshot_body_forms(st), text, analysis_index_of(st).snapshot_body_inside != 0)
-        state_set_snapshot_body_inside(st, if inside { 1 } else { 0 })
+        let inside = snapshot_append_forms(st_snapshot_body_forms(emit_scope), text, analysis_index_of(report_scope).snapshot_body_inside != 0)
+        state_set_snapshot_body_inside(report_scope, if inside { 1 } else { 0 })
     }
 }

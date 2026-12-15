@@ -6,7 +6,7 @@ import native_cleanup
 import hir_cfg
 import hir_facts.fact_query
 
-fn move_flow_start(st: CompilerState) {
+fn move_flow_start(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope) {
     let graph: i64 = ivec_new()
     let _nodes: i64 = ivec_push(graph, ivec_new())
     let _edges: i64 = ivec_push(graph, ivec_new())
@@ -26,17 +26,17 @@ fn move_flow_start(st: CompilerState) {
     let _condition_join: i64 = ivec_push(graph, -1)
     let _true_exit: i64 = ivec_push(graph, -1)
     let _false_exit: i64 = ivec_push(graph, -1)
-    let _lint_bindings = ivec_push(graph, if st_hir_lint_findings(st).is_some() { ivec_new() } else { 0 })
-    let _lint_initializers = ivec_push(graph, if st_hir_lint_findings(st).is_some() { ivec_new() } else { 0 })
+    let _lint_bindings = ivec_push(graph, if st_hir_lint_findings(report_scope).is_some() { ivec_new() } else { 0 })
+    let _lint_initializers = ivec_push(graph, if st_hir_lint_findings(report_scope).is_some() { ivec_new() } else { 0 })
     let _has_cleanup: i64 = ivec_push(graph, 0)
     let _drops = ivec_push(graph, ivec_new())
-    state_set_move_flow(st, graph)
-    state_set_placed_refs(st, svec_new())
-    state_set_placement_depths(st, ivec_new())
-    state_set_placement_origins(st, ivec_new())
-    state_set_parameter_count(st, 0)
-    clear_bind_locals(st)
-    flow_select(move_graph_of(st), flow_label(move_graph_of(st)))
+    state_set_move_flow(frame_scope, graph)
+    state_set_placed_refs(frame_scope, svec_new())
+    state_set_placement_depths(frame_scope, ivec_new())
+    state_set_placement_origins(frame_scope, ivec_new())
+    state_set_parameter_count(frame_scope, 0)
+    clear_bind_locals(input_scope)
+    flow_select(move_graph_of(frame_scope), flow_label(move_graph_of(frame_scope)))
 }
 
 // Operations are read (1), move (2), initialize (3), move during a
@@ -89,55 +89,55 @@ fn flow_link(domain: FrontendMoveGraph, from: i64, to: i64) {
     }
 }
 
-fn flow_step(st: CompilerState, target: i64) {
-    flow_link(move_graph_of(st), flow_current(move_graph_of(st)), target)
-    flow_select(move_graph_of(st), target)
+fn flow_step(frame_scope: FrameScope, target: i64) {
+    flow_link(move_graph_of(frame_scope), flow_current(move_graph_of(frame_scope)), target)
+    flow_select(move_graph_of(frame_scope), target)
 }
 
-fn flow_split(st: CompilerState, condition: String) -> i64 {
-    let graph: i64 = move_graph_of(st).move_flow
-    if graph != 0 && flow_current(move_graph_of(st)) == ivec_get(graph, 11) &&
+fn flow_split(frame_scope: FrameScope, report_scope: ReportScope, condition: String) -> i64 {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
+    if graph != 0 && flow_current(move_graph_of(frame_scope)) == ivec_get(graph, 11) &&
         !str_eq(condition, "") && str_eq(condition, svec_get(ivec_get(graph, 10), 0)) {
-        flow_select(move_graph_of(st), ivec_get(graph, 12))
+        flow_select(move_graph_of(frame_scope), ivec_get(graph, 12))
         return ivec_get(graph, 13)
     }
-    let start: i64 = flow_current(move_graph_of(st))
-    let yes: i64 = flow_label(move_graph_of(st))
-    let no: i64 = flow_label(move_graph_of(st))
-    let known = if st_hir_lint_findings(st).is_some() { lint_guard_truth(condition) }
+    let start: i64 = flow_current(move_graph_of(frame_scope))
+    let yes: i64 = flow_label(move_graph_of(frame_scope))
+    let no: i64 = flow_label(move_graph_of(frame_scope))
+    let known = if st_hir_lint_findings(report_scope).is_some() { lint_guard_truth(condition) }
         else if condition == "(bool 0)" { 0 } else if condition == "(bool 1)" { 1 } else { -1 }
     if known != 0 {
-        flow_link(move_graph_of(st), start, yes)
+        flow_link(move_graph_of(frame_scope), start, yes)
     }
     if known != 1 {
-        flow_link(move_graph_of(st), start, no)
+        flow_link(move_graph_of(frame_scope), start, no)
     }
-    flow_select(move_graph_of(st), yes)
+    flow_select(move_graph_of(frame_scope), yes)
     return no
 }
 
-fn flow_join(st: CompilerState, other: i64) {
-    let join: i64 = flow_label(move_graph_of(st))
-    flow_link(move_graph_of(st), other, join)
-    flow_step(st, join)
+fn flow_join(frame_scope: FrameScope, other: i64) {
+    let join: i64 = flow_label(move_graph_of(frame_scope))
+    flow_link(move_graph_of(frame_scope), other, join)
+    flow_step(frame_scope, join)
 }
 
-fn flow_boolean_result(st: CompilerState, condition: String, yes: i64, no: i64) {
-    flow_select(move_graph_of(st), yes)
-    flow_join(st, no)
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_boolean_result(frame_scope: FrameScope, condition: String, yes: i64, no: i64) {
+    flow_select(move_graph_of(frame_scope), yes)
+    flow_join(frame_scope, no)
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph != 0 {
         svec_set(ivec_get(graph, 10), 0, condition)
-        ivec_set(graph, 11, flow_current(move_graph_of(st)))
+        ivec_set(graph, 11, flow_current(move_graph_of(frame_scope)))
         ivec_set(graph, 12, yes)
         ivec_set(graph, 13, no)
     }
 }
 
-fn flow_boolean_not(st: CompilerState, operand: String, result: String) {
-    let no: i64 = flow_split(st, operand)
-    let yes: i64 = flow_current(move_graph_of(st))
-    flow_boolean_result(st, result, no, yes)
+fn flow_boolean_not(frame_scope: FrameScope, report_scope: ReportScope, operand: String, result: String) {
+    let no: i64 = flow_split(frame_scope, report_scope, operand)
+    let yes: i64 = flow_current(move_graph_of(frame_scope))
+    flow_boolean_result(frame_scope, result, no, yes)
 }
 
 fn literal_match_key(scrutinee: String) -> String {
@@ -153,13 +153,13 @@ fn literal_match_key(scrutinee: String) -> String {
     return ""
 }
 
-fn flow_match_start(st: CompilerState, scrutinee: String) -> i64 {
-    if move_graph_of(st).move_flow == 0 {
+fn flow_match_start(frame_scope: FrameScope, scrutinee: String) -> i64 {
+    if move_graph_of(frame_scope).move_flow == 0 {
         return 0
     }
     let match_graph: i64 = ivec_new()
-    let _start: i64 = ivec_push(match_graph, flow_current(move_graph_of(st)))
-    let _join: i64 = ivec_push(match_graph, flow_label(move_graph_of(st)))
+    let _start: i64 = ivec_push(match_graph, flow_current(move_graph_of(frame_scope)))
+    let _join: i64 = ivec_push(match_graph, flow_label(move_graph_of(frame_scope)))
     let _entries: i64 = ivec_push(match_graph, ivec_new())
     let _retries: i64 = ivec_push(match_graph, ivec_new())
     let known: i64 = svec_new()
@@ -168,48 +168,48 @@ fn flow_match_start(st: CompilerState, scrutinee: String) -> i64 {
     return match_graph
 }
 
-fn flow_match_arm(st: CompilerState, match_graph: i64) {
+fn flow_match_arm(frame_scope: FrameScope, match_graph: i64) {
     if match_graph != 0 {
-        let entry: i64 = flow_label(move_graph_of(st))
+        let entry: i64 = flow_label(move_graph_of(frame_scope))
         let _arm: i64 = ivec_push(ivec_get(match_graph, 2), entry)
-        flow_select(move_graph_of(st), entry)
+        flow_select(move_graph_of(frame_scope), entry)
     }
 }
 
-fn flow_match_guard(st: CompilerState, match_graph: i64, guard: String) {
+fn flow_match_guard(frame_scope: FrameScope, report_scope: ReportScope, match_graph: i64, guard: String) {
     if match_graph != 0 {
         let mut retry: i64 = -1
         if !str_eq(guard, "") {
-            retry = flow_split(st, guard)
+            retry = flow_split(frame_scope, report_scope, guard)
         }
         let _retry: i64 = ivec_push(ivec_get(match_graph, 3), retry)
     }
 }
 
-fn flow_match_arm_end(st: CompilerState, match_graph: i64) {
+fn flow_match_arm_end(frame_scope: FrameScope, match_graph: i64) {
     if match_graph != 0 {
-        flow_link(move_graph_of(st), flow_current(move_graph_of(st)), ivec_get(match_graph, 1))
+        flow_link(move_graph_of(frame_scope), flow_current(move_graph_of(frame_scope)), ivec_get(match_graph, 1))
     }
 }
 
-fn flow_match_route(st: CompilerState, match_graph: i64, routes: i64, key: String) {
+fn flow_match_route(frame_scope: FrameScope, match_graph: i64, routes: i64, key: String) {
     let entries: i64 = ivec_get(match_graph, 2)
     let retries: i64 = ivec_get(match_graph, 3)
     let mut from: i64 = ivec_get(match_graph, 0)
     let mut i: i64 = 0
     while from >= 0 && i < ivec_len(routes) {
         if pattern_covered(ivec_get(routes, i), key) {
-            flow_link(move_graph_of(st), from, ivec_get(entries, i))
+            flow_link(move_graph_of(frame_scope), from, ivec_get(entries, i))
             from = ivec_get(retries, i)
         }
         i += 1
     }
 }
 
-fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
+fn flow_pattern_match_end(frame_scope: FrameScope, match_graph: i64, routes: i64) {
     if match_graph == 0 { return }
     let key: String = svec_get(ivec_get(match_graph, 4), 0)
-    flow_match_route(st, match_graph, routes, key)
+    flow_match_route(frame_scope, match_graph, routes, key)
     if str_eq(key, "") {
         let mut i: i64 = 0
         while i < ivec_len(routes) {
@@ -218,14 +218,14 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
             while j < svec_len(keys) {
                 let candidate: String = svec_get(keys, j)
                 if !str_eq(candidate, "_") {
-                    flow_match_route(st, match_graph, routes, candidate)
+                    flow_match_route(frame_scope, match_graph, routes, candidate)
                 }
                 j += 1
             }
             i += 1
         }
     }
-    flow_select(move_graph_of(st), ivec_get(match_graph, 1))
+    flow_select(move_graph_of(frame_scope), ivec_get(match_graph, 1))
 }
 
 const FLOW_LINEAR: i64 = 1
@@ -242,10 +242,10 @@ const FLOW_OP_DROP_REPLACE: i64 = 17
 
 // Track each generated flag separately. A field move disarms only its own
 // cleanup, even though the whole binding becomes unavailable for reads.
-fn flow_register_drop(st: CompilerState, pos: i64, plan: i64, slot: i64, methods: i64) {
-    let graph = move_graph_of(st).move_flow
+fn flow_register_drop(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, plan: i64, slot: i64, methods: i64) {
+    let graph = move_graph_of(frame_scope).move_flow
     if graph == 0 {
-        for i in 0..ivec_len(methods) { check_drop_effect(st, pos, ivec_get(methods, i), current_suspend_scope(body_frame_of(st)), err_boundary_active(body_frame_of(st))) }
+        for i in 0..ivec_len(methods) { check_drop_effect(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, ivec_get(methods, i), current_suspend_scope(body_frame_of(frame_scope)), err_boundary_active(body_frame_of(frame_scope))) }
         return
     }
     let drop = ivec_new()
@@ -254,44 +254,44 @@ fn flow_register_drop(st: CompilerState, pos: i64, plan: i64, slot: i64, methods
     let _slot = ivec_push(drop, slot)
     let _methods = ivec_push(drop, methods)
     // The parser restores the enclosing scope before solving the move graph.
-    let _scope = ivec_push(drop, current_suspend_scope(body_frame_of(st)))
-    let _boundary = ivec_push(drop, if err_boundary_active(body_frame_of(st)) { 1 } else { 0 })
+    let _scope = ivec_push(drop, current_suspend_scope(body_frame_of(frame_scope)))
+    let _boundary = ivec_push(drop, if err_boundary_active(body_frame_of(frame_scope)) { 1 } else { 0 })
     let _drop = ivec_push(ivec_get(graph, 17), drop)
-    flow_step(st, flow_node(graph, FLOW_OP_DROP_ARM, drop, pos))
+    flow_step(frame_scope, flow_node(graph, FLOW_OP_DROP_ARM, drop, pos))
 }
 
-fn flow_update_drop(st: CompilerState, plan: i64, slot: i64, replace: bool) {
-    let graph = move_graph_of(st).move_flow
+fn flow_update_drop(frame_scope: FrameScope, plan: i64, slot: i64, replace: bool) {
+    let graph = move_graph_of(frame_scope).move_flow
     if graph == 0 { return }
     let drops = ivec_get(graph, 17)
     for i in 0..ivec_len(drops) {
         let drop = ivec_get(drops, i)
         if ivec_get(drop, 1) == plan && ivec_get(drop, 2) == slot {
             let op = if replace { FLOW_OP_DROP_REPLACE } else { FLOW_OP_DROP_DISARM }
-            flow_step(st, flow_node(graph, op, drop, ivec_get(drop, 0)))
+            flow_step(frame_scope, flow_node(graph, op, drop, ivec_get(drop, 0)))
             return
         }
     }
 }
 
-fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
-    flow_binding_event_with_ownership(st, id, op, pos, true, false)
+fn flow_binding_event(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, op: i64, pos: i64) {
+    flow_binding_event_with_ownership(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, op, pos, true, false)
 }
 
-fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i64, owns_value: bool, receiver: bool) {
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_binding_event_with_ownership(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, op: i64, pos: i64, owns_value: bool, receiver: bool) {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph == 0 || id < 0 {
         return
     }
     // Source token positions distinguish shadowing bindings after parser
     // scopes have released or reused their variable table slots.
-    let binding: i64 = ivec_get(local_table_of(st).var_positions, id)
+    let binding: i64 = ivec_get(local_table_of(frame_scope).var_positions, id)
     let mut operation: i64 = op
     if op == 2 {
-        let pin = active_island_pin(st, id)
+        let pin = active_island_pin(frame_scope, id)
         if pin >= 0 {
-            report_error_at(st, pos, "E0904", "cannot move or destroy a pinned island (activation at line " +
-                i64_text(token_line(token_buffer_of(st), pin)) + ")")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0904", "cannot move or destroy a pinned island (activation at line " +
+                i64_text(token_line(token_buffer_of(input_scope), pin)) + ")")
             return
         }
     }
@@ -301,10 +301,10 @@ fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i
         let tracked: i64 = ivec_get(graph, 2)
         let mut obligation: i64 = 0
         if op == 3 || op == 10 {
-            let ty = var_type(local_table_of(st), id)
-            obligation = linear_obligation(st, ty)
+            let ty = var_type(local_table_of(frame_scope), id)
+            obligation = linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
             // A consuming method is itself an explicit sink.
-            if op == 3 && obligation == FLOW_AFFINE && !receiver && requires_manual_consumption(st, ty) {
+            if op == 3 && obligation == FLOW_AFFINE && !receiver && requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
                 obligation = FLOW_MANUAL_OWNER
             }
             if op == 10 {
@@ -321,24 +321,24 @@ fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i
         }
     }
     let node = flow_node(graph, operation, binding, pos)
-    if operation == 3 && !owns_value && lint_flow_active(st) {
+    if operation == 3 && !owns_value && lint_flow_active(frame_scope, report_scope) {
         // A match guard can read the payload before the arm acquires it.
         let _borrowed = ivec_push(ivec_get(ivec_get(graph, 0), node), 1)
     }
-    flow_step(st, node)
+    flow_step(frame_scope, node)
 }
 
-fn report_live_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
-    report_error_at_with_trace(st, pos, "E0975",
+fn report_live_sync_guard(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64, pos: i64, callee: String) {
+    report_error_at_with_trace(input_scope, frame_scope, report_scope, request_scope, pos, "E0975",
         "cannot call potentially suspending function `" + callee + "` while `@sync_lock_guard` `" +
-        token_text(token_buffer_of(st), binding) + "` is live in lexical scope; " +
+        token_text(token_buffer_of(input_scope), binding) + "` is live in lexical scope; " +
         "end the guard's lexical scope or unlock it before this call; suspend chain: " + callee, callee)
 }
 
-fn flow_check_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_check_sync_guard(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64, pos: i64, callee: String) {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph == 0 {
-        report_live_sync_guard(st, binding, pos, callee)
+        report_live_sync_guard(input_scope, frame_scope, report_scope, request_scope, binding, pos, callee)
         return
     }
     let tracked: i64 = ivec_get(graph, 2)
@@ -349,42 +349,42 @@ fn flow_check_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: Stri
     let node: i64 = flow_node(graph, 13, binding, pos)
     let call: i64 = svec_push(ivec_get(graph, 9), callee)
     let _call: i64 = ivec_push(ivec_get(ivec_get(graph, 0), node), call)
-    flow_step(st, node)
+    flow_step(frame_scope, node)
 }
 
-fn flow_reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
-    let name: String = reg_var(st, pos, ty, is_mut)
-    flow_binding_event(st, var_count(st) - 1, 3, pos)
+fn flow_reg_var(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, is_mut: i64) -> String {
+    let name: String = reg_var(input_scope, decl_scope, frame_scope, pos, ty, is_mut)
+    flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_count(frame_scope) - 1, 3, pos)
     return name
 }
 
-fn flow_reg_parameter(st: CompilerState, pos: i64, ty: i64, is_mut: i64, moves: bool, receiver: bool) -> String {
-    let name: String = reg_var(st, pos, ty, is_mut)
+fn flow_reg_parameter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, is_mut: i64, moves: bool, receiver: bool) -> String {
+    let name: String = reg_var(input_scope, decl_scope, frame_scope, pos, ty, is_mut)
     let mut op: i64 = 3
-    if !moves && aggregate_kind(st, ty) != 5 && type_is_unique(st, ty) {
+    if !moves && aggregate_kind(decl_scope, ty) != 5 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         op = 10
     }
-    flow_binding_event_with_ownership(st, var_count(st) - 1, op, pos, true, receiver)
+    flow_binding_event_with_ownership(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_count(frame_scope) - 1, op, pos, true, receiver)
     return name
 }
 
-fn requires_manual_consumption(st: CompilerState, ty: i64) -> bool {
-    return type_reaches(st, ty, REACH_MANUAL_OWNER, 0)
+fn requires_manual_consumption(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> bool {
+    return type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, REACH_MANUAL_OWNER, 0)
 }
 
-fn linear_obligation(st: CompilerState, ty: i64) -> i64 {
-    if type_is_unique(st, ty) {
-        if type_reaches(st, ty, 9, 0) { return FLOW_LINEAR }
-        if aggregate_kind(st, ty) == AGG_RESULT { return FLOW_UNIQUE_RESULT }
+fn linear_obligation(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> i64 {
+    if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+        if type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 9, 0) { return FLOW_LINEAR }
+        if aggregate_kind(decl_scope, ty) == AGG_RESULT { return FLOW_UNIQUE_RESULT }
         return FLOW_AFFINE
     }
-    if aggregate_kind(st, ty) == 5 {
+    if aggregate_kind(decl_scope, ty) == 5 {
         return 2
     }
     return 0
 }
 
-fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64 {
+fn operand_binding(frame_scope: FrameScope, operand: String, allow_field: bool) -> i64 {
     let mut start = 0
     while allow_field {
         if str_eq(str_slice(operand, start, start + 7), "(field ") { start += 7 }
@@ -399,38 +399,38 @@ fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64
         end += 1
     }
     let name: String = str_slice(operand, start + 5, end)
-    let mut id: i64 = var_count(st)
+    let mut id: i64 = var_count(frame_scope)
     while id > 0 {
         id -= 1
-        let candidate = if addressed { cleanup_place_name(st, id) } else { var_kir_name(local_table_of(st), id) }
+        let candidate = if addressed { cleanup_place_name(frame_scope, id) } else { var_kir_name(local_table_of(frame_scope), id) }
         if str_eq(candidate, name) { return id }
     }
     return -1
 }
 
-fn check_string_write(st: CompilerState, binding: i64, pos: i64) {
-    let mut loan = loan_facts_of(st).string_loans
+fn check_string_write(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64, pos: i64) {
+    let mut loan = loan_facts_of(frame_scope).string_loans
     while loan != 0 {
         if ivec_get(loan, 1) == binding {
             let message = if ivec_get(loan, 2) == -1 { "cannot move or modify a String borrowed by as_bytes()" }
                 else { "cannot move or modify an owner while its slice is borrowed" }
-            report_error_at(st, pos, "E0712", message)
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", message)
             return
         }
         loan = ivec_get(loan, 0)
     }
 }
 
-fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
-    let binding = operand_binding(st, operand, true)
-    check_string_write(st, binding, pos)
-    if binding >= 0 && type_is_unique(st, var_type(local_table_of(st), binding)) {
-        if operand != var_kir_value(st, binding) && linear_obligation(st, var_type(local_table_of(st), binding)) == FLOW_LINEAR {
-            report_error_at(st, pos, "E0709", "cannot partially move a strict `@must_use` owner; consume the whole value")
+fn flow_move_operand(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, operand: String) {
+    let binding = operand_binding(frame_scope, operand, true)
+    check_string_write(input_scope, frame_scope, report_scope, request_scope, binding, pos)
+    if binding >= 0 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) {
+        if operand != var_kir_value(frame_scope, binding) && linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) == FLOW_LINEAR {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0709", "cannot partially move a strict `@must_use` owner; consume the whole value")
             return
         }
-        if inside_drop_owner(st, pos, binding, operand) {
-            report_error_at(st, pos, "E0713", "cannot partially move an owner with a destructor")
+        if inside_drop_owner(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, binding, operand) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "cannot partially move an owner with a destructor")
             return
         }
         // The array flag represents a single whole slot, never a subplace.
@@ -438,73 +438,73 @@ fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
         if str_starts_with(operand, "(ARRAY_GET ") { start = 11 }
         while str_slice(operand, start, start + 7) == "(field " { start += 7 }
         if start > 0 && str_slice(operand, start, start + 11) == "(ARRAY_GET " {
-            report_error_at(st, pos, "E0713", "cannot partially move an owned array element; move the whole element first")
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "cannot partially move an owned array element; move the whole element first")
             return
         }
     }
-    update_affine_drop(st, binding, operand, false)
-    flow_binding_event(st, binding, 2, pos)
+    update_affine_drop(input_scope, frame_scope, emit_scope, report_scope, request_scope, binding, operand, false)
+    flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 2, pos)
 }
 
-fn explicit_move(st: CompilerState, pos: i64) -> bool {
+fn explicit_move(input_scope: InputScope, pos: i64) -> bool {
     if pos < 0 {
         return false
     }
     let mut start: i64 = pos
-    while ivec_get(token_buffer_of(st).tok_kinds, start) == 40 {
+    while ivec_get(token_buffer_of(input_scope).tok_kinds, start) == 40 {
         start += 1
     }
-    return str_eq(token_text(token_buffer_of(st), start), "move")
+    return str_eq(token_text(token_buffer_of(input_scope), start), "move")
 }
 
 // Checking a discriminant observes a Result without extracting its payload.
-fn flow_observe_tag(st: CompilerState, pos: i64, value: String, ty: i64) {
-    if aggregate_kind(st, ty) == 5 && !explicit_move(st, pos) {
-        flow_binding_event(st, operand_binding(st, value, true), 9, pos)
+fn flow_observe_tag(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64) {
+    if aggregate_kind(decl_scope, ty) == 5 && !explicit_move(input_scope, pos) {
+        flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, operand_binding(frame_scope, value, true), 9, pos)
     }
 }
 
-fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64) {
-    if body_frame_of(st).guard_depth > 0 && (use == 2 || (use == 9 && type_is_unique(st, ty))) {
-        report_error_at(st, pos, "E0845", "match guard cannot consume a borrowed value")
+fn flow_value_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64, use: i64) {
+    if body_frame_of(frame_scope).guard_depth > 0 && (use == 2 || (use == 9 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot consume a borrowed value")
         return
     }
-    if explicit_move(st, pos) {
+    if explicit_move(input_scope, pos) {
         return
     }
-    let copy_budget = body_frame_of(st).max_copy_budget
-    if copy_budget >= 0 && use == 8 && ty >= first_aggregate_type() && linear_obligation(st, ty) == 0 {
-        let est_bytes = estimate_static_type_bytes(st, ty, 0)
+    let copy_budget = body_frame_of(frame_scope).max_copy_budget
+    if copy_budget >= 0 && use == 8 && ty >= first_aggregate_type() && linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) == 0 {
+        let est_bytes = estimate_static_type_bytes(decl_scope, ty, 0)
         if est_bytes > copy_budget {
-            report_error_at(st, pos, "E0956",
-                "[HIR_MVS_MAX_COPY_BYTES] implicit value copy of `" + type_name(st, ty) +
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0956",
+                "[HIR_MVS_MAX_COPY_BYTES] implicit value copy of `" + type_name(input_scope, decl_scope, ty) +
                 "` (" + i64_text(est_bytes) + " bytes) exceeds `@max_copy_bytes(" + i64_text(copy_budget) +
                 ")`; repair: transfer ownership with `move`, read fields through an immutable binding, or return in place")
         }
     }
-    if use == 2 || (use == 9 && type_is_unique(st, ty)) {
-        flow_move_operand(st, pos, value)
-    } else if linear_obligation(st, ty) != 0 {
-        let binding = operand_binding(st, value, true)
-        if use == 8 && linear_obligation(st, ty) == FLOW_AFFINE && affine_storage_transfer(st, pos, binding) { return }
-        flow_binding_event(st, binding, use, pos)
+    if use == 2 || (use == 9 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) {
+        flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value)
+    } else if linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) != 0 {
+        let binding = operand_binding(frame_scope, value, true)
+        if use == 8 && linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) == FLOW_AFFINE && affine_storage_transfer(input_scope, decl_scope, frame_scope, pos, binding) { return }
+        flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, use, pos)
     }
 }
 
-fn flow_exit_bindings(st: CompilerState, base: i64, pos: i64) {
-    let mut id: i64 = var_count(st)
+fn flow_exit_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, base: i64, pos: i64) {
+    let mut id: i64 = var_count(frame_scope)
     while id > base {
         id -= 1
-        if linear_obligation(st, var_type(local_table_of(st), id)) != 0 {
-            flow_binding_event(st, id, 6, pos)
-        } else if lint_flow_active(st) && lint_resource(st, var_type(local_table_of(st), id)) {
-            lint_flow_binding_event(st, LINT_FLOW_END, id, pos)
+        if linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), id)) != 0 {
+            flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 6, pos)
+        } else if lint_flow_active(frame_scope, report_scope) && lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), id)) {
+            lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_END, id, pos)
         }
     }
 }
 
-fn flow_enter_loop(st: CompilerState, head: i64, exit: i64) -> i64 {
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_enter_loop(frame_scope: FrameScope, head: i64, exit: i64) -> i64 {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph == 0 {
         return 0
     }
@@ -512,24 +512,24 @@ fn flow_enter_loop(st: CompilerState, head: i64, exit: i64) -> i64 {
     let loop: i64 = ivec_new()
     let _head: i64 = ivec_push(loop, head)
     let _exit: i64 = ivec_push(loop, exit)
-    let _defers: i64 = ivec_push(loop, flow_defer_count(st))
-    let _vars: i64 = ivec_push(loop, var_count(st))
+    let _defers: i64 = ivec_push(loop, flow_defer_count(frame_scope))
+    let _vars: i64 = ivec_push(loop, var_count(frame_scope))
     ivec_set(graph, 4, loop)
     return previous
 }
 
-fn flow_leave_loop(st: CompilerState, previous: i64) {
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_leave_loop(frame_scope: FrameScope, previous: i64) {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph != 0 {
         let loop: i64 = ivec_get(graph, 4)
-        flow_link(move_graph_of(st), flow_current(move_graph_of(st)), ivec_get(loop, 0))
-        flow_select(move_graph_of(st), ivec_get(loop, 1))
+        flow_link(move_graph_of(frame_scope), flow_current(move_graph_of(frame_scope)), ivec_get(loop, 0))
+        flow_select(move_graph_of(frame_scope), ivec_get(loop, 1))
         ivec_set(graph, 4, previous)
     }
 }
 
-fn flow_loop_jump(st: CompilerState, breaking: bool) {
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_loop_jump(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, breaking: bool) {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     let loop: i64 = ivec_get(graph, 4)
     if loop == 0 {
         return
@@ -538,14 +538,14 @@ fn flow_loop_jump(st: CompilerState, breaking: bool) {
     if breaking {
         target = ivec_get(loop, 1)
     }
-    flow_run_defers(st, ivec_get(loop, 2))
-    flow_exit_bindings(st, ivec_get(loop, 3), cur_pos(st) - 1)
-    flow_link(move_graph_of(st), flow_current(move_graph_of(st)), target)
-    flow_select(move_graph_of(st), -1)
+    flow_run_defers(frame_scope, request_scope, ivec_get(loop, 2))
+    flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(loop, 3), cur_pos(frame_scope) - 1)
+    flow_link(move_graph_of(frame_scope), flow_current(move_graph_of(frame_scope)), target)
+    flow_select(move_graph_of(frame_scope), -1)
 }
 
-fn flow_defer_count(st: CompilerState) -> i64 {
-    return ivec_get(move_graph_of(st).move_flow, 6)
+fn flow_defer_count(frame_scope: FrameScope) -> i64 {
+    return ivec_get(move_graph_of(frame_scope).move_flow, 6)
 }
 
 fn flow_capture_read(graph: i64, id: i64, binding: i64) {
@@ -573,69 +573,69 @@ fn flow_defer_reads(graph: i64, binding: i64) -> bool {
 
 // A defer body is a detached region of this function's graph. Exits invoke
 // these regions in reverse registration order, with their own incoming state.
-fn flow_defer_start(st: CompilerState) -> i64 {
-    let graph: i64 = move_graph_of(st).move_flow
+fn flow_defer_start(frame_scope: FrameScope) -> i64 {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph == 0 {
         return 0
     }
     let cleanup: i64 = ivec_new()
-    let entry: i64 = flow_label(move_graph_of(st))
+    let entry: i64 = flow_label(move_graph_of(frame_scope))
     let _entry: i64 = ivec_push(cleanup, entry)
     let _exit: i64 = ivec_push(cleanup, -1)
     let _limit: i64 = ivec_push(cleanup, -1)
     let _refs: i64 = ivec_push(cleanup, ivec_new())
-    let _base: i64 = ivec_push(cleanup, var_count(st))
+    let _base: i64 = ivec_push(cleanup, var_count(frame_scope))
     let _parent: i64 = ivec_push(cleanup, ivec_get(graph, 7))
-    let _current: i64 = ivec_push(cleanup, flow_current(move_graph_of(st)))
+    let _current: i64 = ivec_push(cleanup, flow_current(move_graph_of(frame_scope)))
     let _loop: i64 = ivec_push(cleanup, ivec_get(graph, 4))
     let _on_error = ivec_push(cleanup, 0)
     ivec_set(graph, 7, cleanup)
     ivec_set(graph, 4, 0)
-    flow_select(move_graph_of(st), entry)
+    flow_select(move_graph_of(frame_scope), entry)
     return cleanup
 }
 
-fn flow_defer_finish(st: CompilerState, cleanup: i64) {
+fn flow_defer_finish(frame_scope: FrameScope, request_scope: RequestScope, cleanup: i64) {
     if cleanup == 0 {
         return
     }
-    let graph: i64 = move_graph_of(st).move_flow
-    let exit: i64 = flow_label(move_graph_of(st))
-    flow_step(st, exit)
+    let graph: i64 = move_graph_of(frame_scope).move_flow
+    let exit: i64 = flow_label(move_graph_of(frame_scope))
+    flow_step(frame_scope, exit)
     ivec_set(cleanup, 1, exit)
     ivec_set(cleanup, 2, exit + 1)
-    flow_select(move_graph_of(st), ivec_get(cleanup, 6))
+    flow_select(move_graph_of(frame_scope), ivec_get(cleanup, 6))
     ivec_set(graph, 4, ivec_get(cleanup, 7))
     ivec_set(graph, 7, ivec_get(cleanup, 5))
     let cleanups: i64 = ivec_get(graph, 5)
-    let count: i64 = flow_defer_count(st)
+    let count: i64 = flow_defer_count(frame_scope)
     if count == ivec_len(cleanups) {
         let _cleanup: i64 = ivec_push(cleanups, cleanup)
     } else {
         ivec_set(cleanups, count, cleanup)
     }
     ivec_set(graph, 6, count + 1)
-    if (build_plan_of(st).collect_bmeta_cleanup != 0) { ivec_set(graph, 16, 1) }
+    if (build_plan_of(request_scope).collect_bmeta_cleanup != 0) { ivec_set(graph, 16, 1) }
 }
 
 fn flow_defer_is_error_only(cleanup: i64) -> bool {
     return ivec_get(cleanup, 8) != 0
 }
 
-fn flow_capture_assignment(st: CompilerState, id: i64) {
-    let graph = move_graph_of(st).move_flow
+fn flow_capture_assignment(frame_scope: FrameScope, id: i64) {
+    let graph = move_graph_of(frame_scope).move_flow
     if graph != 0 && id >= 0 {
-        flow_capture_read(graph, id, ivec_get(local_table_of(st).var_positions, id))
+        flow_capture_read(graph, id, ivec_get(local_table_of(frame_scope).var_positions, id))
     }
 }
 
-fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
-    let graph = move_graph_of(st).move_flow
+fn flow_run_defers_for(frame_scope: FrameScope, request_scope: RequestScope, base: i64, reason: i64) {
+    let graph = move_graph_of(frame_scope).move_flow
     let cleanups = ivec_get(graph, 5)
     if reason == HIR_EXIT_TRAP && ivec_get(graph, 7) != 0 {
-        flow_note_cleanup_gap(st, -1)
+        flow_note_cleanup_gap(frame_scope, request_scope, -1)
     }
-    let mut i = flow_defer_count(st)
+    let mut i = flow_defer_count(frame_scope)
     while i > base {
         i -= 1
         let cleanup = ivec_get(cleanups, i)
@@ -643,27 +643,27 @@ fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
         if !on_error || reason != HIR_EXIT_NORMAL {
             let op = if on_error && reason == FLOW_EXIT_UNKNOWN { 12 } else { 5 }
             let node = flow_node(graph, op, cleanup, -1)
-            if (build_plan_of(st).collect_bmeta_cleanup != 0) {
+            if (build_plan_of(request_scope).collect_bmeta_cleanup != 0) {
                 let _reason = ivec_push(ivec_get(ivec_get(graph, 0), node), reason)
             }
-            flow_step(st, node)
+            flow_step(frame_scope, node)
         }
     }
 }
 
-fn flow_run_defers(st: CompilerState, base: i64) {
-    flow_run_defers_for(st, base, HIR_EXIT_NORMAL)
+fn flow_run_defers(frame_scope: FrameScope, request_scope: RequestScope, base: i64) {
+    flow_run_defers_for(frame_scope, request_scope, base, HIR_EXIT_NORMAL)
 }
 
-fn flow_scope_exit_for(st: CompilerState, base: i64, reason: i64) {
-    if flow_defer_count(st) > base {
-        flow_run_defers_for(st, base, reason)
-        ivec_set(move_graph_of(st).move_flow, 6, base)
+fn flow_scope_exit_for(frame_scope: FrameScope, request_scope: RequestScope, base: i64, reason: i64) {
+    if flow_defer_count(frame_scope) > base {
+        flow_run_defers_for(frame_scope, request_scope, base, reason)
+        ivec_set(move_graph_of(frame_scope).move_flow, 6, base)
     }
 }
 
-fn flow_scope_exit(st: CompilerState, base: i64) {
-    flow_scope_exit_for(st, base, HIR_EXIT_NORMAL)
+fn flow_scope_exit(frame_scope: FrameScope, request_scope: RequestScope, base: i64) {
+    flow_scope_exit_for(frame_scope, request_scope, base, HIR_EXIT_NORMAL)
 }
 
 struct MoveAnalysis {
@@ -675,24 +675,24 @@ struct MoveAnalysis {
     drop: i64,
 }
 
-fn report_move_failure(st: CompilerState, analysis: MoveAnalysis, pos: i64, code: String, message: String) {
+fn report_move_failure(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, analysis: MoveAnalysis, pos: i64, code: String, message: String) {
     if !contains_number(analysis.reported, pos) {
         let _reported: i64 = ivec_push(analysis.reported, pos)
-        let suffix = if analysis.binding >= 0 && ivec_get(token_buffer_of(st).tok_kinds, analysis.binding) == 1 {
-            " `" + token_text(token_buffer_of(st), analysis.binding) + "`"
+        let suffix = if analysis.binding >= 0 && ivec_get(token_buffer_of(input_scope).tok_kinds, analysis.binding) == 1 {
+            " `" + token_text(token_buffer_of(input_scope), analysis.binding) + "`"
         } else { "" }
-        report_error_at(st, pos, code, message + suffix)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, code, message + suffix)
     }
 }
 
-fn defer_move_states(st: CompilerState, analysis: MoveAnalysis, cleanup: i64, moved: i64) -> i64 {
+fn defer_move_states(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, analysis: MoveAnalysis, cleanup: i64, moved: i64) -> i64 {
     let entry: i64 = ivec_get(cleanup, 0)
     let key: i64 = entry * 3 + moved
     let cached: i64 = ivec_get(analysis.summaries, key)
     if cached >= 0 {
         return cached
     }
-    let states: i64 = solve_move_region(st, analysis, entry, ivec_get(cleanup, 2), ivec_get(cleanup, 1), moved)
+    let states: i64 = solve_move_region(input_scope, frame_scope, report_scope, request_scope, analysis, entry, ivec_get(cleanup, 2), ivec_get(cleanup, 1), moved)
     ivec_set(analysis.summaries, key, states)
     return states
 }
@@ -709,7 +709,7 @@ fn enqueue_move_state(visited: i64, queue: i64, first: i64, node: i64, moved: i6
 // Explore both incoming states independently. Each node is processed at most
 // three times per tracked binding, so back edges reach a fixed point without reparsing.
 // The result is a bit set of reachable states at the region exit.
-fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limit: i64, exit: i64, initial: i64) -> i64 {
+fn solve_move_region(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, analysis: MoveAnalysis, first: i64, limit: i64, exit: i64, initial: i64) -> i64 {
     let nodes: i64 = ivec_get(analysis.graph, 0)
     let edges: i64 = ivec_get(analysis.graph, 1)
     let visited: i64 = ivec_new()
@@ -735,13 +735,13 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             states = 4
         }
         if op == 5 || op == 12 {
-            let deferred = defer_move_states(st, analysis, ivec_get(node, 1), moved)
+            let deferred = defer_move_states(input_scope, frame_scope, report_scope, request_scope, analysis, ivec_get(node, 1), moved)
             states = if op == 12 { states | deferred } else { deferred }
         } else if analysis.drop != 0 {
             let target = ivec_get(node, 1)
             let leaves = op == 6 && target == analysis.binding
             let replaces = op == FLOW_OP_DROP_REPLACE && target == analysis.drop
-            if moved == 0 && (leaves || replaces || (op == FLOW_OP_CLEANUP_GAP && move_graph_of(st).unwind_defers != 0)) {
+            if moved == 0 && (leaves || replaces || (op == FLOW_OP_CLEANUP_GAP && move_graph_of(frame_scope).unwind_defers != 0)) {
                 let _live = ivec_push(analysis.reported, pos)
             }
             if leaves || (op == FLOW_OP_DROP_DISARM && target == analysis.drop) { states = 2 }
@@ -750,35 +750,35 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             if op == 13 && moved == 0 {
                 if !contains_number(analysis.reported, pos) {
                     let _reported: i64 = ivec_push(analysis.reported, pos)
-                    report_live_sync_guard(st, analysis.binding, pos, svec_get(ivec_get(analysis.graph, 9), ivec_get(node, 4)))
+                    report_live_sync_guard(input_scope, frame_scope, report_scope, request_scope, analysis.binding, pos, svec_get(ivec_get(analysis.graph, 9), ivec_get(node, 4)))
                 }
             } else if op == 1 && moved == 1 {
-                report_move_failure(st, analysis, pos, "E0208", "use of moved value")
+                report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0208", "use of moved value")
             } else if op == 2 || op == 4 {
                 if op == 4 {
-                    report_move_failure(st, analysis, pos, "E0208", "active `defer` reads the moved value")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0208", "active `defer` reads the moved value")
                 } else if analysis.obligation == 3 {
-                    report_move_failure(st, analysis, pos, "E0713", "cannot move borrowed `@unique` value")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0713", "cannot move borrowed `@unique` value")
                 }
                 states = 2
             } else if op == 3 {
                 states = 1
             } else if (op == 6 || op == 7) && moved == 0 {
                 if analysis.obligation == FLOW_MANUAL_OWNER {
-                    report_move_failure(st, analysis, pos, "E0709", "implement Drop or explicitly consume `@unique` resource")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0709", "implement Drop or explicitly consume `@unique` resource")
                 } else if analysis.obligation == FLOW_LINEAR || analysis.obligation == FLOW_OWNED_CAPTURE {
-                    report_move_failure(st, analysis, pos, "E0709", "live `@unique` resource would be lost")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0709", "live `@unique` resource would be lost")
                 } else if analysis.obligation == 2 || analysis.obligation == FLOW_UNIQUE_RESULT {
-                    report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0711", "unobserved Result would be lost")
                 }
             } else if op == 8 && moved != 1 && analysis.obligation == FLOW_UNIQUE_RESULT {
-                report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` Result payload")
+                report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0713", "implicit copy of `@unique` Result payload")
             } else if op == 8 && moved == 0 {
                 if analysis.obligation == FLOW_AFFINE || analysis.obligation == FLOW_MANUAL_OWNER ||
                     analysis.obligation == FLOW_LINEAR || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
-                    report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0713", "implicit copy of `@unique` value")
                 } else if analysis.obligation == 2 {
-                    report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")
+                    report_move_failure(input_scope, frame_scope, report_scope, request_scope, analysis, pos, "E0710", "implicit copy of unobserved Result")
                 }
             } else if op == 9 && moved == 0 && (analysis.obligation == 2 || analysis.obligation == FLOW_UNIQUE_RESULT) {
                 states = 4
@@ -809,7 +809,7 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
     return exits
 }
 
-fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i64, drop: i64) {
+fn check_move_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, graph: i64, binding: i64, obligation: i64, drop: i64) {
     let count: i64 = ivec_len(ivec_get(graph, 0))
     let summaries: i64 = ivec_new()
     if ivec_len(ivec_get(graph, 5)) != 0 {
@@ -824,37 +824,37 @@ fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i
     if drop != 0 || (obligation != 0 && obligation != FLOW_OWNED_CAPTURE) {
         initial = 1
     }
-    let _exit: i64 = solve_move_region(st, analysis, 0, count, -1, initial)
+    let _exit: i64 = solve_move_region(input_scope, frame_scope, report_scope, request_scope, analysis, 0, count, -1, initial)
     if drop == 0 { return }
     if ivec_len(analysis.reported) == 0 {
         // Only ordinary local flags guard inline drops. Unwind callbacks
         // own their cleanup separately and must remain intact.
-        if move_graph_of(st).unwind_defers == 0 {
-            st_disarmed_drop_flags(st).push(svec_get(ivec_get(drop, 1), ivec_get(drop, 2) + 1))
+        if move_graph_of(frame_scope).unwind_defers == 0 {
+            st_disarmed_drop_flags(emit_scope).push(svec_get(ivec_get(drop, 1), ivec_get(drop, 2) + 1))
         }
         return
     }
     let methods = ivec_get(drop, 3)
     for i in 0..ivec_len(methods) {
-        check_drop_effect(st, binding, ivec_get(methods, i), ivec_get(drop, 4), ivec_get(drop, 5) != 0)
+        check_drop_effect(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, binding, ivec_get(methods, i), ivec_get(drop, 4), ivec_get(drop, 5) != 0)
     }
 }
 
 // The move graph records actual source exits. It does not model unwind from
 // a potentially suspending call, so a live cleanup there leaves a gap.
-fn flow_note_cleanup_gap(st: CompilerState, pos: i64) {
-    let graph = move_graph_of(st).move_flow
+fn flow_note_cleanup_gap(frame_scope: FrameScope, request_scope: RequestScope, pos: i64) {
+    let graph = move_graph_of(frame_scope).move_flow
     if graph == 0 { return }
-    let unwind = move_graph_of(st).unwind_defers != 0 && ivec_len(ivec_get(graph, 17)) > 0
-    if !unwind && (!(build_plan_of(st).collect_bmeta_cleanup != 0) || (flow_defer_count(st) == 0 && ivec_get(graph, 7) == 0)) { return }
-    flow_step(st, flow_node(graph, FLOW_OP_CLEANUP_GAP, -1, pos))
+    let unwind = move_graph_of(frame_scope).unwind_defers != 0 && ivec_len(ivec_get(graph, 17)) > 0
+    if !unwind && (!(build_plan_of(request_scope).collect_bmeta_cleanup != 0) || (flow_defer_count(frame_scope) == 0 && ivec_get(graph, 7) == 0)) { return }
+    flow_step(frame_scope, flow_node(graph, FLOW_OP_CLEANUP_GAP, -1, pos))
 }
 
 // Project the source CFG into the common cleanup query before the frontend
 // discards it. Detached defer bodies are reachable through cleanup calls.
-fn flow_publish_cleanup_facts(st: CompilerState, graph: i64) {
-    let scope = body_frame_of(st).effect_scope
-    if scope == 0 || ivec_get(graph, 16) == 0 || diagnostic_scope_of(st).suppress_diagnostics != 0 { return }
+fn flow_publish_cleanup_facts(frame_scope: FrameScope, report_scope: ReportScope, graph: i64) {
+    let scope = body_frame_of(frame_scope).effect_scope
+    if scope == 0 || ivec_get(graph, 16) == 0 || diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
     let nodes = ivec_get(graph, 0)
     let edges = ivec_get(graph, 1)
     let cfg = hir_cfg_new()
@@ -879,26 +879,26 @@ fn flow_publish_cleanup_facts(st: CompilerState, graph: i64) {
             edge = ivec_get(edges, edge)
         }
     }
-    let mut effect = st_effect_nodes(st).index_get(scope - 1)
+    let mut effect = st_effect_nodes(frame_scope).index_get(scope - 1)
     effect.cleanup_edges = hir_query_cleanup_edges(cfg)
-    let _stored = st_effect_nodes(st).set(scope - 1, effect)
+    let _stored = st_effect_nodes(frame_scope).set(scope - 1, effect)
     hir_cfg_destroy(cfg)
 }
 
-fn move_flow_finish(st: CompilerState) {
-    let graph: i64 = move_graph_of(st).move_flow
+fn move_flow_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let graph: i64 = move_graph_of(frame_scope).move_flow
     let moved: i64 = ivec_get(graph, 2)
     let mut i: i64 = 0
     while i < ivec_len(moved) {
-        check_move_binding(st, graph, ivec_get(moved, i), ivec_get(ivec_get(graph, 8), i), 0)
+        check_move_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, graph, ivec_get(moved, i), ivec_get(ivec_get(graph, 8), i), 0)
         i += 1
     }
     let drops = ivec_get(graph, 17)
     for index in 0..ivec_len(drops) {
         let drop = ivec_get(drops, index)
-        check_move_binding(st, graph, ivec_get(drop, 0), 0, drop)
+        check_move_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, graph, ivec_get(drop, 0), 0, drop)
     }
-    flow_publish_cleanup_facts(st, graph)
-    hir_lint_finish_flow(st, graph)
-    state_set_move_flow(st, 0)
+    flow_publish_cleanup_facts(frame_scope, report_scope, graph)
+    hir_lint_finish_flow(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, graph)
+    state_set_move_flow(frame_scope, 0)
 }
