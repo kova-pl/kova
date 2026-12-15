@@ -6,9 +6,8 @@ import v2_program
 import v2_artifact
 import llvm_ir_lower
 import stage1.pir.pir_model.{PirReadPools, PirOperand, PIR_LITERAL, PIR_SYMBOL, PIR_VALUE, PIR_NONE}
-import stage1.pir.pir_grammar.{PIR_BLOCK, PIR_CALL, PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
 import stage1.pir.pir_bytes.{pir_read_word}
-import stage1.pir.lkp_to_pir.{LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_TYPE_BASE}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 
@@ -37,20 +36,14 @@ fn v2_llvm_text(pools: PirReadPools, op: PirOperand) -> Result[String, String] {
     return Ok(bytes.to_str() catch { return Err("unsupported: invalid PIR text") })
 }
 
-fn v2_llvm_extra(pools: PirReadPools, start: i64, index: i64) -> Result[PirOperand, String] {
-    let id = pools.extra_u32_pool.index_get(start + index)
-    return v2_llvm_operand(pools, id)
-}
-
-// The legacy PIR projection records expression nodes before the block and its
-// descriptor. Validate that the descriptor executes exactly this return, with
-// no additional statements or cleanups.
+// This first backend profile accepts exactly one straight-line function.
 fn v2_llvm_constant(program: Stage1VerifiedProgram, unit: V2Cgu) -> Result[i64, String] {
     let pools = program.pir.read_pools()
-    if !program.pir.is_publishable() || unit.first_pod < 0 || unit.pod_count != 1 ||
-       unit.first_pod >= pools.pods.len() { return Err("unsupported: expected one verified PIR pod") }
-    if program.thread_local || program.declarations.globals.len() != 0 { return Err("unsupported: globals or thread-local state") }
-    let pod = pools.pods.index_get(unit.first_pod)
+    if !program.pir.is_publishable() || unit.first_pod != 0 || unit.pod_count != 1 ||
+       pools.pods.len() != 1 || program.thread_local || program.declarations.globals.len() != 0 {
+        return Err("unsupported: expected one verified PIR pod")
+    }
+    let pod = pools.pods.index_get(0)
     let symbol = try v2_llvm_operand(pools, pod.symbol_id)
     if symbol.kind != PIR_SYMBOL || (try v2_llvm_text(pools, symbol)) != "main" {
         return Err("unsupported: expected main pod")
@@ -66,42 +59,22 @@ fn v2_llvm_constant(program: Stage1VerifiedProgram, unit: V2Cgu) -> Result[i64, 
             found = true
         } else if !function.is_extern && !function.is_imported { return Err("unsupported: additional function") }
     }
-    if !found || pod.insts_len != 4 || pod.edges_len != 0 { return Err("unsupported: main body") }
+    if !found || pod.insts_len != 2 || pod.edges_len != 0 || pod.scopes_len != 0 {
+        return Err("unsupported: main body")
+    }
     let start = v2_llvm_index(pod.insts_start)
-    if start > pools.insts.len() - 4 { return Err("unsupported: invalid main body") }
-    let a = pools.insts.index_get(start)
-    let b = pools.insts.index_get(start + 1)
-    let block = pools.insts.index_get(start + 2)
-    let descriptor = pools.insts.index_get(start + 3)
-    // Node order is producer-dependent; locate the sole const and return.
-    let c = if a.opcode == PIR_CONST { a } else { b }
-    let ret = if a.opcode == PIR_RETURN { a } else { b }
-    if c.opcode != PIR_CONST || ret.opcode != PIR_RETURN || c.result_id == PIR_NONE ||
-       block.opcode != PIR_BLOCK || block.op0 != 0 || descriptor.opcode != PIR_CALL ||
-       descriptor.result_id != PIR_NONE { return Err("unsupported: main control flow") }
-    let ty = v2_llvm_index(c.type_id) - LKP_PIR_TYPE_BASE
-    if ty < 0 || ty >= program.declarations.types.len() || program.declarations.types.index_get(ty).kind != "i64" {
-        return Err("unsupported: constant type")
+    if start > pools.insts.len() - 2 { return Err("unsupported: invalid main body") }
+    let c = pools.insts.index_get(start)
+    let ret = pools.insts.index_get(start + 1)
+    if c.opcode != PIR_CONST || ret.opcode != PIR_RETURN || c.result_id != 0 || c.type_id != 0 {
+        return Err("unsupported: main control flow")
     }
     let value = try v2_llvm_operand(pools, ret.op0)
-    if value.kind != PIR_VALUE || value.lo != c.result_id || value.hi != 0 || value.type_id != c.type_id {
+    if value.kind != PIR_VALUE || value.lo != 0 || value.hi != 0 || value.type_id != 0 {
         return Err("unsupported: return value")
     }
     let literal = try v2_llvm_operand(pools, c.op0)
-    if literal.type_id != c.type_id { return Err("unsupported: constant literal type") }
-    let count = v2_llvm_index(descriptor.op1)
-    let extras = v2_llvm_index(descriptor.op0)
-    if count != 4 || extras > pools.extra_u32_pool.len() - count { return Err("unsupported: block descriptor") }
-    let callee = try v2_llvm_extra(pools, extras, 0)
-    if callee.kind != PIR_SYMBOL || v2_llvm_index(callee.type_id) != LKP_PIR_INTRINSIC ||
-       (try v2_llvm_text(pools, callee)) != "/lkp/block" { return Err("unsupported: block descriptor") }
-    let n = try v2_llvm_extra(pools, extras, 1)
-    let tail = try v2_llvm_extra(pools, extras, 2)
-    let stmt = try v2_llvm_extra(pools, extras, 3)
-    if v2_llvm_index(n.type_id) != LKP_PIR_INDEX || v2_llvm_index(tail.type_id) != LKP_PIR_INDEX ||
-       v2_llvm_index(stmt.type_id) != LKP_PIR_INDEX || (try v2_llvm_word(pools, n)) != 1 ||
-       (try v2_llvm_word(pools, tail)) != -1 || (try v2_llvm_word(pools, stmt)) !=
-       (if a.opcode == PIR_RETURN { 0 } else { 1 }) { return Err("unsupported: block statements") }
+    if literal.type_id != 0 { return Err("unsupported: constant literal type") }
     return v2_llvm_word(pools, literal)
 }
 
