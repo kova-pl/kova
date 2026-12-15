@@ -6,7 +6,7 @@ import v2_program
 import v2_artifact
 import llvm_ir_lower
 import stage1.pir.pir_model.{PirReadPools, PirOperand, PIR_LITERAL, PIR_SYMBOL, PIR_VALUE, PIR_NONE}
-import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_ADD, PIR_SUB, PIR_MUL, PIR_RETURN}
 import stage1.pir.pir_bytes.{pir_read_word}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -37,7 +37,7 @@ fn v2_llvm_text(pools: PirReadPools, op: PirOperand) -> Result[String, String] {
 }
 
 // This first backend profile accepts exactly one straight-line function.
-fn v2_llvm_constant(program: Stage1VerifiedProgram, unit: V2Cgu) -> Result[i64, String] {
+fn v2_llvm_body(program: Stage1VerifiedProgram, unit: V2Cgu) -> Result[String, String] {
     let pools = program.pir.read_pools()
     if !program.pir.is_publishable() || unit.first_pod != 0 || unit.pod_count != 1 ||
        pools.pods.len() != 1 || program.thread_local || program.declarations.globals.len() != 0 {
@@ -59,28 +59,54 @@ fn v2_llvm_constant(program: Stage1VerifiedProgram, unit: V2Cgu) -> Result[i64, 
             found = true
         } else if !function.is_extern && !function.is_imported { return Err("unsupported: additional function") }
     }
-    if !found || pod.insts_len != 2 || pod.edges_len != 0 || pod.scopes_len != 0 {
+    let count = v2_llvm_index(pod.insts_len)
+    if !found || count < 2 || pod.edges_len != 0 || pod.scopes_len != 0 {
         return Err("unsupported: main body")
     }
     let start = v2_llvm_index(pod.insts_start)
-    if start > pools.insts.len() - 2 { return Err("unsupported: invalid main body") }
-    let c = pools.insts.index_get(start)
-    let ret = pools.insts.index_get(start + 1)
-    if c.opcode != PIR_CONST || ret.opcode != PIR_RETURN || c.result_id != 0 || c.type_id != 0 {
-        return Err("unsupported: main control flow")
+    if start > pools.insts.len() || count > pools.insts.len() - start {
+        return Err("unsupported: invalid main body")
     }
-    let value = try v2_llvm_operand(pools, ret.op0)
-    if value.kind != PIR_VALUE || value.lo != 0 || value.hi != 0 || value.type_id != 0 {
-        return Err("unsupported: return value")
+    let mut body = ""
+    for i in 0..count {
+        let inst = pools.insts.index_get(start + i)
+        if i == count - 1 {
+            if inst.opcode != PIR_RETURN { return Err("unsupported: main terminator") }
+            let value = try v2_llvm_operand(pools, inst.op0)
+            if value.kind != PIR_VALUE || value.hi != 0 || value.type_id != 0 || v2_llvm_index(value.lo) >= i {
+                return Err("unsupported: return value")
+            }
+            body = body + "  ret i64 %v" + i64_text(v2_llvm_index(value.lo)) + "\n"
+        } else {
+            if v2_llvm_index(inst.result_id) != i || inst.type_id != 0 {
+                return Err("unsupported: invalid SSA result")
+            }
+            let name = "  %v" + i64_text(i) + " = "
+            if inst.opcode == PIR_CONST {
+                let literal = try v2_llvm_operand(pools, inst.op0)
+                if literal.type_id != 0 { return Err("unsupported: constant literal type") }
+                let value = try v2_llvm_word(pools, literal)
+                body = body + name + "add i64 0, " + i64_text(value) + "\n"
+            } else {
+                let op = if inst.opcode == PIR_ADD { "add" } else if inst.opcode == PIR_SUB { "sub" }
+                    else if inst.opcode == PIR_MUL { "mul" } else { return Err("unsupported: PIR instruction") }
+                let lhs = try v2_llvm_operand(pools, inst.op0)
+                let rhs = try v2_llvm_operand(pools, inst.op1)
+                if lhs.kind != PIR_VALUE || lhs.hi != 0 || lhs.type_id != 0 || v2_llvm_index(lhs.lo) >= i ||
+                   rhs.kind != PIR_VALUE || rhs.hi != 0 || rhs.type_id != 0 || v2_llvm_index(rhs.lo) >= i {
+                    return Err("unsupported: arithmetic operand")
+                }
+                body = body + name + op + " i64 %v" + i64_text(v2_llvm_index(lhs.lo)) +
+                    ", %v" + i64_text(v2_llvm_index(rhs.lo)) + "\n"
+            }
+        }
     }
-    let literal = try v2_llvm_operand(pools, c.op0)
-    if literal.type_id != 0 { return Err("unsupported: constant literal type") }
-    return v2_llvm_word(pools, literal)
+    return Ok(body)
 }
 
 fn v2_emit_llvm(program: Stage1VerifiedProgram, unit: V2Cgu, config: V2CodegenConfig,
                 backend: LilBackend, staging: String) -> Result[V2Artifact, String] {
-    let value = try v2_llvm_constant(program, unit)
+    let body = try v2_llvm_body(program, unit)
     if config.backend != "llvm" || config.operation != "object" || config.features != "" ||
        config.freestanding_archive != "" || config.hotpatch || config.export_only ||
        config.sanitizer != 0 || config.coro_mode != "auto" {
@@ -104,7 +130,7 @@ fn v2_emit_llvm(program: Stage1VerifiedProgram, unit: V2Cgu, config: V2CodegenCo
         "  %status = call i64 @kova_v2_main()\n" +
         "  call void @keel_rt_domain_shutdown()\n" +
         "  %exit = trunc i64 %status to i32\n  ret i32 %exit\n}\n" +
-        "define internal i64 @kova_v2_main() {\nentry:\n  ret i64 " + i64_text(value) + "\n}\n"
+        "define internal i64 @kova_v2_main() {\nentry:\n" + body + "}\n"
     try lil_cgu_load(cgu, ll, options)
     try lil_emit_loaded_object(cgu, options, staging, storage)
     return v2_artifact_from_file(staging, "object")
