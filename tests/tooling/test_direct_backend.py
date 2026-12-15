@@ -182,7 +182,9 @@ def verify_x86_verified_pir_objects(fixture):
             assert b".text" in data[20:20 + sections * 40]
         released = result.stderr.find("pir_frontend_released")
         direct = result.stderr.find("pir_direct_codegen")
-        assert 0 <= released < direct, result.stderr
+        typed = result.stderr.find("kova stage memory body: frontend_typed_hir_without_kir main\n")
+        assert 0 <= typed < released < direct, result.stderr
+        assert "pir_default_codegen" not in result.stderr
         timing = json.loads(result.stdout.splitlines()[-1])
         assert timing["kir_materialization_skipped"] is True, timing
 
