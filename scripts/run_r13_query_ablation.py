@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
-"""Reproducible R13-Query ablation benchmark for kova query v3 (KOV-1591).
-
-Evaluates strictly offline (zero LLM, zero network) retrieval across three
-ablation arms using the live `kova` binary:
-  - A0 (v2 Baseline): positional symbol lookup only (no bilingual intent, no
-    diagnostic retrieval, no structured cost metadata).
-  - A1 (+ Bilingual Intent & Error-Code Retrieval): offline BM25F+Dice intent
-    and diagnostic error-code/symptom retrieval, without cost metadata.
-  - A2 (Full Query v3): A1 + backward-compatible `schema_version: 2` structured
-    cost metadata (`alloc`, `suspend`, `effects`, `complexity`).
-"""
+"""Compare baseline and candidate query binaries and run their compile checks."""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import statistics
 import subprocess
+import tempfile
 import time
+
+import generate_std_query_index as index
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -75,19 +71,23 @@ DIAG_SYMPTOM_CASES = (
     ("KOV-PERF-002", "large return copy hot path"),
 )
 
+PURE_CONSTANT = {"alloc": "no_alloc", "suspend": "no_suspend", "effects": ["pure"], "complexity": "O(1)"}
+ALLOC_CONSTANT = {"alloc": "no_alloc", "complexity": "O(1)"}
+NON_SUSPENDING_CONSTANT = dict(ALLOC_CONSTANT, suspend="no_suspend")
 COST_SELECTION_CASES = (
-    ("std.alloc.Layout", ("std.alloc.Layout",), {"alloc": "no_alloc", "suspend": "no_suspend", "complexity": "O(1)"}),
-    ("std.math.abs_i64", ("std.math.abs_i64",), {"alloc": "no_alloc", "suspend": "no_suspend", "complexity": "O(1)"}),
-    ("std.collections.small_vec_cap_after_clear", ("std.collections.small_vec_cap_after_clear",), {"alloc": "no_alloc", "suspend": "no_suspend", "complexity": "O(1)"}),
-    ("std.collections.bitset_word_count", ("std.collections.bitset_word_count",), {"alloc": "no_alloc", "suspend": "no_suspend", "complexity": "O(1)"}),
-    ("std.collections.btree.btree_merge_step_action", ("std.collections.btree.btree_merge_step_action",), {"alloc": "no_alloc", "complexity": "O(1)"}),
-    ("x.resilience.RetryPolicy", ("x.resilience.RetryPolicy",), {"alloc": "no_alloc", "complexity": "O(1)"}),
-    ("x.resilience.backoff_delay_ms", ("x.resilience.backoff_delay_ms",), {"alloc": "no_alloc", "complexity": "O(min(attempt, 63))"}),
-    ("io.read_exact", ("--recipe", "io.read_exact"), {"alloc": "no_alloc"}),
+    ("std.alloc.Layout", ("std.alloc.Layout",), PURE_CONSTANT),
+    ("std.math.abs_i64", ("std.math.abs_i64",), PURE_CONSTANT),
+    ("std.collections.small_vec_cap_after_clear", ("std.collections.small_vec_cap_after_clear",), NON_SUSPENDING_CONSTANT),
+    ("std.collections.bitset_word_count", ("std.collections.bitset_word_count",), NON_SUSPENDING_CONSTANT),
+    ("std.collections.btree.btree_merge_step_action", ("std.collections.btree.btree_merge_step_action",), ALLOC_CONSTANT),
+    ("x.resilience.RetryPolicy", ("x.resilience.RetryPolicy",), ALLOC_CONSTANT),
+    ("x.resilience.backoff_delay_ms", ("x.resilience.backoff_delay_ms",),
+     {"alloc": "no_alloc", "complexity": "O(min(attempt, 63))"}),
+    ("io.read_exact", ("--recipe", "io.read_exact"), {"alloc": "no_alloc", "suspend": "no_suspend"}),
     ("std.bytes.bitpack", ("--recipe", "std.bytes.bitpack"), {"alloc": "no_alloc", "suspend": "no_suspend"}),
     ("io.memory_writer", ("--recipe", "io.memory_writer"), {"alloc": "zero_copy", "suspend": "no_suspend"}),
     ("collections.bounded_recover", ("--recipe", "collections.bounded_recover"), {"alloc": "bounded"}),
-    ("fs.write_atomic", ("--recipe", "fs.write_atomic"), {"suspend": "may_suspend"}),
+    ("fs.write_atomic", ("--recipe", "fs.write_atomic"), {"suspend": "may_suspend", "effects": ["io"]}),
 )
 
 
@@ -99,271 +99,373 @@ def percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
-def run_query(binary: Path, args: tuple[str, ...], env: dict[str, str]):
+def run_query(binary, args, env, *, allow_unsupported=False):
     started = time.perf_counter_ns()
-    proc = subprocess.run(
-        [str(binary), "query", *args, "--json", "--timings"],
-        capture_output=True,
-        env=env,
-        timeout=15,
-    )
-    wall_ms = (time.perf_counter_ns() - started) / 1_000_000.0
-    if proc.returncode != 0:
-        raise RuntimeError(f"kova query {args} failed ({proc.returncode}): {proc.stderr.decode(errors='replace')}")
-    stderr = proc.stderr.decode(errors="replace").strip()
-    in_proc_ms = None
-    for line in stderr.splitlines():
-        if line.startswith("lookup-ns="):
-            in_proc_ms = int(line.split("=", 1)[1]) / 1_000_000.0
+    proc = subprocess.run([str(binary), "query", *args, "--json", "--timings"],
+                          capture_output=True, env=env, timeout=15)
+    wall = (time.perf_counter_ns() - started) / 1_000_000
+    answer = json.loads(proc.stdout)
+    if (allow_unsupported and proc.returncode == 2
+            and answer.get("ok") is False and answer.get("error", "").startswith("Usage: kova query")):
+        return {"unsupported": True, "exit_code": proc.returncode}, None
+    if proc.returncode:
+        raise RuntimeError(f"{binary} query {args} failed ({proc.returncode}): "
+                           f"{proc.stderr.decode(errors='replace') or answer}")
+    timing = re.search(rb"(?m)^lookup-ns=([1-9]\d*)\r?$", proc.stderr)
+    if not timing:
+        raise RuntimeError(f"missing lookup-ns timing for {binary} {args}: {proc.stderr!r}")
+    return answer, (int(timing[1]) / 1_000_000, wall)
+
+
+def retrieval_stats(cases):
+    supported = [case for case in cases if not case["unsupported"]]
+    ranks = [case["rank"] for case in supported]
+    return {
+        "queries": len(cases), "unsupported": len(cases) - len(supported),
+        "top1": ranks.count(1), "top2": sum(rank is not None for rank in ranks),
+        "mrr_at_2": statistics.mean(1 / rank if rank else 0 for rank in ranks) if ranks else None,
+        "actionable": sum(case["actionable"] for case in supported),
+        "constraint_violations": sum(case["constraint_violations"] for case in supported),
+        "cases": cases,
+    }
+
+
+def retrieve(expected, args, binary, env, *, diagnostic=False, allow_unsupported=False):
+    answer, timing = run_query(binary, args, env, allow_unsupported=allow_unsupported)
+    results = answer.get("results", [])[:2]
+    if diagnostic:
+        ids = [row.get("code") if row.get("kind") == "diagnostic"
+               and row.get("code") == row.get("symbol") == row.get("id") else None for row in results]
+    else:
+        ids = [row.get("symbol") for row in results]
+    rank = ids.index(expected) + 1 if expected in ids else None
+    required = {tag for tag, zh in CONSTRAINT_TAGS.items() if tag in args[-1] or zh in args[-1]}
+    card = results[rank - 1] if rank else {}
+    return {
+        "expected": expected, "args": args, "rank": rank, "ids": ids,
+        "recipe_candidates": [row["id"] if row.get("kind") == "recipe" and row.get("id") == row.get("symbol")
+                              else None for row in results],
+        "unsupported": answer.get("unsupported", False), "fingerprint": answer.get("fingerprint"),
+        "exit_code": answer.get("exit_code", 0),
+        "actionable": diagnostic and all(card.get(key) for key in ("invariant", "wrong", "right")),
+        "constraint_violations": sum(not required.issubset(row.get("constraints", [])) for row in results)
+        if not diagnostic else 0,
+    }, timing
+
+
+def cost_from_source(root, row):
+    """Resolve the returned result to source and read it for the cost-hidden arm."""
+    if row.get("kind") == "recipe":
+        path = root / "std/recipes" / (row["id"].replace(".", "_") + ".kova")
+        header, code = path.read_text(encoding="utf-8").split("package main", 1)
+        snippet, contract, _ = header.splitlines()
+        if snippet != f"// @snippet {row['id']}":
+            raise ValueError(f"Recipe identity mismatch in {path}")
+        encoded = index.recipe_cost_code(contract.split()[5:], "package main" + code)
+    else:
+        path = (root / row["file"]).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"Query result pointed outside the SDK: {path}")
+        source = path.read_text(encoding="utf-8")
+        exports, _ = index.scan_exports(source, index.mask_keel_source(source), row["file"])
+        name = row["symbol"].rsplit(".", 1)[1]
+        declaration, = (item for item in exports if not item.owner and item.name == name
+                        and item.line == row["line"])
+        members = [item for item in exports if item.owner == name]
+        encoded = index.result(row["module"], declaration, members).get("_cost", "")
+    if not encoded:
+        return {}, str(path.relative_to(root))
+    alloc, suspend, effects, complexity = encoded.split("|", 3)
+    cost = {}
+    if alloc:
+        cost["alloc"] = {"0": "no_alloc", "b": "bounded", "z": "zero_copy", "m": "may_alloc"}[alloc]
+    if suspend:
+        cost["suspend"] = {"0": "no_suspend", "m": "may_suspend"}[suspend]
+    if effects:
+        cost["effects"] = [{"p": "pure", "i": "io", "u": "unsafe"}[effect] for effect in effects]
+    if complexity:
+        cost["complexity"] = complexity
+    return cost, str(path.relative_to(root))
+
+
+def cost_case(answer, root, expected_id, args, expected_cost):
+    rows = answer.get("results", [])
+    row = dict(rows[0]) if rows else {}
+    observed = row.pop("cost", None)
+    recipe = args[0] == "--recipe"
+    identity = row.get("symbol") == expected_id
+    if recipe:
+        identity = identity and row.get("kind") == "recipe" and row.get("id") == expected_id
+    else:
+        identity = identity and row.get("kind") in {"fn", "struct"}
+    schema_ok = answer.get("schema_version") == 2
+    source_cost, source_path = None, None
+    if identity and schema_ok:
+        source_cost, source_path = cost_from_source(root, row)
+    return {
+        "expected_symbol": expected_id, "observed_symbol": row.get("symbol"), "observed_id": row.get("id"),
+        "schema_v2": schema_ok, "identity_ok": identity, "expected_cost": expected_cost,
+        "cost_visible": {"observed": observed, "verified": identity and schema_ok and observed == expected_cost,
+                         "source_reads": 0, "rounds": 1},
+        "cost_hidden": {"observed": source_cost, "verified": identity and schema_ok and source_cost == expected_cost,
+                        "source_file": source_path, "source_reads": int(source_path is not None),
+                        "rounds": 1 + int(source_path is not None)},
+    }
+
+
+def compile_recipe(binary, recipe, env):
+    with tempfile.TemporaryDirectory(prefix="r13-query-recipe-") as directory:
+        exported = subprocess.run([str(binary), "query", "--recipe", recipe, "--format=code"],
+                                  cwd=directory, env=env, capture_output=True, timeout=15)
+        attempt = {"recipe": recipe, "export_exit_code": exported.returncode, "check_exit_code": None}
+        if exported.returncode or f'@test("{recipe}")'.encode() not in exported.stdout:
+            attempt["diagnostics"] = exported.stderr.decode(errors="replace")[-4000:]
+            return attempt
+        (Path(directory) / "recipe.kova").write_bytes(exported.stdout)
+        check = subprocess.run([str(binary), "check", "recipe.kova"], cwd=directory, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        attempt["check_exit_code"] = check.returncode
+        if check.returncode:
+            attempt["diagnostics"] = check.stdout.decode(errors="replace")[-4000:]
+        return attempt
+
+
+def compile_intent(case, binary, env):
+    attempts = []
+    for rank, recipe in enumerate(case["recipe_candidates"], 1):
+        if recipe is None:
+            continue
+        attempt = compile_recipe(binary, recipe, env)
+        attempts.append(dict(attempt, rank=rank))
+        if attempt["check_exit_code"] == 0:
             break
-    if in_proc_ms is None:
-        raise RuntimeError(f"missing lookup-ns timing for {args}: {stderr!r}")
-    return json.loads(proc.stdout.decode("utf-8")), in_proc_ms, wall_ms
+    return {
+        "prompt": case["args"][-1], "expected": case["expected"], "attempts": attempts,
+        "rounds": 1 + len(attempts),
+        "first_round_compiled": any(a["rank"] == 1 and a["check_exit_code"] == 0 for a in attempts),
+        "expected_recipe_compiled": any(a["recipe"] == case["expected"] and a["check_exit_code"] == 0
+                                        for a in attempts),
+    }
 
 
-def eval_suite(binary: Path) -> dict:
-    # Strictly offline environment: invalid proxy prevents any accidental network call.
-    env = dict(
-        os.environ,
-        HTTPS_PROXY="http://127.0.0.1:1",
-        HTTP_PROXY="http://127.0.0.1:1",
-        NO_PROXY="",
-    )
+def compile_docs(binary, env):
+    roots = (binary.parent, binary.parent.parent)
+    path = next((root / "index/std_query_examples.kova" for root in roots
+                 if (root / "index/std_query_examples.kova").is_file()), None)
+    if path is None:
+        raise FileNotFoundError(f"missing std_query_examples.kova for {binary}")
+    data = path.read_bytes()
+    fences = data.count(b"/// ```kova,no_run\n")
+    examples = len(re.findall(rb"(?m)^/// fn query_example_\d+\(", data))
+    with tempfile.TemporaryDirectory(prefix="r13-query-doc-") as directory:
+        source = Path(directory) / path.name
+        source.write_bytes(data)
+        result = subprocess.run([str(binary), "test", "--doc", str(source), "--compiler", str(binary)],
+                                cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=240)
+    output = result.stdout.decode(errors="replace")
+    summary = re.search(r"(?m)^doc-test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored\r?$", output)
+    passed, failed, ignored = map(int, summary.groups()[1:]) if summary else (0, 0, 0)
+    verified = (result.returncode == 0 and summary is not None and summary[1] == "ok"
+                and examples >= fences > 0 and passed == fences and failed == ignored == 0)
+    evidence = {"path": str(path), "examples": examples, "fences": fences, "passed": passed,
+                "failed": failed, "ignored": ignored, "exit_code": result.returncode, "verified": verified}
+    if not verified:
+        evidence["diagnostics"] = [line for line in output.splitlines()
+                                   if not (line.startswith("test ") and line.endswith(" ... ok"))][-80:]
+    return evidence
 
-    in_proc_latencies: list[float] = []
-    wall_latencies: list[float] = []
 
-    # Warmup (3 calls)
-    for _ in range(3):
-        run_query(binary, ("Vec",), env)
+def latency_stats(samples):
+    if not samples:
+        return None
+    in_process, wall = zip(*samples)
+    return {
+        "samples": len(samples),
+        "in_process_ms": {f"p{p}": percentile(in_process, p / 100) for p in (50, 95, 99)},
+        "wall_ms": {f"p{p}": percentile(wall, p / 100) for p in (50, 95, 99)},
+    }
 
-    # Suite A: Bilingual Intent (60 queries)
-    a0_intent_hits = 0
-    a1_intent_r1 = 0
-    a1_intent_r2 = 0
-    a1_intent_mrr: list[float] = []
-    constraint_violations = 0
-    total_intent = 0
 
-    for expected, *prompts in INTENT_CASES:
-        for prompt in prompts:
-            total_intent += 1
-            # A0 baseline: positional v2 lookup (no --intent)
-            base_res, _, _ = run_query(binary, (prompt,), env)
-            base_ids = [r.get("symbol") for r in base_res.get("results", [])[:2]]
-            if expected in base_ids:
-                a0_intent_hits += 1
+def eval_suite(binary, root, baseline_bin, baseline_root, cache):
+    arms = {"baseline": baseline_bin, "candidate": binary}
+    envs = {}
+    for arm, sdk in (("baseline", baseline_root), ("candidate", root)):
+        envs[arm] = dict(os.environ, KOVA_STD_DIR=str(sdk / "std"), KEEL_STD_DIR=str(sdk / "std"),
+                         KEEL_INSTALLED_ROOT=str(sdk), KEEL_SOURCE_ROOT=str(sdk),
+                         KOVA_CACHE_DIR=str(cache / arm), KEEL_GLOBAL_CACHE_DIR=str(cache / arm))
+        for _ in range(3):
+            run_query(arms[arm], ("Vec",), envs[arm])
 
-            # A1/A2 v3: offline bilingual --intent
-            v3_res, in_ms, wall_ms = run_query(binary, ("--intent", prompt), env)
-            in_proc_latencies.append(in_ms)
-            wall_latencies.append(wall_ms)
-            results = v3_res.get("results", [])
-            required = {tag for tag, zh in CONSTRAINT_TAGS.items() if tag in prompt or zh in prompt}
-            for item in results:
-                if not required.issubset(set(item.get("constraints", []))):
-                    constraint_violations += 1
-            ids = [item.get("symbol") for item in results[:2]]
-            if ids and ids[0] == expected:
-                a1_intent_r1 += 1
-            if expected in ids:
-                a1_intent_r2 += 1
-                a1_intent_mrr.append(1.0 / (1 + ids.index(expected)))
-            else:
-                a1_intent_mrr.append(0.0)
-
-    # Suite B: Diagnostic Error-Code & Bilingual Symptom Retrieval (20 queries)
-    a0_diag_hits = 0
-    a1_diag_r1 = 0
-    a1_diag_r2 = 0
-    a1_diag_mrr: list[float] = []
-    actionable_cards = 0
-    total_diag = len(DIAG_EXACT_CASES) + len(DIAG_SYMPTOM_CASES)
-
-    for expected_code, args in DIAG_EXACT_CASES:
-        # A0 v2 baseline has no diagnostic index (only std symbols)
-        v3_res, in_ms, wall_ms = run_query(binary, args, env)
-        in_proc_latencies.append(in_ms)
-        wall_latencies.append(wall_ms)
-        results = v3_res.get("results", [])
-        codes = [r.get("code") for r in results[:2]]
-        if codes and codes[0] == expected_code:
-            a1_diag_r1 += 1
-        if expected_code in codes:
-            a1_diag_r2 += 1
-            a1_diag_mrr.append(1.0 / (1 + codes.index(expected_code)))
-            top = results[codes.index(expected_code)]
-            if top.get("invariant") and top.get("wrong") and top.get("right"):
-                actionable_cards += 1
+    groups = {
+        "intent": [(expected, ("--intent", prompt)) for expected, *prompts in INTENT_CASES for prompt in prompts],
+        "diagnostic_exact": DIAG_EXACT_CASES,
+        "diagnostic_symptom": [(code, ("--problem", prompt)) for code, prompt in DIAG_SYMPTOM_CASES],
+    }
+    retrieval = {}
+    for group, cases in groups.items():
+        records = {arm: [] for arm in arms}
+        measured = {arm: [] for arm in arms}
+        for number, (expected, args) in enumerate(cases):
+            for arm in (tuple(arms) if number % 2 == 0 else tuple(reversed(arms))):
+                case, timing = retrieve(expected, args, arms[arm], envs[arm], diagnostic=group != "intent",
+                                        allow_unsupported=arm == "baseline" and group == "diagnostic_exact")
+                records[arm].append(case)
+                measured[arm].append(timing)
+        retrieval[group] = {arm: retrieval_stats(records[arm]) for arm in arms}
+        if group == "intent":
+            paired_timings = {arm: list(measured[arm]) for arm in arms}
+            candidate_timings = list(measured["candidate"])
         else:
-            a1_diag_mrr.append(0.0)
+            candidate_timings.extend(timing for timing in measured["candidate"] if timing is not None)
+            for pair in zip(*(measured[arm] for arm in arms)):
+                if all(timing is not None for timing in pair):
+                    for arm, timing in zip(arms, pair):
+                        paired_timings[arm].append(timing)
 
-    for expected_code, prompt in DIAG_SYMPTOM_CASES:
-        v3_res, in_ms, wall_ms = run_query(binary, ("--problem", prompt), env)
-        in_proc_latencies.append(in_ms)
-        wall_latencies.append(wall_ms)
-        results = v3_res.get("results", [])
-        codes = [r.get("code") for r in results[:2]]
-        if codes and codes[0] == expected_code:
-            a1_diag_r1 += 1
-        if expected_code in codes:
-            a1_diag_r2 += 1
-            a1_diag_mrr.append(1.0 / (1 + codes.index(expected_code)))
-            top = results[codes.index(expected_code)]
-            if top.get("invariant") and top.get("wrong") and top.get("right"):
-                actionable_cards += 1
-        else:
-            a1_diag_mrr.append(0.0)
+    costs = []
+    for expected, args, expected_cost in COST_SELECTION_CASES:
+        answer, timing = run_query(binary, args, envs["candidate"])
+        candidate_timings.append(timing)
+        costs.append(cost_case(answer, root, expected, args, expected_cost))
 
-    # Suite C: Structured Cost Metadata Selection (12 queries)
-    cost_verified = 0
-    schema_v2_compat = 0
-    for label, args, expected_cost in COST_SELECTION_CASES:
-        res, in_ms, wall_ms = run_query(binary, args, env)
-        in_proc_latencies.append(in_ms)
-        wall_latencies.append(wall_ms)
-        if res.get("schema_version") == 2:
-            schema_v2_compat += 1
-        results = res.get("results", [])
-        cost = results[0].get("cost", {}) if results else {}
-        if all(cost.get(k) == v for k, v in expected_cost.items()):
-            cost_verified += 1
-
-    # Estimated Agent exploration rounds (hit@1 = 1.0, hit@2 = 1.5, miss = 4.0 blind search/grep rounds)
-    def est_rounds(r1: int, r2: int, total: int) -> float:
-        r2_only = r2 - r1
-        misses = total - r2
-        return (r1 * 1.0 + r2_only * 1.5 + misses * 4.0) / total
-
-    total_retrieval = total_intent + total_diag
-    a0_rounds = est_rounds(a0_intent_hits, a0_intent_hits + a0_diag_hits, total_retrieval)
-    a1_rounds = est_rounds(a1_intent_r1 + a1_diag_r1, a1_intent_r2 + a1_diag_r2, total_retrieval)
-    # In A2, cost-verified selection eliminates the extra source-read round needed to verify alloc/suspend/complexity
-    a2_cost_rounds_saved = cost_verified / len(COST_SELECTION_CASES)
+    compile_evidence = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        docs = {arm: pool.submit(compile_docs, exe, envs[arm]) for arm, exe in arms.items()}
+        tasks = {arm: [pool.submit(compile_intent, case, exe, envs[arm])
+                       for case in retrieval["intent"][arm]["cases"]] for arm, exe in arms.items()}
+        for arm in arms:
+            cases = [task.result() for task in tasks[arm]]
+            checks = [attempt for case in cases for attempt in case["attempts"]
+                      if attempt["check_exit_code"] is not None]
+            compile_evidence[arm] = {
+                "docs": docs[arm].result(), "intent_cases": len(cases),
+                "first_round_compiled": sum(case["first_round_compiled"] for case in cases),
+                "expected_recipe_compiled": sum(case["expected_recipe_compiled"] for case in cases),
+                "compile_attempts": len(checks),
+                "successful_checks": sum(check["check_exit_code"] == 0 for check in checks),
+                "distinct_recipes_checked": sorted({check["recipe"] for check in checks}),
+                "mean_rounds": statistics.mean(case["rounds"] for case in cases),
+                "cases": cases,
+            }
 
     return {
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "binary": str(binary),
-        "offline_verified": True,
-        "llm_calls": 0,
-        "suite_a_bilingual_intent": {
-            "total_queries": total_intent,
-            "a0_recall_at_2": a0_intent_hits / total_intent,
-            "v3_recall_at_1": a1_intent_r1 / total_intent,
-            "v3_recall_at_2": a1_intent_r2 / total_intent,
-            "v3_mrr_at_2": statistics.mean(a1_intent_mrr),
-            "constraint_violations": constraint_violations,
-        },
-        "suite_b_diagnostic_retrieval": {
-            "total_queries": total_diag,
-            "a0_recall_at_2": a0_diag_hits / total_diag,
-            "v3_recall_at_1": a1_diag_r1 / total_diag,
-            "v3_recall_at_2": a1_diag_r2 / total_diag,
-            "v3_mrr_at_2": statistics.mean(a1_diag_mrr),
-            "actionable_fix_rate": actionable_cards / total_diag,
-        },
-        "suite_c_structured_cost_metadata": {
-            "total_queries": len(COST_SELECTION_CASES),
-            "schema_v2_compat_rate": schema_v2_compat / len(COST_SELECTION_CASES),
-            "a1_cost_visibility_rate": 0.0,
-            "a2_cost_verified_rate": cost_verified / len(COST_SELECTION_CASES),
-        },
-        "agent_efficiency": {
-            "a0_est_rounds_per_task": round(a0_rounds, 2),
-            "a1_est_rounds_per_task": round(a1_rounds, 2),
-            "rounds_reduction_pct": round((1.0 - a1_rounds / a0_rounds) * 100.0, 1),
-            "a2_zero_source_read_cost_rate": round(a2_cost_rounds_saved * 100.0, 1),
-        },
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "platform": platform.platform(),
+        "binaries": {arm: str(exe) for arm, exe in arms.items()},
+        "retrieval": retrieval,
+        "cost": {arm: {"verified": sum(case[arm]["verified"] for case in costs),
+                       "source_reads": sum(case[arm]["source_reads"] for case in costs),
+                       "mean_rounds": statistics.mean(case[arm]["rounds"] for case in costs)}
+                 for arm in ("cost_hidden", "cost_visible")} | {"cases": costs},
+        "compilation": compile_evidence,
         "latency_ms": {
-            "samples": len(in_proc_latencies),
-            "in_process_p50": round(percentile(in_proc_latencies, 0.50), 3),
-            "in_process_p95": round(percentile(in_proc_latencies, 0.95), 3),
-            "in_process_p99": round(percentile(in_proc_latencies, 0.99), 3),
-            "wall_p50": round(percentile(wall_latencies, 0.50), 3),
-            "wall_p95": round(percentile(wall_latencies, 0.95), 3),
-            "wall_p99": round(percentile(wall_latencies, 0.99), 3),
-            "p95_gate_ms": 30.0,
-            "in_process_gate_passed": percentile(in_proc_latencies, 0.95) < 30.0,
-            "wall_gate_passed": percentile(wall_latencies, 0.95) < 30.0,
+            "paired": {arm: latency_stats(paired_timings[arm]) for arm in arms},
+            "candidate_full": latency_stats(candidate_timings),
         },
     }
 
 
-def render_markdown(report: dict, examples_verified: int, recipes_verified: int) -> str:
-    sa = report["suite_a_bilingual_intent"]
-    sb = report["suite_b_diagnostic_retrieval"]
-    sc = report["suite_c_structured_cost_metadata"]
-    ae = report["agent_efficiency"]
-    lat = report["latency_ms"]
-    return f"""# R13-Query Ablation Report (`kova query v3` — KOV-1591)
-
-- **Generated (UTC)**: `{report['timestamp_utc']}`
-- **Offline / Zero-LLM Guarantee**: Verified strictly offline (`HTTP_PROXY`/`HTTPS_PROXY` blocked, `llm_calls = 0`)
-- **Compile-Verified Corpus**: `{examples_verified}` indexed stdlib doc-test examples (100% pass) + `{recipes_verified}` external `@test` recipes (100% pass)
-
-## 1. Ablation Matrix (A0 vs A1 vs A2)
-
-| Arm | Description | Bilingual Intent R@2 | Intent MRR@2 | Diagnostic/Symptom R@2 | Cost Visibility (`schema_version: 2`) | Est. Exploration Rounds / Task |
-|---|---|---:|---:|---:|---:|---:|
-| **A0 (v2 Baseline)** | Positional symbol lookup only | {sa['a0_recall_at_2']*100:.1f}% | — | {sb['a0_recall_at_2']*100:.1f}% | 0.0% | {ae['a0_est_rounds_per_task']:.2f} |
-| **A1 (+ Bilingual & Error Retrieval)** | Offline BM25F+Dice EN/ZH intent + 226 diagnostic cards | {sa['v3_recall_at_2']*100:.1f}% | {sa['v3_mrr_at_2']:.4f} | {sb['v3_recall_at_2']*100:.1f}% | 0.0% | {ae['a1_est_rounds_per_task']:.2f} |
-| **A2 (Full Query v3)** | A1 + backward-compatible `cost` metadata + verified examples | {sa['v3_recall_at_2']*100:.1f}% | {sa['v3_mrr_at_2']:.4f} | {sb['v3_recall_at_2']*100:.1f}% | {sc['a2_cost_verified_rate']*100:.1f}% | {ae['a1_est_rounds_per_task']:.2f} (0 extra source-read rounds for cost) |
-
-## 2. Suite Breakdown
-
-- **Suite A — Bilingual EN/ZH Intent & Constraint Filters (`{sa['total_queries']}` queries)**:
-  - Recall@1: `{sa['v3_recall_at_1']*100:.1f}%` · Recall@2: `{sa['v3_recall_at_2']*100:.1f}%` · MRR@2: `{sa['v3_mrr_at_2']:.4f}` · Constraint violations: `{sa['constraint_violations']}`
-- **Suite B — Diagnostic Error-Code & Bilingual Symptom Retrieval (`{sb['total_queries']}` queries)**:
-  - Recall@1: `{sb['v3_recall_at_1']*100:.1f}%` · Recall@2: `{sb['v3_recall_at_2']*100:.1f}%` · MRR@2: `{sb['v3_mrr_at_2']:.4f}` · Actionable fix-card rate: `{sb['actionable_fix_rate']*100:.1f}%`
-- **Suite C — Backward-Compatible `schema_version: 2` Structured Cost Metadata (`{sc['total_queries']}` queries)**:
-  - `schema_version: 2` compatibility: `{sc['schema_v2_compat_rate']*100:.1f}%` · Verified `cost` (`alloc`/`suspend`/`effects`/`complexity`) accuracy: `{sc['a2_cost_verified_rate']*100:.1f}%`
-- **Net Agent Efficiency Gain**:
-  - Exploration rounds reduced by **`{ae['rounds_reduction_pct']:.1f}%`** (`{ae['a0_est_rounds_per_task']:.2f}` -> `{ae['a1_est_rounds_per_task']:.2f}` rounds/task)
-  - Zero-source-read cost verification rate: **`{ae['a2_zero_source_read_cost_rate']:.1f}%`**
-
-## 3. Offline Latency Distribution (`{lat['samples']}` measured queries, Gate: P95 `< 30ms`)
-
-| Metric | P50 (ms) | P95 (ms) | P99 (ms) | Gate (`< 30ms`) |
-|---|---:|---:|---:|---|
-| **In-Process (`--timings`)** | {lat['in_process_p50']:.3f} | {lat['in_process_p95']:.3f} | {lat['in_process_p99']:.3f} | {'PASS' if lat['in_process_gate_passed'] else 'FAIL'} |
-| **Full Subprocess Wall-Clock** | {lat['wall_p50']:.3f} | {lat['wall_p95']:.3f} | {lat['wall_p99']:.3f} | {'PASS' if lat['wall_gate_passed'] else 'FAIL'} |
-
-## 4. Reproduction Command
-
-```bash
-python3 scripts/run_r13_query_ablation.py --bin <path/to/kova> --out-md docs/reports/r13_query_ablation_report.md
-```
-"""
+def render_markdown(report):
+    lines = [
+        "# R13-Query ablation (KOV-1591)", "",
+        f"Measured {report['timestamp_utc']} on `{report['platform']}`. The harness calls local binaries and reads local SDK files.",
+        "", "## Retrieval", "",
+        "| Cases | Arm | R@1 | R@2 | MRR@2 | Unsupported |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for group, label in (("intent", "Bilingual intent"), ("diagnostic_exact", "Diagnostic code or slug"),
+                         ("diagnostic_symptom", "Diagnostic symptom")):
+        for arm, stats in report["retrieval"][group].items():
+            count = stats["queries"] - stats["unsupported"]
+            scores = (f"{stats['top1']}/{count} | {stats['top2']}/{count} | {stats['mrr_at_2']:.4f}"
+                      if count else "— | — | —")
+            lines.append(f"| {label} | {arm} | {scores} | {stats['unsupported']} |")
+    exact = report["retrieval"]["diagnostic_exact"]
+    symptom = report["retrieval"]["diagnostic_symptom"]
+    intent = report["retrieval"]["intent"]
+    lines.extend(["", "Both binaries use `--intent` and `--problem` on the same prompts. "
+                  f"The baseline returned a usage error on {exact['baseline']['unsupported']} "
+                  f"of {exact['baseline']['queries']} `--error` calls.",
+                  "", f"Candidate actionable fix cards at ranks 1–2 covered "
+                  f"{exact['candidate']['actionable']}/{exact['candidate']['queries']} exact prompts and "
+                  f"{symptom['candidate']['actionable']}/{symptom['candidate']['queries']} symptom prompts. "
+                  f"Candidate constraint violations across the top two intent results numbered "
+                  f"{intent['candidate']['constraint_violations']}.", "",
+                  "## Cost metadata", "",
+                  "| Candidate consumer | Verified | Source reads | Mean rounds per case |",
+                  "|---|---:|---:|---:|"])
+    cost = report["cost"]
+    for arm, label in (("cost_hidden", "Cost hidden"), ("cost_visible", "Cost visible")):
+        stats = cost[arm]
+        lines.append(f"| {label} | {stats['verified']}/{len(cost['cases'])} | "
+                     f"{stats['source_reads']} | {stats['mean_rounds']:.2f} |")
+    lines.extend(["", "The cost comparison uses the same candidate results in both arms. "
+                  "One round is the query. The cost-hidden arm makes one additional source read using the returned identity. "
+                  "Verification checks schema 2, the exact symbol and recipe ID, and the complete cost object including effects.",
+                  "", "## Compiler evidence", "",
+                  "| Arm | First ranked recipe compiled | Expected recipe compiled | Checks passed | Doc fences passed | Mean intent rounds |",
+                  "|---|---:|---:|---:|---:|---:|"])
+    for arm, stats in report["compilation"].items():
+        docs = stats["docs"]
+        total = stats["intent_cases"]
+        lines.append(f"| {arm} | {stats['first_round_compiled']}/{total} | "
+                     f"{stats['expected_recipe_compiled']}/{total} | "
+                     f"{stats['successful_checks']}/{stats['compile_attempts']} | "
+                     f"{docs['passed']}/{docs['fences']} ({docs['examples']} examples) | {stats['mean_rounds']:.2f} |")
+    lines.extend(["", "Each intent runs one query, followed by a round for each attempted recipe export and compiler check. "
+                  "The harness tries up to two ranked results and stops after the first successful check. "
+                  "First-round compile rate uses rank 1 and includes every intent in its denominator. "
+                  "The doc counts come from the native doc runner on each published corpus.", "",
+                  "## Latency", "",
+                  "| Measurement | Samples | In-process P50 / P95 / P99 (ms) | Wall P50 / P95 / P99 (ms) |",
+                  "|---|---:|---:|---:|"])
+    for label, stats in (*report["latency_ms"]["paired"].items(),
+                         ("candidate full", report["latency_ms"]["candidate_full"])):
+        inside = " / ".join(f"{value:.3f}" for value in stats["in_process_ms"].values())
+        wall = " / ".join(f"{value:.3f}" for value in stats["wall_ms"].values())
+        lines.append(f"| {label} | {stats['samples']} | {inside} | {wall} |")
+    lines.extend(["", "The paired rows include queries supported by both binaries. The candidate full row "
+                  "includes exact diagnostics and cost lookups. The 30 ms gate applies to candidate in-process P95.", ""])
+    return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")))
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--baseline-bin", type=Path, required=True)
+    parser.add_argument("--baseline-root", type=Path, required=True)
     parser.add_argument("--out-md", type=Path)
     parser.add_argument("--out-json", type=Path)
-    parser.add_argument("--examples-verified", type=int, default=640)
-    parser.add_argument("--recipes-verified", type=int, default=15)
     args = parser.parse_args()
-
-    report = eval_suite(args.bin.resolve())
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    if args.out_json:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if args.out_md:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(
-            render_markdown(report, args.examples_verified, args.recipes_verified),
-            encoding="utf-8",
-        )
-    if not report["latency_ms"]["in_process_gate_passed"]:
-        raise SystemExit(f"P95 in-process latency gate failed: {report['latency_ms']['in_process_p95']}ms >= 30ms")
-    if report["suite_a_bilingual_intent"]["v3_recall_at_2"] < 0.95:
-        raise SystemExit("Bilingual intent Recall@2 < 0.95")
-    if report["suite_b_diagnostic_retrieval"]["v3_recall_at_2"] < 0.95:
-        raise SystemExit("Diagnostic retrieval Recall@2 < 0.95")
-    if report["suite_c_structured_cost_metadata"]["a2_cost_verified_rate"] < 1.0:
-        raise SystemExit("Structured cost metadata verification < 100%")
+    if args.bin.resolve() == args.baseline_bin.resolve():
+        parser.error("baseline and candidate must be different binaries")
+    with tempfile.TemporaryDirectory(prefix="r13-query-cache-") as cache:
+        report = eval_suite(args.bin.resolve(), args.root.resolve(), args.baseline_bin.resolve(),
+                            args.baseline_root.resolve(), Path(cache))
+    data = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    print(data, end="")
+    for path, contents in ((args.out_json, data), (args.out_md, render_markdown(report))):
+        if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
+    violations = []
+    if report["latency_ms"]["candidate_full"]["in_process_ms"]["p95"] >= 30:
+        violations.append("Candidate in-process P95 >= 30 ms")
+    for group, arms in report["retrieval"].items():
+        candidate = arms["candidate"]
+        if candidate["top2"] / candidate["queries"] < 0.95:
+            violations.append(f"{group} candidate Recall@2 < 0.95")
+    for arm in ("cost_hidden", "cost_visible"):
+        if report["cost"][arm]["verified"] != len(COST_SELECTION_CASES):
+            violations.append(f"{arm} cost verification < 100%")
+    for arm, evidence in report["compilation"].items():
+        if (not evidence["docs"]["verified"] or not evidence["compile_attempts"]
+                or evidence["expected_recipe_compiled"] != evidence["intent_cases"]):
+            violations.append(f"{arm} failed the doc or intent recipe compiler checks")
+    if violations:
+        raise SystemExit("\n".join(violations))
 
 
 if __name__ == "__main__":
