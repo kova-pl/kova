@@ -502,8 +502,8 @@ fn stage1_direct_x86_64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only
 
 // One capability decision is shared by object, build and run/test execution.
 // Direct emission errors retain the historical strict/fallback policy.
-enum Stage1BackendOperation { Object, Build, Run }
-enum Stage1BackendRoute { Llvm, DirectX86, DirectAarch64, DirectWasm, Unsupported }
+enum Stage1BackendOperation { Preflight, Finish, Object, Build, Run }
+enum Stage1BackendRoute { Llvm, ForceLlvm, RejectTls, LayeredWasm, DirectX86, DirectAarch64, DirectWasm, Unsupported }
 struct Stage1BackendPlan {
     route: Stage1BackendRoute,
     target: String,
@@ -512,8 +512,24 @@ struct Stage1BackendPlan {
 }
 
 fn stage1_backend_plan(opts: CliOptions, operation: Stage1BackendOperation, inspect_ir: bool,
-    object_path: String, libraries: String, archive: bool, shared: bool) -> Stage1BackendPlan {
+    object_path: String, libraries: String, archive: bool, shared: bool, has_tls: bool, metadata_check: bool) -> Stage1BackendPlan {
     let strict = opts.backend == "direct-strict"
+    // TLS was historically checked immediately after KIR production, including
+    // check and layered Wasm. Preserve that precedence over later decisions.
+    if operation == Stage1BackendOperation.Preflight {
+        if has_tls {
+            let route = if strict { Stage1BackendRoute.RejectTls } else { Stage1BackendRoute.ForceLlvm }
+            return Stage1BackendPlan { route: route, target: "", strict: strict, reason: "`@thread_local` requires the LLVM backend" }
+        }
+        return Stage1BackendPlan { route: Stage1BackendRoute.Llvm, target: "", strict: strict, reason: "" }
+    }
+    // The legacy layered assembler handles all preferences, including strict.
+    if operation == Stage1BackendOperation.Finish {
+        if opts.wasm_chunks == "layered" && !metadata_check {
+            return Stage1BackendPlan { route: Stage1BackendRoute.LayeredWasm, target: opts.target, strict: strict, reason: "layered Wasm" }
+        }
+        return Stage1BackendPlan { route: Stage1BackendRoute.Llvm, target: "", strict: strict, reason: "" }
+    }
     if opts.backend != "direct" && !strict {
         return Stage1BackendPlan { route: Stage1BackendRoute.Llvm, target: "", strict: false, reason: "" }
     }
@@ -583,7 +599,7 @@ fn stage1_direct_object_path(project: i64, output: String, target: String) -> St
 fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String, input: String,
     output: String, inspect_ir: bool, timings: i64) -> i64 {
     let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-    let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, inspect_ir, "", "", false, false)
+    let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, inspect_ir, "", "", false, false, false, false)
     if plan.route != Stage1BackendRoute.Llvm {
         let strict = plan.strict
         let direct_target = plan.target
@@ -1024,13 +1040,13 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     if opts.syntax_only { return 0 }
     let kir = compiled.kir
     if str_eq(kir, "") { return 1 }
-    if contains(kir, "\nATTR fn $tls.") {
-        if opts.backend == "direct-strict" {
-            cli_error("`@thread_local` requires the LLVM backend")
-            return 1
-        }
-        opts.backend = "llvm"
+    let preflight = stage1_backend_plan(opts, Stage1BackendOperation.Preflight, false, "", "", false, false,
+        contains(kir, "\nATTR fn $tls."), false)
+    if preflight.route == Stage1BackendRoute.RejectTls {
+        cli_error(preflight.reason)
+        return 1
     }
+    if preflight.route == Stage1BackendRoute.ForceLlvm { opts.backend = "llvm" }
     // The aggregate caller retries per input if any imported test requires isolation.
     if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
     // compile_input verifies fresh KIR before stripping location comments.
@@ -1078,9 +1094,11 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
         stage1_analyze_project_snapshot(input, project, 0, 0,
             opts.probe != "" || opts.wasm_chunks == "layered" || opts.wasm_trace)
     } else { "" }
-    if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
+    let finish_plan = stage1_backend_plan(opts, Stage1BackendOperation.Finish, false, "", "", false, false,
+        false, opts.emit_bmeta && str_eq(command, "check"))
+    if finish_plan.route == Stage1BackendRoute.LayeredWasm {
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        direct_backend_note(opts, "direct -> llvm (layered Wasm)")
+        direct_backend_note(opts, "direct -> llvm (" + finish_plan.reason + ")")
         let output = if opts.depfile_path != "" && opts.output == "" {
             let root = host_project_root(project)
             hws_output_dir(if root == "" { hps_real(".") } else { root })
@@ -1177,7 +1195,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
             ""
         }
         let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let plan = stage1_backend_plan(opts, Stage1BackendOperation.Build, inspect_ir, object_path, libraries, archive, shared)
+        let plan = stage1_backend_plan(opts, Stage1BackendOperation.Build, inspect_ir, object_path, libraries, archive, shared, false, false)
         let strict_build = plan.strict
         if plan.route != Stage1BackendRoute.Llvm {
             if plan.route == Stage1BackendRoute.DirectWasm {
@@ -1286,7 +1304,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
     if image_override != "" && unsafe { host_create_output_directory(executable) } != 0 { return 1 }
     let mut used_direct_run = false
     let mut rc: i64 = 1
-    let plan = stage1_backend_plan(opts, Stage1BackendOperation.Run, inspect_ir, opts.object_path, libraries, archive, shared)
+    let plan = stage1_backend_plan(opts, Stage1BackendOperation.Run, inspect_ir, opts.object_path, libraries, archive, shared, false, false)
     let strict_run = plan.strict
     let direct_run_target = plan.target
     if plan.route == Stage1BackendRoute.DirectX86 {
