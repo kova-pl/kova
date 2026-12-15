@@ -568,7 +568,9 @@ def build_rows(root):
             exact[alias] = {symbol: cards[symbol]}
     parser = (root / "compiler/parser.kova").read_text(encoding="utf-8")
     for word, (symbol, example) in COMPILER_SURFACE.items():
-        if f'at_kw(st, "{word}")' not in parser or ALIASES.get(word) != symbol:
+        # Match the keyword operand independently of the parser's scope names.
+        call = rf'\bat_kw\(\s*(?:\w+\s*,\s*)+"{re.escape(word)}"\s*\)'
+        if not re.search(call, parser) or ALIASES.get(word) != symbol:
             raise ValueError(f"Compiler surface {word!r} is missing or has an invalid std entry point")
         module, export = declarations[symbol]
         exact[word] = {symbol: result(module, export, members[symbol], example, preferred="recv")}
