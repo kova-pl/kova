@@ -1,6 +1,7 @@
 """Exercise the live kova CLI and optionally benchmark both code generators."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -40,6 +41,12 @@ pub fn choose(value: i32) -> i32 {
     return 87
 }
 fn main() -> i32 { return choose(0) }
+"""
+
+PIR_OBJECT_SOURCE = """\
+@export("pir_answer")
+pub fn answer(value: i64) -> i64 { return value.wrapping_add(7) }
+fn main() -> i64 { return answer(35) }
 """
 
 X86_TEXT_SOURCE = r"""
@@ -154,7 +161,34 @@ def verify_native(path):
     assert offset == fde + 8 and frame_reloc & 0xFFFFFFFF == 261 and addend == 0  # R_AARCH64_PREL32
 
 
+def verify_x86_verified_pir_objects(fixture):
+    for target, output, kind in (
+        ("x86_64-unknown-linux-gnu", "verified-pir.o", "elf"),
+        ("x86_64-pc-windows-msvc", "verified-pir.obj", "coff"),
+    ):
+        result = run(
+            [fixture.compiler, "build", "pir_object.kova", f"--target={target}",
+             "--emit-obj", "--backend=direct-strict", "--timings", "--format=json", "-o", output],
+            fixture.root, dict(fixture.env, KOVA_STAGE_MEM_TRACE="1"),
+        )
+        data = (fixture.root / output).read_bytes()
+        if kind == "elf":
+            assert data[:7] == b"\x7fELF\x02\x01\x01", data[:20]
+            assert struct.unpack_from("<HH", data, 16) == (1, 62)  # ET_REL, EM_X86_64
+            assert struct.unpack_from("<H", data, 60)[0] > 0  # section count
+        else:
+            machine, sections, _, _, _, optional_size, _ = struct.unpack_from("<HHIIIHH", data)
+            assert machine == 0x8664 and sections > 0 and optional_size == 0, data[:20]
+            assert b".text" in data[20:20 + sections * 40]
+        released = result.stderr.find("pir_frontend_released")
+        direct = result.stderr.find("pir_direct_codegen")
+        assert 0 <= released < direct, result.stderr
+        timing = json.loads(result.stdout.splitlines()[-1])
+        assert timing["kir_materialization_skipped"] is True, timing
+
+
 def verify(fixture):
+    verify_x86_verified_pir_objects(fixture)
     direct = fixture.compile("wasm.kova", "direct.wasm", WASM, "direct")
     assert "backend: direct (wasm32)" in direct.stderr, direct.stderr
     wasm_assertions = """
@@ -259,7 +293,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kova-direct-backend-") as directory:
         root = Path(directory)
         for name, source in (("wasm", WASM_SOURCE), ("native", NATIVE_SOURCE),
-                             ("fallback", FALLBACK_SOURCE), ("x86_text", X86_TEXT_SOURCE)):
+                             ("fallback", FALLBACK_SOURCE), ("x86_text", X86_TEXT_SOURCE),
+                             ("pir_object", PIR_OBJECT_SOURCE)):
             (root / f"{name}.kova").write_text(source, encoding="utf-8")
         fixture = Fixture(args.compiler.absolute(), args.node.absolute(), root)
         verify(fixture)
