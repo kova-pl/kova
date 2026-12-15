@@ -899,7 +899,7 @@ class ObsdMtlsTests(unittest.TestCase):
                     )
                     # OpenLease opens the audit log after validating the manifest.
                     # Hold the append lock until the directory has been replaced.
-                    command = [lsof, "-a", "-p", str(daemon.process.pid), "-F", "f", "--", audit]
+                    command = [lsof, "-w", "-a", "-p", str(daemon.process.pid), "-F", "f", "--", audit]
                     deadline = time.monotonic() + IO_TIMEOUT
                     while (remaining := deadline - time.monotonic()) > 0:
                         self.assertIsNone(daemon.process.poll(), daemon.details())
