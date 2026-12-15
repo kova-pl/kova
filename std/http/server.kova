@@ -21,6 +21,19 @@ import types
 import parse
 import wire
 
+// A clean EOF is returned as None. Incomplete means a frame already started.
+// Transport failures, cancellation and timeouts have no HTTP response.
+fn http_request_error_response(error: HttpErr, headers: bool) -> String {
+    let status = match error {
+        HttpErr.Malformed => "400 Bad Request",
+        HttpErr.Incomplete => "400 Bad Request",
+        HttpErr.UnsupportedTransferEncoding => "400 Bad Request",
+        HttpErr.MessageTooLarge => if headers { "431 Request Header Fields Too Large" } else { "413 Content Too Large" },
+        _ => { return "" },
+    }
+    return "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+}
+
 pub struct HttpConn {
     pub request: HttpRequest,
     conn: HttpKeepAliveConn,
@@ -136,7 +149,7 @@ impl HttpsServer {
             return Err(http_tls_error(error))
         }
         let socket = try HttpSocket.try_open(stream, tls.runtime_handle(), "127.0.0.1")
-        return Ok(HttpKeepAliveConn { socket: socket }.with_limits(self.server.limits))
+        return Ok(HttpKeepAliveConn { socket: socket, peer: http_peer_addr(stream) }.with_limits(self.server.limits))
     }
 
     pub fn accept_until(self, shutdown: ServerShutdown) -> Result[Option[HttpKeepAliveConn], HttpErr] {
@@ -258,6 +271,7 @@ fn http_serve_exchange[Ctx](conn: HttpKeepAliveConn, manager: TaskMgr, handler: 
     let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](budget))) else { return false }
     defer arena.destroy()
     with (mem: arena) {
+        // next_request has already sent any framing error response and retired the wire.
         let next = conn.next_request() catch { return false }
         let Some(move request) = next else { return false }
         let trace = http_request_trace(request.headers)

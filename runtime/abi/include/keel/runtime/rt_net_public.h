@@ -38,6 +38,9 @@ int64_t keel_tcp_listen_addr(const char* host, int64_t port);
 int64_t keel_tcp_connect_addr(const char* host, int64_t port);
 int64_t keel_udp_bind_addr(const char* host, int64_t port);
 int64_t keel_net_local_port(int64_t fd);
+/* Write network-order IP bytes to a 16-byte buffer (if supplied).
+ * Return (IP version << 16) | host-order port, or -1 on failure. */
+int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes);
 
 typedef struct {
     uint32_t trigger_kind;
