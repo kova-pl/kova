@@ -85,9 +85,74 @@ def stage1_boundaries(kova, work, profile):
         "tests/tooling/test_ci_escalation.py", "tests/tooling/test_std_core_boundaries.py")
 
 
+def stage1_harness(kova, work, profile):
+    root = work / "distribution"
+    run(*PYTHON, "tests/stage_stage1_test_harness.py", "--stage1-compiler", kova, root)
+    binary = root / "bin" / kova.name
+    bridges = {p.name for directory in (kova.parent, kova.parent.parent)
+               for pattern in ("libkeel_llvm_bridge*.dylib", "libkeel_llvm_bridge*.so*",
+                               "*keel_llvm_bridge*.dll")
+               for p in directory.glob(pattern) if p.is_file()}
+    for name in bridges:
+        library = binary.with_name(name)
+        if not library.is_file() or not library.stat().st_size:
+            raise RuntimeError(f"missing staged bridge: {name}")
+    env = dict(os.environ, KEEL_INSTALLED_ROOT=str(root), KEEL_STD_DIR=str(root / "std"),
+               KOVA_STD_DIR=str(root / "std"), KEEL_GLOBAL_CACHE_DIR=str(work / "cache"))
+    for key in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"):
+        env.pop(key, None)
+    run(binary, "--version", cwd=root, env=env)
+    source = root / "hello.kova"
+    source.write_text('package hello\npub fn main() -> i64 { return 0 }\n', encoding="utf-8")
+    output = root / ("hello.exe" if os.name == "nt" else "hello")
+    run(binary, "build", source, "--opt=0", "-o", output, cwd=root, env=env)
+    run(output, cwd=root, env=env)
+    return ", ".join(sorted(bridges)) or "no shared bridge beside input compiler"
+
+
+def lsp_stdio(kova, work, profile):
+    if not shutil.which("node"):
+        raise Skip("node is missing from PATH")
+    run("node", "editors/vscode/test_lsp_stdio.mjs", kova)
+
+
+def smoke(suite):
+    def check(kova, work, profile):
+        run(*PYTHON, f"benchmarks/{suite}/run.py", "--kova", kova, "--smoke", "--out-dir", work)
+        for name in ("results.json", "results.md"):
+            output = work / name
+            if not output.is_file() or not output.stat().st_size:
+                raise RuntimeError(f"{suite}: missing or empty {name}")
+    return check
+
+
+def bench_monorepo(kova, work, profile):
+    run(*PYTHON, "scripts/bench_incremental_monorepo.py", "--kova", kova,
+        "--packages", "20", "--max-wall-ms", "4500")
+
+
+def prebuilt_suites(kova, work, profile):
+    env = dict(os.environ, KOVA=str(kova), KOVA_BIN=str(kova),
+               PATH=str(kova.parent) + os.pathsep + os.environ.get("PATH", ""))
+    run(kova, "--version", env=env)
+    run(kova, "test", "tests/fv_kova_corpus/verified_algorithms.kova", env=env)
+    run(*PYTHON, "-m", "unittest", "-v",
+        "tests/coverage/test_c1_region_contract_e2e.py",
+        "tests/dev_cache/test_d8_compile_time_ratchet_purity.py",
+        "tests/arg_governor/test_kov748_g01_config.py",
+        "tests/test_fv_f4_frame_invariants.py",
+        "tests/web_kova/test_web_c1_portable_profile.py", env=env)
+
+
 CHECKS = {
     "gitattributes_lf": gitattributes_lf,
     "stage1_boundaries": stage1_boundaries,
+    "stage1_harness": stage1_harness,
+    "lsp_stdio": lsp_stdio,
+    "bench_b8_smoke": smoke("b8_c10k_io"),
+    "bench_b12_smoke": smoke("b12_err_obs_overhead"),
+    "bench_monorepo": bench_monorepo,
+    "prebuilt_suites": prebuilt_suites,
 }
 FULL_ONLY = set()
 
