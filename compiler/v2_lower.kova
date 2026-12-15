@@ -4,7 +4,7 @@ import v2_contracts
 import v2_program
 import hir
 import pir_abi_image
-import stage1.pir.pir_model.{PirModule, PirOperand, PirInst, PirPod, PirDigest, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_LITERAL, PIR_VALUE, pir_empty_digest}
+import stage1.pir.pir_model.{PirModule, PirOperand, PirInst, PirPod, PirDigest, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_LITERAL, PIR_VALUE, pir_digest_eq, pir_empty_digest}
 import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
 import stage1.pir.pir_bytes.{pir_append_word}
 import stage1.pir.kpir_incremental.{kpir_record_read}
@@ -15,9 +15,8 @@ import std.collections.{Vec, HashMap}
 // Literal bits are stored little endian; value IDs are pod-local.
 fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, String] {
     if !hir.complete { return Err("incomplete typed HIR") }
-    if hir.declarations.functions.len() != 1 { return Err("unsupported V2 function declarations") }
-    let f = hir.declarations.functions.index_get(0)
-    if f.signature.name != "main" || f.signature.result != 5 || !f.signature.params.is_empty() || f.is_extern || f.is_imported {
+    let entry = hir.entry
+    if entry.symbol != "main" || entry.result != "i64" || entry.parameter_count != 0 || entry.path == "" {
         return Err("unsupported V2 main signature")
     }
     let mut found = false
@@ -44,10 +43,20 @@ fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, Stri
         let violation = pir_verify_scc(pir, effects) catch { pir.destroy(); return Err("V2 effect verification failed") }
         if violation.is_some() { pir.destroy(); return Err("V2 effect contract violated") }
     }
-    // The ABI image is copied into the caller's program allocation domain.
-    let declarations = v2_copy_abi(hir.declarations)
+    // Retain only the dependency names actually read by the lowered pods.
     let digests = HashMap[String, PirDigest].create()
-    for entry in hir.digests { let _stored = digests.insert(entry.key + "", entry.value) }
+    if let Some(reads) = hir.reads {
+        for read in reads {
+            let Some(current) = hir.digests.get(read.declaration) else {
+                digests.drop(); pir.destroy(); return Err("missing declaration digest")
+            }
+            if !pir_digest_eq(current, read.digest) {
+                digests.drop(); pir.destroy(); return Err("stale declaration digest")
+            }
+            let _stored = digests.insert(read.declaration + "", current)
+        }
+    }
+    let declarations = v2_build_abi(entry)
     return Ok(V2PirImage { pir: pir, declarations: declarations, thread_local: hir.thread_local, digests: digests })
 }
 
@@ -80,19 +89,20 @@ fn v2_drop_image(image: V2PirImage) {
     image.pir.destroy()
 }
 
-// Capture currently admits only the primitive ABI and one main signature.
-fn v2_copy_abi(source: PirAbiImage) -> PirAbiImage {
+// Allocate once in the program manager. Only the package and path cross
+// the lifetime boundary. The file table and the function share the path.
+fn v2_build_abi(entry: V2HirEntry) -> PirAbiImage {
+    let path = entry.path + ""
     let mut result = PirAbiImage {
-        version: source.version, package_name: source.package_name + "", global_text: source.global_text + "",
-        cleanup_push_compat: source.cleanup_push_compat, types: v2_primitive_types(),
-        functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(), files: HashMap[i64, String].new(),
-        cgu_contracts: HashMap[String, String].new(), cgu_owners: HashMap[String, String].new(),
+        version: 2, package_name: entry.package_name + "", global_text: "", cleanup_push_compat: false,
+        types: v2_primitive_types(), functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(),
+        files: HashMap[i64, String].new(), cgu_contracts: HashMap[String, String].new(), cgu_owners: HashMap[String, String].new(),
     }
-    let f = source.functions.index_get(0)
+    let _stored = result.files.insert(0, path)
     result.functions.push(PirAbiFunc {
-        signature: PirAbiSignature { name: f.signature.name + "", result: f.signature.result, params: Vec[PirAbiField].new(), runtime: f.signature.runtime },
-        is_extern: false, location: f.location, source_file: f.source_file + "", locations: Vec[PirAbiLocation].new(),
+        signature: PirAbiSignature { name: "main", result: 5, params: Vec[PirAbiField].new() },
+        is_extern: false, location: PirAbiLocation { file_id: 0, line: entry.line, column: entry.column },
+        source_file: path, locations: Vec[PirAbiLocation].new(),
     })
-    for entry in source.files { let _stored = result.files.insert(entry.key, entry.value + "") }
     return result
 }

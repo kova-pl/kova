@@ -9,7 +9,6 @@ import v2_verify
 import v2_formal
 import v2_ide
 import hir
-import pir_abi_image
 import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest, kpir_declaration_name}
 import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_model.{PirDigest, pir_digest_eq}
@@ -46,19 +45,6 @@ fn handoff_build(hir: V2TypedHir, config: V2CodegenConfig) -> Result[ProbeProduc
 fn handoff_frontend(target: ArenaMgr, config: V2CodegenConfig, bits: u64) -> Result[ProbeProducts, String] {
     let path = "source/" + "sample.kova"
     let symbol = "ma" + "in"
-    let mut abi = PirAbiImage {
-        version: 2, package_name: "probe" + ".pkg", global_text: "", cleanup_push_compat: false,
-        types: v2_primitive_types(), functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(),
-        files: HashMap[i64, String].new(), cgu_contracts: HashMap[String, String].new(),
-        cgu_owners: HashMap[String, String].new(),
-    }
-    defer pir_drop_abi(abi)
-    let _file = abi.files.insert(0, path)
-    abi.functions.push(PirAbiFunc {
-        signature: PirAbiSignature { name: symbol, result: 5, params: Vec[PirAbiField].new() },
-        is_extern: false, source_file: path, locations: Vec[PirAbiLocation].new(),
-        location: PirAbiLocation { file_id: 0, line: 1, column: 4 },
-    })
     let sites = Vec[V2SemanticSite].new()
     defer sites.drop()
     sites.push(V2SemanticSite { path: path, start: 3, end: 7, symbol: symbol, type_name: "i64", kind: "definition" })
@@ -81,8 +67,9 @@ fn handoff_frontend(target: ArenaMgr, config: V2CodegenConfig, bits: u64) -> Res
     let key = "const " + "sample"
     let digest = kpir_declaration_digest("v1") catch { return Err("digest allocation failed") }
     let _digest = digests.insert(key, digest)
+    let _unused = digests.insert("unused", digest)
     reads.push(KpirDeclarationRead { function: symbol, declaration: key, digest: digest })
-    let hir = V2TypedHir { declarations: abi, bodies: bodies, thread_local: false, digests: digests,
+    let hir = V2TypedHir { entry: V2HirEntry { package_name: "probe" + ".pkg", path: path, symbol: symbol, result: "i64", parameter_count: 0, line: 1, column: 4 }, bodies: bodies, thread_local: false, digests: digests,
         sites: sites, complete: true, reads: Some(reads) }
     return with (mem: target) { handoff_build(hir, config) }
 }
@@ -123,6 +110,7 @@ fn handoff_check(config: V2CodegenConfig, bits: u64) -> Result[String, String] {
     assert_eq(key, "const sample")
     let Some(digest) = program.digests.get(key) else { return Err("missing declaration digest") }
     assert(pir_digest_eq(digest, read.digest))
+    assert(program.digests.get("unused").is_none())
     let hit = try v2_query_analysis(result.snapshot, 9, "source/sample.kova", 3, "definition")
     assert((json_get_string(hit, "site.symbol") catch { None }) == Some("main"))
     assert(v2_query_analysis(result.snapshot, 8, "source/sample.kova", 3, "definition").is_err())
