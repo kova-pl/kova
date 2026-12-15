@@ -8,9 +8,13 @@ import std.internal.opaque.{OpaqueHandle}
 import std.bytes.{Bytes, BytesErr}
 import std.mem.buffer.{BufferManager}
 import std.mem.{UnsafeCell}
+import std.net.address.{AddrPort, IpAddr, Ipv4Addr, Ipv6Addr}
 import std.sync.{CoMutex}
 import std.internal.rt.{string_base}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+
+@no_suspend
+extern "C" fn keel_net_socket_addr(fd: i64, peer: i32, bytes: *mut u8) -> i64
 
 // Deliberately not `@unique`: `std.http` stores a listener inside its server
 // value and hands streams to keep-alive connections and the fd-based
@@ -41,6 +45,25 @@ impl TcpStream {
         let fd = unsafe { keel_tcp_connect_addr(host, builtin.to[i64](port)) }
         if fd < 0 { return Err(net_interruption() ?? NetErr.ConnectFailed) }
         return Ok(TcpStream { fd: fd })
+    }
+
+    fn socket_addr(self, peer: i32) -> Result[AddrPort, NetErr] {
+        let mut bytes: [16]u8 = [builtin.truncate[u8](0); 16]
+        let dst = bytes[..]
+        let endpoint = unsafe { keel_net_socket_addr(self.fd, peer, ptr.from_addr[*mut u8](builtin.addr(dst.as_ptr()))) }
+        if endpoint < 0 { return Err(NetErr.IoFailed) }
+        let ip = if endpoint >> 16 == 4 {
+            IpAddr.V4(Ipv4Addr.new(bytes[0], bytes[1], bytes[2], bytes[3]))
+        } else { IpAddr.V6(Ipv6Addr.from_bytes(bytes)) }
+        return Ok(AddrPort.new(ip, builtin.truncate[u16](endpoint)) catch { return Err(NetErr.IoFailed) })
+    }
+
+    pub fn local_addr(self) -> Result[AddrPort, NetErr] {
+        return self.socket_addr(0)
+    }
+
+    pub fn peer_addr(self) -> Result[AddrPort, NetErr] {
+        return self.socket_addr(1)
     }
 
     // Returns the number of bytes written. A large buffer can be sent partially.

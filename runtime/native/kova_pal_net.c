@@ -6,6 +6,9 @@
 bool keel_net_egress_check(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_tcp_listen_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_tcp_connect_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
+int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes) {
+    (void)fd; (void)peer; (void)bytes; abort();
+}
 int64_t keel_net_local_port(int64_t fd) { (void)fd; abort(); }
 const char* keel_net_resolve_host(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_net_send_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
@@ -77,13 +80,29 @@ bool kova_pal_net_connect(int64_t fd, const struct addrinfo* addr) {
     return socket_connect((keel_socket_t)fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen);
 }
 
-int64_t kova_pal_net_local(int64_t fd) {
-    struct sockaddr_storage local;
-    keel_socklen_t length = sizeof(local);
-    if (fd < 0 || getsockname((keel_socket_t)fd, (struct sockaddr*)&local, &length) != 0) return -1;
-    if (local.ss_family == AF_INET) return (4 << 16) | ntohs(((struct sockaddr_in*)&local)->sin_port);
-    if (local.ss_family == AF_INET6) return (6 << 16) | ntohs(((struct sockaddr_in6*)&local)->sin6_port);
+int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes) {
+    struct sockaddr_storage endpoint;
+    struct sockaddr* address = (struct sockaddr*)&endpoint;
+    keel_socklen_t length = sizeof(endpoint);
+    if (fd < 0) return -1;
+    int status = peer ? getpeername((keel_socket_t)fd, address, &length)
+                      : getsockname((keel_socket_t)fd, address, &length);
+    if (status != 0) return -1;
+    if (endpoint.ss_family == AF_INET) {
+        const struct sockaddr_in* v4 = (const struct sockaddr_in*)address;
+        if (bytes) memcpy(bytes, &v4->sin_addr, 4);
+        return (4 << 16) | ntohs(v4->sin_port);
+    }
+    if (endpoint.ss_family == AF_INET6) {
+        const struct sockaddr_in6* v6 = (const struct sockaddr_in6*)address;
+        if (bytes) memcpy(bytes, &v6->sin6_addr, 16);
+        return (6 << 16) | ntohs(v6->sin6_port);
+    }
     return -1;
+}
+
+int64_t kova_pal_net_local(int64_t fd) {
+    return keel_net_socket_addr(fd, 0, NULL);
 }
 
 int64_t kova_pal_net_send(int64_t fd, const char* data, int32_t length, const struct addrinfo* addr) {

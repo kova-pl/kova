@@ -8,6 +8,7 @@ import std.io.{Reader, Writer, IoErr}
 import std.mem.{ArenaMgr}
 import std.fmt.{fmt_hex_lower}
 import std.net
+import std.net.address.{AddrPort}
 import std.tls
 import std.text
 import types
@@ -112,10 +113,12 @@ impl HttpSocket {
     }
 
     fn open_peer(peer: i64, tls: i64) -> Result[HttpKeepAliveConn, HttpErr] {
+        let stream = unsafe { TcpStream.__from_fd()(keel_http_peer_fd(peer)) }
+        let remote = http_peer_addr(stream)
         let handle = unsafe { keel_http_wire_open_peer(peer, tls) }
         let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle), limits: HttpLimits.defaults(), managed: true }
         try socket.check()
-        return Ok(HttpKeepAliveConn { socket: socket })
+        return Ok(HttpKeepAliveConn { socket: socket, peer: remote })
     }
 
     fn is_open(self) -> bool {
@@ -410,16 +413,24 @@ pub struct HttpIncomingRequest {
     pub query: String,
     pub headers: String,
     pub body: HttpBodyReader,
+    pub peer: Option[AddrPort] = None,
+}
+
+fn http_peer_addr(stream: TcpStream) -> Option[AddrPort] {
+    return Some(stream.peer_addr() catch { return None })
 }
 
 // One owner per connection. Finish each exchange before the next request.
 pub struct HttpKeepAliveConn {
+    peer: Option[AddrPort],
     socket: HttpSocket,
 }
 
 impl HttpKeepAliveConn {
+    pub fn peer_addr(self) -> Option[AddrPort] { return self.peer }
+
     pub fn from_stream(stream: TcpStream) -> HttpKeepAliveConn {
-        return HttpKeepAliveConn { socket: HttpSocket.open(stream, 0, "127.0.0.1") }
+        return HttpKeepAliveConn { peer: http_peer_addr(stream), socket: HttpSocket.open(stream, 0, "127.0.0.1") }
     }
 
     pub fn with_limits(mut self, limits: HttpLimits) -> HttpKeepAliveConn {
@@ -441,7 +452,7 @@ impl HttpKeepAliveConn {
         let body = try HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)
         self.socket.set_request(!head.fields.close_connection, line.method == "HEAD")
         return Ok(Some(HttpIncomingRequest {
-            method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body,
+            method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body, peer: self.peer,
         }))
     }
 
@@ -478,7 +489,7 @@ impl HttpKeepAliveConn {
             return Ok(None)
         }
         return Ok(Some(HttpRequest {
-            method: incoming.method, path: incoming.path, query: incoming.query, headers: incoming.headers, body: move body,
+            method: incoming.method, path: incoming.path, query: incoming.query, headers: incoming.headers, body: move body, peer: incoming.peer,
         }))
     }
 
