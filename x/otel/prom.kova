@@ -1,0 +1,305 @@
+//! Prometheus text-exposition exporter with strict high-cardinality label guards.
+//!
+//! Static and runtime protection:
+//! - Rejects forbidden high-cardinality label keys (`task_id`, `task_id_gen`,
+//!   `trace_id`, `span_id`, `request_id`, `req_id`, `session_id`, `user_id`,
+//!   `uuid`, `correlation_id`, `occurrence_id`) with `PromErr.ForbiddenHighCardinalityLabel`.
+//! - Enforces a bounded maximum time-series budget (`max_series`) per registry.
+
+package x.otel
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, to_lower}
+
+pub enum PromErr {
+    ForbiddenHighCardinalityLabel,
+    InvalidMetricName,
+    InvalidLabelName,
+    SeriesLimitExceeded,
+}
+
+pub enum PromMetricKind {
+    Counter,
+    Gauge,
+}
+
+pub struct PromLabel {
+    pub key: String,
+    pub value: String,
+}
+
+/// Returns true if `key` is a forbidden high-cardinality label key.
+pub fn is_forbidden_prom_label_key(key: String) -> bool {
+    let k = to_lower(key)
+    return k == "task_id" ||
+        k == "task_id_gen" ||
+        k == "trace_id" ||
+        k == "trace_id_hi" ||
+        k == "trace_id_lo" ||
+        k == "span_id" ||
+        k == "parent_span_id" ||
+        k == "request_id" ||
+        k == "req_id" ||
+        k == "session_id" ||
+        k == "user_id" ||
+        k == "uuid" ||
+        k == "correlation_id" ||
+        k == "occurrence_id"
+}
+
+fn is_ascii_alpha(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+fn is_ascii_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+/// Validate a Prometheus metric name (`[a-zA-Z_:][a-zA-Z0-9_:]*`).
+pub fn validate_prom_metric_name(name: String) -> Result[void, PromErr] {
+    let n = byte_len(name)
+    if n == 0 {
+        return Err(PromErr.InvalidMetricName)
+    }
+    let first = byte_at(name, 0)
+    if !is_ascii_alpha(first) && first != 95 && first != 58 {
+        return Err(PromErr.InvalidMetricName)
+    }
+    let mut i = 1
+    while i < n {
+        let ch = byte_at(name, i)
+        if !is_ascii_alpha(ch) && !is_ascii_digit(ch) && ch != 95 && ch != 58 {
+            return Err(PromErr.InvalidMetricName)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+/// Validate a Prometheus label key and reject high-cardinality identifiers.
+pub fn validate_prom_label_key(key: String) -> Result[void, PromErr] {
+    let n = byte_len(key)
+    if n == 0 {
+        return Err(PromErr.InvalidLabelName)
+    }
+    if is_forbidden_prom_label_key(key) {
+        return Err(PromErr.ForbiddenHighCardinalityLabel)
+    }
+    // Reserved `__*` prefix is internal to Prometheus relabeling.
+    if n >= 2 && byte_at(key, 0) == 95 && byte_at(key, 1) == 95 {
+        return Err(PromErr.InvalidLabelName)
+    }
+    let first = byte_at(key, 0)
+    if !is_ascii_alpha(first) && first != 95 {
+        return Err(PromErr.InvalidLabelName)
+    }
+    let mut i = 1
+    while i < n {
+        let ch = byte_at(key, i)
+        if !is_ascii_alpha(ch) && !is_ascii_digit(ch) && ch != 95 {
+            return Err(PromErr.InvalidLabelName)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+@io
+fn escape_prom_label_value(v: String) -> String {
+    let mut buf = Buf.new()
+    let n = byte_len(v)
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(v, i)
+        if ch == 92 {
+            buf.push_str("\\\\")
+        } else if ch == 34 {
+            buf.push_str("\\\"")
+        } else if ch == 10 {
+            buf.push_str("\\n")
+        } else {
+            buf.push_str(byte_slice(v, i, i + 1))
+        }
+        i += 1
+    }
+    return buf.finish()
+}
+
+struct PromSeries {
+    name: String,
+    help: String,
+    kind: PromMetricKind,
+    label_key: String,
+    label_val: String,
+    label2_key: String,
+    label2_val: String,
+    value: i64,
+}
+
+/// Low-cardinality Prometheus registry and text exposition renderer.
+pub struct PromExporter {
+    pub max_series: i64,
+    pub rejected_high_cardinality: i64,
+    pub rejected_series_limit: i64,
+    series: Vec[PromSeries],
+}
+
+impl PromExporter {
+    pub fn new(max_series: i64) -> PromExporter {
+        let cap = if max_series > 0 { max_series } else { 1024 }
+        return PromExporter {
+            max_series: cap,
+            rejected_high_cardinality: 0,
+            rejected_series_limit: 0,
+            series: Vec[PromSeries].new(),
+        }
+    }
+
+    pub fn series_count(self) -> i64 {
+        return self.series.len()
+    }
+
+    fn check_label_opt(mut self, key: String) -> Result[void, PromErr] {
+        if byte_len(key) == 0 {
+            return Ok(void)
+        }
+        match validate_prom_label_key(key) {
+            Ok(_) => { return Ok(void) }
+            Err(e) => {
+                match e {
+                    PromErr.ForbiddenHighCardinalityLabel => {
+                        self.rejected_high_cardinality += 1
+                    }
+                    _ => {}
+                }
+                return Err(e)
+            }
+        }
+    }
+
+    /// Record or update a Counter or Gauge with up to 2 validated low-cardinality labels.
+    @io
+    pub fn record_metric(
+        mut self,
+        name: String,
+        help: String,
+        kind: PromMetricKind,
+        label1_key: String,
+        label1_val: String,
+        label2_key: String,
+        label2_val: String,
+        delta_or_value: i64,
+    ) -> Result[void, PromErr] {
+        try validate_prom_metric_name(name)
+        try self.check_label_opt(label1_key)
+        try self.check_label_opt(label2_key)
+
+        let n = self.series.len()
+        let mut i = 0
+        while i < n {
+            let s = self.series.index_get(i)
+            if s.name == name &&
+                s.label_key == label1_key &&
+                s.label_val == label1_val &&
+                s.label2_key == label2_key &&
+                s.label2_val == label2_val {
+                let next_val = match kind {
+                    PromMetricKind.Counter => s.value + delta_or_value,
+                    PromMetricKind.Gauge => delta_or_value,
+                }
+                self.series.index_set(i, PromSeries {
+                    name: s.name,
+                    help: s.help,
+                    kind: s.kind,
+                    label_key: s.label_key,
+                    label_val: s.label_val,
+                    label2_key: s.label2_key,
+                    label2_val: s.label2_val,
+                    value: next_val,
+                })
+                return Ok(void)
+            }
+            i += 1
+        }
+
+        if self.series.len() >= self.max_series {
+            self.rejected_series_limit += 1
+            return Err(PromErr.SeriesLimitExceeded)
+        }
+
+        self.series.push(PromSeries {
+            name: name,
+            help: help,
+            kind: kind,
+            label_key: label1_key,
+            label_val: label1_val,
+            label2_key: label2_key,
+            label2_val: label2_val,
+            value: delta_or_value,
+        })
+        return Ok(void)
+    }
+
+    /// Convenience helper for incrementing a low-cardinality Counter.
+    @io
+    pub fn inc_counter(
+        mut self,
+        name: String,
+        help: String,
+        label_key: String,
+        label_val: String,
+        delta: i64,
+    ) -> Result[void, PromErr] {
+        return self.record_metric(name, help, PromMetricKind.Counter, label_key, label_val, "", "", delta)
+    }
+
+    /// Convenience helper for setting a low-cardinality Gauge.
+    @io
+    pub fn set_gauge(
+        mut self,
+        name: String,
+        help: String,
+        label_key: String,
+        label_val: String,
+        value: i64,
+    ) -> Result[void, PromErr] {
+        return self.record_metric(name, help, PromMetricKind.Gauge, label_key, label_val, "", "", value)
+    }
+
+    /// Render all registered series in Prometheus text exposition format (0.0.4).
+    @io
+    pub fn render_text_exposition(self) -> String {
+        let mut buf = Buf.new()
+            let n = self.series.len()
+        let mut i = 0
+        while i < n {
+            let s = self.series.index_get(i)
+            let kind_str = match s.kind {
+                PromMetricKind.Counter => "counter",
+                PromMetricKind.Gauge => "gauge",
+            }
+            buf.push_str("# HELP " + s.name + " " + s.help + "\n")
+            buf.push_str("# TYPE " + s.name + " " + kind_str + "\n")
+            buf.push_str(s.name)
+            let has1 = byte_len(s.label_key) > 0
+            let has2 = byte_len(s.label2_key) > 0
+            if has1 || has2 {
+                buf.push_str("{")
+                if has1 {
+                    buf.push_str(s.label_key + "=\"" + escape_prom_label_value(s.label_val) + "\"")
+                }
+                if has1 && has2 {
+                    buf.push_str(",")
+                }
+                if has2 {
+                    buf.push_str(s.label2_key + "=\"" + escape_prom_label_value(s.label2_val) + "\"")
+                }
+                buf.push_str("}")
+            }
+            buf.push_str(" " + fmt_i64(s.value) + "\n")
+            i += 1
+        }
+        return buf.finish()
+    }
+}

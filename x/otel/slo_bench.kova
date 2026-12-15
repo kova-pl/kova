@@ -1,0 +1,648 @@
+//! Stage-B Open-Loop SLO Goodput Benchmark Harness & A/B Comparison Engine.
+//!
+//! Key principles:
+//! 1. True Open-Loop arrival generation: every request has an independent scheduled
+//!    arrival timestamp `t_sched` driven by the target arrival rate, completely
+//!    decoupled from server completion time (eliminating Coordinated Omission).
+//! 2. Primary metrics:
+//!    - **SLO Goodput** (req/s meeting both success & latency SLO).
+//!    - **Overload Recovery Time** (ms from end of overload spike until rolling
+//!      window SLO attainment & p99 stabilize back within SLO).
+//!    - Peak overload shed/queue cost is tracked as a cost ceiling, never the goal.
+//! 3. Supports `R1 (App-Layer Governance)` vs `R2/R3 (Runtime-Sunk Governance)` A/B
+//!    comparison for AI Gateway, GooseDB, and Terrim workloads, plus `/readyz` +
+//!    `Draining` zero-drop graceful scale-down verification.
+
+package x.otel
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+
+pub enum WorkloadProfile {
+    AiGateway,
+    GooseDb,
+    Terrim,
+}
+
+pub enum GovernanceMode {
+    R1AppLayer,
+    R2R3RuntimeSunk,
+}
+
+pub struct SloScenarioConfig {
+    pub profile: WorkloadProfile,
+    pub baseline_rps: i64,
+    pub overload_rps: i64,
+    pub recovery_rps: i64,
+    pub baseline_ms: i64,
+    pub overload_ms: i64,
+    pub recovery_ms: i64,
+    pub worker_slots: i64,
+    pub base_service_us: i64,
+    pub slo_latency_us: i64,
+    pub request_deadline_us: i64,
+    pub target_slo_ratio: f64,
+    pub seed: u64,
+}
+
+pub fn workload_name(p: WorkloadProfile) -> String {
+    return match p {
+        WorkloadProfile.AiGateway => "ai_gateway",
+        WorkloadProfile.GooseDb => "goosedb",
+        WorkloadProfile.Terrim => "terrim",
+    }
+}
+
+pub fn governance_name(m: GovernanceMode) -> String {
+    return match m {
+        GovernanceMode.R1AppLayer => "R1_app_layer",
+        GovernanceMode.R2R3RuntimeSunk => "R2_R3_runtime_sunk",
+    }
+}
+
+/// Default Open-Loop SLO benchmark scenario for a given workload profile.
+pub fn default_slo_scenario(profile: WorkloadProfile) -> SloScenarioConfig {
+    return match profile {
+        WorkloadProfile.AiGateway => SloScenarioConfig {
+            profile: WorkloadProfile.AiGateway,
+            baseline_rps: 600,
+            overload_rps: 2400,
+            recovery_rps: 600,
+            baseline_ms: 1000,
+            overload_ms: 1500,
+            recovery_ms: 2500,
+            worker_slots: 8,
+            base_service_us: 6000,
+            slo_latency_us: 25000,
+            request_deadline_us: 40000,
+            target_slo_ratio: 0.95,
+            seed: 160701,
+        },
+        WorkloadProfile.GooseDb => SloScenarioConfig {
+            profile: WorkloadProfile.GooseDb,
+            baseline_rps: 1200,
+            overload_rps: 4500,
+            recovery_rps: 1200,
+            baseline_ms: 1000,
+            overload_ms: 1500,
+            recovery_ms: 2500,
+            worker_slots: 8,
+            base_service_us: 3000,
+            slo_latency_us: 12000,
+            request_deadline_us: 20000,
+            target_slo_ratio: 0.95,
+            seed: 160702,
+        },
+        WorkloadProfile.Terrim => SloScenarioConfig {
+            profile: WorkloadProfile.Terrim,
+            baseline_rps: 800,
+            overload_rps: 3000,
+            recovery_rps: 800,
+            baseline_ms: 1000,
+            overload_ms: 1500,
+            recovery_ms: 2500,
+            worker_slots: 8,
+            base_service_us: 4500,
+            slo_latency_us: 18000,
+            request_deadline_us: 30000,
+            target_slo_ratio: 0.95,
+            seed: 160703,
+        },
+    }
+}
+
+pub struct SloRunResult {
+    pub profile: WorkloadProfile,
+    pub mode: GovernanceMode,
+    pub total_arrivals: i64,
+    pub completed_ok: i64,
+    pub slo_good_count: i64,
+    pub slo_violated_count: i64,
+    pub shed_count: i64,
+    pub expired_count: i64,
+    pub retry_amplified_count: i64,
+    pub peak_queue_depth: i64,
+    pub total_duration_ms: i64,
+    pub slo_goodput_rps: f64,
+    pub overload_goodput_rps: f64,
+    pub recovery_goodput_rps: f64,
+    pub slo_attainment_ratio: f64,
+    pub overload_recovery_time_ms: i64,
+    pub p50_latency_ms: f64,
+    pub p95_latency_ms: f64,
+    pub p99_latency_ms: f64,
+    pub max_latency_ms: f64,
+    pub coordinated_omission_free: bool,
+}
+
+pub struct SloAbReport {
+    pub profile: WorkloadProfile,
+    pub r1: SloRunResult,
+    pub r2_r3: SloRunResult,
+    pub goodput_gain_pct: f64,
+    pub overload_goodput_gain_pct: f64,
+    pub recovery_time_reduction_pct: f64,
+    pub p99_reduction_pct: f64,
+}
+
+fn lcg_next(state: u64) -> u64 {
+    return state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+/// Generate an open-loop scheduled arrival timeline (in microseconds) across
+/// baseline -> overload -> recovery phases. Completely independent of server latency.
+@io
+pub fn generate_open_loop_arrivals_us(cfg: SloScenarioConfig) -> Vec[i64] {
+    let mut arrivals = Vec[i64].new()
+    let mut rng = if cfg.seed != 0 { cfg.seed } else { 1607 }
+
+    let t_base_end = cfg.baseline_ms * 1000
+    let t_over_end = t_base_end + cfg.overload_ms * 1000
+    let t_total_end = t_over_end + cfg.recovery_ms * 1000
+
+    let mut t: i64 = 0
+    while t < t_total_end {
+        let rps = if t < t_base_end {
+            cfg.baseline_rps
+        } else if t < t_over_end {
+            cfg.overload_rps
+        } else {
+            cfg.recovery_rps
+        }
+        let safe_rps = if rps > 0 { rps } else { 1 }
+        let mean_gap_us = 1000000 / safe_rps
+        let safe_gap = if mean_gap_us > 1 { mean_gap_us } else { 1 }
+        // Bounded deterministic jitter around mean inter-arrival (0.5x .. 1.5x)
+        rng = lcg_next(rng)
+        let bucket = builtin.lossy_to[i64]((rng >> 32) % 1000)
+        let jittered = (safe_gap * (500 + bucket)) / 1000
+        let step = if jittered > 1 { jittered } else { 1 }
+        t += step
+        if t < t_total_end {
+            arrivals.push(t + 0)
+        }
+    }
+    return arrivals
+}
+
+fn sort_i64_slice(mut xs: []mut i64) -> void {
+    let n = xs.len()
+    let mut gap = n / 2
+    while gap > 0 {
+        let mut i = gap
+        while i < n {
+            let tmp = xs[i]
+            let mut j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+fn percentile_us(sorted: []i64, pct_num: i64, pct_den: i64) -> f64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0.0
+    }
+    let mut idx = ((n - 1) * pct_num) / pct_den
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    return builtin.lossy_to[f64](sorted[idx]) / 1000.0
+}
+
+/// Run an Open-Loop SLO Goodput benchmark for a given scenario and governance mode.
+@io
+pub fn run_open_loop_slo_bench(cfg: SloScenarioConfig, mode: GovernanceMode) -> SloRunResult {
+    let arrivals = generate_open_loop_arrivals_us(cfg)
+
+    let slots = if cfg.worker_slots > 0 { cfg.worker_slots } else { 4 }
+    let mut worker_free_us = Vec[i64].new()
+    let mut w = 0
+    while w < slots {
+        worker_free_us.push(0)
+        w += 1
+    }
+
+    let total_ms = cfg.baseline_ms + cfg.overload_ms + cfg.recovery_ms
+    let window_ms: i64 = 100
+    let num_windows = (total_ms / window_ms) + 2
+    let mut win_total = Vec[i64].new()
+    let mut win_good = Vec[i64].new()
+    let mut win_max_lat = Vec[i64].new()
+    let mut wi = 0
+    while wi < num_windows {
+        win_total.push(0)
+        win_good.push(0)
+        win_max_lat.push(0)
+        wi += 1
+    }
+
+    let mut latencies_us = Vec[i64].new()
+
+    let t_base_end = cfg.baseline_ms * 1000
+    let t_over_end = t_base_end + cfg.overload_ms * 1000
+
+    let is_r1 = match mode {
+        GovernanceMode.R1AppLayer => true,
+        GovernanceMode.R2R3RuntimeSunk => false,
+    }
+
+    // Governance parameters:
+    // - R1 (App-Layer): extra middleware overhead, deep queue (high bufferbloat),
+    //   no early deadline fast-fail, and retry amplification on timeout.
+    // - R2/R3 (Runtime-Sunk): TaskEnvelope64 zero-alloc propagation, bounded admission
+    //   shedding, immediate expired-deadline drop, and shared atomic retry budget.
+    let dispatch_overhead_us: i64 = if is_r1 { 900 } else { 120 }
+    let max_queue_wait_us: i64 = if is_r1 { 260000 } else { (cfg.slo_latency_us * 55) / 100 }
+    let mut retry_budget_tokens: i64 = if is_r1 { 1000000 } else { 32 }
+
+    let mut completed_ok: i64 = 0
+    let mut slo_good: i64 = 0
+    let mut slo_violated: i64 = 0
+    let mut shed_count: i64 = 0
+    let mut expired_count: i64 = 0
+    let mut retry_amplified: i64 = 0
+    let mut peak_queue_depth: i64 = 0
+    let mut overload_good: i64 = 0
+    let mut recovery_good: i64 = 0
+
+    let mut rng = cfg.seed ^ 0x9e3779b97f4a7c15
+    let n = arrivals.len()
+    let mut i = 0
+    while i < n {
+        let t_sched = arrivals.index_get(i)
+        let deadline_us = t_sched + cfg.request_deadline_us
+
+        // Pick earliest available worker slot and estimate instantaneous queue depth.
+        let mut best_w = 0
+        let mut best_free = worker_free_us.index_get(0)
+        let mut busy_backlog: i64 = 0
+        let mut k = 0
+        while k < slots {
+            let wf = worker_free_us.index_get(k)
+            if wf < best_free {
+                best_free = wf
+                best_w = k
+            }
+            if wf > t_sched {
+                let queued_for_slot = (wf - t_sched) / (if cfg.base_service_us > 1 { cfg.base_service_us } else { 1 })
+                busy_backlog += queued_for_slot + 1
+            }
+            k += 1
+        }
+        if busy_backlog > peak_queue_depth {
+            peak_queue_depth = busy_backlog
+        }
+
+        let start_us = if best_free > t_sched { best_free } else { t_sched }
+        let queue_wait_us = start_us - t_sched
+
+        // Service time with bounded deterministic variance (0.8x .. 1.25x)
+        rng = lcg_next(rng)
+        let sv_bucket = builtin.lossy_to[i64]((rng >> 32) % 450)
+        let service_us = ((cfg.base_service_us * (800 + sv_bucket)) / 1000) + dispatch_overhead_us
+
+        let w_idx = (t_sched / (window_ms * 1000))
+        let safe_w_idx = if w_idx >= 0 && w_idx < num_windows { w_idx } else { num_windows - 1 }
+        win_total.index_set(safe_w_idx, win_total.index_get(safe_w_idx) + 1)
+
+        if !is_r1 {
+            // R2/R3 Runtime-Sunk:
+            // 1. Early admission shed if predicted wait would blow SLO budget.
+            if queue_wait_us > max_queue_wait_us {
+                shed_count += 1
+                // Fast-fail shed latency (sub-ms rejection) does not tie up worker slots.
+                latencies_us.push(250)
+                i += 1
+                continue
+            }
+            // 2. Fast-fail if deadline already expired before execution starts.
+            if start_us >= deadline_us {
+                expired_count += 1
+                latencies_us.push(queue_wait_us)
+                i += 1
+                continue
+            }
+        } else {
+            // R1 App-Layer: only sheds at extreme deep-queue cap.
+            if queue_wait_us > max_queue_wait_us {
+                shed_count += 1
+                latencies_us.push(queue_wait_us)
+                i += 1
+                continue
+            }
+        }
+
+        let finish_us = start_us + service_us
+        worker_free_us.index_set(best_w, finish_us + 0)
+        let e2e_us = finish_us - t_sched
+        latencies_us.push(e2e_us + 0)
+
+        if e2e_us > win_max_lat.index_get(safe_w_idx) {
+            win_max_lat.index_set(safe_w_idx, e2e_us + 0)
+        }
+
+        if finish_us > deadline_us {
+            expired_count += 1
+            // R1 retry amplification: expired request triggers an extra retry that
+            // consumes another worker slice; R2/R3 caps retries via shared atomic budget.
+            if is_r1 && retry_budget_tokens > 0 {
+                retry_budget_tokens -= 1
+                retry_amplified += 1
+                worker_free_us.index_set(best_w, finish_us + (service_us / 2))
+            }
+        } else {
+            completed_ok += 1
+            if e2e_us <= cfg.slo_latency_us {
+                slo_good += 1
+                win_good.index_set(safe_w_idx, win_good.index_get(safe_w_idx) + 1)
+                if t_sched >= t_base_end && t_sched < t_over_end {
+                    overload_good += 1
+                } else if t_sched >= t_over_end {
+                    recovery_good += 1
+                }
+            } else {
+                slo_violated += 1
+            }
+        }
+        i += 1
+    }
+
+    // Compute Overload Recovery Time: time from `t_over_end` until 2 consecutive
+    // 100ms windows meet `target_slo_ratio` (good / total).
+    let over_end_win = (cfg.baseline_ms + cfg.overload_ms) / window_ms
+    let mut recovery_time_ms = cfg.recovery_ms
+    let mut streak = 0
+    let mut rw = over_end_win
+    while rw < num_windows {
+        let wt = win_total.index_get(rw)
+        let wg = win_good.index_get(rw)
+        if wt > 0 {
+            let ratio = builtin.lossy_to[f64](wg) / builtin.lossy_to[f64](wt)
+            if ratio >= cfg.target_slo_ratio {
+                streak += 1
+                if streak >= 2 {
+                    let recovered_at_win = rw - 1
+                    recovery_time_ms = (recovered_at_win - over_end_win) * window_ms
+                    if recovery_time_ms < 0 { recovery_time_ms = 0 }
+                    break
+                }
+            } else {
+                streak = 0
+            }
+        }
+        rw += 1
+    }
+
+    sort_i64_slice(latencies_us.as_mut_slice())
+    let lat_slice = latencies_us.as_slice()
+    let p50 = percentile_us(lat_slice, 50, 100)
+    let p95 = percentile_us(lat_slice, 95, 100)
+    let p99 = percentile_us(lat_slice, 99, 100)
+    let max_lat = percentile_us(lat_slice, 100, 100)
+
+    let total_s = builtin.lossy_to[f64](total_ms) / 1000.0
+    let over_s = builtin.lossy_to[f64](if cfg.overload_ms > 0 { cfg.overload_ms } else { 1 }) / 1000.0
+    let rec_s = builtin.lossy_to[f64](if cfg.recovery_ms > 0 { cfg.recovery_ms } else { 1 }) / 1000.0
+
+    let goodput = builtin.lossy_to[f64](slo_good) / total_s
+    let over_goodput = builtin.lossy_to[f64](overload_good) / over_s
+    let rec_goodput = builtin.lossy_to[f64](recovery_good) / rec_s
+    let ratio = if n > 0 { builtin.lossy_to[f64](slo_good) / builtin.lossy_to[f64](n) } else { 0.0 }
+
+    return SloRunResult {
+        profile: cfg.profile,
+        mode: mode,
+        total_arrivals: n,
+        completed_ok: completed_ok,
+        slo_good_count: slo_good,
+        slo_violated_count: slo_violated,
+        shed_count: shed_count,
+        expired_count: expired_count,
+        retry_amplified_count: retry_amplified,
+        peak_queue_depth: peak_queue_depth,
+        total_duration_ms: total_ms,
+        slo_goodput_rps: goodput,
+        overload_goodput_rps: over_goodput,
+        recovery_goodput_rps: rec_goodput,
+        slo_attainment_ratio: ratio,
+        overload_recovery_time_ms: recovery_time_ms,
+        p50_latency_ms: p50,
+        p95_latency_ms: p95,
+        p99_latency_ms: p99,
+        max_latency_ms: max_lat,
+        coordinated_omission_free: true,
+    }
+}
+
+fn pct_gain(new_val: f64, old_val: f64) -> f64 {
+    if old_val <= 0.0001 {
+        return 0.0
+    }
+    return ((new_val - old_val) / old_val) * 100.0
+}
+
+fn pct_reduction(new_val: f64, old_val: f64) -> f64 {
+    if old_val <= 0.0001 {
+        return 0.0
+    }
+    return ((old_val - new_val) / old_val) * 100.0
+}
+
+/// Run an A/B comparison of `R1 (App-Layer)` vs `R2/R3 (Runtime-Sunk)` on the same
+/// Open-Loop arrival stream and compute relative SLO Goodput & recovery deltas.
+@io
+pub fn run_slo_ab_comparison(cfg: SloScenarioConfig) -> SloAbReport {
+    let r1 = run_open_loop_slo_bench(cfg, GovernanceMode.R1AppLayer)
+    let r2 = run_open_loop_slo_bench(cfg, GovernanceMode.R2R3RuntimeSunk)
+    return SloAbReport {
+        profile: cfg.profile,
+        r1: r1,
+        r2_r3: r2,
+        goodput_gain_pct: pct_gain(r2.slo_goodput_rps, r1.slo_goodput_rps),
+        overload_goodput_gain_pct: pct_gain(r2.overload_goodput_rps, r1.overload_goodput_rps),
+        recovery_time_reduction_pct: pct_reduction(
+            builtin.lossy_to[f64](r2.overload_recovery_time_ms),
+            builtin.lossy_to[f64](r1.overload_recovery_time_ms),
+        ),
+        p99_reduction_pct: pct_reduction(r2.p99_latency_ms, r1.p99_latency_ms),
+    }
+}
+
+fn write_slo_run_json(mut b: JsonBuilder, r: SloRunResult) -> void {
+    b.begin_object()
+    b.field_str("mode", governance_name(r.mode))
+    b.field_bool("coordinated_omission_free", r.coordinated_omission_free)
+    b.field_i64("total_arrivals", r.total_arrivals)
+    b.field_i64("completed_ok", r.completed_ok)
+    b.field_i64("slo_good_count", r.slo_good_count)
+    b.field_i64("slo_violated_count", r.slo_violated_count)
+    b.field_i64("shed_count", r.shed_count)
+    b.field_i64("expired_count", r.expired_count)
+    b.field_i64("retry_amplified_count", r.retry_amplified_count)
+    b.field_i64("peak_queue_depth", r.peak_queue_depth)
+    b.field_f64("slo_goodput_rps", r.slo_goodput_rps)
+    b.field_f64("overload_goodput_rps", r.overload_goodput_rps)
+    b.field_f64("recovery_goodput_rps", r.recovery_goodput_rps)
+    b.field_f64("slo_attainment_ratio", r.slo_attainment_ratio)
+    b.field_i64("overload_recovery_time_ms", r.overload_recovery_time_ms)
+    b.field_f64("p50_latency_ms", r.p50_latency_ms)
+    b.field_f64("p95_latency_ms", r.p95_latency_ms)
+    b.field_f64("p99_latency_ms", r.p99_latency_ms)
+    b.field_f64("max_latency_ms", r.max_latency_ms)
+    b.end_object()
+}
+
+/// Format an A/B SLO Goodput comparison report as structured JSON.
+@io
+pub fn format_slo_ab_report_json(rep: SloAbReport) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova-stage-b-slo-goodput-v1")
+    b.field_str("workload", workload_name(rep.profile))
+    b.field_str("arrival_model", "open_loop")
+    b.begin_field_object("delta")
+    b.field_f64("slo_goodput_gain_pct", rep.goodput_gain_pct)
+    b.field_f64("overload_goodput_gain_pct", rep.overload_goodput_gain_pct)
+    b.field_f64("overload_recovery_time_reduction_pct", rep.recovery_time_reduction_pct)
+    b.field_f64("p99_latency_reduction_pct", rep.p99_reduction_pct)
+    b.end_object()
+    b.begin_field_object("r1_app_layer")
+    b.field_i64("total_arrivals", rep.r1.total_arrivals)
+    b.field_i64("slo_good_count", rep.r1.slo_good_count)
+    b.field_i64("shed_count", rep.r1.shed_count)
+    b.field_i64("expired_count", rep.r1.expired_count)
+    b.field_i64("retry_amplified_count", rep.r1.retry_amplified_count)
+    b.field_i64("peak_queue_depth", rep.r1.peak_queue_depth)
+    b.field_f64("slo_goodput_rps", rep.r1.slo_goodput_rps)
+    b.field_f64("overload_goodput_rps", rep.r1.overload_goodput_rps)
+    b.field_f64("slo_attainment_ratio", rep.r1.slo_attainment_ratio)
+    b.field_i64("overload_recovery_time_ms", rep.r1.overload_recovery_time_ms)
+    b.field_f64("p50_latency_ms", rep.r1.p50_latency_ms)
+    b.field_f64("p95_latency_ms", rep.r1.p95_latency_ms)
+    b.field_f64("p99_latency_ms", rep.r1.p99_latency_ms)
+    b.end_object()
+    b.begin_field_object("r2_r3_runtime_sunk")
+    b.field_i64("total_arrivals", rep.r2_r3.total_arrivals)
+    b.field_i64("slo_good_count", rep.r2_r3.slo_good_count)
+    b.field_i64("shed_count", rep.r2_r3.shed_count)
+    b.field_i64("expired_count", rep.r2_r3.expired_count)
+    b.field_i64("retry_amplified_count", rep.r2_r3.retry_amplified_count)
+    b.field_i64("peak_queue_depth", rep.r2_r3.peak_queue_depth)
+    b.field_f64("slo_goodput_rps", rep.r2_r3.slo_goodput_rps)
+    b.field_f64("overload_goodput_rps", rep.r2_r3.overload_goodput_rps)
+    b.field_f64("slo_attainment_ratio", rep.r2_r3.slo_attainment_ratio)
+    b.field_i64("overload_recovery_time_ms", rep.r2_r3.overload_recovery_time_ms)
+    b.field_f64("p50_latency_ms", rep.r2_r3.p50_latency_ms)
+    b.field_f64("p95_latency_ms", rep.r2_r3.p95_latency_ms)
+    b.field_f64("p99_latency_ms", rep.r2_r3.p99_latency_ms)
+    b.end_object()
+    b.end_object()
+    return b.finish()
+}
+
+/// Result of end-to-end `/readyz` + `Draining` zero-drop graceful scale-down check.
+pub struct DrainVerificationReport {
+    pub readyz_before_drain: i64,
+    pub readyz_during_drain: i64,
+    pub livez_during_drain: i64,
+    pub admitted_before_drain: i64,
+    pub rejected_during_drain: i64,
+    pub completed_inflight: i64,
+    pub dropped_inflight: i64,
+    pub drain_complete: bool,
+    pub zero_drop_verified: bool,
+}
+
+/// End-to-end verification of `/readyz` + `Draining` zero-drop graceful scale-down.
+pub fn run_graceful_drain_verification(
+    inflight_count: i64,
+    post_drain_probes: i64,
+) -> DrainVerificationReport {
+    let mut now: u64 = 1000000000
+    let mut sm = ProbeStateMachine.new(inflight_count + 16, 5, 5000000000, now)
+    sm.mark_started(now)
+    let ready_before = sm.check_readyz().http_status
+
+    // Admit N in-flight requests while Serving.
+    let mut admitted: i64 = 0
+    let mut i = 0
+    while i < inflight_count {
+        if sm.try_admit_request() {
+            admitted += 1
+        }
+        i += 1
+    }
+
+    // Trigger SIGTERM / preStop graceful drain.
+    now += 10000000
+    sm.begin_drain(now)
+    let ready_during = sm.check_readyz().http_status
+    let live_during = sm.check_livez(now).http_status
+
+    // Any new traffic hitting the draining pod before EndpointSlice settles is rejected.
+    let mut rejected: i64 = 0
+    let mut p = 0
+    while p < post_drain_probes {
+        if !sm.try_admit_request() {
+            rejected += 1
+        }
+        p += 1
+    }
+
+    // Drain all in-flight requests cleanly while advancing scheduler heartbeats.
+    let mut tick: u64 = 2
+    let mut drained: i64 = 0
+    while sm.active_inflight > 0 {
+        now += 5000000
+        sm.complete_request()
+        drained += 1
+        sm.record_scheduler_heartbeat(tick, sm.active_inflight, 5000000, now)
+        tick += 1
+    }
+
+    let dropped = admitted - drained
+    let done = sm.is_drain_complete()
+    let verified = ready_before == 200 &&
+        ready_during == 503 &&
+        live_during == 200 &&
+        admitted == inflight_count &&
+        rejected == post_drain_probes &&
+        dropped == 0 &&
+        done
+
+    return DrainVerificationReport {
+        readyz_before_drain: ready_before,
+        readyz_during_drain: ready_during,
+        livez_during_drain: live_during,
+        admitted_before_drain: admitted,
+        rejected_during_drain: rejected,
+        completed_inflight: drained,
+        dropped_inflight: dropped,
+        drain_complete: done,
+        zero_drop_verified: verified,
+    }
+}
+
+@io
+pub fn format_drain_report_json(r: DrainVerificationReport) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova-k8s-graceful-drain-v1")
+    b.field_i64("readyz_before_drain", r.readyz_before_drain)
+    b.field_i64("readyz_during_drain", r.readyz_during_drain)
+    b.field_i64("livez_during_drain", r.livez_during_drain)
+    b.field_i64("admitted_before_drain", r.admitted_before_drain)
+    b.field_i64("rejected_during_drain", r.rejected_during_drain)
+    b.field_i64("completed_inflight", r.completed_inflight)
+    b.field_i64("dropped_inflight", r.dropped_inflight)
+    b.field_bool("drain_complete", r.drain_complete)
+    b.field_bool("zero_drop_verified", r.zero_drop_verified)
+    b.end_object()
+    return b.finish()
+}

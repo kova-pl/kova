@@ -1,0 +1,111 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: kova-obs-diff-canary-gate
+  labels:
+    app.kubernetes.io/part-of: kova-cloud-native
+spec:
+  args:
+    - name: service-name
+    - name: baseline-selector
+    - name: canary-selector
+    - name: max-p99-regression-pct
+      value: "10"
+    - name: max-error-delta-pct
+      value: "0.5"
+  metrics:
+    - name: kova-obs-diff-gate
+      interval: 30s
+      count: 3
+      failureLimit: 1
+      provider:
+        job:
+          spec:
+            backoffLimit: 0
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: kova-obs-diff
+                    image: ghcr.io/kova-pl/kova-cli:0.5.1
+                    command:
+                      - /bin/sh
+                      - -c
+                      - |
+                        set -eu
+                        kova obs diff \
+                          --service "{{args.service-name}}" \
+                          --baseline "{{args.baseline-selector}}" \
+                          --canary "{{args.canary-selector}}" \
+                          --max-p99-regression-pct "{{args.max-p99-regression-pct}}" \
+                          --max-error-delta-pct "{{args.max-error-delta-pct}}" \
+                          --forbid-scheduler-stall-increase \
+                          --format=json
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: kova-service
+  labels:
+    app.kubernetes.io/name: kova-service
+spec:
+  replicas: 6
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kova-service
+  strategy:
+    canary:
+      stableService: kova-service-stable
+      canaryService: kova-service-canary
+      steps:
+        # 5% canary traffic gated by kova obs diff AnalysisTemplate.
+        - setWeight: 5
+        - pause: { duration: 2m }
+        - analysis:
+            templates:
+              - templateName: kova-obs-diff-canary-gate
+            args:
+              - name: service-name
+                value: kova-service
+              - name: baseline-selector
+                value: "app.kubernetes.io/name=kova-service,role=stable"
+              - name: canary-selector
+                value: "app.kubernetes.io/name=kova-service,role=canary"
+        - setWeight: 25
+        - pause: { duration: 5m }
+        - setWeight: 50
+        - pause: { duration: 5m }
+        - setWeight: 100
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kova-service
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: app
+          image: ghcr.io/kova-pl/kova-service:0.5.1
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
+          startupProbe:
+            httpGet:
+              path: /startupz
+              port: admin
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: admin
+            periodSeconds: 5
+            failureThreshold: 3

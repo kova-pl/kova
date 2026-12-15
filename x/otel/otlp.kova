@@ -1,0 +1,318 @@
+//! Lightweight pure-Kova OTLP/HTTP JSON encoder and bounded batch exporter.
+//!
+//! Dual-track observability contract:
+//! - Track 1 (Native `std.obs` / flight recorder): zero-alloc local task suspend,
+//!   heap allocation, and scheduler events stay strictly in native ring buffers.
+//! - Track 2 (`x.otel` OTLP/HTTP JSON): coarse-grained service/RPC/HTTP/DB spans
+//!   only. Attempting to export 1:1 suspend/alloc/scheduler events as OTel Spans
+//!   is rejected with `OtlpExportErr.ForbiddenFineGrainedSpan`.
+
+package x.otel
+
+import rt.obs.task_context.{TaskEnvelope64}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.http.{HttpClient}
+import std.json.{JsonBuilder}
+import std.text.{byte_len}
+
+/// Granularity classification enforced by the dual-track anti-explosion guard.
+pub enum SpanGranularity {
+    RpcBoundary,
+    HttpBoundary,
+    DbQuery,
+    CustomCoarse,
+    // Forbidden for 1:1 OTLP export — must stay on native std.obs track.
+    TaskSuspend,
+    HeapAlloc,
+    SchedulerTick,
+}
+
+/// OTLP SpanKind numeric codes per OpenTelemetry Specification.
+pub const OTLP_SPAN_KIND_INTERNAL: i64 = 1
+pub const OTLP_SPAN_KIND_SERVER: i64 = 2
+pub const OTLP_SPAN_KIND_CLIENT: i64 = 3
+pub const OTLP_SPAN_KIND_PRODUCER: i64 = 4
+pub const OTLP_SPAN_KIND_CONSUMER: i64 = 5
+
+/// OTLP StatusCode numeric codes.
+pub const OTLP_STATUS_UNSET: i64 = 0
+pub const OTLP_STATUS_OK: i64 = 1
+pub const OTLP_STATUS_ERROR: i64 = 2
+
+pub enum OtlpExportErr {
+    ForbiddenFineGrainedSpan,
+    InvalidTraceId,
+    InvalidSpanId,
+    BatchFull,
+    EmptyBatch,
+    TransportFailed,
+}
+
+pub struct OtlpAttribute {
+    pub key: String,
+    pub value: String,
+}
+
+pub struct OtlpSpan {
+    pub trace_id_hi: u64,
+    pub trace_id_lo: u64,
+    pub span_id: u64,
+    pub parent_span_id: u64,
+    pub name: String,
+    pub kind: i64,
+    pub start_time_unix_ns: u64,
+    pub end_time_unix_ns: u64,
+    pub status_code: i64,
+    pub status_message: String,
+    pub granularity: SpanGranularity,
+    pub attr1_key: String,
+    pub attr1_val: String,
+    pub attr2_key: String,
+    pub attr2_val: String,
+    pub attr3_key: String,
+    pub attr3_val: String,
+}
+
+/// Returns true iff `granularity` is allowed on the OTLP track.
+pub fn is_coarse_span_granularity(g: SpanGranularity) -> bool {
+    return match g {
+        SpanGranularity.RpcBoundary => true,
+        SpanGranularity.HttpBoundary => true,
+        SpanGranularity.DbQuery => true,
+        SpanGranularity.CustomCoarse => true,
+        SpanGranularity.TaskSuspend => false,
+        SpanGranularity.HeapAlloc => false,
+        SpanGranularity.SchedulerTick => false,
+    }
+}
+
+/// Construct an `OtlpSpan` directly from a `TaskEnvelope64`.
+pub fn otlp_span_from_envelope(
+    env: TaskEnvelope64,
+    parent_span_id: u64,
+    name: String,
+    kind: i64,
+    start_time_unix_ns: u64,
+    end_time_unix_ns: u64,
+    status_code: i64,
+    status_message: String,
+    granularity: SpanGranularity,
+) -> OtlpSpan {
+    return OtlpSpan {
+        trace_id_hi: env.trace_id_hi,
+        trace_id_lo: env.trace_id_lo,
+        span_id: env.span_id,
+        parent_span_id: parent_span_id,
+        name: name,
+        kind: kind,
+        start_time_unix_ns: start_time_unix_ns,
+        end_time_unix_ns: end_time_unix_ns,
+        status_code: status_code,
+        status_message: status_message,
+        granularity: granularity,
+        attr1_key: "",
+        attr1_val: "",
+        attr2_key: "",
+        attr2_val: "",
+        attr3_key: "",
+        attr3_val: "",
+    }
+}
+
+pub fn otlp_span_with_attrs(
+    span: OtlpSpan,
+    k1: String, v1: String,
+    k2: String, v2: String,
+    k3: String, v3: String,
+) -> OtlpSpan {
+    return OtlpSpan {
+        trace_id_hi: span.trace_id_hi,
+        trace_id_lo: span.trace_id_lo,
+        span_id: span.span_id,
+        parent_span_id: span.parent_span_id,
+        name: span.name,
+        kind: span.kind,
+        start_time_unix_ns: span.start_time_unix_ns,
+        end_time_unix_ns: span.end_time_unix_ns,
+        status_code: span.status_code,
+        status_message: span.status_message,
+        granularity: span.granularity,
+        attr1_key: k1,
+        attr1_val: v1,
+        attr2_key: k2,
+        attr2_val: v2,
+        attr3_key: k3,
+        attr3_val: v3,
+    }
+}
+
+fn write_otlp_str_attr(mut b: JsonBuilder, key: String, val: String) -> void {
+    b.begin_object()
+    b.field_str("key", key)
+    b.begin_field_object("value")
+    b.field_str("stringValue", val)
+    b.end_object()
+    b.end_object()
+}
+
+fn encode_single_span(mut b: JsonBuilder, s: OtlpSpan) -> void {
+    b.begin_object()
+    b.field_str("traceId", format_trace_id_hex(s.trace_id_hi, s.trace_id_lo))
+    b.field_str("spanId", format_span_id_hex(s.span_id))
+    if s.parent_span_id != 0 {
+        b.field_str("parentSpanId", format_span_id_hex(s.parent_span_id))
+    }
+    b.field_str("name", s.name)
+    b.field_i64("kind", s.kind)
+    b.field_str("startTimeUnixNano", fmt_u64(s.start_time_unix_ns))
+    b.field_str("endTimeUnixNano", fmt_u64(s.end_time_unix_ns))
+    b.begin_field_array("attributes")
+    if byte_len(s.attr1_key) > 0 {
+        write_otlp_str_attr(b, s.attr1_key, s.attr1_val)
+    }
+    if byte_len(s.attr2_key) > 0 {
+        write_otlp_str_attr(b, s.attr2_key, s.attr2_val)
+    }
+    if byte_len(s.attr3_key) > 0 {
+        write_otlp_str_attr(b, s.attr3_key, s.attr3_val)
+    }
+    b.end_array()
+    b.begin_field_object("status")
+    b.field_i64("code", s.status_code)
+    if byte_len(s.status_message) > 0 {
+        b.field_str("message", s.status_message)
+    }
+    b.end_object()
+    b.end_object()
+}
+
+/// Bounded pure-Kova OTLP/HTTP JSON batch exporter.
+pub struct OtlpBatchExporter {
+    pub service_name: String,
+    pub service_version: String,
+    pub deployment_env: String,
+    pub max_batch_size: i64,
+    pub dropped_fine_grained: i64,
+    pub dropped_overflow: i64,
+    pub exported_spans: i64,
+    pending: Vec[OtlpSpan],
+}
+
+impl OtlpBatchExporter {
+    pub fn new(
+        service_name: String,
+        service_version: String,
+        deployment_env: String,
+        max_batch_size: i64,
+    ) -> OtlpBatchExporter {
+        let cap = if max_batch_size > 0 { max_batch_size } else { 64 }
+        return OtlpBatchExporter {
+            service_name: service_name,
+            service_version: service_version,
+            deployment_env: deployment_env,
+            max_batch_size: cap,
+            dropped_fine_grained: 0,
+            dropped_overflow: 0,
+            exported_spans: 0,
+            pending: Vec[OtlpSpan].new(),
+        }
+    }
+
+    pub fn pending_len(self) -> i64 {
+        return self.pending.len()
+    }
+
+    /// Record a coarse-grained span into the bounded batch.
+    /// Rejects fine-grained runtime events (TaskSuspend / HeapAlloc / SchedulerTick)
+    /// to prevent OTel span explosion.
+    @io
+    pub fn record_span(mut self, span: OtlpSpan) -> Result[void, OtlpExportErr] {
+        if !is_coarse_span_granularity(span.granularity) {
+            self.dropped_fine_grained += 1
+            return Err(OtlpExportErr.ForbiddenFineGrainedSpan)
+        }
+        if span.trace_id_hi == 0 && span.trace_id_lo == 0 {
+            return Err(OtlpExportErr.InvalidTraceId)
+        }
+        if span.span_id == 0 {
+            return Err(OtlpExportErr.InvalidSpanId)
+        }
+        if self.pending.len() >= self.max_batch_size {
+            self.dropped_overflow += 1
+            return Err(OtlpExportErr.BatchFull)
+        }
+        self.pending.push(span)
+        return Ok(void)
+    }
+
+    /// Encode all currently buffered spans into a valid OTLP/HTTP JSON payload
+    /// (`ExportTraceServiceRequest`) without clearing the buffer.
+    @io
+    pub fn encode_batch_json(self) -> Result[String, OtlpExportErr] {
+        if self.pending.len() == 0 {
+            return Err(OtlpExportErr.EmptyBatch)
+        }
+        let mut b = JsonBuilder.new()
+        b.begin_object()
+        b.begin_field_array("resourceSpans")
+        b.begin_object()
+
+        b.begin_field_object("resource")
+        b.begin_field_array("attributes")
+        write_otlp_str_attr(b, "service.name", self.service_name)
+        write_otlp_str_attr(b, "service.version", self.service_version)
+        write_otlp_str_attr(b, "deployment.environment", self.deployment_env)
+        b.end_array()
+        b.end_object()
+
+        b.begin_field_array("scopeSpans")
+        b.begin_object()
+        b.begin_field_object("scope")
+        b.field_str("name", "kova.x.otel")
+        b.field_str("version", "0.5.1")
+        b.end_object()
+        b.begin_field_array("spans")
+
+        let count = self.pending.len()
+        let mut i = 0
+        while i < count {
+            encode_single_span(b, self.pending.index_get(i))
+            i += 1
+        }
+
+        b.end_array()
+        b.end_object()
+        b.end_array()
+
+        b.end_object()
+        b.end_array()
+        b.end_object()
+        return Ok(b.finish())
+    }
+
+    /// Take the encoded OTLP/HTTP JSON batch and clear the pending buffer.
+    @io
+    pub fn take_batch_json(mut self) -> Result[String, OtlpExportErr] {
+        let payload = try self.encode_batch_json()
+        self.exported_spans += self.pending.len()
+        self.pending.clear()
+        return Ok(payload)
+    }
+
+    /// Flush the current batch over OTLP/HTTP JSON to an endpoint URL (e.g.
+    /// `http://127.0.0.1:4318/v1/traces`). Returns the HTTP status code on success.
+    @io
+    pub fn flush_http_url(mut self, endpoint_url: String) -> Result[i64, OtlpExportErr] {
+        let payload = try self.encode_batch_json()
+        let resp = HttpClient.post_url(endpoint_url, "application/json", payload) catch {
+            return Err(OtlpExportErr.TransportFailed)
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(OtlpExportErr.TransportFailed)
+        }
+        self.exported_spans += self.pending.len()
+        self.pending.clear()
+        return Ok(resp.status)
+    }
+}
