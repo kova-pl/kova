@@ -64,6 +64,10 @@ class BootstrapSourceModesTest(unittest.TestCase):
             host = Path("compiler/opt/persistent_test_host.kova")
             self.assertIn("let limit = ByteSize.b(", (native / host).read_text())
             self.assertIn("let limit = TEST_HOST_MAX_FRAME", (seed / host).read_text())
+            wait_core = Path("runtime/sync/wait_core.kova")
+            self.assertIn("@repr(.c, align: 64)", (native / wait_core).read_text())
+            self.assertIn("@repr(.c)\n@align(64)", (seed / wait_core).read_text())
+            self.assertNotIn("@repr(.c, align: 64)", (seed / wait_core).read_text())
 
 
 if __name__ == "__main__":
