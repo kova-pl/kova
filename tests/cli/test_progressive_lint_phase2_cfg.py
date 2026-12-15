@@ -547,14 +547,14 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_strict_ai_loop_advice_and_lexical_arena_scope(self):
         path = self.source("""
-            import std.mem.{ArenaMgr}
+            import std.mem.{ArenaMgr, ByteSize}
             import std.collections.{Vec}
             struct Node { id: i64 }
 
             @io
             pub fn mixed() -> i64 {
                 let mut total = 0
-                let arena = ArenaMgr.create(4096)
+                let arena = ArenaMgr.create(ByteSize.b(4096))
                 defer arena.destroy()
                 for i in 0..2 { let before = new Node { id: i }; total += before.id }
                 with (mem: arena) {
@@ -567,12 +567,12 @@ fn assertion_test() { builtin.assert(true) }
             @io
             pub fn reused() -> i64 {
                 let mut buffer = Vec[i64].with_capacity(2)
-                defer buffer.destroy()
+                defer buffer.drop()
                 let mut total = 0
                 for i in 0..2 {
                     buffer.clear()
                     buffer.push(i)
-                    let scratch = ArenaMgr.create(4096)
+                    let scratch = ArenaMgr.create(ByteSize.b(4096))
                     defer scratch.destroy()
                     with (mem: scratch) {
                         let item = new Node { id: buffer.len() }
