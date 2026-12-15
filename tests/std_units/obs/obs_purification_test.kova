@@ -5,15 +5,26 @@ import std.mem.{ArenaMgr, ByteSize}
 import std.obs.{
     Counter, Gauge, Histogram, LogFields, Logger, LogLevel, MetricLabel,
     MetricsRegistry, OBS_LOG_RING_CAPACITY, ObsErr, ObsEvent, OtlpMetrics,
-    OtlpMetricsExporter, Span, dropped_logs, emit, emit_bounded, poll_event,
-    set_log_manual_polling, with_log_fields,
+    OtlpHistogramPoint, OtlpMetricPoint, OtlpMetricsExporter, OtlpPointData, ScopedSpan, Span, dropped_logs, emit,
+    emit_bounded, poll_event, set_log_manual_polling, with_log_fields,
 }
 import std.task.{TaskMgr}
 import std.text.{contains}
 import std.time.{Deadline}
 
+extern "C" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+extern "C" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
+extern "C" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+extern "C" fn keel_task_causal_task_id() -> u64
+
+const TEST_MEM_ACQUIRE: i32 = 1
+const TEST_MEM_RELEASE: i32 = 2
+const TEST_MEM_ACQ_REL: i32 = 3
+const TEST_I64_MAX: i64 = 9223372036854775807
+const TEST_I64_MIN: i64 = -9223372036854775807 - 1
+
 fn with_test_arena(check: fn() -> void) {
-    let arena = ArenaMgr.create(ByteSize.b(2097152))
+    let arena = ArenaMgr.create(ByteSize.b(4194304))
     defer arena.destroy()
     with (mem: arena) { check() }
 }
@@ -74,7 +85,7 @@ fn assert_registry_metrics_contract() {
     assert(c2.inc().is_ok())
     assert(c1.value() == 5 && c2.value() == 5)
 
-    // Gauge set + sharded add/inc/dec consistency.
+    // Gauge set + atomic add/inc/dec consistency and overflow boundaries.
     let mut g = registry.gauge("inflight", "Inflight requests", mut labels) catch { assert(false); return }
     assert(g.add(10).is_ok())
     let _ = g.set(42)
@@ -83,6 +94,20 @@ fn assert_registry_metrics_contract() {
     assert(g.dec().is_ok())
     assert(g.add(-12).is_ok())
     assert(g.value() == 30)
+
+    let _ = g.set(TEST_I64_MAX)
+    match g.inc() {
+        Err(ObsErr.Overflow) => {},
+        _ => assert(false),
+    }
+    assert(g.value() == TEST_I64_MAX)
+
+    let _ = g.set(TEST_I64_MIN)
+    match g.dec() {
+        Err(ObsErr.Overflow) => {},
+        _ => assert(false),
+    }
+    assert(g.value() == TEST_I64_MIN)
 
     // Conflicting metric kind must be rejected.
     assert(registry.gauge("api_requests_total", "API requests", mut labels).is_err())
@@ -169,13 +194,386 @@ fn assert_concurrent_sharded_aggregation() {
     assert(registry.export_otlp(ConcurrentOtlpVerifier {}).is_ok())
 }
 
-@test("RAII @unique Span auto-closes on scope exit, prevents double close, and includes parent_id")
+// --- R1 BLOCK #1: Histogram overflow check (count & sum, single & cross-shard) + consistent snapshot ---
+
+fn verify_hist_snapshot_consistent(move snap: OtlpMetrics, expected_value: i64, prev_count_addr: usize) -> void {
+    let OtlpMetrics { metrics: move owned_metrics, .. } = move snap
+    let mut metrics = move owned_metrics
+    assert(metrics.len() == 1)
+    let Some(move metric) = metrics.pop() else { assert(false); metrics.drop(); return }
+    let mut points = move metric.points
+    assert(points.len() == 1)
+    let Some(move point) = points.pop() else { assert(false); points.drop(); metrics.drop(); return }
+    let OtlpMetricPoint { labels: move labels, data: move data, .. } = move point
+    match move data {
+        OtlpPointData.Histogram(move h) => {
+            let OtlpHistogramPoint { bounds: move bounds, bucket_counts: move counts, count: count, sum: sum } = move h
+            let mut bucket_total: i64 = 0
+            let mut i = 0
+            while i < counts.len() {
+                bucket_total += counts.index_get(i)
+                i += 1
+            }
+            // Count, sum, and all buckets must come from the exact same batch of observations.
+            assert(bucket_total == count)
+            assert(sum == count * expected_value)
+            let prev = unsafe { keel_atomic_i64_load(prev_count_addr, TEST_MEM_ACQUIRE) }
+            assert(count >= prev)
+            unsafe { keel_atomic_i64_store(prev_count_addr, count, TEST_MEM_RELEASE) }
+            bounds.drop()
+            counts.drop()
+        },
+        _ => assert(false),
+    }
+    labels.drop()
+    points.drop()
+    metrics.drop()
+}
+
+@test("Histogram detects i64::MAX/MIN sum overflow across shards and exports consistent snapshots")
+fn test_histogram_overflow_and_consistent_snapshot() {
+    with_test_arena(assert_histogram_overflow_and_consistent_snapshot)
+}
+
+fn assert_histogram_overflow_and_consistent_snapshot() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+
+    let mut labels = Vec[MetricLabel].with_capacity(1)
+    defer labels.drop()
+    labels.push(MetricLabel.create("op", "overflow"))
+
+    let mut bounds = Vec[i64].with_capacity(3)
+    defer bounds.drop()
+    for b in [0, 10, 100] { bounds.push(b) }
+
+    // 1. Sequential positive overflow: observe(i64::MAX) then observe(1) must fail and preserve count & sum.
+    let Ok(mut h_pos) = registry.histogram("hist_pos_ovf", "Positive overflow", mut labels, mut bounds) else {
+        assert(false); return
+    }
+    assert(h_pos.observe(TEST_I64_MAX).is_ok())
+    assert(h_pos.count() == 1)
+    assert(h_pos.sum() == TEST_I64_MAX)
+    match h_pos.observe(1) {
+        Err(ObsErr.Overflow) => {},
+        _ => assert(false),
+    }
+    assert(h_pos.count() == 1)
+    assert(h_pos.sum() == TEST_I64_MAX)
+
+    // Cross-shard overflow on the same histogram: 8 child tasks observing 1 must all fail with Overflow.
+    let mut ovf_hits_buf = Vec[i64].with_capacity(8)
+    defer ovf_hits_buf.drop()
+    ovf_hits_buf.push(0)
+    let ovf_hits_addr = builtin.addr(ovf_hits_buf.as_slice().as_ptr())
+
+    let mgr_ovf = TaskMgr.isolated(4, 8)
+    defer mgr_ovf.destroy()
+    let mut w = 0
+    while w < 8 {
+        assert(mgr_ovf.spawn(move || {
+            let mut local_h = h_pos
+            match local_h.observe(1) {
+                Err(ObsErr.Overflow) => {
+                    let _ = unsafe { keel_atomic_i64_fetch_add(ovf_hits_addr, 1, TEST_MEM_ACQ_REL) }
+                },
+                _ => assert(false),
+            }
+        }).is_ok())
+        w += 1
+    }
+    assert(mgr_ovf.join(Deadline.none()))
+    assert(unsafe { keel_atomic_i64_load(ovf_hits_addr, TEST_MEM_ACQUIRE) } == 8)
+    assert(h_pos.count() == 1)
+    assert(h_pos.sum() == TEST_I64_MAX)
+
+    // 2. Negative overflow: observe(i64::MIN) then observe(-1) must fail and preserve count & sum.
+    let Ok(mut h_neg) = registry.histogram("hist_neg_ovf", "Negative overflow", mut labels, mut bounds) else {
+        assert(false); return
+    }
+    assert(h_neg.observe(TEST_I64_MIN).is_ok())
+    match h_neg.observe(-1) {
+        Err(ObsErr.Overflow) => {},
+        _ => assert(false),
+    }
+    assert(h_neg.count() == 1)
+    assert(h_neg.sum() == TEST_I64_MIN)
+
+    // 3. Concurrent snapshot consistency: 4 writers observe 10 while reader repeatedly snapshots.
+    let snap_reg = MetricsRegistry.create()
+    defer snap_reg.destroy()
+    let Ok(h_snap) = snap_reg.histogram("hist_snap", "Snapshot consistency", mut labels, mut bounds) else {
+        assert(false); return
+    }
+    let mut state_buf = Vec[i64].with_capacity(16)
+    defer state_buf.drop()
+    let mut si = 0
+    while si < 16 { state_buf.push(0); si += 1 }
+    let state_base = builtin.addr(state_buf.as_slice().as_ptr())
+    let done_addr = state_base
+    let prev_count_addr = state_base + 64
+
+    let mgr_snap = TaskMgr.isolated(4, 4)
+    defer mgr_snap.destroy()
+    w = 0
+    while w < 4 {
+        assert(mgr_snap.spawn(move || {
+            let mut local_h = h_snap
+            let mut k = 0
+            while k < 400 {
+                assert(local_h.observe(10).is_ok())
+                k += 1
+            }
+            let _ = unsafe { keel_atomic_i64_fetch_add(done_addr, 1, TEST_MEM_ACQ_REL) }
+        }).is_ok())
+        w += 1
+    }
+
+    let mut snaps = 0
+    while snaps < 200 || unsafe { keel_atomic_i64_load(done_addr, TEST_MEM_ACQUIRE) } < 4 {
+        verify_hist_snapshot_consistent(snap_reg.snapshot(), 10, prev_count_addr)
+        snaps += 1
+    }
+    assert(mgr_snap.join(Deadline.none()))
+    verify_hist_snapshot_consistent(snap_reg.snapshot(), 10, prev_count_addr)
+    assert(h_snap.count() == 1600)
+    assert(h_snap.sum() == 16000)
+}
+
+// --- R1 BLOCK #2: Counter cross-shard global overflow + multi-shard task initialization ---
+
+@test("Counter blocks cross-shard i64::MAX overflow and routes child tasks across multiple shards")
+fn test_counter_cross_shard_overflow_and_sharding() {
+    with_test_arena(assert_counter_cross_shard_overflow_and_sharding)
+}
+
+fn assert_counter_cross_shard_overflow_and_sharding() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+
+    let mut labels = Vec[MetricLabel].with_capacity(1)
+    defer labels.drop()
+    labels.push(MetricLabel.create("svc", "counter-ovf"))
+
+    // 1. Main task fills counter to i64::MAX; 8 child tasks must all fail inc() with Overflow
+    //    AND each child task must receive a distinct non-zero runtime owner ID hitting multiple shards.
+    let Ok(mut c_max) = registry.counter("c_global_max", "Global max counter", mut labels) else {
+        assert(false); return
+    }
+    assert(c_max.add(TEST_I64_MAX).is_ok())
+    assert(c_max.value() == TEST_I64_MAX)
+
+    let mut stats_buf = Vec[i64].with_capacity(8)
+    defer stats_buf.drop()
+    stats_buf.push(0)
+    let ovf_count_addr = builtin.addr(stats_buf.as_slice().as_ptr())
+
+    let mgr = TaskMgr.isolated(4, 8)
+    defer mgr.destroy()
+    let mut w = 0
+    while w < 8 {
+        assert(mgr.spawn(move || {
+            let mut local_c = c_max
+            match local_c.inc() {
+                Err(ObsErr.Overflow) => {
+                    let _ = unsafe { keel_atomic_i64_fetch_add(ovf_count_addr, 1, TEST_MEM_ACQ_REL) }
+                },
+                _ => assert(false),
+            }
+            let raw = unsafe { keel_task_causal_task_id() }
+            assert(raw != 0)
+        }).is_ok())
+        w += 1
+    }
+    assert(mgr.join(Deadline.none()))
+    assert(unsafe { keel_atomic_i64_load(ovf_count_addr, TEST_MEM_ACQUIRE) } == 8)
+    assert(c_max.value() == TEST_I64_MAX)
+
+    // 2. Verify exact multi-shard hit distribution (>= 4 distinct shards across 8 child tasks)
+    //    and exact boundary: i64::MAX - 3 with 8 child inc() -> exactly 3 Ok, 5 Overflow.
+    let Ok(mut c_edge) = registry.counter("c_global_edge", "Global edge counter", mut labels) else {
+        assert(false); return
+    }
+    assert(c_edge.add(TEST_I64_MAX - 3).is_ok())
+
+    let mut shard_hits_buf = Vec[i64].with_capacity(24)
+    defer shard_hits_buf.drop()
+    let mut s = 0
+    while s < 24 { shard_hits_buf.push(0); s += 1 }
+    let shard_hits_ptr = builtin.lossy_to[i64](builtin.addr(shard_hits_buf.as_slice().as_ptr()))
+    let ok_addr = builtin.lossy_to[usize](shard_hits_ptr + 16 * 8)
+    let err_addr = builtin.lossy_to[usize](shard_hits_ptr + 17 * 8)
+
+    let mgr2 = TaskMgr.isolated(4, 8)
+    defer mgr2.destroy()
+    w = 0
+    while w < 8 {
+        assert(mgr2.spawn(move || {
+            let mut local_c = c_edge
+            match local_c.inc() {
+                Ok(_) => { let _ = unsafe { keel_atomic_i64_fetch_add(ok_addr, 1, TEST_MEM_ACQ_REL) } },
+                Err(ObsErr.Overflow) => { let _ = unsafe { keel_atomic_i64_fetch_add(err_addr, 1, TEST_MEM_ACQ_REL) } },
+                _ => assert(false),
+            }
+            let raw = unsafe { keel_task_causal_task_id() }
+            assert(raw != 0)
+            let shard = builtin.lossy_to[i64](((raw ^ (raw >> 16) ^ (raw >> 32)) * 2654435761) & 15)
+            let hit_addr = builtin.lossy_to[usize](shard_hits_ptr + shard * 8)
+            let _ = unsafe { keel_atomic_i64_fetch_add(hit_addr, 1, TEST_MEM_ACQ_REL) }
+        }).is_ok())
+        w += 1
+    }
+    assert(mgr2.join(Deadline.none()))
+    assert(unsafe { keel_atomic_i64_load(ok_addr, TEST_MEM_ACQUIRE) } == 3)
+    assert(unsafe { keel_atomic_i64_load(err_addr, TEST_MEM_ACQUIRE) } == 5)
+    assert(c_edge.value() == TEST_I64_MAX)
+
+    let mut distinct_shards = 0
+    s = 0
+    while s < 16 {
+        if unsafe { keel_atomic_i64_load(builtin.lossy_to[usize](shard_hits_ptr + s * 8), TEST_MEM_ACQUIRE) } > 0 {
+            distinct_shards += 1
+        }
+        s += 1
+    }
+    assert(distinct_shards >= 4)
+}
+
+// --- R1 BLOCK #3: Gauge linearizable concurrent set (barrier race + 8-task 500+ rounds) ---
+
+@test("Gauge set is linearizable under barrier-synchronized race and 8-task contention")
+fn test_gauge_linearizable_concurrent_set() {
+    with_test_arena(assert_gauge_linearizable_concurrent_set)
+}
+
+fn assert_gauge_linearizable_concurrent_set() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+
+    let mut labels = Vec[MetricLabel].with_capacity(1)
+    defer labels.drop()
+    labels.push(MetricLabel.create("svc", "gauge-race"))
+
+    // 1. Barrier-synchronized deterministic race: force 2 writers to race set(1) vs set(2)
+    //    from initial value 0 across 200 rounds; value after barrier must ONLY be 1 or 2, NEVER 3.
+    let Ok(g_race) = registry.gauge("g_barrier_race", "Barrier race gauge", mut labels) else {
+        assert(false); return
+    }
+    let mut sync_buf = Vec[i64].with_capacity(32)
+    defer sync_buf.drop()
+    let mut syi = 0
+    while syi < 32 { sync_buf.push(0); syi += 1 }
+    let sync_base = builtin.addr(sync_buf.as_slice().as_ptr())
+    let ready_addr = sync_base
+    let go_addr = sync_base + 64
+    let done_addr = sync_base + 128
+    let bad_addr = sync_base + 192
+
+    let rounds = 200
+    let mgr_race = TaskMgr.isolated(2, 2)
+    defer mgr_race.destroy()
+    assert(mgr_race.spawn(move || {
+        let mut local_g = g_race
+        let mut r = 1
+        while r <= rounds {
+            let _ = unsafe { keel_atomic_i64_fetch_add(ready_addr, 1, TEST_MEM_ACQ_REL) }
+            while unsafe { keel_atomic_i64_load(go_addr, TEST_MEM_ACQUIRE) } < r {}
+            let _ = local_g.set(1)
+            let v = local_g.value()
+            if v != 1 && v != 2 {
+                let _ = unsafe { keel_atomic_i64_fetch_add(bad_addr, 1, TEST_MEM_ACQ_REL) }
+            }
+            let _ = unsafe { keel_atomic_i64_fetch_add(done_addr, 1, TEST_MEM_ACQ_REL) }
+            r += 1
+        }
+    }).is_ok())
+    assert(mgr_race.spawn(move || {
+        let mut local_g = g_race
+        let mut r = 1
+        while r <= rounds {
+            let _ = unsafe { keel_atomic_i64_fetch_add(ready_addr, 1, TEST_MEM_ACQ_REL) }
+            while unsafe { keel_atomic_i64_load(go_addr, TEST_MEM_ACQUIRE) } < r {}
+            let _ = local_g.set(2)
+            let v = local_g.value()
+            if v != 1 && v != 2 {
+                let _ = unsafe { keel_atomic_i64_fetch_add(bad_addr, 1, TEST_MEM_ACQ_REL) }
+            }
+            let _ = unsafe { keel_atomic_i64_fetch_add(done_addr, 1, TEST_MEM_ACQ_REL) }
+            r += 1
+        }
+    }).is_ok())
+
+    let mut r = 1
+    while r <= rounds {
+        while unsafe { keel_atomic_i64_load(ready_addr, TEST_MEM_ACQUIRE) } < r * 2 {}
+        let mut reset_g = g_race
+        let _ = reset_g.set(0)
+        unsafe { keel_atomic_i64_store(go_addr, r, TEST_MEM_RELEASE) }
+        while unsafe { keel_atomic_i64_load(done_addr, TEST_MEM_ACQUIRE) } < r * 2 {}
+        let final_v = g_race.value()
+        assert(final_v == 1 || final_v == 2)
+        r += 1
+    }
+    assert(mgr_race.join(Deadline.none()))
+    assert(unsafe { keel_atomic_i64_load(bad_addr, TEST_MEM_ACQUIRE) } == 0)
+
+    // 2. 8 tasks repeatedly writing only 1 or 2 for 600 rounds each: after own set,
+    //    must NEVER read anything other than 1 or 2 (never 3).
+    let Ok(mut g_many) = registry.gauge("g_8task_set", "8-task concurrent set gauge", mut labels) else {
+        assert(false); return
+    }
+    let _ = g_many.set(1)
+    let mut bad_many_buf = Vec[i64].with_capacity(8)
+    defer bad_many_buf.drop()
+    bad_many_buf.push(0)
+    let bad_many_addr = builtin.addr(bad_many_buf.as_slice().as_ptr())
+
+    let mgr_many = TaskMgr.isolated(4, 8)
+    defer mgr_many.destroy()
+    let mut w = 0
+    while w < 8 {
+        let target: i64 = if (w & 1) == 0 { 1 } else { 2 }
+        assert(mgr_many.spawn(move || {
+            let mut local_g = g_many
+            let mut i = 0
+            while i < 600 {
+                let _ = local_g.set(target)
+                let observed = local_g.value()
+                if observed != 1 && observed != 2 {
+                    let _ = unsafe { keel_atomic_i64_fetch_add(bad_many_addr, 1, TEST_MEM_ACQ_REL) }
+                }
+                i += 1
+            }
+        }).is_ok())
+        w += 1
+    }
+    assert(mgr_many.join(Deadline.none()))
+    assert(unsafe { keel_atomic_i64_load(bad_many_addr, TEST_MEM_ACQUIRE) } == 0)
+    let end_v = g_many.value()
+    assert(end_v == 1 || end_v == 2)
+}
+
+// --- R1 BLOCK #4: Span backward compatibility + @unique ScopedSpan RAII ---
+
+@test("Span retains immutable with_span compatibility while ScopedSpan enforces RAII drop")
 fn test_raii_span_and_parent_id() { with_test_arena(assert_raii_span_and_parent_id) }
 
 fn assert_raii_span_and_parent_id() {
     set_log_manual_polling(true)
     defer set_log_manual_polling(false)
     while poll_event().is_some() {}
+
+    // 0. Backward-compatible immutable Span.start + child + Logger.with_span(child) (mirrors std_t0_ergo_demo:138-145).
+    let legacy_trace = Span.start("request", "trace-compat", "span-1")
+    let legacy_child = legacy_trace.child("database", "span-2")
+    assert(legacy_child.trace_id == "trace-compat" && legacy_child.parent_span_id == "span-1")
+    assert(legacy_child.elapsed_ns() >= 0)
+    let legacy_line = Logger.create(LogLevel.Debug).with_span(legacy_child)
+        .debug_line("query", legacy_child.log_fields())
+    assert(contains(legacy_line, "\"trace_id\":\"trace-compat\""))
+    assert(contains(legacy_line, "\"span_id\":\"span-2\""))
+    assert(contains(legacy_line, "\"span\":\"database\""))
+    assert(contains(legacy_line, "\"parent_id\":\"span-1\""))
 
     let registry = MetricsRegistry.create()
     defer registry.destroy()
@@ -189,13 +587,13 @@ fn assert_raii_span_and_parent_id() {
 
     // 1. Implicit RAII drop at lexical scope exit records duration into Histogram.
     {
-        let _scoped = Span.scoped("db.query", "trace-1", "span-1", hist)
+        let _scoped: ScopedSpan = Span.scoped("db.query", "trace-1", "span-1", hist)
         assert(hist.count() == 0)
     }
     assert(hist.count() == 1)
     assert(hist.sum() >= 0)
 
-    // 2. Explicit close() consumes @unique Span once without double-recording on drop.
+    // 2. Explicit close() consumes @unique ScopedSpan once without double-recording on drop.
     {
         let early = Span.scoped("db.commit", "trace-1", "span-2", hist)
         let elapsed = (move early).close()
@@ -206,14 +604,14 @@ fn assert_raii_span_and_parent_id() {
     // 3. Nested RAII emit-on-close spans + Bug #6 parent_id verification.
     {
         let mut parent = Span.scoped_emit("http.handle", "trace-raii", "span-root")
-        let root_line = Logger.create(LogLevel.Info).with_span(mut parent).info_line("enter", LogFields.empty())
+        let root_line = Logger.create(LogLevel.Info).with_scoped_span(mut parent).info_line("enter", LogFields.empty())
         assert(contains(root_line, "\"trace_id\":\"trace-raii\""))
         assert(contains(root_line, "\"span_id\":\"span-root\""))
         assert(!contains(root_line, "\"parent_id\""))
 
         {
             let mut child = parent.child("sql.exec", "span-child")
-            let child_line = Logger.create(LogLevel.Info).with_span(mut child).info_line("query", LogFields.empty())
+            let child_line = Logger.create(LogLevel.Info).with_scoped_span(mut child).info_line("query", LogFields.empty())
             assert(contains(child_line, "\"trace_id\":\"trace-raii\""))
             assert(contains(child_line, "\"span_id\":\"span-child\""))
             assert(contains(child_line, "\"span\":\"sql.exec\""))
@@ -251,14 +649,14 @@ fn assert_obs_emit_and_bounded_ring() {
     // 1. Structured event emission with fields + scoped task fields + span parent_id.
     with_log_fields(LogFields.empty().str("env", "staging"), || {
         let parent = Span.start("pipeline", "trace-ev", "span-p")
-        let mut child = parent.child("stage", "span-c")
+        let child = parent.child("stage", "span-c")
         let ev = ObsEvent.new("job.completed")
             .with_level(LogLevel.Warn)
             .with_site(77)
             .str("unit", "kova-core")
             .int("count", 3)
             .bool_val("fast", true)
-            .with_span(mut child)
+            .with_span(child)
         let receipt = emit(ev)
         assert(receipt.admitted)
         assert(receipt.log_seq > 0)
