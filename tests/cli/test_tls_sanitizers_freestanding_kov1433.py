@@ -311,6 +311,29 @@ fn read() -> i64 { return cell }
         self.assertRegex(ir, r'(?m)^@[^\n]*cell[^\n]* = internal global i64 (?:0|zeroinitializer)')
         self.assertNotIn("llvm.threadlocal.address", ir)
 
+    def test_thread_local_backend_preflight(self):
+        source = self.source("""package runtime.kov1433
+@thread_local
+let mut cell: i64 = 0
+fn main() -> i64 { return cell }
+""")
+        ir, _ = self.run_command(self.compiler, "check", source, "--emit-llvm", "--backend=direct")
+        self.assertIn("thread_local", ir)
+        _, stderr = self.run_command(self.compiler, "check", source, "--emit-llvm",
+                                     "--backend=direct-strict", status=1)
+        self.assertIn("`@thread_local` requires the LLVM backend", stderr)
+
+    def test_layered_wasm_direct_strict_legacy_route(self):
+        app = self.work / "app"
+        shutil.copytree(ROOT / "tests/wasm/fixtures/layered", app)
+        output = app / "out"
+        _, stderr = self.run_command(
+            self.compiler, "build", app, "--release", "--target=wasm32-unknown-unknown",
+            "--wasm-chunks=layered", "--backend=direct-strict", "--timings", "-o", output,
+        )
+        self.assertIn("backend: direct -> llvm (layered Wasm)", stderr)
+        self.assertTrue((output / "importmap.json").is_file())
+
     def test_thread_local_diagnostics(self):
         package = "package runtime.kov1433\n"
         declaration = "@thread_local\nlet mut cell: i64 = 0\n"
