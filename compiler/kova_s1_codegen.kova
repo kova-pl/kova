@@ -800,18 +800,48 @@ fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String,
     return true
 }
 
-@allow(W1001, reason: "Cache write failure only requires encoding the module again")
-fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) -> Result[void, String] {
-    // Cache I/O is best effort. An unpublished module is a compiler error.
-    let data = kpir_encode(pir) catch error {
-        if let PirError.UnverifiedModule = error { return Err("KPIR cache requires published PIR") }
-        return Ok(void)
+// Request-owned pending data outlives each target's frontend and backend arenas.
+struct KpirPendingEntry {
+    root: String,
+    path: String,
+    data: Bytes,
+}
+struct KpirPendingJournal {
+    arena: ArenaMgr,
+    entries: Vec[KpirPendingEntry],
+}
+
+@allow(W1001, reason: "Cache staging failure only requires encoding the module again")
+fn kpir_stage_readers(journal: KpirPendingJournal, root: String, path: String,
+                      pir: PirModule) -> Result[void, String] {
+    let pending = with (mem: journal.arena) {
+        let data = kpir_encode(pir) catch error {
+            if let PirError.UnverifiedModule = error { return Err("KPIR cache requires published PIR") }
+            return Ok(void)
+        }
+        if data.len() > KPIR_CACHE_LIMIT { data.drop(); return Ok(void) }
+        KpirPendingEntry { root: root + "", path: path + "", data: data }
     }
-    defer data.drop()
-    if data.len() > KPIR_CACHE_LIMIT { return Ok(void) }
-    cache.fs.mkdir_all("kpir") catch { return Ok(void) }
-    cache.fs.write_bytes_atomic(path, data) catch {}
+    journal.entries.push(pending)
     return Ok(void)
+}
+
+@allow(W1001, reason: "Cache publication is best effort after the request succeeds")
+fn kpir_publish_journal(journal: KpirPendingJournal) {
+    for entry in journal.entries {
+        let cache = build_cas_open(entry.root) catch { continue }
+        cache.fs.mkdir_all("kpir") catch { build_cas_close(cache); continue }
+        cache.fs.write_bytes_atomic(entry.path, entry.data) catch {}
+        build_cas_close(cache)
+    }
+}
+
+fn kpir_discard_journal(journal: KpirPendingJournal) {
+    let arena = journal.arena
+    let entries = journal.entries
+    for entry in entries { entry.data.drop() }
+    entries.drop()
+    arena.destroy()
 }
 
 // A read row without its matching current digest cannot support a cache hit.
@@ -909,6 +939,7 @@ fn stage1_capture_program(st: CompilerState, forms: Vec[String], input: String,
 }
 
 fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, cache_root: String, trace: bool,
+                           journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     let pir = program.pir
     let module = try lkp_from_pir(program.declarations, pir)
@@ -929,8 +960,8 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, c
     let status = run(LilPreparedInput { module: module, nodes: program.nodes, thread_local: program.thread_local })
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
     if status == 0 && complete {
-        if let Some(open) = cache {
-            try kpir_save_readers(open, cache_path, pir)
+        if cache.is_some() {
+            if let Some(pending) = journal { try kpir_stage_readers(pending, cache_root, cache_path, pir) }
         }
     }
     return Ok(status)
@@ -987,7 +1018,7 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
     let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
     let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
     let status = with (mem: arena) {
-        stage1_with_pir_codegen(program, path, root, trace, |prepared: LilPreparedInput| -> i64 {
+        stage1_with_pir_codegen(program, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
             return stage1_finish_target(command, opts, project, index, timings, backend,
                 input, testing, library_output, release_cgus, "", todos, Some(prepared))
         })

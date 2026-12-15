@@ -311,6 +311,17 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("pir_default_codegen_finished", result.stdout + result.stderr)
         self.assertEqual(snapshot.read_bytes(), before_failure)
+        # The backend succeeds, but the request fails later when the driver
+        # attempts to publish a depfile over a directory.
+        result = subprocess.run(
+            [str(self.compiler), "build", str(source), "--opt=0",
+             f"--emit-depfile={root}", "-o", str(output)],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cannot write depfile", result.stdout + result.stderr)
+        self.assertIn("pir_default_codegen_finished", result.stdout + result.stderr)
+        self.assertEqual(snapshot.read_bytes(), before_failure)
         self.build_native(source, output)
         self.assertNotEqual(snapshot.read_bytes(), before_failure)
 
