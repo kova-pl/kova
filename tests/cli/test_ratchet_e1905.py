@@ -94,6 +94,14 @@ def check_todo(compiler, directory, environment):
         if "--batch" in arguments:
             assert "[PASS] green other file" in result.stdout, result.stdout
 
+    # Force the KIR adapter. Both strings originate in frontend storage and
+    # must survive teardown, linking and the isolated child invocation.
+    source.write_text(TESTS.replace("known trap", "缺陷 🚧").replace("the contract is pending", "依赖待修复"))
+    legacy = dict(environment, KEEL_FRONTEND_CACHE="1")
+    result = run((compiler, "test", source), directory, legacy, expected=0)
+    assert "[TODO/XFAIL] 缺陷 🚧: 依赖待修复" in result.stdout, result.stdout
+    assert result.stdout.count("[TODO/XFAIL]") == 2, result.stdout
+
     source.write_text(TESTS.replace(TRAP, "assert(true)"))
     result = run((compiler, "test", source), directory, environment, expected=1)
     assert "E0829" in result.stderr and "Remove `todo:`" in result.stderr, result.stderr

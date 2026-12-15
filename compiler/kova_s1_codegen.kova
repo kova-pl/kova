@@ -605,17 +605,28 @@ fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -
     return status
 }
 
+// Called in the request allocator while frontend strings are still live.
+// As in lsp_copy_server, concatenation allocates text in the current arena.
+fn stage1_copy_test_manifest(source: Vec[TestTodoCase], output: Vec[TestTodoCase]) {
+    for item in source {
+        output.push(TestTodoCase {
+            index: item.index, name: item.name + "", reason: item.reason + "", file: item.file + "",
+            line: item.line, col: item.col, offset: item.offset, length: item.length,
+        })
+    }
+}
+
 @allow(W1210, reason: "Frontend scratch scales with the package and retires after copying KIR")
 fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: CliOptions,
-                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase],
-                            test_frontend_arena: Option[ArenaMgr]) -> String {
+                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase]) -> String {
     let mut kir_buf = Bytes.try_with_capacity(0) catch { return "" }
     defer kir_buf.drop()
     let mut loaded_buf = Bytes.try_with_capacity(0) catch { return "" }
     defer loaded_buf.drop()
-    let frontend_arena = test_frontend_arena ?? { ArenaMgr.create(ByteSize.b(9223372036854775807)) }
+    let frontend_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
+    let pending = with (mem: frontend_arena) { Vec[TestTodoCase].new() }
     let copy_ok = with (mem: frontend_arena) {
-        let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos))
+        let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(pending))
         let mut ok_append = emitted != ""
         if ok_append {
             kir_buf.append_str(emitted) catch { ok_append = false }
@@ -628,7 +639,8 @@ fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: Cl
         ok_append
     }
     host_reset_loaded_sources(project)
-    if !testing { frontend_arena.destroy() }
+    if copy_ok { stage1_copy_test_manifest(pending, todos) }
+    frontend_arena.destroy()
     stage1_restore_loaded_sources(project, loaded_buf)
     if !copy_ok { return "" }
     return (kir_buf.to_str() catch { return "" }) + ""
@@ -888,17 +900,13 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
             else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
     let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
-    // TODO test metadata borrows frontend strings through the test run.
-    let test_frontend_arena: Option[ArenaMgr] =
-        if testing { Some(ArenaMgr.create(ByteSize.b(9223372036854775807))) } else { None }
-    defer { if let Some(arena) = test_frontend_arena { arena.destroy() } }
     let todos = Vec[TestTodoCase].new()
     defer todos.drop()
     let kir = if cache_mode == 1 {
         capture_frontend_timings(opts.frontend, timings)
         unsafe { host_frontend_kir(opts.frontend) }
     } else {
-        stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open, todos, test_frontend_arena)
+        stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open, todos)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
