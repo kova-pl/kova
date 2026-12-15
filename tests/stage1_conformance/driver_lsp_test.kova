@@ -1,7 +1,7 @@
 package kova_stage1
 
-// Copy this file and the Stage-1 modules into a private directory and
-// remove the CLI main from kova_s1.kova and build with --self-link.
+// Copy this file and the Stage-1 modules into a private directory.
+// Remove the CLI main and its @allow from kova_s1.kova, then build with --self-link.
 // --header prints the C99 fixture for
 // `cc -std=c99 -pedantic-errors -x c -fsyntax-only -`.
 import driver_lsp
@@ -223,15 +223,51 @@ fn test_c_errors() {
     exports.push(CHeaderExport { symbol: "api", result: "void", params: Vec[CHeaderField].new() })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate exports")
 }
+@cfg(target_os: "macos")
+extern "C" fn malloc_size(address: i64) -> usize
+
+struct TestCompilerAllocation {
+    address: i64,
+    name: String,
+}
+
+fn test_compiler_allocations(st: CompilerState) -> [7]TestCompilerAllocation {
+    return [
+        TestCompilerAllocation { address: st.slots, name: "CompilerState slab" },
+        TestCompilerAllocation { address: st_slot(st, ST_SUB_EFFECTS), name: "effects sub-state" },
+        TestCompilerAllocation { address: st_slot(st, ST_SUB_IMPORTS), name: "imports sub-state" },
+        TestCompilerAllocation { address: st_slot(st, ST_SUB_DIAGS), name: "diagnostics sub-state" },
+        TestCompilerAllocation { address: st_slot(st, ST_SUB_COMPTIME), name: "comptime sub-state" },
+        TestCompilerAllocation { address: st_slot(st, ST_SUB_CODEGEN), name: "codegen sub-state" },
+        TestCompilerAllocation { address: st_slot(st, ST_SUB_SESSION), name: "session sub-state" },
+    ]
+}
+
+// Query allocator metadata for the saved addresses without reading freed memory.
+@cfg(target_os: "macos")
+fn test_compiler_allocation_liveness(allocations: [7]TestCompilerAllocation, expected_live: bool) {
+    for allocation in allocations {
+        let live = (unsafe { malloc_size(allocation.address) }) != 0
+        if live != expected_live {
+            let message = if expected_live { "expected live " } else { "lsp_semantic_destroy did not release " }
+            assert_msg(false, message + allocation.name)
+        }
+    }
+}
+
+@cfg(target_os: "linux")
+fn test_compiler_allocation_liveness(_allocations: [7]TestCompilerAllocation, _expected_live: bool) {}
+
+@cfg(target_os: "windows")
+fn test_compiler_allocation_liveness(_allocations: [7]TestCompilerAllocation, _expected_live: bool) {}
+
 fn test_semantic_repeated_open_destroy() {
     let docs = Vec[LspDocument].new()
     defer docs.drop()
-    let path = "/tmp/kov1553_lsp_lifecycle_test.kova"
     let uri = "file:///tmp/kov1553_lsp_lifecycle_test.kova"
+    let path = lsp_path_for(uri)
     let source = "package sample\nfn add(a: i64, b: i64) -> i64 { return a + b }\nfn main() -> i64 { return add(1, 2) }\n"
     docs.push(LspDocument { uri: uri, version: 1, text: source })
-    // Repeated direct open/destroy verifies st_free(st) releases the slab and
-    // 6 calloc sub-states without double-free or use-after-free across cycles.
     for iter in 0..32 {
         let scratch = ArenaMgr.create(ByteSize.b(67108864))
         defer scratch.destroy()
@@ -240,7 +276,10 @@ fn test_semantic_repeated_open_destroy() {
             assert_msg(semantic.state.slots != 0, "opened CompilerState slab handle must be non-null")
             assert_msg(semantic.symbols.len() >= 2, "expected parsed symbols on iteration")
             assert_msg(semantic.references.len() >= 1, "expected semantic references on iteration")
+            let allocations = test_compiler_allocations(semantic.state)
+            test_compiler_allocation_liveness(allocations, true)
             lsp_semantic_destroy(semantic)
+            test_compiler_allocation_liveness(allocations, false)
         }
     }
     // Repeated end-to-end lsp_semantic_query cycles through lsp_semantic_open + defer lsp_semantic_destroy.
