@@ -247,7 +247,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("macos-15", self.text.split("  prebuilt-suites:\n", 1)[1]
                          .split("\n  linux-x64-build:\n", 1)[0])
 
-    def test_macos_build_runs_smoke_suite_with_or_without_stage0(self):
+    def test_macos_build_runs_smoke_suite_only_with_prebuilt_stage0(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
         names = [step.get("name") for step in steps]
         setup = steps[names.index("Install prebuilt Kova")]
@@ -260,10 +260,9 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertIn("steps.restore-stage1-exe.outputs.hit != 'true'", setup["if"])
         self.assertEqual(prepare["if"], "steps.setup-kova.outcome == 'success'")
         self.assertNotIn("continue-on-error", smoke)
-        self.assertEqual(smoke["if"], "inputs.warm_only != true")
+        self.assertEqual(smoke["if"], "inputs.warm_only != true && steps.prebuilt.outcome == 'success'")
         for name in ("KOVA", "KOVA_BIN"):
-            self.assertIn("steps.prebuilt.outputs.kova ||", smoke["env"][name])
-            self.assertIn("env.BUILD_DIR", smoke["env"][name])
+            self.assertEqual(smoke["env"][name], "${{ steps.prebuilt.outputs.kova }}")
         self.assertEqual(smoke["env"]["KEEL_SOURCE_ROOT"], "${{ github.workspace }}")
         self.assertEqual(smoke["run"], prebuilt_smoke["run"])
         self.assertLess(names.index("Install prebuilt Kova"), names.index(smoke["name"]))
