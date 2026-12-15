@@ -1,0 +1,64 @@
+package kova_stage1
+
+import v2_contracts
+import v2_program
+import v2_lower
+import pir_abi_image
+import stage1.pir.pir_publish.{pir_verify_and_publish_v2}
+import stage1.pir.pir_bytes.{pir_append_digest, pir_append_word}
+import stage1.pir.pir_hash.{pir_hash_validated_body}
+import stage1.pir.pir_model.{pir_digest_eq}
+import std.bytes.{Bytes}
+import std.crypto.{blake3_hex_bytes}
+import std.encoding.{ByteString}
+import std.text.{byte_len}
+
+// Identity binds the verified body, declaration reads, ABI and target.
+fn v2_verified_identity(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[String, String] {
+    let abi = program.declarations
+    if abi.version != 2 || abi.functions.len() != 1 || abi.types.len() != 22 || !abi.globals.is_empty() || program.thread_local {
+        return Err("unsupported V2 ABI")
+    }
+    let f = abi.functions.index_get(0)
+    if f.signature.name != "main" || f.signature.result != 5 || !f.signature.params.is_empty() || f.is_extern || f.is_imported || abi.types.index_get(5).kind != "i64" {
+        return Err("invalid V2 main ABI")
+    }
+    let pools = program.pir.read_pools()
+    if pools.pods.len() != 1 { return Err("invalid V2 pod count") }
+    let pod = pools.pods.index_get(0)
+    let digest = pir_hash_validated_body(pools, pod) catch { return Err("cannot hash V2 body") }
+    if !pir_digest_eq(digest, pod.body_blake3) { return Err("V2 body digest mismatch") }
+    let mut bytes = Bytes.new()
+    defer bytes.drop()
+    bytes.append_str("kova.v2.verified.v1") catch { return Err("cannot allocate identity") }
+    bytes.append_str(v2_program_identity(config)) catch { return Err("cannot allocate identity") }
+    pir_append_digest(mut bytes, digest) catch { return Err("cannot allocate identity") }
+    for ty in abi.types {
+        pir_append_word(mut bytes, builtin.bitcast[u64](byte_len(ty.kind)), 8) catch { return Err("cannot allocate identity") }
+        bytes.append_str(ty.kind) catch { return Err("cannot allocate identity") }
+        pir_append_word(mut bytes, builtin.bitcast[u64](ty.abi_slot), 8) catch { return Err("cannot allocate identity") }
+    }
+    for read in pools.decl_reads {
+        pir_append_word(mut bytes, builtin.to[u64](read.len), 8) catch { return Err("cannot allocate identity") }
+        let name = pools.content.slice(builtin.to[i64](read.start), builtin.to[i64](read.start) + builtin.to[i64](read.len)) catch { return Err("invalid declaration read") }
+        defer name.drop()
+        bytes.append_bytes(name) catch { return Err("cannot allocate identity") }
+        pir_append_digest(mut bytes, read.digest) catch { return Err("cannot allocate identity") }
+    }
+    return Ok(blake3_hex_bytes(ByteString.from_bytes(bytes)))
+}
+
+fn v2_verify(image: V2PirImage, config: V2CodegenConfig) -> Result[Stage1VerifiedProgram, String] {
+    pir_verify_and_publish_v2(image.pir) catch { v2_drop_image(image); return Err("V2 PIR verification failed") }
+    let mut program = Stage1VerifiedProgram { pir: image.pir, declarations: image.declarations, thread_local: image.thread_local,
+        digests: image.digests, trace_memory: config.trace_memory, identity: "" }
+    program.identity = v2_verified_identity(program, config) catch { v2_drop_image(image); return Err("V2 identity verification failed") }
+    return Ok(program)
+}
+
+fn v2_check_program(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[void, String] {
+    if !program.pir.is_publishable() { return Err("V2 PIR is not verified") }
+    let identity = try v2_verified_identity(program, config)
+    if identity != program.identity { return Err("V2 program identity mismatch") }
+    return Ok(void)
+}
