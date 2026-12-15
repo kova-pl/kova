@@ -1,3 +1,4 @@
+import std.json
 import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
@@ -44,7 +45,7 @@ fn verify_contiguous_vec() -> void {
     assert_eq(values[97].marker.to[i64](), 7)
     assert_eq(values[97].value, 4242)
     let mut sum = 0
-    for item in values {
+    for item in values.as_slice() {
         sum += item.value
     }
     assert_eq(sum, 29106)
@@ -65,7 +66,8 @@ fn vec_arena_bytes() -> i64 {
     defer arena.destroy()
     let before = arena.used()
     with (mem: arena) {
-        let mut values = Vec[Slot].with_capacity(2)
+        let mut values = Vec[Slot].with_capacity_in(2, arena)
+        defer values.drop()
         let mut index = 0
         while index < 80 {
             values.push(Slot { marker: (index % 255).truncate[u8](), value: index })
@@ -78,14 +80,14 @@ fn vec_arena_bytes() -> i64 {
 }
 
 fn verify_hash_map() {
-    let mut counts = HashMap[String, i64].create()
+    let mut counts = HashMap[String, i64].new()
     defer counts.drop()
     counts["alpha"] = 1
     counts["beta"] = 2
     counts["alpha"] = 7
     assert_eq(counts.len(), 2)
     assert_eq(counts["alpha"], 7)
-    assert_eq(counts.get("beta") ?? 0, 2)
+    assert_eq(match counts.get("beta") { Some(value) => value[0], None => 0, }, 2)
 
     let mut index = 0
     while index < 96 {
@@ -131,15 +133,16 @@ fn verify_hash_map() {
 
     let mut total = 0
     let mut iterated = 0
-    for (key, value) in counts {
-        require("map iteration returns its key", key.len() > 0)
-        total += value
+    while iterated < counts.iter_len() {
+        let entry = counts.iter_get(iterated)
+        require("map iteration returns its key", entry.key.len() > 0)
+        total += entry.value
         iterated += 1
     }
     require("map iteration covers every dense entry", iterated == counts.len())
     assert_eq(total, 9161)
 
-    let mut labels = HashMap[i64, String].create()
+    let mut labels = HashMap[i64, String].new()
     defer labels.drop()
     labels[42] = "answer"
     labels[7] = "week"
@@ -147,11 +150,12 @@ fn verify_hash_map() {
     labels[42] = "updated"
     require("integer map subscript updates a string", labels[42] == "updated")
     labels.clear()
-    require("map clear retains an empty table", labels.is_empty() && labels.get(42) == None)
+    require("map clear retains an empty table", labels.is_empty() &&
+        match labels.get(42) { None => true, Some(_) => false, })
 
     let before = map_arena_bytes()
     let after = map_arena_bytes()
-    require("map arena footprint is flat", before == after && before > 0)
+    require("map key arena footprint is flat", before == after && before > 0)
 }
 
 fn map_arena_bytes() -> i64 {
@@ -159,13 +163,13 @@ fn map_arena_bytes() -> i64 {
     defer arena.destroy()
     let before = arena.used()
     with (mem: arena) {
-        let mut values = HashMap[String, i64].create()
-        let mut index = 0
-        while index < 70 {
+        let mut values = HashMap[String, i64].new()
+        defer values.drop()
+        for index in 0..70 {
             values["arena-" + fmt_i64(index)] = index
-            index += 1
         }
-        require("scoped map is arena backed", values.is_arena_backed())
+        require("map owns its storage outside the arena", !values.is_arena_backed())
+        require("map accommodates every key", values.bucket_capacity() >= 70)
         assert_eq(values["arena-69"], 69)
     }
     return arena.used() - before
@@ -176,16 +180,20 @@ fn verify_hash_map_tombstone_churn() {
     defer arena.destroy()
     let before = arena.used()
     with (mem: arena) {
-        let mut cache = HashMap[i64, i64].create()
+        let mut cache = HashMap[i64, i64].new()
+        defer cache.drop()
         cache[0] = 1
+        let capacity = cache.bucket_capacity()
         let mut cycle = 0
         while cycle < 5000 {
             let key = cycle + 1
-            cache[key] = cycle
+            let value = cycle
+            cache[key] = value
             assert_eq(cache.remove(key) ?? -1, cycle)
             cycle += 1
         }
         assert_eq(cache[0], 1)
+        assert_eq(cache.bucket_capacity(), capacity)
         require("hash map tombstone churn keeps arena usage bounded", arena.used() - before < 8192)
     }
 }
@@ -235,35 +243,23 @@ fn verify_closure_router() -> Result[void, HttpErr] {
     return Ok(void)
 }
 
-fn binary_payload() -> Option[Bytes] {
-    let payload = Bytes.create() catch { return None }
-    let bytes: []u8 = [0, 75, 0, 255, 0]
-    let mut index = 0
-    while index < bytes.len() {
-        payload.push_byte(bytes[index]) catch {
-            payload.drop()
-            return None
-        }
-        index += 1
-    }
-    return Some(payload)
-}
-
-fn verify_binary_bytes(payload: Bytes, actual: Bytes, label: String) -> bool {
+fn verify_binary_bytes(payload: []u8, actual: []u8) -> bool {
     if actual.len() != payload.len() { return false }
     let mut index = 0
     while index < payload.len() {
-        let Some(expected) = payload.at(index) else { return false }
-        let Some(found) = actual.at(index) else { return false }
-        if expected != found { return false }
+        if payload[index] != actual[index] { return false }
         index += 1
     }
     return true
 }
 
 fn verify_atomic_bytes() -> Result[void, FsErr] {
-    let Some(payload) = binary_payload() else { return Err(FsErr.Other) }
+    let mut payload = Bytes.new()
     defer payload.drop()
+    let bytes: []u8 = [0, 75, 0, 255, 0]
+    for byte in bytes {
+        payload.push_byte(byte) catch { return Err(FsErr.Other) }
+    }
 
     let fs = try OsFs.open(".")
     defer fs.destroy()
@@ -273,19 +269,19 @@ fn verify_atomic_bytes() -> Result[void, FsErr] {
         fs.remove(path) catch {}
         fs.remove(directory) catch {}
     }
-    try fs.write_bytes_atomic(path, payload)
+    try fs.write_bytes_atomic(path, mut payload)
     let from_os = try fs.read_bytes(path, ByteSize.b(builtin.lossy_to[u64](payload.len())))
     defer from_os.drop()
-    require("OsFs preserves embedded NUL bytes", verify_binary_bytes(payload, from_os, "OsFs"))
+    require("OsFs preserves embedded NUL bytes", verify_binary_bytes(bytes, from_os.as_slice()))
 
     let created = try ScopedTempFile.create(".")
     let file = move created
     defer file.close()
-    try file.write_bytes_atomic(payload)
+    try file.write_bytes_atomic(mut payload)
     let from_temp = try file.read_bytes(ByteSize.b(builtin.lossy_to[u64](payload.len())))
     defer from_temp.drop()
     require("ScopedTempFile preserves embedded NUL bytes",
-        verify_binary_bytes(payload, from_temp, "ScopedTempFile"))
+        verify_binary_bytes(bytes, from_temp.as_slice()))
     return Ok(void)
 }
 
@@ -301,22 +297,26 @@ fn verify_derived_json() -> Result[void, String] {
     require("derived Debug is available", order.debug_str() ==
         "Order { id: 42, label: \"line\\n\\\"slash\\\\\", quantity: 3, active: true }")
 
-    let mut orders = Vec[Order].create()
+    let mut orders = Vec[Order].new()
     defer orders.drop()
     orders.push(order)
     orders.push(Order { id: 7, label: "second", quantity: 1, active: false })
-    assert_eq(orders[0].id, 42)
-    assert_eq(orders[1].quantity, 1)
+    let items = orders.as_slice()
+    assert_eq(items[0].id, 42)
+    assert_eq(items[1].quantity, 1)
 
-    let mut by_label = HashMap[String, Order].create()
+    let mut by_label = HashMap[String, Order].new()
     defer by_label.drop()
-    by_label[order.label] = order
-    by_label["second"] = orders[1]
-    assert_eq(by_label[order.label].id, 42)
+    let Some(move second) = orders.pop() else { return Err("missing second order") }
+    let Some(move first) = orders.pop() else { return Err("missing first order") }
+    by_label[decoded.label] = first
+    by_label["second"] = second
+    assert_eq(by_label[decoded.label].id, 42)
     require("derived map subscript returns the stored value", by_label["second"].label == "second")
     let mut seen = 0
-    for (label, value) in by_label {
-        require("derived map value keeps its key", label == value.label)
+    while seen < by_label.iter_len() {
+        let entry = by_label.iter_get(seen)
+        require("derived map value keeps its key", entry.key == entry.value.label)
         seen += 1
     }
     assert_eq(seen, 2)
