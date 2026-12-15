@@ -1,5 +1,6 @@
 """L3 migration of tests/test_lint_check.cpp through the public kova CLI."""
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -60,23 +61,37 @@ AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nstruct 
 LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 
 def cleanup_temp_directory(directory):
-    """Clean up a TemporaryDirectory, retrying transient Windows WinError 32 locks."""
-    if os.name != 'nt':
-        directory.cleanup()
-        return
+    """Retry transient Windows sharing violations and nonempty POSIX directories."""
     delays = (0.05, 0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5)
     for attempt in range(len(delays) + 1):
         try:
             directory.cleanup()
             return
-        except PermissionError as error:
-            if getattr(error, 'winerror', None) != 32 or attempt == len(delays):
+        except OSError as error:
+            retryable = (
+                os.name == 'nt' and isinstance(error, PermissionError)
+                and getattr(error, 'winerror', None) == 32
+            ) or (os.name == 'posix' and error.errno == errno.ENOTEMPTY)
+            if not retryable or attempt == len(delays):
                 raise
             time.sleep(delays[attempt])
 
 
 class CleanupTempDirectoryTests(unittest.TestCase):
-    """Verify bounded Windows WinError 32 retry behavior during tearDown cleanup."""
+    """Verify bounded retries during tearDown cleanup."""
+
+    def test_retries_transient_enotempty_on_posix(self):
+        directory = mock.Mock()
+        directory.cleanup.side_effect = [
+            OSError(errno.ENOTEMPTY, 'Directory not empty', 'kova'),
+            OSError(errno.ENOTEMPTY, 'Directory not empty', 'kova'),
+            None,
+        ]
+
+        with mock.patch.object(os, 'name', 'posix'), mock.patch.object(time, 'sleep') as sleep:
+            cleanup_temp_directory(directory)
+        self.assertEqual(directory.cleanup.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.05), mock.call(0.1)])
 
     def test_retries_transient_winerror_32_on_windows(self):
         attempts = 0
