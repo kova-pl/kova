@@ -14,7 +14,31 @@ compilation, verification, LLVM and Direct after releasing the frontend arena.
 KPIR is the wire format. KIR remains an explicit export and compatibility
 format. LKP, LLVM IR and machine lowering belong inside adapters.
 
-## Current implementation and limits
+## Opt-in native PIR pipeline
+
+Read [the module contracts](Interfaces.md) and [the signature manifest](Interfaces.tsv).
+For a local smoke test from the repository root, run
+
+```sh
+d=$(mktemp -d)
+echo 'fn main() -> i64 { return (5 + 4) * 6 - 12 }' > "$d/main.kova"
+KOVA_PIR_PIPELINE=1 KOVA_STAGE_MEM_TRACE=1 build/kova build "$d/main.kova" --opt=2 -o "$d/main"
+"$d/main" || test "$?" -eq 42
+KOVA_PIR_PIPELINE=1 build/kova build "$d/main.kova" --emit-obj --backend=direct-strict --target=x86_64-unknown-linux-gnu -o "$d/main.o"
+```
+
+The opt-in route accepts a native build with explicit output, one no-argument
+`main` returning an i64 expression over integer literals, parentheses and
+checked addition, subtraction or multiplication. It rejects unsupported inputs.
+After typed capture and verification, the driver releases frontend storage
+before checking the closed expression and opening the selected code generator.
+Direct supports x86-64 ELF and COFF and uses a single CGU cache. LLVM object
+reuse is disabled until a reliable linked-toolchain identity is available.
+Shared lowering consumes typed expression IDs. The parser still creates some
+temporary text while constructing those facts. General control flow, calls,
+ownership lowering, KPIR reload and the IDE service still need integration.
+
+## Default pipeline and limits
 
 - The integer slab is gone. Seven scope types expose typed records. The
   frontend collects declarations, drains a growing body queue, verifies

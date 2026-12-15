@@ -8,7 +8,8 @@ defines the shared tables, handles and configuration.
 `in`, `take`, `R[T]` and legacy bridge entries have no role in the v2 ABI.
 
 The first executable profile has one argument-free `main` returning an
-`i64` literal. The direct profile targets x86-64 Linux ELF and Windows COFF.
+`i64` expression of integer literals, parentheses, addition, subtraction and
+multiplication. An overflowing intermediate result rejects the build. The direct profile targets x86-64 Linux ELF and Windows COFF.
 Other shapes require explicit support through every affected stage. The
 legacy compiler may still implement other commands outside this route.
 
@@ -55,7 +56,7 @@ also update the manifest and its tests.
 | Lowering | `v2_lower.kova`, `pir_abi_image.kova` | `v2_lower` builds the ABI once in the program arena, retains only read dependencies and writes self-contained pools in stable declaration order and detaches metadata | No unresolved references, missing bodies or silently discarded executable facts |
 | Optimizer | `v2_optimize.kova`, `pir/pir_opt*.kova` | Validate, borrow exclusively, transform and return the change count | O0 has zero changes. A changed body needs a fresh digest and final verification |
 | Verifier | `v2_verify.kova`, `pir/pir_publish.kova` | Validate pools, semantics and ABI. Consume the image to produce one verified owner | Reject damaged operands, stale body hashes, invalid targets and unsupported profiles |
-| Formal verification | `v2_formal.kova` | Inspect immutable verified pools and return the number of established obligations | The first proof checks a single constant return. Unmodeled behavior must fail closed |
+| Formal verification | `v2_formal.kova` | Inspect immutable verified pools and return the number of established obligations | Exact evaluation checks the closed integer computation, including intermediates. Unmodeled behavior must fail closed |
 | CGU and cache | `v2_cache.kova`, `pir/kpir_*.kova` | Plan one contiguous pod range, materialize a hit or commit a staged object | Missing or corrupt cache data is a miss. Staging I/O failures propagate |
 | LLVM | `v2_llvm.kova`, LLVM-private lowering | Borrow the verified program, unit, config and worker service. Emit to a fresh path | Verify the selected native ABI and release private LLVM handles on every exit |
 | Direct | `v2_direct.kova`, target writers | Preflight without side effects. Emit only a supported object to staging | DirectStrict rejects unsupported targets or options without fallback |
@@ -87,7 +88,7 @@ create a second right to release its underlying storage.
 | Domain | What stays live | End of lifetime |
 |---|---|---|
 | Request | Immutable config, output paths, diagnostics, pending depfile and reader journals | Resolve pending outputs and stop all work before closing request storage |
-| `V2FrontendMgr` | Parser tables, HIR bodies and their local IDs. Typed HIR owns its declarations, sites and effects and borrows bodies, digests and reads | Drop the typed view inside the callback. Retire parser-owned rows, then close immediately after verification or snapshot capture |
+| `V2FrontendMgr` | Parser tables, HIR bodies and their local IDs. Typed HIR owns its sites and effects and borrows the entry signature, bodies, digests and reads | Drop the typed view inside the callback. Retire parser-owned rows, then close immediately after verification or snapshot capture |
 | `V2AnalysisMgr` | The snapshot owns copied site strings, offsets and revision | Drop snapshot rows, then close its manager after the last query |
 | `V2ProgramMgr` | Detached declaration strings, signatures, file map, read digests and program identity. `PirModule` separately owns its pools | Drop the program before closing the manager. A borrowed arena remains with its caller |
 | `V2WorkerMgr` | Private emitter work, temporary result strings, link inputs and staging | Finish publication and optional cache commit, release external resources and remove staging before closing. Detach results that need to outlive the worker |
@@ -104,7 +105,11 @@ retain a view after `stage1_destroy_program`.
 The ABI primitive table assigns `i64` slot 5. PIR uses local operand IDs.
 In the initial profile, operand 0 is the `i64` type, 1 is `fn()->i64`, 2 is
 the symbol `main`, 3 is an eight-byte little-endian literal, and 4 references
-SSA value 0. The pod emits `PIR_CONST` followed by `PIR_RETURN`. For content
+SSA value 0. A single straight-line pod defines values in instruction order
+using `PIR_CONST`, `PIR_ADD`, `PIR_SUB` and `PIR_MUL`. Each arithmetic
+operand refers to a prior definition. The sole terminator is `PIR_RETURN`.
+LLVM emits these operations as SSA. Direct folds the closed computation to
+one immediate. Neither backend can rely on parser storage. For content
 operands, `lo` is the byte offset and `hi` is the byte count. A value operand
 uses `lo` as its local ID and zero for `hi`.
 
@@ -134,17 +139,16 @@ python3 experiments/compiler-rewrite/interfaces_probe.py
 
 The first command checks the manifest, dependency boundaries and publication
 visibility in source. The second prepares an isolated portable seed tree and
-builds two callers. One checks target identity, including ambiguous separators
+builds four callers. One checks target identity, including ambiguous separators
 and non-ASCII labels. The other creates synthetic typed HIR, exercises real
 lowering, optimization and verification, closes the frontend and checks an
 arena reference becomes invalid. After allocation churn it reads metadata,
-a declaration digest, a formal proof and IDE answers. It also checks incomplete
+a declaration digest, a formal proof and IDE answers. The other two exercise
+IDE snapshots and owned, borrowed and size-limited memory managers. It also checks incomplete
 HIR, malformed returns, changed ABI, stale revisions and revoked publication.
 
-These probes leave CLI capture, actual emitted bytes, cache invalidation,
-linking, full IDE routing and native bootstrap to integration tests. For that
-acceptance use at least two distinct literal values and both optimization
-levels. Trace frontend release before backend entry. Compare cold and warm
-objects byte-for-byte, reject a mismatched target, and inject publication
-failure with an existing output. Validate the target format and runtime exit
-status on a matching host.
+The CLI tests in `tests/cli/test_v2_pipeline.py` compile source at O0 and O2,
+execute native LLVM programs, inspect ELF and COFF instructions, compare cold
+and warm objects, corrupt cache references and inject publication failures.
+The tests also distinguish strict Direct rejection from permissive fallback.
+Full IDE routing and original-source bootstrap are separate acceptance gates.
