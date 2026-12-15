@@ -1,0 +1,79 @@
+package kova_stage1
+
+import v2_contracts
+import v2_memory
+import std.collections.{Vec}
+import std.mem.{ByteSize}
+import std.json.{JsonBuilder}
+
+// Owns the independently allocated site table and its strings. The caller
+// must drop it exactly once, after the final query has finished.
+struct V2AnalysisSnapshot {
+    manager: V2AnalysisMgr,
+    revision: i64,
+    complete: bool,
+    sites: Vec[V2SemanticSite],
+}
+
+fn v2_freeze_analysis(hir: V2TypedHir, revision: i64) -> Result[V2AnalysisSnapshot, String] {
+    for site in hir.sites {
+        if site.path == "" || site.start < 0 || site.end <= site.start {
+            return Err("invalid analysis site span")
+        }
+    }
+    let manager = try v2_open_analysis(ByteSize.b(268435456))
+    // String concatenation materializes each string in the active manager;
+    // retaining a site from the frontend would leave a dangling borrow.
+    let sites = with (mem: manager.arena) {
+        let copy = Vec[V2SemanticSite].new()
+        for site in hir.sites {
+            copy.push(V2SemanticSite { path: site.path + "", start: site.start, end: site.end,
+                symbol: site.symbol + "", type_name: site.type_name + "", kind: site.kind + "" })
+        }
+        copy
+    }
+    return Ok(V2AnalysisSnapshot { manager: manager, revision: revision, complete: hir.complete, sites: sites })
+}
+
+// The returned JSON is allocated in the caller's current scope. A missing hit
+// is explicit and carries completeness, so a partial index cannot masquerade
+// as a complete negative answer. Spans are half-open byte offsets.
+fn v2_query_analysis(snapshot: V2AnalysisSnapshot, revision: i64, path: String, offset: i64,
+    operation: String) -> Result[String, String] {
+    if revision != snapshot.revision { return Err("stale analysis revision") }
+    if offset < 0 { return Err("invalid analysis offset") }
+    if operation != "definition" && operation != "hover" { return Err("unsupported analysis operation") }
+    let mut json = JsonBuilder.create()
+    json.begin_object()
+    json.field_i64("revision", revision)
+    json.field_bool("incomplete", !snapshot.complete)
+    let mut hit: Option[V2SemanticSite] = None
+    for site in snapshot.sites {
+        if site.path == path && offset >= site.start && offset < site.end &&
+            (operation != "definition" || site.kind == "definition") {
+            hit = Some(site)
+            break
+        }
+    }
+    if let Some(site) = hit {
+        json.begin_field_object("site")
+        json.field_str("path", site.path)
+        json.field_i64("start", site.start)
+        json.field_i64("end", site.end)
+        json.field_str("symbol", site.symbol)
+        json.field_str("type_name", site.type_name)
+        json.field_str("kind", site.kind)
+        json.end_object()
+    } else { json.field_null("site") }
+    json.end_object()
+    let result = json.finish()
+    json.close()
+    return Ok(result)
+}
+
+fn v2_drop_analysis(snapshot: V2AnalysisSnapshot) {
+    let sites = snapshot.sites
+    sites.drop()
+    let mut manager = snapshot.manager
+    v2_close_analysis(mut manager)
+}
