@@ -1,0 +1,106 @@
+package kova_stage1
+
+import v2_contracts
+import v2_program
+import v2_artifact
+import host_codegen_driver.{hcd_write_atomic}
+import stage1.pir.pir_model.{PIR_LITERAL, PIR_VALUE}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_bytes.{pir_read_word}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.opt.elf64_direct_writer.{
+    ELF_FUNC, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbol,
+    binary_buffer, binary_le, build_elf64_relocatable,
+}
+import stage1.opt.coff_x86_64_writer.{CoffUnwindFn, build_coff_x86_64_relocatable}
+import std.collections.{Vec}
+
+// This first native profile deliberately accepts only one i64 constant return.
+// The verified PIR remains the sole source of executable code.
+fn v2_direct_constant(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[u64, String] {
+    try v2_check_program(program, config)
+    if config.target != "x86_64-unknown-linux-gnu" && config.target != "x86_64-pc-windows-msvc" {
+        return Err("unsupported: Direct requires x86_64 Linux or Windows")
+    }
+    if config.sanitizer != 0 || config.verify_llvm || config.hotpatch || config.coro_mode == "stackless" ||
+        config.release_symbols || config.export_only || config.freestanding_archive != "" || config.features != "" {
+        return Err("unsupported: Direct options are not implemented")
+    }
+    if program.thread_local { return Err("unsupported: Direct thread-local storage") }
+    let abi = program.declarations
+    if abi.globals.len() != 0 || abi.functions.len() != 1 {
+        return Err("unsupported: Direct requires one function without globals")
+    }
+    let function = abi.functions.index_get(0)
+    if function.signature.name != "main" || function.signature.params.len() != 0 || function.is_extern || function.is_imported {
+        return Err("unsupported: Direct requires a no-argument main")
+    }
+    let result = function.signature.result
+    if result < 0 || result >= abi.types.len() || abi.types.index_get(result).kind != "i64" {
+        return Err("unsupported: Direct main must return i64")
+    }
+    let pools = program.pir.read_pools()
+    if pools.pods.len() != 1 { return Err("unsupported: Direct requires one PIR pod") }
+    let pod = pools.pods.index_get(0)
+    let name = pir_symbol(pools, pod.symbol_id) catch { return Err("invalid PIR function symbol") }
+    if name != "main" || pod.insts_len != 2 || pod.edges_len != 0 || pod.scopes_len != 0 {
+        return Err("unsupported: Direct requires a constant-return PIR body")
+    }
+    let start = builtin.to[i64](pod.insts_start)
+    let constant = pools.insts.get(start) ?? { return Err("invalid PIR instruction range") }
+    let ret = pools.insts.get(start + 1) ?? { return Err("invalid PIR instruction range") }
+    if constant.opcode != PIR_CONST || ret.opcode != PIR_RETURN ||
+        constant.type_id != 0 || constant.result_id != 0 {
+        return Err("unsupported: Direct requires a constant return")
+    }
+    let literal = pools.operands.get(builtin.to[i64](constant.op0)) ?? { return Err("invalid PIR literal") }
+    let value = pools.operands.get(builtin.to[i64](ret.op0)) ?? { return Err("invalid PIR return") }
+    if literal.kind != PIR_LITERAL || literal.hi != 8 || value.kind != PIR_VALUE ||
+        value.lo != constant.result_id || value.type_id != constant.type_id || literal.type_id != constant.type_id {
+        return Err("unsupported: Direct requires an i64 constant return")
+    }
+    let offset = builtin.to[i64](literal.lo)
+    if offset < 0 || offset > pools.content.len() - 8 { return Err("invalid PIR literal range") }
+    return Ok(pir_read_word(pools.content.byte_string(), offset, 8))
+}
+
+fn v2_direct_support(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[void, String] {
+    let _value = try v2_direct_constant(program, config)
+    return Ok(void)
+}
+
+fn v2_emit_direct(program: Stage1VerifiedProgram, unit: V2Cgu, config: V2CodegenConfig,
+                  staging: String) -> Result[V2Artifact, String] {
+    let value = try v2_direct_constant(program, config)
+    if unit.index != 0 || unit.first_pod != 0 || unit.pod_count != 1 { return Err("invalid Direct codegen unit") }
+    // Both ABI entry points return the same integer; no frame or relocation is needed.
+    let text = binary_buffer(11) catch { return Err("cannot allocate Direct code") }
+    defer text.drop()
+    // REX.W + MOV r64, imm64, followed by RET.
+    binary_le(text, 0x48, 1) catch { return Err("cannot encode Direct code") }
+    binary_le(text, 0xb8, 1) catch { return Err("cannot encode Direct code") }
+    binary_le(text, value, 8) catch { return Err("cannot encode Direct code") }
+    binary_le(text, 0xc3, 1) catch { return Err("cannot encode Direct code") }
+    let definitions = Vec[ElfSymbol].new()
+    defer definitions.drop()
+    definitions.push(ElfSymbol { name: "keel_fn_main", section: ".text", offset: 0, size: text.len(), kind: ELF_FUNC })
+    definitions.push(ElfSymbol { name: "main", section: ".text", offset: 0, size: text.len(), kind: ELF_FUNC })
+    let externals = Vec[String].new()
+    defer externals.drop()
+    let relocations = Vec[ElfRelocation].new()
+    defer relocations.drop()
+    let extras = Vec[ElfExtraSection].new()
+    defer extras.drop()
+    let unwind = Vec[CoffUnwindFn].new()
+    defer unwind.drop()
+    let windows = config.target == "x86_64-pc-windows-msvc"
+    let encoded = if windows {
+        build_coff_x86_64_relocatable(text, definitions, externals, relocations, extras, unwind)
+    } else {
+        build_elf64_relocatable(ElfMachine.X86_64, if config.input == "" { "module.kova" } else { config.input }, text, definitions, externals, relocations, extras)
+    }
+    let object = encoded catch { return Err("cannot encode Direct object") }
+    defer object.drop()
+    if !hcd_write_atomic(staging, object) { return Err("cannot write Direct object " + staging) }
+    return v2_artifact_from_file(staging, "object")
+}
