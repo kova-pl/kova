@@ -64,7 +64,7 @@ import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import llvm_kir_module
 import llvm_lower_types
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
-import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools}
+import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools, pir_digest_eq}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.pir_verify_scc.{pir_symbol}
 import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate}
@@ -762,25 +762,42 @@ fn kpir_cache_path(opts: CliOptions, command: String, input: String) -> String {
     }
     let canonical = hfc_canonical(input)
     if canonical == "" { return "" }
-    let key = blake3_hex(command + "\n" + opts.target + "\n" + i64_text(opts.opt_level) + "\n" + canonical)
+    // A missing toolchain identity disables this cache, never a shared namespace.
+    let compiler = hfc_scoped_compiler_digest(opts.frontend, opts.global_cache_dir) catch { return "" }
+    let runtime = hcc_runtime_header_abi() catch { return "" }
+    if compiler == "" || runtime == "" { return "" }
+    let material = "kpir-readers-v3\n" + compiler + "\n" + runtime + "\n" +
+        command + "\n" + opts.target + "\n" + opts.backend + "\n" + i64_text(opts.opt_level) + "\n" +
+        opts.libc_mode + "\n" + opts.coro_mode + "\n" + opts.release_symbols + "\n" + opts.std_sdk + "\n" +
+        i64_text(flag(opts.verify_llvm)) + ":" + i64_text(flag(opts.sanitize_mem)) + ":" +
+        i64_text(flag(opts.sanitize_quarantine)) + ":" + i64_text(builtin.to[i64](opts.object_sanitizer)) + ":" +
+        i64_text(flag(opts.shared)) + ":" + i64_text(flag(opts.emit_obj)) + "\n" +
+        blake3_hex(buf_as_str(opts.definitions)) + "\n" +
+        blake3_hex(unsafe { keel_env_get("KEEL_KIR_LOCS") }) + "\n" +
+        blake3_hex(unsafe { keel_env_get("KEEL_CORO_MODE") }) + "\n" +
+        blake3_hex(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) + "\n" + canonical
+    let key = blake3_hex(material)
     return "kpir/" + key + ".kpir"
 }
 
 fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String, PirDigest],
-                         readers: HashSet[String]) {
-    let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return }
+                         readers: HashSet[String]) -> bool {
+    let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return false }
     defer bytes.drop()
-    let previous = kpir_decode(bytes) catch { return }
+    // Version 1 has no declaration-read section and cannot prove cache safety.
+    if bytes.at(4) != Some(2) || bytes.at(5) != Some(0) { return false }
+    let previous = kpir_decode(bytes) catch { return false }
     defer previous.drop()
     let pools = previous.read_pools()
     let invalidated = HashSet[u32].create()
     defer invalidated.drop()
-    kpir_invalidate(pools, current, invalidated) catch { return }
+    kpir_invalidate(pools, current, invalidated) catch { return false }
     for id in invalidated {
         let pod = pools.pods.index_get(builtin.to[i64](id))
-        let symbol = pir_symbol(pools, pod.symbol_id) catch { continue }
+        let symbol = pir_symbol(pools, pod.symbol_id) catch { return false }
         let _added = readers.insert(symbol)
     }
+    return true
 }
 
 @allow(W1001, reason: "Cache write failure only requires encoding the module again")
@@ -797,8 +814,18 @@ fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) -> Result[vo
     return Ok(void)
 }
 
+// A read row without its matching current digest cannot support a cache hit.
+fn kpir_current_reads_complete(pools: PirReadPools, current: HashMap[String, PirDigest]) -> bool {
+    for read in pools.decl_reads {
+        let name = kpir_declaration_name(pools, read) catch { return false }
+        let Some(digest) = current.get(name) else { return false }
+        if !pir_digest_eq(digest, read.digest) { return false }
+    }
+    return true
+}
+
 fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
-                         trace: bool) -> Result[void, String] {
+                         invalidate_all: bool, trace: bool) -> Result[void, String] {
     let reads = HashMap[u32, String].create()
     defer reads.drop()
     for read in pools.decl_reads {
@@ -810,9 +837,10 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
     for i in 0..module.functions.len() {
         let mut f = module.functions.index_get(i)
         if f.body < 0 { continue }
+        if pod >= pools.pods.len() { return Err("PIR function and pod counts differ") }
         let dependencies = reads.get(builtin.truncate[u32](pod)) ?? ""
         f.pir_cache_key = stage1_pir_digest(pools.pods.index_get(pod).body_blake3) + dependencies
-        f.pir_invalidated = invalidated.contains(f.signature.name)
+        f.pir_invalidated = invalidate_all || invalidated.contains(f.signature.name)
         if trace && f.pir_invalidated {
             unsafe { keel_eprintln("kova kpir invalidated " + f.signature.name) }
         }
@@ -822,6 +850,7 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
         let _stored = module.functions.set(i, f)
         pod += 1
     }
+    if pod != pools.pods.len() { return Err("PIR function and pod counts differ") }
     return Ok(void)
 }
 
@@ -856,9 +885,8 @@ fn stage1_detach_program(st: CompilerState, pir: PirModule, declarations: LkpMod
         lil_scan_line(nodes, line, i + 1) catch message { nodes.drop(); return Err(message) }
     }
     let digests = HashMap[String, PirDigest].create()
-    if let Some(reads) = st_kpir_read_capture(st) {
-        for entry in reads.digests { let _stored = digests.insert(entry.key + "", entry.value) }
-    }
+    let Some(reads) = st_kpir_read_capture(st) else { nodes.drop(); digests.drop(); return Err("missing PIR declaration read capture") }
+    for entry in reads.digests { let _stored = digests.insert(entry.key + "", entry.value) }
     return Ok(Stage1VerifiedProgram {
         pir: pir, declarations: lkp_detach_declarations(declarations),
         nodes: nodes, thread_local: tls, digests: digests, trace_memory: (build_plan_of(st).trace_memory != 0),
@@ -891,18 +919,18 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, c
     defer { if let Some(open) = cache { build_cas_close(open) } }
     let invalidated = HashSet[String].create()
     defer invalidated.drop()
+    let complete = kpir_current_reads_complete(pir.read_pools(), program.digests)
+    let mut prior_valid = false
     if let Some(open) = cache {
-        kpir_previous_readers(open, cache_path, program.digests, invalidated)
+        prior_valid = kpir_previous_readers(open, cache_path, program.digests, invalidated)
     }
-    try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, trace)
+    try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, !prior_valid || !complete, trace)
     stage_mem_mark(program.trace_memory, "pir_default_codegen")
     let status = run(LilPreparedInput { module: module, nodes: program.nodes, thread_local: program.thread_local })
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
-    if status == 0 {
+    if status == 0 && complete {
         if let Some(open) = cache {
-            if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
-                try kpir_save_readers(open, cache_path, pir)
-            }
+            try kpir_save_readers(open, cache_path, pir)
         }
     }
     return Ok(status)

@@ -266,7 +266,7 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
                 snapshots = list((root / "cache/kpir").glob("*.kpir"))
                 self.assertEqual(len(snapshots), 1)
                 self.assertEqual(snapshots[0].read_bytes()[:6], b"KPIR\x02\x00")
-                self.assertNotIn("kova kpir invalidated ", log)
+                self.assertIn("kova kpir invalidated ", log)
                 warm = self.timings(self.build_native(root, exe))
                 self.assertGreater(warm["cgu_hits"], 0)
                 self.assertEqual(warm["cgu_misses"], 0)
@@ -276,6 +276,43 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
                 self.assertEqual(timings["cgu_hits"], warm["cgu_hits"] - 1)
         self.assertNotEqual(*seen_declarations)
         self.assertEqual(unchanged, hashlib.sha256(reader.read_bytes()).digest())
+
+    def test_missing_or_corrupt_snapshot_invalidates_and_failed_build_does_not_publish(self):
+        root = self.directory / "transaction"
+        root.mkdir()
+        source = root / "transaction.kova"
+        source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
+        output = root / ("transaction.exe" if os.name == "nt" else "transaction")
+        self.build_native(source, output)
+        snapshots = list((output.parent / "cache/kpir").glob("*.kpir"))
+        self.assertEqual(len(snapshots), 1)
+        snapshot = snapshots[0]
+        original = snapshot.read_bytes()
+        self.assertTrue(original.startswith(b"KPIR"))
+        warm = self.build_native(source, output)
+        self.assertNotIn("kova kpir invalidated ", warm)
+        for damaged in (b"", b"KPIR\x02\x00broken"):
+            snapshot.write_bytes(damaged)
+            log = self.build_native(source, output)
+            self.assertIn("kova kpir invalidated ", log)
+            self.assertEqual(snapshot.read_bytes(), original)
+        snapshot.unlink()
+        self.assertIn("kova kpir invalidated ", self.build_native(source, output))
+        before_failure = snapshot.read_bytes()
+        source.write_text("fn main() -> i64 { return 1 }\n", encoding="utf-8")
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
+                   KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1", KOVA_STAGE_MEM_TRACE="1",
+                   KEEL_GLOBAL_CACHE_DIR=str(output.parent / "cache"))
+        result = subprocess.run(
+            [str(self.compiler), "build", str(source), "--opt=0",
+             "--link-lib=-l_kova_missing_transaction_test_library", "-o", str(output)],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pir_default_codegen_finished", result.stdout + result.stderr)
+        self.assertEqual(snapshot.read_bytes(), before_failure)
+        self.build_native(source, output)
+        self.assertNotEqual(snapshot.read_bytes(), before_failure)
 
     def test_const_edit_recompiles_an_unedited_reader(self):
         before = "package declared\npub const VALUE: i64 = 17\n"
