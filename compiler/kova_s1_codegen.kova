@@ -144,8 +144,8 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     }
     defer live.drop()
     if !stage1_verify_check_lines(st, live, input, verify_lowering, st_hir_frontend_bodies(st)) { return "" }
-    if let Some(codegen) = opts.pir_codegen {
-        if !codegen(st, live) { return "" }
+    if let Some(capture) = opts.capture_pir {
+        if !capture(st, live) { return "" }
     } else if opts.analysis_path != "" {
         if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
     } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
@@ -267,10 +267,10 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.check_without_kir && opts.analysis_path == "" {
         // The check verifier needs source anchors, while CGU body hashes are
         // consumed by the frontend cache and code generator.
-        if opts.pir_codegen.is_none() { st_set_flag(st, ST_EMIT_CGU_SOURCES, false) }
-        st_set_flag(st, ST_OMIT_FRONTEND_BODY_KIR, opts.pir_codegen.is_none() && opts.header_path == "" && !opts.emit_sema_json)
+        if opts.capture_pir.is_none() { st_set_flag(st, ST_EMIT_CGU_SOURCES, false) }
+        st_set_flag(st, ST_OMIT_FRONTEND_BODY_KIR, opts.capture_pir.is_none() && opts.header_path == "" && !opts.emit_sema_json)
     }
-    if opts.pir_codegen.is_some() {
+    if opts.capture_pir.is_some() {
         st_set_kpir_read_capture(st, Some(KpirReadCapture {
             rows: Vec[KpirDeclarationRead].new(), seen: HashSet[String].create(), digests: HashMap[String, PirDigest].create(),
         }))
@@ -391,7 +391,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
             kir = unsafe { host_frontend_kir(opts.frontend) }
-        } else if cache_open != 0 || (st_flag(st, ST_EMIT_CGU_SOURCES) && opts.pir_codegen.is_none()) {
+        } else if cache_open != 0 || (st_flag(st, ST_EMIT_CGU_SOURCES) && opts.capture_pir.is_none()) {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
             let started: i64 = unsafe { keel_monotonic_now_ns() }
@@ -760,91 +760,153 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
     return Ok(void)
 }
 
-fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String, opts: CliOptions, command: String,
-                           run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
-    return lkp_with_frontend_body_source[i64]("", Some(forms), st_hir_frontend_bodies(st),
-        |source: LkpBodySource| -> Result[i64, String] {
+// Single owner. The published module owns its pools. All declaration and
+// scanner storage belongs to the target arena, never to the parser.
+struct Stage1VerifiedProgram {
+    pir: PirModule,
+    declarations: LkpModule,
+    nodes: Vec[LilKirNode],
+    thread_local: bool,
+    digests: HashMap[String, PirDigest],
+    trace_memory: bool,
+}
+
+fn stage1_destroy_program(program: Stage1VerifiedProgram) {
+    lkp_free_module(program.declarations)
+    let nodes = program.nodes
+    let digests = program.digests
+    nodes.drop()
+    digests.drop()
+    program.pir.destroy()
+}
+
+fn stage1_detach_program(st: CompilerState, pir: PirModule, declarations: LkpModule,
+                         forms: Vec[String]) -> Result[Stage1VerifiedProgram, String] {
+    if !pir.is_publishable() { return Err("unverified PIR at frontend boundary") }
+    let nodes = Vec[LilKirNode].new()
+    let mut tls = false
+    for i in 0..forms.len() {
+        let line = forms.index_get(i) + ""
+        tls = tls || str_starts_with(line, "ATTR fn $tls.")
+        lil_scan_line(nodes, line, i + 1) catch message { nodes.drop(); return Err(message) }
+    }
+    let digests = HashMap[String, PirDigest].create()
+    if let Some(reads) = st_kpir_read_capture(st) {
+        for entry in reads.digests { let _stored = digests.insert(entry.key + "", entry.value) }
+    }
+    return Ok(Stage1VerifiedProgram {
+        pir: pir, declarations: lkp_detach_declarations(declarations),
+        nodes: nodes, thread_local: tls, digests: digests, trace_memory: st_flag(st, ST_TRACE_MEMORY),
+    })
+}
+
+fn stage1_capture_program(st: CompilerState, forms: Vec[String], input: String,
+                          target: ArenaMgr) -> Result[Stage1VerifiedProgram, String] {
+    return lkp_with_frontend_body_source[Stage1VerifiedProgram]("", Some(forms), st_hir_frontend_bodies(st),
+        |source: LkpBodySource| -> Result[Stage1VerifiedProgram, String] {
             let pir = try stage1_verify_pir_source(st, source, input, None)
-            defer pir.destroy()
             let declarations = source.declarations()
-            // PIR bypasses the serialized KIR manifest. Supply the same package
-            // contracts before projecting type, extern and vtable dependencies.
             if st_flag(st, ST_EMIT_CGU_SOURCES) {
                 let _manifest = bmeta_cache_manifest(st, 0, false, Some(declarations.cgu_contracts))
             }
-            for i in 0..declarations.functions.len() {
-                let mut f = declarations.functions.index_get(i)
-                if f.is_extern { continue }
-                f.body = 0
-                let _updated = declarations.functions.set(i, f)
-            }
-            let module = try lkp_from_pir(declarations, pir)
-            defer lkp_from_pir_destroy(module)
-            let cache_path = kpir_cache_path(opts, command, input)
-            let cache: Option[BuildCas] = if cache_path != "" {
-                let root = hac_global_cache_root(opts.global_cache_dir)
-                if let Ok(open) = build_cas_open(root) { Some(open) } else { None }
-            } else { None }
-            defer { if let Some(open) = cache { build_cas_close(open) } }
-            let invalidated = HashSet[String].create()
-            defer invalidated.drop()
-            if let Some(open) = cache {
-                if let Some(reads) = st_kpir_read_capture(st) {
-                    kpir_previous_readers(open, cache_path, reads.digests, invalidated)
-                }
-            }
-            try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1")
-            let nodes = Vec[LilKirNode].new()
-            defer nodes.drop()
-            let mut tls = false
-            for i in 0..forms.len() {
-                let line = forms.index_get(i)
-                tls = tls || str_starts_with(line, "ATTR fn $tls.")
-                try lil_scan_line(nodes, line, i + 1)
-            }
-            stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "pir_default_codegen")
-            let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: tls })
-            stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "pir_default_codegen_finished")
-            if status == 0 {
-                if let Some(open) = cache {
-                    if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
-                        try kpir_save_readers(open, cache_path, pir)
-                    }
-                }
-            }
-            return Ok(status)
+            let snapshot = with (mem: target) { stage1_detach_program(st, pir, declarations, forms) }
+            let owned = snapshot catch message { pir.destroy(); return Err(message) }
+            return Ok(owned)
         })
+}
+
+fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, cache_root: String, trace: bool,
+                           run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
+    let pir = program.pir
+    let module = try lkp_from_pir(program.declarations, pir)
+    defer lkp_from_pir_destroy(module)
+    let cache: Option[BuildCas] = if cache_path != "" {
+        if let Ok(open) = build_cas_open(cache_root) { Some(open) } else { None }
+    } else { None }
+    defer { if let Some(open) = cache { build_cas_close(open) } }
+    let invalidated = HashSet[String].create()
+    defer invalidated.drop()
+    if let Some(open) = cache {
+        kpir_previous_readers(open, cache_path, program.digests, invalidated)
+    }
+    try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, trace)
+    stage_mem_mark(program.trace_memory, "pir_default_codegen")
+    let status = run(LilPreparedInput { module: module, nodes: program.nodes, thread_local: program.thread_local })
+    stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
+    if status == 0 {
+        if let Some(open) = cache {
+            if pir.read_pools().decl_reads.len() > 0 || open.fs.is_file(cache_path) {
+                try kpir_save_readers(open, cache_path, pir)
+            }
+        }
+    }
+    return Ok(status)
+}
+
+@allow(W1210, reason: "Parser storage retires before projection into the native backend")
+fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: bool, timings: i64,
+                       target: ArenaMgr, todos: Vec[TestTodoCase]) -> Option[Stage1VerifiedProgram] {
+    let loaded = Bytes.try_with_capacity(0) catch { return None }
+    defer loaded.drop()
+    let result = Vec[Stage1VerifiedProgram].with_capacity(1)
+    defer result.drop()
+    let mut typed = opts
+    typed.check_without_kir = true
+    typed.capture_pir = Some(|st: CompilerState, forms: Vec[String]| -> bool {
+        if !result.is_empty() { report_error(st, "E0916", input, 1, 1, "duplicate PIR product"); return false }
+        let product = stage1_capture_program(st, forms, input, target) catch message {
+            if error_count(st) == 0 { report_error(st, "E0916", input, 1, 1, message) }
+            return false
+        }
+        result.push(product)
+        return true
+    })
+    let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
+    let pending = with (mem: scratch) { Vec[TestTodoCase].new() }
+    let ok = with (mem: scratch) {
+        let emitted = compile_input(input, project, testing, typed, timings, 0, 0, false, Some(pending))
+        emitted != "" && host_snapshot_loaded_sources_into(project, loaded)
+    }
+    host_reset_loaded_sources(project)
+    if ok { stage1_copy_test_manifest(pending, todos) }
+    scratch.destroy()
+    if result.is_empty() { return None }
+    let program = result.index_get(0)
+    if !ok { stage1_destroy_program(program); return None }
+    stage1_restore_loaded_sources(project, loaded)
+    stage_mem_mark(program.trace_memory, "pir_frontend_released")
+    return Some(program)
 }
 
 @allow(W1210, reason: "Local PIR storage is released after compiling this target")
 fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
                              backend: LilBackend, input: String, library_output: i64, release_cgus: bool) -> i64 {
     let testing = command == "test"
-    let todos = Vec[TestTodoCase].new()
-    defer todos.drop()
     let arena = opts.depfile_arena ?? { ArenaMgr.create(ByteSize.b(9223372036854775807)) }
     defer { if opts.depfile_arena.is_none() { arena.destroy() } }
-    let status = Vec[i64].with_capacity(1)
-    defer status.drop()
-    status.push(1)
-    let mut typed = opts
-    typed.check_without_kir = true
-    typed.pir_codegen = Some(|st: CompilerState, forms: Vec[String]| -> bool {
-        let rc = stage1_with_pir_codegen(st, forms, input, opts, command, |prepared: LilPreparedInput| -> i64 {
-            if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
+    let todos = Vec[TestTodoCase].new()
+    defer todos.drop()
+    let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos) }
+    let Some(program) = captured else { return 1 }
+    defer stage1_destroy_program(program)
+    if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
+    let path = kpir_cache_path(opts, command, input)
+    let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
+    let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
+    let status = with (mem: arena) {
+        stage1_with_pir_codegen(program, path, root, trace, |prepared: LilPreparedInput| -> i64 {
             return stage1_finish_target(command, opts, project, index, timings, backend,
                 input, testing, library_output, release_cgus, "", todos, Some(prepared))
-        }) catch message {
-            if error_count(st) == 0 { report_error(st, "E0916", input, 1, 1, message) }
-            return false
-        }
-        let _stored = status.set(0, rc)
-        return true
-    })
-    let emitted = with (mem: arena) {
-        compile_input(input, project, testing, typed, timings, 0, 0, false, Some(todos))
+        })
     }
-    return if emitted == "" { 1 } else { status.index_get(0) }
+    return status catch message {
+        let diagnostics = st_new(false)
+        defer st_free(diagnostics)
+        st_set_flag(diagnostics, ST_JSON_DIAGNOSTICS, opts.json_diagnostics)
+        report_error(diagnostics, "E0916", input, 1, 1, message)
+        if opts.json_diagnostics { stage1_write_diagnostics(opts, diagnostic_json(diagnostics, input)) }
+        return 1
+    }
 }
 
 @allow(W1210, reason: "Test frontend and verifier storage scale with one target and retire after use")

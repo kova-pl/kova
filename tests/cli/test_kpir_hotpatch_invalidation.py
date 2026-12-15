@@ -322,7 +322,11 @@ pub fn read_value() -> i64 {
         report = self.timings(log)
         self.assertEqual(report["kir_deserialize_us"], 0)
         self.assertTrue(report["kir_materialization_skipped"])
-        self.assertIn("kova stage memory: pir_default_codegen ", log)
+        released = "kova stage memory: pir_frontend_released "
+        codegen = "kova stage memory: pir_default_codegen "
+        self.assertEqual(log.count(released), 1, log)
+        self.assertEqual(log.count(codegen), 1, log)
+        self.assertLess(log.index(released), log.index(codegen))
         self.assertIn("kova llvm input: pir-module", log)
         self.command(output)
 
