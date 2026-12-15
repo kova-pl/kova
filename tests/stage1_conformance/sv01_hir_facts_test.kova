@@ -35,6 +35,7 @@ import stage1.hir_facts.sv01_fact_table.{
 }
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
 
 fn sample_item(name: String) -> StableItemIdentity {
     return StableItemIdentity {
@@ -523,4 +524,107 @@ fn test_negative_required_mask() {
         Err(Sv01DiagCode.UnknownConservative) => {},
         Err(_) => assert(false),
     }
+}
+
+fn make_signed_wire(contracts_cnt: i64, overflow_cnt: i64, bounds_cnt: i64, payload: String) -> String {
+    let digest = blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n1\nx86_64-unknown-linux-gnu\n" + payload)
+    return "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        digest + "\"," + fmt_i64(contracts_cnt) + "," + fmt_i64(overflow_cnt) + "," +
+        fmt_i64(bounds_cnt) + "," + payload + "]"
+}
+
+fn assert_wire_malformed(contracts_cnt: i64, overflow_cnt: i64, bounds_cnt: i64, payload: String) {
+    let wire = make_signed_wire(contracts_cnt, overflow_cnt, bounds_cnt, payload)
+    match parse_proof_fact_table_header(wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test("SV-01 wire parser strictly validates contracts, overflow_facts, and bounds_facts element schemas")
+fn test_payload_element_schema_validation() {
+    // 1. Exact reviewer R2 reproduction: valid BLAKE3 digest with [null] in contracts + counts 1,0,0
+    let null_contract_wire = make_signed_wire(
+        1, 0, 0,
+        "{\"contracts\":[null],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    match parse_proof_fact_table_header(null_contract_wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // 2. contracts negative cases: non-objects, missing field, wrong type, unknown field, bad clause
+    assert_wire_malformed(1, 0, 0, "{\"contracts\":[42],\"overflow_facts\":[],\"bounds_facts\":[]}")
+    assert_wire_malformed(1, 0, 0, "{\"contracts\":[\"bad\"],\"overflow_facts\":[],\"bounds_facts\":[]}")
+    assert_wire_malformed(1, 0, 0, "{\"contracts\":[[]],\"overflow_facts\":[],\"bounds_facts\":[]}")
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":\"false\",\"clauses\":[]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"clauses\":[],\"extra\":1}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"trusted\":true,\"clauses\":[]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"clauses\":[null]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"clauses\":[{\"id\":1,\"kind\":\"bogus\",\"loop_ordinal\":-1,\"status\":\"proved\",\"source\":\"x\"}]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+
+    // 3. overflow_facts negative cases: null, non-object, missing field, wrong type, bad interval, unknown field
+    assert_wire_malformed(0, 1, 0, "{\"contracts\":[],\"overflow_facts\":[null],\"bounds_facts\":[]}")
+    assert_wire_malformed(0, 1, 0, "{\"contracts\":[],\"overflow_facts\":[true],\"bounds_facts\":[]}")
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\"}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":\"true\",\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"pow\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"range\",\"lo\":10,\"hi\":5},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true,\"extra\":0}],\"bounds_facts\":[]}",
+    )
+
+    // 4. bounds_facts negative cases: null, non-object, missing field, wrong type, bad interval, unknown field
+    assert_wire_malformed(0, 0, 1, "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[null]}")
+    assert_wire_malformed(0, 0, 1, "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[123]}")
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"range\",\"lo\":4,\"hi\":8},\"proved_in_bounds\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}]}",
+    )
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"root\":\"r\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"top\",\"lo\":0},\"proved_in_bounds\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}]}",
+    )
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"root\":\"r\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"range\",\"lo\":4,\"hi\":8},\"proved_in_bounds\":1,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}]}",
+    )
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"root\":\"r\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"range\",\"lo\":4,\"hi\":8},\"proved_in_bounds\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true,\"unknown\":false}]}",
+    )
 }

@@ -345,12 +345,336 @@ struct PayloadArrayCounts {
     bounds_facts: i64 = 0,
 }
 
+@pure
 @no_suspend
-fn count_json_array_elems(cursor: JsonCursor) -> Result[i64, JsonDecodeErr] {
-    try cursor.expect_array_start()
+fn is_valid_contract_clause_tag(tag: String) -> bool {
+    return tag == "requires" || tag == "ensures" || tag == "invariant" ||
+        tag == "loop_invariant" || tag == "decreases" || tag == "model_invariant"
+}
+
+@pure
+@no_suspend
+fn is_valid_proof_status_tag(tag: String) -> bool {
+    return tag == "proved" || tag == "refuted" ||
+        tag == "unknown_conservative" || tag == "budget_exceeded"
+}
+
+@pure
+@no_suspend
+fn is_valid_arith_op_tag(tag: String) -> bool {
+    return tag == "add" || tag == "sub" || tag == "mul" || tag == "div" ||
+        tag == "rem" || tag == "shl" || tag == "shr" || tag == "neg"
+}
+
+@pure
+@no_suspend
+fn is_valid_int_width_tag(tag: String) -> bool {
+    return tag == "i8" || tag == "i16" || tag == "i32" || tag == "i64" ||
+        tag == "u8" || tag == "u16" || tag == "u32" || tag == "u64"
+}
+
+@pure
+@no_suspend
+fn is_valid_discharge_kind_tag(tag: String) -> bool {
+    return tag == "unproved_conservative" || tag == "interval_abstract_domain" ||
+        tag == "smt_z3_qf_bv" || tag == "smt_z3_qf_abv" ||
+        tag == "contract_assumed" || tag == "trusted_axiom"
+}
+
+@no_suspend
+fn validate_interval_object(cursor: JsonCursor) -> Result[void, Sv01DiagCode] {
+    cursor.expect_object_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut seen_kind = false
+    let mut seen_lo = false
+    let mut seen_hi = false
+    let mut kind = ""
+    let mut lo: i64 = 0
+    let mut hi: i64 = 0
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err(Sv01DiagCode.WireMalformed) }
+        let Some(field) = field_opt else { break }
+        if field == "kind" {
+            if seen_kind { return Err(Sv01DiagCode.WireMalformed) }
+            seen_kind = true
+            kind = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "lo" {
+            if seen_lo { return Err(Sv01DiagCode.WireMalformed) }
+            seen_lo = true
+            lo = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "hi" {
+            if seen_hi { return Err(Sv01DiagCode.WireMalformed) }
+            seen_hi = true
+            hi = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+    }
+    if !seen_kind {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
+    if kind == "bottom" || kind == "top" {
+        if seen_lo || seen_hi {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+        return Ok(void)
+    }
+    if kind == "range" {
+        if !seen_lo || !seen_hi || lo > hi {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+        return Ok(void)
+    }
+    return Err(Sv01DiagCode.WireMalformed)
+}
+
+@no_suspend
+fn validate_contract_clause_object(cursor: JsonCursor) -> Result[void, Sv01DiagCode] {
+    cursor.expect_object_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut seen_id = false
+    let mut seen_kind = false
+    let mut seen_loop_ordinal = false
+    let mut seen_status = false
+    let mut seen_source = false
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err(Sv01DiagCode.WireMalformed) }
+        let Some(field) = field_opt else { break }
+        if field == "id" {
+            if seen_id { return Err(Sv01DiagCode.WireMalformed) }
+            seen_id = true
+            let id_val = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if id_val < 0 { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "kind" {
+            if seen_kind { return Err(Sv01DiagCode.WireMalformed) }
+            seen_kind = true
+            let kind_val = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if !is_valid_contract_clause_tag(kind_val) { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "loop_ordinal" {
+            if seen_loop_ordinal { return Err(Sv01DiagCode.WireMalformed) }
+            seen_loop_ordinal = true
+            let _ = cursor.read_i64() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "status" {
+            if seen_status { return Err(Sv01DiagCode.WireMalformed) }
+            seen_status = true
+            let status_val = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if !is_valid_proof_status_tag(status_val) { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "source" {
+            if seen_source { return Err(Sv01DiagCode.WireMalformed) }
+            seen_source = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+    }
+    if !seen_id || !seen_kind || !seen_loop_ordinal || !seen_status || !seen_source {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
+    return Ok(void)
+}
+
+@no_suspend
+fn validate_clauses_array(cursor: JsonCursor) -> Result[void, Sv01DiagCode] {
+    cursor.expect_array_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    while true {
+        let has_elem = cursor.next_array_elem() catch { return Err(Sv01DiagCode.WireMalformed) }
+        if !has_elem { break }
+        try validate_contract_clause_object(cursor)
+    }
+    return Ok(void)
+}
+
+@no_suspend
+fn validate_contract_object(cursor: JsonCursor) -> Result[void, Sv01DiagCode] {
+    cursor.expect_object_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut seen_package = false
+    let mut seen_name = false
+    let mut seen_sig = false
+    let mut seen_trusted = false
+    let mut seen_clauses = false
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err(Sv01DiagCode.WireMalformed) }
+        let Some(field) = field_opt else { break }
+        if field == "package" {
+            if seen_package { return Err(Sv01DiagCode.WireMalformed) }
+            seen_package = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "name" {
+            if seen_name { return Err(Sv01DiagCode.WireMalformed) }
+            seen_name = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "sig" {
+            if seen_sig { return Err(Sv01DiagCode.WireMalformed) }
+            seen_sig = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "trusted" {
+            if seen_trusted { return Err(Sv01DiagCode.WireMalformed) }
+            seen_trusted = true
+            let _ = cursor.read_bool() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "clauses" {
+            if seen_clauses { return Err(Sv01DiagCode.WireMalformed) }
+            seen_clauses = true
+            try validate_clauses_array(cursor)
+        } else {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+    }
+    if !seen_package || !seen_name || !seen_sig || !seen_trusted || !seen_clauses {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
+    return Ok(void)
+}
+
+@no_suspend
+fn validate_contracts_array(cursor: JsonCursor) -> Result[i64, Sv01DiagCode] {
+    cursor.expect_array_start() catch { return Err(Sv01DiagCode.WireMalformed) }
     let mut count: i64 = 0
-    while try cursor.next_array_elem() {
-        try cursor.skip_value()
+    while true {
+        let has_elem = cursor.next_array_elem() catch { return Err(Sv01DiagCode.WireMalformed) }
+        if !has_elem { break }
+        try validate_contract_object(cursor)
+        count += 1
+    }
+    return Ok(count)
+}
+
+@no_suspend
+fn validate_overflow_object(cursor: JsonCursor) -> Result[void, Sv01DiagCode] {
+    cursor.expect_object_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut seen_site = false
+    let mut seen_op = false
+    let mut seen_width = false
+    let mut seen_lhs = false
+    let mut seen_rhs = false
+    let mut seen_result = false
+    let mut seen_proved = false
+    let mut seen_discharge = false
+    let mut seen_sound = false
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err(Sv01DiagCode.WireMalformed) }
+        let Some(field) = field_opt else { break }
+        if field == "site" {
+            if seen_site { return Err(Sv01DiagCode.WireMalformed) }
+            seen_site = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "op" {
+            if seen_op { return Err(Sv01DiagCode.WireMalformed) }
+            seen_op = true
+            let op_val = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if !is_valid_arith_op_tag(op_val) { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "width" {
+            if seen_width { return Err(Sv01DiagCode.WireMalformed) }
+            seen_width = true
+            let width_val = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if !is_valid_int_width_tag(width_val) { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "lhs" {
+            if seen_lhs { return Err(Sv01DiagCode.WireMalformed) }
+            seen_lhs = true
+            try validate_interval_object(cursor)
+        } else if field == "rhs" {
+            if seen_rhs { return Err(Sv01DiagCode.WireMalformed) }
+            seen_rhs = true
+            try validate_interval_object(cursor)
+        } else if field == "result" {
+            if seen_result { return Err(Sv01DiagCode.WireMalformed) }
+            seen_result = true
+            try validate_interval_object(cursor)
+        } else if field == "proved_no_overflow" {
+            if seen_proved { return Err(Sv01DiagCode.WireMalformed) }
+            seen_proved = true
+            let _ = cursor.read_bool() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "discharge" {
+            if seen_discharge { return Err(Sv01DiagCode.WireMalformed) }
+            seen_discharge = true
+            let discharge_val = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if !is_valid_discharge_kind_tag(discharge_val) { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "sound_for_codegen" {
+            if seen_sound { return Err(Sv01DiagCode.WireMalformed) }
+            seen_sound = true
+            let _ = cursor.read_bool() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+    }
+    if !seen_site || !seen_op || !seen_width || !seen_lhs || !seen_rhs ||
+        !seen_result || !seen_proved || !seen_discharge || !seen_sound {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
+    return Ok(void)
+}
+
+@no_suspend
+fn validate_overflow_array(cursor: JsonCursor) -> Result[i64, Sv01DiagCode] {
+    cursor.expect_array_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut count: i64 = 0
+    while true {
+        let has_elem = cursor.next_array_elem() catch { return Err(Sv01DiagCode.WireMalformed) }
+        if !has_elem { break }
+        try validate_overflow_object(cursor)
+        count += 1
+    }
+    return Ok(count)
+}
+
+@no_suspend
+fn validate_bounds_object(cursor: JsonCursor) -> Result[void, Sv01DiagCode] {
+    cursor.expect_object_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut seen_site = false
+    let mut seen_root = false
+    let mut seen_index = false
+    let mut seen_length = false
+    let mut seen_proved = false
+    let mut seen_discharge = false
+    let mut seen_sound = false
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err(Sv01DiagCode.WireMalformed) }
+        let Some(field) = field_opt else { break }
+        if field == "site" {
+            if seen_site { return Err(Sv01DiagCode.WireMalformed) }
+            seen_site = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "root" {
+            if seen_root { return Err(Sv01DiagCode.WireMalformed) }
+            seen_root = true
+            let _ = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "index" {
+            if seen_index { return Err(Sv01DiagCode.WireMalformed) }
+            seen_index = true
+            try validate_interval_object(cursor)
+        } else if field == "length" {
+            if seen_length { return Err(Sv01DiagCode.WireMalformed) }
+            seen_length = true
+            try validate_interval_object(cursor)
+        } else if field == "proved_in_bounds" {
+            if seen_proved { return Err(Sv01DiagCode.WireMalformed) }
+            seen_proved = true
+            let _ = cursor.read_bool() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "discharge" {
+            if seen_discharge { return Err(Sv01DiagCode.WireMalformed) }
+            seen_discharge = true
+            let discharge_val = cursor.read_string() catch { return Err(Sv01DiagCode.WireMalformed) }
+            if !is_valid_discharge_kind_tag(discharge_val) { return Err(Sv01DiagCode.WireMalformed) }
+        } else if field == "sound_for_codegen" {
+            if seen_sound { return Err(Sv01DiagCode.WireMalformed) }
+            seen_sound = true
+            let _ = cursor.read_bool() catch { return Err(Sv01DiagCode.WireMalformed) }
+        } else {
+            return Err(Sv01DiagCode.WireMalformed)
+        }
+    }
+    if !seen_site || !seen_root || !seen_index || !seen_length ||
+        !seen_proved || !seen_discharge || !seen_sound {
+        return Err(Sv01DiagCode.WireMalformed)
+    }
+    return Ok(void)
+}
+
+@no_suspend
+fn validate_bounds_array(cursor: JsonCursor) -> Result[i64, Sv01DiagCode] {
+    cursor.expect_array_start() catch { return Err(Sv01DiagCode.WireMalformed) }
+    let mut count: i64 = 0
+    while true {
+        let has_elem = cursor.next_array_elem() catch { return Err(Sv01DiagCode.WireMalformed) }
+        if !has_elem { break }
+        try validate_bounds_object(cursor)
         count += 1
     }
     return Ok(count)
@@ -372,15 +696,15 @@ fn parse_payload_counts(payload_raw: String) -> Result[PayloadArrayCounts, Sv01D
         if field == "contracts" {
             if seen_contracts { return Err(Sv01DiagCode.WireMalformed) }
             seen_contracts = true
-            contracts = count_json_array_elems(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+            contracts = try validate_contracts_array(cursor)
         } else if field == "overflow_facts" {
             if seen_overflow { return Err(Sv01DiagCode.WireMalformed) }
             seen_overflow = true
-            overflow_facts = count_json_array_elems(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+            overflow_facts = try validate_overflow_array(cursor)
         } else if field == "bounds_facts" {
             if seen_bounds { return Err(Sv01DiagCode.WireMalformed) }
             seen_bounds = true
-            bounds_facts = count_json_array_elems(cursor) catch { return Err(Sv01DiagCode.WireMalformed) }
+            bounds_facts = try validate_bounds_array(cursor)
         } else {
             return Err(Sv01DiagCode.WireMalformed)
         }
