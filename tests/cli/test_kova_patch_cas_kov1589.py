@@ -333,6 +333,50 @@ class KovaPatchCasTest(unittest.TestCase):
                 self.assertEqual(conflict_res["expected_body_hash"], ent["body_hash"])
                 self.assertNotEqual(conflict_res["actual_body_hash"], ent["body_hash"])
 
+    def test_replacement_cannot_add_a_second_entity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "extra_entity.kova"
+            original = ("package main\n\nfn target() -> i64 { return 1 }\n"
+                        "fn main() -> i64 { return target() }\n")
+            src.write_text(original, encoding="utf-8")
+            body_hash = self.inspect_symbol(src, "target")["body_hash"]
+            args = ["patch", str(src), "--symbol", "target", "--expected-body-hash", body_hash]
+            body = "{ return 2 }"
+            extra = "\nfn smuggled() -> i64 { return 99 }"
+
+            for option, replacement in (("--body", body + extra),
+                                        ("--replacement", "fn target() -> i64 " + body + extra)):
+                with self.subTest(option=option):
+                    proc = run_kova(args + [option, replacement, "--allow-helpers"])
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertEqual(parse_json_stdout(proc)["error_code"], "INVALID_REPLACEMENT")
+                    self.assertEqual(src.read_text(encoding="utf-8"), original)
+
+            proc = run_kova(args + ["--body", body])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(src.read_text(encoding="utf-8"),
+                             original.replace("{ return 1 }", body))
+
+    def test_entity_replacement_rejects_new_caller_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "new_caller_error.kova"
+            original = ("package main\n\nfn known_error() -> i64 { return \"already wrong\" }\n"
+                        "fn target() -> i64 { return 1 }\n"
+                        "fn main() -> i64 { return target() }\n")
+            src.write_text(original, encoding="utf-8")
+            body_hash = self.inspect_symbol(src, "target")["body_hash"]
+            proc = run_kova([
+                "patch", str(src), "--symbol", "target", "--expected-body-hash", body_hash,
+                "--replacement", "fn target() -> String {\n    return \"new type\"\n}",
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            result = parse_json_stdout(proc)
+            self.assertEqual(result["status"], "validation_failed")
+            self.assertTrue(any(d["code"] == "E0202" and d["line"] == 7
+                                for d in result["validation_errors"]), result)
+            self.assertTrue(any(d["line"] == 3 for d in result["ignored_sibling_errors"]), result)
+            self.assertEqual(src.read_text(encoding="utf-8"), original)
+
     def test_scoped_validation_isolates_broken_sibling_type_error_and_todo(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "broken_sibling_type.kova"
