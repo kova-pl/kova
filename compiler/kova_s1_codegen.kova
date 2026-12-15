@@ -897,12 +897,11 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
     return Ok(void)
 }
 
-// Single owner. The published module owns its pools. All declaration and
-// scanner storage belongs to the target arena, never to the parser.
+// The product owns its pools and ABI. No LLVM scanner or parser state
+// may cross this boundary.
 struct Stage1VerifiedProgram {
     pir: PirModule,
     declarations: PirAbiImage,
-    nodes: Vec[LilKirNode],
     thread_local: bool,
     digests: HashMap[String, PirDigest],
     trace_memory: bool,
@@ -910,9 +909,7 @@ struct Stage1VerifiedProgram {
 
 fn stage1_destroy_program(program: Stage1VerifiedProgram) {
     pir_drop_abi(program.declarations)
-    let nodes = program.nodes
     let digests = program.digests
-    nodes.drop()
     digests.drop()
     program.pir.destroy()
 }
@@ -920,19 +917,16 @@ fn stage1_destroy_program(program: Stage1VerifiedProgram) {
 fn stage1_detach_program(request_scope: RequestScope, pir: PirModule, declarations: LkpModule,
                          forms: Vec[String]) -> Result[Stage1VerifiedProgram, String] {
     if !pir.is_publishable() { return Err("unverified PIR at frontend boundary") }
-    let nodes = Vec[LilKirNode].new()
     let mut tls = false
     for i in 0..forms.len() {
-        let line = forms.index_get(i) + ""
-        tls = tls || str_starts_with(line, "ATTR fn $tls.")
-        lil_scan_line(nodes, line, i + 1) catch message { nodes.drop(); return Err(message) }
+        if str_starts_with(forms.index_get(i), "ATTR fn $tls.") { tls = true; break }
     }
     let digests = HashMap[String, PirDigest].create()
-    let Some(reads) = st_kpir_read_capture(request_scope) else { nodes.drop(); digests.drop(); return Err("missing PIR declaration read capture") }
+    let Some(reads) = st_kpir_read_capture(request_scope) else { digests.drop(); return Err("missing PIR declaration read capture") }
     for entry in reads.digests { let _stored = digests.insert(entry.key + "", entry.value) }
     return Ok(Stage1VerifiedProgram {
         pir: pir, declarations: pir_capture_declarations(declarations),
-        nodes: nodes, thread_local: tls, digests: digests, trace_memory: (build_plan_of(request_scope).trace_memory != 0),
+        thread_local: tls, digests: digests, trace_memory: (build_plan_of(request_scope).trace_memory != 0),
     })
 }
 
@@ -951,7 +945,7 @@ fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_
         })
 }
 
-fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, cache_root: String, trace: bool,
+fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: Vec[String], cache_path: String, cache_root: String, trace: bool,
                            journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     let pir = program.pir
@@ -972,7 +966,9 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, c
     }
     try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, !prior_valid || !complete, trace)
     stage_mem_mark(program.trace_memory, "pir_default_codegen")
-    let status = run(LilPreparedInput { module: module, nodes: program.nodes, thread_local: program.thread_local })
+    let nodes = try lil_project_compat_forms(llvm_forms)
+    defer nodes.drop()
+    let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: program.thread_local })
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
     if status == 0 && complete {
         if cache.is_some() {
@@ -984,7 +980,7 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, c
 
 @allow(W1210, reason: "Parser storage retires before projection into the native backend")
 fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: bool, timings: i64,
-                       target: ArenaMgr, todos: Vec[TestTodoCase]) -> Option[Stage1VerifiedProgram] {
+                       target: ArenaMgr, todos: Vec[TestTodoCase], llvm_forms: Option[Vec[String]]) -> Option[Stage1VerifiedProgram] {
     let loaded = Bytes.try_with_capacity(0) catch { return None }
     defer loaded.drop()
     let result = Vec[Stage1VerifiedProgram].with_capacity(1)
@@ -996,6 +992,13 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
         let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, target) catch message {
             if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", input, 1, 1, message) }
             return false
+        }
+        // Only LLVM still needs a separate compatibility stream. Copy in the
+        // target arena so no token or string borrows parser storage.
+        if let Some(lines) = llvm_forms {
+            with (mem: target) {
+                for line in forms { lines.push(line + "") }
+            }
         }
         result.push(product)
         return true
@@ -1025,7 +1028,9 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
     defer { if opts.depfile_arena.is_none() { arena.destroy() } }
     let todos = Vec[TestTodoCase].new()
     defer todos.drop()
-    let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos) }
+    let llvm_forms = Vec[String].new()
+    defer llvm_forms.drop()
+    let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, Some(llvm_forms)) }
     let Some(program) = captured else { return 1 }
     defer stage1_destroy_program(program)
     if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
@@ -1033,7 +1038,7 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
     let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
     let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
     let status = with (mem: arena) {
-        stage1_with_pir_codegen(program, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+        stage1_with_pir_codegen(program, llvm_forms, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
             return stage1_finish_target(command, opts, project, index, timings, backend,
                 input, testing, library_output, release_cgus, "", todos, Some(prepared))
         })

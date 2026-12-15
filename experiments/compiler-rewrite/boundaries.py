@@ -62,7 +62,16 @@ class FrontendBoundaries(unittest.TestCase):
         for file, name in (("driver_lsp_semantic.kova", "LspSemantic"),
                            ("kova_s1_codegen.kova", "Stage1VerifiedProgram")):
             product = definition(SOURCES[Path(file)], "struct", name)
-            self.assertNotRegex(product, r"FrontendOwners|\w+Scope\b|\*mut|CliOptions|ComptimeVM")
+            self.assertNotRegex(product, r"FrontendOwners|\w+Scope\b|\*mut|CliOptions|ComptimeVM|Lkp\w*|Lil\w*")
+
+
+    def test_pir_abi_has_no_backend_storage(self):
+        abi = SOURCES[Path("pir_abi_image.kova")]
+        self.assertNotRegex(abi, r"\b(?:Lkp|Lil|Frontend)\w*|\*mut|\b(?:instructions|blocks|body):")
+        driver = SOURCES[Path("kova_s1_codegen.kova")]
+        capture = definition(driver, "fn", "stage1_detach_program")
+        self.assertNotIn("lil_", capture)
+        self.assertIn("pir_capture_declarations", capture)
 
 
 if __name__ == "__main__":
