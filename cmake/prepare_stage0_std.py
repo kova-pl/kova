@@ -51,6 +51,21 @@ def rewrite_stage0_cfg_predicates(text):
     return text
 
 
+def lower_repr_align(text):
+    # The portable seed (v0.4.5) predates combined `@repr(.c, align: N)` and
+    # `@repr(align: N)`. Stage-1 compiles the original runtime sources directly.
+    text = re.sub(
+        r"(?m)^([ \t]*)@repr\(\.c,\s*align:\s*(\d+)\)[ \t]*$",
+        r"\1@repr(.c)\n\1@align(\2)",
+        text,
+    )
+    return re.sub(
+        r"(?m)^([ \t]*)@repr\(align:\s*(\d+)\)[ \t]*$",
+        r"\1@align(\2)",
+        text,
+    )
+
+
 def lower_drop_calls(text):
     # Preserve source fragments the compiler emits for the next stage.
     return re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\.drop\(\)',
@@ -412,6 +427,12 @@ def main():
     (staged_rt / "atomic.kova").write_text(
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )
+    if args.portable_seed:
+        for path in staged_rt.rglob("*.kova"):
+            source = path.read_text(encoding="utf-8")
+            compatible = lower_repr_align(source)
+            if compatible != source:
+                path.write_text(compatible, encoding="utf-8")
     link_source(staged_rt, args.destination / "rt")
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
