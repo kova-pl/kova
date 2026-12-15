@@ -192,6 +192,15 @@ assert.equal(exp.wide(1n), -9223372036854775808n);
         assert "backend: direct (aarch64 ELF64)" in native.stderr, native.stderr
         verify_native(fixture.root / "native.o")
 
+    # Verification requires LLVM. The permissive preference falls back, while
+    # strict mode rejects the same capability gap without producing an output.
+    verified = fixture.compile("wasm.kova", "verified.wasm", (*WASM, "--verify-llvm"), "direct")
+    assert "backend: direct -> llvm (target or build options require LLVM)" in verified.stderr, verified.stderr
+    fixture.wasm("verified.wasm", wasm_assertions)
+    strict = fixture.compile("wasm.kova", "strict.wasm", (*WASM, "--verify-llvm"), "direct-strict", status=1)
+    assert "direct-strict backend does not support" in strict.stderr, strict.stderr
+    assert not (fixture.root / "strict.wasm").exists()
+
     invalid = fixture.compile("wasm.kova", "invalid.wasm", WASM, "invalid", status=2)
     assert "--backend" in invalid.stderr and not (fixture.root / "invalid.wasm").exists()
 
