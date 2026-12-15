@@ -531,6 +531,24 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn("cost=alloc:no_alloc", agent)
         self.assertIn("complexity:O(1)", agent)
 
+    def test_cost_complexity_with_pipes_round_trips_in_all_formats(self):
+        symbol = "std.math.gcd_i64"
+        cost = {
+            "alloc": "no_alloc",
+            "suspend": "no_suspend",
+            "effects": ["pure"],
+            "complexity": "O(log(min(|a|,|b|)))",
+        }
+        for schema, flags in ((2, ()), (3, ("--schema=3",))):
+            with self.subTest(schema=schema):
+                answer = self.query_json(symbol, *flags)
+                self.assertEqual(answer["schema_version"], schema)
+                self.assertEqual(answer["results"][0]["symbol"], symbol)
+                self.assertEqual(answer["results"][0]["cost"], cost)
+        agent = self.run_query(symbol, "--format=agent").stdout.decode().splitlines()
+        self.assertIn("cost=alloc:no_alloc,suspend:no_suspend,effects:pure,"
+                      "complexity:O(log(min(|a|,|b|)))", agent)
+
     def test_error_code_and_bilingual_symptom_retrieval(self):
         for flag_args, expected_code in (
             (("--error", "E0925"), "E0925"),
