@@ -201,6 +201,22 @@ assert.equal(exp.wide(1n), -9223372036854775808n);
     assert "direct-strict backend does not support" in strict.stderr, strict.stderr
     assert not (fixture.root / "strict.wasm").exists()
 
+    # Object planning and emitter failures are separate strict rejection paths.
+    for target, name in ((ELF, "arm"), (("--target=x86_64-unknown-linux-gnu", "--emit-obj"), "x86")):
+        strict_object = fixture.compile("native.kova", f"strict-{name}.o", target, "direct-strict")
+        assert "backend: direct (" in strict_object.stderr, strict_object.stderr
+        unsupported = fixture.compile("native.kova", f"unsupported-{name}.o",
+                                      (*target, "--verify-llvm"), "direct-strict", status=1)
+        assert "direct-strict backend does not support the requested target or build flags" in unsupported.stderr
+        assert not (fixture.root / f"unsupported-{name}.o").exists()
+
+    fallback_object = fixture.compile("fallback.kova", "fallback-cross.o", ELF, "direct")
+    assert "backend: direct -> llvm (unsupported KIR" in fallback_object.stderr, fallback_object.stderr
+    assert (fixture.root / "fallback-cross.o").read_bytes()[:4] == b"\x7fELF"
+    failed = fixture.compile("fallback.kova", "strict-failed.o", ELF, "direct-strict", status=1)
+    assert "direct-strict backend failed: unsupported KIR" in failed.stderr, failed.stderr
+    assert not (fixture.root / "strict-failed.o").exists()
+
     invalid = fixture.compile("wasm.kova", "invalid.wasm", WASM, "invalid", status=2)
     assert "--backend" in invalid.stderr and not (fixture.root / "invalid.wasm").exists()
 
