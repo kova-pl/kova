@@ -123,7 +123,7 @@ fn stage1_verify_check_lines(st: CompilerState, live: Vec[String], input: String
 }
 
 fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
-                        verify_final: bool) -> String {
+                        verify_final: bool) -> bool {
     let verify_lowering = stage1_verify_lowering(opts, false)
     let retain = verify_lowering || verify_final
     let header = Vec[String].new()
@@ -131,7 +131,7 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     defer { header.drop(); body.drop() }
     let status = compile_program(st, starts, timings, true, opts.build_timings,
         Some(KirCheckOutput { header: header, body: body, retain: retain }))
-    if status == "" || !retain { return status }
+    if !status.success || !retain { return status.success }
     let live = Vec[String].new()
     kir_reachable_lines(header, body, live)
     stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "kir_reachable_lines")
@@ -140,16 +140,16 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
             lines: live, pir_facts: stage1_pir_check_context(st),
             verify_lowering: verify_lowering, trace_memory: st_flag(st, ST_TRACE_MEMORY),
         })
-        return status
+        return status.success
     }
     defer live.drop()
-    if !stage1_verify_check_lines(st, live, input, verify_lowering, st_hir_frontend_bodies(st)) { return "" }
+    if !stage1_verify_check_lines(st, live, input, verify_lowering, st_hir_frontend_bodies(st)) { return false }
     if let Some(capture) = opts.capture_pir {
-        if !capture(st, live) { return "" }
+        if !capture(st, live) { return false }
     } else if opts.analysis_path != "" {
-        if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
-    } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
-    return status
+        if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return false }
+    } else if !kir_verify_effects(st, "", Some(live), input, None) { return false }
+    return status.success
 }
 
 fn stage1_verify_check_plan(verifier: CompilerState, plan: CheckVerification, input: String) -> bool {
@@ -301,6 +301,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.json_diagnostics || patching { st_set_slot(st, ST_JSON_DIAGNOSTICS, 1) }
     if opts.dump_ast { st_set_slot(st, ST_SYNTAX_DUMP, 1) }
     let mut kir: String = ""
+    let mut check_succeeded: bool = false
     let loaded = load_program(st, in_path, starts, project)
     stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "load_program")
     if loaded {
@@ -310,9 +311,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "parse_program_syntax")
         }
         if error_count(st) == 0 {
-            if opts.syntax_only { kir = "syntax checked" }
+            if opts.syntax_only {
+                check_succeeded = true
+                if !check_result_only { kir = "syntax checked" }
+            }
             else if opts.check_without_kir {
-                kir = stage1_compile_check(st, starts, in_path, opts, timings, true)
+                check_succeeded = stage1_compile_check(st, starts, in_path, opts, timings, true)
+                if check_succeeded && !check_result_only { kir = "checked" }
             }
             else { kir = compile_program_to_kir(st, starts, timings, check_result_only, opts.build_timings) }
         }
@@ -328,10 +333,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // A status-only check verifies the emitted forms with their diagnostic
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
+        let success = check_succeeded || kir != ""
         if let Some(capture) = opts.check_capture {
-            capture.push(check_diagnostic_snapshot(st, in_path, kir != "", false))
+            capture.push(check_diagnostic_snapshot(st, in_path, success, false))
         }
-        return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
+        return if error_count(st) == 0 && success { "checked" } else { "" }
     }
     if !opts.check_without_kir && error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }

@@ -237,12 +237,23 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
+struct FrontDeclarations {
+    ordered_work: i64,
+    tests: i64,
+}
+
+struct FrontCompileResult {
+    success: bool,
+    kir: String,
+}
+
 fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool, build_timings: Option[HostBuildTimings]) -> String {
-    return compile_program(st, starts, timings, check_result_only, build_timings, None)
+    let result = compile_program(st, starts, timings, check_result_only, build_timings, None)
+    return result.kir
 }
 
 fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_result_only: bool,
-                   build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> String {
+                   build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> FrontCompileResult {
     defer stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "compile_program_to_kir")
     if let Some(output) = check {
         if output.retain { st_set_kir_check_lines(st, Some(output.body)) }
@@ -257,9 +268,20 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
         st_set_slot(st, ST_SNAPSHOT_BODY_BUFFER,
             if check == None { st_slot(st, ST_KIR_BUF) } else { -1 })
     }
+    let declarations = match collect_front_declarations(st, starts, timings, build_timings) {
+        Some(value) => value,
+        None => { return FrontCompileResult { success: false, kir: "" } },
+    }
+    compile_front_bodies(st, declarations)
+    if !verify_front_program(st) { return FrontCompileResult { success: false, kir: "" } }
+    return emit_front_forms(st, timings, check_result_only, build_timings, check)
+}
+
+fn collect_front_declarations(st: CompilerState, starts: i64, timings: i64,
+                              build_timings: Option[HostBuildTimings]) -> Option[FrontDeclarations] {
     collect_lazy_imports(st)
     index_package_imports(st)
-    if error_count(st) != 0 { return "" }
+    if error_count(st) != 0 { return None }
     register_builtin(st, "println", 3, 1, -1)
     register_builtin(st, "print_str", 3, 1, -1)
     register_builtin(st, "print_i64", 3, 0, -1)
@@ -275,7 +297,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
         i += 1
     }
     if error_count(st) != 0 {
-        return ""
+        return None
     }
     st_set_slot(st, ST_DROP_TRAIT, lookup_trait(st, package_symbol("std.prelude", "Drop")))
     install_trap_types(st, starts)
@@ -296,7 +318,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     // Trait signatures can mention dyn types before their methods are collected.
     validate_pending_dyn_types(st)
     if error_count(st) != 0 {
-        return ""
+        return None
     }
     i = 0
     while i < ivec_len(starts) {
@@ -304,7 +326,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
         i += 1
     }
     if error_count(st) != 0 {
-        return ""
+        return None
     }
     st_set_slot(st, ST_DROP_TEMPLATE, lookup_function_template(st, package_symbol("std.prelude", "drop")))
     validate_selective_package_imports(st)
@@ -312,7 +334,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     validate_pending_struct_defaults(st)
     stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "parse_declarations")
     if error_count(st) != 0 {
-        return ""
+        return None
     }
     if timings != 0 { timing_mark(build_timings, timings, 3) }
     fold_comptime_constants(st)
@@ -324,11 +346,17 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     process_trait_impls(st, false)
     stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "prepare_declarations")
     if error_count(st) != 0 {
-        return ""
+        return None
     }
+    return Some(FrontDeclarations { ordered_work: declarations, tests: tests })
+}
+
+fn compile_front_bodies(st: CompilerState, work: FrontDeclarations) {
+    let declarations = work.ordered_work
+    let tests = work.tests
     let cgu_bodies = bmeta_codegen_body_index(st)
     defer cgu_bodies.bodies.drop()
-    i = 0
+    let mut i: i64 = 0
     while i < ivec_len(declarations) {
         emit_declaration(st, ivec_get(declarations, i), cgu_bodies)
         i += 1
@@ -342,6 +370,9 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
         emit_declaration(st, ivec_get(declarations, i), cgu_bodies)
         i += 1
     }
+}
+
+fn verify_front_program(st: CompilerState) -> bool {
     validate_pending_arena_escapes(st)
     stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "emit_declaration")
     if error_count(st) == 0 {
@@ -350,7 +381,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     }
     stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "validate_body_effects")
     if error_count(st) != 0 {
-        return ""
+        return false
     }
     validate_schema_applications(st)
     validate_trait_bounds(st)
@@ -359,11 +390,16 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     validate_aggregate_layouts(st)
     if error_count(st) == 0 { validate_modal_aggregate_layouts(st) }
     if error_count(st) != 0 {
-        return ""
+        return false
     }
+    return true
+}
+
+fn emit_front_forms(st: CompilerState, timings: i64, check_result_only: bool,
+                    build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> FrontCompileResult {
     process_trait_impls(st, true)
     emit_dyn_vtables(st)
-    i = 0
+    let mut i: i64 = 0
     while i < svec_len(st_slot(st, ST_CLOSURE_FUNCTIONS)) {
         if let Some(pos) = st_closure_function_positions(st).get(i) { emit_kir_location(st, pos) }
         emit_line(st, svec_get(st_slot(st, ST_CLOSURE_FUNCTIONS), i))
@@ -412,16 +448,16 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     emit_pattern_runtime(st)
     emit_select_runtime(st)
     // The program's finalized forms were already recorded before the header.
-    if error_count(st) != 0 { return "" }
+    if error_count(st) != 0 { return FrontCompileResult { success: false, kir: "" } }
     st_set_slot(st, ST_SNAPSHOT_BODY_COMPLETE, 1)
     if let Some(_) = check {
         if timings != 0 { timing_mark(build_timings, timings, 5) }
-        return "checked"
+        return FrontCompileResult { success: true, kir: "" }
     }
     buf_push_str(st_slot(st, ST_KIR_BUF), program)
     if timings != 0 { timing_mark(build_timings, timings, 5) }
     let kir = buf_as_str(st_slot(st, ST_KIR_BUF))
-    return if check_result_only { kir } else { kir_deduplicate_locations(kir, st_flag(st, ST_TRACE_MEMORY)) }
+    return FrontCompileResult { success: true, kir: if check_result_only { kir } else { kir_deduplicate_locations(kir, st_flag(st, ST_TRACE_MEMORY)) } }
 }
 
 // ── CLI Driver ────────────────────────────────────────────────────────────────
