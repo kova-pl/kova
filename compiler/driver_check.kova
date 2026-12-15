@@ -8,6 +8,7 @@ import driver_cli
 import driver_diag_explain
 import runtime_abi
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.sys.workspace.{workspace_manifest_destroy}
 import std.text.{ends_with, split_vec}
@@ -530,32 +531,39 @@ struct DriverWatchDependency {
     path: String,
 }
 
+fn driver_watch_has(files: Vec[DriverWatchFile], path: String) -> bool {
+    for file in files { if file.path == path { return true } }
+    return false
+}
+
 fn driver_watch_add(files: Vec[DriverWatchFile], path: String) -> bool {
-    for file in files { if file.path == path { return false } }
+    if driver_watch_has(files, path) { return false }
     files.push(DriverWatchFile { path: path, stamp: unsafe { host_file_stamp(path) } })
     return true
 }
 
 fn driver_watch_analyze(path: String, analyze: fn(String) -> Result[DriverCheckCapture, String],
-    watched: Vec[DriverWatchFile], dependencies: Vec[DriverWatchDependency]) -> Result[DriverCheckCapture, String] {
+    dependencies: Vec[DriverWatchDependency], new_deps: Vec[DriverWatchDependency]) -> Result[DriverCheckCapture, String] {
     let snapshot = try analyze(path)
     let graph = driver_collect_module_graph(snapshot.snapshot, host_path_dirname(path)) catch { return Ok(snapshot) }
     defer driver_graph_destroy(graph)
     for module in graph.modules {
-        driver_watch_dependency(path, module.path, watched, dependencies)
-        for dependency in module.imports { driver_watch_dependency(path, dependency, watched, dependencies) }
+        driver_watch_dependency(path, module.path, dependencies, new_deps)
+        for dependency in module.imports { driver_watch_dependency(path, dependency, dependencies, new_deps) }
     }
     return Ok(snapshot)
 }
 
-fn driver_watch_dependency(target: String, path: String, watched: Vec[DriverWatchFile],
-    dependencies: Vec[DriverWatchDependency]) {
+fn driver_watch_dependency(target: String, path: String,
+    dependencies: Vec[DriverWatchDependency], new_deps: Vec[DriverWatchDependency]) {
     if path == target || path == "" { return }
     for dependency in dependencies {
         if dependency.target == target && dependency.path == path { return }
     }
-    let _added = driver_watch_add(watched, path)
-    dependencies.push(DriverWatchDependency { target: target, path: path })
+    for dependency in new_deps {
+        if dependency.target == target && dependency.path == path { return }
+    }
+    new_deps.push(DriverWatchDependency { target: target, path: path })
 }
 
 fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Vec[String]) {
@@ -576,8 +584,10 @@ fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Vec
     }
 }
 
+@allow(W1210, reason: "Watch cycle storage scales with checked targets and retires at the end of each cycle")
 fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
     analyze: fn(String) -> Result[DriverCheckCapture, String], out: fn(String) -> bool) -> i64 {
+    let trace = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
     let watched = Vec[DriverWatchFile].new(); defer watched.drop()
     let dependencies = Vec[DriverWatchDependency].new(); defer dependencies.drop()
     let roots = Vec[String].new(); defer roots.drop()
@@ -594,9 +604,23 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
     if sources.project_root != "" {
         let _added = driver_watch_add(watched, host_path_join(sources.project_root, hpb_manifest_file(sources.project_root)))
     }
-    if let Ok(neighbors) = driver_discover_sources(roots) {
-        for path in neighbors.files { let _added = driver_watch_add(watched, path) }
-        driver_sources_destroy(neighbors)
+    let init_arena = ArenaMgr.create(ByteSize.b(67108864))
+    let initial_neighbors = with (mem: init_arena) {
+        let found = Vec[String].new()
+        if let Ok(neighbors) = driver_discover_sources(roots) {
+            for path in neighbors.files {
+                if !driver_watch_has(watched, path) { found.push(path) }
+            }
+            driver_sources_destroy(neighbors)
+        }
+        let evacuated: Option[Vec[String]] = if found.is_empty() { None } else { Some(init_arena.evacuate(found)) }
+        found.drop()
+        evacuated
+    }
+    init_arena.destroy()
+    if let Some(paths) = initial_neighbors {
+        for path in paths { let _added = driver_watch_add(watched, path) }
+        paths.drop()
     }
     let requested = driver_option(plan, "--watch-cycles") ?? { "" }
     let limit = if driver_has_option(plan, "--watch-once") { 1 } else { driver_unsigned(requested) ?? { 0 } }
@@ -604,23 +628,60 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
     defer host_watch_close(watcher)
     let mut cycle = 0
     while limit == 0 || cycle < limit {
-        let report = driver_check_files(selected, |path: String| {
-            return driver_watch_analyze(path, analyze, watched, dependencies)
-        })
-        for outcome in report.outcomes {
-            let index = driver_string_index(failed, outcome.target)
-            if !outcome.passed && index < 0 { failed.push(outcome.target) }
-            if outcome.passed && index >= 0 { let _removed = failed.remove(index) }
+        let cycle_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
+        let cycle_result = with (mem: cycle_arena) {
+            let new_deps = Vec[DriverWatchDependency].new()
+            let add_failed = Vec[String].new()
+            let clear_failed = Vec[String].new()
+            let report = driver_check_files(selected, |path: String| {
+                return driver_watch_analyze(path, analyze, dependencies, new_deps)
+            })
+            for outcome in report.outcomes {
+                let index = driver_string_index(failed, outcome.target)
+                if !outcome.passed && index < 0 { driver_unique_push(add_failed, outcome.target) }
+                if outcome.passed && index >= 0 { driver_unique_push(clear_failed, outcome.target) }
+            }
+            let mut output = if plan.json_diagnostics { driver_check_json(report) + "\n" } else { driver_check_human(report) }
+            if !changed.is_empty() && !plan.json_diagnostics {
+                let now = unsafe { keel_wall_now_ns() } / 1000000000
+                let mut prefix = f"\n[watch] {now} changed:"
+                for path in changed { prefix = prefix + " " + driver_check_display_path(path) }
+                output = prefix + "\n" + output
+            }
+            driver_check_report_destroy(report)
+            let write_ok = out(output)
+            let ev_deps: Option[Vec[DriverWatchDependency]] = if new_deps.is_empty() { None } else { Some(cycle_arena.evacuate(new_deps)) }
+            let ev_add: Option[Vec[String]] = if add_failed.is_empty() { None } else { Some(cycle_arena.evacuate(add_failed)) }
+            let ev_clear: Option[Vec[String]] = if clear_failed.is_empty() { None } else { Some(cycle_arena.evacuate(clear_failed)) }
+            new_deps.drop()
+            add_failed.drop()
+            clear_failed.drop()
+            (write_ok, ev_deps, ev_add, ev_clear)
         }
-        let mut output = if plan.json_diagnostics { driver_check_json(report) + "\n" } else { driver_check_human(report) }
-        if !changed.is_empty() && !plan.json_diagnostics {
-            let now = unsafe { keel_wall_now_ns() } / 1000000000
-            let mut prefix = f"\n[watch] {now} changed:"
-            for path in changed { prefix = prefix + " " + driver_check_display_path(path) }
-            output = prefix + "\n" + output
+        cycle_arena.destroy()
+        let (write_ok, ev_deps, ev_add, ev_clear) = cycle_result
+        if let Some(deps) = ev_deps {
+            for dep in deps {
+                let _added = driver_watch_add(watched, dep.path)
+                dependencies.push(dep)
+            }
+            deps.drop()
         }
-        driver_check_report_destroy(report)
-        if !out(output) { return DRIVER_USAGE }
+        if let Some(to_add) = ev_add {
+            for target in to_add {
+                if driver_string_index(failed, target) < 0 { failed.push(target) }
+            }
+            to_add.drop()
+        }
+        if let Some(to_clear) = ev_clear {
+            for target in to_clear {
+                let index = driver_string_index(failed, target)
+                if index >= 0 { let _removed = failed.remove(index) }
+            }
+            to_clear.drop()
+        }
+        stage_mem_mark(trace, "watch_cycle_done")
+        if !write_ok { return DRIVER_USAGE }
         cycle += 1
         if limit != 0 && cycle >= limit { break }
         changed.clear()
@@ -628,15 +689,29 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
         added.clear()
         while changed.is_empty() {
             if host_watch_poll(watcher) != 0 { return DRIVER_SUCCESS }
-            if let Ok(neighbors) = driver_discover_sources(roots) {
-                for path in neighbors.files {
+            let poll_arena = ArenaMgr.create(ByteSize.b(67108864))
+            let discovered = with (mem: poll_arena) {
+                let found = Vec[String].new()
+                if let Ok(neighbors) = driver_discover_sources(roots) {
+                    for path in neighbors.files {
+                        if !driver_watch_has(watched, path) { found.push(path) }
+                    }
+                    driver_sources_destroy(neighbors)
+                }
+                let evacuated: Option[Vec[String]] = if found.is_empty() { None } else { Some(poll_arena.evacuate(found)) }
+                found.drop()
+                evacuated
+            }
+            poll_arena.destroy()
+            if let Some(paths) = discovered {
+                for path in paths {
                     if driver_watch_add(watched, path) {
                         driver_unique_push(targets, path)
                         changed.push(path)
                         added.push(path)
                     }
                 }
-                driver_sources_destroy(neighbors)
+                paths.drop()
             }
             for i in 0..watched.len() {
                 let file = watched.index_get(i)
