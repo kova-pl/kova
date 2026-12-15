@@ -307,6 +307,11 @@ const OBS_I64_MAX: i64 = 9223372036854775807
 // Per-shard fast-path cap (OBS_I64_MAX / OBS_METRIC_SHARDS):
 // while every shard stays within [-cap, +cap], global sum cannot overflow i64.
 const OBS_SHARD_FAST_CAP: i64 = 576460752303423487
+// Per-shard Counter guard word bits (stored at shard offset +8):
+// bit 62 permanently freezes fast-path mutations once slow-path transition begins;
+// bits 0..61 count active in-flight fast-path writers on that shard.
+const OBS_COUNTER_SHARD_FROZEN: i64 = 4611686018427387904
+const OBS_COUNTER_INFLIGHT_MASK: i64 = 4611686018427387903
 
 @no_alloc
 @no_suspend
@@ -1024,13 +1029,15 @@ impl SeriesLabels {
 }
 
 fn alloc_sharded_counter_cells() -> i64 {
-    // 16 cache-line-padded shard cells + 1 control cache line ([0]=slow_lock, [8]=high_water).
+    // 16 cache-line-padded shard cells ([0]=value, [8]=fast_guard) + 1 control cache line ([0]=slow_lock, [8]=high_water).
     let bytes = (OBS_METRIC_SHARDS + 1) * OBS_CACHE_LINE_BYTES
     let ptr = __alloc_state(bytes)
     assert_msg(ptr != 0, "cannot allocate lock-free metric shards")
     let mut s = 0
     while s < OBS_METRIC_SHARDS {
-        unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](ptr + s * OBS_CACHE_LINE_BYTES), 0, OBS_MEM_RELEASE) }
+        let base = ptr + s * OBS_CACHE_LINE_BYTES
+        unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](base), 0, OBS_MEM_RELEASE) }
+        unsafe { keel_atomic_i64_store(builtin.lossy_to[usize](base + 8), 0, OBS_MEM_RELEASE) }
         s += 1
     }
     let ctrl = ptr + OBS_METRIC_SHARDS * OBS_CACHE_LINE_BYTES
@@ -1067,23 +1074,59 @@ impl CounterSeries {
         if delta < 0 { return Err(ObsErr.NegativeValue) }
         if delta == 0 { return Ok(void) }
         let shard_idx = obs_shard_index()
-        let slot = builtin.lossy_to[usize](self.shards + shard_idx * OBS_CACHE_LINE_BYTES)
+        let base = self.shards + shard_idx * OBS_CACHE_LINE_BYTES
+        let slot = builtin.lossy_to[usize](base)
+        let guard_addr = builtin.lossy_to[usize](base + 8)
         let ctrl = self.shards + OBS_METRIC_SHARDS * OBS_CACHE_LINE_BYTES
         let lock_addr = builtin.lossy_to[usize](ctrl)
         let hw_addr = builtin.lossy_to[usize](ctrl + 8)
 
+        // Lock-free fast path when high_water == 0: register as an in-flight writer on
+        // this shard's guard word and commit via bounded CAS (zero speculative overshoot
+        // or rollback). Slow-path transition freezes and drains every shard guard before
+        // any slow-path mutation, so concurrent value() readers never see transient overflow.
         if delta <= OBS_SHARD_FAST_CAP && unsafe { keel_atomic_i64_load(hw_addr, OBS_MEM_ACQUIRE) } == 0 {
-            let prev = unsafe { keel_atomic_i64_fetch_add(slot, delta, OBS_MEM_ACQ_REL) }
-            if prev >= 0 && prev <= OBS_SHARD_FAST_CAP - delta &&
-                unsafe { keel_atomic_i64_load(hw_addr, OBS_MEM_ACQUIRE) } == 0 {
-                return Ok(void)
+            let prev_guard = unsafe { keel_atomic_i64_fetch_add(guard_addr, 1, OBS_MEM_ACQ_REL) }
+            if (prev_guard & OBS_COUNTER_SHARD_FROZEN) == 0 {
+                let mut committed = false
+                while true {
+                    let cur = unsafe { keel_atomic_i64_load(slot, OBS_MEM_ACQUIRE) }
+                    if cur < 0 || cur > OBS_SHARD_FAST_CAP - delta {
+                        break
+                    }
+                    if obs_cas_i64(slot, cur, cur + delta, OBS_MEM_ACQ_REL) {
+                        committed = true
+                        break
+                    }
+                }
+                let _ = unsafe { keel_atomic_i64_fetch_add(guard_addr, -1, OBS_MEM_RELEASE) }
+                if committed {
+                    return Ok(void)
+                }
+            } else {
+                let _ = unsafe { keel_atomic_i64_fetch_add(guard_addr, -1, OBS_MEM_RELEASE) }
             }
-            let _ = unsafe { keel_atomic_i64_fetch_add(slot, -delta, OBS_MEM_ACQ_REL) }
         }
 
         // Global cross-shard overflow verification path (only near i64::MAX).
         obs_spin_lock(lock_addr)
-        let _ = obs_cas_i64(hw_addr, 0, 1, OBS_MEM_ACQ_REL)
+        if unsafe { keel_atomic_i64_load(hw_addr, OBS_MEM_ACQUIRE) } == 0 {
+            // Publish high_water first so future fast-path callers skip directly to slow_lock,
+            // then permanently freeze every shard guard and drain all in-flight fast writers.
+            unsafe { keel_atomic_i64_store(hw_addr, 1, OBS_MEM_RELEASE) }
+            let mut s = 0
+            while s < OBS_METRIC_SHARDS {
+                let g_addr = builtin.lossy_to[usize](self.shards + s * OBS_CACHE_LINE_BYTES + 8)
+                let _ = unsafe { keel_atomic_i64_fetch_add(g_addr, OBS_COUNTER_SHARD_FROZEN, OBS_MEM_ACQ_REL) }
+                s += 1
+            }
+            s = 0
+            while s < OBS_METRIC_SHARDS {
+                let g_addr = builtin.lossy_to[usize](self.shards + s * OBS_CACHE_LINE_BYTES + 8)
+                while (unsafe { keel_atomic_i64_load(g_addr, OBS_MEM_ACQUIRE) } & OBS_COUNTER_INFLIGHT_MASK) != 0 {}
+                s += 1
+            }
+        }
         let mut total: i64 = 0
         let mut s = 0
         while s < OBS_METRIC_SHARDS {
