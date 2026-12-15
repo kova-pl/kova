@@ -144,6 +144,58 @@ def prebuilt_suites(kova, work, profile):
         "tests/web_kova/test_web_c1_portable_profile.py", env=env)
 
 
+def extras_standalone(kova, work, profile):
+    command = (*PYTHON, "scripts/discover_kova_tests.py", "--compiler", kova, "--parallel", "4")
+    if profile == "quick":
+        run(*command, "--suite", "tests/std_units/core", "--timeout", "300")
+        return "tests/std_units/core"
+    failures = []
+    for shard in ("1/2", "2/2"):
+        try:
+            run(*command, "--shard", shard, "--timeout", "300", timeout=None)
+        except RuntimeError as exc:
+            failures.append(str(exc))
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+def require_linux_x64():
+    import platform
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise Skip("requires Linux x86-64")
+
+
+def split_dwarf(kova, work, profile):
+    require_linux_x64()
+    source = work / "dwo.kova"
+    functions = "".join(f"fn f{i:02d}() -> i64 {{ return {i} }}\n" for i in range(18))
+    source.write_text("package dwo\n" + functions + "pub fn main() -> i64 { return f00() }\n",
+                      encoding="utf-8")
+    env = dict(os.environ, KEEL_CGU_COUNT="2", KEEL_GLOBAL_CACHE_DIR=str(work / "cache"))
+    run(kova, "build", source, "--opt=0", "-o", work / "dwo", env=env)
+    if not any(p.stat().st_size for p in work.rglob("*.dwo") if p.is_file()):
+        raise RuntimeError("no non-empty Split DWARF sidecar")
+
+
+def cold_seed(kova, work, profile):
+    require_linux_x64()
+    llvm = os.getenv("LLVM_ROOT")
+    musl = os.getenv("KOVA_MUSL_SYSROOT")
+    if not llvm or not musl or not shutil.which("ccache"):
+        raise Skip("cold seed needs LLVM_ROOT, KOVA_MUSL_SYSROOT and ccache")
+    env = dict(os.environ, KEEL_NO_CACHE="1", KEEL_CACHE_ACCEL="0", KEEL_FRONTEND_CACHE="0",
+               KEEL_CGU_CACHE="0", KEEL_CGU_JOBS="1", CCACHE_DIR=str(work / "objects"),
+               CCACHE_BASEDIR=str(ROOT), CCACHE_MAXSIZE="512M", CCACHE_COMPILERCHECK="content")
+    build = work / "cold"
+    run("cmake", "--preset", "linux-x64-release", "-B", build,
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DKOVA_PREBUILT_COMPILER=", "-DKEEL_PREBUILT_STAGE1_COMPILER=",
+        "-DKEEL_PREBUILT_LLVM_BRIDGE=", "-DKEEL_BOOTSTRAP_FROM_SEED=ON",
+        "-DKOVA_STATIC_TOOLCHAIN=ON", f"-DKOVA_MUSL_SYSROOT={musl}",
+        f"-DLLVM_DIR={llvm}/lib/cmake/llvm", f"-DLLD_DIR={llvm}/lib/cmake/lld", env=env)
+    run("bash", "scripts/verify_bootstrap.sh", build, env=env)
+
+
 CHECKS = {
     "gitattributes_lf": gitattributes_lf,
     "stage1_boundaries": stage1_boundaries,
@@ -152,9 +204,12 @@ CHECKS = {
     "bench_b8_smoke": smoke("b8_c10k_io"),
     "bench_b12_smoke": smoke("b12_err_obs_overhead"),
     "bench_monorepo": bench_monorepo,
+    "extras_standalone": extras_standalone,
     "prebuilt_suites": prebuilt_suites,
+    "split_dwarf": split_dwarf,
+    "cold_seed": cold_seed,
 }
-FULL_ONLY = set()
+FULL_ONLY = {"split_dwarf", "cold_seed"}
 
 
 def save(path, state):
