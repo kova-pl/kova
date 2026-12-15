@@ -89,17 +89,26 @@ fn http_io_error(error: HttpErr) -> IoErr {
     }
 }
 
+// A single nonblocking read on a plain HTTP socket. Never bypass TLS.
+@no_suspend
+extern "C" fn kova_pal_http_recv(fd: i64, data: usize, size: i32) -> i64
+
 struct HttpSocketTag {}
 
 struct HttpSocket {
     handle: OpaqueHandle[HttpSocketTag],
     limits: HttpLimits,
     managed: bool,
+    // Borrowed only while the owning wire is live.
+    plain_fd: i64 = -1,
 }
 
 impl HttpSocket {
     fn open(stream: TcpStream, tls: i64, host: String) -> HttpSocket {
-        return HttpSocket.from_handle(unsafe { keel_http_wire_open(stream.__borrow_fd(), tls, host) })
+        let fd = stream.__borrow_fd()
+        let mut socket = HttpSocket.from_handle(unsafe { keel_http_wire_open(fd, tls, host) })
+        if tls == 0 { socket.plain_fd = fd }
+        return socket
     }
 
     fn try_open(stream: TcpStream, tls: i64, host: String) -> Result[HttpSocket, HttpErr] {
@@ -113,10 +122,11 @@ impl HttpSocket {
     }
 
     fn open_peer(peer: i64, tls: i64) -> Result[HttpKeepAliveConn, HttpErr] {
-        let stream = unsafe { TcpStream.__from_fd()(keel_http_peer_fd(peer)) }
-        let remote = http_peer_addr(stream)
+        let fd = unsafe { keel_http_peer_fd(peer) }
+        let remote = http_peer_addr(unsafe { TcpStream.__from_fd()(fd) })
         let handle = unsafe { keel_http_wire_open_peer(peer, tls) }
-        let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle), limits: HttpLimits.defaults(), managed: true }
+        let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle),
+            limits: HttpLimits.defaults(), managed: true, plain_fd: if tls == 0 { fd } else { -1 } }
         try socket.check()
         return Ok(HttpKeepAliveConn { socket: socket, peer: remote })
     }
@@ -168,6 +178,13 @@ impl HttpSocket {
     }
 
     fn receive_head(self, request: bool) -> Result[Option[WireHead], HttpErr] {
+        let Some(raw) = try self.receive_raw_head(request) else { return Ok(None) }
+        return Ok(Some(try split_head(raw)))
+    }
+
+    // Keep the bounded scan separate from parsing Content-Length. Both can
+    // report MessageTooLarge, but only a scan overflow is a header limit.
+    fn receive_raw_head(self, request: bool) -> Result[Option[String], HttpErr] {
         let handle = self.handle.raw()
         let limit = max_head_bytes()
         let used = unsafe { keel_http_wire_scan_begin(handle, if request { 1 } else { 0 }, limit) }
@@ -185,8 +202,32 @@ impl HttpSocket {
         let mut head_bytes = Bytes.try_with_capacity(pos) catch { return Err(HttpErr.OutOfMemory) }
         defer head_bytes.drop()
         let _ = try http_wire_read(handle, mut head_bytes, pos)
-        let raw = head_bytes.to_str() catch { return Err(HttpErr.Malformed) }
-        return Ok(Some(try split_head(raw)))
+        return Ok(Some(head_bytes.to_str() catch { return Err(HttpErr.Malformed) }))
+    }
+
+    fn reject_request(self, error: HttpErr, headers: bool) -> void {
+        let reply = http_request_error_response(error, headers)
+        // send_text completes the entire TCP/TLS write or disconnects on failure.
+        // Preserve the original read error even when the peer has gone away.
+        if reply != "" {
+            self.send_text(reply) catch { return }
+            self.discard_pending()
+        }
+        self.disconnect()
+    }
+
+    // Unread input can reset TCP on close. Drain only queued bytes, with a
+    // fixed budget so a sender cannot keep a rejected connection alive.
+    fn discard_pending(self) -> void {
+        if self.plain_fd < 0 || !self.is_open() { return }
+        let mut scratch = Bytes.try_with_capacity(4096) catch { return }
+        defer scratch.drop()
+        let address = builtin.addr(scratch.as_mut_ptr())
+        let mut reads = 0
+        while reads < 16 {
+            if unsafe { kova_pal_http_recv(self.plain_fd, address, 4096) } <= 0 { break }
+            reads += 1
+        }
     }
 
     fn read_block(self, dst: usize, max_bytes: ByteSize) -> Result[i64, HttpErr] {
@@ -221,6 +262,8 @@ pub struct HttpBodyReader {
     budget: i64,
     chunked: bool,
     chunk_end: bool,
+    request: bool = false,
+    trailers: bool = false,
     close_delimited: bool,
     close_after: bool,
     done: bool,
@@ -276,6 +319,7 @@ impl HttpBodyReader {
             self.chunk_end = true
             return Ok(void)
         }
+        self.trailers = true
         let mut trailers = 0
         while true {
             try self.read_chunk_line(mut line)
@@ -329,7 +373,8 @@ impl HttpBodyReader {
 
     fn read_span(mut self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
         return Ok(self.read_checked(dst, max_bytes) catch error {
-            self.socket.disconnect()
+            if self.request { self.socket.reject_request(error, self.trailers) }
+            else { self.socket.disconnect() }
             return Err(error)
         })
     }
@@ -444,23 +489,34 @@ impl HttpKeepAliveConn {
 
     fn open_request(self) -> Result[Option[HttpIncomingRequest], HttpErr] {
         if self.socket.handle.raw() == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let Some(head) = try self.socket.receive_head(true) else {
+        let next = self.socket.receive_raw_head(true) catch error {
+            self.socket.reject_request(error, true)
+            return Err(error)
+        }
+        let Some(raw) = next else {
             self.socket.disconnect()
             return Ok(None)
         }
+        let incoming = self.parse_request(raw) catch error {
+            self.socket.reject_request(error, false)
+            return Err(error)
+        }
+        return Ok(Some(incoming))
+    }
+
+    fn parse_request(self, raw: String) -> Result[HttpIncomingRequest, HttpErr] {
+        let head = try split_head(raw)
         let line = try parse_request_line(head)
-        let body = try HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)
+        let mut body = try HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)
+        body.request = true
         self.socket.set_request(!head.fields.close_connection, line.method == "HEAD")
-        return Ok(Some(HttpIncomingRequest {
+        return Ok(HttpIncomingRequest {
             method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body, peer: self.peer,
-        }))
+        })
     }
 
     pub fn next_request_stream(self) -> Result[Option[HttpIncomingRequest], HttpErr] {
-        let next = self.open_request() catch error {
-            self.socket.disconnect()
-            return Err(error)
-        }
+        let next = try self.open_request()
         let Some(incoming) = next else { return Ok(None) }
         if !self.socket.admit() {
             self.socket.disconnect()
@@ -470,10 +526,7 @@ impl HttpKeepAliveConn {
     }
 
     pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
-        let next = self.open_request() catch error {
-            self.socket.disconnect()
-            return Err(error)
-        }
+        let next = try self.open_request()
         let Some(mut incoming) = next else { return Ok(None) }
         let mut body = Bytes.try_with_capacity(incoming.body.remaining) catch {
             self.socket.disconnect()

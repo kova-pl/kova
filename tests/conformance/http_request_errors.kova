@@ -1,0 +1,149 @@
+package tests.conformance.http_request_errors
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http
+import std.net.{TcpStream, tcp_connect_loopback}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+fn expect_reply(client: TcpStream, status: String) -> Result[void, HttpErr] {
+    let mut reply = ""
+    while true {
+        let block = client.recv_bounded(ByteSize.b(4096)) catch error {
+            assert_msg(false, status + " read failed after " + reply)
+            return Err(HttpErr.Network(error))
+        }
+        if block == "" { break }
+        reply = reply + block
+    }
+    assert_eq(reply, "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    return Ok(void)
+}
+
+fn rejected(port: u16, raw: String, status: String) -> Result[void, HttpErr] {
+    let mut client = tcp_connect_loopback(port) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    assert_eq(client.send(raw) catch { return Err(HttpErr.Incomplete) }, raw.len())
+    return expect_reply(client, status)
+}
+
+fn unexpected(req: HttpRequest, ctx: i64, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+    assert_msg(false, "invalid request reached the handler")
+    return Err(HttpErr.Malformed)
+}
+
+fn managed_errors() -> Result[void, HttpErr] {
+    let server = (try HttpServer.bind_loopback()).with_limits(HttpLimits { body_bytes: 4 })
+    let port = server.port()
+    let shutdown = try ServerShutdown.create()
+    defer shutdown.close()
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(2, 16)
+    defer workers.destroy()
+    assert(runner.spawn(move || {
+        let timeouts = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+        assert(server.serve_with_shutdown(shutdown, workers, timeouts, unexpected, 0).is_ok())
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\n"
+    try rejected(port, "BAD\r\nHost: localhost\r\n\r\n", "400 Bad Request")
+    try rejected(port, head + "Bad Header: value\r\n\r\n", "400 Bad Request")
+    try rejected(port, head + "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "400 Bad Request")
+    try rejected(port, head + "Transfer-Encoding: gzip\r\n\r\n", "400 Bad Request")
+    try rejected(port, head + "Content-Length: 5\r\n\r\n", "413 Content Too Large")
+    try rejected(port, head + "Content-Length: 99999999999999999999\r\n\r\n", "413 Content Too Large")
+    let chunks = head + "Transfer-Encoding: chunked\r\n\r\n"
+    try rejected(port, chunks + "x\r\n", "400 Bad Request")
+    try rejected(port, chunks + "3\r\nabc\r\n2\r\n", "413 Content Too Large")
+    let mut value = "x"
+    while value.len() < 32768 { value = value + value }
+    try rejected(port, head + "X-Large: " + value + "\r\n\r\n", "431 Request Header Fields Too Large")
+    let end = Deadline.at_ns(monotonic_now_ns() + 4000000000)
+    shutdown.signal(end)
+    assert(runner.join(end))
+    return Ok(void)
+}
+
+@test("serve_with_shutdown sends exact terminal responses for bad framing and size limits")
+fn test_errors() {
+    assert_msg(managed_errors().is_ok(), "managed")
+}
+
+fn streaming_error() -> Result[void, HttpErr] {
+    let mut server = try HttpServer.bind_loopback()
+    defer server.close()
+    let mut client = tcp_connect_loopback(server.port()) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    let conn = try server.accept_conn()
+    defer conn.close()
+    assert(client.send("GET / HTTP/1.1\r\nBad\r\n\r\n").is_ok())
+    assert(match conn.next_request_stream() { Err(HttpErr.Malformed) => true, _ => false })
+    return expect_reply(client, "400 Bad Request")
+}
+
+@test("streaming request reports its original error after sending 400")
+fn test_streaming() {
+    assert_msg(streaming_error().is_ok(), "stream")
+}
+
+// Half-close the client write side so a spurious reply remains observable.
+extern "C" fn keel_tcp_connect_loopback(port: i64) -> i64
+extern "C" fn keel_tcp_send_str(fd: i64, text: String) -> i64
+extern "C" fn keel_tcp_close(fd: i64) -> void
+extern "C" fn keel_tcp_recv_bytes(fd: i64, address: i64, count: i64, peek: i32) -> i64
+extern "C" fn shutdown(fd: i32, how: i32) -> i32
+
+fn idle_eof() -> Result[void, HttpErr] {
+    let mut server = try HttpServer.bind_loopback()
+    defer server.close()
+    let fd = unsafe { keel_tcp_connect_loopback(builtin.to[i64](server.port())) }
+    assert(fd >= 0)
+    defer unsafe { keel_tcp_close(fd) }
+    let conn = try server.accept_conn()
+    defer conn.close()
+    let raw = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    assert_eq(unsafe { keel_tcp_send_str(fd, raw) }, raw.len())
+    let Some(move first) = try conn.next_request() else { return Err(HttpErr.Incomplete) }
+    assert_eq(first.path, "/")
+    let mut response = HttpResponse.ok("ok")
+    try conn.respond(mut response, true)
+    assert_eq(unsafe { shutdown(builtin.truncate[i32](fd), 1) }, 0)
+    if let Some(move request) = try conn.next_request() { assert(false) }
+
+    // Parsing exactly one response also rejects any trailing error response.
+    let mut buffer = Bytes.try_with_capacity(4096) catch { return Err(HttpErr.OutOfMemory) }
+    defer buffer.drop()
+    let address = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+    let mut count = 0
+    while count < 4096 {
+        let n = unsafe { keel_tcp_recv_bytes(fd, address + count, 4096 - count, 0) }
+        if n == 0 { break }
+        assert(n > 0)
+        count += n
+    }
+    buffer.set_len(count)
+    let reply = try parse_http_response(buffer.to_str() catch { return Err(HttpErr.Malformed) })
+    assert_eq(reply.status, 200)
+    assert_eq(try reply.body_text(), "ok")
+    return Ok(void)
+}
+
+@test("idle keep-alive EOF adds no error response after a successful request")
+fn test_idle() {
+    assert_msg(idle_eof().is_ok(), "idle keep-alive EOF")
+}
+
+@test("an idle header timeout disconnects silently")
+fn test_timeout() {
+    let mut server = HttpServer.bind_loopback() catch { assert(false); return }
+    defer server.close()
+    let mut client = tcp_connect_loopback(server.port()) catch { assert(false); return }
+    defer client.close()
+    let conn = server.accept_conn() catch { assert(false); return }
+    defer conn.close()
+    conn.set_timeouts(HttpTimeouts { read_header_ns: 50000000, idle_ns: 50000000 })
+    assert(match conn.next_request() { Err(HttpErr.Timeout) => true, _ => false })
+    assert_eq(client.recv_bounded(ByteSize.b(4096)) catch { "read failed" }, "")
+}
