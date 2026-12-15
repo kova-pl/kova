@@ -360,8 +360,8 @@ class KovaPatchCasTest(unittest.TestCase):
     def test_entity_replacement_rejects_new_caller_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "new_caller_error.kova"
-            original = ("package main\n\nfn known_error() -> i64 { return \"already wrong\" }\n"
-                        "fn target() -> i64 { return 1 }\n"
+            original = ("package main\n\nfn target() -> i64 { return 1 }\n"
+                        "fn known_error() -> i64 { return \"already wrong\" }\n"
                         "fn main() -> i64 { return target() }\n")
             src.write_text(original, encoding="utf-8")
             body_hash = self.inspect_symbol(src, "target")["body_hash"]
@@ -374,7 +374,7 @@ class KovaPatchCasTest(unittest.TestCase):
             self.assertEqual(result["status"], "validation_failed")
             self.assertTrue(any(d["code"] == "E0202" and d["line"] == 7
                                 for d in result["validation_errors"]), result)
-            self.assertTrue(any(d["line"] == 3 for d in result["ignored_sibling_errors"]), result)
+            self.assertTrue(any(d["line"] == 6 for d in result["ignored_sibling_errors"]), result)
             self.assertEqual(src.read_text(encoding="utf-8"), original)
 
     def test_scoped_validation_isolates_broken_sibling_type_error_and_todo(self):
