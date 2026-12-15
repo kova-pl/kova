@@ -55,6 +55,15 @@ R1 review message `2e518c5c` recorded 36/36 strict CLI tests for the Release bas
 
 The ticket reports five Colab failures. The available evidence contains the aggregate count. Individual test names, diagnostics, and a same-Colab baseline remain unverified. The paired macOS run above used both binaries on the same host. [PR #391](https://github.com/kova-pl/kova/pull/391)
 
+## Fix validation for R2
+
+- `6945bdfd6` adds the `gcd_i64` round-trip check for schema 2, schema 3 and agent output. The 41-test CLI run against the original PR binary reproduced the missing cost in that one test. The other 40 passed. A native Kova check of the repaired decoder using the generated cost record passed.
+- `92a7a0168` passed the CMake `std-query-index` build with 97 of 97 fences. After substituting `Vec.missing_query_example()` and refreshing the fingerprints, the same target failed with `E0201` and produced zero index artifacts in a fresh build directory.
+- `d4a5033de` passed the paired rerun above. The cost scorer rejected twelve wrong symbols and twelve wrong effects independently. Missing doc evidence and an unavailable recipe also failed their checks.
+- `python3 scripts/check_decpp_budget.py` passed with zero violations.
+
+The local Release Stage-1 rebuild reached the 300-second limit. The Debug seed build exited 241 while compiling the Stage-1 object. The full CLI run against the rebuilt candidate remains pending in the host verification environment.
+
 ## Reproduce
 
 ```sh
