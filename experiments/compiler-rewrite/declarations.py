@@ -18,6 +18,8 @@ program = """package declaration_probe
 import std.mem.{ArenaMgr}
 import std.collections.{Vec, HashMap}
 """
+abi = (seed / "compiler/pir_abi_image.kova").read_text()
+program += abi[abi.index("pub struct PirAbiLocation"):]
 program += source[source.index("pub struct LkpPattern"):source.index("pub struct LkpCguOptions")]
 program += source[source.index("pub struct LkpLocation"):source.index("pub type LkpParseResult")]
 program += source[source.index("fn lkp_new_module"):source.index("\n}", source.index("pub fn lkp_free_module")) + 2]
@@ -43,9 +45,11 @@ fn main() -> i64 {
         }
         m
     }
-    let snapshot = lkp_detach_declarations(original)
+    let image = pir_capture_declarations(original)
+    defer pir_drop_abi(image)
     lkp_free_module(original)
     arena.destroy()
+    let snapshot = lkp_project_declarations(image)
     defer lkp_free_module(snapshot)
     assert_eq(snapshot.types.len(), 100)
     for j in 0..100 {

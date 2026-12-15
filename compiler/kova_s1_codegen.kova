@@ -901,7 +901,7 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
 // scanner storage belongs to the target arena, never to the parser.
 struct Stage1VerifiedProgram {
     pir: PirModule,
-    declarations: LkpModule,
+    declarations: PirAbiImage,
     nodes: Vec[LilKirNode],
     thread_local: bool,
     digests: HashMap[String, PirDigest],
@@ -909,7 +909,7 @@ struct Stage1VerifiedProgram {
 }
 
 fn stage1_destroy_program(program: Stage1VerifiedProgram) {
-    lkp_free_module(program.declarations)
+    pir_drop_abi(program.declarations)
     let nodes = program.nodes
     let digests = program.digests
     nodes.drop()
@@ -931,7 +931,7 @@ fn stage1_detach_program(request_scope: RequestScope, pir: PirModule, declaratio
     let Some(reads) = st_kpir_read_capture(request_scope) else { nodes.drop(); digests.drop(); return Err("missing PIR declaration read capture") }
     for entry in reads.digests { let _stored = digests.insert(entry.key + "", entry.value) }
     return Ok(Stage1VerifiedProgram {
-        pir: pir, declarations: lkp_detach_declarations(declarations),
+        pir: pir, declarations: pir_capture_declarations(declarations),
         nodes: nodes, thread_local: tls, digests: digests, trace_memory: (build_plan_of(request_scope).trace_memory != 0),
     })
 }
@@ -955,7 +955,9 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, c
                            journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     let pir = program.pir
-    let module = try lkp_from_pir(program.declarations, pir)
+    let abi = lkp_project_declarations(program.declarations)
+    defer lkp_free_module(abi)
+    let module = try lkp_from_pir(abi, pir)
     defer lkp_from_pir_destroy(module)
     let cache: Option[BuildCas] = if cache_path != "" {
         if let Ok(open) = build_cas_open(cache_root) { Some(open) } else { None }
