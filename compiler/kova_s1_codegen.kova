@@ -5,7 +5,7 @@ import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_x86_64.dir_lower.{
     DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
-    direct_x86_64_windows_target, direct_x86_64_object_for_target,
+    direct_x86_64_windows_target, direct_x86_64_object_for_target, direct_x86_64_object_from_pir,
     DxHotpatch, direct_x86_64_hotpatch_object, direct_x86_64_hotpatch_body,
 }
 import direct_wasm32.{direct_wasm32_object}
@@ -750,7 +750,12 @@ fn rewrite_select_input(request: RewriteInputRequest) -> i64 {
 
 fn stage1_pir_build_eligible(command: String, opts: CliOptions) -> bool {
     if command != "build" && command != "run" && command != "test" { return false }
-    if opts.backend != "llvm" || !frontend_cache_outputs_eligible(opts) { return false }
+    if !frontend_cache_outputs_eligible(opts) { return false }
+    if opts.backend != "llvm" {
+        if command != "build" || !opts.emit_obj || opts.hotpatch_socket != "" { return false }
+        let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, false, "", "", false, false, false, false)
+        if plan.route != Stage1BackendRoute.DirectX86 { return false }
+    }
     return rewrite_select_input(RewriteInputRequest {
         analysis_only: false,
         export_kir: opts.kir_path != "",
@@ -1020,6 +1025,42 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
     return Some(program)
 }
 
+// None requests the LLVM adapter for a supported fallback. Invalid
+// publication, ABI mismatch and output failures always end this request.
+fn stage1_direct_pir_object(program: Stage1VerifiedProgram, opts: CliOptions, input: String,
+                            timings: i64) -> Option[i64] {
+    let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, false, "", "", false, false, false, false)
+    if plan.route != Stage1BackendRoute.DirectX86 {
+        cli_error("invalid Direct PIR object plan")
+        return Some(1)
+    }
+    if program.thread_local {
+        if plan.strict { cli_error("`@thread_local` requires the LLVM backend"); return Some(1) }
+        direct_backend_note(opts, "direct -> llvm (thread-local storage)")
+        return None
+    }
+    let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    stage_mem_mark(program.trace_memory, "pir_direct_codegen")
+    let abi = lkp_project_declarations(program.declarations)
+    defer lkp_free_module(abi)
+    let bytes = direct_x86_64_object_from_pir(abi, program.pir, input, plan.target) catch message {
+        if !plan.strict && str_starts_with(message, "unsupported ") {
+            direct_backend_note(opts, "direct -> llvm (" + message + ")")
+            return None
+        }
+        cli_error((if plan.strict { "direct-strict backend failed: " } else { "direct backend failed: " }) + message)
+        return Some(1)
+    }
+    defer bytes.drop()
+    let output = if opts.output != "" { opts.output } else { path_stem(input) + ".o" }
+    if unsafe { host_create_output_directory(output) } != 0 { return Some(1) }
+    if !hcd_write_atomic(output, bytes) { cli_error("cannot write " + output); return Some(2) }
+    direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(plan.target) + ")")
+    if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
+    stage_mem_mark(program.trace_memory, "pir_direct_codegen_finished")
+    return Some(stage1_record_depfile_target(0, opts, output))
+}
+
 @allow(W1210, reason: "Local PIR storage is released after compiling this target")
 fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
                              backend: LilBackend, input: String, library_output: i64, release_cgus: bool) -> i64 {
@@ -1030,13 +1071,25 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
     defer todos.drop()
     let llvm_forms = Vec[String].new()
     defer llvm_forms.drop()
-    let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, Some(llvm_forms)) }
+    let compatibility: Option[Vec[String]] = if opts.backend == "direct-strict" { None } else { Some(llvm_forms) }
+    let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, compatibility) }
     let Some(program) = captured else { return 1 }
     defer stage1_destroy_program(program)
     if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
     let path = kpir_cache_path(opts, command, input)
     let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
     let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
+    if opts.backend != "llvm" {
+        let attempt = with (mem: arena) { stage1_direct_pir_object(program, opts, input, timings) }
+        if let Some(status) = attempt {
+            if status == 0 && path != "" && kpir_current_reads_complete(program.pir.read_pools(), program.digests) {
+                if let Some(pending) = opts.kpir_journal {
+                    kpir_stage_readers(pending, root, path, program.pir) catch message { cli_error(message); return 1 }
+                }
+            }
+            return status
+        }
+    }
     let status = with (mem: arena) {
         stage1_with_pir_codegen(program, llvm_forms, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
             return stage1_finish_target(command, opts, project, index, timings, backend,
