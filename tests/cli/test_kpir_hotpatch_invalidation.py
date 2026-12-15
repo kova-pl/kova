@@ -7,6 +7,8 @@ import platform
 import re
 import shlex
 import shutil
+import subprocess
+import unittest
 import sys
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT
@@ -224,6 +226,9 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
         self.command(output)
 
     def build_native(self, input_path, output, **variables):
+        # The opportunistic collector can take an exclusive pin between
+        # builds. Exercise that case separately from deterministic hit counts.
+        variables.setdefault("KOVA_CACHE_GC_INTERVAL_SECONDS", "disabled")
         return self.command(
             self.compiler, "build", input_path, "--opt=0", "--timings", "--format=json", "-o", output,
             env=dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
@@ -276,6 +281,28 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
                 self.assertEqual(timings["cgu_hits"], warm["cgu_hits"] - 1)
         self.assertNotEqual(*seen_declarations)
         self.assertEqual(unchanged, hashlib.sha256(reader.read_bytes()).digest())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX flock")
+    def test_busy_cache_rebuilds_without_publishing(self):
+        import fcntl
+
+        root = self.directory / "busy"
+        root.mkdir()
+        source = root / "busy.kova"
+        output = root / "busy"
+        source.write_text("fn main() -> i64 { return 0 }\n")
+        self.build_native(source, output)
+        snapshot, = (root / "cache/kpir").glob("*.kpir")
+        original = snapshot.read_bytes()
+        source.write_text("fn main() -> i64 { return 1 }\n")
+        with (root / "cache/gc.active").open("rb+") as pin:
+            fcntl.flock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            log = self.build_native(source, output)
+            self.assertIn("kova kpir invalidated main", log)
+            self.assertEqual(snapshot.read_bytes(), original)
+            self.command(output, status=1)
+        self.build_native(source, output)
+        self.assertNotEqual(snapshot.read_bytes(), original)
 
     def test_missing_or_corrupt_snapshot_invalidates_and_failed_build_does_not_publish(self):
         root = self.directory / "transaction"
