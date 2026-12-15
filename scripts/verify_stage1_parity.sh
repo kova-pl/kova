@@ -54,10 +54,6 @@ require_compiler() {
 }
 
 require_compiler "$stage1"
-if [[ $gate == golden ]]; then
-    exec python3 "$root_dir/tests/stage1_golden_sentinels.py" "$stage1"
-fi
-
 work_dir="$(mktemp -d "$build_dir/keel-stage1-parity.XXXXXXXX")"
 export TMPDIR="$work_dir"
 staged_fixtures=
@@ -68,6 +64,31 @@ cleanup_parity() {
 trap cleanup_parity EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Direct std entry files must resolve inside the compiler distribution.
+# Never substitute a different version of the sources under test.
+bundled_std="$build_dir/../std"
+if [[ -d $bundled_std && ! $bundled_std -ef $root_dir/std &&
+      ( $gate == golden || $gate == all || $gate == stage1-core || $gate == stdlib-batteries ) ]]; then
+    diff -qr "$root_dir/std" "$bundled_std"
+else
+    bundled_std="$root_dir/std"
+fi
+if [[ $gate == golden ]]; then
+    golden_root=$root_dir
+    if [[ $bundled_std != "$root_dir/std" ]]; then
+        # The frozen runner resolves inputs relative to its own location.
+        # Keep diagnostic paths local to that tree and link only bundled std.
+        golden_root="$work_dir/golden"
+        mkdir -p "$golden_root/tests"
+        cp -R "$root_dir/tests"/{stage1_golden_sentinels.py,stage1_golden_manifest.json,stage1_conformance,fail,pass,fixtures} "$golden_root/tests/"
+        ln -s "$root_dir/tests/migrated_l3" "$golden_root/tests/migrated_l3"
+        ln -s "$root_dir/compiler" "$golden_root/compiler"
+        ln -s "$root_dir/examples" "$golden_root/examples"
+        ln -s "$bundled_std" "$golden_root/std"
+    fi
+    python3 "$golden_root/tests/stage1_golden_sentinels.py" "$stage1"
+    exit 0
+fi
 cd -- "$work_dir"
 
 primary_diagnostic() {
@@ -133,6 +154,9 @@ verify_stage1() {
     local diagnostic_text=${8:-} marked_diagnostics=${9:-false}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
     local command_line=("$stage1" "$command" "$source")
+    if [[ $source == "$root_dir/std/"* ]]; then
+        command_line[2]="$bundled_std/${source#"$root_dir/std/"}"
+    fi
     if [[ -n $compiler_flag ]]; then
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
