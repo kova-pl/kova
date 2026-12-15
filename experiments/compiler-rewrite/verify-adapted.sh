@@ -3,8 +3,8 @@
 set -euo pipefail
 BASE="$(cd "$(dirname "$0")" && pwd -P)"
 REPO="$(cd "$BASE/../.." && pwd -P)"
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <stage1-executable>" >&2; exit 2
+if [[ $# -lt 1 || $# -gt 2 || ${2:---bootstrap} != --bootstrap && ${2:-} != --lsp ]]; then
+  echo "usage: $0 <stage1-executable> [--bootstrap|--lsp]" >&2; exit 2
 fi
 STAGE1="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
 [[ -x "$STAGE1" ]] || { echo "not executable: $STAGE1" >&2; exit 2; }
@@ -17,8 +17,8 @@ CONTEXT="${KEEL_COMPAT_CONTEXT_LIB:-$BUILD/libkeel_seed_context_compat.a}"
 RUN="$(mktemp -d "$BUILD/adapted.XXXXXXXX")"
 ROOT="$RUN/root"
 printf 'Alternate compatibility experiment (not original-source fixed point)\nrun: %s\nstage1: %s\n' "$RUN" "$STAGE1"
-  python3 "$REPO/cmake/prepare_stage0_std.py" "$REPO" "$ROOT" mem.kova --portable-seed
-  python3 - "$REPO" "$ROOT" <<'PY'
+python3 "$REPO/cmake/prepare_stage0_std.py" "$REPO" "$ROOT" mem.kova --portable-seed
+python3 - "$REPO" "$ROOT" <<'PY'
 import importlib.util,sys,zipfile
 from pathlib import Path
 repo,root=map(Path,sys.argv[1:]); spec=importlib.util.spec_from_file_location('stage',repo/'cmake/prepare_stage0_std.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -48,6 +48,31 @@ fi
 "$ROOT/bin/stage1" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)? \(stage1 self-hosted\)$'
 "$ROOT/bin/stage1" check "$ROOT/examples/hello.kova" --emit-sema-json | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["schema_version"] == 1 and not j["diagnostics"]; assert any(s["kind"] == "fn" and s["name"] == "main" for s in j["symbols"])'
 test "$("$ROOT/bin/stage1" run "$ROOT/examples/hello.kova")" = 'Hello, World!'
+if [[ ${2:-} == --lsp ]]; then
+  # Replace the entry point only in this private copy of the compiler.
+  python3 - "$REPO" "$ROOT" <<'PYTHON'
+from pathlib import Path
+import sys
+repo, root = map(Path, sys.argv[1:])
+sys.path.insert(0, str(repo / "cmake"))
+from prepare_stage0_std import seed_compiler_source
+
+entry = root / "compiler/kova_s1.kova"
+prefix, marker, _ = entry.read_text().partition("fn main()")
+if not marker:
+    sys.exit("cannot find the CLI entry point")
+entry.unlink()
+entry.write_text(prefix)
+fixture = repo / "tests/stage1_conformance/driver_lsp_test.kova"
+(entry.parent / fixture.name).write_text(seed_compiler_source(fixture.name, fixture.read_text()))
+PYTHON
+  (cd "$ROOT" && KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+    "$ROOT/bin/stage1" build compiler/driver_lsp_test.kova -o "$ROOT/bin/native-lsp" \
+    --emit-kir="$RUN/test.kir" "$OPT_FLAG" --self-link "--link-lib=$CONTEXT" --timings --format=json)
+  (cd "$ROOT" && "$ROOT/bin/native-lsp")
+  echo 'Adapted-source native LSP suite passed'
+  exit 0
+fi
 build_stage() {
   local compiler="$1" stage="$2" report="$RUN/$2.jsonl"
   printf 'Building %s from adapted sources\n' "$stage"
