@@ -2787,15 +2787,21 @@ fn check_buffer_call(st: CompilerState, pos: i64, owner: i64, receiver: String, 
         name == "peek" || name == "peek_entry" || name == "peek_front" || name == "peek_back" ||
         name == "peek_newest" || name == "peek_oldest"
     let format_view = (name == "as_str" || name == "as_bytes") && declaration_in_package(st, owner, "std.fmt", "Buf")
-    if format_view || (view && (container_storage_type(st, owner) ||
-        declaration_in_package(st, owner, "std.bytes", "Bytes")) && type_contains_slice_or_ref(st, ret_ty)) {
+    let unique_slice_owner = name == "as_slice" && (unique_mem_block_type(st, owner) ||
+        (type_is_unique(st, owner) && !container_storage_type(st, owner) &&
+            !declaration_in_package(st, owner, "std.bytes", "Bytes")))
+    if format_view || ((unique_slice_owner || (view && (container_storage_type(st, owner) ||
+        declaration_in_package(st, owner, "std.bytes", "Bytes")))) && type_contains_slice_or_ref(st, ret_ty)) {
         let binding = operand_binding(st, receiver, true)
         if binding < 0 {
-            report_error_at(st, pos, "E0712", "a borrowed slice requires a named owner")
+            let code = if unique_slice_owner { "E0707" } else { "E0712" }
+            report_error_at(st, pos, code, "a borrowed slice requires a named owner")
         } else {
             record_slice_loan(st, binding, pos, 0)
-            if binding >= read_state_cell(st.parameter_count) {
-                remember_placement_origin(st, result, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
+            let kind_tag = if unique_slice_owner { PLACEMENT_BIND } else { PLACEMENT_STACK_SLICE }
+            if binding >= read_state_cell(st.parameter_count) || unique_slice_owner {
+                let depth = if binding >= read_state_cell(st.parameter_count) { read_state_cell(st.scope_depth) } else { 1 }
+                remember_placement_origin(st, result, depth * 4 + kind_tag)
             }
         }
     }

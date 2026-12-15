@@ -292,6 +292,50 @@ fn lil_stack_md(m: LilLowerer, pointer: String) -> String {
     return ""
 }
 
+// KOV-1522: Strict !invariant.load whitelist (only .rodata globals and dyn Trait vtables).
+// Never attach !invariant.load to thawable containers or mounted heap payloads.
+fn lil_invariant_load_md(m: LilLowerer, is_whitelisted_rodata_or_vtable: bool) -> String {
+    if !is_whitelisted_rodata_or_vtable { return "" }
+    return ", !invariant.load !" + i64_text(m.memory_metadata.index_get(0))
+}
+
+// KOV-1522: Zero structured C-TBAA — expose only the single catch-all byte TBAA tag.
+fn lil_tbaa_byte_only_md(m: LilLowerer) -> String {
+    if !m.options.optimized || m.memory_metadata.len() < 4 { return "" }
+    return ", !tbaa !" + i64_text(m.memory_metadata.index_get(3))
+}
+
+// KOV-1522: Allocate a fresh !alias.scope domain and scope list for a new modal borrow epoch.
+fn lil_fresh_modal_alias_scope(m: LilLowerer, phase: String) -> i64 {
+    let domain_id = lil_fresh(m)
+    let scope_id = lil_fresh(m)
+    let list_id = lil_fresh(m)
+    let domain = "!" + i64_text(domain_id)
+    let scope = "!" + i64_text(scope_id)
+    let epoch = i64_text(domain_id)
+    lil_line(m.metadata, domain + " = distinct !{" + domain + ", !" + lil_quote("Keel modal epoch " + epoch) + "}")
+    lil_line(m.metadata, scope + " = distinct !{" + scope + ", " + domain + ", !" + lil_quote("Keel modal " + phase + " " + epoch) + "}")
+    lil_line(m.metadata, "!" + i64_text(list_id) + " = !{" + scope + "}")
+    return list_id
+}
+
+// KOV-1522: Emit a 0-CPU-instruction provenance-laundering barrier with
+// memory(argmem: readwrite) and allocate a fresh !alias.scope domain for the new epoch.
+fn lil_emit_modal_barrier(b: LilBody, backing_ptr: String, is_thaw: bool) -> String {
+    let m = b.module
+    let phase = if is_thaw { "thaw" } else { "freeze" }
+    let scope_md = if m.options.optimized {
+        let list_id = lil_fresh_modal_alias_scope(m, phase)
+        ", !alias.scope !" + i64_text(list_id)
+    } else { "" }
+    let laundered = lil_value(
+        b,
+        "ptr:void",
+        "call ptr asm sideeffect \"\", \"=r,0\"(ptr " + backing_ptr + ") nounwind willreturn memory(argmem: readwrite)" + scope_md,
+    )
+    return laundered.ir
+}
+
 fn lil_debug_module(m: LilLowerer) -> Result[void, String] {
     let mut at = 0
     let mut source = "module.kova"
