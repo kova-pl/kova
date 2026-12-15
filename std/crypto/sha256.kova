@@ -265,10 +265,6 @@ fn sha256_compress(state: HashWords, mut schedule: HashBlock) -> HashWords {
 fn sha256_finish(mut state: HashWords, input: ByteString, prefix_bytes: u64) -> HashWords {
     let size = input.len()
     let total = prefix_bytes + builtin.bitcast[u64](size)
-    let Some(bit_length) = total.checked_mul(8) else {
-        assert_eq(0, 1)
-        return state
-    }
     let mut offset = 0
     while size - offset >= 64 {
         let block = read_hash_block(input, offset, 64, false)
@@ -276,10 +272,18 @@ fn sha256_finish(mut state: HashWords, input: ByteString, prefix_bytes: u64) -> 
         offset += 64
     }
 
-    let remaining = size - offset
+    let tail = read_hash_block(input, offset, size - offset, false)
+    return sha256_pad(state, tail, total)
+}
+
+fn sha256_pad(mut state: HashWords, mut final_block: HashBlock, total: u64) -> HashWords {
+    let Some(bit_length) = total.checked_mul(8) else {
+        assert_eq(0, 1)
+        return state
+    }
+    let remaining = builtin.bitcast[i64](total & 63)
     let slot = remaining / 4
     let shift = builtin.truncate[u32]((3 - remaining % 4) * 8)
-    let mut final_block = read_hash_block(input, offset, remaining, false)
     final_block = final_block.replace(slot, final_block.word(slot) | (builtin.truncate[u32](128) << shift))
     if remaining >= 56 {
         state = sha256_compress(state, final_block)
@@ -315,6 +319,55 @@ fn hash_hex(words: HashWords, little: bool) -> String {
     write_hash_word(buffer, words.g, little)
     write_hash_word(buffer, words.h, little)
     return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn digest_byte(words: HashBlock, index: i64) -> u8 {
+    let shift = builtin.truncate[u32]((3 - index % 4) * 8)
+    return builtin.truncate[u8](words.word(index / 4) >> shift)
+}
+
+/// Incremental SHA-256. Finalization takes a snapshot, so further updates
+/// continue the original message. The message must be shorter than 2^64 bits.
+pub struct Sha256Hasher {
+    state: HashWords,
+    block: HashBlock,
+    total: u64,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Sha256Hasher {
+        return Sha256Hasher { state: hash_iv(), block: zero_hash_block(), total: 0 }
+    }
+
+    /// Consume the chunk without retaining a reference to its storage.
+    pub fn update(mut self, chunk: []u8) -> void {
+        let mut used = builtin.bitcast[i64](self.total & 63)
+        self.total += builtin.bitcast[u64](chunk.len())
+        // Pack directly into the big-endian schedule. Unused bytes stay zero.
+        for i in 0..chunk.len() {
+            let slot = used / 4
+            let shift = builtin.truncate[u32]((3 - used % 4) * 8)
+            let word = self.block.word(slot) | (builtin.to[u32](chunk[i]) << shift)
+            self.block = self.block.replace(slot, word)
+            used += 1
+            if used == 64 {
+                self.state = sha256_compress(self.state, self.block)
+                self.block = zero_hash_block()
+                used = 0
+            }
+        }
+    }
+
+    pub fn finalize(self) -> [32]u8 {
+        let words = hash_block(sha256_pad(self.state, self.block, self.total), zero_hash_words())
+        let mut bytes: [32]u8 = [0; 32]
+        for i in 0..32 { bytes[i] = digest_byte(words, i) }
+        return bytes
+    }
+
+    pub fn finalize_hex(self) -> String {
+        return hash_hex(sha256_pad(self.state, self.block, self.total), false)
+    }
 }
 
 pub fn sha256_hex(input: String) -> String {
